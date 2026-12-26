@@ -106,12 +106,13 @@ def Liability.pending (s : Liability) (g : Generation) (t : Tenure) : Except Err
   return f.pending
 
 /-- Early return matters: later malformed joins are skipped after the first hold. -/
-def Liability.blocked (s : Liability) (t : Tenure) (throughHeight : Option Nat) :
+def Liability.blocked (s : Liability) (t : Tenure) (window : Option (Nat × Nat)) :
     Except Err Bool :=
   s.generations.anyM fun (key,g) => do
     if !g.members.contains (some t) then return false
     check (key == g.number && g.valid s.keyValid s.committeeHash) .malformed
-    if throughHeight.all (g.height <= ·) && g.liable s.currentGeneration s.clock then return true
+    if window.any (fun (start,stop) => g.height < start || g.height > stop) then return false
+    if g.liable s.currentGeneration s.clock then return true
     s.pending g t
 
 structure LaneSigner where

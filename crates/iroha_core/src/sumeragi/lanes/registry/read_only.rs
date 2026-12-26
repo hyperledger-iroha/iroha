@@ -236,6 +236,7 @@ impl LaneFrameSource {
             let result = CommittedLaneBlock {
                 block_hash: read.qc.block_hash,
                 result: read.qc.result,
+                payload_len: read.body.header().payload_len,
                 batch,
             };
             original_read.selected = None;

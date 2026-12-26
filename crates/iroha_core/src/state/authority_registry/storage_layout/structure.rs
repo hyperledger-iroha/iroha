@@ -9,14 +9,12 @@ use std::collections::BTreeMap;
 pub(super) fn digest(schema: iroha_schema::MetaMap) -> String {
     use iroha_schema::{FloatMode, IntMode, Metadata};
     use sha2::{Digest, Sha256};
-    let ids: BTreeMap<core::any::TypeId, &str> = schema
-        .iter()
-        .map(|(rust_type_id, entry)| (*rust_type_id, entry.type_id.as_str()))
-        .collect();
     let id = |rust_type_id: &core::any::TypeId| {
-        ids.get(rust_type_id)
+        schema
+            .get_entry(*rust_type_id)
             .expect("a schema references only types of its own map")
-            .to_string()
+            .type_id
+            .clone()
     };
     // Every token is a separate canonical Norito string. Tags, arities and option markers
     // make the grammar explicit; user-declared names never act as separators or syntax.
@@ -209,6 +207,14 @@ fn conflicting_type_identities_are_rejected_before_a_reference_swap() {
 #[should_panic(expected = "conflicting structural schemas share stable identity leaf")]
 fn swapping_conflicting_same_name_references_cannot_hide_layout_drift() {
     digest(conflicting_leaf_schema(true));
+}
+
+#[test]
+#[should_panic(expected = "a schema references only types of its own map")]
+fn structural_evidence_rejects_a_missing_element_type() {
+    let mut schema = Vec::<u8>::schema();
+    assert!(schema.remove::<u8>());
+    digest(schema);
 }
 
 #[test]

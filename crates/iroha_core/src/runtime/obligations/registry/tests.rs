@@ -495,6 +495,20 @@ fn a_captured_binding_executes_beside_its_replacement_without_mutating_state() {
     let successor = stx.world.runtime_selection.get().clone();
     let new = resolve_executing(&stx, &terminal).unwrap();
     assert_ne!(new, old);
+    // Retirement checks the committed selection and the completion graph separately.
+    // Installing the replacement cannot move an existing obligation to the new code.
+    let required = |tx: &StateTransaction<'_, '_>| {
+        LiveObligations::default()
+            .with_registered(&tx.world, NOW_MS)
+            .required_definitions(
+                tx.world.runtime_selection.canonical(),
+                &PublishedDefinitions(&tx.world.runtime_definitions),
+            )
+            .unwrap()
+    };
+    let captured = required(&stx);
+    assert!(captured.contains(&old.unwrap()));
+    assert!(!captured.contains(&new.unwrap()));
     assert!(
         crate::executor::validate_selected_restricted_read_mutation(&stx, &ALICE_ID, &terminal)
             .is_err()
@@ -511,6 +525,7 @@ fn a_captured_binding_executes_beside_its_replacement_without_mutating_state() {
     );
     performing(&mut stx, &ALICE_ID, &terminal, |stx| {
         use crate::state::WorldReadOnly as _;
+        assert_eq!(required(stx), captured);
         assert_eq!(resolve_executing(stx, &terminal).unwrap(), old);
         assert!(
             crate::executor::validate_selected_restricted_read_mutation(stx, &ALICE_ID, &terminal)
@@ -530,6 +545,10 @@ fn a_captured_binding_executes_beside_its_replacement_without_mutating_state() {
         Ok(())
     })
     .unwrap();
+    assert!(
+        required(&stx).is_empty(),
+        "the final effect drained the capture"
+    );
     assert_eq!(stx.world.runtime_selection.get(), &successor);
     assert_eq!(resolve_executing(&stx, &terminal).unwrap(), new);
     stx.apply();

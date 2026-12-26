@@ -19,8 +19,8 @@ use iroha_data_model::{
         },
     },
     sumeragi_amx::{
-        AllocatedAmxTransferLegV1, AmxError, AmxEscrow, AmxLegDecodeErrorV1, AmxLegV1,
-        AmxOutcomeV1, AmxParticipantError, AmxRecordV1, MAX_AMX_DEADLINE_WINDOW,
+        AllocatedAmxTransferLegV1, AmxDebitApprovalV1, AmxError, AmxEscrow, AmxLegDecodeErrorV1,
+        AmxLegV1, AmxOutcomeV1, AmxParticipantError, AmxRecordV1, MAX_AMX_DEADLINE_WINDOW,
         NativeAmxParticipantStateV1, PendingAmxTransferLegDecodeV1,
     },
 };
@@ -168,10 +168,10 @@ fn private_scope(
 }
 
 fn custody(network: iroha_data_model::NetworkId) -> AccountId {
-    AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-        b"iroha-native-amx-custody-v1",
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::NATIVE_AMX_CUSTODY,
         &[network.as_bytes()],
-    ))
+    )
 }
 
 fn original(
@@ -514,15 +514,6 @@ fn decode_retained_leg(
     let result = pending.try_decode_retained(bytes);
     #[cfg(test)]
     retry_probe::retained_attempt(&result, before, budget);
-    #[cfg(test)]
-    if let Ok(owner) = &result {
-        retry_probe::decoded(
-            bytes,
-            owner.canonical(),
-            owner.allocation_bytes().unwrap(),
-            budget,
-        );
-    }
     result
 }
 
@@ -560,10 +551,6 @@ fn leg_decode_error(error: AmxLegDecodeErrorV1, state: &mut StateTransaction<'_,
                 });
             state.attempt_error_to_instruction_error(original)
         }
-        // The sole Model validator already completed this intrinsic relation.
-        // Retain its exact cause until the existing terminal diagnostic boundary;
-        // no allocation/scope refusal or local retry origin is inferred here.
-        AmxLegDecodeErrorV1::Multisig(error) => invalid(error.to_string()),
         AmxLegDecodeErrorV1::Codec(error) => invalid(error.to_string()),
         AmxLegDecodeErrorV1::Scope(error) => match error {
             norito::core::PreparedDecodeScopeError::Allocation(
@@ -679,29 +666,18 @@ fn has_exact_debit_approval(
     let Some(permissions) = state.world.account_permissions.get(authority) else {
         return Ok(false);
     };
+    // Use the same canonical bytes as grant admission and the relay's direct
+    // permission proof. Parsing a stored payload can accept alternate spellings.
+    let expected = AmxDebitApprovalV1 {
+        global_network: source.participant.global.current.network_id,
+        participant_network: *state.network_id(),
+        participant_instance: instance.0,
+        dataspace: source.participant.dataspace,
+        transaction_id: tx,
+        debited_asset: transfer.source.clone(),
+    };
     for permission in permissions {
-        if permission.name() != "CanPrepareAmx" {
-            continue;
-        }
-        let token = norito::core::classify_decode_attempt(|| {
-            permission
-                .payload()
-                .try_into_any::<iroha_executor_data_model::permission::amx::CanPrepareAmx>()
-        })
-        .map_err(|error| {
-            if error.kind() == norito::core::DecodeAttemptErrorKind::Invalid {
-                AmxError::State("native AMX stored approval is malformed")
-            } else {
-                AmxError::Resource(error)
-            }
-        })?;
-        if token.approval.transaction_id == tx
-            && token.approval.debited_asset == transfer.source
-            && token
-                .approval
-                .validate_root(*state.network_id(), scope, instance.0)
-                .is_ok()
-        {
+        if expected.matches_permission(permission)? {
             return Ok(true);
         }
     }
@@ -752,23 +728,31 @@ fn execute_prepare_with_transfer(
         .assets
         .get(&transfer.source)
         .is_some_and(|balance| **balance >= transfer.amount);
-    // This host supports ordinary non-retail transfers. Unsupported enrolled-wallet or
-    // protected retail monetary legs record No before any maintenance or payment hook.
+    // The permission above commits to the whole leg, including the owner's exact
+    // customer quote. Missing, stale or overdrawn assessments cannot fund a Yes.
     let supported = crate::retail_fee::native_amx_leg_supported(
         &state.world,
-        &transfer.source,
-        &transfer.destination,
+        transfer,
+        state.block_height(),
+        state.block_unix_timestamp_ms(),
     )
     .map_err(|error| state.attempt_error_to_instruction_error(error.map_rejection(invalid)))?;
     let effects = iroha_data_model::sumeragi_amx::native_transfer_effects_hash(transfer)
         .map_err(|error| super::amx_error(&error, state))?;
-    let record = (!held && available && supported).then_some(EscrowInput {
+    let admitted = !held
+        && available
+        && supported
+        && (cfg!(all(test, sumeragi_core_mutation = "HC1061"))
+            || crate::smartcontracts::isi::asset::isi::admit_native_amx_delivery(state, transfer)?);
+    let record = admitted.then_some(EscrowInput {
         tx,
         effects_hash: effects,
         leg: transfer,
         custody: &source.custody,
         settled: None,
     });
+    #[cfg(test)]
+    retry_probe::before_candidate(budget);
     let mut candidate = Candidate::copy(source, budget, 1, 0, record, None).map_err(|error| {
         #[cfg(test)]
         retry_probe::candidate_refused(&error);
@@ -947,35 +931,23 @@ impl Execute for RelayGlobalAmxHandoffV1 {
         let original = original(state, self.dataspace)?;
         let source = original.canonical().expect("checked participant");
         let global = &source.participant.global;
-        let verified = global
-            .verify_block(&self.proof.block)
-            .map_err(|error| super::amx_error(&error, state))?;
-        if verified.epoch != global.epoch() {
+        let Some(next) = global
+            .verify_handoff(&self.proof)
+            .map_err(|error| super::amx_error(&error, state))?
+        else {
             return Ok(());
-        }
-        if verified.height != global.current.authorization.last_height {
-            return Err(invalid(
-                "native AMX global handoff needs the certified last epoch block",
-            ));
-        }
-        let boundary = verified
-            .commitment()
-            .schedule
-            .boundary
-            .as_ref()
-            .ok_or_else(|| invalid("native AMX global handoff has no certified boundary"))?;
-        boundary
-            .validate_against(&global.current)
-            .map_err(invalid)?;
+        };
         let budget = state.pipeline_ivm_prepared_cache.execution_budget().clone();
-        let mut candidate = Candidate::copy(source, &budget, 0, 0, None, Some(&boundary.next))
+        let mut candidate = Candidate::copy(source, &budget, 0, 0, None, Some(&next))
             .map_err(|error| graph_error(&error, state))?;
         let participant = &mut candidate
             .value
             .as_mut()
             .expect("original prepaid candidate")
             .participant;
-        participant.global_height = participant.global_height.max(verified.height);
+        participant.global_height = participant
+            .global_height
+            .max(global.current.authorization.last_height);
         participant.prepared.retain(|entry| {
             entry.deadline >= participant.global_height
                 || entry.settled.is_none()
@@ -1007,18 +979,6 @@ pub fn with_paid_prepare_retry_fixture(
     ),
 ) {
     tests::with_paid_prepare_retry_fixture(test);
-}
-
-/// Reuse a genuine signed Begin whose original receiver is canonically multisig.
-#[cfg(test)]
-pub fn with_paid_multisig_prepare_retry_fixture(
-    test: impl FnOnce(
-        &crate::sumeragi::test_chain::CertifiedTestChain,
-        iroha_data_model::isi::InstructionBox,
-        iroha_crypto::KeyPair,
-    ),
-) {
-    tests::with_paid_multisig_prepare_retry_fixture(test);
 }
 
 #[cfg(test)]

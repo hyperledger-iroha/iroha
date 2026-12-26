@@ -1,6 +1,5 @@
 /**
- * Node-capability normalization and transaction data-model compatibility
- * probing for the Node Torii client.
+ * Shared node capability validation and the Node client's data model probe.
  *
  * This module is implementation-internal: the public error continues to be
  * re-exported from `toriiClient.js`, while ToriiClient retains ownership of
@@ -15,8 +14,10 @@ import {
 
 /** Maximum decoded JSON bytes accepted from the node-capabilities endpoint. */
 export const NODE_CAPABILITIES_JSON_MAX_BYTES = 1024 * 1024;
+/** Identify the integer version fields even when JSON decoding fails before normalization. */
+export const NODE_CAPABILITIES_JSON_CONTEXT = "node capabilities response (abi_version and data_model_version)";
 
-const EXPECTED_DATA_MODEL_VERSION = 4;
+const EXPECTED_DATA_MODEL_VERSION = 5;
 const MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 const MAX_SAFE_INTEGER_BIGINT = BigInt(MAX_SAFE_INTEGER);
 
@@ -45,62 +46,88 @@ export class ToriiDataModelMismatchError extends Error {
  * failed request is reported to the caller and probed again next time, so a
  * transient failure or a node upgrade never leaves the client unusable.
  */
-export function ensureNodeDataModelCompatibility(state, fetchCapabilities) {
-  const expected = EXPECTED_DATA_MODEL_VERSION;
-  if (state.dataModelValidation.status === "matched") {
-    return;
-  }
-  if (state.dataModelValidationPromise) {
-    return state.dataModelValidationPromise;
-  }
-  const promise = (async () => {
-    let capabilities;
-    try {
-      capabilities = await fetchCapabilities();
-    } catch (error) {
-      if (error instanceof ValidationError) {
-        // Torii answered, but its advert does not carry a usable data-model version.
-        state.dataModelValidation = { status: "mismatched", actual: null };
-        throw new ToriiDataModelMismatchError(expected, null, error);
+export function ensureNodeDataModelCompatibility(state, fetchCapabilities, signal, subscribeAbort) {
+  if (state.matched) return;
+  const waiter = Promise.withResolvers();
+  let probe;
+  if (signal) {
+    let cancelledDuringRegistration = false;
+    waiter.unsubscribe = subscribeAbort(signal, (reason) => {
+      waiter.reject(reason);
+      if (!probe) {
+        cancelledDuringRegistration = true;
+        return;
       }
-      throw error;
-    }
-    const actual = capabilities.dataModelVersion;
-    if (actual !== expected) {
-      state.dataModelValidation = { status: "mismatched", actual };
-      throw new ToriiDataModelMismatchError(expected, actual);
-    }
-    state.dataModelValidation = { status: "matched", actual };
-  })();
-  state.dataModelValidationPromise = promise;
-  promise
-    .finally(() => {
-      if (state.dataModelValidationPromise === promise) {
-        state.dataModelValidationPromise = null;
+      probe.waiters.delete(waiter);
+      if (probe.waiters.size === 0 && state.probe === probe) {
+        // Detach before aborting. Even a synchronous retry must get a fresh probe.
+        state.probe = null;
+        probe.controller.abort(reason);
       }
-    })
-    .catch(() => {
-      // Avoid unhandled rejections from the cleanup chain.
     });
-  return promise;
+    if (cancelledDuringRegistration) {
+      waiter.unsubscribe();
+      return waiter.promise;
+    }
+  }
+  // A signal-like object's listener registration may itself start a submission.
+  // Select the shared probe only after registration so neither waiter is orphaned.
+  probe = state.probe ?? { controller: new AbortController(), waiters: new Set() };
+  probe.waiters.add(waiter);
+  if (!state.probe) {
+    state.probe = probe;
+    void runCapabilityProbe(state, probe, fetchCapabilities);
+  }
+  return waiter.promise;
+}
+
+async function runCapabilityProbe(state, probe, fetchCapabilities) {
+  try {
+    const capabilities = await fetchCapabilities(probe.controller.signal);
+    const actual = capabilities.dataModelVersion;
+    // A delegated read may ignore cancellation and finish after its replacement.
+    if (state.probe !== probe) return;
+    if (actual !== EXPECTED_DATA_MODEL_VERSION) {
+      throw new ToriiDataModelMismatchError(EXPECTED_DATA_MODEL_VERSION, actual);
+    }
+    state.matched = true;
+    for (const waiter of probe.waiters) waiter.resolve();
+  } catch (error) {
+    const failure = error instanceof ValidationError
+      ? new ToriiDataModelMismatchError(EXPECTED_DATA_MODEL_VERSION, null, error)
+      : error;
+    for (const waiter of probe.waiters) waiter.reject(failure);
+  } finally {
+    if (state.probe === probe) state.probe = null;
+    for (const waiter of probe.waiters) waiter.unsubscribe?.();
+  }
+}
+
+/** Check the two positive integer fields of Torii's NodeCapabilitiesResponse before use. */
+export function validateNodeCapabilityVersions(payload) {
+  const record = ensureRecord(payload, "node capabilities response");
+  for (const [field, maximum] of [["abi_version", 0xffff], ["data_model_version", 0xffff_ffff]]) {
+    const value = record[field];
+    if (!Number.isInteger(value) || value <= 0 || value > maximum) {
+      const name = `node capabilities response.${field}`;
+      throw createValidationError(
+        ValidationErrorCode.INVALID_NUMERIC,
+        `${name} must be an integer between 1 and ${maximum}`,
+        name,
+      );
+    }
+  }
+  return record;
 }
 
 /** Normalize the canonical `/v1/node/capabilities` response. */
 export function normalizeNodeCapabilitiesResponse(payload) {
-  const record = ensureRecord(payload, "node capabilities response");
+  const record = validateNodeCapabilityVersions(payload);
   const cryptoRecord = ensureRecord(record.crypto ?? {}, "node capabilities response.crypto");
   const curvesRecord = cryptoRecord.curves ?? {};
   return {
-    abiVersion: normalizeUnsignedInteger(
-      record.abi_version,
-      "node capabilities response.abi_version",
-      { allowZero: false },
-    ),
-    dataModelVersion: normalizeUnsignedInteger(
-      record.data_model_version,
-      "node capabilities response.data_model_version",
-      { allowZero: false },
-    ),
+    abiVersion: record.abi_version,
+    dataModelVersion: record.data_model_version,
     crypto: {
       sm: normalizeNodeSmCapabilities(cryptoRecord.sm, "node capabilities response.crypto.sm"),
       curves: normalizeNodeCurveCapabilities(

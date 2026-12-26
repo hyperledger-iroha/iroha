@@ -2,15 +2,16 @@
 
 use iroha_sumeragi::{
     message::{MAX_BITMAP_BYTES, Qc, VoteKind},
-    types::{AggregateSignature, Bitmap, EpochId, Hash32, MAX_COMMITTEE_SIZE},
+    types::{AggregateSignature, Bitmap, EpochId, Hash32, MAX_SIGNATURE_BUNDLE_BYTES},
 };
 use norito::core as ncore;
 
 use crate::sumeragi::durable_record_codec::{FieldRef, field_range};
 
-// Nine fields, including fixed scalar/hash/signature data and the bounded signer bitmap.
+// Nine fields, including fixed scalar/hash data and the bounded signer bitmap and signatures.
 // This cap is checked before generic metadata decoding, independently of any body length.
-pub(super) const MAX_QC_METADATA_BYTES: usize = 1024 + MAX_BITMAP_BYTES;
+pub(super) const MAX_QC_METADATA_BYTES: usize =
+    1024 + MAX_BITMAP_BYTES + MAX_SIGNATURE_BUNDLE_BYTES;
 
 #[derive(norito::Encode)]
 pub(super) struct QcRef<'a> {
@@ -109,7 +110,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<QcMetadata, norito::Error> {
     }
     let metadata: QcMetadata = ncore::with_decode_limits(
         norito::DecodeLimits::new(
-            MAX_COMMITTEE_SIZE,
+            MAX_SIGNATURE_BUNDLE_BYTES,
             MAX_QC_METADATA_BYTES,
             MAX_QC_METADATA_BYTES * 2,
             MAX_QC_METADATA_BYTES * 8,

@@ -1,5 +1,9 @@
 //! Change-set admission, attestation and activation readiness.
 
+mod height_committee;
+mod scheduling_window;
+mod support_window;
+
 use std::collections::BTreeMap;
 
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
@@ -7,13 +11,16 @@ use iroha_data_model::{
     NetworkId,
     parameter::runtime_upgrade_policy::RuntimeUpgradePolicyV1,
     runtime::{
-        definition::{DefinitionDescriptorV1, RestrictionEntryV1},
+        definition::{BindingV1, DefinitionDescriptorV1, RestrictionEntryV1},
         lifecycle::{ChangeSetRecordV1, RestrictionKindV1, RuntimeNoticeV1, SupportAttestationV1},
     },
 };
 use mv::storage::Storage;
 
-use super::{test_support, *};
+use super::{
+    test_support::{self, support_validators as validators},
+    *,
+};
 use crate::runtime::release_catalog;
 
 fn network() -> NetworkId {
@@ -267,6 +274,7 @@ fn a_change_set_meets_the_selection_scheduled_changes_leave() {
     scheduled.insert(
         first_id,
         ChangeSetRecordV1 {
+            support_window_blocks: std::num::NonZeroU64::MIN,
             change_set: first.clone(),
             status: ChangeSetStatusV1::Scheduled,
             proposed_ms: 0,
@@ -300,6 +308,7 @@ fn a_change_set_meets_the_selection_scheduled_changes_leave() {
 
 fn record(change: ChangeSetV1) -> ChangeSetRecordV1 {
     ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change,
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 1_000,
@@ -310,18 +319,13 @@ fn record(change: ChangeSetV1) -> ChangeSetRecordV1 {
     }
 }
 
-fn attest(
-    change: &ChangeSetV1,
-    committee: &[PublicKey],
-    pair: &KeyPair,
-) -> SignedSupportAttestationV1 {
+fn attest(change: &ChangeSetV1, pair: &KeyPair) -> SignedSupportAttestationV1 {
     SupportAttestationV1 {
         network: change.network,
         root: change.root,
         change_set: change.id().unwrap(),
         predecessor: change.predecessor,
         successor: change.successor,
-        committee: committee_digest(committee).unwrap(),
         tested_checkpoint: 90,
         valid_from: 100,
         valid_until: 1_000,
@@ -345,7 +349,7 @@ fn activation_needs_every_validator_and_the_notice() {
     let id = change.id().unwrap();
     let mut record = record(change.clone());
     for pair in &validators[..3] {
-        let signed = attest(&change, &committee, pair);
+        let signed = attest(&change, pair);
         check_attestation(&record, id, &signed, &committee).expect("valid attestation");
         record_attestation(&mut record, signed);
     }
@@ -353,7 +357,7 @@ fn activation_needs_every_validator_and_the_notice() {
         !ready(&record, id, 200, 10_000, &committee),
         "three of four"
     );
-    let last = attest(&change, &committee, &validators[3]);
+    let last = attest(&change, &validators[3]);
     record_attestation(&mut record, last.clone());
     record_attestation(&mut record, last);
     assert_eq!(
@@ -372,25 +376,112 @@ fn activation_needs_every_validator_and_the_notice() {
     );
 
     let outsider = KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519);
+    assert!(check_attestation(&record, id, &attest(&change, &outsider), &committee).is_err());
+}
+
+fn keys(pairs: &[&KeyPair]) -> Vec<PublicKey> {
+    pairs.iter().map(|pair| pair.public_key().clone()).collect()
+}
+
+#[test]
+fn retained_attestation_activates_after_rotation() {
+    let pairs: Vec<KeyPair> = (1..=5)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+        .collect();
+    let before = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[3]]);
+    let after = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[4]]);
+    let change = add_instruction(200);
+    let id = change.id().unwrap();
+    let mut record = record(change.clone());
+    for pair in &pairs[..4] {
+        let signed = attest(&change, pair);
+        check_attestation(&record, id, &signed, &before).expect("member of the sitting committee");
+        record_attestation(&mut record, signed);
+    }
+    assert!(ready(&record, id, 200, 10_000, &before));
     assert!(
-        check_attestation(
-            &record,
-            id,
-            &attest(&change, &committee, &outsider),
-            &committee
-        )
-        .is_err()
+        !ready(&record, id, 200, 10_000, &after),
+        "the rotated-in member has not attested yet"
     );
-    let rotated = &committee[1..];
+    assert_eq!(
+        missing_supporters(&after, &record.attestations, id, 200),
+        vec![pairs[4].public_key().clone()],
+        "the three continuing members keep their support"
+    );
+    let joined = attest(&change, &pairs[4]);
+    check_attestation(&record, id, &joined, &after).expect("member of the rotated committee");
+    record_attestation(&mut record, joined);
+    assert!(ready(&record, id, 200, 10_000, &after));
+    assert_eq!(
+        record.attestations.len(),
+        5,
+        "the departed member's row stays, counting for nothing"
+    );
+}
+
+#[test]
+fn joining_key_is_admitted_only_in_the_supplied_roster() {
+    let pairs: Vec<KeyPair> = (1..=5)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+        .collect();
+    let before = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[3]]);
+    let after = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[4]]);
+    let change = add_instruction(200);
+    let id = change.id().unwrap();
+    let record = record(change.clone());
+    let joined = attest(&change, &pairs[4]);
     assert!(
-        check_attestation(
-            &record,
-            id,
-            &attest(&change, rotated, &validators[1]),
-            &committee
-        )
-        .is_err(),
-        "an attestation for another committee does not count"
+        check_attestation(&record, id, &joined, &before).is_err(),
+        "not yet a member"
+    );
+    check_attestation(&record, id, &joined, &after).expect("member of the supplied roster");
+}
+
+#[test]
+fn non_member_attestation_is_refused() {
+    let pairs: Vec<KeyPair> = (1..=5)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+        .collect();
+    let after = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[4]]);
+    let change = add_instruction(200);
+    let id = change.id().unwrap();
+    let mut record = record(change.clone());
+    let departed = attest(&change, &pairs[3]);
+    let refusal = check_attestation(&record, id, &departed, &after)
+        .expect_err("a departed member cannot attest")
+        .to_string();
+    assert!(
+        refusal.contains("not in the current committee"),
+        "{refusal}"
+    );
+    record_attestation(&mut record, departed);
+    for pair in [&pairs[0], &pairs[1], &pairs[2]] {
+        record_attestation(&mut record, attest(&change, pair));
+    }
+    assert!(
+        !ready(&record, id, 200, 10_000, &after),
+        "a recorded non-member signature does not stand in for a member"
+    );
+}
+
+#[test]
+fn attestation_for_another_change_set_is_refused() {
+    let committee = keys(&validators().iter().collect::<Vec<_>>());
+    let change = add_instruction(200);
+    let other = add_instruction(201);
+    let id = change.id().unwrap();
+    let record = record(change);
+    let foreign = attest(&other, &validators()[0]);
+    let refusal = check_attestation(&record, id, &foreign, &committee)
+        .expect_err("names another change set")
+        .to_string();
+    assert!(refusal.contains("another change set"), "{refusal}");
+    let mut expired = attest(&record.change_set, &validators()[0]).attestation;
+    expired.valid_until = 200;
+    let expired = expired.sign(validators()[0].private_key()).unwrap();
+    assert!(
+        check_attestation(&record, id, &expired, &committee).is_err(),
+        "it must count at the effective height"
     );
 }
 
@@ -411,17 +502,10 @@ fn restricting_takes_the_disable_notice() {
     };
 }
 
-fn validators() -> Vec<KeyPair> {
-    (1..=4)
-        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
-        .collect()
-}
-
-/// A State whose committee is `validators` and whose World records `change` as scheduled,
-/// attested by the first `attesting` validators.
+/// Schedule `change` with evidence from the first `attesting` signers.
 fn scheduled_state(
     change: &ChangeSetV1,
-    validators: &[KeyPair],
+    signers: &[KeyPair],
     attesting: usize,
 ) -> crate::state::State {
     let state = crate::state::State::new_for_testing(
@@ -429,26 +513,12 @@ fn scheduled_state(
         crate::kura::Kura::blank_kura_for_testing(),
         crate::query::store::LiveQueryStore::start_test(),
     );
-    let committee: Vec<PublicKey> = validators
-        .iter()
-        .map(|pair| pair.public_key().clone())
-        .collect();
-    {
-        let mut topology = state.commit_topology.block();
-        topology.clear();
-        topology.extend(
-            committee
-                .iter()
-                .cloned()
-                .map(iroha_model_base::peer::PeerId::new),
-        );
-        topology.commit();
-    }
+    test_support::install_support_committee(&state, change.effective_height);
     let mut scheduled = record(change.clone());
     scheduled.proposed_ms = 0;
     scheduled.approved_ms = 0;
-    for pair in &validators[..attesting] {
-        record_attestation(&mut scheduled, attest(change, &committee, pair));
+    for pair in &signers[..attesting] {
+        record_attestation(&mut scheduled, attest(change, pair));
     }
     let mut change_sets = state.world.runtime_change_sets.block();
     change_sets.insert(change.id().unwrap(), scheduled);
@@ -554,6 +624,35 @@ fn block_start_lapses_a_change_set_without_every_validator() {
 }
 
 #[test]
+fn lapse_reason_names_each_missing_member() {
+    let pairs: Vec<KeyPair> = (1..=6)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+        .collect();
+    let change = test_support::deprecate_baseline_bundle(network(), 150);
+    let id = change.id().unwrap();
+    let state = scheduled_state(&change, &pairs[..4], 4);
+    let committee = keys(&[&pairs[0], &pairs[1], &pairs[4], &pairs[5]]);
+    let mut block = state.try_block(header_at(149)).expect("block start");
+    let tx = block.transaction();
+    let reason = lapse_reason(&tx.world, id, 150, 10_000, &committee).expect("unsupported");
+    for missing in [&pairs[4], &pairs[5]] {
+        assert!(
+            reason.contains(&missing.public_key().to_string()),
+            "{reason} names {}",
+            missing.public_key()
+        );
+    }
+    for retained in [&pairs[0], &pairs[1]] {
+        assert!(
+            !reason.contains(&retained.public_key().to_string()),
+            "continuing members keep their support: {reason}"
+        );
+    }
+    let full = keys(&[&pairs[0], &pairs[1], &pairs[2], &pairs[3]]);
+    assert_eq!(lapse_reason(&tx.world, id, 150, 10_000, &full), None);
+}
+
+#[test]
 fn block_start_lapses_attested_but_unimplemented_storage_effects() {
     for change in [
         test_support::retire_baseline_storage(network(), 150),
@@ -584,13 +683,12 @@ fn block_start_lapses_attested_but_unimplemented_storage_effects() {
     }
 }
 
-#[test]
-fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles() {
+fn install_tight_output_policy(state: &crate::state::State) {
     use iroha_data_model::{
         block::output_budget::{ExecutionOutputPhase as Phase, ExecutionOutputTerminalCeilings},
         parameter::{ExecutionOutputPolicyV1, Parameter, system::BlockParameter},
     };
-    let catalog = release_catalog().unwrap();
+
     let old = ExecutionOutputTerminalCeilings::derive().unwrap();
     let mut policy = ExecutionOutputPolicyV1::bootstrap();
     policy.max_pipeline_triggers = 0;
@@ -601,6 +699,72 @@ fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles
         .for_phase(Phase::Network)
         .max(old.for_phase(Phase::Time));
     policy.validate().unwrap();
+    let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        Parameter::Block(BlockParameter::ExecutionOutput(policy)),
+        state.world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+}
+
+#[test]
+fn c10_capacity_support_stops_without_publishing_a_tight_successor() {
+    let catalog = release_catalog().unwrap();
+    let change = catalog
+        .activation(
+            crate::runtime::catalog::additions::IVM_C10.module,
+            &catalog.baseline,
+            &PublishedDefinitions(&published().view()),
+            network(),
+            150,
+            [0xc1; 32],
+        )
+        .unwrap();
+    let state = scheduled_state(&change, &validators(), 4);
+    install_tight_output_policy(&state);
+
+    drop(state.try_block(header_at(149)).expect("ordinary ABI fits"));
+    let error = state
+        .try_block(header_at(150))
+        .err()
+        .expect("C10 does not fit");
+    assert!(
+        matches!(
+            error,
+            crate::state::StateBlockStartError::Storage(
+                crate::state::StateStorageAdmissionError::UnsupportedRuntime { height: 150, ref reason }
+            ) if reason == &format!("selection {}: execution output envelope has invalid terminal ceilings", change.successor)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        *state.world.runtime_selection.view().get(),
+        catalog.baseline
+    );
+    assert_eq!(
+        state
+            .world
+            .runtime_change_sets
+            .view()
+            .get(&change.id().unwrap())
+            .unwrap()
+            .status,
+        ChangeSetStatusV1::Scheduled
+    );
+    let definitions = state.world.runtime_definitions.view();
+    assert!(
+        change
+            .publish
+            .iter()
+            .all(|descriptor| { definitions.get(&descriptor.id().unwrap()).is_none() })
+    );
+}
+
+#[test]
+fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles() {
+    let catalog = release_catalog().unwrap();
     for ironwood_first in [false, true] {
         let mut published: BTreeMap<_, _> = catalog
             .baseline_definitions
@@ -636,16 +800,8 @@ fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles
             let mut selection = state.world.runtime_selection.block();
             *selection.get_mut() = previous.clone();
             selection.commit();
-            let mut parameters =
-                crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
-            crate::state::set_parameter_cell_for_testing(
-                &mut parameters,
-                Parameter::Block(BlockParameter::ExecutionOutput(policy)),
-                state.world.sccp_committee_generations.allocation_budget(),
-            )
-            .unwrap();
-            parameters.commit();
         }
+        install_tight_output_policy(&state);
         // Existing output semantics must remain executable before the effective height.
         drop(
             state
@@ -660,7 +816,7 @@ fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles
             matches!(error,
             crate::state::StateBlockStartError::Storage(
                 crate::state::StateStorageAdmissionError::UnsupportedRuntime { height: 150, ref reason }
-            ) if reason == "execution output envelope has invalid terminal ceilings"),
+            ) if reason == &format!("selection {}: execution output envelope has invalid terminal ceilings", change.successor)),
             "{error:?}"
         );
         assert_eq!(*state.world.runtime_selection.view().get(), previous);
@@ -776,6 +932,97 @@ fn block_start_stops_a_release_that_cannot_install_the_successor_storage() {
             "{error:?}"
         );
         assert_eq!(*state.world.runtime_selection.view().get(), baseline());
+    }
+}
+
+#[test]
+fn live_sccp_distinguishes_a_missing_release_from_a_blocked_settlement() {
+    use crate::smartcontracts::isi::sccp::test_support::{
+        ONE_XOR, authority, funded_route_state, install_value_route,
+    };
+    use iroha_data_model::{
+        bridge::SccpNetworkV1,
+        isi::{sccp::SettleSccpV1, wire_id_of},
+        sccp::registry::SccpRouteActivationV1,
+    };
+
+    let keys = validators();
+    let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
+    for missing in [true, false] {
+        let state = funded_route_state(&authority(1), ONE_XOR);
+        let mut block = state.block(header_at(149));
+        let mut tx = block.transaction();
+        install_value_route(
+            &mut tx,
+            SccpNetworkV1::EthereumMainnet,
+            1,
+            SccpRouteActivationV1::InboundOnly,
+            ONE_XOR,
+        );
+        // Apply each single baseline edit over the selected accounting family.
+        // Its settlement binding retains the baseline interface.
+        let mut change = if missing {
+            test_support::install_storage(network(), 150, false)
+        } else {
+            test_support::restrict_baseline_interface(
+                network(),
+                150,
+                wire_id_of::<SettleSccpV1>().unwrap(),
+                RestrictionKindV1::Disabled,
+            )
+        };
+        let current = tx.world.runtime_selection.get().clone();
+        let mut next = current.clone();
+        match change.transitions[0] {
+            SelectionTransitionV1::InstallStorage(storage) => {
+                next.installed_storage.push(storage);
+                next.installed_storage.sort_unstable();
+            }
+            SelectionTransitionV1::Restrict {
+                definition,
+                restriction,
+            } => {
+                next.restrictions.push(RestrictionEntryV1 {
+                    definition,
+                    restriction: restriction.at(150),
+                });
+                next.restrictions.sort_unstable();
+            }
+            _ => unreachable!(),
+        }
+        change.predecessor = current.id().unwrap();
+        change.successor = next.id().unwrap();
+        let id = change.id().unwrap();
+        let mut scheduled = record(change.clone());
+        for key in &keys {
+            record_attestation(&mut scheduled, attest(&change, key));
+        }
+        tx.world.runtime_change_sets.insert(id, scheduled);
+
+        let reason = lapse_reason(&tx.world, id, 150, 10_000, &committee);
+        let result = activate_due(&mut tx.world, 150, 10_000, &committee);
+        if missing {
+            assert_eq!(reason, None);
+            let crate::state::StateStorageAdmissionError::UnsupportedRuntime {
+                height: 150,
+                reason,
+            } = result.unwrap_err()
+            else {
+                panic!("an unrelated future table requires a supporting release");
+            };
+            assert!(reason.contains(&change.successor.to_string()), "{reason}");
+        } else {
+            assert_eq!(
+                reason.as_deref(),
+                Some("change set would strand SCCP accounting")
+            );
+            result.unwrap();
+            assert_eq!(
+                tx.world.runtime_change_sets.get(&id).unwrap().status,
+                ChangeSetStatusV1::Lapsed(150)
+            );
+            assert_eq!(*tx.world.runtime_selection.get(), current);
+        }
     }
 }
 
@@ -1028,6 +1275,287 @@ fn ironwood_future_codec_without_a_cutover_refuses_admission_and_lapses() {
 }
 
 #[test]
+fn first_parliament_installation_checks_default_capacity_at_the_attested_cut() {
+    use crate::runtime::catalog::additions::PARLIAMENT_ANONYMOUS;
+    use iroha_data_model::parameter::{BlockParameter, Parameter, ParliamentBallotParametersV1};
+
+    let change = crate::runtime::draft_addition(
+        &crate::state::World::default().view(),
+        network(),
+        PARLIAMENT_ANONYMOUS.module,
+        150,
+        [0x71; 32],
+    )
+    .unwrap();
+    let id = change.id().unwrap();
+    let keys = validators();
+    let committee: Vec<_> = keys.iter().map(|key| key.public_key().clone()).collect();
+    for slots in [1_u64, 2] {
+        let state = scheduled_state(&change, &keys, keys.len());
+        {
+            // Before installation a root may reduce its input limit during notice.
+            let mut world = state.world.block();
+            world
+                .set_parameter_for_testing(Parameter::Block(BlockParameter::MaxTransactions(
+                    slots.try_into().unwrap(),
+                )))
+                .unwrap();
+            assert!(
+                !world
+                    .parameters
+                    .get()
+                    .custom()
+                    .contains_key(ParliamentBallotParametersV1::parameter_id())
+            );
+            world.commit();
+        }
+        {
+            let mut world = state.world.block();
+            let tx = world.transaction_without_telemetry(
+                iroha_config::parameters::actual::LaneConfig::default(),
+                0,
+            );
+            let reason = lapse_reason(&tx, id, 150, 10_000, &committee);
+            if slots == 1 {
+                assert!(reason.unwrap().contains("effective input cap"));
+            } else {
+                assert_eq!(reason, None);
+            }
+        }
+        let block = state.try_block(header_at(150)).expect("activation cut");
+        let installed = slots == 2;
+        assert_eq!(
+            block.world.runtime_change_sets.get(&id).unwrap().status,
+            if installed {
+                ChangeSetStatusV1::Activated(150)
+            } else {
+                ChangeSetStatusV1::Lapsed(150)
+            }
+        );
+        assert_eq!(
+            block.world.runtime_selection.get().id().unwrap(),
+            if installed {
+                change.successor
+            } else {
+                change.predecessor
+            }
+        );
+        for descriptor in &change.publish {
+            assert_eq!(
+                block
+                    .world
+                    .runtime_definitions
+                    .get(&descriptor.id().unwrap())
+                    .is_some(),
+                installed
+            );
+        }
+    }
+}
+
+#[test]
+fn first_parliament_installation_retries_a_local_policy_decode_refusal() {
+    use crate::{
+        governance::parliament_anonymous::ballot_capacity::installation_lapse,
+        runtime::catalog::additions::PARLIAMENT_ANONYMOUS,
+        state::{StateStorageAdmissionError, World},
+    };
+    use iroha_data_model::parameter::{Parameter, ParliamentBallotParametersV1};
+
+    let mut world = World::default();
+    let current = baseline();
+    let change = crate::runtime::draft_addition(
+        &world.view(),
+        network(),
+        PARLIAMENT_ANONYMOUS.module,
+        150,
+        [0x72; 32],
+    )
+    .unwrap();
+    let definitions = published();
+    let successor = change
+        .apply(&current, &PublishedDefinitions(&definitions.view()))
+        .unwrap()
+        .selection;
+    world
+        .set_parameter_for_testing(Parameter::Custom(
+            ParliamentBallotParametersV1::default()
+                .to_custom_parameter()
+                .unwrap(),
+        ))
+        .unwrap();
+    let view = world.view();
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    norito::with_decode_limits_scope(limits, || {
+        assert_eq!(
+            installation_lapse(&view, &current, &current, 150).unwrap(),
+            None
+        );
+        assert_eq!(
+            installation_lapse(&view, &successor, &successor, 150).unwrap(),
+            None
+        );
+        assert!(matches!(
+            installation_lapse(&view, &current, &successor, 150),
+            Err(StateStorageAdmissionError::RuntimeSupportDecode(_))
+        ));
+    });
+    assert_eq!(
+        installation_lapse(&view, &current, &successor, 150).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn private_settlement_padding_rechecks_policy_inventory_at_the_attested_cut() {
+    use crate::runtime::catalog::additions::PRIVATE_SETTLEMENT_PADDING;
+    let change = crate::runtime::draft_addition(
+        &crate::state::World::default().view(),
+        network(),
+        PRIVATE_SETTLEMENT_PADDING.module,
+        150,
+        [0x39; 32],
+    )
+    .unwrap();
+    let id = change.id().unwrap();
+    let keys = validators();
+    let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
+    for retained in [false, true] {
+        let state = scheduled_state(&change, &keys, keys.len());
+        if retained {
+            // Simulate an intervening pool activation during the notice interval.
+            let prior = crate::private_settlement::global_state::tests::finalized_world_fixture();
+            let mut policies = state.world.private_settlement_governance.block();
+            for (key, value) in prior.private_settlement_governance.view().iter() {
+                policies.insert(*key, value.clone());
+            }
+            policies.commit();
+        }
+        {
+            let mut world = state.world.block();
+            let tx = world.transaction_without_telemetry(
+                iroha_config::parameters::actual::LaneConfig::default(),
+                0,
+            );
+            let reason = lapse_reason(&tx, id, 150, 10_000, &committee);
+            assert_eq!(reason.is_some(), retained, "{reason:?}");
+        }
+        let block = state.try_block(header_at(150)).expect("activation cut");
+        assert_eq!(
+            block.world.runtime_change_sets.get(&id).unwrap().status,
+            if retained {
+                ChangeSetStatusV1::Lapsed(150)
+            } else {
+                ChangeSetStatusV1::Activated(150)
+            }
+        );
+        assert_eq!(
+            block.world.runtime_selection.get().id().unwrap(),
+            if retained {
+                change.predecessor
+            } else {
+                change.successor
+            }
+        );
+        for descriptor in &change.publish {
+            assert_eq!(
+                block
+                    .world
+                    .runtime_definitions
+                    .get(&descriptor.id().unwrap())
+                    .is_some(),
+                !retained
+            );
+        }
+    }
+}
+
+/// Guards the ordinary redemption check in both `activate_due` and `lapse_reason`. A drained
+/// index holds no live liability, so no other check stops a change set that binds the wallet
+/// ledger back to its unindexed baseline implementation over the retained redemption history.
+#[test]
+fn drained_redemption_history_lapses_a_return_to_the_unindexed_ledger() {
+    use crate::kagemusha_wallet_v1::with_funded_redemption;
+    use iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1;
+
+    // The fixture selects the redemption index, funds one Load and pays its exact Unload.
+    with_funded_redemption(
+        3,
+        |_| (),
+        |state, ()| {
+            let is_ledger =
+                |binding: &BindingV1| binding.wire_id == KagemushaWalletLedgerV1::WIRE_ID;
+            let original = baseline().bindings.into_iter().find(is_ledger).unwrap();
+            let current = state.world.runtime_selection.view().get().clone();
+            let mut next = current.clone();
+            let binding = next.bindings.iter_mut().find(|b| is_ledger(b)).unwrap();
+            assert_ne!(*binding, original, "the fixture selects the index");
+            *binding = original.clone();
+            let change = ChangeSetV1 {
+                network: state.network_id,
+                root: RootScopeV1::Universal,
+                predecessor: current.id().unwrap(),
+                successor: next.id().unwrap(),
+                effective_height: 150,
+                publish: Vec::new(),
+                transitions: vec![SelectionTransitionV1::Bind(original)],
+                qualification: [0x5e; 32],
+            };
+            // The change set is well formed. Only the committed ledger rows can lapse it.
+            let id = admit(
+                &change,
+                &state.network_id,
+                5,
+                notice(),
+                &current,
+                &BTreeMap::new(),
+                &PublishedDefinitions(&state.world.runtime_definitions.view()),
+            )
+            .unwrap();
+            let keys = validators();
+            let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
+            let mut scheduled = record(change.clone());
+            for key in &keys {
+                record_attestation(&mut scheduled, attest(&change, key));
+            }
+            for history in [true, false] {
+                let mut world = state.world.block();
+                let mut tx = world.transaction_without_telemetry(
+                    iroha_config::parameters::actual::LaneConfig::default(),
+                    0,
+                );
+                tx.runtime_change_sets.insert(id, scheduled.clone());
+                if !history {
+                    // The same root before its first Load: it selected the index and issued nothing.
+                    let rows: Vec<_> = tx
+                        .kagemusha_wallet_ledger
+                        .iter()
+                        .map(|(key, _)| *key)
+                        .collect();
+                    assert!(!rows.is_empty());
+                    for key in rows {
+                        tx.kagemusha_wallet_ledger.remove(key);
+                    }
+                }
+                let reason = lapse_reason(&tx, id, 150, 10_000, &committee);
+                assert_eq!(
+                    reason.as_deref(),
+                    history.then_some("permanent replay key conflicts")
+                );
+                activate_due(&mut tx, 150, 10_000, &committee).unwrap();
+                let (status, selected) = if history {
+                    (ChangeSetStatusV1::Lapsed(150), &current)
+                } else {
+                    (ChangeSetStatusV1::Activated(150), &next)
+                };
+                assert_eq!(tx.runtime_change_sets.get(&id).unwrap().status, status);
+                assert_eq!(tx.runtime_selection.get(), selected);
+            }
+        },
+    );
+}
+
+#[test]
 fn sorafs_authority_activation_checks_inventory_before_publishing_any_definition() {
     use iroha_data_model::{Identifiable, Registrable, permission::Permissions, role::Role};
     use iroha_executor_data_model::permission::sorafs::CanSetSorafsReservePolicy;
@@ -1145,7 +1673,9 @@ fn borrowed_ordered_timeline_matches_existing_successor_and_refuses_noncanonical
     let id = follow.id().unwrap();
     let borrowed: Vec<_> = scheduled.iter().collect();
     assert_eq!(
-        successor_from_ordered_records(&follow, id, &current, &borrowed, &lookup).unwrap(),
+        successor_from_ordered_records(&follow, id, &current, &borrowed, &lookup)
+            .unwrap()
+            .selection,
         successor(&follow, id, &current, &scheduled, &lookup).unwrap(),
     );
     let mut duplicate = borrowed.clone();

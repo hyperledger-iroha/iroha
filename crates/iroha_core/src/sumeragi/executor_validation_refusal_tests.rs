@@ -929,7 +929,7 @@ fn validated_witness_guard_failure_requires_recovery_without_reexecuting_origina
                     Some("completed execution retains immutable original State")
                 );
                 assert_eq!(overlay.committed_fragment_count(), original_fragments);
-                assert!(overlay.verify_execution_output_seal(valid.as_ref()).is_ok());
+                assert!(overlay.verified_execution_output(valid.as_ref()).is_ok());
             }
             let outcome = worker.retain_validated_execution(
                 &block,
@@ -1154,6 +1154,10 @@ fn prepared_certificate_uses_bounded_signed_root_without_rewalking_execution_his
 #[test]
 fn successor_context_uses_original_parent_and_bounded_signed_root_without_history_rewalk() {
     use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+    // Pin before constructing State. The process-wide collector refunds generations the
+    // fixture retired to this same pool from any test thread, and the view held below
+    // cannot retain the ones retired before it.
+    let _state_retirement = crossbeam_epoch::pin();
     publication_tests::with_worker_from(
         || {
             let mut chain =
@@ -1193,6 +1197,7 @@ fn successor_context_uses_original_parent_and_bounded_signed_root_without_histor
             );
             let budget = chain.state().ivm_execution_budget();
             let reserved = budget.reserved_bytes();
+            crate::unit_test_support::exercise_fixture_reclamation();
             let inputs_allocation = original_reader_decode_allocation(|| {
                 let original_parent =
                     crate::sumeragi::certified_chain::committed_block(&view, chain.height())

@@ -15,6 +15,7 @@ on:
       - "crates/iroha_data_model_derive/**"
       - "crates/norito/**"
       - "crates/norito_derive/**"
+      - "crates/norito_derive_syntax/**"
       - "crates/kotodama_lang/Cargo.toml"
       - "crates/kotodama_lang/src/**"
       - "crates/kotodama_surface/Cargo.toml"
@@ -114,6 +115,28 @@ jobs:
         run: npm ci --ignore-scripts --prefix javascript/iroha_js
       - name: Enforce platform-selected provenance tests with zero skips
         run: npm run test:native-provenance --prefix javascript/iroha_js
+      - name: Verify Windows publication, packed exports and clean npm installation
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: javascript/iroha_js
+        run: |
+          set -euo pipefail
+          node scripts/build-dist.mjs
+          # One file for each call: Node exits 0 when only some of several files exist.
+          for test_file in \
+            test/buildDistConcurrency.test.js test/copyNative.test.js \
+            test/scripts/npm-command.test.js test/scripts/record-release-provenance.test.js
+          do
+            node --test --test-name-pattern='staged file sync|native publication replaces|Windows npm tasks|host npm|recordReleaseProvenance|same-source publication|every publication failpoint|failed first publication' "$test_file"
+          done
+          for test_file in test/packageSurface.test.js \
+            test/canonicalRequest.browser.package.test.js test/classedRace.browser.package.test.js \
+            test/gameProofWorker.browser.package.test.js test/ivmArtifact.package.test.js \
+            test/privacyX509.package.test.js test/transactionCodec.package.test.js test/packageTypes.test.js
+          do
+            node --test "$test_file"
+          done
+          node scripts/package-install-smoke.mjs
 
   representative-regression:
     # Criterion samples are host-local. Build and time the original baseline

@@ -21,6 +21,19 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use url::Url;
+pub(super) fn write_private_signing_fixture(path: &std::path::Path, bytes: &[u8]) {
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        let mut file =
+            iroha_fs::RetainedFile::create_new_private(path).expect("owner-private test key");
+        file.file_mut().write_all(bytes).expect("write test key");
+        file.seal().expect("seal test key");
+    }
+    #[cfg(not(windows))]
+    crate::commands::sorafs::toolkit::bootstrap::write_new(path, bytes)
+        .expect("private test key file");
+}
 fn fixture_key_pair(seed: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
         .expect("fixture seed must derive a valid keypair")
@@ -767,6 +780,183 @@ fn configuration_json_reports_selected_http_transport_policy() {
     }
 }
 #[test]
+fn incentives_signing_requires_real_client_configuration() {
+    let mut status = vec![
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "service",
+        "submission-status",
+        "--state",
+        "ledger.json",
+    ];
+    assert!(
+        Args::try_parse_from(&status)
+            .unwrap()
+            .command
+            .allows_fallback_config()
+    );
+    status.push("--submit-transfer");
+    assert!(Args::try_parse_from(status).is_err());
+    let digest = "11".repeat(32);
+    let proposal = Args::try_parse_from([
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "budget-digest",
+        "--config",
+        "candidate.json",
+    ])
+    .unwrap();
+    assert!(proposal.command.allows_fallback_config());
+    let finalize = Args::try_parse_from([
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "finalize",
+        "--approved-budget",
+        digest.as_str(),
+        "--config",
+        "rewards.json",
+        "--evidence",
+        "evidence.json",
+        "--out-dir",
+        "epochs",
+    ])
+    .unwrap();
+    assert!(!finalize.command.allows_fallback_config());
+    let mut command = vec![
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "service",
+        "record",
+        "--approved-budget",
+        digest.as_str(),
+        "--state",
+        "ledger.json",
+        "--metrics",
+        "report.to",
+        "--bond",
+        "bond.to",
+        "--beneficiary",
+        "relay",
+        "--instruction",
+        "reward.to",
+    ];
+    let mut missing_pin = command.clone();
+    missing_pin.drain(6..8);
+    assert!(Args::try_parse_from(missing_pin).is_err());
+    assert!(
+        Args::try_parse_from(&command)
+            .unwrap()
+            .command
+            .allows_fallback_config()
+    );
+    command.push("--submit-transfer");
+    assert!(Args::try_parse_from(&command).is_err());
+    let mut exported = command.clone();
+    command.extend([
+        "--trusted-checkpoint",
+        "current.nrt",
+        "--checkpoint-blake3",
+        digest.as_str(),
+        "--world-snapshot",
+        "world.nrt",
+        "--finality-peer",
+        "validator=https://validator.example/",
+    ]);
+    let finality = command[command.len() - 8..].to_vec();
+    assert!(
+        !Args::try_parse_from(command)
+            .unwrap()
+            .command
+            .allows_fallback_config()
+    );
+    // A transfer is submitted or exported, never both.
+    exported.extend(finality);
+    assert!(Args::try_parse_from(&exported).is_ok());
+    exported.extend(["--transfer-out", "transfer.to"]);
+    assert!(Args::try_parse_from(exported).is_err());
+    let service = |arguments: &[&str]| {
+        Args::try_parse_from(
+            ["iroha", "app", "sorafs", "incentives", "service"]
+                .iter()
+                .chain(arguments),
+        )
+        .unwrap()
+        .command
+        .allows_fallback_config()
+    };
+    let pin = digest.as_str();
+    assert!(service(&[
+        "halt",
+        "--state",
+        "ledger.json",
+        "--reason",
+        "stop"
+    ]));
+    assert!(service(&[
+        "resume",
+        "--state",
+        "ledger.json",
+        "--approved-budget",
+        pin
+    ]));
+    // Signing and finality checks need the operator's own network and key.
+    assert!(!service(&[
+        "sign-report",
+        "--report",
+        "r.json",
+        "--signature-out",
+        "r.sig"
+    ]));
+    let owed = ["owed-transfers", "--approved-budget", pin];
+    for command in [&["reconcile"][..], &["resolve-submissions"], &owed] {
+        let verified = [
+            "--state",
+            "ledger.json",
+            "--trusted-checkpoint",
+            "checkpoint.nrt",
+            "--checkpoint-blake3",
+            pin,
+            "--finality-peer",
+            "validator=https://validator.example/",
+            "--through-height",
+            "9",
+        ];
+        assert!(!service(&[command, &verified].concat()));
+    }
+}
+#[test]
+fn incentives_daemon_requires_a_transfer_directory() {
+    let digest = "11".repeat(32);
+    let mut command = vec![
+        "iroha",
+        "app",
+        "sorafs",
+        "incentives",
+        "service",
+        "daemon",
+        "--approved-budget",
+        digest.as_str(),
+        "--state",
+        "ledger.json",
+        "--config",
+        "daemon.json",
+        "--metrics-dir",
+        "epochs",
+    ];
+    let error = Args::try_parse_from(&command).unwrap_err();
+    assert!(error.to_string().contains("--transfer-out-dir"), "{error}");
+    command.extend(["--transfer-out-dir", "transfers"]);
+    assert!(Args::try_parse_from(command).is_ok());
+}
+#[test]
 fn fallback_config_is_limited_to_local_commands() {
     let args = Args::try_parse_from([
         "iroha",
@@ -865,6 +1055,20 @@ fn fallback_config_is_limited_to_local_commands() {
         "iroha",
         "app",
         "taikai",
+        "open-stream",
+        "--event-id",
+        "demo-event",
+        "--stream-id",
+        "stream-1",
+    ])
+    .expect("parse paid stream opening");
+    assert!(!args.command.allows_fallback_config());
+    // DA publication must name the opening transaction and trusted Torii receipt key.
+    let operator_public_key = KeyPair::random().public_key().to_string();
+    let args = Args::try_parse_from([
+        "iroha",
+        "app",
+        "taikai",
         "ingest",
         "watch",
         "--source-dir",
@@ -876,6 +1080,10 @@ fn fallback_config_is_limited_to_local_commands() {
         "--rendition-id",
         "1080p-main",
         "--publish-da",
+        "--stream-transaction-hash",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "--operator-public-key",
+        operator_public_key.as_str(),
     ])
     .expect("parse publishing taikai watcher");
     assert!(!args.command.allows_fallback_config());
@@ -1502,6 +1710,8 @@ fn taira_write_canary_cli_parses_defaults_and_overrides() {
         "asset",
         "--faucet-authority",
         "authority",
+        "--faucet-authority-public-key",
+        "authority-key",
         "--faucet-amount",
         "25000",
         "--onboarding-token-file",
@@ -1528,6 +1738,10 @@ fn taira_write_canary_cli_parses_defaults_and_overrides() {
     };
     assert_eq!(cmd.public_root, "https://taira.sora.org");
     assert_eq!(cmd.faucet_authority.as_deref(), Some("authority"));
+    assert_eq!(
+        cmd.faucet_authority_public_key.as_deref(),
+        Some("authority-key")
+    );
     assert_eq!(cmd.faucet_asset_id.as_deref(), Some("asset"));
     assert_eq!(cmd.faucet_amount.as_deref(), Some("25000"));
     assert_eq!(
@@ -1603,6 +1817,101 @@ fn taira_inrou_workspace_cli_requires_explicit_assets_and_output() {
     ])
     .expect_err("Taira Inrou workspace must require an explicit initrd");
     assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+}
+#[cfg(unix)]
+#[test]
+fn taira_inrou_guest_qualification_needs_a_checkout_and_no_client_options() {
+    let command = ["iroha", "taira", "inrou-guest-qualification"];
+    let error = Args::try_parse_from(command.into_iter().chain(["--evidence", "e.json"]))
+        .expect_err("the checkout is never guessed");
+    assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+
+    let harness = ["--source-root", "/src/iroha", "--evidence", "e.json"];
+    let args = Args::try_parse_from(command.into_iter().chain(harness)).expect("parse");
+    assert!(matches!(
+        args.command,
+        Command::Taira(crate::taira::Command::InrouGuestQualification(_))
+    ));
+    reject_irrelevant_local_tool_globals(&args, "taira inrou-guest-qualification")
+        .expect("no client option was given");
+    let args = Args::try_parse_from(
+        ["iroha", "--config", "client.toml"]
+            .into_iter()
+            .chain(command.into_iter().skip(1))
+            .chain(harness),
+    )
+    .expect("parse");
+    let error = reject_irrelevant_local_tool_globals(&args, "taira inrou-guest-qualification")
+        .expect_err("a client configuration has no use here");
+    assert!(format!("{error:?}").contains("credential-free local tooling"));
+}
+#[cfg(unix)]
+#[test]
+fn taira_inrou_workspace_runs_offline_in_empty_cwd() {
+    const CHILD: &str = "IROHA_TEST_INROU_WORKSPACE_ROOT";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        assert!(fs::read_dir(".").unwrap().next().is_none());
+        let args: [std::ffi::OsString; 12] = [
+            "iroha".into(),
+            "taira".into(),
+            "inrou-workspace".into(),
+            "--kernel".into(),
+            root.join("kernel").into_os_string(),
+            "--rootfs".into(),
+            root.join("rootfs").into_os_string(),
+            "--initrd".into(),
+            root.join("initrd").into_os_string(),
+            "--output-dir".into(),
+            root.join("workspace").into_os_string(),
+            "--json".into(),
+        ];
+        for option in ["--config", "--operator-private-key-file", "--metadata"] {
+            let mut invalid = args.to_vec();
+            invalid.splice(1..1, [option.into(), "must-not-read".into()]);
+            let error = run(&invalid).expect_err("reject unrelated runtime inputs");
+            assert!(matches!(error.current_context(), MainError::CliArgs(_)));
+        }
+        assert!(!root.join("workspace").exists());
+        assert_eq!(
+            run(&args).expect("create offline workspace without client.toml"),
+            std::process::ExitCode::SUCCESS
+        );
+        return;
+    }
+
+    // Isolate the working directory and environment from concurrent CLI tests.
+    let temporary = tempfile::tempdir().expect("workspace fixture");
+    let root = temporary.path().canonicalize().unwrap();
+    let empty = root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    for asset in ["kernel", "rootfs", "initrd"] {
+        fs::write(root.join(asset), format!("x86_64-{asset}")).unwrap();
+    }
+    let test = concat!(
+        module_path!(),
+        "::taira_inrou_workspace_runs_offline_in_empty_cwd"
+    );
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+        .current_dir(&empty)
+        .env_clear()
+        .env(CHILD, &root)
+        .output()
+        .expect("run isolated workspace command");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("\"taira_inrou_workspace\""),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(fs::read_dir(empty).unwrap().next().is_none());
+    let output = root.join("workspace");
+    assert!(output.join("bundle.tgz").is_file());
+    assert_eq!(
+        fs::read(output.join("inrou/x86_64/vmlinux")).unwrap(),
+        b"x86_64-kernel"
+    );
 }
 #[test]
 fn taira_inrou_stage_cli_requires_mode_and_parses_explicit_upgrade() {
@@ -1864,16 +2173,23 @@ fn soracloud_offline_app_commands_allow_fallback_config() {
     ])
     .expect("app simulate should parse");
     assert!(simulate.command.allows_fallback_config());
-    let release = Args::try_parse_from([
-        "iroha",
-        "soracloud",
-        "app",
-        "release",
-        "--sorafs-retention-epoch",
-        "2000000000",
-    ])
-    .expect("app release should parse");
-    assert!(!release.command.allows_fallback_config());
+    for name in ["release", "upgrade"] {
+        let mut args = vec![
+            "iroha",
+            "soracloud",
+            "app",
+            name,
+            "--manifest",
+            "app_manifest.json",
+            "--sorafs-retention-epoch",
+            "2000000000",
+        ];
+        let submit = Args::try_parse_from(&args).expect("app mutation should parse");
+        assert!(!submit.command.allows_fallback_config());
+        args.push("--dry-run");
+        let preview = Args::try_parse_from(&args).expect("app dry run should parse");
+        assert!(preview.command.allows_fallback_config());
+    }
 }
 #[test]
 fn soracloud_service_model_hf_and_agent_parsers_are_namespaced() {
@@ -1926,27 +2242,27 @@ fn soracloud_service_model_hf_and_agent_parsers_are_namespaced() {
 }
 #[test]
 fn soracloud_workspace_mutation_requires_explicit_retention_identity() {
-    Args::try_parse_from([
-        "iroha",
-        "soracloud",
-        "service",
-        "deploy-workspace",
-        "--sorafs-retention-epoch",
-        "2000000000",
+    let manifests = [
+        "--container",
+        "container_manifest.json",
+        "--service",
+        "service_manifest.json",
+        "--bundle-file",
+        "service.tgz",
         "--torii-url",
         "http://127.0.0.1:8080",
-    ])
-    .expect("workspace deploy should parse one explicit retention identity");
-    let error = Args::try_parse_from([
-        "iroha",
-        "soracloud",
-        "service",
-        "upgrade-workspace",
-        "--torii-url",
-        "http://127.0.0.1:8080",
-    ])
-    .expect_err("workspace upgrade must not derive a retention identity from wall time");
-    assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    ];
+    for name in ["deploy-workspace", "upgrade-workspace"] {
+        let mut args = vec!["iroha", "soracloud", "service", name];
+        args.extend(manifests);
+        let error = Args::try_parse_from(&args)
+            .expect_err("a workspace mutation must not derive a retention identity from wall time");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--sorafs-retention-epoch"));
+        args.extend(["--sorafs-retention-epoch", "2000000000"]);
+        Args::try_parse_from(&args)
+            .expect("a workspace mutation should parse one explicit retention identity");
+    }
 }
 #[test]
 fn resolve_account_id_with_rejects_public_key_domain() {
@@ -2798,10 +3114,11 @@ fn cli_loader_owns_filesystem_sections_before_sdk_validation() {
         include_str!("../../../defaults/client.toml")
     );
     fs::write(file.path(), source).expect("write composite CLI configuration");
-    let (config, filesystem) = load_cli_client_config(LoadPath::Explicit(file.path().into()))
+    let path = file.into_temp_path();
+    let (config, filesystem) = load_cli_client_config(LoadPath::Explicit(path.to_path_buf()))
         .expect("CLI-owned sections are removed before SDK validation");
     assert_eq!(config.torii_api_url.as_str(), "http://127.0.0.1:8080/");
-    let source_dir = file.path().parent().expect("configuration directory");
+    let source_dir = path.parent().expect("configuration directory");
     assert_eq!(
         filesystem.connect_queue_root,
         source_dir.join("queue-state")
@@ -2954,10 +3271,11 @@ fn ping_submits_single_log_instruction() {
 }
 #[test]
 fn multisig_register_run_defaults_to_domainless_home_domain() {
-    let account = AccountId::new(fixture_key_pair(0xD6).public_key().clone());
-    let mut ctx = CaptureContext::new(account.clone());
+    let key = fixture_key_pair(0xD6).public_key().clone();
+    let account = AccountId::new(key.clone());
+    let mut ctx = CaptureContext::new(account);
     let register = multisig::Register {
-        signatories: vec![account.to_string()],
+        signatories: vec![key],
         weights: vec![1],
         quorum: 1,
         transaction_ttl: std::time::Duration::from_millis(
@@ -2991,10 +3309,7 @@ fn multisig_register_run_defaults_to_domainless_home_domain() {
     );
     assert_eq!(
         register.account,
-        register
-            .spec
-            .account_id()
-            .expect("the specification derives an identity"),
+        register.spec.account_id(),
         "CLI multisig registration should name the identity its specification derives"
     );
 }
@@ -3030,6 +3345,47 @@ fn admission_hint_reports_quota_scope() {
         hint.contains("transaction"),
         "quota scope should be surfaced: {hint}"
     );
+}
+/// Every controller-record refusal (`specs/account_id_commitment.md` sections 7.1 and 7.3)
+/// maps to its own hint.
+#[test]
+fn admission_hint_maps_each_controller_record_refusal() {
+    use iroha::data_model::isi::error::AccountAdmissionError;
+    for (error, expected) in [
+        (
+            AccountAdmissionError::MultisigRegistrationRequired,
+            "submit `multisig register` first",
+        ),
+        (
+            AccountAdmissionError::AccountControllerConflict,
+            "controller record is never replaced",
+        ),
+        (
+            AccountAdmissionError::AccountControllerMismatch,
+            "does not derive this account ID",
+        ),
+        (
+            AccountAdmissionError::AccountControllerRequired,
+            "requires its controller",
+        ),
+        (
+            AccountAdmissionError::InvalidAccountController("threshold above total weight".into()),
+            "invalid: threshold above total weight",
+        ),
+        (
+            AccountAdmissionError::ProtocolAccountRegistration,
+            "created by the protocol",
+        ),
+        (
+            AccountAdmissionError::ProtocolAccountNotCreated,
+            "cannot be created implicitly",
+        ),
+        (AccountAdmissionError::UnassignedCurve(7), "Curve id 7"),
+    ] {
+        let err = eyre::Report::from(error);
+        let hint = account_admission_hint(err.as_ref()).expect("hint should be present");
+        assert!(hint.contains(expected), "unexpected hint: {hint}");
+    }
 }
 #[test]
 fn admission_rejected_message_includes_hint() {
@@ -3321,4 +3677,17 @@ fn version_is_supplied_by_the_executable() {
         .expect_err("version display exits through clap");
     assert_eq!(error.kind(), ErrorKind::DisplayVersion);
     assert_eq!(error.render().to_string(), "iroha executable-version\n");
+}
+
+#[test]
+fn zeroed_stream_buffer_preserves_fixed_chunk_geometry() {
+    let buffer = zeroed_stream_buffer().expect("bounded stream buffer");
+    assert_eq!(buffer.len(), 64 * 1024);
+    assert!(buffer.iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn zeroed_stream_buffer_retains_typed_capacity_refusal() {
+    let error = try_zeroed_buffer(usize::MAX).expect_err("unrepresentable byte capacity");
+    assert!(error.is::<std::collections::TryReserveError>());
 }

@@ -139,7 +139,7 @@ pub struct WalletJobV1<T: Send + 'static> {
 
 impl<T: Send + 'static> WalletJobV1<T> {
     /// Run `work` on a new thread; it receives the job's stop flag.
-    fn spawn(
+    pub(super) fn spawn(
         name: &str,
         work: impl FnOnce(&AtomicBool) -> Result<T, WalletErrorV1> + Send + 'static,
     ) -> Result<Self, WalletErrorV1> {
@@ -293,8 +293,8 @@ mod tests {
         entropy::ScriptedEntropy,
         registration::verify_registration_v1,
         test_support::{
-            AYE_0, FIXTURE_BALLOTS, account, body_context, fixture_bytes, scoped_context,
-            secret_bytes, tape,
+            AYE_0, account, body_context, fixture_bytes, scoped_context, secret_bytes, tape,
+            verified_fixture,
         },
         wallet::{BallotDisclosureV1, DisclosureStatementV1},
     };
@@ -391,7 +391,7 @@ mod tests {
         handle
             .confirm_choice_persisted_v1(&intent.record_bytes().expect("record"))
             .expect("confirmed");
-        let ballot = FIXTURE_BALLOTS[AYE_0];
+        let ballot = verified_fixture(AYE_0);
         let entropy = ScriptedEntropy::new([
             Some(tape(ballot.tape).to_vec()),
             Some(ballot.nonce.to_vec()),

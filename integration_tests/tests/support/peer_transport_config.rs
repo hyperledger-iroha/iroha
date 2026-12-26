@@ -107,6 +107,37 @@ fn replacement_transport_keeps_the_stopped_peers_replay_ledger() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn replacement_transport_advertises_the_signed_genesis_execution_policy() -> Result<()> {
+    use iroha_core::{
+        state::World,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/iroha_config/tests/fixtures");
+    let config = ConfigReader::new()
+        .without_env()
+        .read_toml_with_extends(fixtures.join("minimal_alone_with_genesis.toml"))
+        .expect("read offline node fixture")
+        .read_and_complete::<user::Root>()
+        .expect("complete node fixture")
+        .parse()
+        .expect("validate node fixture");
+    let mut author = TestChainConfig::new(World::new(), 10_000);
+    author.chain_id = config.common.chain.clone();
+    let chain = CertifiedTestChain::start(author).expect("execute the signed genesis");
+    let caps = handshake_capabilities(&config, chain.genesis())?
+        .consensus
+        .expect("replacement transport must advertise consensus");
+    let signed = iroha_genesis::signed_genesis_consensus_metadata(chain.genesis())?;
+    assert_eq!(
+        caps.config.execution_policy_hash, signed.sumeragi_context.execution_policy_hash,
+        "replacement transport must present the original signed execution policy"
+    );
+    Ok(())
+}
+
 /// The handshake capabilities an honest daemon of this network advertises and requires.
 ///
 /// Every value is derived from the signed genesis and the stopped process's own parsed
@@ -154,9 +185,7 @@ pub(super) fn handshake_capabilities(
         proto_version: u32::from(PROTOCOL_VERSION),
         consensus_fingerprint: instance.0,
         config: iroha_p2p::ConsensusConfigCaps {
-            // The daemon advertises its bootstrap value here; the signed execution policy
-            // is bound by the instance and the native configuration fingerprint below.
-            execution_policy_hash: [0; 32],
+            execution_policy_hash: metadata.sumeragi_context.execution_policy_hash,
             nexus_policy_digest,
             native_config_fingerprint: consensus_configuration_fingerprint(genesis)
                 .map_err(|error| eyre!("derive the native configuration fingerprint: {error:?}"))?

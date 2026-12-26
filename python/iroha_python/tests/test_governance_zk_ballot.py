@@ -48,6 +48,7 @@ GOVERNANCE_AUTH = ToriiCanonicalRequestAuth(
     signer=lambda _message: bytes([0x44]) * 64,
     timestamp_ms=4_102_444_801_000,
     nonce="python-governance-ballot-test",
+    public_key=bytes(32),
 )
 CANONICAL_LARGE_FRACTION = "18446744073709551616.25"
 GOVERNANCE_PRIVATE_KEY_ALIASES = (
@@ -116,7 +117,7 @@ def _governance_mutation_payloads() -> tuple[tuple[str, str, dict[str, Any]], ..
             },
         ),
         (
-            "governance_submit_plain_ballot",
+            "draft_governance_plain_ballot",
             "/v1/gov/ballots/plain",
             {
                 "authority": CANONICAL_AUTHORITY,
@@ -129,7 +130,7 @@ def _governance_mutation_payloads() -> tuple[tuple[str, str, dict[str, Any]], ..
             },
         ),
         (
-            "governance_submit_zk_ballot_v1",
+            "draft_governance_zk_ballot_v1",
             "/v1/gov/ballots/zk-v1",
             {
                 "authority": CANONICAL_AUTHORITY,
@@ -140,7 +141,7 @@ def _governance_mutation_payloads() -> tuple[tuple[str, str, dict[str, Any]], ..
             },
         ),
         (
-            "governance_submit_zk_ballot_proof_v1",
+            "draft_governance_zk_ballot_proof_v1",
             "/v1/gov/ballots/zk-v1/ballot-proof",
             {
                 "authority": CANONICAL_AUTHORITY,
@@ -191,9 +192,9 @@ def _governance_client(session: RecordingSession) -> ToriiClient:
 
 _GOVERNANCE_BALLOT_METHODS = frozenset(
     {
-        "governance_submit_plain_ballot",
-        "governance_submit_zk_ballot_v1",
-        "governance_submit_zk_ballot_proof_v1",
+        "draft_governance_plain_ballot",
+        "draft_governance_zk_ballot_v1",
+        "draft_governance_zk_ballot_proof_v1",
     }
 )
 _GOVERNANCE_CANONICAL_AUTH_METHODS = _GOVERNANCE_BALLOT_METHODS | {
@@ -210,8 +211,8 @@ def _invoke_governance(client: ToriiClient, method_name: str, payload: Mapping[s
 
 def test_governance_legacy_zk_ballot_surface_is_absent() -> None:
     assert not hasattr(ToriiClient, "governance_submit_zk_ballot")
-    assert hasattr(ToriiClient, "governance_submit_zk_ballot_v1")
-    assert hasattr(ToriiClient, "governance_submit_zk_ballot_proof_v1")
+    assert hasattr(ToriiClient, "draft_governance_zk_ballot_v1")
+    assert hasattr(ToriiClient, "draft_governance_zk_ballot_proof_v1")
 
 
 def test_proposal_backed_legacy_governance_surfaces_are_absent() -> None:
@@ -273,13 +274,13 @@ def test_governance_ballot_rejects_foreign_network_and_retired_identity_before_d
     payload = _governance_mutation_payloads()[1][2]
 
     with pytest.raises(ValueError, match="local_signing_context"):
-        client.governance_submit_plain_ballot(
+        client.draft_governance_plain_ballot(
             {**payload, "network_id": FOREIGN_GOVERNANCE_NETWORK_ID},
             canonical_auth=GOVERNANCE_AUTH,
         )
     for retired in ("chain_id", "chainId", "genesis_hash", "genesisHash"):
         with pytest.raises(ValueError, match="is retired"):
-            client.governance_submit_plain_ballot(
+            client.draft_governance_plain_ballot(
                 {**payload, retired: "legacy"},
                 canonical_auth=GOVERNANCE_AUTH,
             )
@@ -297,9 +298,10 @@ def test_governance_ballot_binds_canonical_principal_before_dispatch() -> None:
         network_id=GOVERNANCE_NETWORK_ID.literal,
         account_id=other,
         signer=lambda _message: bytes([0x55]) * 64,
+        public_key=bytes(32),
     )
     with pytest.raises(ValueError, match="must equal payload authority"):
-        client.governance_submit_plain_ballot(
+        client.draft_governance_plain_ballot(
             _governance_mutation_payloads()[1][2],
             canonical_auth=mismatched_auth,
         )
@@ -318,7 +320,7 @@ def test_governance_ballot_307_is_one_shot_even_when_post_retries_are_configured
         chain_discriminant=753,
     )
     with pytest.raises(RuntimeError, match="unexpected status 307"):
-        client.governance_submit_plain_ballot(
+        client.draft_governance_plain_ballot(
             _governance_mutation_payloads()[1][2],
             canonical_auth=GOVERNANCE_AUTH,
         )
@@ -469,7 +471,7 @@ def test_governance_ballot_proof_rejects_nested_private_key_aliases_before_dispa
     ballot = {**payload["ballot"], secret_field: "must-not-cross-torii"}
 
     with pytest.raises(ValueError, match="does not accept private-key fields"):
-        client.governance_submit_zk_ballot_proof_v1(
+        client.draft_governance_zk_ballot_proof_v1(
             {**payload, "ballot": ballot},
             canonical_auth=GOVERNANCE_AUTH,
         )
@@ -484,7 +486,7 @@ def test_governance_ballot_proof_rejects_unknown_nested_field_before_dispatch() 
     ballot = {**payload["ballot"], "future_proof_format": None}
 
     with pytest.raises(ValueError, match="unknown field `future_proof_format`"):
-        client.governance_submit_zk_ballot_proof_v1(
+        client.draft_governance_zk_ballot_proof_v1(
             {**payload, "ballot": ballot},
             canonical_auth=GOVERNANCE_AUTH,
         )
@@ -514,7 +516,7 @@ def test_governance_ballot_proof_requires_typed_nonempty_proof_fields(
     payload = _governance_mutation_payloads()[3][2]
 
     with pytest.raises((TypeError, ValueError)):
-        client.governance_submit_zk_ballot_proof_v1(
+        client.draft_governance_zk_ballot_proof_v1(
             {**payload, "ballot": ballot},
             canonical_auth=GOVERNANCE_AUTH,
         )
@@ -528,7 +530,7 @@ def test_governance_ballot_proof_requires_typed_nonempty_proof_fields(
 )
 @pytest.mark.parametrize(
     "method_name",
-    ["governance_submit_zk_ballot_v1", "governance_submit_zk_ballot_proof_v1"],
+    ["draft_governance_zk_ballot_v1", "draft_governance_zk_ballot_proof_v1"],
 )
 def test_governance_zk_v1_requires_exact_backend_tokens_before_dispatch(
     method_name: str,
@@ -536,7 +538,7 @@ def test_governance_zk_v1_requires_exact_backend_tokens_before_dispatch(
 ) -> None:
     session = RecordingSession(StubResponse(payload={"ok": True}))
     client = _governance_client(session)
-    if method_name == "governance_submit_zk_ballot_v1":
+    if method_name == "draft_governance_zk_ballot_v1":
         payload = {**_governance_mutation_payloads()[2][2], "backend": backend}
     else:
         base = _governance_mutation_payloads()[3][2]
@@ -554,10 +556,10 @@ def test_governance_zk_v1_requires_exact_backend_tokens_before_dispatch(
 @pytest.mark.parametrize(
     ("method_name", "payload"),
     [
-        ("governance_submit_zk_ballot_v1", {"envelope_b64": ""}),
-        ("governance_submit_zk_ballot_v1", {"envelope_b64": "%%%"}),
-        ("governance_submit_zk_ballot_v1", {"chain_id": " chain"}),
-        ("governance_submit_zk_ballot_proof_v1", {"election_id": "election 1"}),
+        ("draft_governance_zk_ballot_v1", {"envelope_b64": ""}),
+        ("draft_governance_zk_ballot_v1", {"envelope_b64": "%%%"}),
+        ("draft_governance_zk_ballot_v1", {"chain_id": " chain"}),
+        ("draft_governance_zk_ballot_proof_v1", {"election_id": "election 1"}),
     ],
 )
 def test_governance_zk_routes_validate_context_and_envelope_before_dispatch(
@@ -567,26 +569,13 @@ def test_governance_zk_routes_validate_context_and_envelope_before_dispatch(
     session = RecordingSession(StubResponse(payload={"ok": True}))
     client = _governance_client(session)
     index = {
-        "governance_submit_zk_ballot_v1": 2,
-        "governance_submit_zk_ballot_proof_v1": 3,
+        "draft_governance_zk_ballot_v1": 2,
+        "draft_governance_zk_ballot_proof_v1": 3,
     }[method_name]
     base = _governance_mutation_payloads()[index][2]
 
     with pytest.raises((TypeError, ValueError)):
         _invoke_governance(client, method_name, {**base, **payload})
-
-    assert session.calls == []
-
-
-@pytest.mark.parametrize("namespace", ["", " system", "system ", "system namespace", "systèm", 7])
-def test_protected_namespaces_require_exact_ascii_tokens_before_dispatch(
-    namespace: Any,
-) -> None:
-    session = RecordingSession(StubResponse(payload={"ok": True}))
-    client = _governance_client(session)
-
-    with pytest.raises((TypeError, ValueError)):
-        client.set_protected_namespaces([namespace])
 
     assert session.calls == []
 
@@ -620,7 +609,7 @@ def test_governance_mutations_preserve_supported_canonical_payloads(
     if method_name in _GOVERNANCE_CANONICAL_AUTH_METHODS:
         assert session.calls[0]["headers"]["X-Iroha-Account"] == CANONICAL_AUTHORITY_HEADER
         assert "X-Iroha-Signature" in session.calls[0]["headers"]
-    if method_name == "governance_submit_plain_ballot":
+    if method_name == "draft_governance_plain_ballot":
         expected["duration_blocks"] = str(payload["duration_blocks"])
     assert json.loads(session.calls[0]["data"].decode("utf-8")) == expected
 
@@ -920,7 +909,7 @@ def test_governance_lock_record_rejects_noncanonical_slashed_quantity(
         GovernanceLockRecord.from_payload(payload)
 
 
-def test_governance_submit_plain_ballot_requires_canonical_quantity() -> None:
+def test_draft_governance_plain_ballot_requires_canonical_quantity() -> None:
     session = RecordingSession(StubResponse(payload=_governance_ballot_draft_response()))
     client = _governance_client(session)
     payload = {
@@ -933,7 +922,7 @@ def test_governance_submit_plain_ballot_requires_canonical_quantity() -> None:
         "direction": "Aye",
     }
 
-    client.governance_submit_plain_ballot(payload, canonical_auth=GOVERNANCE_AUTH)
+    client.draft_governance_plain_ballot(payload, canonical_auth=GOVERNANCE_AUTH)
     encoded = json.loads(session.calls[0]["data"].decode("utf-8"))
     assert encoded["amount"] == CANONICAL_LARGE_FRACTION
     assert encoded["duration_blocks"] == "5"
@@ -952,17 +941,17 @@ def test_governance_submit_plain_ballot_requires_canonical_quantity() -> None:
         overflowing,
     ]:
         with pytest.raises((TypeError, ValueError)):
-            client.governance_submit_plain_ballot(
+            client.draft_governance_plain_ballot(
                 {**payload, "amount": invalid},
                 canonical_auth=GOVERNANCE_AUTH,
             )
 
 
-def test_governance_submit_plain_ballot_dispatches_zero_as_canonical_decimal() -> None:
+def test_draft_governance_plain_ballot_dispatches_zero_as_canonical_decimal() -> None:
     session = RecordingSession(StubResponse(payload=_governance_ballot_draft_response()))
     client = _governance_client(session)
 
-    client.governance_submit_plain_ballot(
+    client.draft_governance_plain_ballot(
         {
             "authority": CANONICAL_AUTHORITY,
             "network_id": GOVERNANCE_NETWORK_ID,
@@ -987,15 +976,15 @@ def test_governance_ballot_directions_reject_noncanonical_values_before_dispatch
     base_payloads = _governance_mutation_payloads()
     cases = (
         (
-            "governance_submit_plain_ballot",
+            "draft_governance_plain_ballot",
             {**base_payloads[1][2], "direction": direction},
         ),
         (
-            "governance_submit_zk_ballot_v1",
+            "draft_governance_zk_ballot_v1",
             {**base_payloads[2][2], "direction": direction},
         ),
         (
-            "governance_submit_zk_ballot_proof_v1",
+            "draft_governance_zk_ballot_proof_v1",
             {
                 **base_payloads[3][2],
                 "ballot": {**base_payloads[3][2]["ballot"], "direction": direction},
@@ -1022,7 +1011,7 @@ def test_governance_zk_v1_lock_hints_reject_noncanonical_quantity(
     client = _governance_client(session)
 
     with pytest.raises((TypeError, ValueError)):
-        client.governance_submit_zk_ballot_v1(
+        client.draft_governance_zk_ballot_v1(
             {
                 "authority": CANONICAL_AUTHORITY,
                 "network_id": GOVERNANCE_NETWORK_ID,
@@ -1036,7 +1025,7 @@ def test_governance_zk_v1_lock_hints_reject_noncanonical_quantity(
             canonical_auth=GOVERNANCE_AUTH,
         )
     with pytest.raises((TypeError, ValueError)):
-        client.governance_submit_zk_ballot_proof_v1(
+        client.draft_governance_zk_ballot_proof_v1(
             {
                 "authority": CANONICAL_AUTHORITY,
                 "network_id": GOVERNANCE_NETWORK_ID,
@@ -1053,12 +1042,12 @@ def test_governance_zk_v1_lock_hints_reject_noncanonical_quantity(
         )
 
 
-def test_governance_submit_zk_ballot_v1_rejects_incomplete_lock_hints() -> None:
+def test_draft_governance_zk_ballot_v1_rejects_incomplete_lock_hints() -> None:
     session = RecordingSession(StubResponse(payload={"ok": True}))
     client = _governance_client(session)
 
     with pytest.raises(ValueError, match="owner, amount, duration_blocks"):
-        client.governance_submit_zk_ballot_v1(
+        client.draft_governance_zk_ballot_v1(
             {
                 "authority": CANONICAL_AUTHORITY,
                 "network_id": GOVERNANCE_NETWORK_ID,
@@ -1071,12 +1060,12 @@ def test_governance_submit_zk_ballot_v1_rejects_incomplete_lock_hints() -> None:
         )
 
 
-def test_governance_submit_zk_ballot_v1_rejects_noncanonical_owner() -> None:
+def test_draft_governance_zk_ballot_v1_rejects_noncanonical_owner() -> None:
     session = RecordingSession(StubResponse(payload={"ok": True}))
     client = _governance_client(session)
 
     with pytest.raises(ValueError, match="canonical I105"):
-        client.governance_submit_zk_ballot_v1(
+        client.draft_governance_zk_ballot_v1(
             {
                 "authority": CANONICAL_AUTHORITY,
                 "network_id": GOVERNANCE_NETWORK_ID,
@@ -1091,12 +1080,12 @@ def test_governance_submit_zk_ballot_v1_rejects_noncanonical_owner() -> None:
         )
 
 
-def test_governance_submit_zk_ballot_proof_v1_rejects_incomplete_lock_hints() -> None:
+def test_draft_governance_zk_ballot_proof_v1_rejects_incomplete_lock_hints() -> None:
     session = RecordingSession(StubResponse(payload={"ok": True}))
     client = _governance_client(session)
 
     with pytest.raises(ValueError, match="owner, amount, duration_blocks"):
-        client.governance_submit_zk_ballot_proof_v1(
+        client.draft_governance_zk_ballot_proof_v1(
             {
                 "authority": CANONICAL_AUTHORITY,
                 "network_id": GOVERNANCE_NETWORK_ID,
@@ -1111,12 +1100,12 @@ def test_governance_submit_zk_ballot_proof_v1_rejects_incomplete_lock_hints() ->
         )
 
 
-def test_governance_submit_zk_ballot_proof_v1_rejects_noncanonical_owner() -> None:
+def test_draft_governance_zk_ballot_proof_v1_rejects_noncanonical_owner() -> None:
     session = RecordingSession(StubResponse(payload={"ok": True}))
     client = _governance_client(session)
 
     with pytest.raises(ValueError, match="canonical I105"):
-        client.governance_submit_zk_ballot_proof_v1(
+        client.draft_governance_zk_ballot_proof_v1(
             {
                 "authority": CANONICAL_AUTHORITY,
                 "network_id": GOVERNANCE_NETWORK_ID,
@@ -1133,11 +1122,11 @@ def test_governance_submit_zk_ballot_proof_v1_rejects_noncanonical_owner() -> No
         )
 
 
-def test_governance_submit_zk_ballot_proof_v1_normalizes_hex_hints() -> None:
+def test_draft_governance_zk_ballot_proof_v1_normalizes_hex_hints() -> None:
     session = RecordingSession(StubResponse(payload=_governance_ballot_draft_response()))
     client = _governance_client(session)
 
-    client.governance_submit_zk_ballot_proof_v1(
+    client.draft_governance_zk_ballot_proof_v1(
         {
             "authority": CANONICAL_AUTHORITY,
             "network_id": GOVERNANCE_NETWORK_ID,
@@ -1166,8 +1155,8 @@ def test_governance_submit_zk_ballot_proof_v1_normalizes_hex_hints() -> None:
 @pytest.mark.parametrize(
     "method_name",
     [
-        "governance_submit_zk_ballot_v1",
-        "governance_submit_zk_ballot_proof_v1",
+        "draft_governance_zk_ballot_v1",
+        "draft_governance_zk_ballot_proof_v1",
     ],
 )
 def test_governance_zk_v1_durations_emit_full_u64_json_integers(
@@ -1176,14 +1165,14 @@ def test_governance_zk_v1_durations_emit_full_u64_json_integers(
 ) -> None:
     session = RecordingSession(StubResponse(payload=_governance_ballot_draft_response()))
     client = _governance_client(session)
-    direction = "Nay" if method_name == "governance_submit_zk_ballot_v1" else "Abstain"
+    direction = "Nay" if method_name == "draft_governance_zk_ballot_v1" else "Abstain"
     lock_hints = {
         "owner": CANONICAL_AUTHORITY,
         "amount": "1",
         "duration_blocks": duration_blocks,
         "direction": direction,
     }
-    if method_name == "governance_submit_zk_ballot_v1":
+    if method_name == "draft_governance_zk_ballot_v1":
         payload = {**_governance_mutation_payloads()[2][2], **lock_hints}
     else:
         base = _governance_mutation_payloads()[3][2]
@@ -1192,7 +1181,7 @@ def test_governance_zk_v1_durations_emit_full_u64_json_integers(
     _invoke_governance(client, method_name, payload)
 
     encoded = json.loads(session.calls[0]["data"].decode("utf-8"))
-    wire = encoded if method_name == "governance_submit_zk_ballot_v1" else encoded["ballot"]
+    wire = encoded if method_name == "draft_governance_zk_ballot_v1" else encoded["ballot"]
     assert wire["duration_blocks"] == int(duration_blocks)
     assert isinstance(wire["duration_blocks"], int)
     assert wire["direction"] == direction
@@ -1205,8 +1194,8 @@ def test_governance_zk_v1_durations_emit_full_u64_json_integers(
 @pytest.mark.parametrize(
     "method_name",
     [
-        "governance_submit_zk_ballot_v1",
-        "governance_submit_zk_ballot_proof_v1",
+        "draft_governance_zk_ballot_v1",
+        "draft_governance_zk_ballot_proof_v1",
     ],
 )
 def test_governance_zk_v1_durations_reject_non_u64_values_before_dispatch(
@@ -1220,7 +1209,7 @@ def test_governance_zk_v1_durations_reject_non_u64_values_before_dispatch(
         "amount": "1",
         "duration_blocks": duration_blocks,
     }
-    if method_name == "governance_submit_zk_ballot_v1":
+    if method_name == "draft_governance_zk_ballot_v1":
         payload = {**_governance_mutation_payloads()[2][2], **lock_hints}
     else:
         base = _governance_mutation_payloads()[3][2]
@@ -1232,11 +1221,11 @@ def test_governance_zk_v1_durations_reject_non_u64_values_before_dispatch(
     assert session.calls == []
 
 
-def test_governance_submit_zk_ballot_v1_normalizes_hex_hints() -> None:
+def test_draft_governance_zk_ballot_v1_normalizes_hex_hints() -> None:
     session = RecordingSession(StubResponse(payload=_governance_ballot_draft_response()))
     client = _governance_client(session)
 
-    client.governance_submit_zk_ballot_v1(
+    client.draft_governance_zk_ballot_v1(
         {
             "authority": CANONICAL_AUTHORITY,
             "network_id": GOVERNANCE_NETWORK_ID,
@@ -1265,14 +1254,14 @@ def test_governance_submit_zk_ballot_v1_normalizes_hex_hints() -> None:
         "sha256:" + "aa" * 32,
     ],
 )
-def test_governance_submit_zk_ballot_v1_rejects_invalid_hex_hints(
+def test_draft_governance_zk_ballot_v1_rejects_invalid_hex_hints(
     root_hint: str,
 ) -> None:
     session = RecordingSession(StubResponse(payload={"ok": True}))
     client = _governance_client(session)
 
     with pytest.raises(ValueError, match="root_hint"):
-        client.governance_submit_zk_ballot_v1(
+        client.draft_governance_zk_ballot_v1(
             {
                 "authority": CANONICAL_AUTHORITY,
                 "network_id": GOVERNANCE_NETWORK_ID,

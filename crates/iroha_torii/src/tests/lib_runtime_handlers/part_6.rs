@@ -1,4 +1,185 @@
 #[tokio::test]
+async fn finite_finality_waits_in_order_without_holding_workers() {
+    let app = mk_native_app_state_for_tests();
+    let pool = &app.query_fanout_inflight;
+    let available = pool.available_permits();
+    let waiters = app.app_routed_read_waiters.available_permits();
+    let workers = app.query_inflight.available_permits();
+    let heavy = app.query_heavy_inflight.available_permits();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Even a single occupied byte competes with the default full native owner.
+    let held = pool.try_acquire_parts([1]).unwrap();
+    let queue = || {
+        let admission = try_acquire_query_admission(&app, true).unwrap();
+        Box::pin(acquire_finite_finality_memory(&app, admission, deadline))
+    };
+    let mut first = queue();
+    let mut second = queue();
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    assert_eq!(app.query_inflight.available_permits(), workers);
+    assert_eq!(app.query_heavy_inflight.available_permits(), heavy);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 2);
+    drop(held);
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    let grant = first.await.unwrap();
+    assert_eq!(app.query_inflight.available_permits(), workers - 1);
+    assert_eq!(app.query_heavy_inflight.available_permits(), heavy - 1);
+    assert_eq!(pool.available_permits(), 0);
+    assert_eq!(
+        grant
+            .fanout_memory
+            .as_ref()
+            .unwrap()
+            .admitted_envelope(&app)
+            .unwrap(),
+        QueryFanoutMemoryEnvelope::for_native_finality(
+            app.finality_working_set_bytes,
+            app.torii_proxy_max_response_bytes,
+        )
+        .unwrap()
+    );
+    drop(grant);
+    drop(second.await.unwrap());
+    assert_eq!(pool.available_permits(), available);
+    assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+    assert_eq!(app.query_inflight.available_permits(), workers);
+    assert_eq!(app.query_heavy_inflight.available_permits(), heavy);
+}
+
+#[tokio::test]
+async fn finite_finality_cancellation_and_worker_races_refund_all_credit() {
+    let app = mk_native_app_state_for_tests();
+    let pool = &app.query_fanout_inflight;
+    let available = pool.available_permits();
+    let waiters = app.app_routed_read_waiters.available_permits();
+    let workers = app.query_inflight.available_permits();
+    let heavy = app.query_heavy_inflight.available_permits();
+    for busy in [
+        None,
+        Some(&app.query_inflight),
+        Some(&app.query_heavy_inflight),
+    ] {
+        let held = pool.try_acquire_parts([1]).unwrap();
+        let mut waiting = Box::pin(acquire_finite_finality_memory(
+            &app,
+            try_acquire_query_admission(&app, true).unwrap(),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        ));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(held);
+        if let Some(workers) = busy {
+            let permits = u32::try_from(workers.available_permits()).unwrap();
+            let occupied = Arc::clone(workers).try_acquire_many_owned(permits).unwrap();
+            let refusal = waiting.await.err().expect("reacquisition must not wait");
+            assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
+            drop(occupied);
+        } else {
+            // Cancellation after the grant, before the waiter is polled again.
+            drop(waiting);
+        }
+        assert_eq!(pool.available_permits(), available);
+        assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+        assert_eq!(app.query_inflight.available_permits(), workers);
+        assert_eq!(app.query_heavy_inflight.available_permits(), heavy);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn finite_finality_pool_refusals_respect_route_queue_and_zero_timeouts() {
+    for (queue_ms, route_ms) in [(0, 100), (100, 20), (20, 100)] {
+        let mut app = mk_native_app_state_for_tests();
+        Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_millis(queue_ms);
+        let pool = &app.query_fanout_inflight;
+        let available = pool.available_permits();
+        let held = pool.try_acquire_parts([1]).unwrap();
+        let start = tokio::time::Instant::now();
+        let deadline = Extension(finality_interval::RouteExecutionDeadline(
+            (start + Duration::from_millis(route_ms)).into_std(),
+        ));
+        let refused = if route_ms < queue_ms {
+            handler_bridge_finality_interval(
+                State(app.clone()),
+                axum::extract::Path((1, 2)),
+                deadline,
+                HeaderMap::new(),
+                crate::loopback_connect_info(),
+            )
+            .await
+        } else {
+            handler_bridge_finality_proof(
+                State(app.clone()),
+                axum::extract::Path(1),
+                deadline,
+                HeaderMap::new(),
+                crate::loopback_connect_info(),
+            )
+            .await
+        }
+        .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers()["x-iroha-reject-code"],
+            "query_capacity_exceeded"
+        );
+        let expected = Duration::from_millis(queue_ms.min(route_ms));
+        assert!(start.elapsed() >= expected);
+        assert!(start.elapsed() <= expected + Duration::from_millis(1));
+        drop(held);
+        assert_eq!(pool.available_permits(), available);
+    }
+}
+
+#[tokio::test]
+async fn finite_finality_keeps_inherited_geometry_without_reacquisition() {
+    let app = mk_native_app_state_for_tests();
+    let mut admission = try_acquire_query_admission(&app, true).unwrap();
+    admission.fanout_memory = Some(try_acquire_new_query_fanout_memory(&app).unwrap());
+    let before = history_producer::HistoryProducerOwner::from_admission(&admission).unwrap();
+    let remaining = app.query_fanout_inflight.available_permits();
+    let inherited = acquire_finite_finality_memory(&app, admission, tokio::time::Instant::now())
+        .await
+        .unwrap();
+    let after = history_producer::HistoryProducerOwner::from_admission(&inherited).unwrap();
+    assert!(before.cold_frames().same_pool(after.cold_frames()));
+    assert_eq!(app.query_fanout_inflight.available_permits(), remaining);
+}
+
+#[tokio::test(start_paused = true)]
+async fn finite_finality_worker_wait_spends_the_earliest_deadline() {
+    for (queue_ms, route_ms, ambient_ms) in [(100, 20, 50), (100, 50, 20), (20, 100, 50)] {
+        let mut app = mk_native_app_state_for_tests();
+        let state = Arc::get_mut(&mut app).unwrap();
+        state.query_heavy_inflight = Arc::new(tokio::sync::Semaphore::new(0));
+        state.query_queue_timeout = Duration::from_millis(queue_ms);
+        let available = app.query_fanout_inflight.available_permits();
+        let start = tokio::time::Instant::now();
+        let result = APP_ROUTED_READ_DEADLINE
+            .scope(
+                start + Duration::from_millis(ambient_ms),
+                handler_bridge_finality_proof(
+                    State(app.clone()),
+                    axum::extract::Path(1),
+                    Extension(finality_interval::RouteExecutionDeadline(
+                        (start + Duration::from_millis(route_ms)).into_std(),
+                    )),
+                    HeaderMap::new(),
+                    crate::loopback_connect_info(),
+                ),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::Query(ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            )))
+        ));
+        assert!((20..=21).contains(&start.elapsed().as_millis()));
+        assert_eq!(app.query_fanout_inflight.available_permits(), available);
+    }
+}
+
+#[tokio::test]
 async fn finality_proof_routes_require_heavy_query_admission() {
     let mut app = mk_native_app_state_for_tests();
     let app_mut = Arc::get_mut(&mut app).expect("unique Torii app fixture");
@@ -36,6 +217,194 @@ async fn finality_proof_routes_require_heavy_query_admission() {
             "unexpected heavy-admission error: {error}"
         );
     }
+}
+/// Drive one handler that builds whole finality proofs the way its mounted route does,
+/// past the listener's account authentication. It must refuse exactly as the bridge
+/// bundle route does when the heavy-query gate is closed or the caller's budget is spent.
+async fn assert_shares_finality_admission(
+    mut app: SharedAppState,
+    path: &'static str,
+    handler: axum::routing::MethodRouter<SharedAppState>,
+    request: impl Fn() -> axum::http::Request<Body>,
+) {
+    use tower::ServiceExt as _;
+    const CALLER: &str = "127.0.0.1";
+    const BURST: u32 = 1_000;
+    async fn send(
+        app: &SharedAppState,
+        path: &str,
+        handler: axum::routing::MethodRouter<SharedAppState>,
+        request: axum::http::Request<Body>,
+    ) -> (StatusCode, axum::body::Bytes) {
+        let response = axum::Router::new()
+            .route(path, handler)
+            .layer(Extension(crate::loopback_connect_info()))
+            .with_state(app.clone())
+            .oneshot(request)
+            .await
+            .expect("infallible route service");
+        let status = response.status();
+        (status, torii_body_bytes(response, "refusal body").await)
+    }
+    let bundle = |app: &SharedAppState| {
+        let request = axum::http::Request::builder()
+            .uri("/v1/bridge/finality/bundle/1")
+            .body(Body::empty())
+            .unwrap();
+        let path = route_catalog::sumeragi::BRIDGE_FINALITY_BUNDLE.path();
+        let handler = axum::routing::get(handler_bridge_finality_bundle);
+        let app = app.clone();
+        async move { send(&app, path, handler, request).await }
+    };
+
+    // The gate is closed: the caller has paid the finality cost and waits for no permit.
+    let unique = Arc::get_mut(&mut app).expect("unique Torii app fixture");
+    unique.rate_limiter = limits::RateLimiter::new(Some(1), Some(BURST));
+    unique.query_queue_timeout = Duration::ZERO;
+    let gate = std::mem::replace(
+        &mut unique.query_heavy_inflight,
+        Arc::new(tokio::sync::Semaphore::new(0)),
+    );
+    let refused = send(&app, path, handler.clone(), request()).await;
+    assert_eq!(
+        refused.0,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{path} must take a heavy-query permit before it builds a proof"
+    );
+    // The bucket refills one token per second, so this probe leaves several seconds of slack.
+    assert!(
+        !app.rate_limiter
+            .allow_cost(CALLER, u64::from(BURST) - 1)
+            .await,
+        "{path} must charge the weighted finality cost"
+    );
+    assert_eq!(refused, bundle(&app).await, "one refusal for one policy");
+
+    // The budget is spent: the caller is refused although a permit is free.
+    let permits = gate.available_permits();
+    let unique = Arc::get_mut(&mut app).expect("unique Torii app fixture");
+    unique.query_heavy_inflight = gate;
+    unique.rate_limiter = limits::RateLimiter::new(Some(1), Some(8));
+    assert!(
+        app.rate_limiter
+            .allow_cost(CALLER, FINALITY_HEAVY_QUERY_RATE_COST)
+            .await
+    );
+    let refused = send(&app, path, handler, request()).await;
+    assert_eq!(
+        refused.0,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{path} must refuse a caller whose finality budget is spent"
+    );
+    assert_eq!(refused, bundle(&app).await, "one refusal for one policy");
+    assert_eq!(app.query_heavy_inflight.available_permits(), permits);
+}
+#[tokio::test]
+async fn ledger_state_root_shares_the_finality_admission() {
+    let (app, _) = native_ledger_state_app(iroha_core::sumeragi::test_chain::Signers::Quorum);
+    assert_shares_finality_admission(
+        app,
+        route_catalog::core::LEDGER_STATE_ROOT.path(),
+        axum::routing::get(handler_ledger_state_root),
+        || {
+            axum::http::Request::builder()
+                .uri("/v1/ledger/state/2")
+                .body(Body::empty())
+                .unwrap()
+        },
+    )
+    .await;
+}
+#[tokio::test]
+async fn ledger_state_proof_shares_the_finality_admission() {
+    let (app, _) = native_ledger_state_app(iroha_core::sumeragi::test_chain::Signers::Quorum);
+    assert_shares_finality_admission(
+        app,
+        route_catalog::core::LEDGER_STATE_PROOF.path(),
+        axum::routing::get(handler_ledger_state_proof),
+        || {
+            axum::http::Request::builder()
+                .uri("/v1/ledger/state-proof/2")
+                .body(Body::empty())
+                .unwrap()
+        },
+    )
+    .await;
+}
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn validation_fee_policy_proof_shares_the_finality_admission() {
+    use iroha_torii_shared::validation_fee_api::{
+        VALIDATION_FEE_POLICY_PROOF_VERSION_V1, ValidationFeeCurrentPolicyProofRequestV1,
+    };
+    let body = norito::to_bytes(&ValidationFeeCurrentPolicyProofRequestV1 {
+        version: VALIDATION_FEE_POLICY_PROOF_VERSION_V1,
+        trusted_checkpoint_height: 1,
+    })
+    .expect("canonical policy-proof request");
+    assert_shares_finality_admission(
+        mk_native_app_state_for_tests(),
+        route_catalog::runtime_governance::VALIDATION_FEE_CURRENT_POLICY_PROOF.path(),
+        axum::routing::post(crate::validation_fee_api::handler_current_policy_proof),
+        move || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(route_catalog::runtime_governance::VALIDATION_FEE_CURRENT_POLICY_PROOF.path())
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    crate::utils::NORITO_MIME_TYPE,
+                )
+                .body(Body::from(body.clone()))
+                .unwrap()
+        },
+    )
+    .await;
+}
+/// Assert the shared admission of one retail proof read for the authenticated wallet itself.
+#[cfg(feature = "app_api")]
+async fn assert_retail_proof_shares_finality_admission(
+    route: route_catalog::RouteDescriptor,
+    handler: axum::routing::MethodRouter<SharedAppState>,
+) {
+    let signer = iroha_test_samples::ALICE_KEYPAIR.public_key().clone();
+    let account = iroha_test_samples::ALICE_ID.clone();
+    let uri = route.path().replace("{account_id}", &account.to_string());
+    let handler = handler.layer(Extension(crate::app_auth::VerifiedCanonicalRequest {
+        account,
+        signer: signer.clone(),
+        verified_signers: vec![signer],
+        offchain_signing_key: false,
+    }));
+    assert_shares_finality_admission(
+        mk_native_app_state_for_tests(),
+        route.path(),
+        handler,
+        move || {
+            axum::http::Request::builder()
+                .uri(uri.as_str())
+                .body(Body::empty())
+                .unwrap()
+        },
+    )
+    .await;
+}
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn retail_fee_receipts_share_the_finality_admission() {
+    assert_retail_proof_shares_finality_admission(
+        route_catalog::runtime_governance::VALIDATION_FEE_RETAIL_RECEIPTS,
+        axum::routing::get(crate::validation_fee_api::handler_retail_receipts),
+    )
+    .await;
+}
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn retail_fee_statement_head_shares_the_finality_admission() {
+    assert_retail_proof_shares_finality_admission(
+        route_catalog::runtime_governance::VALIDATION_FEE_RETAIL_STATEMENT_HEAD,
+        axum::routing::get(crate::validation_fee_api::handler_retail_statement_head),
+    )
+    .await;
 }
 #[tokio::test]
 async fn zk_tree_queries_require_heavy_admission_before_state_integrity_work() {
@@ -903,8 +1272,8 @@ impl TestLocalReadRuntime {
 }
 #[cfg(feature = "app_api")]
 impl iroha_core::soracloud_runtime::SoracloudRuntimeReadHandle for TestLocalReadRuntime {
-    fn snapshot(&self) -> iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot {
-        self.snapshot.clone()
+    fn snapshot(&self) -> Arc<iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot> {
+        Arc::new(self.snapshot.clone())
     }
     fn state_dir(&self) -> PathBuf {
         self.state_dir.clone()
@@ -1001,8 +1370,8 @@ impl Drop for BlockingLocalReadReleaseGuard {
 }
 #[cfg(feature = "app_api")]
 impl iroha_core::soracloud_runtime::SoracloudRuntimeReadHandle for BlockingLocalReadRuntime {
-    fn snapshot(&self) -> iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot {
-        iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot::default()
+    fn snapshot(&self) -> Arc<iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot> {
+        Arc::new(iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot::default())
     }
     fn state_dir(&self) -> PathBuf {
         PathBuf::from("/tmp/soracloud/blocking-local-read-test")
@@ -1138,8 +1507,8 @@ struct TestMailboxRuntime {
 }
 #[cfg(feature = "app_api")]
 impl iroha_core::soracloud_runtime::SoracloudRuntimeReadHandle for TestMailboxRuntime {
-    fn snapshot(&self) -> iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot {
-        self.snapshot.clone()
+    fn snapshot(&self) -> Arc<iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot> {
+        Arc::new(self.snapshot.clone())
     }
     fn state_dir(&self) -> PathBuf {
         self.state_dir.clone()
@@ -1284,6 +1653,7 @@ fn sample_soracloud_runtime_snapshot(
         local_peer_id: None,
         services,
         apartments,
+        ..Default::default()
     }
 }
 #[cfg(feature = "app_api")]
@@ -1339,7 +1709,7 @@ fn seed_public_soracloud_world() -> World {
             placement_targets: BTreeSet::new(),
             route: Some(iroha_data_model::soracloud::SoraRouteTargetV1 {
                 host: "portal.sora".to_owned(),
-                path_prefix: "/app".to_owned(),
+                path_prefix: "/api".to_owned(),
                 service_port: std::num::NonZeroU16::new(8080).expect("port"),
                 visibility: iroha_data_model::soracloud::SoraRouteVisibilityV1::Public,
                 tls_mode: iroha_data_model::soracloud::SoraTlsModeV1::Required,
@@ -1643,6 +2013,7 @@ fn seed_authoritative_hosted_http_revision(
                     lane_id: iroha_model_base::topology::LaneId::SINGLE,
                     validator: validator_account_id.clone(),
                     staker: validator_account_id.clone(),
+                    lots: [(1, Quantity::from(1_u64))].into(),
                     bonded: Quantity::from(1_u64),
                     pending_unbonds: BTreeMap::new(),
                     metadata: iroha_model_base::metadata::Metadata::default(),
@@ -1676,8 +2047,8 @@ fn seed_authoritative_hosted_http_revision(
             max_cpu_millis: u32::MAX,
             max_memory_bytes: u64::MAX,
             max_storage_bytes: u64::MAX,
-            advertised_at_ms: 1,
-            heartbeat_expires_at_ms: u64::MAX,
+            advertised_at_ms: live_inrou_advert_window().0,
+            heartbeat_expires_at_ms: live_inrou_advert_window().1,
         };
         capability
             .validate()
@@ -1727,6 +2098,52 @@ fn seed_authoritative_hosted_http_revision(
     placement_record
         .validate()
         .expect("positive hosted HTTP placement must be production-valid");
+    let process_start = {
+        use iroha_data_model::soracloud::{
+            SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1, SoraServiceLeaseEgressCheckpointV1,
+            SoraServiceLeaseReporterAssignmentV1,
+        };
+        let mut deployments = world
+            .soracloud_service_deployments_mut_for_testing()
+            .block();
+        let deployment = deployments
+            .get_mut(&bundle.service.service_name)
+            .expect("hosted deployment");
+        let start = if deployment.current_service_version == bundle.service.service_version
+            && let Some(lease) = deployment.service_lease.as_mut()
+        {
+            lease.egress_reporter_checkpoints = placements
+                .iter()
+                .map(|placement| SoraServiceLeaseEgressCheckpointV1 {
+                    reporting_epoch: lease.reporting_epoch,
+                    assignment: SoraServiceLeaseReporterAssignmentV1 {
+                        schema_version: SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+                        service_version: bundle.service.service_version.clone(),
+                        placement: placement.clone(),
+                        placement_reconciled_at_ms: placement_record.reconciled_at_ms,
+                    },
+                    accounted_egress_bytes: 0,
+                    last_updated_height: lease.lease_started_height,
+                    finalize_reporter: false,
+                })
+                .collect();
+            lease.refresh_accounted_egress_bytes().expect("usage sum");
+            let mut event = soracloud::fixture_service_deploy_audit_event(bundle);
+            event.service_lease_commitment = Some(
+                iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(lease),
+            );
+            Some(event)
+        } else {
+            None
+        };
+        deployments.commit();
+        start
+    };
+    if let Some(event) = process_start {
+        world
+            .soracloud_service_audit_events_mut_for_testing()
+            .insert(event.sequence, event);
+    }
     world
         .soracloud_inrou_service_placements_mut_for_testing()
         .insert(
@@ -1752,6 +2169,8 @@ fn seed_authoritative_hosted_http_revision(
             health_status: *health_status,
             load_factor_bps: 0,
             materialized_bundle_hash: bundle.container.bundle_hash,
+            process_generation: 1,
+            config_generation: 0,
             reporting_epoch: 1,
             accounted_egress_bytes: 0,
             updated_at_ms: 1,
@@ -1927,6 +2346,7 @@ fn seed_hosted_http_public_lane_validator(
                 lane_id: iroha_model_base::topology::LaneId::SINGLE,
                 validator: validator.clone(),
                 staker: validator.clone(),
+                lots: [(1, Quantity::from(1_u64))].into(),
                 bonded: Quantity::from(1_u64),
                 pending_unbonds: BTreeMap::new(),
                 metadata: iroha_model_base::metadata::Metadata::default(),
@@ -2023,20 +2443,14 @@ fn hosted_http_placement_targets_bind_assignments_and_keep_unavailable_stores() 
     use iroha_data_model::soracloud::SoraServiceHealthStatusV1;
     let (validator, peer) = hosted_http_local_identity();
     assert_eq!(
-        validator
-            .try_signatory()
-            .expect("account signer")
-            .algorithm(),
-        iroha_crypto::Algorithm::Ed25519
+        validator.single_key_algorithm(),
+        Ok(iroha_crypto::Algorithm::Ed25519)
     );
     assert_eq!(
         peer.public_key().algorithm(),
         iroha_crypto::Algorithm::BlsNormal
     );
-    assert_ne!(
-        validator.try_signatory().expect("account signer"),
-        peer.public_key()
-    );
+    assert_ne!(validator, AccountId::new(peer.public_key().clone()));
     let first = (
         0,
         validator,
@@ -2199,6 +2613,9 @@ fn seed_public_hosted_http_current_app_with_replica_plans_and_snapshot_peer_id(
     baseline_bundle.service.execution_plane =
         iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
     baseline_bundle.service.replicas = std::num::NonZeroU16::new(2).expect("replicas");
+    // The fixture's standard lease runs from height 1 up to height 100.
+    baseline_bundle.service.economics.lease_duration_blocks =
+        std::num::NonZeroU64::new(99).expect("nonzero lease term");
     baseline_bundle.service.placement_targets =
         hosted_http_placement_targets(&baseline_assignments);
     baseline_bundle.service.state_bindings.clear();
@@ -2344,32 +2761,21 @@ fn seed_public_hosted_http_current_app_with_replica_plans_and_snapshot_peer_id(
     };
     let mut app = mk_hosted_http_app_with_world(world);
     seed_hosted_http_public_lane_validator(&app, &local_validator_account_id, &local_peer_id);
+    // This node is a validator too, so the hosting nodes accept what it forwards.
+    trust_hosted_http_ingress(&app, &local_peer_id);
     let app_mut = Arc::get_mut(&mut app).expect("unique app state");
     app_mut.local_peer_id = Some(local_peer_id);
     app_mut.soracloud_runtime = Some(Arc::new(runtime));
     app
 }
 #[cfg(feature = "app_api")]
-fn hosted_http_replica_test_ip<P>(
-    service_name: &str,
-    service_version: &str,
-    method: &HttpMethod,
-    uri: &axum::http::Uri,
-    predicate: P,
-) -> IpAddr
+fn hosted_http_replica_test_ip<P>(service_name: &str, predicate: P) -> IpAddr
 where
     P: Fn(usize) -> bool,
 {
     for octet in 1..=254 {
         let ip = IpAddr::from([198, 51, 100, octet]);
-        let digest = super::hosted_http_request_hash(
-            "soracloud:hosted-http-replica:v1",
-            service_name,
-            Some(service_version),
-            Some(ip),
-            method,
-            uri,
-        );
+        let digest = super::HostedHttpAffinity::Client(Some(ip)).digest(service_name);
         let bucket = usize::from(u16::from_le_bytes([digest[0], digest[1]]));
         if predicate(bucket) {
             return ip;
@@ -2382,6 +2788,23 @@ where
 enum PublicLocalReadRouteCase {
     Direct,
     TairaMonHost,
+}
+/// Signing and expiry time of a host advert that stays live for the whole test.
+#[cfg(feature = "app_api")]
+fn live_inrou_advert_window() -> (u64, u64) {
+    static WINDOW: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after the Unix epoch")
+            .as_millis();
+        let advertised_at_ms = u64::try_from(now_ms).expect("current time fits u64");
+        (
+            advertised_at_ms,
+            advertised_at_ms
+                + iroha_data_model::soracloud::SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1,
+        )
+    })
 }
 #[cfg(feature = "app_api")]
 struct PublicLocalReadRouteSpec {
@@ -2408,7 +2831,7 @@ fn public_local_read_route_spec(case: PublicLocalReadRouteCase) -> PublicLocalRe
         result_seed: b"result",
         certified_by: SoraCertifiedResponsePolicyV1::StateCommitment,
         bound_alias: None,
-        request_uri: "/app/assets",
+        request_uri: "/api/assets",
         request_host: "portal.sora",
     };
     match case {
@@ -2419,7 +2842,7 @@ fn public_local_read_route_spec(case: PublicLocalReadRouteCase) -> PublicLocalRe
             spec.artifact_hash_seed = Some(b"mon-asset-hash");
             spec.result_seed = b"mon-result";
             spec.bound_alias = Some("portal.sora");
-            spec.request_uri = "/app/assets?fresh=1";
+            spec.request_uri = "/api/assets?fresh=1";
             spec.request_host = "portal.sora.mon.taira.sora.net:443";
         }
     }
@@ -2584,8 +3007,27 @@ fn soracloud_public_runtime_headers_remove_platform_and_hop_by_hop_metadata() {
 }
 #[test]
 #[cfg(feature = "app_api")]
+fn soracloud_public_runtime_headers_ignore_empty_connection_options() {
+    for value in ["", ",", "close,", "x-hop,", ", x-hop", "close, ,x-hop"] {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [("connection", value), ("x-hop", "1"), ("x-end", "1")] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        let sanitized = super::sanitize_soracloud_public_runtime_headers(&headers)
+            .expect("empty list elements carry no meaning");
+        assert!(!sanitized.contains_key("connection"), "{value:?}");
+        assert_eq!(
+            sanitized.contains_key("x-hop"),
+            !value.contains("x-hop"),
+            "{value:?}"
+        );
+        assert!(sanitized.contains_key("x-end"), "{value:?}");
+    }
+}
+#[test]
+#[cfg(feature = "app_api")]
 fn soracloud_public_runtime_headers_reject_invalid_connection_options() {
-    for value in [", x-hop", "x-hop,", "not a field name"] {
+    for value in ["not a field name", "x-hop, not a field name"] {
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::CONNECTION,
@@ -2709,11 +3151,11 @@ async fn run_public_local_read_route_case(case: PublicLocalReadRouteCase) {
         PublicLocalReadRouteCase::Direct => {
             assert_eq!(captured[0].service_name, "web_portal");
             assert_eq!(captured[0].handler_name, "assets");
-            assert_eq!(captured[0].request_path, "/app/assets");
+            assert_eq!(captured[0].request_path, "/api/assets");
             assert_eq!(captured[0].handler_path, "/");
         }
         PublicLocalReadRouteCase::TairaMonHost => {
-            assert_eq!(captured[0].request_path, "/app/assets");
+            assert_eq!(captured[0].request_path, "/api/assets");
             assert_eq!(captured[0].request_query.as_deref(), Some("fresh=1"));
             assert_eq!(
                 captured[0].request_headers.get("host").map(String::as_str),
@@ -2744,7 +3186,7 @@ async fn path_encoded_soradns_alias_is_not_routed() {
     let response = router
         .oneshot(
             axum::http::Request::builder()
-                .uri("/soradns/portal.sora/app/assets")
+                .uri("/soradns/portal.sora/api/assets")
                 .header(axum::http::header::HOST, "taira.sora.org")
                 .extension(crate::loopback_connect_info())
                 .body(Body::empty())

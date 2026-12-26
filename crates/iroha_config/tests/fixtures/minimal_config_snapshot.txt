@@ -205,7 +205,7 @@ Root {
             kem_id: 1,
             sig_id: 1,
             resume_hash: None,
-            pow: SoranetPow { difficulty: 6, max_future_skew_secs: 300, min_ticket_ttl_secs: 30, ticket_ttl_secs: 300, outbound_mint_capacity: 3, inbound_verify_capacity: 3, revocation_store_capacity: 8192, revocation_max_ttl_secs: 900, revocation_store_path: ./storage/soranet/ticket_revocations.norito, puzzle: { memory_kib: 65536, time_cost: 2, lanes: 1 } },
+            pow: SoranetPow { difficulty: 6, max_future_skew_secs: 300, min_ticket_ttl_secs: 30, ticket_ttl_secs: 300, outbound_mint_capacity: 3, inbound_verify_capacity: 3, revocation_store_capacity: 65536, revocation_max_ttl_secs: 900, revocation_store_path: ./storage/soranet/ticket_revocations.norito, puzzle: { memory_kib: 65536, time_cost: 2, lanes: 1 } },
         },
         soranet_privacy: SoranetPrivacy {
             bucket_secs: 60,
@@ -219,19 +219,13 @@ Root {
         },
         soranet_vpn: SoranetVpn {
             enabled: false,
-            cell_size_bytes: 1024,
             flow_label_bits: 24,
-            cover_to_data_per_mille: 250,
-            max_cover_burst: 3,
-            heartbeat_ms: 500,
-            jitter_ms: 10,
             padding_budget_ms: 15,
-            guard_refresh: 3600s,
             lease: 600s,
             dns_push_interval: 90s,
             exit_class: "standard",
             meter_family: "soranet.vpn.standard",
-            operator_account_id: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+            operator_account_id: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
             operator_signer: None,
             lease_fee: Quantity(
                 Numeric {
@@ -239,7 +233,7 @@ Root {
                     scale: 3,
                 },
             ),
-            settlement_grace: 60s,
+            settlement_grace: 900s,
             route_pushes: [
                 "0.0.0.0/0",
                 "::/0",
@@ -263,7 +257,7 @@ Root {
         dial_timeout: 5s,
         deferred_send_ttl: 1.5s,
         deferred_send_max_per_peer: 256,
-        deferred_send_max_bytes_per_peer: 33554432,
+        deferred_send_max_bytes_per_peer: 37748736,
         deferred_send_max_bytes_total: 134217728,
         peer_gossip_period: 1s,
         peer_gossip_max_period: 30s,
@@ -291,8 +285,8 @@ Root {
         p2p_queue_cap_high: 8192,
         p2p_queue_cap_low: 32768,
         p2p_post_queue_cap: 2048,
-        p2p_outbound_frame_queue_max_high_bytes: 134217728,
-        p2p_outbound_frame_queue_max_low_bytes: 75497472,
+        p2p_outbound_frame_queue_max_high_bytes: 150994944,
+        p2p_outbound_frame_queue_max_low_bytes: 109051904,
         p2p_outbound_frame_queue_max_high_frames: 8192,
         p2p_outbound_frame_queue_max_low_frames: 4096,
         p2p_subscriber_queue_cap: 8192,
@@ -345,18 +339,18 @@ Root {
         allow_cidrs: [],
         deny_cidrs: [],
         disconnect_on_post_overflow: true,
-        max_frame_bytes: 17825820,
+        max_frame_bytes: 33554460,
         tcp_nodelay: true,
         tcp_keepalive: Some(
             60s,
         ),
-        max_frame_bytes_consensus: 17825792,
+        max_frame_bytes_consensus: 33554432,
         max_frame_bytes_control: 2097152,
-        max_frame_bytes_block_sync: 17825792,
+        max_frame_bytes_block_sync: 33554432,
         max_frame_bytes_tx_gossip: 17825792,
         max_frame_bytes_peer_gossip: 65536,
         max_frame_bytes_health: 32768,
-        max_frame_bytes_connect: 131072,
+        max_frame_bytes_connect: 262144,
         max_frame_bytes_other: 131072,
         quic_max_idle_timeout: None,
     },
@@ -405,6 +399,9 @@ Root {
         ),
         finality_max_working_set_bytes: Bytes(
             384000000,
+        ),
+        endpoint_execution_max_bytes: Bytes(
+            536870912,
         ),
         sccp_history_cache_max_bytes: Bytes(
             8000000,
@@ -455,6 +452,9 @@ Root {
             http: ToriiHttpTransport {
                 max_connections: 1024,
                 max_connections_per_ip: 64,
+                max_connections_per_trusted_proxy: 768,
+                max_streams: 512,
+                max_streams_per_client: 32,
                 header_read_timeout: 10s,
                 write_timeout: 30s,
                 max_headers: 100,
@@ -671,6 +671,7 @@ Root {
         },
         inrou: SoracloudRuntimeInrou {
             enabled: false,
+            live_preseed: false,
             portable_vm_uid: None,
             portable_vm_gid: None,
             trusted_guest_artifact: None,
@@ -685,16 +686,11 @@ Root {
             bundle_archive_max_total_file_bytes: 2147483648,
             start_grace: 30s,
             stop_grace: 10s,
+            ended_lease_retention: 604800s,
         },
         submission: SoracloudRuntimeSubmission {
             fee_payer: Authority,
             signer: None,
-        },
-        egress: SoracloudRuntimeEgress {
-            default_allow: false,
-            allowed_hosts: [],
-            rate_per_minute: None,
-            max_bytes_per_minute: None,
         },
     },
     musubi_publication: MusubiPublication {
@@ -766,6 +762,7 @@ Root {
             expiry_grace_blocks: 0,
             allowed_algorithms: {
                 BlsNormal,
+                MlDsa,
             },
         },
         local: SumeragiLocalOverrides {
@@ -875,8 +872,8 @@ Root {
                     45,
                 ],
             },
-            fee_sink_account_id: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
-            sponsor_vault_custody_account_id: sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT,
+            fee_sink_account_id: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
+            sponsor_vault_custody_account_id: soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK,
             successful_claim_fee_exempt_authorities: RootFeeExemptions(
                 [],
             ),
@@ -921,6 +918,10 @@ Root {
         atomic_private_settlement: NexusAtomicPrivateSettlement {
             sidecar_max_records: 256,
             sidecar_max_total_bytes: 3221225472,
+            sidecar_max_unbound_records_per_sponsor: 32,
+            sidecar_max_unbound_bytes_per_sponsor: 402653184,
+            max_inflight_requests: 32,
+            max_inflight_requests_per_account: 8,
         },
         lane_catalog: LaneCatalog {
             lane_count: 1,
@@ -1166,7 +1167,7 @@ Root {
         cache_size: 128,
         ivm_cache_max_decoded_ops: 8000000,
         ivm_cache_max_bytes: 67108864,
-        ivm_execution_max_bytes: 1073741824,
+        ivm_execution_max_bytes: 2147483648,
         state_capture: StateCapture {
             source_elements: 16777216,
             source_variable_bytes: 268435456,
@@ -1188,7 +1189,7 @@ Root {
         overlay_max_bytes: 0,
         overlay_chunk_instructions: 256,
         gas: Gas {
-            tech_account_id: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            tech_account_id: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             accepted_assets: [],
             units_per_gas: [],
         },
@@ -1391,7 +1392,7 @@ Root {
                     55,
                 ],
             },
-            reward_pool: sorauﾛ1NﾜnXﾚ1ﾑVLHｦｶｼYcﾀｲｻyZpmヱDUN4bﾒRﾜ9ｲFh9ﾏｾoKX91U9,
+            reward_pool: soraQｹｴUﾍUdxｼﾋJeFYｦﾉ6ZｿYb4KFﾅﾋﾗﾜﾆﾅFﾏCﾕｲBzmdzSmﾋ5ZｶVH1BpAﾛ5ﾋｶNiｻ4HRYLP,
             reward_amount: Quantity(
                 Numeric {
                     mantissa: 1,
@@ -1418,7 +1419,7 @@ Root {
                     55,
                 ],
             },
-            slash_receiver: sorauﾛ1Prqsi3ｴﾅK8ﾔQKﾜrﾍBｳhｹQ7Xﾀﾁﾑﾆ8ﾋ8qﾆﾌｽｷwKk8UDBESD,
+            slash_receiver: soraQｺUCﾙsﾇｺﾚPｵｴ9eﾐzﾛZﾜhQCRﾐｶｷﾑﾕﾐﾔ2ﾇhｺrhEﾙｦ5wgKo8LｹﾏLrヰﾕVﾄｸﾊｵPﾜM3TN66,
             slash_outlier_amount: Quantity(
                 Numeric {
                     mantissa: 1,
@@ -1559,6 +1560,7 @@ Root {
                 max_native_steps: 16,
                 max_source_entries: 65536,
                 max_source_statements: 16384,
+                worker_threads: None,
             },
             execution_mode: Cpu,
             poseidon_mode: Cpu,
@@ -1688,15 +1690,15 @@ Root {
                 scale: 0,
             },
         ),
-        citizenship_escrow_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+        citizenship_escrow_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
         min_bond_amount: Quantity(
             Numeric {
                 mantissa: 150,
                 scale: 0,
             },
         ),
-        bond_escrow_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
-        slash_receiver_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+        bond_escrow_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
+        slash_receiver_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
         slash_double_vote_bps: 2500,
         slash_invalid_proof_bps: 5000,
         slash_ineligible_proof_bps: 1500,
@@ -1712,8 +1714,8 @@ Root {
             SimpleThreshold,
         },
         viral_incentives: ViralIncentives {
-            incentive_pool_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
-            escrow_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+            incentive_pool_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
+            escrow_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
             reward_asset_definition_id: AssetDefinitionId {
                 aid_bytes: [
                     59,
@@ -1801,7 +1803,7 @@ Root {
                 45,
             ],
         },
-        sorafs_pin_fee_treasury_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+        sorafs_pin_fee_treasury_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
         sorafs_pricing: PricingScheduleRecord {
             version: 1,
             currency_code: "xor",
@@ -1927,9 +1929,6 @@ Root {
             session_lifetime_blocks: 37600,
             max_fresh_ballots_per_session: 1,
         },
-        parliament_tle_partial_release_signer_provider_handle: None,
-        parliament_tle_partial_release_signer_provider_revision: None,
-        parliament_tle_partial_release_signer_provider_policy_digest: None,
         rules_committee_size: 50,
         agenda_council_size: 150,
         interest_panel_size: 12,

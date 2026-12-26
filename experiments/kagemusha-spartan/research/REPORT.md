@@ -1,3 +1,5 @@
+> The [historical output index](../LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 **I would replace the twelve-proof Pasta pipeline with a direct, zero-knowledge small-field recursive prover, and change Payment to carry the sender’s completed Send proof.** That removes the Q/A/W staging, the separate transported sigma, duplicate signature verification, and the four-proof compression tail.
 
 Historical research record. See [the experiment README](../README.md) for current implementation status and production gaps.
@@ -63,7 +65,7 @@ There is no known universal “minimum number of constraints” for this stateme
 | Incoming sigma verifier Q0 | **301,653 assigned cells** |
 | Entire measured eleven-stage chain, excluding final Omega | **7,489,708 assigned cells** |
 
-The signature numbers are documented in the [P-256 gadget](../../../crates/iroha_plonk_gadgets/src/p256/mod.rs). The genuine stage census is in the [November 6 prototype measurements](../../../output/kagemusha-nova-folding-20261106/RESULTS.md). The 66-column figure describes the later signature-plus-fold-frame relation; the underlying signature circuit has 17 advice columns.
+The signature numbers are documented in the [P-256 gadget](../../../crates/iroha_plonk_gadgets/src/p256/mod.rs). The genuine stage census is in the [November 6 prototype measurements](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md). The 66-column figure describes the later signature-plus-fold-frame relation; the underlying signature circuit has 17 advice columns.
 
 A reasonable reconstruction of ordinary Receive’s useful application statement is:
 
@@ -74,7 +76,7 @@ A reasonable reconstruction of ordinary Receive’s useful application statement
 - bounded balance, sequence, policy and identifier checks;
 - exact byte and statement binding.
 
-That is approximately **0.6–0.75 million useful active cells in today’s gadgets**, excluding recursive verification and staging overhead. It is an engineering reconstruction, not a measured monolithic circuit. The local folding study independently brackets a stripped construction, still including incoming proof verification and folding machinery, at **2.2–3.0 million large-field cells**. [Derivation.](../../../output/kagemusha-nova-folding-20261106/RESULTS.md)
+That is approximately **0.6–0.75 million useful active cells in today’s gadgets**, excluding recursive verification and staging overhead. It is an engineering reconstruction, not a measured monolithic circuit. The local folding study independently brackets a stripped construction, still including incoming proof verification and folding machinery, at **2.2–3.0 million large-field cells**. [Derivation.](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md)
 
 The maps are also concrete. An indexed-tree insertion performs approximately four depth-32 traversals, plus leaf/value hashing. Two inserts and separate nonmembership therefore represent about **nine logical depth-32 traversals**, not an enormous general database computation. [IMT implementation.](../../../crates/iroha_plonk_gadgets/src/imt.rs)
 
@@ -292,7 +294,7 @@ I would reuse the operation relations, native witness semantics, authenticated s
 | **Fast hash proof plus Groth16/KZG-style compact wrapper** | Fast inner proof plausible; total currently unsubstantiated | Very small final transport; mature verifier techniques | Wrapper must run every payment; trusted setup/additional assumptions; foreign-field verifier circuit |
 | **SuperNeo or WARP/Arc accumulation plus per-payment final proof** | No defensible Pixel 6 total yet | Potentially excellent repeated-step cost | Terminal decision, hiding and compact transport remain; highest research risk |
 
-The Pasta alternative has unusually useful local evidence. One current k16 IPA opening costs approximately **25 billion Mac retired instructions**. Calibrating very roughly against your 356-billion-instruction proof taking 23 seconds on Pixel gives about **1.6 seconds per opening**. Two openings already spend the target before commitments, sumchecks or application work. This is a current-kernel projection, not a physical lower bound. [Measurements.](../../../output/kagemusha-nova-folding-20261106/RESULTS.md)
+The Pasta alternative has unusually useful local evidence. One current k16 IPA opening costs approximately **25 billion Mac retired instructions**. Calibrating very roughly against your 356-billion-instruction proof taking 23 seconds on Pixel gives about **1.6 seconds per opening**. Two openings already spend the target before commitments, sumchecks or application work. This is a current-kernel projection, not a physical lower bound. [Measurements.](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md)
 
 Flattening millions of cells into one IPA vector reduces commitment-message count but increases the linear opening work. Keeping many short columns avoids that increase but makes the proof larger. A new Spartan construction must resolve that tradeoff rather than assume both advantages.
 

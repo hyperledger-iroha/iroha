@@ -14,7 +14,7 @@ documentation.workspace = true
 license.workspace = true
 keywords.workspace = true
 categories.workspace = true
-build = "../../build-support/script.rs"
+build = "build.rs"
 
 [lints]
 workspace = true
@@ -23,6 +23,7 @@ workspace = true
 default = ["daemon", "irohad_lib/default"]
 daemon = ["irohad_lib/daemon", "telemetry", "schema-endpoint", "gost", "sm", "dag-recovery-verify", "expensive-telemetry"]
 external-software-signer-bin = ["daemon"]
+pq-launcher-bin = ["daemon"]
 dev-tools = ["daemon", "irohad_lib/dev-tools"]
 accel-metal = ["fastpq-gpu", "irohad_lib/accel-metal"]
 accel-cuda = ["fastpq-gpu", "irohad_lib/accel-cuda"]
@@ -48,6 +49,11 @@ path = "src/bin/iroha3d.rs"
 required-features = ["daemon"]
 
 [[bin]]
+name = "iroha3d_pq"
+path = "src/bin/iroha3d_pq.rs"
+required-features = ["pq-launcher-bin"]
+
+[[bin]]
 name = "iroha3d_taira"
 path = "src/bin/iroha3d_taira.rs"
 required-features = ["daemon"]
@@ -70,6 +76,11 @@ required-features = ["external-software-signer-bin"]
 [[bin]]
 name = "iroha_test_runtime_provider_broker"
 path = "src/bin/iroha_test_runtime_provider_broker.rs"
+required-features = ["test-network-disposable-broker"]
+
+[[bin]]
+name = "iroha_test_amx_crash"
+path = "src/bin/iroha_test_amx_crash.rs"
 required-features = ["test-network-disposable-broker"]
 
 [dependencies]

@@ -24,7 +24,6 @@ mod i18n;
 /// Deployment-injected factory for the supervised private Musubi publication service.
 pub mod musubi_publication_service;
 mod network_relay;
-/// Fixed-name runtime secrets of a `data_dir` node.
 #[cfg(feature = "daemon")]
 pub mod node_secrets;
 /// Asynchronous Nexus DPN fee settlement relay.
@@ -35,13 +34,14 @@ mod panic_recovery;
 mod peers_gossiper_topology_sync;
 /// `--check-replay`: replay a copy of the stopped node's store with this build.
 mod replay_check;
+pub use replay_check::fee_evidence_export::Options as FeeEvidenceExportArgs;
 mod runtime_checkpoint_delivery;
 /// Platform-fixed local runtime-provider broker used by the stock launcher.
 mod runtime_provider_broker;
 /// Deployment-owned runtime-provider registry boundary for the standard launcher.
 pub mod runtime_provider_registry;
 /// In-node SCCP keeper with a node-generated keeper key.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "sccp_keeper.rs"]
 mod sccp_keeper;
 mod sccp_staking_policy;
@@ -65,6 +65,9 @@ pub mod sorafs_por_replay_archive_runtime;
 pub mod sorafs_provider_ingest_finalized_query;
 /// Supervised finalized-ledger `SoraFS` provider-ingest worker.
 pub mod sorafs_provider_ingest_runtime;
+/// Independent, policy-bounded issuer for finalized original-copy losses.
+#[cfg(any(unix, windows))]
+mod sorafs_recovery_issuer;
 /// Native authenticated remote repair chunk reader.
 pub mod sorafs_repair_source;
 /// Immutable finalized-ledger query adapter for the reputation runtime.
@@ -73,6 +76,8 @@ pub mod sorafs_reputation_finalized_query;
 pub mod sorafs_reputation_runtime;
 /// Supervised finalized reserve-event transparency ingestion.
 pub mod sorafs_reserve_transparency_runtime;
+/// What an optional `SoraFS` service does when it cannot go on.
+mod sorafs_service_supervision;
 /// Qualified stream-token gateway admission and durable callback reconciliation.
 mod sorafs_stream_token_gateway_runtime;
 /// Bounded local readers for startup trust-root artifacts.
@@ -124,7 +129,7 @@ use iroha_core::{
     },
     state::{State, StateReadOnly as _, World, WorldReadOnly as _},
     streaming::{ManifestPublisher, run_ticket_event_listener},
-    sumeragi::filter_validators_from_trusted,
+    sumeragi::{filter_validators_from_trusted, finality::pq::service::PqFinalityRuntimeV1},
 };
 #[cfg(test)]
 use iroha_core::{block::ValidBlock, sumeragi::network_topology::Topology};
@@ -244,7 +249,8 @@ fn torii_receipt_signer_or_derived(
     Ok(key)
 }
 /// Retain both private-settlement signing capabilities from the original node key.
-/// Torii owns Emergency Fast refusal and durable-store admission; key custody is always validated.
+/// The key signs in its own committee suite (BLS-normal or ML-DSA-65). Torii owns
+/// Emergency Fast refusal and durable-store admission; key custody is always validated.
 fn private_settlement_signers_from_node_key(
     node_key_pair: &KeyPair,
 ) -> ReportResult<
@@ -263,9 +269,8 @@ fn private_settlement_signers_from_node_key(
             .map_err(|error| Report::new(StartError::StartTorii).attach(error))?;
     Ok((Arc::new(availability), Arc::new(phase)))
 }
-type ConsensusHandshakeMeta = ConsensusHandshakeMetadata;
-fn parse_handshake_meta_str(raw: &str) -> Result<ConsensusHandshakeMeta, norito::Error> {
-    let metadata: ConsensusHandshakeMeta =
+fn parse_handshake_meta_str(raw: &str) -> Result<ConsensusHandshakeMetadata, norito::Error> {
+    let metadata: ConsensusHandshakeMetadata =
         norito::json::from_str(raw).map_err(norito::json::Error::into_core_error)?;
     metadata
         .validate()
@@ -449,7 +454,7 @@ fn confidential_handshake_policy_digest(
 // Preserve the canonical parser's original cause; callers own any startup context.
 fn decode_consensus_handshake_meta(
     payload: &Json,
-) -> Result<ConsensusHandshakeMeta, norito::Error> {
+) -> Result<ConsensusHandshakeMetadata, norito::Error> {
     parse_handshake_meta_str(payload.get())
 }
 type SharedSoraFsProviderCache = Arc<tokio::sync::RwLock<iroha_torii::sorafs::ProviderAdvertCache>>;
@@ -915,6 +920,20 @@ pub struct StartupArgs {
     /// snapshot directory or the tiered-state directory, and never opens runtime-only secrets.
     #[arg(long, conflicts_with_all = ["check_config", "check_storage", "managed_listeners"])]
     pub check_replay: bool,
+    /// Export the restored Taira replay index and original Kura frames into a new
+    /// private directory after a matched offline replay from the migration snapshot.
+    #[arg(
+        long,
+        value_name = "NEW_DIRECTORY",
+        requires = "check_replay",
+        conflicts_with_all = [
+            "export_runtime_checkpoint", "receive_runtime_checkpoint_from", "fee_evidence_output",
+            "recover_stock_row", "rehearse_sorafs_repair", "rehearse_taira_activation",
+            "rehearse_taira_keyed_state", "runtime_addition_review_request",
+            "world_payout_export_request", "ironwood_context_export_request",
+        ]
+    )]
+    pub export_taira_history: Option<PathBuf>,
     /// Restore the exact retained checkpoint at HEIGHT and reproduce the stopped store's
     /// certified suffix before signing one startup-floor statement as Norito JSON.
     ///
@@ -982,6 +1001,13 @@ pub struct StartupArgs {
     /// never reads a validator key for it, signs or publishes a block.
     #[arg(long, requires = "check_replay", conflicts_with_all = ["export_runtime_checkpoint", "rehearse_sorafs_repair", "rehearse_taira_activation", "runtime_addition_review_request", "world_payout_export_request", "ironwood_context_export_request"])]
     pub rehearse_taira_keyed_state: bool,
+    /// Recover one public Stock session proof from its exact re-executed height.
+    /// Requires a complete matched replay and an earlier starting point.
+    #[arg(long, value_name = "HEIGHT:SESSION_HEX", value_parser = replay_check::stock_row::selection, requires_all = ["check_replay", "stock_row_output"], conflicts_with_all = ["export_runtime_checkpoint", "rehearse_sorafs_repair", "rehearse_taira_activation", "rehearse_taira_keyed_state", "runtime_addition_review_request", "world_payout_export_request", "ironwood_context_export_request"])]
+    pub recover_stock_row: Option<(u64, iroha_crypto::Hash)>,
+    /// Fresh private directory for the recovered public row outside node and config stores.
+    #[arg(long, value_name = "NEW_DIRECTORY", requires_all = ["check_replay", "recover_stock_row"])]
+    pub stock_row_output: Option<PathBuf>,
     /// After matched `--check-replay`, inspect SoraFS authority upgrade inputs at the exact
     /// historical cut asserted by this closed JSON request. Inspect only: no draft or signing.
     #[arg(long, value_name = "REQUEST_JSON", requires_all = ["check_replay", "runtime_addition_review_output"], conflicts_with = "rehearse_sorafs_repair")]
@@ -1005,6 +1031,9 @@ pub struct StartupArgs {
     /// Fresh restricted directory under the original operator's private evidence parent.
     #[arg(long, value_name = "NEW_DIRECTORY", requires_all = ["check_replay", "ironwood_context_export_request"])]
     pub ironwood_context_export_output: Option<PathBuf>,
+    /// Offline, operator-only finality anchors and authenticated fee windows.
+    #[command(flatten)]
+    pub fee_evidence: FeeEvidenceExportArgs,
     /// Require this registered account to retain `SoraCloud` deployment authority
     /// after executing the exact signed genesis during offline validation.
     #[arg(long, value_name = "ACCOUNT_ID", requires = "check_config")]
@@ -1028,6 +1057,22 @@ pub struct StartupArgs {
     /// after a data loss.
     #[arg(long)]
     pub sumeragi_assert_fresh_key: bool,
+    /// Quarantine this node's Sumeragi safety records at this boot only, after an uncertain
+    /// restoration (Sumeragi spec §7.4 rule 5).
+    ///
+    /// Before the record store opens, the records directory is durably renamed aside
+    /// (`<name>.quarantined-<k>`, never read again) and the installation log is kept, so every
+    /// key anchors again through probes of `2f + 1` other validators before it signs. Pass it
+    /// once after any restore or clone of an image that contains the records, any copy of record
+    /// files, or any doubt. It is a node-local safety action, not a protocol toggle, and always
+    /// safe; restore at most `f` validators of a committee at a time.
+    /// The Taira launcher requests this while the restored record store contains
+    /// its operator marker. Native quarantine moves the marker with the records.
+    #[arg(long, conflicts_with_all = [
+        "sumeragi_assert_fresh_key", "check_config", "check_storage", "check_replay",
+        "attest_runtime_floor", "receive_runtime_checkpoint_from"
+    ])]
+    pub sumeragi_storage_restored: bool,
     /// Private managed-worker endpoint supplying the already-bound runtime listeners.
     #[arg(long, hide = true, requires = "managed_listener_deadline_ns", conflicts_with_all = ["check_config", "check_storage"])]
     pub managed_listeners: Option<PathBuf>,
@@ -2364,16 +2409,48 @@ fn sumeragi_node_config(
     assert_fresh_key: bool,
 ) -> iroha_core::sumeragi::node::NodeConfig {
     let store_dir = config.kura.store_dir.resolve_relative_path();
-    let mut bodies = store_dir.file_name().unwrap_or_default().to_os_string();
-    bodies.push("-sumeragi-bodies");
     iroha_core::sumeragi::node::NodeConfig {
+        role: config.sumeragi.role,
         records_dir: config.sumeragi.records_dir.clone(),
         installation_log: config.sumeragi.installation_log.clone(),
-        bodies_dir: store_dir.with_file_name(bodies),
+        bodies_dir: sumeragi_bodies_dir(&store_dir),
         local: config.sumeragi.local,
         assert_fresh_key,
         retired_keys: config.sumeragi.retired_keys.clone(),
     }
+}
+
+fn sumeragi_bodies_dir(store_dir: &Path) -> PathBuf {
+    let mut bodies = store_dir.file_name().unwrap_or_default().to_os_string();
+    bodies.push("-sumeragi-bodies");
+    store_dir.with_file_name(bodies)
+}
+
+/// Quarantine the node's Sumeragi safety records for `--sumeragi-storage-restored` (§7.4 rule 5)
+/// before anything opens them: the records directory goes aside and the installation log stays.
+fn quarantine_sumeragi_records(
+    records_dir: &Path,
+    installation_log: &Path,
+    kura_dir: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let quarantined = iroha_core::sumeragi::records::quarantine_record_store(
+        records_dir,
+        installation_log,
+        &[kura_dir, &sumeragi_bodies_dir(kura_dir)],
+    )?;
+    match &quarantined {
+        Some(aside) => iroha_logger::warn!(
+            records = %records_dir.display(),
+            quarantined = %aside.display(),
+            "operator declared a restoration: Sumeragi safety records quarantined; every key \
+             anchors through probes before it signs"
+        ),
+        None => iroha_logger::warn!(
+            records = %records_dir.display(),
+            "operator declared a restoration: no Sumeragi safety records to quarantine"
+        ),
+    }
+    Ok(quarantined)
 }
 
 /// Resolve the writer's signing identity against the same startup verification key.
@@ -2391,6 +2468,17 @@ fn snapshot_signing_key(config: &Config) -> Result<KeyPair, String> {
         return Err("snapshot signing key does not match the configured verification key".into());
     }
     Ok(signing)
+}
+
+// Torii exits the process directly on failure, before the supervisor can render
+// a report. Retain only the public failure class and tolerate a closed pipe.
+fn write_torii_exit_diagnostic(mut output: impl std::io::Write, error: &iroha_torii::Error) {
+    let record: &[u8] = match error {
+        iroha_torii::Error::StartServer => b"[supervisor child=torii reason=server_start_failed]\n",
+        iroha_torii::Error::FailedExit => b"[supervisor child=torii reason=server_exit_failed]\n",
+        _ => b"[supervisor child=torii reason=server_error]\n",
+    };
+    let _ = output.write_all(record);
 }
 
 /// Keep the node's Sumeragi instance until shutdown. A stopped instance (a worker thread
@@ -2491,7 +2579,12 @@ impl Iroha {
         ),
         StartError,
     > {
-        let prepared = Box::pin(PreparedStartup::prepare(config, genesis)).await?;
+        let prepared = Box::pin(PreparedStartup::prepare(
+            config,
+            genesis,
+            runtime_deps.sumeragi_pq_finality.as_deref(),
+        ))
+        .await?;
         Box::pin(Self::activate_with_runtime_deps(
             build,
             prepared,
@@ -2544,6 +2637,7 @@ impl Iroha {
             block_count,
             prepared_sumeragi,
             fastpq_replay_seed,
+            provider_replay_seed,
             signed_consensus_mode,
             frozen_startup_lane_manifests,
             frozen_startup_lane_compliance,
@@ -2854,7 +2948,7 @@ impl Iroha {
         // leave a detached infinite thread behind.
         if !emergency_fast {
             let deadlock_shutdown = supervisor.shutdown_signal();
-            supervisor.monitor(tokio::spawn(async move {
+            supervisor.monitor_named("deadlock_monitor", tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         () = deadlock_shutdown.receive() => break,
@@ -2876,7 +2970,7 @@ impl Iroha {
         } else {
             let child = Kura::start(kura.clone(), supervisor.shutdown_signal())
                 .map_err(|err| Report::new(StartError::InitKura).attach(err))?;
-            supervisor.monitor(child);
+            supervisor.monitor_named("kura_writer", child);
         }
         // Global diagnostic publication is an activation side effect, never a prepared-state
         // or provider-failure side effect. Native preparation owns its direct event sender.
@@ -3006,47 +3100,53 @@ impl Iroha {
                 .baseline_consensus_policy_digest()
         });
         // Every final handshake, including a restored or emergency-Fast node,
-        // binds the same authenticated original genesis fee policy. Current-height
-        // monetary updates must not prevent an older peer from joining the chain.
-        let handshake_genesis = effective_genesis.ok_or_else(|| {
-            Report::new(StartError::InitKura)
-                .attach("native handshake requires exact signed genesis")
-        })?;
-        let mut config_caps = if emergency_fast {
+        // binds the original signed execution and fee policies. Later activations
+        // can change the required host profiles without changing either identity.
+        // A Taira-adopted node has no stored genesis: its pinned signed origin
+        // supplies both policies and the native configuration fingerprint.
+        let signed_genesis = || {
+            effective_genesis.ok_or_else(|| {
+                Report::new(StartError::InitKura)
+                    .attach("native handshake requires exact signed genesis")
+            })
+        };
+        let config_caps = if let Some(origin) = kura.taira_origin() {
+            if emergency_fast || effective_genesis.is_some() || prepared_sumeragi.is_none() {
+                return Err(Report::new(StartError::InitKura)
+                    .attach("Taira handshake requires completed strict adoption"));
+            }
+            build_taira_consensus_config_caps(
+                &state.nexus_snapshot(),
+                origin,
+                compliance_policy_digest,
+                lane_manifest_policy_digest,
+            )
+        } else if emergency_fast {
             build_signed_genesis_consensus_config_caps(
                 &config.nexus,
-                handshake_genesis,
+                signed_genesis()?,
                 compliance_policy_digest,
                 lane_manifest_policy_digest,
             )
         } else {
             build_signed_genesis_consensus_config_caps(
                 &state.nexus_snapshot(),
-                handshake_genesis,
+                signed_genesis()?,
                 compliance_policy_digest,
                 lane_manifest_policy_digest,
             )
         }?;
-        // Peers admit each other by the consensus mode, the Sumeragi protocol version and the
-        // instance id (`I`: the genesis block and the chain id) as the consensus fingerprint.
-        let consensus_fingerprint = if let Some(prepared) = prepared_sumeragi.as_ref() { prepared.instance() } else {
-            let genesis = effective_genesis.ok_or_else(|| {
-                Report::new(StartError::InitKura)
-                    .attach("emergency Fast startup found no signed genesis block")
-            })?;
-            iroha_core::sumeragi::node::root_instance(genesis, config.common.chain.as_ref())
+        // The instance binds root scope, network and chain. The native configuration
+        // separately binds the initial epoch and explicit Sumeragi parameters.
+        let consensus_fingerprint = if let Some(prepared) = prepared_sumeragi.as_ref() {
+            if <[u8; 32]>::from(prepared.config_fingerprint()) != config_caps.native_config_fingerprint {
+                return Err(Report::new(StartError::InitKura)
+                    .attach("prepared native configuration differs from signed handshake genesis"));
+            }
+            prepared.instance()
+        } else {
+            iroha_core::sumeragi::node::root_instance(signed_genesis()?, config.common.chain.as_ref())
                 .map_err(|error| Report::new(StartError::InitKura).attach(error))?
-        };
-        config_caps.native_config_fingerprint = match prepared_sumeragi.as_ref() {
-            Some(prepared) => prepared.config_fingerprint().into(),
-            None => iroha_core::sumeragi::node::consensus_configuration_fingerprint(
-                effective_genesis.ok_or_else(|| {
-                    Report::new(StartError::InitKura)
-                        .attach("native handshake requires exact signed genesis")
-                })?,
-            )
-            .map_err(|error| Report::new(StartError::InitKura).attach(error))?
-            .into(),
         };
         // The handshake requires what the committed selection activates; the listener below
         // replaces the requirement whenever a change set activates.
@@ -3137,7 +3237,7 @@ impl Iroha {
         .await
         .attach_with(|| config.network.address.clone().into_attachment())
         .change_context(StartError::StartP2p)?;
-        supervisor.monitor(child);
+        supervisor.monitor_named("peer_network", child);
         let mut streaming = iroha_core::streaming::StreamingHandle::with_key_material(
             config.streaming.key_material.clone(),
         )
@@ -3180,7 +3280,7 @@ impl Iroha {
         if !emergency_fast {
             let streaming_events_handle = streaming.clone();
             let ticket_events_rx = events_sender.subscribe();
-            supervisor.monitor(tokio::spawn(async move {
+            supervisor.monitor_named("streaming_ticket_events", tokio::spawn(async move {
                 run_ticket_event_listener(streaming_events_handle, ticket_events_rx).await;
             }));
         }
@@ -3304,11 +3404,13 @@ impl Iroha {
         let state: Arc<State> = state;
         #[cfg(any(unix, windows))]
         if let Some(native) = native_provider_ingest.as_ref() {
-            native.bind_state(Arc::clone(&state)).map_err(|error| {
-                Report::new(StartError::StartTorii).attach(format!(
-                    "native provider ingest State binding rejected: {error}"
-                ))
-            })?;
+            native
+                .bind_state(Arc::clone(&state), supervisor.shutdown_signal())
+                .map_err(|error| {
+                    Report::new(StartError::StartTorii).attach(format!(
+                        "native provider ingest State binding rejected: {error}"
+                    ))
+                })?;
         }
         #[cfg(feature = "telemetry")]
         if let Some((queue_task, telemetry_task, registry_cfg_task)) =
@@ -3316,7 +3418,7 @@ impl Iroha {
         {
             let state_task = Arc::clone(&state);
             let watcher_shutdown = supervisor.shutdown_signal();
-            supervisor.monitor(tokio::spawn(async move {
+            supervisor.monitor_named("lane_manifests", tokio::spawn(async move {
                 queue_task
                     .watch_lane_manifests_task(
                         Some(telemetry_task),
@@ -3333,7 +3435,7 @@ impl Iroha {
         if let Some((queue_task, registry_cfg_task)) = lane_manifest_task {
             let state_task = Arc::clone(&state);
             let watcher_shutdown = supervisor.shutdown_signal();
-            supervisor.monitor(tokio::spawn(async move {
+            supervisor.monitor_named("lane_manifests", tokio::spawn(async move {
                 queue_task
                     .watch_lane_manifests_task(
                         None,
@@ -3362,7 +3464,7 @@ impl Iroha {
             )
             .change_context(StartError::StartTorii)
             .attach("register authoritative Kura resource and IVM telemetry before serving diagnostics")?;
-            supervisor.monitor(child);
+            supervisor.monitor_named("telemetry", child);
             telemetry
         };
         #[cfg(feature = "telemetry")]
@@ -3370,7 +3472,7 @@ impl Iroha {
             start_telemetry(&logger, &config, &telemetry, &mut supervisor).await;
             log_startup_trace("irohad.telemetry.ready", startup_trace_started_at);
         }
-        supervisor.monitor(tokio::spawn(run_required_host_profiles_listener(
+        supervisor.monitor_named("required_host_profiles", tokio::spawn(run_required_host_profiles_listener(
             Arc::clone(&state),
             required_host_profiles,
             events_sender.subscribe(),
@@ -3392,11 +3494,11 @@ impl Iroha {
             network.clone(),
             supervisor.shutdown_signal(),
         );
-        supervisor.monitor(child);
+        supervisor.monitor_named("peers_gossiper", child);
         let peers_gossiper_topology_state = Arc::clone(&state);
         let peers_gossiper_topology_handle = peers_gossiper.clone();
         let peers_gossiper_topology_shutdown = supervisor.shutdown_signal();
-        supervisor.monitor(tokio::spawn(async move {
+        supervisor.monitor_named("peer_topology", tokio::spawn(async move {
             peers_gossiper_topology_sync::run(
                 peers_gossiper_topology_state,
                 peers_gossiper_topology_handle,
@@ -3482,6 +3584,11 @@ impl Iroha {
                         state_height = 0,
                         kura_tip_height = 0,
                         "opened empty daemon-owned finalized provider-ingest archive; genesis capture will establish its first anchor"
+                    );
+                }
+                sorafs_provider_ingest_finalized_query::ProviderIngestFinalizedArchiveStartupModeV1::Recovering => {
+                    iroha_logger::warn!(
+                        "provider ingest is suspended while certified archive coverage is restored"
                     );
                 }
                 sorafs_provider_ingest_finalized_query::ProviderIngestFinalizedArchiveStartupModeV1::Qualified {
@@ -3617,7 +3724,9 @@ impl Iroha {
                 |signer| signer.authority(),
             );
         let soracloud_local_peer_id = config.common.trusted_peers.value().myself.id().to_string();
-        // A failed host prerequisite must not leave newly emitted consensus WAL.
+        // An invalid configuration must fail before consensus can emit WAL. A host whose hosting
+        // is fenced, also because an earlier guest may still run, validates like any other and
+        // submits its withdrawal.
         let prepared_soracloud_runtime = if emergency_fast {
             None
         } else {
@@ -3627,12 +3736,18 @@ impl Iroha {
                         &config.soracloud_runtime,
                     )
                     .with_local_host_identity(
-                        soracloud_local_validator_account_id.clone(),
-                        soracloud_local_peer_id.clone(),
+                        soracloud_local_validator_account_id,
+                        soracloud_local_peer_id,
                     ),
                     Arc::clone(&state),
                 )
-                .preflight_startup()
+                // Capture the pre-consensus session. The manager starts only after
+                // threshold-signer preflight attests the same local seat below.
+                .with_startup_beacon_provider(
+                    config.common.trusted_peers.value().myself.id(),
+                    runtime_deps.sumeragi_global_beacon_partial_signer.as_deref(),
+                )
+                .preflight_startup(&sorafs_storage_config)
                 .map_err(|error| {
                     Report::new(StartError::StartTorii).attach(format!(
                         "failed to qualify Soracloud host prerequisites before consensus: {error:#}"
@@ -3693,11 +3808,12 @@ impl Iroha {
                         network.subscriber_queue_cap().get(),
                     )
                     .map_err(|error| {
-                        Report::new(StartError::StartP2p)
-                            .attach(format!("failed to start Sumeragi: {error}"))
+                        Report::new(error)
+                            .change_context(StartError::StartP2p)
+                            .attach("failed to start Sumeragi")
                     })?;
                 let handle = node.handle();
-                supervisor.monitor(Child::new(
+                supervisor.monitor_named("sumeragi", Child::new(
                     tokio::spawn(supervise_sumeragi(node, supervisor.shutdown_signal())),
                     OnShutdown::Wait(Duration::from_secs(5)),
                 ));
@@ -3736,12 +3852,31 @@ impl Iroha {
                 Report::new(StartError::StartP2p)
                     .attach(format!("failed to start transaction gossip: {error}"))
             })?;
-            supervisor.monitor(child);
+            supervisor.monitor_named("transaction_gossiper", child);
             tx_gossiper
+        };
+        // The launcher attaches custody only for a signed PQ beacon epoch.
+        // Start this independent worker with the live native recovery gate.
+        let pq_beacon = if let Some(handle) = sumeragi.as_ref()
+            && state.pq_beacon_custody_attached()
+        {
+            let (sender, receiver) = iroha_core::sumeragi::pq_beacon::live::channel();
+            supervisor.monitor(iroha_core::sumeragi::pq_beacon::live::start(
+                Arc::clone(&state),
+                handle.clone(),
+                config.common.key_pair.clone(),
+                network.clone(),
+                receiver,
+                supervisor.shutdown_signal(),
+            ));
+            Some(sender)
+        } else {
+            None
         };
         // Native service commissioning can itself need a transaction committed by the peers.
         let (torii_started, relay_task) = network_relay::NetworkRelay {
             state: Arc::clone(&state),
+            pq_beacon,
             local_peer: config.common.trusted_peers.value().myself.id().clone(),
             da_relay_period,
             tx_gossiper,
@@ -3754,19 +3889,28 @@ impl Iroha {
             emergency_fast,
         }
         .commission(managed_launch, supervisor.shutdown_signal());
-        supervisor.monitor(task::spawn(relay_task));
+        supervisor.monitor_named("network_relay", task::spawn(relay_task));
         if let Some(handle) = sumeragi.as_ref() {
             // Storage maintenance is authorized only by completed native recovery.
             // A failed consensus owner revokes further snapshot publication.
-            supervisor.monitor(SnapshotMaker::start(
+            supervisor.monitor_named("snapshot_maker", SnapshotMaker::start(
                 snapshot_maker,
                 Arc::clone(&state),
                 handle.startup_recovery(),
                 supervisor.shutdown_signal(),
             ));
+            if let Some(runtime) = runtime_deps.sumeragi_pq_finality.clone() {
+                supervisor.monitor(iroha_core::sumeragi::finality::pq::service::start(
+                    Arc::clone(&state),
+                    handle.identity().clone(),
+                    handle.startup_recovery(),
+                    supervisor.shutdown_signal(),
+                    runtime,
+                ));
+            }
             // Current attestations read only their tip pair once this child has
             // minted the retained authority after the same completed recovery.
-            supervisor.monitor(
+            supervisor.monitor_named("retained_attestations",
                 iroha_core::sumeragi::finality::RetainedAttestationProducer::start(
                     Arc::clone(&state),
                     handle.startup_recovery(),
@@ -3870,35 +4014,6 @@ impl Iroha {
             runtime_deps.sorafs_reserve_transaction_signer.clone();
         let sorafs_orderbook_transaction_signer =
             runtime_deps.sorafs_orderbook_transaction_signer.clone();
-        let soracloud_operator_preseed_store = if !emergency_fast
-            && config.soracloud_runtime.inrou.enabled
-            && !sorafs_storage_config.enabled()
-        {
-            let store = Arc::new(
-                sorafs_node::store::StorageBackend::new(sorafs_storage_config.clone()).map_err(
-                    |error| {
-                        Report::new(StartError::StartTorii).attach(format!(
-                            "failed to open the local operator-preseed SoraFS store for Inrou hydration: {error}"
-                        ))
-                    },
-                )?,
-            );
-            let qualified_manifest_digests =
-                sorafs_node::operator_preseed::validate_operator_preseed_store_receipts(
-                &store,
-                sorafs_storage_config.max_capacity_bytes().0,
-                &soracloud_local_validator_account_id.to_string(),
-                &soracloud_local_peer_id,
-            )
-            .map_err(|error| {
-                Report::new(StartError::StartTorii).attach(format!(
-                    "failed to validate durable local Inrou operator-preseed qualifications: {error}"
-                ))
-            })?;
-            Some((store, qualified_manifest_digests))
-        } else {
-            None
-        };
         let sorafs_moderation_transaction_signer =
             runtime_deps.sorafs_moderation_transaction_signer.clone();
         let sorafs_moderation_settlement_handoff =
@@ -4154,7 +4269,7 @@ impl Iroha {
                 Report::new(StartError::StartTorii)
                     .attach(format!("native attestation supervision rejected: {error}"))
             })?;
-            supervisor.monitor(child);
+            supervisor.monitor_named("native_attestation", child);
             Some(inventory)
         } else {
             None
@@ -4187,7 +4302,7 @@ impl Iroha {
                     panic!("supervised Governance DAG service failed: {error}");
                 }
             });
-            supervisor.monitor(Child::new(
+            supervisor.monitor_named("governance_dag", Child::new(
                 child,
                 OnShutdown::Wait(NODE_RUNTIME_SHUTDOWN_TIMEOUT),
             ));
@@ -4275,7 +4390,7 @@ impl Iroha {
                     "failed to initialise SoraFS provider-ingest runtime: {error:#}"
                 ))
             })?;
-            supervisor.monitor(child);
+            supervisor.monitor_named("sorafs_provider_ingest", child);
             let retention_worker = prepared_sorafs_provider_ingest_archive
                 .as_ref()
                 .ok_or_else(|| {
@@ -4289,9 +4404,11 @@ impl Iroha {
                             .as_ref()
                             .expect("provider ingest is disabled during emergency Fast startup"),
                     ),
+                    provider_replay_seed.ok_or_else(|| Report::new(StartError::InitKura)
+                        .attach("provider archive requires an original native replay seed"))?,
                     supervisor.shutdown_signal(),
                 );
-            supervisor.monitor(retention_worker);
+            supervisor.monitor_named("sorafs_archive_retention", retention_worker);
             Some(handle)
         } else {
             None
@@ -4404,7 +4521,7 @@ impl Iroha {
                     "failed to initialise committed SoraFS reputation runtime: {error:#}"
                 ))
             })?;
-            supervisor.monitor(child);
+            supervisor.monitor_named("sorafs_reputation", child);
             if let Some(scanner_config) = sorafs_reserve_transparency_config.as_ref() {
                 let child = sorafs_reserve_transparency_runtime::start(
                     scanner_config,
@@ -4420,7 +4537,7 @@ impl Iroha {
                         "failed to initialise finalized reserve transparency scanner: {error:#}"
                     ))
                 })?;
-                supervisor.monitor(child);
+                supervisor.monitor_named("sorafs_reserve_transparency", child);
             }
             Some(handle)
         } else {
@@ -4464,7 +4581,7 @@ impl Iroha {
                     "failed to initialise finalized PoR reputation worker: {error}"
                 ))
             })?;
-            supervisor.monitor(child);
+            supervisor.monitor_named("sorafs_por_reputation", child);
         } else if sorafs_node
             .as_ref()
             .is_some_and(|node| node.config().por_replay_archive_policy().is_some())
@@ -4516,7 +4633,24 @@ impl Iroha {
                     "failed to supervise stream-token gateway reconciliation: {error:#}"
                 ))
             })?;
-            supervisor.monitor(child);
+            supervisor.monitor_named("sorafs_stream_tokens", child);
+        }
+        if !emergency_fast && let Some(policy) = &config.torii.sorafs_repair.recovery {
+            #[cfg(any(unix, windows))]
+            supervisor.monitor(
+                sorafs_recovery_issuer::start(
+                    policy.clone(),
+                    &config,
+                    Arc::clone(&state),
+                    Arc::clone(&queue),
+                    supervisor.shutdown_signal(),
+                )
+                .map_err(|_| Report::new(StartError::StartTorii)
+                    .attach("invalid SoraFS recovery issuer policy, role, custody or network"))?,
+            );
+            #[cfg(not(any(unix, windows)))]
+            return Err(Report::new(StartError::StartTorii)
+                .attach("SoraFS recovery issuer requires native credential custody"));
         }
         let sorafs_hedging_billing_runtime = if let Some(hedging_billing_config) =
             sorafs_hedging_billing_config
@@ -4567,7 +4701,7 @@ impl Iroha {
                     "failed to initialise committed SoraFS hedging/billing runtime: {error:#}"
                 ))
             })?;
-            supervisor.monitor(child);
+            supervisor.monitor_named("sorafs_hedging_billing", child);
             Some(handle)
         } else {
             None
@@ -4586,26 +4720,13 @@ impl Iroha {
             None
         } else {
             let runtime_manager = prepared_soracloud_runtime
-                .expect("normal startup qualified the same manager before consensus")
+                .expect("normal startup checked the same manager before consensus")
                 .with_sorafs_node(sorafs_node::NodeHandle::clone(
                     sorafs_node
                         .as_ref()
                         .expect("Soracloud is disabled during emergency Fast startup"),
                 ))
                 .with_remote_stream_token_operator_from_config(&config);
-            let runtime_manager = if let Some((store, qualified_manifest_digests)) =
-                soracloud_operator_preseed_store
-            {
-                runtime_manager
-                    .with_operator_preseed_store(store, qualified_manifest_digests)
-                    .map_err(|error| {
-                        Report::new(StartError::StartTorii).attach(format!(
-                            "failed to attach qualified Inrou operator-preseed store: {error:#}"
-                        ))
-                    })?
-            } else {
-                runtime_manager
-            };
             let runtime_manager = if let Some(signer) = soracloud_runtime_mutation_signer {
                 let runtime_mutation_sink = QueuedSoracloudRuntimeMutationSink::new(
                     Arc::clone(&queue),
@@ -4635,7 +4756,7 @@ impl Iroha {
                     ))
                 })?;
             state.set_soracloud_runtime(Some(Arc::new(runtime.clone())));
-            supervisor.monitor(child);
+            supervisor.monitor_named("soracloud_runtime", child);
             Some(runtime)
         };
         // The relay only receives the authenticated replayed State. Emergency inspection
@@ -4648,20 +4769,20 @@ impl Iroha {
             )
             .map_err(|error| Report::new(StartError::StartAmxRelay).attach(error.to_string()))?;
             for child in children {
-                supervisor.monitor(child);
+                supervisor.monitor_named("amx_relay", child);
             }
         }
         // Native game-unit delivery uses committed peer pins and the existing validator
         // identity. No operator relay key, journal or external scheduler is involved.
         if !emergency_fast {
-            supervisor.monitor(game_partition::start(
+            supervisor.monitor_named("game_partition", game_partition::start(
                 Arc::clone(&state), Arc::clone(&queue),
                 config.common.key_pair.clone(), supervisor.shutdown_signal(),
             ));
         }
         // The SCCP keeper is a supervised task of its own and never aborts the node: its
         // public RPC delays neither block production nor any other task.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if !emergency_fast
             && let Some(child) = sccp_keeper::start(
                 Arc::clone(&state),
@@ -4672,11 +4793,11 @@ impl Iroha {
                 supervisor.shutdown_signal(),
             )
         {
-            supervisor.monitor(child);
+            supervisor.monitor_named("sccp_keeper", child);
         }
         ensure_operator_node_key_allowlisted(&mut config);
         let (kiso, child) = KisoHandle::start(config.clone());
-        supervisor.monitor(child);
+        supervisor.monitor_named("kiso", child);
         // Normal startup registers runtime update channels before Torii exposes the configuration
         // update endpoint. Fast never exposes that endpoint, so it also leaves
         // these mutable-runtime channels and their relay task absent.
@@ -4800,7 +4921,9 @@ impl Iroha {
         } else {
             None
         };
-        let (private_settlement_availability_signer, private_settlement_phase_signer) =
+        // Private settlement certificates follow the committee's suite, so the
+        // node key signs them directly on BLS-normal and ML-DSA-65 nodes alike.
+        let (private_availability_signer, private_phase_signer) =
             private_settlement_signers_from_node_key(&config.common.key_pair)?;
         // Keep the late by-value builder scratch in a separate synchronous call frame
         // instead of the activation poll; no State observation or startup stage moves.
@@ -4827,8 +4950,8 @@ impl Iroha {
             runtime_deps
         };
         let runtime_deps = runtime_deps
-            .with_private_settlement_availability_signer(private_settlement_availability_signer)
-            .with_private_settlement_phase_signer(private_settlement_phase_signer);
+            .with_private_settlement_availability_signer(private_availability_signer)
+            .with_private_settlement_phase_signer(private_phase_signer);
         let runtime_deps = if let Some(inventory) = native_provider_attestation_inventory.as_ref() {
             runtime_deps.with_sorafs_provider_attestation_inventory(Arc::clone(inventory))
         } else {
@@ -5023,7 +5146,7 @@ impl Iroha {
             // The diagnostic worker uses node-local trace resources, independently
             // of the committed proof validity policy.
             if let Some((_h, child)) = iroha_core::pipeline::zk_lane::start(&config.zk.trace) {
-                supervisor.monitor(Child::new(child, OnShutdown::Wait(Duration::from_secs(1))));
+                supervisor.monitor_named("zk_trace", Child::new(child, OnShutdown::Wait(Duration::from_secs(1))));
             }
             if let Some((_h, child)) =
                 iroha_core::fastpq::lane::start_with_backpressure_and_shutdown(
@@ -5034,7 +5157,7 @@ impl Iroha {
                     supervisor.shutdown_signal(),
                 )
             {
-                supervisor.monitor(Child::new(child, OnShutdown::Wait(Duration::from_secs(1))));
+                supervisor.monitor_named("fastpq_replay", Child::new(child, OnShutdown::Wait(Duration::from_secs(1))));
             }
         }
         let online_peers_provider = include!("main/online_peers_provider.rs");
@@ -5065,9 +5188,10 @@ impl Iroha {
         let torii = torii.with_local_peer_id(config.common.peer.id.clone());
         let torii_run = torii.start(supervisor.shutdown_signal(), torii_listener);
         let shutdown_on_failure = supervisor.shutdown_signal();
-        supervisor.monitor(Child::new(
+        supervisor.monitor_named("torii", Child::new(
             tokio::spawn(async move {
                 if let Err(err) = Box::pin(torii_run).await {
+                    write_torii_exit_diagnostic(std::io::stderr().lock(), err.current_context());
                     iroha_logger::error!(?err, "Torii failed to terminate gracefully");
                     shutdown_on_failure.send();
                     std::process::exit(1);
@@ -5086,7 +5210,7 @@ impl Iroha {
             // handle loss. Any pre-shutdown return means the supervised configuration
             // authority failed; restarting only this relay would preserve stale ACL or
             // handshake policy and is therefore deliberately not recoverable.
-            supervisor.monitor(tokio::task::spawn(async move {
+            supervisor.monitor_named("config_updates", tokio::task::spawn(async move {
                 if let Err(err) =
                     config_updates_relay(kiso, logger, net_for_relay, config_update_receivers).await
                 {
@@ -5111,7 +5235,7 @@ impl Iroha {
                     ))
                 })?;
             if let Some(child) = publication_child {
-                supervisor.monitor(child);
+                supervisor.monitor_named("musubi_publication", child);
             }
         }
         Ok(Self {
@@ -5151,7 +5275,7 @@ impl Iroha {
                         supervisor.shutdown_signal(),
                     )
                 };
-                supervisor.monitor(nts_child);
+                supervisor.monitor_named("nts", nts_child);
                 supervisor.shutdown_on_external_signal(shutdown_signal);
                 drop((original_state, original_kura));
                 Ok((node, async move {
@@ -5238,7 +5362,7 @@ fn monitor_optional_telemetry_task(
 ) {
     let shutdown = supervisor.shutdown_signal();
     let abort_on_drop = AbortTelemetryTaskOnDrop(handle.abort_handle());
-    supervisor.monitor(tokio::spawn(async move {
+    supervisor.monitor_named(task_name, tokio::spawn(async move {
         let _abort_on_drop = abort_on_drop;
         tokio::select! {
             result = &mut handle => {
@@ -5485,6 +5609,11 @@ async fn config_updates_relay(
     }
     Ok(())
 }
+// A single ML-DSA public key can displace the refusal from a bounded stderr
+// preview. Both startup paths report the failing field without printing keys.
+const GENESIS_AUTHORITY_MISMATCH: &str =
+    "genesis authority does not match configured genesis.public_key";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ResolvedGenesisTrustAnchor {
     public_key: PublicKey,
@@ -5530,10 +5659,7 @@ impl ResolvedGenesisTrustAnchor {
     fn verify(&self, block: &SignedBlock) -> ReportResult<(), StartError> {
         let embedded_key = genesis_public_key_from_genesis_block(block)?;
         if embedded_key != self.public_key {
-            return Err(Report::new(StartError::InitKura).attach(format!(
-                "genesis authority `{embedded_key}` does not match configured genesis.public_key `{}`",
-                self.public_key
-            )));
+            return Err(Report::new(StartError::InitKura).attach(GENESIS_AUTHORITY_MISMATCH));
         }
         let block_hash = block.hash();
         if block_hash != self.consensus_header_hash {
@@ -5587,11 +5713,17 @@ fn genesis_public_key_from_genesis_block(
     let first = block.external_transactions().next().ok_or_else(|| {
         Report::new(StartError::InitKura).attach("stored genesis block contains no transactions")
     })?;
-    let authority = first.authority();
-    authority.try_signatory().cloned().ok_or_else(|| {
-        Report::new(StartError::InitKura)
-            .attach("stored genesis transaction authority is not a single-key account")
-    })
+    // The genesis key is the first transaction's single-key authority witness once that witness
+    // binds the transaction's authority (`specs/account_id_commitment.md` section 6.10); no key
+    // is read from the account ID. `bound_authority_witness` runs steps W1 to W4 of section 5.3.
+    first
+        .bound_authority_witness()
+        .ok()
+        .and_then(|bound| bound.view().single_public_key().ok())
+        .ok_or_else(|| {
+            Report::new(StartError::InitKura)
+                .attach("stored genesis transaction authority is not a single-key account")
+        })
 }
 fn genesis_account(public_key: PublicKey) -> Account {
     let genesis_account_id = AccountId::new(public_key);
@@ -5682,6 +5814,83 @@ mod genesis_key_tests {
         assert_eq!(&derived, keypair.public_key());
     }
     #[test]
+    fn genesis_pubkey_requires_a_bound_single_key_first_witness() {
+        use iroha_data_model::{
+            account::{MultisigMember, MultisigPolicy},
+            transaction::FeePaymentIntent,
+        };
+        let keypair = KeyPair::random();
+        let unsigned = |authority: AccountId| {
+            TransactionBuilder::new_genesis(
+                authority,
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([iroha_data_model::isi::Log::new(
+                iroha_data_model::Level::INFO,
+                "genesis".to_owned(),
+            )])
+        };
+        let genesis = |transaction: SignedTransaction| {
+            SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None)
+        };
+        let single = genesis(
+            unsigned(AccountId::new(keypair.public_key().clone())).sign(keypair.private_key()),
+        );
+        let first = single
+            .external_transactions()
+            .next()
+            .expect("one transaction");
+        assert!(first.bound_authority_witness().is_ok());
+        assert_eq!(
+            &genesis_public_key_from_genesis_block(&single).expect("bound single-key witness"),
+            keypair.public_key()
+        );
+        // A multisig witness over the same key binds its authority but has no single key. The
+        // transaction is signed by its one member under the policy that controls the authority;
+        // the key derivation never verifies that signature.
+        let member = MultisigMember::new(keypair.public_key().clone(), 1).expect("valid member");
+        let policy = MultisigPolicy::new(1, vec![member]).expect("policy");
+        let multisig = genesis(
+            unsigned(AccountId::new_multisig(policy.clone()))
+                .sign_multisig_with_policy(&policy, [keypair.private_key()]),
+        );
+        let first = multisig
+            .external_transactions()
+            .next()
+            .expect("one transaction");
+        assert!(first.bound_authority_witness().is_ok());
+        let error = genesis_public_key_from_genesis_block(&multisig)
+            .expect_err("a multisig first witness names no genesis key");
+        assert!(matches!(error.current_context(), StartError::InitKura));
+        assert!(
+            format!("{error:?}").contains("is not a single-key account"),
+            "unexpected diagnostic: {error:?}"
+        );
+        // `with_authority` keeps the carried witness: a first transaction whose witness is
+        // another account's key does not bind its authority and names no genesis key.
+        let other = KeyPair::random();
+        let foreign = genesis(
+            unsigned(AccountId::new(keypair.public_key().clone()))
+                .sign(keypair.private_key())
+                .with_authority(AccountId::new(other.public_key().clone())),
+        );
+        let first = foreign
+            .external_transactions()
+            .next()
+            .expect("one transaction");
+        assert!(matches!(
+            first.bound_authority_witness(),
+            Err(iroha_data_model::transaction::signed::TransactionSignatureError::AuthorityWitnessMismatch)
+        ));
+        let error = genesis_public_key_from_genesis_block(&foreign)
+            .expect_err("a witness that does not bind names no genesis key");
+        assert!(matches!(error.current_context(), StartError::InitKura));
+        assert!(
+            format!("{error:?}").contains("is not a single-key account"),
+            "unexpected diagnostic: {error:?}"
+        );
+    }
+    #[test]
     fn genesis_domain_owner_matches_genesis_authority() {
         let keypair = iroha_crypto::KeyPair::random();
         let expected_owner = AccountId::new(keypair.public_key().clone());
@@ -5712,10 +5921,13 @@ mod genesis_key_tests {
             .verify(&genesis.0)
             .expect_err("configured public-key mismatch must reject genesis");
         assert!(matches!(error.current_context(), StartError::InitKura));
+        let message = format!("{error:?}");
         assert!(
-            format!("{error:?}").contains("does not match configured genesis.public_key"),
+            message.contains("does not match configured genesis.public_key"),
             "unexpected mismatch diagnostic: {error:?}"
         );
+        assert!(!message.contains(&signer.public_key().to_string()));
+        assert!(!message.contains(&anchor.public_key.to_string()));
     }
     // Direct fragment preserves the genesis trust-anchor test path and source order.
     include!("main/resolved_genesis_trust_anchor_wrong_hash_test.rs");
@@ -6089,11 +6301,7 @@ fn prepare_config_key_files(
 /// A profile node file is exempt: its compiled profile owns these settings.
 fn sora_features_requiring_flag(config: &Config) -> Vec<&'static str> {
     let mut features = Vec::new();
-    if config.torii.sorafs_storage.enabled
-        || config.torii.sorafs_discovery.discovery_enabled
-        || config.torii.sorafs_repair.enabled
-        || config.torii.sorafs_gc.enabled
-    {
+    if config.uses_sorafs_features() {
         features.push("SoraFS");
     }
     if nexus_topology_is_custom(&config.nexus) {
@@ -6106,7 +6314,7 @@ fn sora_features_requiring_flag(config: &Config) -> Vec<&'static str> {
 }
 /// Read the configuration and then a genesis block if specified.
 ///
-/// The returned configuration is **not** validated; call [`validate_config`] after
+/// The returned configuration is **not** validated; call `validate_config` after
 /// setting up logging to check for potential issues.
 ///
 /// # Errors
@@ -7367,16 +7575,14 @@ metadata = {}
                     .as_bytes(),
             )
             .expect("write config");
+        let config_path = config_file.into_temp_path();
         let args = parse_args_from(
             test_build_metadata(),
             [
                 "iroha3d",
                 "--sora",
                 "--config",
-                config_file
-                    .path()
-                    .to_str()
-                    .expect("temp config path to string"),
+                config_path.to_str().expect("temp config path to string"),
             ],
         );
         let (config, _) = read_config_and_genesis(&args).expect("parse config with --sora");
@@ -7428,16 +7634,14 @@ metadata = {}
                     .as_bytes(),
             )
             .expect("write config");
+        let config_path = config_file.into_temp_path();
         let args = parse_args_from(
             test_build_metadata(),
             [
                 "iroha3d",
                 "--sora",
                 "--config",
-                config_file
-                    .path()
-                    .to_str()
-                    .expect("temp config path to string"),
+                config_path.to_str().expect("temp config path to string"),
             ],
         );
         let (config, _) =
@@ -7495,16 +7699,14 @@ metadata = {}
                     .as_bytes(),
             )
             .expect("write config");
+        let config_path = config_file.into_temp_path();
         let args = parse_args_from(
             test_build_metadata(),
             [
                 "iroha3d",
                 "--sora",
                 "--config",
-                config_file
-                    .path()
-                    .to_str()
-                    .expect("temp config path to string"),
+                config_path.to_str().expect("temp config path to string"),
             ],
         );
         let (config, _) =
@@ -7536,15 +7738,13 @@ metadata = {}
                     .as_bytes(),
             )
             .expect("write config");
+        let config_path = config_file.into_temp_path();
         let args = parse_args_from(
             test_build_metadata(),
             [
                 "iroha3d",
                 "--config",
-                config_file
-                    .path()
-                    .to_str()
-                    .expect("temp config path to string"),
+                config_path.to_str().expect("temp config path to string"),
             ],
         );
         let (config, _) = read_config_and_genesis(&args).expect("parse config without --sora");
@@ -8154,6 +8354,24 @@ pub fn run_with_runtime_provider_registry(
 ) -> ReportResult<(), MainError> {
     run_main(build, Some(registry), None)
 }
+/// Launch a validator with an independently commissioned PQ publication service.
+///
+/// The deployment supplies the implementation directly. The standard provider
+/// catalog cannot install it, request signing keys, or choose the PQ roster.
+/// Pass `None` to retain the standard launcher policy for other credentials.
+/// Defer custody access until the supervisor calls the runtime's `open` after
+/// successful native recovery. External launchers cannot host Inrou V1.
+///
+/// # Errors
+/// Returns a launcher error for a non-validator or emergency Fast configuration,
+/// failed provider resolution, startup failure or failed supervised execution.
+pub fn run_with_sumeragi_pq_finality(
+    build: CompiledBuildMetadata,
+    registry: Option<&dyn IrohaRuntimeProviderRegistryV1>,
+    runtime: Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1>,
+) -> ReportResult<(), MainError> {
+    run_main_with_config_guard(build, registry, None, None, Some(runtime))
+}
 /// Deployment-launcher guard evaluated over the parsed daemon configuration.
 type IrohaLauncherConfigGuardV1 = fn(&Config) -> Result<(), String>;
 /// Run the standard CLI launcher with a deployment-owned configuration guard.
@@ -8167,7 +8385,7 @@ pub(crate) fn run_with_config_guard(
     build: CompiledBuildMetadata,
     guard: IrohaLauncherConfigGuardV1,
 ) -> ReportResult<(), MainError> {
-    run_main_with_config_guard(build, None, None, Some(guard))
+    run_main_with_config_guard(build, None, None, Some(guard), None)
 }
 /// Run the standard CLI launcher with a deployment-owned provider registry and
 /// configuration guard.
@@ -8179,7 +8397,7 @@ pub(crate) fn run_with_runtime_provider_registry_and_config_guard(
     registry: &dyn IrohaRuntimeProviderRegistryV1,
     guard: IrohaLauncherConfigGuardV1,
 ) -> ReportResult<(), MainError> {
-    run_main_with_config_guard(build, Some(registry), None, Some(guard))
+    run_main_with_config_guard(build, Some(registry), None, Some(guard), None)
 }
 /// Run the standard CLI launcher with a deployment-owned private Musubi publication factory.
 ///
@@ -8481,6 +8699,7 @@ fn run_main(
         runtime_provider_registry,
         musubi_publication_factory,
         None,
+        None,
     )
 }
 fn run_main_with_config_guard(
@@ -8490,6 +8709,7 @@ fn run_main_with_config_guard(
         Box<dyn musubi_publication_service::MusubiPublicationPrivateServiceFactoryV1>,
     >,
     launcher_config_guard: Option<IrohaLauncherConfigGuardV1>,
+    pq_runtime: Option<Arc<dyn iroha_core::sumeragi::finality::pq::service::PqFinalityRuntimeV1>>,
 ) -> ReportResult<(), MainError> {
     let args = parse_args(build);
     let lang = i18n::detect_language(args.language.as_deref());
@@ -8525,6 +8745,13 @@ fn run_main_with_config_guard(
         .map_err(|error| Report::new(MainError::Config).attach(error))?;
     }
     let emergency_fast = config.kura.init_mode == InitMode::Fast;
+    if pq_runtime.is_some()
+        && (emergency_fast
+            || config.sumeragi.role != iroha_config::parameters::actual::NodeRole::Validator)
+    {
+        return Err(Report::new(MainError::Config)
+            .attach("Sumeragi PQ publication requires a validator with authenticated recovery"));
+    }
     if let Some(guard) = launcher_config_guard {
         guard(&config).map_err(|error| {
             Report::new(MainError::Config).attach(format!(
@@ -8555,6 +8782,26 @@ fn run_main_with_config_guard(
         );
     }
     if args.startup.check_replay {
+        if let Some(output) = &args.startup.fee_evidence.fee_evidence_output {
+            return args.startup.fee_evidence.run(
+                &config,
+                pq_runtime.is_some(),
+                output,
+                args.config.as_deref(),
+            );
+        }
+        if let Some(selection) = args.startup.recover_stock_row {
+            let output = args.startup.stock_row_output.as_deref().ok_or_else(|| {
+                Report::new(MainError::CheckReplay).attach("Stock recovery output is required")
+            })?;
+            return replay_check::stock_row::run(
+                &config,
+                pq_runtime.is_some(),
+                selection,
+                output,
+                args.config.as_deref(),
+            );
+        }
         if let Some(height) = args.startup.export_runtime_checkpoint {
             let output = args
                 .startup
@@ -8635,7 +8882,13 @@ fn run_main_with_config_guard(
         if args.startup.rehearse_taira_keyed_state {
             return replay_check::run_check_keyed_state_rehearsal(&config);
         }
-        return replay_check::run_check_replay(&config);
+        return replay_check::run_check_replay(
+            &config,
+            pq_runtime.is_some(),
+            build,
+            args.startup.export_taira_history.as_deref(),
+            args.config.as_deref(),
+        );
     }
     if args.startup.check_config {
         let validated_genesis = validate_config_and_genesis_for_check(
@@ -8751,7 +9004,7 @@ fn run_main_with_config_guard(
         .map_err(Report::from)
         .change_context(MainError::IrohaStart)?;
     let logger = init_startup_logger(&rt, config.logger.clone())?;
-    let result = match prepare_with_runtime_deps(&rt, config, genesis, |config| {
+    let result = match prepare_with_runtime_deps(&rt, config, genesis, pq_runtime, |config| {
         let runtime_deps = if emergency_fast {
             iroha_logger::warn!(
                 "emergency Fast startup skipped deployment runtime-provider projection and resolution"
@@ -8823,6 +9076,16 @@ fn run_main_with_config_guard(
                 }
             }
         };
+        if args.startup.sumeragi_storage_restored {
+            quarantine_sumeragi_records(
+                &config.sumeragi.records_dir,
+                &config.sumeragi.installation_log,
+                &config.kura.store_dir.resolve_relative_path(),
+            )
+            .map_err(Report::new)
+            .change_context(MainError::IrohaStart)
+            .attach("failed to quarantine the Sumeragi safety records")?;
+        }
         Ok(runtime_deps.with_sumeragi_fresh_key_assertion(args.startup.sumeragi_assert_fresh_key))
     }) {
         Ok((mut prepared, runtime_deps)) => {
@@ -8893,15 +9156,23 @@ fn prepare_with_runtime_deps(
     runtime: &tokio::runtime::Runtime,
     config: Config,
     genesis: Option<GenesisBlock>,
+    pq_runtime: Option<Arc<dyn PqFinalityRuntimeV1>>,
     resolve: impl FnOnce(&Config) -> ReportResult<IrohaRuntimeDeps, MainError>,
 ) -> ReportResult<(PreparedStartup, IrohaRuntimeDeps), MainError> {
     let prepared = runtime
-        .block_on(PreparedStartup::prepare(config, genesis))
+        .block_on(PreparedStartup::prepare(
+            config,
+            genesis,
+            pq_runtime.as_deref(),
+        ))
         .change_context(MainError::IrohaStart)?;
     // Deliberately outside every runtime enter/block_on guard. This synchronous borrowed
     // deployment API may perform blocking I/O or create its own runtime.
     match resolve(prepared.config()) {
-        Ok(dependencies) => Ok((prepared, dependencies)),
+        Ok(mut dependencies) => {
+            dependencies.sumeragi_pq_finality = pq_runtime;
+            Ok((prepared, dependencies))
+        }
         Err(error) => match runtime.block_on(prepared.close()) {
             Ok(()) => Err(error),
             Err(cleanup) => {
@@ -8995,9 +9266,7 @@ fn validate_available_genesis_inputs(
     let embedded_key =
         genesis_public_key_from_genesis_block(&genesis.0).change_context(MainError::Config)?;
     if &embedded_key != configured_key {
-        return Err(Report::new(MainError::Config).attach(format!(
-            "genesis authority `{embedded_key}` does not match configured genesis.public_key `{configured_key}`"
-        )));
+        return Err(Report::new(MainError::Config).attach(GENESIS_AUTHORITY_MISMATCH));
     }
     if genesis.0.hash() != config.genesis.expected_hash {
         return Err(Report::new(MainError::Config).attach(format!(
@@ -9017,11 +9286,7 @@ fn validate_available_genesis_inputs(
         build_signed_genesis_consensus_config_caps(&config.nexus, &genesis.0, None, None)
             .change_context(MainError::Config)?;
     let (mode_tag, _bls_domain, consensus_caps, block_cadence_ms, _maximum_validator_roster_len) =
-        consensus_caps_from_genesis(genesis, &config_caps).ok_or_else(|| {
-            Report::new(MainError::Config).attach(
-                "local genesis does not contain one valid canonical Sumeragi handshake context",
-            )
-        })?;
+        consensus_caps_from_genesis(genesis, &config_caps)?;
     verify_genesis_metadata(
         genesis,
         config,
@@ -9285,12 +9550,20 @@ fn parse_confidential_registry_hash(payload: &Json) -> ReportResult<Option<[u8; 
         Ok(None)
     }
 }
-fn build_consensus_config_caps(
+/// The pending configuration probe can compute these two values without
+/// genesis. It cannot construct a peer handshake until signed H1 is available.
+#[derive(Debug, PartialEq, Eq)]
+struct LocalHandshakeInputs {
+    nexus_policy_digest: [u8; 32],
+    host_profiles: iroha_p2p::HostProfileSet,
+}
+
+fn build_local_handshake_inputs(
     nexus: &iroha_config::parameters::actual::Nexus,
     original_fees: Option<&iroha_data_model::block::consensus::RootFeePolicy>,
     compliance_policy_digest: Option<[u8; 32]>,
     lane_manifest_policy_digest: Option<[u8; 32]>,
-) -> ReportResult<iroha_p2p::ConsensusConfigCaps, StartError> {
+) -> ReportResult<LocalHandshakeInputs, StartError> {
     let nexus_policy_digest =
         iroha_config::parameters::actual::nexus_consensus_policy_digest_with_runtime_policies(
             nexus,
@@ -9303,11 +9576,7 @@ fn build_consensus_config_caps(
                 "failed to construct Nexus consensus-policy digest: {err}"
             ))
         })?;
-    Ok(iroha_p2p::ConsensusConfigCaps {
-        // The signed genesis/world projection replaces this bootstrap value
-        // before the handshake is exposed to peers.
-        native_config_fingerprint: [0; 32],
-        execution_policy_hash: [0; 32],
+    Ok(LocalHandshakeInputs {
         nexus_policy_digest,
         host_profiles: release_host_profiles()?,
     })
@@ -9367,7 +9636,7 @@ async fn run_required_host_profiles_listener(
         }
     }
 }
-/// Bind handshake monetary identity to the authenticated original signed genesis.
+/// Bind the execution policy, monetary identity and native fingerprint to signed H1.
 ///
 /// Startup selects and authenticates the expected chain/genesis identity before this
 /// call. The shared genesis reader verifies the original signatures, unique policy
@@ -9384,47 +9653,86 @@ fn build_signed_genesis_consensus_config_caps(
                 "authenticate original handshake fee policy: {error}"
             ))
         })?;
-    build_consensus_config_caps(
+    let metadata = iroha_genesis::signed_genesis_consensus_metadata(genesis).map_err(|error| {
+        Report::new(StartError::StartP2p).attach(format!("read signed handshake policy: {error}"))
+    })?;
+    let native_config_fingerprint =
+        iroha_core::sumeragi::node::consensus_configuration_fingerprint(genesis)
+            .map_err(|error| Report::new(StartError::StartP2p).attach(error))?;
+    let local = build_local_handshake_inputs(
         nexus,
         Some(&original_fees),
         compliance_policy_digest,
         lane_manifest_policy_digest,
-    )
+    )?;
+    Ok(iroha_p2p::ConsensusConfigCaps {
+        execution_policy_hash: metadata.sumeragi_context.execution_policy_hash,
+        native_config_fingerprint: native_config_fingerprint.into(),
+        nexus_policy_digest: local.nexus_policy_digest,
+        host_profiles: local.host_profiles,
+    })
+}
+
+/// Bind the execution policy, monetary identity and native fingerprint to the pinned
+/// signed Taira origin. Kura exposes the origin only for the adopted checkpoint; the
+/// isolated importer authenticated it, and later State fees are not inputs.
+fn build_taira_consensus_config_caps(
+    nexus: &iroha_config::parameters::actual::Nexus,
+    origin: &iroha_data_model::sumeragi_finality::taira_history::TairaOriginV1,
+    compliance_policy_digest: Option<[u8; 32]>,
+    lane_manifest_policy_digest: Option<[u8; 32]>,
+) -> ReportResult<iroha_p2p::ConsensusConfigCaps, StartError> {
+    let read = |error: iroha_data_model::sumeragi_finality::FinalityReadError| {
+        Report::new(StartError::StartP2p).attach(format!("read signed Taira origin: {error}"))
+    };
+    let original_fees = origin.fee_policy().map_err(read)?;
+    let metadata = origin.handshake().map_err(read)?;
+    let native_config_fingerprint = origin.config_fingerprint().map_err(read)?;
+    let local = build_local_handshake_inputs(
+        nexus,
+        Some(&original_fees),
+        compliance_policy_digest,
+        lane_manifest_policy_digest,
+    )?;
+    Ok(iroha_p2p::ConsensusConfigCaps {
+        execution_policy_hash: metadata.sumeragi_context.execution_policy_hash,
+        native_config_fingerprint: native_config_fingerprint.into(),
+        nexus_policy_digest: local.nexus_policy_digest,
+        host_profiles: local.host_profiles,
+    })
 }
 
 fn consensus_caps_from_genesis(
     genesis: &GenesisBlock,
     config_caps: &iroha_p2p::ConsensusConfigCaps,
-) -> Option<(
-    String,
-    String,
-    iroha_p2p::ConsensusHandshakeCaps,
-    u64,
-    usize,
-)> {
+) -> ReportResult<
+    (
+        String,
+        String,
+        iroha_p2p::ConsensusHandshakeCaps,
+        u64,
+        usize,
+    ),
+    MainError,
+> {
+    let invalid = || {
+        Report::new(MainError::Config)
+            .attach("local genesis does not contain one valid canonical Sumeragi handshake context")
+    };
     let mut params = iroha_data_model::parameter::Parameters::default();
-    let mut handshake_entries = Vec::new();
+    // The diagnostic must reject the same missing, malformed or duplicate
+    // metadata as the peer handshake, even if one entry would match.
+    let entry = iroha_genesis::signed_genesis_consensus_metadata(&genesis.0)
+        .map_err(|error| invalid().attach(error))?;
     for tx in genesis.0.external_transactions() {
-        if let Executable::Instructions(batch) = tx.instructions() {
-            for instr in batch {
-                if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>() {
-                    if let iroha_data_model::parameter::Parameter::Custom(custom) =
-                        set_param.inner()
-                        && custom.id() == &consensus_metadata::handshake_meta_id()
-                        && let Ok(meta) = decode_consensus_handshake_meta(custom.payload())
-                    {
-                        handshake_entries.push(meta);
-                    }
-                    params.set_parameter(set_param.inner().clone());
-                }
+        let Executable::Instructions(batch) = tx.instructions() else {
+            return Err(invalid().attach("genesis requires instruction batches"));
+        };
+        for instr in batch {
+            if let Some(set_param) = instr.as_any().downcast_ref::<SetParameter>() {
+                params.set_parameter(set_param.inner().clone());
             }
         }
-    }
-    let [entry] = handshake_entries.as_slice() else {
-        return None;
-    };
-    if entry.wire_protocol_version != u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION) {
-        return None;
     }
     let (expected_mode, expected_domain) = match entry.mode {
         iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned => (
@@ -9436,11 +9744,10 @@ fn consensus_caps_from_genesis(
             iroha_data_model::block::consensus::NPOS_BLS_DOMAIN,
         ),
     };
-    params.sumeragi.block_cadence_ms = entry.block_cadence_ms;
-    let (mode_tag, consensus_params, computed_fingerprint) =
-        consensus_entry_caps(entry, &params).ok()?;
+    let (mode_tag, consensus_params, computed_fingerprint) = consensus_entry_caps(&entry, &params)
+        .map_err(|error| invalid().attach(error.to_string()))?;
     if entry.consensus_fingerprint.into_bytes() != computed_fingerprint {
-        return None;
+        return Err(invalid());
     }
     let (permissioned_roster_len, npos_max_validators) = match &consensus_params.mode {
         iroha_data_model::block::consensus::ConsensusGenesisModeParams::Permissioned
@@ -9448,7 +9755,7 @@ fn consensus_caps_from_genesis(
         {
             (
                 iroha_core::sumeragi::schedule::genesis_validators(genesis)
-                    .ok()?
+                    .map_err(|error| invalid().attach(error.to_string()))?
                     .len(),
                 None,
             )
@@ -9458,28 +9765,25 @@ fn consensus_caps_from_genesis(
         {
             (0, Some(npos.max_validators))
         }
-        _ => return None,
+        _ => return Err(invalid()),
     };
     let maximum_validator_roster_len = authenticated_maximum_validator_roster_len(
         expected_mode,
         permissioned_roster_len,
         npos_max_validators,
     )
-    .ok()?;
-    let mut config_caps = *config_caps;
-    config_caps.execution_policy_hash = entry.sumeragi_context.execution_policy_hash;
-    config_caps.native_config_fingerprint =
-        iroha_core::sumeragi::node::consensus_configuration_fingerprint(&genesis.0)
-            .ok()?
-            .into();
-    Some((
+    .map_err(|error| invalid().attach(error))?;
+    if config_caps.execution_policy_hash != entry.sumeragi_context.execution_policy_hash {
+        return Err(invalid().attach("execution policy differs from the signed handshake"));
+    }
+    Ok((
         mode_tag.clone(),
         expected_domain.to_owned(),
         iroha_p2p::ConsensusHandshakeCaps {
             mode: expected_mode,
             proto_version: iroha_core::sumeragi::consensus::PROTO_VERSION,
             consensus_fingerprint: computed_fingerprint,
-            config: config_caps,
+            config: *config_caps,
             required_host_profiles: None,
         },
         consensus_params.block_cadence_ms.get(),
@@ -9543,7 +9847,7 @@ fn signed_genesis_context_metadata(
     Ok((mode, metadata.sumeragi_context))
 }
 fn consensus_entry_caps(
-    entry: &ConsensusHandshakeMeta,
+    entry: &ConsensusHandshakeMetadata,
     params: &iroha_data_model::parameter::Parameters,
 ) -> EyreResult<(
     String,
@@ -9611,28 +9915,11 @@ fn verify_genesis_metadata(
             }
         }
     }
-    let mut handshake_entries = Vec::new();
-    for set_param in instructions
-        .iter()
-        .filter_map(|instr| instr.as_any().downcast_ref::<SetParameter>())
-    {
-        if let Parameter::Custom(custom) = set_param.inner()
-            && custom.id() == &consensus_metadata::handshake_meta_id()
-        {
-            let meta: ConsensusHandshakeMeta = decode_consensus_handshake_meta(custom.payload())
-                .map_err(|err| {
-                    Report::new(MainError::Config).attach(format!(
-                        "failed to decode consensus_handshake_meta payload: {err}"
-                    ))
-                })?;
-            handshake_entries.push(meta);
-        }
-    }
-    if handshake_entries.is_empty() {
-        return Err(Report::new(MainError::Config).attach(
-            "genesis block missing consensus_handshake_meta parameter; regenerate genesis with consensus metadata populated",
-        ));
-    }
+    let metadata =
+        iroha_genesis::signed_genesis_consensus_metadata(&genesis.0).map_err(|error| {
+            Report::new(MainError::Config)
+                .attach(format!("invalid signed consensus metadata: {error}"))
+        })?;
     let expected_mode = if mode_tag == iroha_core::sumeragi::consensus::PERMISSIONED_TAG {
         iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned
     } else if mode_tag == iroha_core::sumeragi::consensus::NPOS_TAG {
@@ -9641,38 +9928,24 @@ fn verify_genesis_metadata(
         return Err(Report::new(MainError::Config)
             .attach(format!("unknown consensus mode tag `{mode_tag}`")));
     };
-    let expected_fp_hex = hex::encode(consensus_caps.consensus_fingerprint);
-    let mut matched_meta: Option<ConsensusHandshakeMeta> = None;
-    for meta in &handshake_entries {
-        if meta.mode != expected_mode {
-            continue;
-        }
-        if meta.wire_protocol_version != proto_version {
-            continue;
-        }
-        if meta.consensus_fingerprint.into_bytes() == consensus_caps.consensus_fingerprint {
-            matched_meta = Some(*meta);
-            break;
-        }
-    }
-    let Some(matched_meta) = matched_meta else {
-        let entries_summary = handshake_entries
-            .iter()
-            .map(|meta| {
-                format!(
-                    "{{mode={:?}, block_cadence_ms={}, wire_protocol_version={}, fingerprint=0x{}}}",
-                    meta.mode,
-                    meta.block_cadence_ms,
-                    meta.wire_protocol_version,
-                    hex::encode(meta.consensus_fingerprint.into_bytes())
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
+    if metadata.mode != expected_mode
+        || metadata.wire_protocol_version != proto_version
+        || metadata.consensus_fingerprint.into_bytes() != consensus_caps.consensus_fingerprint
+        || metadata.sumeragi_context.execution_policy_hash
+            != consensus_caps.config.execution_policy_hash
+    {
         return Err(Report::new(MainError::Config).attach(format!(
-            "none of the consensus_handshake_meta entries match the authenticated startup context (expected consensus_mode `{expected_mode:?}`, proto v{proto_version}, fingerprint 0x{expected_fp_hex}`); entries observed: {entries_summary}"
+            "signed consensus_handshake_meta differs from the authenticated startup context \
+             (expected consensus_mode {expected_mode:?}, proto v{proto_version}, fingerprint 0x{}, \
+             execution policy 0x{}, got {:?}, v{}, 0x{}, 0x{})",
+            hex::encode(consensus_caps.consensus_fingerprint),
+            hex::encode(consensus_caps.config.execution_policy_hash),
+            metadata.mode,
+            metadata.wire_protocol_version,
+            hex::encode(metadata.consensus_fingerprint.into_bytes()),
+            hex::encode(metadata.sumeragi_context.execution_policy_hash),
         )));
-    };
+    }
     let mut params = iroha_data_model::parameter::Parameters::default();
     for set_param in instructions
         .iter()
@@ -9680,27 +9953,12 @@ fn verify_genesis_metadata(
     {
         params.set_parameter(set_param.inner().clone());
     }
-    params.sumeragi.block_cadence_ms = matched_meta.block_cadence_ms;
-    let mode = if mode_tag == iroha_core::sumeragi::consensus::NPOS_TAG {
-        iroha_data_model::block::consensus::ConsensusMode::Npos
-    } else {
-        iroha_data_model::block::consensus::ConsensusMode::Permissioned
-    };
-    let consensus_params =
-        iroha_core::sumeragi::consensus::consensus_genesis_params_from_parameters(
-            mode,
-            &params,
-            matched_meta.sumeragi_context,
-        )
-        .map_err(|error| Report::new(MainError::Config).attach(error))?;
-    let computed_fp = iroha_core::sumeragi::consensus::compute_consensus_parameters_fingerprint(
-        &consensus_params,
-    )
-    .map_err(|error| Report::new(MainError::Config).attach(error))?;
-    if computed_fp != matched_meta.consensus_fingerprint.into_bytes() {
+    let (_, _, computed_fp) = consensus_entry_caps(&metadata, &params)
+        .map_err(|error| Report::new(MainError::Config).attach(error.to_string()))?;
+    if computed_fp != metadata.consensus_fingerprint.into_bytes() {
         return Err(Report::new(MainError::Config).attach(format!(
             "consensus_handshake_meta fingerprint 0x{} does not match parameters encoded in genesis (computed 0x{})",
-            hex::encode(matched_meta.consensus_fingerprint.into_bytes()),
+            hex::encode(metadata.consensus_fingerprint.into_bytes()),
             hex::encode(computed_fp)
         )));
     }
@@ -9780,12 +10038,14 @@ fn verify_genesis_metadata(
                     "genesis lacks RegisterPeerWithPop for validator {peer_id}"
                 ))
             })?;
-        let bls_pk = peer_id.public_key();
-        match bls_pk.try_algorithm() {
-            Ok(Algorithm::BlsNormal) => {}
+        let key = peer_id.public_key();
+        match key.try_algorithm() {
+            Ok(algorithm @ (Algorithm::BlsNormal | Algorithm::MlDsa))
+                if algorithm == config.common.key_pair.algorithm() => {}
             Ok(_) => {
-                return Err(Report::new(MainError::Config)
-                    .attach(format!("trusted peer {peer_id} must use a BLS-normal key")));
+                return Err(Report::new(MainError::Config).attach(format!(
+                    "trusted peer {peer_id} must match the node consensus suite"
+                )));
             }
             Err(err) => {
                 return Err(Report::new(MainError::Config).attach(format!(
@@ -9793,7 +10053,7 @@ fn verify_genesis_metadata(
                 )));
             }
         }
-        if let Some(expected_pop) = trusted.pops.get(bls_pk) {
+        if let Some(expected_pop) = trusted.pops.get(key) {
             if &entry.pop != expected_pop {
                 return Err(Report::new(MainError::Config).attach(format!(
                     "genesis PoP for peer {peer_id} does not match configuration"
@@ -9804,7 +10064,7 @@ fn verify_genesis_metadata(
                 "trusted peer {peer_id} missing PoP in configuration"
             )));
         }
-        if let Err(err) = iroha_crypto::bls_normal_pop_verify(bls_pk, &entry.pop) {
+        if let Err(err) = iroha_crypto::consensus_pop_verify(key, &entry.pop) {
             return Err(Report::new(MainError::Config).attach(format!(
                 "genesis PoP for peer {peer_id} failed verification: {err}"
             )));
@@ -9976,6 +10236,29 @@ mod tests {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    #[test]
+    fn torii_direct_exit_reports_only_the_failure_class_and_tolerates_write_failure() {
+        for (error, reason) in [
+            (iroha_torii::Error::StartServer, "server_start_failed"),
+            (iroha_torii::Error::FailedExit, "server_exit_failed"),
+            (
+                iroha_torii::Error::AppQueryValidation {
+                    code: "private",
+                    message: "request details".to_owned(),
+                },
+                "server_error",
+            ),
+        ] {
+            let mut output = Vec::new();
+            write_torii_exit_diagnostic(&mut output, &error);
+            assert_eq!(
+                output,
+                format!("[supervisor child=torii reason={reason}]\n").as_bytes()
+            );
+            let full_sink: &mut [u8] = &mut [];
+            write_torii_exit_diagnostic(full_sink, &error);
+        }
     }
     #[test]
     fn serial_test_guard_recovers_after_a_panicking_holder() {
@@ -10638,7 +10921,7 @@ mod tests {
             .collect();
 
         assert!(compact_source.contains(
-            "letlive_query_store=ifemergency_fast{live_query_store.into_inert_handle()}else{let(handle,child)=live_query_store.start();supervisor.monitor(child);handle};"
+            "letlive_query_store=ifemergency_fast{live_query_store.into_inert_handle()}else{let(handle,child)=live_query_store.start();supervisor.monitor_named(\"live_queries\",child);handle};"
         ));
         assert!(compact_source.contains(
             "lettelemetry_profile=ifemergency_fast{iroha_config::parameters::actual::TelemetryProfile::Disabled}else{config.telemetry_profile};"
@@ -10717,7 +11000,7 @@ mod tests {
             "letmutacceleration=config.accel;acceleration.enable_simd=false;acceleration.enable_metal=false;acceleration.enable_cuda=false;acceleration.max_gpus=Some(0);apply_ivm_acceleration_config(&acceleration);rs16::set_simd_enabled(false);"
         ));
         assert!(compact_source.contains(
-            "if!emergency_fast{letdeadlock_shutdown=supervisor.shutdown_signal();supervisor.monitor(tokio::spawn(asyncmove{loop{tokio::select!{()=deadlock_shutdown.receive()=>break,()=tokio::time::sleep(Duration::from_secs(10))=>{}}"
+            "if!emergency_fast{letdeadlock_shutdown=supervisor.shutdown_signal();supervisor.monitor_named(\"deadlock_monitor\",tokio::spawn(asyncmove{loop{tokio::select!{()=deadlock_shutdown.receive()=>break,()=tokio::time::sleep(Duration::from_secs(10))=>{}}"
         ));
         assert!(compact_source.contains(
             "lettokio_stack_bytes=ifemergency_fast{iroha_config::parameters::actual::Concurrency::from_defaults().tokio_stack_bytes}else{config.concurrency.tokio_stack_bytes};"
@@ -11027,7 +11310,7 @@ mod tests {
             .expect("two-phase host boundary")
             .1;
         let preparation = host_boundary
-            .find(".block_on(PreparedStartup::prepare(config,genesis))")
+            .find(".block_on(PreparedStartup::prepare(config,genesis,pq_runtime.as_deref()")
             .expect("one original native preparation");
         let provider = host_boundary
             .find("matchresolve(prepared.config())")
@@ -11110,7 +11393,7 @@ mod tests {
             )
             .expect("late-bound publication service startup");
         let publication_monitor = startup_source
-            .find("ifletSome(child)=publication_child{supervisor.monitor(child);}")
+            .find("ifletSome(child)=publication_child{supervisor.monitor_named(\"musubi_publication\",child);}")
             .expect("publication child supervision");
         let external_signal = startup_source
             .find("supervisor.shutdown_on_external_signal(shutdown_signal)")
@@ -11500,9 +11783,13 @@ mod tests {
 
         #[test]
         fn both_signers_retain_each_original_node_identity() {
-            for seed in [0xA1, 0xA2] {
-                let node = KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
-                    .expect("deterministic BLS node key");
+            for (seed, algorithm) in [
+                (0xA1, Algorithm::BlsNormal),
+                (0xA2, Algorithm::BlsNormal),
+                (0xA4, Algorithm::MlDsa),
+            ] {
+                let node = KeyPair::try_from_seed(vec![seed; 32], algorithm)
+                    .expect("deterministic committee node key");
                 let (availability, phase) = private_settlement_signers_from_node_key(&node)
                     .expect("both node-owned signing capabilities");
                 assert_eq!(availability.peer_id().public_key(), node.public_key());
@@ -11513,7 +11800,7 @@ mod tests {
         #[test]
         fn invalid_node_algorithm_preserves_startup_failure_and_signer_error() {
             let node = KeyPair::try_from_seed(vec![0xA3; 32], Algorithm::Ed25519)
-                .expect("deterministic non-BLS node key");
+                .expect("deterministic node key outside both committee suites");
             let error = private_settlement_signers_from_node_key(&node)
                 .expect_err("invalid custody must fail daemon startup");
             assert!(matches!(error.current_context(), StartError::StartTorii));
@@ -11720,6 +12007,37 @@ mod tests {
                 clap::error::ErrorKind::ArgumentConflict
             );
         }
+        #[test]
+        fn taira_history_export_requires_exclusive_offline_replay() {
+            let mut args = vec!["iroha3d", "--export-taira-history", "/private/readback"];
+            assert!(Args::try_parse_from(&args).is_err());
+            args.push("--check-replay");
+            let parsed = Args::try_parse_from(&args).unwrap();
+            assert_eq!(
+                parsed.startup.export_taira_history,
+                Some(PathBuf::from("/private/readback"))
+            );
+            for extra in [
+                vec!["--check-storage"],
+                vec!["--rehearse-taira-keyed-state"],
+                vec![
+                    "--fee-evidence-anchor-range",
+                    "2:3",
+                    "--fee-evidence-output",
+                    "/private/fees",
+                ],
+                vec![
+                    "--export-runtime-checkpoint",
+                    "2",
+                    "--runtime-checkpoint-output",
+                    "/private/out",
+                ],
+            ] {
+                let error = Args::try_parse_from(args.iter().copied().chain(extra)).unwrap_err();
+                assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            }
+        }
+
         #[test]
         fn runtime_checkpoint_export_requires_replay_and_fresh_output_argument() {
             let valid = [
@@ -12219,7 +12537,12 @@ mod tests {
         fn offline_semantic_genesis_fixture(
             extra_instructions: impl IntoIterator<Item = InstructionBox>,
         ) -> LocalSemanticGenesisFixture {
-            let mut config = sample_config();
+            offline_semantic_genesis_with_config(sample_config(), extra_instructions)
+        }
+        fn offline_semantic_genesis_with_config(
+            mut config: Config,
+            extra_instructions: impl IntoIterator<Item = InstructionBox>,
+        ) -> LocalSemanticGenesisFixture {
             let chain_id = ChainId::from("offline-genesis-validation-test");
             let genesis_authority = iroha_crypto::KeyPair::try_from_seed(
                 b"offline-genesis-validation-authority".to_vec(),
@@ -12279,8 +12602,9 @@ mod tests {
             config.genesis.expected_hash = genesis.0.hash();
             let (mode, parameters) = signed_genesis_context_metadata(&genesis.0)
                 .expect("signed genesis context metadata");
-            let config_caps = build_consensus_config_caps(&config.nexus, None, None, None)
-                .expect("default consensus config caps");
+            let config_caps =
+                build_signed_genesis_consensus_config_caps(&config.nexus, &genesis.0, None, None)
+                    .expect("signed consensus config caps");
             let (_, _, _, cadence_ms, _) = consensus_caps_from_genesis(&genesis, &config_caps)
                 .expect("canonical genesis consensus metadata");
             LocalSemanticGenesisFixture {
@@ -12292,6 +12616,26 @@ mod tests {
                 cadence_ms,
                 signed_nexus_context,
             }
+        }
+        #[test]
+        fn available_genesis_rejects_wrong_authority_without_printing_long_keys() {
+            let _registry_guard = instruction_registry_test_guard();
+            iroha_genesis::init_instruction_registry();
+            let mut fixture = offline_semantic_genesis_fixture([]);
+            let signer = fixture.config.genesis.public_key.clone();
+            let wrong =
+                KeyPair::try_from_seed(b"wrong-genesis-authority".to_vec(), Algorithm::MlDsa)
+                    .expect("long public key fixture");
+            fixture.config.genesis.public_key = wrong.public_key().clone();
+            let Err(error) = validate_available_genesis_inputs(&fixture.config, &fixture.genesis)
+            else {
+                panic!("configured genesis authority mismatch was accepted");
+            };
+            assert!(matches!(error.current_context(), MainError::Config));
+            let message = format!("{error:?}");
+            assert!(message.contains("does not match configured genesis.public_key"));
+            assert!(!message.contains(&signer.to_string()));
+            assert!(!message.contains(&wrong.public_key().to_string()));
         }
         #[test]
         fn check_config_offline_executes_available_genesis() {
@@ -12417,6 +12761,8 @@ mod tests {
             };
             assert_eq!(ready.status, "ready");
             assert_eq!(pending.status, "pending");
+            assert_eq!(pending.execution_policy_hash, None);
+            assert_eq!(pending.config_fingerprint, None);
             assert_eq!(pending.node_identity, None);
             assert_eq!(ready.diagnostic_build, pending.diagnostic_build);
             assert_eq!(
@@ -12479,6 +12825,24 @@ mod tests {
             assert_eq!(
                 ready.nexus_policy_digest,
                 hex::encode(ready_caps.nexus_policy_digest)
+            );
+            assert_eq!(
+                ready_caps.execution_policy_hash,
+                fixture.parameters.execution_policy_hash
+            );
+            assert_eq!(
+                ready.config_fingerprint,
+                Some(hex::encode(ready_caps.native_config_fingerprint))
+            );
+            let mut mismatched = bootstrap;
+            mismatched.execution_policy_hash = Hash::new(b"foreign execution policy");
+            assert!(
+                compatibility_probe::config_compatibility_v1(
+                    &fixture.config,
+                    Some((&fixture.genesis, &mismatched)),
+                    test_build_metadata()
+                )
+                .is_err()
             );
             assert_eq!(ready.host_profiles, pending.host_profiles);
         }
@@ -12953,7 +13317,7 @@ mod tests {
         #[test]
         fn consensus_config_caps_use_canonical_fields() {
             let config = sample_config();
-            let caps = build_consensus_config_caps(&config.nexus, None, None, None)
+            let caps = build_local_handshake_inputs(&config.nexus, None, None, None)
                 .expect("config caps should build");
             let expected_nexus_policy_digest = iroha_config::parameters::actual::nexus_consensus_policy_digest_with_runtime_policies(
                 &config.nexus,
@@ -12962,7 +13326,7 @@ mod tests {
                 None,
             )
             .expect("default Nexus config should produce a policy digest");
-            assert_eq!(caps.native_config_fingerprint, [0; 32]);
+            // Pending diagnostics have no execution hash or native fingerprint.
             assert_eq!(caps.nexus_policy_digest, expected_nexus_policy_digest);
             assert_eq!(
                 caps.host_profiles,
@@ -12978,9 +13342,9 @@ mod tests {
             let mut config = sample_config();
             let mut original = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
             original.base_fee = 37_u32.into();
-            let absent = build_consensus_config_caps(&config.nexus, None, None, None).unwrap();
+            let absent = build_local_handshake_inputs(&config.nexus, None, None, None).unwrap();
             let present =
-                build_consensus_config_caps(&config.nexus, Some(&original), None, None).unwrap();
+                build_local_handshake_inputs(&config.nexus, Some(&original), None, None).unwrap();
             assert_ne!(present.nexus_policy_digest, absent.nexus_policy_digest);
             assert_eq!(
                 present.nexus_policy_digest,
@@ -12994,14 +13358,87 @@ mod tests {
             );
             config.nexus.fees.base_fee = 999_u32.into();
             assert_eq!(
-                build_consensus_config_caps(&config.nexus, Some(&original), None, None).unwrap(),
+                build_local_handshake_inputs(&config.nexus, Some(&original), None, None).unwrap(),
                 present,
                 "the node-local authoring recipe cannot replace original monetary authority"
             );
             assert_eq!(
-                build_consensus_config_caps(&config.nexus, None, None, None).unwrap(),
+                build_local_handshake_inputs(&config.nexus, None, None, None).unwrap(),
                 absent,
                 "pending absence does not manufacture a local fee policy"
+            );
+        }
+
+        #[test]
+        fn signed_genesis_handshake_distinguishes_execution_policies() {
+            let _registry_guard = instruction_registry_test_guard();
+            iroha_genesis::init_instruction_registry();
+            let first = offline_semantic_genesis_fixture([]);
+            let mut changed = first.config.clone();
+            // Change one execution-only governance rule while holding Nexus and fees fixed.
+            changed.gov.conviction_step_blocks += 1;
+            let second = offline_semantic_genesis_with_config(changed, []);
+            let live = |fixture: &LocalSemanticGenesisFixture| {
+                build_signed_genesis_consensus_config_caps(
+                    &fixture.config.nexus,
+                    &fixture.genesis.0,
+                    None,
+                    None,
+                )
+                .expect("signed handshake policy")
+            };
+            let (local, peer) = (live(&first), live(&second));
+            assert_eq!(local.nexus_policy_digest, peer.nexus_policy_digest);
+            assert_ne!(
+                first.parameters.execution_policy_hash,
+                second.parameters.execution_policy_hash
+            );
+            // The instance already separates two different signed blocks.
+            // The policy field must also distinguish their execution inputs.
+            let instance = |fixture: &LocalSemanticGenesisFixture| {
+                iroha_core::sumeragi::node::root_instance(
+                    &fixture.genesis.0,
+                    fixture.config.common.chain.as_ref(),
+                )
+                .unwrap()
+            };
+            assert_ne!(instance(&first), instance(&second));
+            assert_ne!(
+                local.native_config_fingerprint,
+                peer.native_config_fingerprint
+            );
+            let mut foreign = local;
+            foreign.execution_policy_hash = peer.execution_policy_hash;
+            let error = consensus_caps_from_genesis(&first.genesis, &foreign)
+                .expect_err("the diagnostic must reject a foreign policy");
+            assert!(
+                format!("{error:?}").contains("execution policy"),
+                "{error:?}"
+            );
+            let mut successor = first.config.nexus.clone();
+            successor.fees.base_fee = 91_u32.into();
+            assert_eq!(
+                build_signed_genesis_consensus_config_caps(
+                    &successor,
+                    &first.genesis.0,
+                    None,
+                    None
+                )
+                .unwrap(),
+                local,
+                "height-local policy changes cannot replace signed H1"
+            );
+            assert_ne!(
+                local.execution_policy_hash, peer.execution_policy_hash,
+                "live handshake collapsed two different signed policies"
+            );
+            assert_eq!(
+                local.execution_policy_hash,
+                first.parameters.execution_policy_hash
+            );
+            assert_eq!(
+                peer.execution_policy_hash,
+                second.parameters.execution_policy_hash
             );
         }
 
@@ -13033,19 +13470,18 @@ mod tests {
                 Some([0x32; 32]),
             )
             .expect("the final network helper authenticates original genesis fees");
-            assert_eq!(
-                ready,
-                build_consensus_config_caps(
-                    &config.nexus,
-                    Some(&original),
-                    Some([0x31; 32]),
-                    Some([0x32; 32]),
-                )
-                .unwrap()
-            );
+            let expected = build_local_handshake_inputs(
+                &config.nexus,
+                Some(&original),
+                Some([0x31; 32]),
+                Some([0x32; 32]),
+            )
+            .unwrap();
+            assert_eq!(ready.nexus_policy_digest, expected.nexus_policy_digest);
+            assert_eq!(ready.host_profiles, expected.host_profiles);
             assert_ne!(
                 ready.nexus_policy_digest,
-                build_consensus_config_caps(
+                build_local_handshake_inputs(
                     &config.nexus,
                     None,
                     Some([0x31; 32]),
@@ -13059,7 +13495,7 @@ mod tests {
             successor.base_fee = 91_u32.into();
             assert_ne!(
                 ready.nexus_policy_digest,
-                build_consensus_config_caps(
+                build_local_handshake_inputs(
                     &config.nexus,
                     Some(&successor),
                     Some([0x31; 32]),
@@ -13105,6 +13541,73 @@ mod tests {
         }
 
         #[test]
+        fn genesis_handshake_diagnostics_require_one_matching_policy() -> eyre::Result<()> {
+            use iroha_data_model::{
+                parameter::custom::CustomParameter, transaction::FeePaymentIntent,
+            };
+            let _registry_guard = instruction_registry_test_guard();
+            iroha_genesis::init_instruction_registry();
+            let config = sample_config();
+            let signer = &config.common.key_pair;
+            let original = sample_manifest()
+                .with_consensus_meta()?
+                .build_and_sign(signer)?;
+            let caps =
+                build_signed_genesis_consensus_config_caps(&config.nexus, &original.0, None, None)
+                    .expect("authenticated handshake");
+            let (mode_tag, _, handshake, _, _) =
+                consensus_caps_from_genesis(&original, &caps).expect("one valid handshake");
+            let mut foreign = handshake;
+            foreign.config.execution_policy_hash[0] ^= 1;
+            let err = verify_genesis_metadata(
+                &original,
+                &config,
+                &foreign,
+                &mode_tag,
+                handshake.proto_version,
+            )
+            .expect_err("the signed policy must match the expected handshake");
+            assert!(format!("{err:?}").contains("execution policy"), "{err:?}");
+
+            let metadata = iroha_genesis::signed_genesis_consensus_metadata(&original.0)?;
+            for payload in [Json::new(metadata), Json::new("invalid")] {
+                let extra = TransactionBuilder::new_genesis(
+                    AccountId::new(signer.public_key().clone()),
+                    FeePaymentIntent::authority(Vec::new(), None),
+                )
+                .with_instructions([SetParameter::new(Parameter::Custom(CustomParameter::new(
+                    consensus_metadata::handshake_meta_id(),
+                    payload,
+                )))])
+                .sign(signer.private_key());
+                let mut transactions: Vec<_> =
+                    original.0.external_transactions().cloned().collect();
+                transactions.push(extra);
+                let duplicate = GenesisBlock(SignedBlock::genesis(
+                    transactions,
+                    signer.private_key(),
+                    None,
+                    None,
+                ));
+                let error = consensus_caps_from_genesis(&duplicate, &caps)
+                    .expect_err("a second handshake cannot be ignored");
+                assert!(
+                    format!("{error:?}").contains("canonical Sumeragi handshake"),
+                    "{error:?}"
+                );
+                let err = verify_genesis_metadata(
+                    &duplicate,
+                    &config,
+                    &handshake,
+                    &mode_tag,
+                    handshake.proto_version,
+                )
+                .expect_err("a valid entry cannot mask a second handshake");
+                assert!(format!("{err:?}").contains("consensus metadata"), "{err:?}");
+            }
+            Ok(())
+        }
+        #[test]
         fn verify_genesis_metadata_rejects_consensus_mode_mismatch() -> eyre::Result<()> {
             use iroha_data_model::parameter::system::SumeragiConsensusMode;
             let _registry_guard = instruction_registry_test_guard();
@@ -13143,8 +13646,13 @@ mod tests {
             .with_consensus_mode(SumeragiConsensusMode::Npos)
             .with_consensus_meta()?
             .build_and_sign(&genesis_keys)?;
-            let config_caps = build_consensus_config_caps(&config.nexus, None, None, None)
-                .map_err(|err| eyre::eyre!(format!("{err:?}")))?;
+            let config_caps = build_signed_genesis_consensus_config_caps(
+                &config.nexus,
+                &permissioned_genesis.0,
+                None,
+                None,
+            )
+            .map_err(|err| eyre::eyre!(format!("{err:?}")))?;
             let (mode_tag, _bls_domain, consensus_caps, _, _) =
                 consensus_caps_from_genesis(&permissioned_genesis, &config_caps)
                     .expect("permissioned signed genesis must produce canonical consensus caps");
@@ -13178,8 +13686,13 @@ mod tests {
             .expect("build complete fingerprint-mismatch genesis manifest")
             .with_consensus_meta()?
             .build_and_sign(&genesis_keys)?;
-            let config_caps = build_consensus_config_caps(&config.nexus, None, None, None)
-                .map_err(|err| eyre::eyre!(format!("{err:?}")))?;
+            let config_caps = build_signed_genesis_consensus_config_caps(
+                &config.nexus,
+                &genesis_block.0,
+                None,
+                None,
+            )
+            .map_err(|err| eyre::eyre!(format!("{err:?}")))?;
             let (mode_tag, _bls_domain, mut consensus_caps, _, _) =
                 consensus_caps_from_genesis(&genesis_block, &config_caps)
                     .expect("signed genesis must produce canonical consensus caps");
@@ -13248,6 +13761,7 @@ mod tests {
                     check_storage: false,
                     check_replay: false,
                     attest_runtime_floor: None,
+                    export_taira_history: None,
                     export_runtime_checkpoint: None,
                     receive_runtime_checkpoint_from: None,
                     runtime_checkpoint_api_token_file: None,
@@ -13256,6 +13770,8 @@ mod tests {
                     rehearse_taira_activation: None,
                     rehearse_taira_sponsor_stage: None,
                     rehearse_taira_keyed_state: false,
+                    recover_stock_row: None,
+                    stock_row_output: None,
                     repair_execution_time_ms: None,
                     runtime_addition_review_request: None,
                     runtime_addition_review_output: None,
@@ -13263,10 +13779,12 @@ mod tests {
                     world_payout_export_output: None,
                     ironwood_context_export_request: None,
                     ironwood_context_export_output: None,
+                    fee_evidence: Default::default(),
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,
                     sumeragi_assert_fresh_key: false,
+                    sumeragi_storage_restored: false,
                     managed_listeners: None,
                     managed_listener_deadline_ns: None,
                 },
@@ -13348,6 +13866,7 @@ mod tests {
                     check_storage: false,
                     check_replay: false,
                     attest_runtime_floor: None,
+                    export_taira_history: None,
                     export_runtime_checkpoint: None,
                     receive_runtime_checkpoint_from: None,
                     runtime_checkpoint_api_token_file: None,
@@ -13356,6 +13875,8 @@ mod tests {
                     rehearse_taira_activation: None,
                     rehearse_taira_sponsor_stage: None,
                     rehearse_taira_keyed_state: false,
+                    recover_stock_row: None,
+                    stock_row_output: None,
                     repair_execution_time_ms: None,
                     runtime_addition_review_request: None,
                     runtime_addition_review_output: None,
@@ -13363,10 +13884,12 @@ mod tests {
                     world_payout_export_output: None,
                     ironwood_context_export_request: None,
                     ironwood_context_export_output: None,
+                    fee_evidence: Default::default(),
                     require_genesis_inrou_deployment_authority: None,
                     trace_config: false,
                     config_blake3: None,
                     sumeragi_assert_fresh_key: false,
+                    sumeragi_storage_restored: false,
                     managed_listeners: None,
                     managed_listener_deadline_ns: None,
                 },

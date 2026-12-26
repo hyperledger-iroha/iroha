@@ -192,7 +192,7 @@ class ArchiveNoritoXcframeworkTests(unittest.TestCase):
         hashes: dict[str, str] = {}
         self.framework.mkdir()
         for identifier, (platform, architectures, variant) in SLICE_METADATA.items():
-            binary = f"native:{identifier}:abi33".encode()
+            binary = f"native:{identifier}:abi".encode()
             slice_root = self.framework / identifier
             headers = slice_root / "Headers"
             headers.mkdir(parents=True)
@@ -258,7 +258,7 @@ class ArchiveNoritoXcframeworkTests(unittest.TestCase):
         }
         manifest = {
             "version": "0.1.0",
-            "native_bridge_abi_version": 33,
+            "native_bridge_abi_version": 34,
             "privacy_production_enabled": True,
             "cargo_features": ["privacy-production-enabled"],
             "build_environment": build_environment,
@@ -381,6 +381,43 @@ else:
             archived_manifest["source_fingerprint_sha256"],
             payload["source_fingerprint_sha256"],
         )
+
+    def test_demo_source_drift_log_always_refuses_an_archive(self) -> None:
+        log = self.root / "drift.jsonl"
+        output = self.output_root / "demo-drift.zip"
+        for dirty in (False, True):
+            with self.subTest(allow_dirty_source=dirty):
+                refused = self._run(
+                    output, expect_success=False, owner_cli=True, allow_dirty_source=dirty,
+                    environment_updates={"MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG": str(log)},
+                )
+                self.assertIn("never release evidence", refused.stderr)
+                self.assertFalse(output.exists())
+        self.assertFalse(log.exists())
+        self._run(output, owner_cli=True, environment_updates={"MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG": ""})
+        self.assertTrue(output.exists())
+
+    def test_builder_accepts_demo_source_drift_only_for_a_non_release_build(self) -> None:
+        source = (ROOT / "scripts/build_norito_xcframework.sh").read_text(encoding="utf-8")
+        start = source.index('if [[ -n "${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" ]] \\\n    && ')
+        fragment = source[start:source.index("\nfi\n", start) + 4]
+        self.assertLess(source.index('while [[ $# -gt 0 ]]; do'), start)
+        self.assertLess(start, source.index('SOURCE_COMMIT_START=$('))
+        for log, dirty, local, archive, accepted in (
+            ("", "0", "0", "/out/a.zip", True),
+            ("/log", "0", "0", "", False),
+            ("/log", "1", "0", "", True),
+            ("/log", "0", "1", "", True),
+            ("/log", "1", "0", "/out/a.zip", False),
+        ):
+            with self.subTest(log=log, dirty=dirty, local=local, archive=archive):
+                result = subprocess.run(
+                    ["/bin/bash", "-euc", fragment],
+                    env={"PATH": "/usr/bin:/bin", "MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG": log,
+                         "ALLOW_DIRTY_SOURCE": dirty, "LOCAL_INTEGRATION": local, "ARCHIVE_OUTPUT": archive},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
 
     def test_local_integration_scope_cannot_be_archived_even_with_dirty_allowance(self) -> None:
         """Actual archive generation admission rejects scope before provenance."""
@@ -971,7 +1008,7 @@ else:
         self.assertGreaterEqual(builder.count("--archive-output requires a value"), 2)
         self.assertIn('output.suffix != ".zip"', builder)
         self.assertIn(
-            'header_abis != ["33"]',
+            'header_abis != ["34"]',
             builder,
         )
         self.assertIn(
@@ -997,15 +1034,14 @@ else:
         self.assertEqual(wallet_exports, [
             "connect_norito_kagemusha_wallet_revision_v1",
             *("connect_norito_kagemusha_spartan_" + suffix + "_v1" for suffix in (
-                "install", "begin_account", "authorize_account", "prepare",
-                "credit_status", "epoch", "activation_settlement",
-                "prepare_ledger_load", "unload_settlement",
+                "install", "begin_account_with_account_key", "authorize_account_with_account_key", "prepare",
+                "credit_status", "epoch", "activation_settlement", "prepare_ledger_load", "unload_settlement",
                 "issue_open_request", "install_blacklist", "confirm", "time",
                 "execute", "output", "verify_payment", "discard",
             )),
         ] + [
             "connect_norito_kagemusha_wallet_" + suffix + "_v1"
-            for suffix in ("open_begin", "open_finish", "open_cancel", "close", "activity", "begin_exchange", "end_exchange", "setup", "execute", "load_original_validate", "request_status", "retry", "resume", "fold", "credit_status", "snapshot", "review", "execute_reviewed", "suffix_unload_status", "suffix_unload_prepare", "suffix_unload_resume", "suffix_unload_execute_reviewed", "suffix_unload_instruction", "suffix_unload_attempt_outcome", "suffix_unload_ingest_finality", "suffix_unload_signed_wire", "discard_review", "installation_begin", "installation_register", "installation_close", "registration_source_relocate", "observe", "account_original", "account_display", "enrollment", "enrollment_refusal")
+            for suffix in ("open_begin_with_account_key", "open_finish_with_account_key", "open_cancel", "close", "activity", "begin_exchange", "end_exchange", "setup", "execute", "load_original_validate", "request_status", "retry", "resume", "fold", "credit_status", "snapshot", "review", "execute_reviewed", "suffix_unload_status", "suffix_unload_prepare", "suffix_unload_resume", "suffix_unload_execute_reviewed", "suffix_unload_instruction", "suffix_unload_attempt_outcome", "suffix_unload_ingest_finality", "suffix_unload_signed_wire", "discard_review", "installation_begin", "installation_register", "installation_close", "registration_source_relocate", "observe", "account_original", "account_display", "enrollment_with_account_key", "enrollment_refusal")
         ])
         self.assertNotIn(
             "CONNECT_NORITO_BRIDGE_ABI_VERSION:[[:space:]]*u32",

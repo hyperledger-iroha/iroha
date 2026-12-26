@@ -200,6 +200,31 @@ fn creation_records_what_core_derives_and_nothing_the_caller_chose() {
 }
 
 #[test]
+fn sccp_candidate_cannot_admit_a_binding_attempt_or_take_a_casting_slot() {
+    use crate::smartcontracts::isi::sccp::test_support::sample_proposal;
+    use iroha_data_model::governance::types::SccpRouteGovernanceProposal;
+
+    let state = state(world(true, Some(1)));
+    let mut block = state.block(header(HEIGHT, NOW_MS));
+    let mut tx = block.transaction();
+    crate::governance::parliament::seed_npos_sortition_cadence_for_tests(&mut tx, 100);
+    let proposal = ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
+        proposal: Box::new(sample_proposal(network())),
+    });
+    for attempt_sequence in [0, 1] {
+        let instruction = CreateAnonymousParliamentAttemptV1 {
+            proposal: proposal.clone(),
+            attempt_sequence,
+        };
+        let error = run(&mut tx, &ALICE_ID, instruction).expect_err("candidate is unqualified");
+        assert!(error.contains("ParliamentBallotUnavailable"), "{error}");
+        assert_eq!(tx.world.parliament_anonymous_attempts.iter().count(), 0);
+        assert_eq!(tx.world.parliament_anonymous_due.iter().count(), 0);
+    }
+    run(&mut tx, &ALICE_ID, create(0x31, 0)).expect("the candidate's one slot remains available");
+}
+
+#[test]
 fn creation_without_a_candidate_selection_or_with_a_bad_retry_stores_nothing() {
     // An unqualified release on a network whose genesis selected no candidate testing.
     let state = state(world(false, None));
@@ -287,6 +312,82 @@ fn a_candidate_contract_retry_keeps_its_frozen_purpose_after_bootstrap() {
 }
 
 #[test]
+fn retries_can_only_tighten_the_frozen_proposal_redraw_ceiling() {
+    use super::{
+        AnonymousParliamentErrorV1,
+        test_driver::{attempt, lifecycle_parameters, policy_with, proposal},
+    };
+
+    for (initial, current) in [(0, 16), (16, 0), (1, 16), (16, 1), (1, 1)] {
+        // With fewer than three citizens and no sortition retries, the initial
+        // generation ends the attempt without spending any proposal redraws.
+        let mut parameters = lifecycle_parameters();
+        parameters.sortition.max_sortition_retries = 0;
+        parameters.sortition.max_randomness_redraws = initial;
+        let mut first = Driver::with(
+            candidate(),
+            attempt(0, RiskTierV1::Standard),
+            policy_with(&parameters),
+            0,
+            2,
+        );
+        first.qualify();
+        first.register_initial();
+        first.step();
+        first.assert_restores();
+        assert!(first.state.is_terminal());
+        assert_eq!(first.state.randomness_redraws_used(), Ok(0));
+
+        let state = state(world(true, None));
+        let height = first.height + 1;
+        let mut block = state.block(header(height, first.now_ms + 1));
+        let mut tx = block.transaction();
+        crate::governance::parliament::seed_npos_sortition_cadence_for_tests(&mut tx, height + 2);
+        parameters.sortition.max_randomness_redraws = current;
+        tx.world
+            .set_parameter_for_testing(Parameter::Custom(parameters.to_custom_parameter().unwrap()))
+            .unwrap();
+        crate::state::parliament_anonymous_tables::store_attempt(
+            &mut tx.world,
+            first.id(),
+            first.state.clone(),
+        );
+        let retry = CreateAnonymousParliamentAttemptV1 {
+            proposal: proposal(),
+            attempt_sequence: 1,
+        };
+        let id = retry.governance_attempt_id();
+        let result = run(&mut tx, &ALICE_ID, retry);
+        let stored = tx.world.parliament_anonymous_attempts.get(&id);
+        let ceiling = initial.min(current);
+        if ceiling == 0 {
+            let error = result.expect_err("no redraw available for a successor");
+            assert!(error.contains("lineage"), "{error}");
+            assert!(stored.is_none());
+            assert!(tx.world.parliament_anonymous_due.get(&id).is_none());
+            continue;
+        }
+        result.expect("a redraw is available");
+        let next = stored.expect("successor");
+        assert_eq!(
+            next.policy().sortition_policy.max_randomness_redraws,
+            ceiling
+        );
+        next.validate_restored_retry_v1(|_| Some(&first.state))
+            .unwrap();
+        if initial < current {
+            let mut raised = next.clone();
+            raised.policy.sortition_policy.max_randomness_redraws = current;
+            raised.validate(&network()).expect("valid in isolation");
+            assert_eq!(
+                raised.validate_restored_retry_v1(|_| Some(&first.state)),
+                Err(AnonymousParliamentErrorV1::RedrawLineage)
+            );
+        }
+    }
+}
+
+#[test]
 fn the_admission_cap_refuses_an_attempt_beyond_k_nonterminal_ones() {
     let state = state(world(true, Some(2)));
     let mut block = state.block(header(HEIGHT, NOW_MS));
@@ -303,6 +404,174 @@ fn the_admission_cap_refuses_an_attempt_beyond_k_nonterminal_ones() {
         ),
         2
     );
+}
+
+#[test]
+fn ballot_policy_updates_protect_every_live_attempt_and_its_frozen_window() {
+    use iroha_data_model::isi::SetParameter;
+
+    let state = state(world(true, None));
+    let mut block = state.block(header(HEIGHT, NOW_MS));
+    let mut tx = block.transaction();
+    crate::governance::parliament::seed_npos_sortition_cadence_for_tests(&mut tx, 100);
+    let update = |ballot: ParliamentBallotParametersV1| {
+        SetParameter(Parameter::Custom(
+            ballot.to_custom_parameter().expect("ballot policy"),
+        ))
+    };
+    // Exactly 500 opportunities at two verifications per block.
+    let tight = ParliamentBallotParametersV1 {
+        max_nonterminal_attempts: 1,
+        casting_window_ms: 501_000,
+        ..ParliamentBallotParametersV1::default()
+    };
+    run(&mut tx, &ALICE_ID, update(tight)).expect("exact capacity");
+    run(&mut tx, &ALICE_ID, create(0x31, 0)).expect("one reserved attempt");
+
+    let long = ParliamentBallotParametersV1 {
+        max_nonterminal_attempts: 2,
+        ..ParliamentBallotParametersV1::default()
+    };
+    let before = tx.world.parameters.get().clone();
+    let internal = tx.world.internal_event_buf.len();
+    let external = tx.world.external_event_buf.len();
+    for (proposed, reason) in [
+        (long, "frozen Parliament casting window"),
+        (
+            ParliamentBallotParametersV1 {
+                max_verification_reservations_per_block: 1,
+                ..long
+            },
+            "lose its reserved capacity",
+        ),
+        (
+            ParliamentBallotParametersV1 {
+                max_verifier_input_bytes_per_block: long.max_verifier_input_bytes_per_block - 1,
+                ..long
+            },
+            "lose its reserved capacity",
+        ),
+    ] {
+        proposed
+            .validate(1_000)
+            .expect("valid for new attempts alone");
+        let error = run(&mut tx, &ALICE_ID, update(proposed)).expect_err("live reservation");
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(*tx.world.parameters.get(), before);
+        assert_eq!(tx.world.internal_event_buf.len(), internal);
+        assert_eq!(tx.world.external_event_buf.len(), external);
+    }
+    let doubled = ParliamentBallotParametersV1 {
+        max_verification_reservations_per_block: 4,
+        max_verifier_input_bytes_per_block: 2 * long.max_verifier_input_bytes_per_block,
+        ..long
+    };
+    run(&mut tx, &ALICE_ID, update(doubled)).expect("both windows fit the new cap");
+    run(&mut tx, &ALICE_ID, create(0x32, 0)).expect("second reserved attempt");
+    let error = run(
+        &mut tx,
+        &ALICE_ID,
+        update(ParliamentBallotParametersV1 {
+            max_nonterminal_attempts: 1,
+            ..doubled
+        }),
+    )
+    .expect_err("both reservations remain live");
+    assert!(
+        error.contains("below the number of live attempts"),
+        "{error}"
+    );
+    assert_eq!(
+        super::ballot_capacity::validated_parameters(&*tx.world).unwrap(),
+        doubled
+    );
+}
+
+#[test]
+fn ballot_capacity_cross_checks_input_slots_and_both_effective_wire_caps() {
+    use super::ballot_capacity::validated_successor;
+    use crate::state::WorldReadOnly;
+    use iroha_data_model::{
+        governance::anonymous_ballot::BallotCapacityCommitmentV1,
+        isi::SetParameter,
+        parameter::{
+            BlockParameter, SumeragiParameter, system::BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES,
+        },
+    };
+
+    let state = state(world(true, None));
+    let mut block = state.block(header(HEIGHT, NOW_MS));
+    let mut tx = block.transaction();
+    let slot_limit = |slots| {
+        SetParameter(Parameter::Block(BlockParameter::MaxTransactions(
+            NonZeroU64::new(slots).unwrap(),
+        )))
+    };
+    let error = run(&mut tx, &ALICE_ID, slot_limit(1)).expect_err("two slots by default");
+    assert!(error.contains("effective input cap"), "{error}");
+    run(&mut tx, &ALICE_ID, slot_limit(2)).expect("exactly the reserved two slots");
+    let policy = ParliamentBallotParametersV1::default();
+    let held = BallotCapacityCommitmentV1::from_parameters(&policy, 1_000);
+    let exact = u32::try_from(held.reserved_ballot_wire_bytes_per_block).unwrap()
+        + BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+    let parameters = tx.world.parameters();
+    validated_successor(&*tx.world, parameters, Some(exact)).expect("h+1 wire boundary");
+    assert!(validated_successor(&*tx.world, parameters, Some(exact - 1)).is_err());
+    let block_cap = SetParameter(Parameter::Sumeragi(SumeragiParameter::MaxBlockBytes(
+        (exact - 1).try_into().unwrap(),
+    )));
+    let error = run(&mut tx, &ALICE_ID, block_cap).expect_err("h+2 must also cover ballots");
+    assert!(error.contains("effective wire cap"), "{error}");
+}
+
+#[test]
+fn ballot_policy_publication_rejects_invalid_values_and_defers_local_codec_refusal() {
+    use iroha_data_model::{isi::SetParameter, parameter::CustomParameter};
+    use iroha_primitives::json::Json;
+
+    let state = state(world(true, None));
+    let mut block = state.block(header(HEIGHT, NOW_MS));
+    let mut tx = block.transaction();
+    let before = tx.world.parameters.get().clone();
+    let internal = tx.world.internal_event_buf.len();
+    let external = tx.world.external_event_buf.len();
+    for payload in [
+        Json::from_str_norito("{}").unwrap(),
+        Json::try_new("x".repeat(512)).unwrap(),
+        Json::try_new(ParliamentBallotParametersV1 {
+            casting_window_ms: 500_999,
+            max_nonterminal_attempts: 1,
+            ..ParliamentBallotParametersV1::default()
+        })
+        .unwrap(),
+    ] {
+        let invalid = CustomParameter::new(
+            ParliamentBallotParametersV1::parameter_id().clone(),
+            payload,
+        );
+        let error = run(&mut tx, &ALICE_ID, SetParameter(Parameter::Custom(invalid)))
+            .expect_err("malformed or insufficient policy");
+        assert!(error.contains("InvalidParameter"), "{error}");
+        assert!(!tx.is_execution_deferred());
+    }
+    let custom = ParliamentBallotParametersV1::default()
+        .to_custom_parameter()
+        .unwrap();
+    let valid = SetParameter(Parameter::Custom(custom));
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    norito::with_decode_limits_scope(limits, || run(&mut tx, &ALICE_ID, valid.clone()))
+        .expect_err("local decode budget");
+    assert!(
+        tx.borrow_execution_deferral()
+            .unwrap()
+            .decode_refusal()
+            .is_some()
+    );
+    assert_eq!(*tx.world.parameters.get(), before);
+    assert_eq!(tx.world.internal_event_buf.len(), internal);
+    assert_eq!(tx.world.external_event_buf.len(), external);
+    drop(tx);
+    run(&mut block.transaction(), &ALICE_ID, valid).expect("valid unchanged policy on retry");
 }
 
 /// A World holding `driver`'s attempt, with every driver citizen bonded at the policy's
@@ -348,6 +617,55 @@ fn submit(driver: &Driver, transition: Transition) -> SubmitAnonymousParliamentT
         governance_attempt_id: driver.id(),
         transition,
     }
+}
+
+#[test]
+fn anonymous_bond_guard_observes_the_transaction_and_rolls_back_with_the_request() {
+    use crate::state::parliament_anonymous_tables::retains_citizenship_bond;
+    use iroha_data_model::isi::governance::UnregisterCitizen;
+
+    let mut driver = Driver::new(RiskTierV1::Standard, 40);
+    driver.qualify();
+    let (world, below) = world_with(&driver);
+    let state = state(world);
+    let mut block = state.block(header(driver.height + 1, driver.now_ms + 1));
+    let owner = &driver.citizens[0];
+    {
+        let mut tx = block.transaction();
+        assert!(!retains_citizenship_bond(&tx.world, owner));
+        run(
+            &mut tx,
+            &below,
+            submit(&driver, Transition::RegisterInitialSortition),
+        )
+        .expect("freeze the entire eligible snapshot");
+        assert!(retains_citizenship_bond(&tx.world, owner));
+        assert!(!retains_citizenship_bond(&tx.world, &below));
+        let original = tx.world.citizens.get(owner).unwrap().clone();
+        let error = run(
+            &mut tx,
+            owner,
+            UnregisterCitizen {
+                owner: owner.clone(),
+            },
+        )
+        .expect_err("pending sortition retains the bond");
+        assert!(
+            error.contains("retained by an active or certified Parliament attempt"),
+            "{error}"
+        );
+        assert_eq!(tx.world.citizens.get(owner), Some(&original));
+    }
+    let mut tx = block.transaction();
+    assert!(
+        !retains_citizenship_bond(&tx.world, owner),
+        "the dropped request holds no bond"
+    );
+    tx.world.parliament_anonymous_attempts.remove(driver.id());
+    assert!(
+        retains_citizenship_bond(&tx.world, owner),
+        "a dangling live row cannot release a bond"
+    );
 }
 
 #[test]

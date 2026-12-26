@@ -165,7 +165,7 @@ function actionPayload(action, network = "bsc_mainnet") {
   }
 }
 
-const tonNetworks = new Set(["ton_mainnet", "ton_testnet"]);
+const tonNetworks = new Set(["ton_mainnet", "ton_testnet", "ton_testnet_kusd"]);
 
 function deployment(network) {
   if (!tonNetworks.has(network)) {
@@ -183,7 +183,7 @@ function lightClientParameters(network) {
   return {
     network: external(network),
     ws_bound_ms: tonNetworks.has(network) ? 0 : network === "bsc_mainnet" ? 432_000_000 : 1_209_600_000,
-    set_retention_ms: 15_552_000_000, checkpoint_stride: tonNetworks.has(network) ? 0 : 8192,
+    set_retention_ms: 2_419_200_000, checkpoint_stride: tonNetworks.has(network) ? 0 : 8192,
     checkpoint_prune_after_ms: 2_592_000_000, max_updates_per_advance: 16,
     max_segment_headers: tonNetworks.has(network) ? 32 : 256,
     max_ancestry_headers: tonNetworks.has(network) ? 32 : 256,
@@ -387,6 +387,21 @@ for (const action of ["activate_light_client_profile", "attest_deployment_progre
   });
 }
 
+test("SCCP KUSD route actions are its own and its light client is ton_testnet's", () => {
+  const actions = actionSubjects.filter(([action, tag]) => tag !== "parameters" && action !== "release_stranded");
+  for (const [action, tag] of actions) {
+    const value = actionFixture(action, actionPayload(action, "ton_testnet_kusd"));
+    value.payload.proposal.base_revisions[0].subject = subject(tag, "ton_testnet_kusd");
+    if (tag === "light_client") {
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), /its own light client/u, action);
+    } else {
+      assert.deepEqual(normalizeGovernanceProposalWireV1(value), value, action);
+      value.payload.proposal.base_revisions[0].subject = subject(tag, "ton_testnet");
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), /action subjects/u, action);
+    }
+  }
+});
+
 test("SCCP trusted checkpoints support EVM networks and exact u64 bounds", () => {
   for (const network of ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]) {
     const value = actionFixture("install_trusted_checkpoint", actionPayload("install_trusted_checkpoint", network));
@@ -482,7 +497,7 @@ for (const [field, rejected] of [
   ["committee_heartbeat_ms", [3_599_999]],
   ["forgery_evidence_grace_ms", [86_399_999, 2_592_000_001]],
   ["destination_progress_cap_ms", [2_592_000_001]],
-  ["outbound_ttl_ms", [86_399_999, 7_776_000_001]],
+  ["outbound_ttl_ms", [86_399_999, 2_502_000_001, 7_776_000_000]],
   ["max_exempt_transactions_per_block", [7, 1025]],
   ["fast_pause_panel_seats", [4, 6, 8, 10]],
   ["fast_pause_panel_term_ms", [3_599_999]],
@@ -522,6 +537,7 @@ for (const [field, minimum, maximum] of [
 
 test("SCCP parameter joint bounds include exact equality and reject the adjacent value", () => {
   for (const [updates, field, invalid] of [
+    [{ outbound_ttl_ms: 12 * 86_400_000 }, "outbound_ttl_ms", 12 * 86_400_000 + 1],
     [{ committee_validity_ms: 13 * 86_400_000 }, "committee_validity_ms", 13 * 86_400_000 - 1],
     [{ fast_pause_panel_term_ms: 3_600_001, fast_pause_seat_accept_window_ms: 1_800_000 }, "fast_pause_seat_accept_window_ms", 1_800_001],
     [{ fast_pause_renew_lead_ms: 3_600_000 }, "fast_pause_renew_lead_ms", 3_599_999],
@@ -541,7 +557,8 @@ test("SCCP valid parameter endpoints remain independent of live enactment bounds
   for (const updates of [
     { committee_validity_ms: 2_592_000_000, forgery_evidence_grace_ms: 2_592_000_000 },
     { destination_progress_cap_ms: 0, inbound_self_claim_fee: "0", max_exempt_transactions_per_block: 8 },
-    { destination_progress_cap_ms: 2_592_000_000, outbound_ttl_ms: 7_776_000_000, max_exempt_transactions_per_block: 1024 },
+    { destination_progress_cap_ms: 2_592_000_000, max_exempt_transactions_per_block: 1024 },
+    { committee_validity_ms: 2_592_000_000, committee_heartbeat_ms: 3_600_000, outbound_ttl_ms: 2_502_000_000 },
     { outbound_ttl_ms: 86_400_000, forgery_evidence_grace_ms: 86_400_000 },
     { fast_pause_panel_seats: 5 }, { fast_pause_panel_seats: 7 }, { fast_pause_panel_seats: 9 },
     { committee_heartbeat_ms: 3_600_000, fast_pause_panel_term_ms: 3_600_000, fast_pause_seat_accept_window_ms: 600_000 },
@@ -720,7 +737,14 @@ for (const field of ["ws_bound_ms", "set_retention_ms", "checkpoint_stride", "ch
     const params = value.payload.proposal.actions[0].payload.params;
     for (const number of [1, Number.MAX_SAFE_INTEGER]) {
       params[field] = number;
+      // A set must stay as long as a proof may use it.
+      if (field === "ws_bound_ms") params.set_retention_ms = number;
+      if (field === "set_retention_ms") params.ws_bound_ms = number;
       assert.deepEqual(normalizeGovernanceProposalWireV1(value), value);
+    }
+    if (field === "set_retention_ms") {
+      params.set_retention_ms = params.ws_bound_ms - 1;
+      assert.throws(() => normalizeGovernanceProposalWireV1(value), TypeError);
     }
     for (const number of [0, -1, 0.5, "1", null, Number.MAX_SAFE_INTEGER + 1]) {
       params[field] = number;

@@ -518,10 +518,11 @@ mod tests {
     #[test]
     fn committed_blocks_give_each_signer_its_block_time_and_height() {
         use iroha_core::state::WorldReadOnly;
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
         use iroha_data_model::domain::Domain;
         use iroha_executor_data_model::isi::multisig::{MultisigRegister, MultisigSpec};
         use iroha_model_base::domain::DomainId;
-        use std::num::{NonZeroU16, NonZeroU64};
+        use std::num::NonZeroU64;
 
         let keys = [0x81_u8, 0x82, 0x83]
             .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519));
@@ -537,14 +538,17 @@ mod tests {
                 .map(|id| Register::account(Account::new(id.clone())).into()),
         );
         let mut chain = CertifiedTestChain::start(config).unwrap();
-        let spec = MultisigSpec::new(
-            ids.iter().map(|id| (id.clone(), 1)).collect(),
-            NonZeroU16::new(2).unwrap(),
-            NonZeroU64::new(86_400_000).unwrap(),
-        );
+        let policy = MultisigPolicy::new(
+            2,
+            keys.iter()
+                .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(86_400_000).unwrap());
         let register = chain.sign(
             &genesis_key,
-            [MultisigRegister::with_account(account(0x84), domain, spec).into()],
+            [MultisigRegister::from_spec(domain, spec).into()],
             2_000,
         );
         assert_eq!(chain.commit_at(2_000, vec![register]), [true]);
@@ -553,7 +557,9 @@ mod tests {
             .view()
             .world()
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| {
+                account.id().class() == iroha_data_model::account::AccountClass::Multisig
+            })
             .unwrap()
             .id()
             .clone();

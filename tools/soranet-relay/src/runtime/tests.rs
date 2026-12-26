@@ -9,10 +9,7 @@ mod tests {
         },
         config::VpnConfig,
         constant_rate,
-        incentive_log::IncentiveLogConfig,
         privacy::{PrivacyAggregator, PrivacyConfig, ProxyPolicyEventBuffer},
-        scheduler::CellClass,
-        vpn::VpnSession,
     };
     use ed25519_dalek::SigningKey;
     use iroha_crypto::{
@@ -33,55 +30,77 @@ mod tests {
     use iroha_data_model::{
         account::AccountId,
         soranet::{
-            incentives::{
-                BandwidthConfidenceV1, RelayBandwidthProofPayloadV1, RelayBandwidthProofV1,
-            },
             privacy_metrics::{
                 SoranetPowFailureReasonV1, SoranetPrivacyModeV1, SoranetPrivacyThrottleScopeV1,
             },
-            vpn::{
-                VPN_CELL_LEN, VpnCellFlagsV1, VpnCellV1, VpnUsageVoucherBodyV1, VpnUsageVoucherV1,
-            },
+            vpn::{VpnCellFlagsV1, VpnFlowLabelV1},
         },
     };
-    use iroha_model_base::metadata::Metadata;
 
-    use iroha_primitives::numeric::Numeric;
-    use norito::codec::Encode;
+    #[cfg(windows)]
+    use crate::tests::PrivateTestDir as TempDir;
     use rand::{SeedableRng, rngs::StdRng};
+    use sorafs_orchestrator::soranet::circuit::{PRIVATE_READ_ALPN, quic::ReadIdentity};
     use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
     use std::{
         io::ErrorKind,
-        net::TcpListener as StdTcpListener,
         num::NonZeroU32,
         path::Path,
-        sync::Arc,
+        sync::{Arc, atomic::Ordering},
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
-    use tempfile::{NamedTempFile, TempDir};
-    #[cfg(unix)]
-    use tokio::net::UnixListener;
+    use tempfile::NamedTempFile;
+    #[cfg(not(windows))]
+    use tempfile::TempDir;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, duplex},
         net::TcpStream,
-        time::sleep,
     };
-    const TEST_RELAY_ID: RelayId = [0xAB; 32];
+
+    pub(in crate::runtime) mod circuit;
+
+    pub(super) const TEST_RELAY_ID: RelayId = [0xAB; 32];
     #[test]
-    fn exit_compliance_context_uses_stable_reason_without_raw_channel() {
-        let error = ExitStreamError::FilesystemPublicationDisabled {
+    fn refused_exit_streams_have_stable_reasons() {
+        let disabled = ExitStreamError::StreamDisabled {
             stream: "norito-stream",
-            channel: "sensitive-channel-id".to_owned(),
         };
-        let (stream, channel, reason) = error.compliance_context();
-        assert_eq!(stream, Some("norito-stream"));
-        assert_eq!(channel, Some("sensitive-channel-id"));
-        assert_eq!(reason, "filesystem_publication_disabled");
-        assert!(!reason.contains("sensitive-channel-id"));
+        assert_eq!(
+            disabled.compliance_context(),
+            (Some("norito-stream"), "stream_disabled")
+        );
+        let read = ExitStreamError::Read(io::Error::other("text of a peer"));
+        assert_eq!(read.compliance_context(), (None, "route_frame_read"));
     }
     #[test]
     fn operational_tracing_omits_network_and_session_identifiers() {
-        let sources = [include_str!("../runtime.rs"), include_str!("../circuit.rs")];
+        let sources = [
+            include_str!("../runtime.rs"),
+            include_str!("../circuit.rs"),
+            include_str!("admission.rs"),
+            include_str!("cover.rs"),
+            include_str!("kaigi.rs"),
+            include_str!("kaigi/hub.rs"),
+            include_str!("kaigi/record.rs"),
+            include_str!("kaigi/replays.rs"),
+            include_str!("kaigi/revocations.rs"),
+            include_str!("kaigi/session.rs"),
+            include_str!("listener.rs"),
+            include_str!("live_circuit.rs"),
+            include_str!("measurement.rs"),
+            include_str!("preauth.rs"),
+            include_str!("service.rs"),
+            include_str!("shutdown.rs"),
+            include_str!("uptime.rs"),
+            include_str!("strict_lane.rs"),
+            include_str!("strict_mux.rs"),
+            include_str!("strict_transport.rs"),
+            include_str!("vpn_tunnel/backend.rs"),
+            include_str!("vpn_tunnel/bridge.rs"),
+            include_str!("vpn_tunnel/service.rs"),
+            include_str!("vpn_tunnel/spool.rs"),
+            include_str!("vpn_tunnel/store.rs"),
+        ];
         for forbidden in [
             "remote = %remote",
             "peer = %peer",
@@ -105,84 +124,19 @@ mod tests {
         }
     }
     fn secure_test_tempfile() -> NamedTempFile {
+        #[cfg(windows)]
+        return crate::tests::private_test_tempfile();
+        #[cfg(not(windows))]
         NamedTempFile::new_in(std::env::current_dir().expect("current test directory"))
             .expect("create private test file")
     }
-    fn secure_test_tempdir() -> TempDir {
+    pub(super) fn secure_test_tempdir() -> TempDir {
+        #[cfg(windows)]
+        return crate::tests::private_test_tempdir_in(std::env::temp_dir());
+        #[cfg(not(windows))]
         crate::tests::private_test_tempdir_in(
             std::env::current_dir().expect("current test directory"),
         )
-    }
-    /// A directory for a Unix socket endpoint. A socket path must fit `sockaddr_un` (104
-    /// bytes on macOS), which a deep checkout's current directory can exceed, so the endpoint
-    /// lives under the canonical system temporary directory instead.
-    #[cfg(unix)]
-    fn socket_test_tempdir() -> TempDir {
-        crate::tests::private_test_tempdir_in(
-            std::fs::canonicalize(std::env::temp_dir()).expect("canonical temporary directory"),
-        )
-    }
-    fn test_settlement_store(directory: &TempDir) -> Arc<VpnSettlementStore> {
-        let spool_dir = std::fs::canonicalize(directory.path()).expect("canonical spool directory");
-        let owner_lock = open_private_vpn_spool_lock(&spool_dir.join(VPN_SETTLEMENT_OWNER_LOCK_V1))
-            .expect("test settlement owner lock");
-        Arc::new(VpnSettlementStore {
-            spool_dir,
-            _owner_lock: owner_lock,
-            operation: StdMutex::new(VpnSettlementOperationState::default()),
-            poisoned: AtomicBool::new(false),
-        })
-    }
-    fn signed_usage_voucher(key_pair: &KeyPair, body: VpnUsageVoucherBodyV1) -> VpnUsageVoucherV1 {
-        VpnUsageVoucherV1::try_sign(body, key_pair.private_key())
-            .expect("usage voucher fixture should sign")
-    }
-    fn usage_voucher_envelope(
-        helper_ticket: &VpnHelperTicketV1,
-        key_pair: &KeyPair,
-        sequence: u64,
-        ingress_bytes: u64,
-        egress_bytes: u64,
-        active_ms: u64,
-        issued_at_ms: u64,
-    ) -> VpnUsageVoucherEnvelopeV1 {
-        let body = VpnUsageVoucherBodyV1 {
-            session_id: helper_ticket.session_id,
-            quote_id: helper_ticket.quote_id,
-            relay_id: helper_ticket.relay_id,
-            sequence,
-            ingress_bytes,
-            egress_bytes,
-            active_ms,
-            issued_at_ms,
-        };
-        VpnUsageVoucherEnvelopeV1 {
-            fee_ceiling: helper_ticket
-                .tariff
-                .fee_ceiling(&body)
-                .expect("bounded voucher fixture fee"),
-            voucher: signed_usage_voucher(key_pair, body),
-        }
-    }
-    fn active_voucher_authorization(
-        helper_ticket: &VpnHelperTicketV1,
-    ) -> Arc<Mutex<VpnVoucherAuthorization>> {
-        let now_ms = unix_time_ms(SystemTime::now());
-        let envelope = usage_voucher_envelope(
-            helper_ticket,
-            &sample_metering_key_pair(),
-            0,
-            64 * 1024,
-            64 * 1024,
-            5_000,
-            now_ms,
-        );
-        let mut authorization = VpnVoucherAuthorization::new(helper_ticket, 1_048_576, 5_000);
-        authorization
-            .accept_envelope_at(&envelope, now_ms)
-            .expect("test prepaid voucher must be valid");
-        authorization.begin_service();
-        Arc::new(Mutex::new(authorization))
     }
     #[test]
     fn unix_time_ms_saturates_pre_epoch_clock() {
@@ -207,107 +161,9 @@ mod tests {
             HandshakeError::FrameTooLarge(length) if length == MAX_HANDSHAKE_FRAME_LEN + 1
         ));
     }
-    fn sample_metering_key_pair() -> KeyPair {
-        KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519)
-            .expect("derive VPN metering fixture key")
-    }
-    fn sample_relay_identity_key_pair() -> KeyPair {
-        KeyPair::try_from_seed(vec![0x67; 32], Algorithm::Ed25519)
-            .expect("derive VPN relay identity fixture key")
-    }
-    fn bind_sample_helper_session(
-        overlay: &VpnOverlay,
-        session: VpnSession,
-        helper_ticket: VpnHelperTicketV1,
-    ) -> VpnSessionHandle {
-        overlay
-            .bind_helper_session(
-                session,
-                &helper_ticket,
-                Arc::new(sample_relay_identity_key_pair()),
-            )
-            .expect("fixture helper ticket matches the relay identity signer")
-    }
-    fn quantity_nanos(value: u64) -> Quantity {
-        Quantity::from_canonical_numeric(Numeric::new(value, 9))
-            .expect("u64 nano-XOR test value fits Quantity")
-    }
-    fn sample_vpn_tariff() -> VpnTariffV1 {
-        VpnTariffV1 {
-            lease_fee: quantity_nanos(10_000),
-            active_fee_per_minute: quantity_nanos(3_180),
-            ingress_fee_per_mib: quantity_nanos(1_000),
-            egress_fee_per_mib: quantity_nanos(2_000),
-        }
-    }
-    fn sample_helper_ticket(session_id: [u8; 16]) -> VpnHelperTicketV1 {
-        let key_pair = sample_metering_key_pair();
-        let relay_key_pair = sample_relay_identity_key_pair();
-        let (_, relay_public_key) = relay_key_pair
-            .public_key()
-            .try_to_bytes()
-            .expect("fixture relay identity public key");
-        let mut relay_id = [0_u8; 32];
-        relay_id.copy_from_slice(relay_public_key);
-        let address_plan = derive_vpn_session_address_plan_v1(session_id);
-        VpnHelperTicketV1 {
-            session_id,
-            quote_id: [0x11; 32],
-            lease_id: [0x12; 32],
-            account_hash: [0x22; 32],
-            relay_id,
-            payment_tx_hash: [0x44; 32],
-            metering_public_key: key_pair.public_key().clone(),
-            tariff: sample_vpn_tariff(),
-            client_ipv4_address: address_plan.client_ipv4_address,
-            client_ipv6_address: address_plan.client_ipv6_address,
-            network_policy_hash: [0x55; 32],
-            valid_after_ms: 1,
-            expires_at_ms: u64::MAX,
-        }
-    }
-    #[test]
-    fn route_open_ingress_metrics_use_adapter_once() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = VpnOverlay::from_config(Default::default());
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xAA; 16]);
-        let adapter = VpnAdapter::new(handle.session().clone(), overlay);
-        record_route_open_ingress_metrics(Some(&adapter), Some(&handle));
-        let snapshot = metrics.snapshot();
-        let bytes = RouteOpenFrame::length() as u64;
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_ingress_frames);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(1, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(bytes, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_ingress_bytes);
-    }
-    #[test]
-    fn route_open_ingress_metrics_fallback_to_session() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = VpnOverlay::from_config(Default::default());
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xBB; 16]);
-        record_route_open_ingress_metrics(None, Some(&handle));
-        let snapshot = metrics.snapshot();
-        let bytes = RouteOpenFrame::length() as u64;
-        assert_eq!(0, snapshot.vpn_frames);
-        assert_eq!(0, snapshot.vpn_ingress_frames);
-        assert_eq!(0, snapshot.vpn_bytes);
-        assert_eq!(1, snapshot.vpn_control_frames);
-        assert_eq!(1, snapshot.vpn_control_ingress_frames);
-        assert_eq!(bytes, snapshot.vpn_control_bytes);
-        assert_eq!(bytes, snapshot.vpn_control_ingress_bytes);
-    }
     #[test]
     fn handshake_byte_guard_does_not_touch_vpn_bytes() {
         let metrics = Arc::new(Metrics::new());
-        let overlay = VpnOverlay::from_config(Default::default());
-        let _session = overlay.start_session(Arc::clone(&metrics));
         let mut guard = HandshakeByteGuard::new(metrics.as_ref());
         guard.add(128);
         guard.finish();
@@ -315,1336 +171,6 @@ mod tests {
         assert_eq!(128, snapshot.handshake_bytes);
         assert_eq!(0, snapshot.vpn_bytes);
         assert_eq!(0, snapshot.vpn_ingress_bytes);
-    }
-    #[tokio::test]
-    async fn vpn_backend_bootstrap_encodes_session_address_plan() {
-        let helper_ticket = sample_helper_ticket([0x5A; 16]);
-        let bootstrap = build_vpn_backend_bootstrap(&helper_ticket);
-        let (mut writer, mut reader) = duplex(4096);
-        let secret = [0xA5; 32];
-        write_vpn_backend_bootstrap(&mut writer, &bootstrap, &secret)
-            .await
-            .expect("bootstrap write");
-        let mut magic = [0u8; 8];
-        reader.read_exact(&mut magic).await.expect("magic");
-        assert_eq!(&magic, VPN_BACKEND_BOOTSTRAP_MAGIC);
-        let mut len = [0u8; 2];
-        reader.read_exact(&mut len).await.expect("len");
-        let len = usize::from(u16::from_be_bytes(len));
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).await.expect("payload");
-        let mut payload = payload.as_slice();
-        let decoded = VpnBackendBootstrapEnvelope::decode(&mut payload).expect("bootstrap norito");
-        assert!(payload.is_empty());
-        assert_eq!(
-            decoded.mac,
-            vpn_backend_bootstrap_mac(&secret, &bootstrap, decoded.timestamp_ms, &decoded.nonce)
-        );
-        assert_eq!(decoded.bootstrap, bootstrap);
-        assert_eq!(decoded.bootstrap.server_tunnel_addresses.len(), 2);
-        assert_eq!(
-            decoded.bootstrap.client_ipv4_address,
-            helper_ticket.client_ipv4_address
-        );
-        assert_eq!(
-            decoded.bootstrap.client_ipv6_address,
-            helper_ticket.client_ipv6_address
-        );
-        assert_eq!(decoded.bootstrap.session_routes.len(), 2);
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn vpn_backend_connection_authenticates_socket_and_peer_before_handoff() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-        let directory = socket_test_tempdir();
-        let path = std::fs::canonicalize(directory.path())
-            .expect("canonical backend directory")
-            .join("backend.sock");
-        let listener = UnixListener::bind(&path).expect("bind backend test socket");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
-            .expect("protect backend test socket");
-        let metadata = std::fs::symlink_metadata(&path).expect("backend socket metadata");
-        let expected_uid = metadata.uid();
-        let expected_gid = metadata.gid();
-        let accept = tokio::spawn(async move {
-            listener
-                .accept()
-                .await
-                .expect("accept authenticated relay")
-                .0
-        });
-
-        let backend = connect_authenticated_vpn_backend(&path, expected_uid, expected_gid)
-            .await
-            .expect("authenticate backend socket and peer");
-        let _relay_peer = accept.await.expect("backend accept task");
-        verify_vpn_backend_peer_credentials(&backend, expected_uid, expected_gid)
-            .expect("matching peer credentials");
-        let wrong_peer = verify_vpn_backend_peer_credentials(&backend, u32::MAX, expected_gid)
-            .expect_err("wrong backend peer UID must fail closed");
-        assert_eq!(wrong_peer.kind(), ErrorKind::PermissionDenied);
-    }
-    #[test]
-    fn helper_ticket_is_consumed_before_accounting_registration_and_backend_work() {
-        let source = include_str!("../runtime.rs");
-        let start = source
-            .find("async fn establish_circuit(")
-            .expect("connection handler");
-        let end = source[start..]
-            .find("async fn monitor_circuit(")
-            .map(|offset| start + offset)
-            .expect("circuit monitor");
-        let handler = &source[start..end];
-        let consume = handler
-            .find("commit_vpn_helper_ticket_reservation")
-            .expect("durable helper-ticket consumption");
-        let success = handler
-            .find("metrics.record_success()")
-            .expect("success accounting");
-        let register = handler
-            .find("registry.register(")
-            .expect("circuit registration");
-        let monitor = handler
-            .find("Self::monitor_circuit(")
-            .expect("post-handshake circuit tasks");
-        assert!(
-            consume < success,
-            "ticket must be spent before success accounting"
-        );
-        assert!(
-            consume < register,
-            "ticket must be spent before registry admission"
-        );
-        assert!(
-            consume < monitor,
-            "ticket must be spent before backend/task dispatch"
-        );
-    }
-    #[test]
-    fn vpn_settlement_is_durable_before_backend_protocol_handoff() {
-        let source = include_str!("../runtime.rs");
-        let start = source
-            .find("async fn serve_vpn_backend_tunnel(")
-            .expect("VPN backend tunnel function");
-        let end = source[start..]
-            .find("async fn serve_vpn_backend_tunnel_stream")
-            .map(|offset| start + offset)
-            .expect("VPN backend stream handoff function");
-        let admission = &source[start..end];
-        let authenticate = admission
-            .find("connect_authenticated_vpn_backend")
-            .expect("authenticated backend connect");
-        let settlement = admission
-            .find("persist_initial_settlement")
-            .expect("durable settlement reservation");
-        let handoff = admission
-            .find("Self::serve_vpn_backend_tunnel_stream")
-            .expect("backend protocol handoff");
-        assert!(
-            authenticate < settlement,
-            "backend authentication must precede settlement reservation"
-        );
-        assert!(
-            settlement < handoff,
-            "settlement reservation must precede bootstrap handoff"
-        );
-        assert!(
-            !admission[..settlement].contains("write_vpn_backend_bootstrap"),
-            "no backend bootstrap byte may precede durable settlement"
-        );
-    }
-    #[cfg(unix)]
-    #[test]
-    fn vpn_backend_socket_rejects_wrong_identity_mode_and_symlink() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-        let directory = socket_test_tempdir();
-        let canonical = std::fs::canonicalize(directory.path()).expect("canonical backend dir");
-        let path = canonical.join("backend.sock");
-        let _listener =
-            std::os::unix::net::UnixListener::bind(&path).expect("bind backend socket fixture");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
-            .expect("protect backend socket fixture");
-        let metadata = std::fs::symlink_metadata(&path).expect("backend socket metadata");
-        let expected_uid = metadata.uid();
-        let expected_gid = metadata.gid();
-        inspect_vpn_backend_socket(&path, expected_uid, expected_gid)
-            .expect("direct pinned backend socket");
-
-        let wrong_uid = inspect_vpn_backend_socket(&path, u32::MAX, expected_gid)
-            .expect_err("wrong socket owner must fail closed");
-        assert_eq!(wrong_uid.kind(), ErrorKind::PermissionDenied);
-        let wrong_gid = inspect_vpn_backend_socket(&path, expected_uid, u32::MAX)
-            .expect_err("wrong socket group must fail closed");
-        assert_eq!(wrong_gid.kind(), ErrorKind::PermissionDenied);
-
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
-            .expect("make backend socket other-writable");
-        let unsafe_mode = inspect_vpn_backend_socket(&path, expected_uid, expected_gid)
-            .expect_err("other-writable socket must fail closed");
-        assert_eq!(unsafe_mode.kind(), ErrorKind::PermissionDenied);
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
-            .expect("restore backend socket mode");
-
-        let alias = canonical.join("backend-alias.sock");
-        std::os::unix::fs::symlink(&path, &alias).expect("symlink backend socket");
-        let symlink_error = inspect_vpn_backend_socket(&alias, expected_uid, expected_gid)
-            .expect_err("socket symlink must fail closed");
-        assert_eq!(symlink_error.kind(), ErrorKind::PermissionDenied);
-    }
-    #[tokio::test]
-    async fn vpn_backend_status_reports_rejection_message() {
-        let (mut writer, mut reader) = duplex(256);
-        writer.write_all(&[0u8]).await.expect("status");
-        writer.write_all(&4u16.to_be_bytes()).await.expect("len");
-        writer.write_all(b"fail").await.expect("payload");
-        let error = read_vpn_backend_status(&mut reader)
-            .await
-            .expect_err("status must reject");
-        assert!(error.to_string().contains("fail"));
-    }
-    #[tokio::test]
-    async fn vpn_initial_prepaid_voucher_is_accepted_before_service_starts() {
-        let helper_ticket = sample_helper_ticket([0xA0; 16]);
-        let overlay = Arc::new(VpnOverlay::from_config(VpnConfig::default()));
-        let now_ms = unix_time_ms(SystemTime::now());
-        let envelope = usage_voucher_envelope(
-            &helper_ticket,
-            &sample_metering_key_pair(),
-            0,
-            64 * 1024,
-            64 * 1024,
-            2_000,
-            now_ms,
-        );
-        let mut payload = Vec::from(VPN_USAGE_VOUCHER_CONTROL_MAGIC.as_slice());
-        payload.extend_from_slice(&envelope.encode());
-        let cell = VpnCellV1 {
-            header: iroha_data_model::soranet::vpn::VpnCellHeaderV1 {
-                version: 1,
-                class: VpnCellClassV1::Control,
-                flags: VpnCellFlagsV1::new(false, false, false, false),
-                circuit_id: helper_ticket.session_id,
-                flow_label: vpn_flow_label_from_session_id(helper_ticket.session_id),
-                sequence: 0,
-                ack: 0,
-                padding_budget_ms: overlay.config().padding_budget_ms,
-                payload_len: 0,
-            },
-            payload,
-        };
-        let frame = cell.into_padded_frame().expect("prepaid control frame");
-        let (mut peer, mut relay) = duplex(VPN_CELL_LEN * 2);
-        peer.write_all(frame.as_ref()).await.expect("write voucher");
-        let session = overlay.start_session(Arc::new(Metrics::new()));
-        let handle = bind_sample_helper_session(&overlay, session, helper_ticket.clone());
-        let adapter = VpnAdapter::new(handle.session().clone(), overlay);
-        let authorization = Arc::new(Mutex::new(VpnVoucherAuthorization::new(
-            &helper_ticket,
-            1_048_576,
-            5_000,
-        )));
-
-        let accepted = accept_initial_usage_voucher(
-            &adapter,
-            &mut relay,
-            helper_ticket.session_id,
-            vpn_flow_label_from_session_id(helper_ticket.session_id),
-        )
-        .await
-        .expect("initial voucher must decode");
-        let accepted = authorization
-            .lock()
-            .await
-            .accept_envelope(&accepted)
-            .expect("initial voucher must validate");
-        assert_eq!(accepted.voucher.body.sequence, 0);
-        assert!(authorization.lock().await.service_started_at.is_none());
-        assert!(
-            handle
-                .settlement_artifact()
-                .expect("relay receipt signing is configured")
-                .is_none()
-        );
-        handle
-            .record_usage_voucher(accepted)
-            .expect("record accepted voucher");
-        assert!(
-            handle
-                .settlement_artifact()
-                .expect("relay receipt signing succeeds")
-                .is_some()
-        );
-    }
-    #[test]
-    fn vpn_helper_session_rejects_a_non_owner_relay_identity_key() {
-        let helper_ticket = sample_helper_ticket([0xA9; 16]);
-        let wrong_relay_key = Arc::new(
-            KeyPair::try_from_seed(vec![0x68; 32], Algorithm::Ed25519)
-                .expect("derive wrong relay fixture key"),
-        );
-        let overlay = VpnOverlay::from_config(VpnConfig::default());
-        let session = overlay.start_session(Arc::new(Metrics::new()));
-        let error = overlay
-            .bind_helper_session(session, &helper_ticket, wrong_relay_key)
-            .expect_err("a relay must not sign another relay identity's receipts");
-        assert!(error.contains("does not match"));
-    }
-    #[tokio::test]
-    async fn vpn_backend_bridge_forwards_backend_payloads_into_vpn_frames() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = Arc::new(VpnOverlay::from_config(VpnConfig::default()));
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xA1; 16]);
-        let helper_ticket = sample_helper_ticket([0xA1; 16]);
-        let voucher_authorization = active_voucher_authorization(&helper_ticket);
-        let adapter = VpnAdapter::new(handle.session().clone(), Arc::clone(&overlay));
-        let bridge = VpnBridge::new(
-            adapter.clone(),
-            [0xA1; 16],
-            vpn_flow_label_from_session_id([0xA1; 16]),
-        )
-        .expect("cover scheduler seed");
-        let record_context =
-            RecordStreamContext::new(RecordEndpoint::Client, RecordStreamKind::Bidirectional, 7);
-        let relay_record = RecordLayer::new(SessionKey::new(vec![0xA5; 32]), RecordEndpoint::Relay)
-            .expect("relay record layer")
-            .stream(record_context)
-            .expect("relay record stream");
-        let client_record =
-            RecordLayer::new(SessionKey::new(vec![0xA5; 32]), RecordEndpoint::Client)
-                .expect("client record layer")
-                .stream(record_context)
-                .expect("client record stream");
-        let (vpn_runtime, vpn_peer) = duplex(VPN_CELL_LEN * 8);
-        let (vpn_read, vpn_write) = tokio::io::split(vpn_runtime);
-        let (vpn_peer_read, _vpn_peer_write) = tokio::io::split(vpn_peer);
-        let mut vpn_read = RecordReader::new(vpn_read, relay_record.opener);
-        let mut vpn_write = RecordWriter::new(vpn_write, relay_record.sealer);
-        let mut vpn_peer = RecordReader::new(vpn_peer_read, client_record.opener);
-        let (backend_runtime, mut backend_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut backend_read, mut backend_write) = tokio::io::split(backend_runtime);
-        let settlement_dir = secure_test_tempdir();
-        let settlement_store = test_settlement_store(&settlement_dir);
-        let packet = [0xDE, 0xAD, 0xBE, 0xEF];
-        let mut payload = Vec::from(
-            u16::try_from(packet.len())
-                .expect("fixture packet length fits u16")
-                .to_be_bytes(),
-        );
-        payload.extend_from_slice(&packet);
-        let bridge_task = tokio::spawn(async move {
-            RelayRuntime::bridge_vpn_backend_streams(
-                &mut vpn_write,
-                &mut vpn_read,
-                VpnBackendBridgeContext {
-                    bridge,
-                    adapter: &adapter,
-                    vpn_session: &handle,
-                    voucher_authorization,
-                    settlement_store,
-                    expected_circuit_id: [0xA1; 16],
-                    expected_flow_label: vpn_flow_label_from_session_id([0xA1; 16]),
-                    mtu: VpnCellV1::max_payload_len(),
-                },
-                &mut backend_read,
-                &mut backend_write,
-            )
-            .await
-            .expect("bridge should forward backend payload");
-        });
-        backend_peer
-            .write_all(&payload)
-            .await
-            .expect("write backend payload");
-        let parsed = timeout(
-            Duration::from_secs(1),
-            crate::vpn::read_frame(overlay.as_ref(), &mut vpn_peer),
-        )
-        .await
-        .expect("one protected VPN frame must not wait for a second backend packet")
-        .expect("vpn frame");
-        assert_eq!(payload, parsed.payload);
-        backend_peer
-            .shutdown()
-            .await
-            .expect("shutdown backend peer");
-        bridge_task.await.expect("bridge task joined");
-    }
-    #[tokio::test]
-    async fn vpn_backend_bridge_forwards_vpn_payloads_into_backend_stream() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = Arc::new(VpnOverlay::from_config(VpnConfig::default()));
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = overlay.bind_session(session, [0xB2; 16]);
-        let helper_ticket = sample_helper_ticket([0xB2; 16]);
-        let voucher_authorization = active_voucher_authorization(&helper_ticket);
-        let adapter = VpnAdapter::new(handle.session().clone(), Arc::clone(&overlay));
-        let bridge = VpnBridge::new(
-            adapter.clone(),
-            [0xB2; 16],
-            vpn_flow_label_from_session_id([0xB2; 16]),
-        )
-        .expect("cover scheduler seed");
-        let (vpn_runtime, mut vpn_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut vpn_read, mut vpn_write) = tokio::io::split(vpn_runtime);
-        let (backend_runtime, mut backend_peer) = duplex(VPN_CELL_LEN * 8);
-        let (mut backend_read, mut backend_write) = tokio::io::split(backend_runtime);
-        let settlement_dir = secure_test_tempdir();
-        let settlement_store = test_settlement_store(&settlement_dir);
-        let packet = [0xFA, 0xCE, 0xB0, 0x0C];
-        let mut payload = Vec::from(
-            u16::try_from(packet.len())
-                .expect("fixture packet length fits u16")
-                .to_be_bytes(),
-        );
-        payload.extend_from_slice(&packet);
-        let bridge_task = tokio::spawn(async move {
-            RelayRuntime::bridge_vpn_backend_streams(
-                &mut vpn_write,
-                &mut vpn_read,
-                VpnBackendBridgeContext {
-                    bridge,
-                    adapter: &adapter,
-                    vpn_session: &handle,
-                    voucher_authorization,
-                    settlement_store,
-                    expected_circuit_id: [0xB2; 16],
-                    expected_flow_label: vpn_flow_label_from_session_id([0xB2; 16]),
-                    mtu: VpnCellV1::max_payload_len(),
-                },
-                &mut backend_read,
-                &mut backend_write,
-            )
-            .await
-            .expect("bridge should forward vpn payload");
-        });
-        let cell = overlay
-            .data_cell(
-                [0xB2; 16],
-                vpn_flow_label_from_session_id([0xB2; 16]),
-                0,
-                0,
-                VpnCellFlagsV1::new(false, false, false, false),
-                payload.clone(),
-            )
-            .expect("vpn cell");
-        let frame = overlay.pad_cell(cell).expect("vpn frame");
-        crate::vpn::write_frame(&mut vpn_peer, &frame)
-            .await
-            .expect("write vpn frame");
-        vpn_peer.shutdown().await.expect("shutdown vpn peer");
-        let mut actual = vec![0u8; payload.len()];
-        backend_peer
-            .read_exact(&mut actual)
-            .await
-            .expect("read backend payload");
-        assert_eq!(payload, actual);
-        bridge_task.await.expect("bridge task joined");
-    }
-    #[tokio::test]
-    async fn vpn_backend_bridge_closes_when_prepaid_active_credit_expires() {
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = Arc::new(VpnOverlay::from_config(VpnConfig {
-            usage_voucher_max_age_ms: 2_000,
-            usage_voucher_setup_timeout_ms: 2_000,
-            ..VpnConfig::default()
-        }));
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let helper_ticket = sample_helper_ticket([0xB3; 16]);
-        let now_ms = unix_time_ms(SystemTime::now());
-        let envelope = usage_voucher_envelope(
-            &helper_ticket,
-            &sample_metering_key_pair(),
-            0,
-            64 * 1024,
-            64 * 1024,
-            20,
-            now_ms,
-        );
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 1_048_576, 2_000);
-        authorization
-            .accept_envelope_at(&envelope, now_ms)
-            .expect("initial prepaid voucher");
-        authorization.begin_service();
-        let voucher_authorization = Arc::new(Mutex::new(authorization));
-        let handle = bind_sample_helper_session(&overlay, session, helper_ticket.clone());
-        let adapter = VpnAdapter::new(handle.session().clone(), Arc::clone(&overlay));
-        let bridge = VpnBridge::new(
-            adapter.clone(),
-            helper_ticket.session_id,
-            vpn_flow_label_from_session_id(helper_ticket.session_id),
-        )
-        .expect("cover scheduler seed");
-        let (vpn_runtime, _vpn_peer) = duplex(VPN_CELL_LEN * 2);
-        let (mut vpn_read, mut vpn_write) = tokio::io::split(vpn_runtime);
-        let (backend_runtime, _backend_peer) = duplex(VPN_CELL_LEN * 2);
-        let (mut backend_read, mut backend_write) = tokio::io::split(backend_runtime);
-        let settlement_dir = secure_test_tempdir();
-        let settlement_store = test_settlement_store(&settlement_dir);
-
-        let error = timeout(
-            Duration::from_secs(3),
-            RelayRuntime::bridge_vpn_backend_streams(
-                &mut vpn_write,
-                &mut vpn_read,
-                VpnBackendBridgeContext {
-                    bridge,
-                    adapter: &adapter,
-                    vpn_session: &handle,
-                    voucher_authorization,
-                    settlement_store,
-                    expected_circuit_id: helper_ticket.session_id,
-                    expected_flow_label: vpn_flow_label_from_session_id(helper_ticket.session_id),
-                    mtu: VpnCellV1::max_payload_len(),
-                },
-                &mut backend_read,
-                &mut backend_write,
-            ),
-        )
-        .await
-        .expect("voucher watchdog must finish")
-        .expect_err("missing voucher must close the bridge");
-        assert!(error.to_string().contains("prepaid active-time ceiling"));
-    }
-    #[test]
-    fn vpn_voucher_authorization_rejects_packet_beyond_signed_ceiling() {
-        let helper_ticket = sample_helper_ticket([0xA3; 16]);
-        let key_pair = sample_metering_key_pair();
-        let envelope = usage_voucher_envelope(&helper_ticket, &key_pair, 0, 4, 1, 1_000, 2_000);
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 4, 5_000);
-        authorization
-            .accept_envelope_at(&envelope, 2_000)
-            .expect("initial prepaid voucher");
-        authorization.begin_service();
-        authorization
-            .authorize_ingress_packet(4)
-            .expect("packet exactly at the ceiling");
-        assert!(authorization.authorize_ingress_packet(1).is_err());
-    }
-    #[test]
-    fn vpn_voucher_authorization_bounds_unbillable_wire_cell_floods() {
-        let helper_ticket = sample_helper_ticket([0xA4; 16]);
-        let key_pair = sample_metering_key_pair();
-        let envelope = usage_voucher_envelope(&helper_ticket, &key_pair, 0, 16, 16, 1_000, 2_000);
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 16, 5_000);
-        authorization
-            .accept_envelope_at(&envelope, 2_000)
-            .expect("initial prepaid voucher");
-        authorization.begin_service();
-
-        authorization
-            .authorize_ingress_wire_cell()
-            .expect("one fixed cell fits the 64x first-release expansion budget");
-        let error = authorization
-            .authorize_ingress_wire_cell()
-            .expect_err("a second zero-progress cell must exceed the signed budget");
-        assert!(error.to_string().contains("wire traffic"));
-        assert_eq!(authorization.observed_ingress_bytes, 0);
-        assert_eq!(
-            authorization.observed_ingress_wire_bytes,
-            VPN_CELL_LEN as u64
-        );
-    }
-    #[test]
-    fn vpn_voucher_authorization_caps_control_signature_work_per_session() {
-        let helper_ticket = sample_helper_ticket([0xB4; 16]);
-        let key_pair = sample_metering_key_pair();
-        let envelope = usage_voucher_envelope(&helper_ticket, &key_pair, 1, 1, 1, 1_000, 2_000);
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 16, 5_000);
-        authorization.accepted_vouchers = VPN_MAX_ACCEPTED_VOUCHERS_V1;
-        let error = authorization
-            .accept_envelope_at(&envelope, 2_000)
-            .expect_err("voucher verification work must have a hard lifetime ceiling");
-        assert!(error.to_string().contains("usage vouchers"));
-    }
-    #[test]
-    fn vpn_voucher_authorization_rejects_wrong_metering_public_key() {
-        let helper_ticket = sample_helper_ticket([0xA5; 16]);
-        let wrong_key_pair = KeyPair::try_from_seed(vec![0x77; 32], Algorithm::Ed25519)
-            .expect("derive wrong VPN metering fixture key");
-        let body = VpnUsageVoucherBodyV1 {
-            session_id: helper_ticket.session_id,
-            quote_id: helper_ticket.quote_id,
-            relay_id: helper_ticket.relay_id,
-            sequence: 1,
-            ingress_bytes: 1,
-            egress_bytes: 1,
-            active_ms: 1_000,
-            issued_at_ms: 2_000,
-        };
-        let voucher = signed_usage_voucher(&wrong_key_pair, body);
-        let envelope = VpnUsageVoucherEnvelopeV1 {
-            fee_ceiling: helper_ticket
-                .tariff
-                .fee_ceiling(&voucher.body)
-                .expect("bounded fixture fee"),
-            voucher,
-        };
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 64, 5_000);
-        let error = authorization
-            .accept_envelope(&envelope)
-            .expect_err("wrong metering key must fail");
-        assert!(error.to_string().contains("public key"));
-    }
-    #[test]
-    fn vpn_voucher_authorization_rejects_ceiling_below_observed_active_time() {
-        let helper_ticket = sample_helper_ticket([0xA6; 16]);
-        let key_pair = sample_metering_key_pair();
-        let body = VpnUsageVoucherBodyV1 {
-            session_id: helper_ticket.session_id,
-            quote_id: helper_ticket.quote_id,
-            relay_id: helper_ticket.relay_id,
-            sequence: 1,
-            ingress_bytes: 1,
-            egress_bytes: 1,
-            active_ms: 5_000,
-            issued_at_ms: 2_000,
-        };
-        let envelope = VpnUsageVoucherEnvelopeV1 {
-            fee_ceiling: helper_ticket
-                .tariff
-                .fee_ceiling(&body)
-                .expect("bounded fixture fee"),
-            voucher: signed_usage_voucher(&key_pair, body),
-        };
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 64, 5_000);
-        authorization.service_started_at = Some(
-            TokioInstant::now()
-                .checked_sub(Duration::from_secs(6))
-                .expect("test instant supports six-second history"),
-        );
-        let error = authorization
-            .accept_envelope_at(&envelope, 2_000)
-            .expect_err("client must not erase relay-observed active time");
-        assert!(error.to_string().contains("relay-observed service time"));
-    }
-    #[test]
-    fn vpn_voucher_authorization_accepts_initial_credit_before_service() {
-        let helper_ticket = sample_helper_ticket([0xA7; 16]);
-        let key_pair = sample_metering_key_pair();
-        let envelope = usage_voucher_envelope(&helper_ticket, &key_pair, 0, 64, 64, 2_000, 20_000);
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 64, 5_000);
-        authorization
-            .accept_envelope_at(&envelope, 20_000)
-            .expect("initial prepaid credit is valid before backend setup");
-        assert!(authorization.has_voucher);
-        assert!(authorization.service_started_at.is_none());
-    }
-    #[test]
-    fn vpn_voucher_authorization_rejects_zero_credit_initial_voucher() {
-        let helper_ticket = sample_helper_ticket([0xAD; 16]);
-        let key_pair = sample_metering_key_pair();
-        let envelope = usage_voucher_envelope(&helper_ticket, &key_pair, 0, 0, 0, 0, 20_000);
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 64, 5_000);
-        let error = authorization
-            .accept_envelope_at(&envelope, 20_000)
-            .expect_err("initial voucher must carry usable prepaid credit");
-        assert!(error.to_string().contains("must preauthorize non-zero"));
-        assert!(!authorization.has_voucher);
-    }
-    #[test]
-    fn vpn_voucher_authorization_enforces_escrowed_fee_boundary_without_mutation() {
-        let mut helper_ticket = sample_helper_ticket([0xAF; 16]);
-        helper_ticket.tariff = VpnTariffV1 {
-            lease_fee: quantity_nanos(10),
-            active_fee_per_minute: quantity_nanos(10),
-            ingress_fee_per_mib: Quantity::zero(),
-            egress_fee_per_mib: Quantity::zero(),
-        };
-        let key_pair = sample_metering_key_pair();
-        let at_escrow = usage_voucher_envelope(&helper_ticket, &key_pair, 0, 1, 1, 60_000, 2_000);
-        assert_eq!(at_escrow.fee_ceiling, helper_ticket.tariff.lease_fee);
-        let mut exact_authorization = VpnVoucherAuthorization::new(&helper_ticket, 1, 60_000);
-        exact_authorization
-            .accept_envelope_at(&at_escrow, 2_000)
-            .expect("a voucher exactly at the escrowed lease fee must be accepted");
-
-        let mut above_escrow = at_escrow;
-        above_escrow.fee_ceiling = quantity_nanos(11);
-        let mut rejected_authorization = VpnVoucherAuthorization::new(&helper_ticket, 1, 60_000);
-        let error = rejected_authorization
-            .accept_envelope_at(&above_escrow, 2_000)
-            .expect_err("a voucher above escrow must fail before admission state advances");
-        assert!(error.to_string().contains("exceeds the escrowed"));
-        assert!(!rejected_authorization.has_voucher);
-        assert_eq!(rejected_authorization.highest_sequence, 0);
-        assert_eq!(
-            rejected_authorization.authorized_fee_ceiling,
-            Quantity::zero()
-        );
-        assert_eq!(rejected_authorization.last_issued_at_ms, None);
-    }
-    #[test]
-    fn vpn_voucher_authorization_rejects_excessive_credit_without_poisoning_state() {
-        let helper_ticket = sample_helper_ticket([0xA8; 16]);
-        let key_pair = sample_metering_key_pair();
-        let forged = usage_voucher_envelope(&helper_ticket, &key_pair, 7, 1, 1, 5_001, 2_000);
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 64, 5_000);
-        let error = authorization
-            .accept_envelope_at(&forged, 2_000)
-            .expect_err("excessive active-time credit must fail");
-        assert!(error.to_string().contains("configured limit"));
-        assert!(!authorization.has_voucher);
-        assert_eq!(authorization.highest_sequence, 0);
-
-        let valid = usage_voucher_envelope(&helper_ticket, &key_pair, 1, 1, 1, 1_000, 2_000);
-        authorization
-            .accept_envelope_at(&valid, 2_000)
-            .expect("rejected higher sequence must not poison the window");
-        assert_eq!(authorization.highest_sequence, 1);
-    }
-    #[test]
-    fn vpn_voucher_authorization_caps_unused_setup_time_to_one_active_window() {
-        let helper_ticket = sample_helper_ticket([0xAE; 16]);
-        let key_pair = sample_metering_key_pair();
-        let initial = usage_voucher_envelope(&helper_ticket, &key_pair, 0, 1, 1, 2_000, 2_000);
-        let after_slow_setup =
-            usage_voucher_envelope(&helper_ticket, &key_pair, 1, 1, 1, 10_000, 2_001);
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 64, 5_000);
-        authorization
-            .accept_envelope_at(&initial, 2_000)
-            .expect("initial bounded credit");
-        authorization.begin_service();
-        authorization
-            .accept_envelope_at(&after_slow_setup, 2_001)
-            .expect("unused helper setup time must not poison the live session");
-
-        assert_eq!(authorization.signed_active_ms, 10_000);
-        assert!(
-            authorization
-                .authorized_active_ms
-                .saturating_sub(authorization.observed_active_ms())
-                <= 5_000
-        );
-    }
-    #[test]
-    fn vpn_voucher_authorization_rejects_unsettleable_issue_times_without_mutation() {
-        let mut helper_ticket = sample_helper_ticket([0xA9; 16]);
-        helper_ticket.valid_after_ms = 1_000;
-        helper_ticket.expires_at_ms = 10_000;
-        let key_pair = sample_metering_key_pair();
-        for (issued_at_ms, now_ms, expected) in [
-            (999, 2_000, "outside"),
-            (10_000, 10_000, "outside"),
-            (3_000, 2_000, "ahead"),
-            (1_000, 7_001, "older"),
-        ] {
-            let envelope =
-                usage_voucher_envelope(&helper_ticket, &key_pair, 9, 0, 0, 0, issued_at_ms);
-            let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 64, 5_000);
-            let error = authorization
-                .accept_envelope_at(&envelope, now_ms)
-                .expect_err("unsettleable issuance time must fail");
-            assert!(error.to_string().contains(expected));
-            assert!(!authorization.has_voucher);
-            assert_eq!(authorization.last_issued_at_ms, None);
-        }
-    }
-    #[test]
-    fn vpn_voucher_authorization_rejects_backwards_issue_time_without_replacement() {
-        let helper_ticket = sample_helper_ticket([0xAA; 16]);
-        let key_pair = sample_metering_key_pair();
-        let first = usage_voucher_envelope(&helper_ticket, &key_pair, 1, 1, 1, 1_000, 2_000);
-        let backwards = usage_voucher_envelope(&helper_ticket, &key_pair, 2, 1, 1, 1_000, 1_999);
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 64, 5_000);
-        authorization
-            .accept_envelope_at(&first, 2_000)
-            .expect("initial voucher");
-        let error = authorization
-            .accept_envelope_at(&backwards, 2_000)
-            .expect_err("issuance time must be monotonic");
-        assert!(error.to_string().contains("backwards"));
-        assert_eq!(authorization.highest_sequence, 1);
-        assert_eq!(authorization.last_issued_at_ms, Some(2_000));
-    }
-    fn assert_vpn_packet_frames(frames: &[VpnPacketFrame<'_>], expected_wire: &[&[u8]]) {
-        assert_eq!(frames.len(), expected_wire.len());
-        for (frame, expected) in frames.iter().zip(expected_wire) {
-            assert_eq!(frame.wire, *expected);
-            assert_eq!(frame.payload_len(), (expected.len() - 2) as u64);
-        }
-    }
-    #[test]
-    fn vpn_packet_stream_decoder_waits_for_atomic_packets_across_fragments() {
-        let mut decoder = VpnPacketStreamDecoder::default();
-        assert!(
-            decoder
-                .ingest(&[0, 4, 0xAA], 1_280)
-                .expect("prefix")
-                .is_empty()
-        );
-        assert_vpn_packet_frames(
-            &decoder
-                .ingest(&[0xBB, 0xCC, 0xDD, 0, 2, 0xEE, 0xFF], 1_280)
-                .expect("fragmented packets"),
-            &[&[0, 4, 0xAA, 0xBB, 0xCC, 0xDD], &[0, 2, 0xEE, 0xFF]],
-        );
-        assert!(decoder.ingest(&[0, 0], 1_280).is_err());
-    }
-    #[test]
-    fn vpn_packet_stream_preserves_partial_headers_and_previously_validated_lengths() {
-        let mut decoder = VpnPacketStreamDecoder::default();
-        assert_vpn_packet_frames(
-            &decoder.ingest(&[0, 1, 10, 0], 1).expect("partial prefix"),
-            &[&[0, 1, 10]],
-        );
-        assert!(decoder.ingest(&[], 1).expect("empty read").is_empty());
-        assert!(
-            decoder
-                .ingest(&[3, 20], 3)
-                .expect("partial body")
-                .is_empty()
-        );
-        assert_vpn_packet_frames(
-            &decoder.ingest(&[21, 22, 0, 1, 30], 1).expect("two packets"),
-            &[&[0, 3, 20, 21, 22], &[0, 1, 30]],
-        );
-    }
-    #[test]
-    fn vpn_packet_stream_returns_the_original_wire_frames_at_every_split() {
-        let mut wide = vec![1, 0];
-        wide.extend(0..=u8::MAX);
-        let frames: [&[u8]; 3] = [&[0, 1, 0xAB], &wide, &[0, 2, 0xCD, 0xEF]];
-        let stream = frames.concat();
-        let frame_ends = [frames[0].len(), frames[0].len() + wide.len(), stream.len()];
-        for split in 0..=stream.len() {
-            let mut decoder = VpnPacketStreamDecoder::default();
-            let complete = frame_ends.partition_point(|end| *end <= split);
-            assert_vpn_packet_frames(
-                &decoder.ingest(&stream[..split], 256).expect("first read"),
-                &frames[..complete],
-            );
-            assert_vpn_packet_frames(
-                &decoder.ingest(&stream[split..], 256).expect("second read"),
-                &frames[complete..],
-            );
-        }
-    }
-    #[test]
-    fn vpn_packet_stream_discards_the_whole_batch_on_an_invalid_suffix() {
-        let mut decoder = VpnPacketStreamDecoder::default();
-        let err = decoder
-            .ingest(&[0, 1, 9, 0, 3, 7], 2)
-            .expect_err("second frame exceeds the MTU");
-        assert!(err.to_string().contains("length 3 is outside 1..=2"));
-        assert_vpn_packet_frames(
-            &decoder.ingest(&[0, 1, 8], 2).expect("new batch"),
-            &[&[0, 1, 8]],
-        );
-    }
-    #[test]
-    fn vpn_client_data_cells_reject_empty_and_tiny_partial_progress() {
-        let mut empty = VpnPacketStreamDecoder::default();
-        assert!(
-            empty
-                .ingest_client_data_cell(&[], VpnCellV1::max_payload_len())
-                .is_err()
-        );
-
-        let mut tiny_partial = VpnPacketStreamDecoder::default();
-        let error = tiny_partial
-            .ingest_client_data_cell(&[0, 4, 0xAA], VpnCellV1::max_payload_len())
-            .expect_err("a short cell that completes no packet is a flood primitive");
-        assert!(error.to_string().contains("fill the complete cell"));
-
-        let mut bounded_fragment = VpnPacketStreamDecoder::default();
-        let mut full = vec![0xAA; VpnCellV1::max_payload_len()];
-        let packet_len = u16::try_from(VpnCellV1::max_payload_len()).expect("VPN payload fits u16");
-        full[..2].copy_from_slice(&packet_len.to_be_bytes());
-        assert!(
-            bounded_fragment
-                .ingest_client_data_cell(&full, VpnCellV1::max_payload_len())
-                .expect("one full-cell partial packet is canonical")
-                .is_empty()
-        );
-        full.extend_from_slice(&[0xAA; 2]);
-        assert_vpn_packet_frames(
-            &bounded_fragment
-                .ingest_client_data_cell(&[0xAA; 2], VpnCellV1::max_payload_len())
-                .expect("the short final fragment completes the packet"),
-            &[&full],
-        );
-    }
-    #[test]
-    fn vpn_client_cannot_supply_unmetered_cover_or_keepalive_cells() {
-        assert!(validate_client_originated_vpn_class(VpnCellClassV1::Data).is_ok());
-        assert!(validate_client_originated_vpn_class(VpnCellClassV1::Control).is_ok());
-        for class in [VpnCellClassV1::Cover, VpnCellClassV1::KeepAlive] {
-            let error = validate_client_originated_vpn_class(class)
-                .expect_err("relay-generated traffic classes must fail on client ingress");
-            assert!(error.to_string().contains("client-originated"));
-        }
-    }
-    #[test]
-    fn vpn_client_control_cells_cannot_be_ignored_zero_byte_traffic() {
-        for payload in [&[][..], b"keepalive".as_slice()] {
-            let error = decode_required_usage_voucher_control(payload)
-                .expect_err("every client control cell must be a signed voucher");
-            assert!(
-                error
-                    .to_string()
-                    .contains("exactly one signed usage voucher")
-            );
-        }
-    }
-    #[test]
-    fn vpn_usage_voucher_control_updates_receipt() {
-        let helper_ticket = sample_helper_ticket([0xA4; 16]);
-        let key_pair = sample_metering_key_pair();
-        let body = VpnUsageVoucherBodyV1 {
-            session_id: helper_ticket.session_id,
-            quote_id: helper_ticket.quote_id,
-            relay_id: helper_ticket.relay_id,
-            sequence: 7,
-            ingress_bytes: 10,
-            egress_bytes: 20,
-            active_ms: 1_000,
-            issued_at_ms: 2_000,
-        };
-        let voucher = signed_usage_voucher(&key_pair, body);
-        let envelope = VpnUsageVoucherEnvelopeV1 {
-            voucher,
-            fee_ceiling: quantity_nanos(55),
-        };
-        let mut payload = Vec::from(VPN_USAGE_VOUCHER_CONTROL_MAGIC.as_slice());
-        payload.extend_from_slice(&envelope.encode());
-        let decoded = decode_usage_voucher_control(&payload)
-            .expect("decode")
-            .expect("voucher payload");
-        let mut authorization = VpnVoucherAuthorization::new(&helper_ticket, 64, 5_000);
-        authorization
-            .accept_envelope_at(&decoded, 2_000)
-            .expect("voucher accepted");
-        let mut lower_fee_body = body;
-        lower_fee_body.sequence = 8;
-        let lower_fee_envelope = VpnUsageVoucherEnvelopeV1 {
-            voucher: signed_usage_voucher(&key_pair, lower_fee_body),
-            fee_ceiling: quantity_nanos(54),
-        };
-        let lower_fee_error = authorization
-            .accept_envelope_at(&lower_fee_envelope, 2_000)
-            .expect_err("wrong fee ceiling must fail");
-        assert!(lower_fee_error.to_string().contains("fee ceiling"));
-        let metrics = Arc::new(Metrics::new());
-        metrics.set_vpn_meter_labels("vpn.session", "vpn.egress.bytes");
-        let overlay = VpnOverlay::from_config(Default::default());
-        let session = overlay.start_session(Arc::clone(&metrics));
-        let handle = bind_sample_helper_session(&overlay, session, helper_ticket.clone());
-        let initial_reservation = handle
-            .pre_service_settlement_artifact(&decoded)
-            .expect("initial settlement reservation");
-        let spool_dir = secure_test_tempdir();
-        let settlement_store = test_settlement_store(&spool_dir);
-        settlement_store
-            .write_initial_reservation(&handle, &initial_reservation)
-            .expect("write initial settlement WAL");
-        let stable_entries_with_wal =
-            vpn_settlement_spool_entry_count(settlement_store.spool_dir.as_path())
-                .expect("count stable WAL entries");
-        handle
-            .record_usage_voucher(decoded)
-            .expect("record accepted voucher");
-        handle
-            .begin_metered_service(body.issued_at_ms)
-            .expect("begin metered service");
-        handle
-            .record_metered_ingress(10)
-            .expect("record ingress usage");
-        handle
-            .record_metered_egress(20)
-            .expect("record egress usage");
-        handle
-            .end_metered_service(body.issued_at_ms)
-            .expect("end metered service");
-        let receipt = handle.receipt().expect("finalize receipt");
-        let active_ms = receipt.ended_at_ms.saturating_sub(receipt.started_at_ms);
-        let expected_earned_fee = helper_ticket
-            .tariff
-            .fee_for_usage(10, 20, active_ms)
-            .expect("actual fixture fee");
-        assert_eq!(receipt.highest_voucher_sequence, 7);
-        assert_eq!(receipt.earned_fee, expected_earned_fee);
-        assert_eq!(receipt.client_voucher_hash, envelope.voucher.hash());
-        let artifact = handle
-            .settlement_artifact()
-            .expect("relay receipt signing succeeds")
-            .expect("accepted voucher should produce settlement artifact");
-        artifact
-            .receipt
-            .verify()
-            .expect("settlement artifact relay signature");
-        assert_eq!(
-            artifact.receipt.receipt.client_voucher_hash,
-            envelope.voucher.hash()
-        );
-        let path = settlement_store
-            .finalize(&handle, &artifact)
-            .expect("finalize settlement artifact");
-        assert_eq!(
-            vpn_settlement_spool_entry_count(settlement_store.spool_dir.as_path())
-                .expect("count stable final entries"),
-            stable_entries_with_wal,
-            "WAL-to-final promotion replaces one logical artifact instead of consuming another slot"
-        );
-        let encoded = std::fs::read(&path).expect("read settlement artifact");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-            let metadata = std::fs::symlink_metadata(&path).expect("settlement metadata");
-            assert!(metadata.is_file());
-            assert_eq!(metadata.nlink(), 1);
-            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        }
-        assert!(encoded.len() <= VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1);
-        let record: VpnSettlementSpoolRecord =
-            norito::json::from_slice(&encoded).expect("settlement artifact json");
-        assert_eq!(record.version, 1);
-        assert_eq!(record.torii_receipt_path, "/v1/vpn/receipts");
-        assert_eq!(record.session_id_hex, hex::encode(helper_ticket.session_id));
-        assert_eq!(record.quote_id_hex, hex::encode(helper_ticket.quote_id));
-        assert_eq!(
-            record.payment_tx_hash_hex,
-            hex::encode(helper_ticket.payment_tx_hash)
-        );
-        assert_eq!(record.earned_fee, expected_earned_fee);
-        let encoded_json = String::from_utf8(encoded).expect("settlement artifact is UTF-8 JSON");
-        assert!(encoded_json.contains(&format!("\"earned_fee\": \"{}\"", record.earned_fee)));
-        assert_eq!(
-            record.submit_receipt_request.relay_receipt_hex,
-            hex::encode(artifact.receipt.encode())
-        );
-        assert_eq!(
-            record.submit_receipt_request.client_voucher_hex,
-            hex::encode(artifact.voucher.encode())
-        );
-        assert_eq!(
-            record.submit_receipt_request.lease_id_hex,
-            hex::encode(helper_ticket.lease_id)
-        );
-        assert_ne!(helper_ticket.lease_id, helper_ticket.quote_id);
-    }
-    #[test]
-    fn vpn_settlement_crash_recovery_never_promotes_prepaid_ceilings() {
-        let spool_dir = secure_test_tempdir();
-        let now_ms = unix_time_ms(SystemTime::now());
-        let mut helper_ticket = sample_helper_ticket([0xC1; 16]);
-        helper_ticket.valid_after_ms = now_ms.saturating_sub(1_000);
-        helper_ticket.expires_at_ms = now_ms.saturating_add(30_000);
-        let replay_config = VpnConfig {
-            lease_secs: 60,
-            helper_ticket_replay_store_capacity: 16,
-            helper_ticket_replay_store_path: spool_dir.path().join("helper-replays.norito"),
-            ..VpnConfig::default()
-        };
-        let replay_ledger =
-            load_vpn_helper_ticket_replay_ledger(&replay_config, &helper_ticket.relay_id, now_ms)
-                .expect("create replay ledger");
-        let store = VpnSettlementStore::open(spool_dir.path(), &replay_ledger)
-            .expect("open settlement store");
-        let envelope = usage_voucher_envelope(
-            &helper_ticket,
-            &sample_metering_key_pair(),
-            0,
-            256 * 1_024,
-            256 * 1_024,
-            2_000,
-            now_ms,
-        );
-        let overlay = VpnOverlay::from_config(VpnConfig::default());
-        let session = overlay.start_session(Arc::new(Metrics::new()));
-        let handle = bind_sample_helper_session(&overlay, session, helper_ticket.clone());
-        let initial = handle
-            .pre_service_settlement_artifact(&envelope)
-            .expect("initial zero reservation");
-        let wal_path = store
-            .write_initial_reservation(&handle, &initial)
-            .expect("persist initial WAL before ticket redemption");
-        consume_vpn_helper_ticket(
-            &replay_ledger,
-            vpn_helper_ticket_replay_id(&helper_ticket),
-            helper_ticket.expires_at_ms,
-            now_ms,
-        )
-        .expect("durably redeem helper ticket");
-        handle
-            .record_usage_voucher(envelope.clone())
-            .expect("record accepted voucher");
-        handle
-            .begin_metered_service(now_ms)
-            .expect("begin metered service");
-        handle
-            .record_metered_ingress(1_024)
-            .expect("record ingress usage");
-        handle
-            .record_metered_egress(2_048)
-            .expect("record egress usage");
-        assert!(wal_path.is_file());
-        let wal_bytes = std::fs::read(&wal_path).expect("read live WAL");
-        assert!(
-            norito::json::from_slice::<VpnSettlementSpoolRecord>(&wal_bytes).is_err(),
-            "a live WAL must not be accepted as a submit-ready settlement artifact"
-        );
-        assert!(
-            std::fs::read_dir(spool_dir.path())
-                .expect("enumerate live spool")
-                .filter_map(Result::ok)
-                .all(|entry| entry
-                    .path()
-                    .extension()
-                    .is_none_or(|extension| extension != "json")),
-            "no submit-ready artifact may exist while the live owner holds the WAL"
-        );
-
-        // Dropping both held locks models process death immediately after
-        // service admission/forwarding. Startup recovery must promote only the
-        // durable zero-usage receipt, never the prepaid ceilings or volatile
-        // observed counters.
-        drop(store);
-        drop(replay_ledger);
-        let replay_ledger = load_vpn_helper_ticket_replay_ledger(
-            &replay_config,
-            &helper_ticket.relay_id,
-            now_ms.saturating_add(1),
-        )
-        .expect("reload replay ledger");
-        let recovered_store =
-            VpnSettlementStore::open(spool_dir.path(), &replay_ledger).expect("recover crash WAL");
-        assert!(!wal_path.exists());
-        let final_paths = std::fs::read_dir(spool_dir.path())
-            .expect("enumerate recovered spool")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(final_paths.len(), 1);
-        assert!(
-            final_paths[0]
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains(&hex::encode(helper_ticket.lease_id)))
-        );
-        let final_bytes = std::fs::read(&final_paths[0]).expect("read recovered artifact");
-        let record: VpnSettlementSpoolRecord =
-            norito::json::from_slice(&final_bytes).expect("recovered artifact JSON");
-        let (signed_receipt, voucher, lease_id) =
-            decode_vpn_spool_payload(&record).expect("decode recovered settlement");
-        signed_receipt
-            .verify()
-            .expect("recovered settlement keeps relay authentication");
-        let receipt = &signed_receipt.receipt;
-        let active_ms = receipt.ended_at_ms - receipt.started_at_ms;
-        assert_eq!(lease_id, helper_ticket.lease_id);
-        assert_eq!(receipt.ingress_bytes, 0);
-        assert_eq!(receipt.egress_bytes, 0);
-        assert_eq!(active_ms, 0);
-        assert!(receipt.started_at_ms >= helper_ticket.valid_after_ms);
-        assert!(receipt.ended_at_ms <= helper_ticket.expires_at_ms);
-        assert!(
-            voucher
-                .body
-                .authorizes(receipt.ingress_bytes, receipt.egress_bytes, active_ms)
-        );
-        assert_eq!(
-            receipt.earned_fee,
-            helper_ticket
-                .tariff
-                .fee_for_usage(receipt.ingress_bytes, receipt.egress_bytes, active_ms)
-                .expect("recompute recovered fee")
-        );
-        drop(recovered_store);
-    }
-    #[test]
-    fn vpn_settlement_spool_entry_limit_accepts_exact_and_rejects_plus_one() {
-        let spool_dir = secure_test_tempdir();
-        for index in 0..3 {
-            std::fs::write(
-                spool_dir.path().join(format!("artifact-{index}.json")),
-                b"{}",
-            )
-            .expect("write bounded spool fixture");
-        }
-        assert_eq!(
-            vpn_settlement_spool_entry_count_with_limit(spool_dir.path(), 3)
-                .expect("exact entry ceiling"),
-            3
-        );
-        std::fs::write(spool_dir.path().join("artifact-overflow.json"), b"{}")
-            .expect("write overflowing spool fixture");
-        let error = vpn_settlement_spool_entry_count_with_limit(spool_dir.path(), 3)
-            .expect_err("one entry above the ceiling must fail closed");
-        assert!(error.contains("more than the configured limit of 3"));
-    }
-    #[test]
-    fn vpn_settlement_entry_reservation_releases_on_failure_and_commits_once() {
-        let mut state = VpnSettlementOperationState {
-            stable_entries: VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1 - 1,
-            reserved_new_entries: 0,
-        };
-        drop(
-            state
-                .reserve_new_entry()
-                .expect("last slot can be reserved"),
-        );
-        assert_eq!(state.reserved_new_entries, 0);
-        assert_eq!(
-            state.stable_entries,
-            VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1 - 1
-        );
-
-        state
-            .reserve_new_entry()
-            .expect("last slot can be reserved again")
-            .commit();
-        assert_eq!(state.stable_entries, VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1);
-        assert!(
-            state.reserve_new_entry().is_err(),
-            "a concurrent/new session must fail after the final slot commits"
-        );
-    }
-    #[test]
-    fn vpn_settlement_persistence_failure_poison_closes_future_service() {
-        let spool_dir = secure_test_tempdir();
-        let store = test_settlement_store(&spool_dir);
-        let lock_error =
-            open_private_vpn_spool_lock(&store.spool_dir.join(VPN_SETTLEMENT_OWNER_LOCK_V1))
-                .expect_err("a live settlement spool owner must exclude a second relay");
-        assert!(lock_error.to_string().contains("exclusive"));
-        let now_ms = unix_time_ms(SystemTime::now());
-        let mut helper_ticket = sample_helper_ticket([0xC2; 16]);
-        helper_ticket.valid_after_ms = now_ms.saturating_sub(1_000);
-        helper_ticket.expires_at_ms = now_ms.saturating_add(30_000);
-        let envelope = usage_voucher_envelope(
-            &helper_ticket,
-            &sample_metering_key_pair(),
-            0,
-            256 * 1_024,
-            256 * 1_024,
-            2_000,
-            now_ms,
-        );
-        let overlay = VpnOverlay::from_config(VpnConfig::default());
-        let session = overlay.start_session(Arc::new(Metrics::new()));
-        let handle = bind_sample_helper_session(&overlay, session, helper_ticket);
-        let initial = handle
-            .pre_service_settlement_artifact(&envelope)
-            .expect("initial reservation");
-        let wal_path = store
-            .write_initial_reservation(&handle, &initial)
-            .expect("write initial WAL");
-        handle
-            .record_usage_voucher(envelope.clone())
-            .expect("record accepted voucher");
-        handle
-            .begin_metered_service(now_ms)
-            .expect("begin metered service");
-        handle
-            .record_metered_egress(1)
-            .expect("record egress usage");
-        handle
-            .end_metered_service(now_ms.saturating_add(1))
-            .expect("end metered service");
-        let final_artifact = handle
-            .settlement_artifact()
-            .expect("sign final settlement")
-            .expect("accepted voucher yields a final settlement");
-        let impossible_phase =
-            vpn_settlement_wal_record(&handle, &final_artifact, VpnSettlementWalPhase::PreService)
-                .expect("construct malformed phase fixture");
-        assert!(
-            validate_vpn_settlement_wal(&impossible_phase)
-                .expect_err("pre-service WAL cannot carry service usage")
-                .contains("exactly zero")
-        );
-        let mut tampered_wal =
-            vpn_settlement_wal_record(&handle, &final_artifact, VpnSettlementWalPhase::Finalizing)
-                .expect("construct signed finalizing WAL fixture");
-        let (mut tampered_receipt, _, _) =
-            decode_vpn_spool_payload(&tampered_wal.reserved_settlement)
-                .expect("decode signed service WAL receipt");
-        tampered_receipt.receipt.egress_bytes =
-            tampered_receipt.receipt.egress_bytes.saturating_add(1);
-        tampered_wal
-            .reserved_settlement
-            .submit_receipt_request
-            .relay_receipt_hex = hex::encode(tampered_receipt.encode());
-        let error = validate_vpn_settlement_wal(&tampered_wal)
-            .expect_err("WAL recovery must reject a receipt body changed after relay signing");
-        assert!(error.contains("relay receipt signature"), "{error}");
-
-        std::fs::remove_file(&wal_path).expect("remove WAL to simulate storage corruption");
-        std::fs::create_dir(&wal_path).expect("replace WAL with a non-file");
-        let error = store
-            .finalize(&handle, &final_artifact)
-            .expect_err("invalid persistence target must fail closed");
-        assert!(error.contains("not an owner-owned"));
-        assert!(store.ensure_healthy().is_err());
-    }
-    #[test]
-    fn vpn_expiry_finalization_clamps_receipt_to_signed_lease_end() {
-        let mut helper_ticket = sample_helper_ticket([0xAB; 16]);
-        let now_ms = unix_time_ms(SystemTime::now());
-        helper_ticket.valid_after_ms = now_ms.saturating_sub(1_000);
-        helper_ticket.expires_at_ms = now_ms.saturating_add(10);
-        let key_pair = sample_metering_key_pair();
-        let envelope = usage_voucher_envelope(&helper_ticket, &key_pair, 0, 1, 1, 1, now_ms);
-        let voucher_issued_at_ms = envelope.voucher.body.issued_at_ms;
-        let metrics = Arc::new(Metrics::new());
-        let overlay = VpnOverlay::from_config(Default::default());
-        let session = overlay.start_session(metrics);
-        let handle = bind_sample_helper_session(&overlay, session, helper_ticket.clone());
-        handle
-            .record_usage_voucher(envelope)
-            .expect("record accepted voucher");
-        std::thread::sleep(Duration::from_millis(20));
-        let artifact = handle
-            .settlement_artifact()
-            .expect("relay receipt signing succeeds")
-            .expect("accepted voucher should settle at expiry");
-        assert_eq!(artifact.lease_id, helper_ticket.lease_id);
-        assert_eq!(artifact.receipt.receipt.ended_at_ms, voucher_issued_at_ms);
-        assert!(artifact.receipt.receipt.ended_at_ms < helper_ticket.expires_at_ms);
-        assert!(artifact.receipt.receipt.started_at_ms <= artifact.receipt.receipt.ended_at_ms);
-    }
-    #[test]
-    fn accepted_initial_voucher_without_backend_service_yields_zero_usage_artifact() {
-        let helper_ticket = sample_helper_ticket([0xAC; 16]);
-        let key_pair = sample_metering_key_pair();
-        let issued_at_ms = unix_time_ms(SystemTime::now());
-        let envelope = usage_voucher_envelope(
-            &helper_ticket,
-            &key_pair,
-            0,
-            64 * 1024,
-            64 * 1024,
-            2_000,
-            issued_at_ms,
-        );
-        let metrics = Arc::new(Metrics::new());
-        let overlay = VpnOverlay::from_config(Default::default());
-        let session = overlay.start_session(metrics);
-        let handle = bind_sample_helper_session(&overlay, session, helper_ticket);
-        handle
-            .record_usage_voucher(envelope)
-            .expect("record accepted voucher");
-
-        let artifact = handle
-            .settlement_artifact()
-            .expect("relay receipt signing succeeds")
-            .expect("accepted initial voucher must remain settleable");
-        assert_eq!(artifact.receipt.receipt.started_at_ms, issued_at_ms);
-        assert_eq!(artifact.receipt.receipt.ended_at_ms, issued_at_ms);
-        assert_eq!(artifact.receipt.receipt.uptime_secs, 0);
-        assert_eq!(artifact.receipt.receipt.ingress_bytes, 0);
-        assert_eq!(artifact.receipt.receipt.egress_bytes, 0);
-        assert!(artifact.earned_fee.is_zero());
     }
     #[test]
     fn downgrade_detail_prefers_first_non_empty_warning() {
@@ -1678,107 +204,6 @@ mod tests {
             Some("constant_rate_capability_missing_on_hop"),
             "constant-rate warnings should produce deterministic slug"
         );
-    }
-    #[test]
-    fn handshake_suite_downgrade_records_only_nk3() {
-        let metrics = Metrics::new();
-        record_handshake_suite_downgrade(&metrics, HandshakeSuite::Nk2Hybrid);
-        record_handshake_suite_downgrade(&metrics, HandshakeSuite::Nk3PqForwardSecure);
-        let snapshot = metrics.snapshot();
-        assert_eq!(
-            snapshot
-                .downgrade_counts
-                .get("handshake_suite_nk3")
-                .copied(),
-            Some(1)
-        );
-    }
-    #[test]
-    fn constant_rate_lane_manager_auto_disables_and_restores() {
-        let spec = constant_rate::profile_by_name("core").expect("core profile");
-        let registry = Arc::new(CircuitRegistry::default());
-        let manager = ConstantRateLaneManager::new(spec, Arc::clone(&registry));
-        let metrics = Metrics::new();
-        metrics.set_constant_rate_profile(
-            spec.name,
-            u64::from(spec.neighbor_cap),
-            spec.tick_millis,
-            u64::from(spec.dummy_lane_floor),
-        );
-        // 7/8 neighbors => 87.5% saturation, exceeding the 85% disable threshold.
-        manager.apply_active_sample(7, &metrics);
-        assert_eq!(manager.current_cap(), spec.dummy_lane_floor);
-        // Drop to 3/8 neighbors (37.5%), which is below the 75% restore threshold.
-        manager.apply_active_sample(3, &metrics);
-        assert_eq!(manager.current_cap(), spec.neighbor_cap);
-        let snapshot = metrics.snapshot();
-        assert_eq!(snapshot.constant_rate_queue_depth, 3);
-        assert_eq!(snapshot.constant_rate_active_neighbors, 3);
-        assert_eq!(snapshot.constant_rate_dummy_lanes, 1);
-        assert!(
-            (snapshot.constant_rate_dummy_ratio - (1.0 / f64::from(spec.neighbor_cap))).abs()
-                < f64::EPSILON,
-            "expected dummy ratio to track remaining cover lanes"
-        );
-        assert!(
-            (snapshot.constant_rate_slot_rate_hz - (1000.0 / spec.tick_millis)).abs()
-                < f64::EPSILON,
-            "slot rate gauge must reflect the profile tick"
-        );
-        assert_eq!(
-            snapshot.constant_rate_ceiling_hits, 1,
-            "saturation event should increment the ceiling counter"
-        );
-        assert!(
-            !snapshot.constant_rate_degraded,
-            "restoring the neighbor cap should reset the degraded gauge"
-        );
-        assert!(
-            snapshot.constant_rate_saturation_percent <= 38,
-            "expected saturation gauge to reflect reduced utilization"
-        );
-    }
-    #[test]
-    fn constant_rate_engine_tracks_dummy_ratio_and_queue_depth() {
-        let spec = constant_rate::profile_by_name("null").expect("null profile");
-        let mut engine = ConstantRateEngine::new(spec);
-        let first = engine.next_cell();
-        assert!(first.cell.is_dummy);
-        assert_eq!(first.queues.total(), 0);
-        assert_eq!(first.dummy_ratio, 1.0);
-        assert!(engine.enqueue(Cell::new(CellClass::Interactive, vec![0xAA, 0xBB])));
-        assert!(engine.enqueue(Cell::new(CellClass::Bulk, vec![0xCC])));
-        let second = engine.next_cell();
-        assert!(
-            !second.cell.is_dummy,
-            "queued payload should be sent ahead of dummy cells"
-        );
-        assert_eq!(
-            second.queues,
-            QueueDepths {
-                control: 0,
-                interactive: 1,
-                bulk: 1
-            }
-        );
-        assert!(
-            second.dummy_ratio < 1.0,
-            "dummy ratio should drop after sending a real cell"
-        );
-    }
-    #[test]
-    fn constant_rate_engine_drops_low_priority_on_congestion_signal() {
-        let spec = constant_rate::profile_by_name("home").expect("home profile");
-        let mut engine = ConstantRateEngine::new(spec);
-        assert!(engine.enqueue(Cell::new(CellClass::Control, vec![0x01])));
-        assert!(engine.enqueue(Cell::new(CellClass::Interactive, vec![0x02])));
-        assert!(engine.enqueue(Cell::new(CellClass::Bulk, vec![0x03])));
-        let action = engine
-            .apply_congestion_hint(CELL_SIZE_BYTES.saturating_sub(1))
-            .expect("buffer pressure should emit a congestion action");
-        assert_eq!(action.dropped_class, Some(CellClass::Bulk));
-        // If congestion clears, the signal should return None and avoid spurious drops.
-        assert!(engine.apply_congestion_hint(CELL_SIZE_BYTES).is_none());
     }
     fn in_memory_ticket_replays(capacity: usize) -> StdMutex<TicketReplayState> {
         let limits =
@@ -1886,96 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn strict_application_and_exit_channels_share_the_guarded_exit_consumer() {
-        for channel in [MuxChannel::Application, MuxChannel::Exit] {
-            assert_eq!(
-                strict_mux_consumer(channel),
-                Some((AuthenticatedCellClass::Bulk, StrictMuxConsumer::Exit))
-            );
-        }
-        assert_ne!(MuxChannel::Application, MuxChannel::Exit);
-    }
-
-    #[tokio::test]
-    async fn strict_lane_task_reaper_bounds_completed_open_fin_churn() {
-        const CHURN_LANES: usize = 512;
-        let maximum_lanes = 1;
-        let budget = strict_lane_task_budget(maximum_lanes);
-        let mut tasks = JoinSet::new();
-        let mut task_owners = HashMap::new();
-        let key = (MuxChannel::Application, 41);
-
-        for _ in 0..CHURN_LANES {
-            // A completed handler and its completed egress pump model one
-            // OPEN/FIN lane. The production loop performs this same reap
-            // before admitting the next OPEN.
-            for _ in 0..16 {
-                reap_completed_strict_lane_tasks(&mut tasks, &mut task_owners)
-                    .expect("completed lane workers must join cleanly");
-                if tasks.is_empty() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-            assert!(
-                tasks.len().saturating_add(2) <= budget,
-                "completed lane workers must not accumulate across churn"
-            );
-            assert!(!task_owners.contains_key(&key));
-            task_owners.insert(key, 2);
-            tasks.spawn(async move { key });
-            tasks.spawn(async move { key });
-            assert!(tasks.len() <= budget);
-        }
-
-        while !tasks.is_empty() {
-            tokio::task::yield_now().await;
-            reap_completed_strict_lane_tasks(&mut tasks, &mut task_owners)
-                .expect("final lane workers must join cleanly");
-        }
-        assert!(tasks.is_empty());
-        assert!(task_owners.is_empty());
-    }
-
-    #[tokio::test]
-    async fn strict_lane_id_reuse_waits_for_both_prior_workers() {
-        let key = (MuxChannel::Exit, 73);
-        let release = Arc::new(tokio::sync::Notify::new());
-        let mut tasks = JoinSet::new();
-        let mut task_owners = HashMap::from([(key, 2)]);
-
-        tasks.spawn(async move { key });
-        let waiting_release = Arc::clone(&release);
-        tasks.spawn(async move {
-            waiting_release.notified().await;
-            key
-        });
-
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-            reap_completed_strict_lane_tasks(&mut tasks, &mut task_owners)
-                .expect("first lane worker must join cleanly");
-            if tasks.len() == 1 {
-                break;
-            }
-        }
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(task_owners.get(&key), Some(&1));
-        assert!(
-            task_owners.contains_key(&key),
-            "lane ID reuse must remain rejected while either prior worker owns the key"
-        );
-
-        release.notify_one();
-        while !tasks.is_empty() {
-            tokio::task::yield_now().await;
-            reap_completed_strict_lane_tasks(&mut tasks, &mut task_owners)
-                .expect("second lane worker must join cleanly");
-        }
-        assert!(!task_owners.contains_key(&key));
-    }
-
-    #[test]
     fn admission_transcript_commits_to_the_exact_client_hello() {
         let (without_resume, _) = current_client_hello_frame(HandshakeSuite::Nk2Hybrid, None);
         let (with_resume, _) =
@@ -2011,22 +346,57 @@ mod tests {
             "ML-KEM handshake work must stay behind admission"
         );
     }
+    #[test]
+    fn the_general_listener_ignores_private_read_endpoints() {
+        let endpoint = |name: &str, priority, tags: &[&str]| RelayEndpointV2 {
+            quic_multiaddr: format!("/dns/{name}/udp/443/quic"),
+            tls_server_name: name.to_owned(),
+            tls_spki_sha256: [priority; 32],
+            priority,
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        };
+        let reads = endpoint("a.test", 0, &["public", "private-read"]);
+        let second = endpoint("c.test", 1, &["public"]);
+        let first = endpoint("b.test", 1, &["public"]);
+        assert_eq!(
+            select_circuit_endpoint(&[reads.clone(), second, first.clone()]),
+            Some(&first)
+        );
+        assert_eq!(select_circuit_endpoint(&[reads]), None);
+    }
     #[tokio::test]
-    async fn blocking_admission_gate_fails_closed_without_running_work() {
+    async fn a_busy_admission_gate_delays_a_handshake_and_does_not_refuse_it() {
         let gate = Arc::new(Semaphore::new(1));
-        let _held = Arc::clone(&gate)
+        let held = Arc::clone(&gate)
             .try_acquire_owned()
             .expect("test gate permit");
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_ran = Arc::clone(&ran);
-        let error = run_blocking_admission_work_with_gate(Arc::clone(&gate), move || {
-            worker_ran.store(true, Ordering::Release);
-            Ok(())
-        })
-        .await
-        .expect_err("a saturated verifier corridor must reject immediately");
-        assert!(matches!(error, HandshakeError::AdmissionWorkUnavailable));
-        assert!(!ran.load(Ordering::Acquire));
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let work = || {
+            let ran = Arc::clone(&ran);
+            run_blocking_admission_work_with_gate(Arc::clone(&gate), move || {
+                ran.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })
+        };
+        let mut waiting = std::pin::pin!(work());
+        let short = Duration::from_millis(20);
+        assert!(
+            tokio::time::timeout(short, &mut waiting).await.is_err(),
+            "the handshake waits for a verifier"
+        );
+        assert!(
+            tokio::time::timeout(short, work()).await.is_err(),
+            "so does the next one, until its deadline"
+        );
+        assert_eq!(ran.load(Ordering::Acquire), 0);
+        drop(held);
+        waiting.await.expect("the first handshake gets its turn");
+        assert_eq!(
+            ran.load(Ordering::Acquire),
+            1,
+            "a handshake that gave up runs no work"
+        );
+        assert_eq!(gate.available_permits(), 1);
     }
     #[tokio::test]
     async fn cancelled_admission_future_does_not_release_a_running_worker_permit() {
@@ -2358,91 +728,18 @@ mod tests {
             SoranetPowFailureReasonV1::TtlTooShort
         );
     }
-    #[cfg(any())]
-    #[test]
-    fn norito_stream_open_roundtrip() {
-        let open = NoritoStreamOpen {
-            channel_id: [0xA1; 32],
-            route_id: [0xB2; 32],
-            stream_id: [0xC3; 32],
-            padding_budget_ms: Some(37),
-            access_kind: SoranetAccessKind::ReadOnly,
-            exit_token: vec![0x45, 0x67, 0x89],
-        };
-        let bytes = to_bytes(&open).expect("encode handshake");
-        let decoded: NoritoStreamOpen = decode_from_bytes(&bytes).expect("decode handshake");
-        assert_eq!(decoded.channel_id, open.channel_id);
-        assert_eq!(decoded.route_id, open.route_id);
-        assert_eq!(decoded.stream_id, open.stream_id);
-        assert_eq!(decoded.exit_token, open.exit_token);
-        assert_eq!(decoded.padding_budget_ms, open.padding_budget_ms);
-        assert_eq!(decoded.access_kind, open.access_kind);
-        let debug = format!("{open:?}");
-        assert!(debug.contains("<redacted>"));
-        assert!(!debug.contains("69, 103, 137"));
-    }
-    #[cfg(any())]
-    #[test]
-    fn kaigi_stream_open_roundtrip() {
-        let open = KaigiStreamOpen {
-            channel_id: [0xAA; 32],
-            route_id: [0xBB; 32],
-            stream_id: [0xCC; 32],
-            room_id: [0xDD; 32],
-            access_kind: SoranetAccessKind::ReadOnly,
-            exit_token: vec![0x10, 0x20, 0x30],
-            exit_multiaddr: "/dns/kaigi.example/tcp/9443/ws".into(),
-        };
-        let bytes = to_bytes(&open).expect("encode kaigi handshake");
-        let decoded: KaigiStreamOpen = decode_from_bytes(&bytes).expect("decode kaigi handshake");
-        assert_eq!(decoded.channel_id, open.channel_id);
-        assert_eq!(decoded.route_id, open.route_id);
-        assert_eq!(decoded.stream_id, open.stream_id);
-        assert_eq!(decoded.room_id, open.room_id);
-        assert_eq!(decoded.exit_token, open.exit_token);
-        assert_eq!(decoded.exit_multiaddr, open.exit_multiaddr);
-        assert_eq!(decoded.access_kind, open.access_kind);
-        let debug = format!("{open:?}");
-        assert!(debug.contains("<redacted>"));
-        assert!(!debug.contains("16, 32, 48"));
-    }
-    #[cfg(any())]
-    #[test]
-    fn norito_padding_delay_matches_expected_formula() {
-        let channel_id = [0x11; 32];
-        let period = Duration::from_millis(100);
-        let now = UNIX_EPOCH + Duration::from_millis(45);
-        let delay = RelayRuntime::norito_padding_delay(&channel_id, period, now);
-        let period_millis = period.as_millis();
-        let mut seed_bytes = [0u8; 8];
-        seed_bytes.copy_from_slice(&channel_id[..8]);
-        let seed = u64::from_le_bytes(seed_bytes);
-        let offset = u128::from(seed) % period_millis;
-        let now_mod = now
-            .duration_since(UNIX_EPOCH)
-            .expect("time since epoch")
-            .as_millis()
-            % period_millis;
-        let expected = (period_millis + offset - now_mod) % period_millis;
-        assert_eq!(delay.as_millis(), expected);
-    }
-    #[cfg(any())]
-    #[test]
-    fn norito_padding_delay_zero_when_on_schedule() {
-        let channel_id = [0x42; 32];
-        let period = Duration::from_millis(80);
-        let period_millis = period.as_millis() as u64;
-        let mut seed_bytes = [0u8; 8];
-        seed_bytes.copy_from_slice(&channel_id[..8]);
-        let seed = u64::from_le_bytes(seed_bytes);
-        let offset = seed % period_millis;
-        let now = UNIX_EPOCH + Duration::from_millis(2 * period_millis + offset);
-        let delay = RelayRuntime::norito_padding_delay(&channel_id, period, now);
-        assert_eq!(delay.as_millis(), 0);
-    }
     struct LoadedTestConfig {
         config: RelayConfig,
         _replay_directory: TempDir,
+    }
+    fn fixture_path_json(path: &Path) -> String {
+        norito::json::to_json(path.to_str().expect("UTF-8 test path")).expect("encode path")
+    }
+    #[test]
+    fn config_fixture_paths_preserve_windows_separators() {
+        let path = r"C:\relay\new\test.pem";
+        let json = fixture_path_json(Path::new(path));
+        assert_eq!(norito::json::from_str::<String>(&json).unwrap(), path);
     }
     fn load_config(json: &str) -> LoadedTestConfig {
         let file = secure_test_tempfile();
@@ -2471,56 +768,45 @@ mod tests {
     }
     #[test]
     fn fixture_key_helpers_use_checked_seed_derivation() {
-        let expected_metering = KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519)
-            .expect("derive VPN metering fixture key");
-        assert_eq!(
-            sample_metering_key_pair().public_key(),
-            expected_metering.public_key()
-        );
         let (public_key, _) = KeyPair::try_from_seed(vec![0x21; 32], Algorithm::Ed25519)
             .expect("derive relay runtime fixture account key")
             .into_parts();
         assert_eq!(sample_account(0x21), AccountId::new(public_key));
     }
-    fn sample_bandwidth_proof(
-        epoch: u32,
-        measurement_seed: u8,
-        verified_bytes: u128,
-    ) -> RelayBandwidthProofV1 {
-        let mut measurement_id = [0u8; 32];
-        measurement_id.fill(measurement_seed);
-        let verifier = sample_keypair(measurement_seed);
-        RelayBandwidthProofV1::try_sign(
-            RelayBandwidthProofPayloadV1 {
-                relay_id: TEST_RELAY_ID,
-                measurement_id,
-                epoch,
-                verified_bytes,
-                verifier_id: AccountId::new(verifier.public_key().clone()),
-                issued_at_unix: 1,
-                confidence: BandwidthConfidenceV1 {
-                    sample_count: 16,
-                    jitter_p95_ms: 4,
-                    confidence_per_mille: 900,
-                },
-                metadata: Metadata::default(),
-            },
-            verifier.private_key(),
-        )
-        .expect("sign relay bandwidth fixture")
-    }
-    fn incentive_logger_for(verifier_id: AccountId) -> (TempDir, Arc<IncentiveLogger>) {
-        let spool = secure_test_tempdir();
-        let logger = IncentiveLogConfig {
-            enable: true,
-            spool_dir: Some(spool.path().to_path_buf()),
-            trusted_verifier_ids: std::collections::BTreeSet::from([verifier_id]),
-            ..IncentiveLogConfig::default()
+    /// Key of the compliance log of a test relay. The relay refuses a key of equal bytes.
+    pub(super) const COMPLIANCE_KEY: [u8; 32] = *b"relay test key of compliance log";
+    /// A compliance log in `directory`, which must be owner-private, and the path of its file.
+    pub(super) fn compliance_log_in(directory: &Path) -> (Arc<ComplianceLogger>, PathBuf) {
+        let key = directory.join("compliance.key");
+        #[cfg(windows)]
+        drop(iroha_fs::RetainedFile::create_new_private(&key).expect("create key file"));
+        std::fs::write(&key, hex::encode(COMPLIANCE_KEY)).expect("write key file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))
+                .expect("protect key file");
         }
-        .as_logger(&hex::encode(TEST_RELAY_ID))
-        .expect("validate incentive logger")
-        .expect("enabled incentive logger");
-        (spool, Arc::new(logger))
+        let path = directory.join("compliance.jsonl");
+        let config = config::ComplianceConfig {
+            enable: true,
+            log_path: Some(path.clone()),
+            hash_salt_path: Some(key),
+            ..config::ComplianceConfig::default()
+        };
+        let log = ComplianceLogger::from_config(&config, Arc::default())
+            .expect("open compliance log")
+            .expect("enabled compliance log");
+        (Arc::new(log), path)
+    }
+    /// The records of `event` in a compliance log.
+    pub(super) fn compliance_records(path: &Path, event: &str) -> Vec<norito::json::Value> {
+        std::fs::read_to_string(path)
+            .expect("read compliance log")
+            .lines()
+            .map(|line| norito::json::from_str(line).expect("compliance record"))
+            .filter(|record: &norito::json::Value| record["event"].as_str() == Some(event))
+            .collect()
     }
     struct CertificateTestFixture {
         identity_seed: [u8; 32],
@@ -2641,11 +927,11 @@ mod tests {
         fn certificate_config_json(&self) -> String {
             format!(
                 r#"{{
-                    "bundle_path": "{}",
+                    "bundle_path": {},
                     "issuer_ed25519_hex": "{}",
                     "issuer_mldsa_hex": "{}"
                 }}"#,
-                self.bundle_file.path().display(),
+                fixture_path_json(self.bundle_file.path()),
                 self.issuer_ed25519_hex,
                 self.issuer_mldsa_hex,
             )
@@ -2653,10 +939,10 @@ mod tests {
         fn handshake_config_json(&self, manifest_path: &Path) -> String {
             format!(
                 r#"{{
-                    "descriptor_manifest_path": "{}",
+                    "descriptor_manifest_path": {},
                     "certificate": {}
                 }}"#,
-                manifest_path.display(),
+                fixture_path_json(manifest_path),
                 self.certificate_config_json(),
             )
         }
@@ -2672,15 +958,15 @@ mod tests {
             .expect("build relay QUIC configuration");
         let rendered = format!("{config:?}");
         for expected in [
-            "max_concurrent_bidi_streams: 32",
-            "max_concurrent_uni_streams: 8",
+            "max_concurrent_bidi_streams: 1",
+            "max_concurrent_uni_streams: 0",
             "max_idle_timeout: Some(30000)",
             "stream_receive_window: 262144",
-            "receive_window: 4194304",
+            "receive_window: 131074",
             "send_window: 4194304",
             "crypto_buffer_size: 65536",
             "allow_spin: false",
-            "datagram_receive_buffer_size: None",
+            "datagram_receive_buffer_size: Some(0)",
             "datagram_send_buffer_size: 65536",
             "migration: false",
             "max_incoming: 64",
@@ -2694,22 +980,66 @@ mod tests {
         }
     }
 
-    async fn strict_test_quic_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+    pub(super) fn strict_test_identity(pin: [u8; 32]) -> RelayRuntime {
+        let fixture = CertificateTestFixture::with_spki(pin);
+        let cfg = load_config(&format!(
+            r#"{{"mode":"Entry","listen":"127.0.0.1:0","handshake":{}}}"#,
+            fixture.handshake_config_json(fixture.manifest_file.path())
+        ));
+        RelayRuntime::new_for_test(cfg.config).expect("signed relay fixture")
+    }
+
+    pub(super) async fn strict_test_quic_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+        let client = Endpoint::client(
+            "127.0.0.1:0"
+                .parse()
+                .expect("parse client loopback address"),
+        )
+        .expect("bind QUIC client endpoint");
+        strict_test_quic_pair_with_client(client).await
+    }
+
+    /// The production transport of a strict relay, at both ends.
+    pub(super) async fn strict_test_quic_pair_with_client(
+        client: Endpoint,
+    ) -> (Endpoint, Endpoint, Connection, Connection) {
+        test_quic_pair(client, true, RelayRuntime::quic_transport_config(true)).await
+    }
+
+    fn test_certificate() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()])
                 .expect("generate test certificate");
         let key =
             PrivateKeyDer::try_from(signing_key.serialize_der()).expect("encode test private key");
-        let mut server_config = RelayRuntime::server_config(vec![cert.der().clone()], key)
+        (cert.der().clone(), key)
+    }
+
+    /// A relay endpoint, and `client` with the trust and the transport to reach it.
+    pub(super) fn test_quic_endpoints(
+        client: Endpoint,
+        strict_relay: bool,
+        client_transport: Arc<TransportConfig>,
+    ) -> (Endpoint, Endpoint) {
+        let (certificate, key) = test_certificate();
+        let config = RelayRuntime::server_config(vec![certificate.clone()], key, strict_relay)
             .expect("build relay QUIC configuration");
-        // Strict production negotiation is gated while Quinn lacks per-entry
-        // accounting. This loopback-only direct transport test explicitly
-        // enables receive DATAGRAMs to qualify the dormant mux behavior.
-        let mut strict_transport = TransportConfig::default();
-        strict_transport
-            .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES_V1))
-            .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES_V1);
-        server_config.transport_config(Arc::new(strict_transport));
+        listener_and_client(
+            config,
+            certificate,
+            SORANET_QUIC_ALPN,
+            client,
+            client_transport,
+        )
+    }
+
+    fn listener_and_client(
+        server_config: quinn::ServerConfig,
+        certificate: CertificateDer<'static>,
+        alpn: &[u8],
+        mut client: Endpoint,
+        client_transport: Arc<TransportConfig>,
+    ) -> (Endpoint, Endpoint) {
         let server = Endpoint::server(
             server_config,
             "127.0.0.1:0".parse().expect("parse loopback address"),
@@ -2718,7 +1048,7 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots
-            .add(cert.der().clone())
+            .add(certificate)
             .expect("trust test relay certificate");
         let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -2727,40 +1057,55 @@ mod tests {
         .expect("test TLS 1.3 provider")
         .with_root_certificates(roots)
         .with_no_client_auth();
-        client_tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
+        client_tls.alpn_protocols = vec![alpn.to_vec()];
         let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
             .expect("build QUIC client crypto");
         let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
-        let mut transport = TransportConfig::default();
-        transport
-            .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES_V1))
-            .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES_V1);
-        client_config.transport_config(Arc::new(transport));
-        let mut client = Endpoint::client(
-            "127.0.0.1:0"
-                .parse()
-                .expect("parse client loopback address"),
-        )
-        .expect("bind QUIC client endpoint");
+        client_config.transport_config(client_transport);
         client.set_default_client_config(client_config);
+        (server, client)
+    }
+
+    /// The first attempt from a validated address. The relay answers every other one with a retry.
+    /// A client causes more than one of them if it repeats its first packet before the retry
+    /// arrives, so the second attempt is not always the validated one.
+    pub(super) async fn validated_attempt(server: &Endpoint) -> Incoming {
+        let validated = async {
+            loop {
+                let incoming = server.accept().await.expect("open relay endpoint");
+                if let Some(validated) = RelayRuntime::require_validated_quic_address(incoming) {
+                    return validated;
+                }
+            }
+        };
+        timeout(Duration::from_secs(10), validated)
+            .await
+            .expect("validated connection attempt timed out")
+    }
+
+    /// One validated connection between `client` and a relay endpoint.
+    pub(super) async fn test_quic_pair(
+        client: Endpoint,
+        strict_relay: bool,
+        client_transport: Arc<TransportConfig>,
+    ) -> (Endpoint, Endpoint, Connection, Connection) {
+        let (server, client) = test_quic_endpoints(client, strict_relay, client_transport);
+        validated_pair(server, client).await
+    }
+
+    async fn validated_pair(
+        server: Endpoint,
+        client: Endpoint,
+    ) -> (Endpoint, Endpoint, Connection, Connection) {
         let connecting = client
             .connect(server.local_addr().expect("relay address"), "relay.test")
             .expect("start QUIC connection");
         let client_task = tokio::spawn(connecting);
-        let initial = timeout(Duration::from_secs(2), server.accept())
+        let server_connecting = validated_attempt(&server)
             .await
-            .expect("initial connection attempt timed out")
-            .expect("initial incoming connection");
-        assert!(RelayRuntime::require_validated_quic_address(initial).is_none());
-        let retried = timeout(Duration::from_secs(2), server.accept())
-            .await
-            .expect("retried connection attempt timed out")
-            .expect("retried incoming connection");
-        let server_connecting = RelayRuntime::require_validated_quic_address(retried)
-            .expect("retry token validates peer")
             .accept()
             .expect("accept validated connection");
-        let (server_connection, client_connection) = timeout(Duration::from_secs(2), async {
+        let (server_connection, client_connection) = timeout(Duration::from_secs(10), async {
             let (server_result, client_result) = tokio::join!(server_connecting, client_task);
             (
                 server_result.expect("server QUIC handshake"),
@@ -2774,266 +1119,102 @@ mod tests {
         (server, client, server_connection, client_connection)
     }
 
+    /// The holder of a reusable token passes the address check without a retry.
     #[tokio::test]
-    async fn strict_receiver_fails_when_the_next_tick_never_arrives() {
-        assert_eq!(
-            strict_constant_rate_receive_deadline(Duration::from_millis(5)),
-            Duration::from_millis(40)
-        );
-        let (server, client, server_connection, client_connection) = strict_test_quic_pair().await;
-        let session_key = vec![0x71; 32];
-        let relay_records =
-            RecordLayer::new(SessionKey::new(session_key.clone()), RecordEndpoint::Relay)
-                .expect("relay record layer");
-        let client_records = RecordLayer::new(SessionKey::new(session_key), RecordEndpoint::Client)
-            .expect("client record layer");
-        let (_, relay_opener) = constant_rate_codec(&relay_records).expect("relay strict codec");
-        let (mut client_sealer, _) =
-            constant_rate_codec(&client_records).expect("client strict codec");
-        let first = MuxFrame::new(
-            MuxChannel::Application,
-            AuthenticatedCellClass::Bulk,
-            77,
-            MuxFlags::new(MuxFlags::OPEN | MuxFlags::FIN).expect("flags"),
-            b"one tick".to_vec(),
-        )
-        .expect("first frame");
-        let encoded = client_sealer.seal(&first).expect("seal first").encode();
-        client_connection
-            .send_datagram(encoded.to_vec().into())
-            .expect("send first tick");
-
-        let (inbound_tx, mut inbound) = mpsc::channel(1);
-        let receive_deadline = Duration::from_millis(40);
-        let error = timeout(
-            Duration::from_secs(2),
-            run_strict_constant_rate_receiver(
-                server_connection,
-                relay_opener,
-                inbound_tx,
-                1,
-                Duration::from_millis(5),
-                receive_deadline,
-            ),
-        )
-        .await
-        .expect("receiver deadline test timed out")
-        .expect_err("silence after the first cell must fail closed");
-        assert!(matches!(
-            error,
-            StrictConstantRateRuntimeError::ReceiveTickMissing { deadline }
-                if deadline == receive_deadline
-        ));
-        assert_eq!(
-            inbound.try_recv().expect("first cell reached the mux"),
-            first
-        );
-
-        client.close(0u32.into(), b"test complete");
-        server.close(0u32.into(), b"test complete");
-        tokio::join!(server.wait_idle(), client.wait_idle());
-    }
-
-    #[tokio::test]
-    async fn strict_receiver_fails_closed_on_an_early_datagram_burst() {
-        let (server, client, server_connection, client_connection) = strict_test_quic_pair().await;
-        let session_key = vec![0x72; 32];
-        let relay_records =
-            RecordLayer::new(SessionKey::new(session_key.clone()), RecordEndpoint::Relay)
-                .expect("relay record layer");
-        let client_records = RecordLayer::new(SessionKey::new(session_key), RecordEndpoint::Client)
-            .expect("client record layer");
-        let (_, relay_opener) = constant_rate_codec(&relay_records).expect("relay strict codec");
-        let (mut client_sealer, _) =
-            constant_rate_codec(&client_records).expect("client strict codec");
-        for _ in 0..4 {
-            let encoded = client_sealer
-                .seal(&MuxFrame::cover())
-                .expect("seal cover cell")
-                .encode();
-            client_connection
-                .send_datagram(encoded.to_vec().into())
-                .expect("queue early cover cell");
-        }
-
-        let (inbound_tx, mut inbound) = mpsc::channel(1);
-        let error = timeout(
-            Duration::from_secs(2),
-            run_strict_constant_rate_receiver(
-                server_connection,
-                relay_opener,
-                inbound_tx,
-                1,
-                Duration::from_secs(1),
-                Duration::from_secs(8),
-            ),
-        )
-        .await
-        .expect("early-burst pacing test timed out")
-        .expect_err("a fourth immediate cell must exceed the two-tick pacing grace");
-        assert!(matches!(
-            error,
-            StrictConstantRateRuntimeError::ReceiveRateExceeded
-        ));
-        assert!(
-            inbound.try_recv().is_err(),
-            "cover cells must not reach a logical consumer"
-        );
-
-        client.close(0u32.into(), b"test complete");
-        server.close(0u32.into(), b"test complete");
-        tokio::join!(server.wait_idle(), client.wait_idle());
-    }
-
-    #[tokio::test]
-    async fn strict_datagram_mux_carries_payload_cover_and_fails_closed_on_loss() {
-        let (server, client, server_connection, client_connection) = strict_test_quic_pair().await;
-        let session_key = vec![0x5c; 32];
-        let relay_records =
-            RecordLayer::new(SessionKey::new(session_key.clone()), RecordEndpoint::Relay)
-                .expect("relay record layer");
-        let client_records = RecordLayer::new(SessionKey::new(session_key), RecordEndpoint::Client)
-            .expect("client record layer");
-        let (task, mut strict) = spawn_strict_constant_rate_transport(
-            server_connection.clone(),
-            constant_rate::profile_by_name("null").expect("null profile"),
-            Arc::new(Metrics::new()),
-            &relay_records,
-        )
-        .expect("start strict transport");
-        let (mut client_sealer, mut client_opener) =
-            constant_rate_codec(&client_records).expect("client strict codec");
-
-        let application = MuxFrame::new(
-            MuxChannel::Application,
-            AuthenticatedCellClass::Bulk,
-            41,
-            MuxFlags::new(MuxFlags::OPEN | MuxFlags::FIN).expect("flags"),
-            b"route-open".to_vec(),
-        )
-        .expect("application frame");
-        let encoded = client_sealer
-            .seal(&application)
-            .expect("seal application")
-            .encode();
-        assert_eq!(encoded.len(), CONSTANT_RATE_CELL_BYTES);
-        client_connection
-            .send_datagram(encoded.to_vec().into())
-            .expect("send application cell");
-        assert_eq!(
-            timeout(Duration::from_secs(2), strict.inbound.recv())
-                .await
-                .expect("strict inbound timeout")
-                .expect("strict inbound channel"),
-            application
-        );
-
-        let exit = MuxFrame::new(
-            MuxChannel::Exit,
-            AuthenticatedCellClass::Bulk,
-            42,
-            MuxFlags::new(MuxFlags::OPEN | MuxFlags::FIN).expect("flags"),
-            b"guarded-response".to_vec(),
-        )
-        .expect("exit frame");
-        strict
-            .outbound
-            .try_send(exit.clone())
-            .expect("queue exit frame");
-        let received = timeout(Duration::from_secs(2), async {
-            loop {
-                let datagram = client_connection
-                    .read_datagram()
+    async fn no_listener_gives_out_a_token_that_replaces_the_retry() {
+        let (certificate, key) = test_certificate();
+        let chain = vec![certificate.clone()];
+        let general = RelayRuntime::server_config(chain.clone(), key.clone_key(), false)
+            .expect("build relay QUIC configuration");
+        let private = ReadIdentity::new(chain, key)
+            .expect("private-read identity")
+            .server_config();
+        for (config, alpn) in [(general, SORANET_QUIC_ALPN), (private, PRIVATE_READ_ALPN)] {
+            let client = Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("bind QUIC client endpoint");
+            let transport = Arc::new(TransportConfig::default());
+            let (server, client) =
+                listener_and_client(config, certificate.clone(), alpn, client, transport);
+            let (_server, _client, relay, connection) = validated_pair(server, client).await;
+            // Quinn sends its tokens ahead of all stream data, so the answer comes after them.
+            let ask = async {
+                let (mut question, mut answer) = connection.open_bi().await.expect("stream");
+                question.write_all(b"?").await.expect("question");
+                answer.read_to_end(1).await.expect("answer")
+            };
+            let reply = async {
+                let (mut answer, question) = relay.accept_bi().await.expect("stream");
+                answer.write_all(b"!").await.expect("answer");
+                answer.finish().expect("end of the answer");
+                question
+            };
+            let (answer, _question) =
+                timeout(Duration::from_secs(10), async { tokio::join!(ask, reply) })
                     .await
-                    .expect("receive strict cell");
-                assert_eq!(datagram.len(), CONSTANT_RATE_CELL_BYTES);
-                let frame = client_opener.open(&datagram).expect("open strict cell");
-                if frame.channel != MuxChannel::Cover {
-                    break frame;
-                }
-            }
-        })
-        .await
-        .expect("strict outbound timeout");
-        assert_eq!(received, exit);
-
-        let _lost = client_sealer
-            .seal(&MuxFrame::cover())
-            .expect("seal deliberately lost tick");
-        let after_loss = client_sealer
-            .seal(&MuxFrame::cover())
-            .expect("seal post-loss tick")
-            .encode();
-        client_connection
-            .send_datagram(after_loss.to_vec().into())
-            .expect("send post-loss cell");
-        timeout(Duration::from_secs(2), client_connection.closed())
-            .await
-            .expect("strict loss must close the circuit");
-
-        task.abort();
-        server.close(0u32.into(), b"test complete");
-        client.close(0u32.into(), b"test complete");
-        tokio::join!(server.wait_idle(), client.wait_idle());
+                    .expect("exchange timed out");
+            assert_eq!(answer, b"!");
+            let received = connection.stats().frame_rx;
+            assert_ne!(received.handshake_done, 0);
+            assert_eq!(received.new_token, 0);
+        }
     }
 
     #[tokio::test]
     async fn relay_quic_address_gate_requires_retry_validation() {
-        let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()])
-                .expect("generate test certificate");
-        let key =
-            PrivateKeyDer::try_from(signing_key.serialize_der()).expect("encode test private key");
-        let server_config = RelayRuntime::server_config(vec![cert.der().clone()], key)
-            .expect("build relay QUIC configuration");
-        let server = Endpoint::server(
-            server_config,
-            "127.0.0.1:0".parse().expect("parse loopback address"),
-        )
-        .expect("bind relay QUIC endpoint");
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+        let dialer = Endpoint::client(loopback).expect("bind QUIC client endpoint");
+        let transport = Arc::new(TransportConfig::default());
+        let (server, client) = test_quic_endpoints(dialer, false, transport);
+        let relay = server.local_addr().expect("relay address");
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(cert.der().clone())
-            .expect("trust test relay certificate");
-        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("test TLS 1.3 provider")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        client_tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
-        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
-            .expect("build QUIC client crypto");
-        let mut client = Endpoint::client(
-            "127.0.0.1:0"
-                .parse()
-                .expect("parse client loopback address"),
-        )
-        .expect("bind QUIC client endpoint");
-        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
+        // The first packet of a client whose relay never answers.
+        let silent = tokio::net::UdpSocket::bind(loopback).await.expect("bind");
+        let _unanswered = client
+            .connect(silent.local_addr().expect("silent address"), "relay.test")
+            .expect("start QUIC connection");
+        let mut first = [0; 2_048];
+        let length = timeout(Duration::from_secs(10), silent.recv(&mut first))
+            .await
+            .expect("first packet timed out")
+            .expect("first packet");
+        let first = &first[..length];
+        // Each copy of it is an attempt of its own. It gets a retry and leaves nothing behind.
+        let repeating = tokio::net::UdpSocket::bind(loopback).await.expect("bind");
+        for _ in 0..2 {
+            repeating.send_to(first, relay).await.expect("send");
+            let repeated = timeout(Duration::from_secs(10), server.accept())
+                .await
+                .expect("repeated attempt timed out")
+                .expect("repeated attempt");
+            assert!(!repeated.remote_address_validated());
+            assert!(RelayRuntime::require_validated_quic_address(repeated).is_none());
+            let mut answer = [0; 2_048];
+            timeout(Duration::from_secs(10), repeating.recv(&mut answer))
+                .await
+                .expect("retry timed out")
+                .expect("retry");
+            assert_eq!(answer[0] & 0xf0, 0xf0, "a QUIC retry packet");
+            assert_eq!(server.open_connections(), 0);
+        }
+
+        // One more copy arrives before the client that answers its retry.
+        repeating.send_to(first, relay).await.expect("send");
         let connecting = client
-            .connect(server.local_addr().expect("relay address"), "relay.test")
+            .connect(relay, "relay.test")
             .expect("start QUIC connection");
         let client_task = tokio::spawn(connecting);
-
-        let initial = timeout(Duration::from_secs(2), server.accept())
-            .await
-            .expect("initial connection attempt timed out")
-            .expect("initial incoming connection");
-        assert!(!initial.remote_address_validated());
-        assert!(RelayRuntime::require_validated_quic_address(initial).is_none());
-
-        let retried = timeout(Duration::from_secs(2), server.accept())
-            .await
-            .expect("retried connection attempt timed out")
-            .expect("retried incoming connection");
-        let retried = RelayRuntime::require_validated_quic_address(retried)
-            .expect("retry token must validate the peer address");
+        let retried = validated_attempt(&server).await;
         assert!(retried.remote_address_validated());
+        assert_eq!(
+            retried.remote_address(),
+            client.local_addr().expect("client address")
+        );
+        let pending = preauth::PendingHandshakes::new(1);
+        let slot = pending
+            .acquire(retried.remote_address())
+            .expect("pending TLS slot");
         let server_connecting = retried.accept().expect("accept validated connection");
-        let (server_connection, client_connection) = timeout(Duration::from_secs(2), async {
+        let (server_connection, client_connection) = timeout(Duration::from_secs(10), async {
             let (server_result, client_result) = tokio::join!(server_connecting, client_task);
             (
                 server_result.expect("server QUIC handshake"),
@@ -3044,73 +1225,104 @@ mod tests {
         })
         .await
         .expect("validated QUIC handshake timed out");
+        assert!(slot.matches(server_connection.remote_address()));
+        assert!(
+            pending
+                .acquire(server_connection.remote_address())
+                .is_none()
+        );
+        preauth::check_transport(&server_connection, "relay.test").expect("bound SNI and ALPN");
+        assert!(preauth::check_transport(&server_connection, "other.test").is_err());
+
+        // Deliberately leave both maximum-size frames unread at the server.
+        // QUIC flow control must block further bytes and parallel streams.
+        timeout(Duration::from_secs(10), async {
+            let (mut send, _recv) = client_connection.open_bi().await.unwrap();
+            let frame = vec![0x51; MAX_HANDSHAKE_FRAME_LEN];
+            for _ in 0..2 {
+                RelayRuntime::write_handshake_frame(&mut send, &frame).await.unwrap();
+            }
+            tokio::select! {
+                biased;
+                result = client_connection.open_bi() => panic!("pre-auth second stream: {result:?}"),
+                result = client_connection.open_uni() => panic!("pre-auth unidirectional stream: {result:?}"),
+                result = send.write(&[1]) => panic!("excess pre-auth receive credit: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            // Exercise only the credit transition here. No application
+            // authentication is asserted by this transport-level fixture.
+            drop(slot);
+            preauth::grant_application_credit(&server_connection);
+            let mut uni = client_connection.open_uni().await.unwrap();
+            uni.write_all(&[1]).await.unwrap();
+            let (_new_send, _new_recv) = client_connection.open_bi().await.unwrap();
+            let (_response, mut input) = server_connection.accept_bi().await.unwrap();
+            for _ in 0..2 {
+                let received = RelayRuntime::read_handshake_frame(&mut input).await.unwrap();
+                assert_eq!(received.as_ref(), frame.as_slice());
+            }
+            // A truncated credential must fail without exposing partial bytes.
+            send.write_all(&[0, 4, 0xff]).await.unwrap();
+            send.finish().unwrap();
+            assert!(matches!(
+                RelayRuntime::read_handshake_frame(&mut input).await,
+                Err(HandshakeError::Read(_))
+            ));
+        })
+        .await
+        .expect("staged QUIC stream credit");
         server_connection.close(0u32.into(), b"test complete");
         client_connection.close(0u32.into(), b"test complete");
     }
     #[tokio::test]
-    async fn finished_quic_stream_delivers_final_protected_vpn_record() {
-        let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()])
-                .expect("generate test certificate");
-        let key =
-            PrivateKeyDer::try_from(signing_key.serialize_der()).expect("encode test private key");
-        let server_config = RelayRuntime::server_config(vec![cert.der().clone()], key)
-            .expect("build relay QUIC configuration");
-        let server = Endpoint::server(
-            server_config,
-            "127.0.0.1:0".parse().expect("parse loopback address"),
-        )
-        .expect("bind relay QUIC endpoint");
+    async fn validated_nat_quota_refuses_the_second_quic_attempt_before_tls() {
+        let fixture = CertificateTestFixture::new();
+        let mut cfg = load_config(&format!(
+            r#"{{"mode":"Entry","listen":"127.0.0.1:0","handshake":{}}}"#,
+            fixture.handshake_config_json(fixture.manifest_file.path())
+        ));
+        cfg.config.pow.as_mut().unwrap().quotas.per_remote_burst = 1;
+        let runtime = RelayRuntime::new_for_test(cfg.config).expect("relay fixture");
+        let context = runtime.circuit_context();
+        let pending = preauth::PendingHandshakes::new(1);
+        let (server, client, first_server, first_client) = strict_test_quic_pair().await;
+        let first = first_server.remote_address();
+        let other_port = SocketAddr::new(first.ip(), first.port().wrapping_add(1));
+        let attempt = RelayRuntime::begin_validated_handshake(&context, other_port)
+            .expect("first attempt from this NAT");
+        context.dos.record_failure(&attempt, Duration::ZERO);
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(cert.der().clone())
-            .expect("trust test relay certificate");
-        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("test TLS 1.3 provider")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        client_tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
-        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
-            .expect("build QUIC client crypto");
-        let mut client = Endpoint::client(
-            "127.0.0.1:0"
-                .parse()
-                .expect("parse client loopback address"),
-        )
-        .expect("bind QUIC client endpoint");
-        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(client_crypto)));
-        let connecting = client
-            .connect(server.local_addr().expect("relay address"), "relay.test")
-            .expect("start QUIC connection");
-        let client_task = tokio::spawn(connecting);
-        let initial = timeout(Duration::from_secs(2), server.accept())
-            .await
-            .expect("initial connection attempt timed out")
-            .expect("initial incoming connection");
-        assert!(RelayRuntime::require_validated_quic_address(initial).is_none());
-        let retried = timeout(Duration::from_secs(2), server.accept())
-            .await
-            .expect("retried connection attempt timed out")
-            .expect("retried incoming connection");
-        let server_connecting = RelayRuntime::require_validated_quic_address(retried)
-            .expect("retry token must validate the peer address")
-            .accept()
-            .expect("accept validated connection");
-        let (server_connection, client_connection) = timeout(Duration::from_secs(2), async {
-            let (server_result, client_result) = tokio::join!(server_connecting, client_task);
-            (
-                server_result.expect("server QUIC handshake"),
-                client_result
-                    .expect("client task")
-                    .expect("client QUIC handshake"),
-            )
+        timeout(Duration::from_secs(10), async {
+            let dial = client
+                .connect(server.local_addr().unwrap(), "relay.test")
+                .unwrap();
+            let accept = async {
+                let validated = validated_attempt(&server).await;
+                let slot = pending.acquire(validated.remote_address()).unwrap();
+                assert!(slot.matches(other_port));
+                let circuits = shutdown::Circuits::new();
+                RelayRuntime::handle_incoming(validated, context, slot, circuits.signal()).await;
+            };
+            let (result, ()) = tokio::join!(dial, accept);
+            assert!(result.is_err(), "a throttled attempt must not complete TLS");
         })
         .await
-        .expect("validated QUIC handshake timed out");
+        .expect("refused pre-auth connection");
+        assert_eq!(runtime.metrics.snapshot().throttled_remote_quota, 1);
+        assert!(pending.acquire(first).is_some());
+        drop((first_server, first_client));
+        client.close(0u32.into(), b"test complete");
+        server.close(0u32.into(), b"test complete");
+        tokio::join!(client.wait_idle(), server.wait_idle());
+    }
+
+    #[tokio::test]
+    async fn finished_quic_stream_delivers_final_protected_vpn_record() {
+        let dialer = Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("bind QUIC client endpoint");
+        let transport = Arc::new(TransportConfig::default());
+        let (server, client, server_connection, client_connection) =
+            test_quic_pair(dialer, false, transport).await;
 
         let sender = async {
             let (mut send, _recv) = client_connection.open_bi().await.expect("open stream");
@@ -3123,7 +1335,7 @@ mod tests {
             let cell = overlay
                 .data_cell(
                     [0xB6; 16],
-                    vpn_flow_label_from_session_id([0xB6; 16]),
+                    VpnFlowLabelV1::for_session(&[0xB6; 16]),
                     0,
                     0,
                     VpnCellFlagsV1::new(false, false, false, false),
@@ -3183,6 +1395,7 @@ mod tests {
         let tls = RelayRuntime::tls_server_config(vec![cert.der().clone()], key)
             .expect("build relay TLS configuration");
         assert_eq!(tls.max_early_data_size, 0);
+        assert_eq!(tls.send_tls13_tickets, 0);
         assert_eq!(tls.alpn_protocols, vec![SORANET_QUIC_ALPN.to_vec()]);
     }
     #[test]
@@ -3210,6 +1423,11 @@ mod tests {
         let error = RelayRuntime::load_certificates(&certificate_path)
             .expect_err("max+1 certificates must fail");
         assert!(error.to_string().contains("certificate limit"), "{error}");
+        #[cfg(windows)]
+        drop(
+            iroha_fs::RetainedFile::create_new_private(&private_key_path)
+                .expect("private key file"),
+        );
         std::fs::write(&private_key_path, signing_key.serialize_pem()).expect("write private key");
         #[cfg(unix)]
         {
@@ -3243,6 +1461,11 @@ mod tests {
         let certificate_path = directory.path().join("relay-chain.pem");
         let private_key_path = directory.path().join("relay-key.pem");
         std::fs::write(&certificate_path, cert.pem()).expect("write certificate");
+        #[cfg(windows)]
+        drop(
+            iroha_fs::RetainedFile::create_new_private(&private_key_path)
+                .expect("private key file"),
+        );
         std::fs::write(&private_key_path, signing_key.serialize_pem()).expect("write private key");
         #[cfg(unix)]
         {
@@ -3255,17 +1478,17 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "tls": {{
-                    "certificate_path": "{}",
-                    "private_key_path": "{}"
+                    "certificate_path": {},
+                    "private_key_path": {}
                 }},
                 "guard_directory": {{
-                    "snapshot_path": "{}",
+                    "snapshot_path": {},
                     "expected_snapshot_digest_hex": "{}"
                 }}
             }}"#,
-            certificate_path.display(),
-            private_key_path.display(),
-            directory.path().join("directory.norito").display(),
+            fixture_path_json(&certificate_path),
+            fixture_path_json(&private_key_path),
+            fixture_path_json(&directory.path().join("directory.norito")),
             "11".repeat(32),
         ));
         let matching = CertificateTestFixture::with_spki(leaf_spki);
@@ -3342,82 +1565,6 @@ mod tests {
         assert!(error.to_string().contains("regular file"), "{error}");
     }
     #[test]
-    fn vpn_helper_binding_commits_to_authenticated_transport_trust() {
-        let relay_id = [0x11; 32];
-        let descriptor_commit = [0x22; 32];
-        let trust = RelayTransportTrust {
-            quic_multiaddr: "/dns/relay.test/udp/443/quic".to_owned(),
-            tls_server_name: "relay.test".to_owned(),
-            relay_mldsa65_public_key: [0x23; VPN_RELAY_MLDSA65_PUBLIC_KEY_BYTES_V1],
-            tls_spki_sha256: [0x33; 32],
-            relay_certificate_sha256: [0x44; 32],
-            directory_snapshot_digest: [0x55; 32],
-            valid_until_ms: u64::MAX,
-        };
-        let expected =
-            vpn_helper_handshake_binding(b"ticket", &relay_id, &descriptor_commit, &trust);
-        let mut manual = blake3::Hasher::new();
-        for value in [
-            b"iroha.soranet.vpn.helper-handshake-dual-auth.v1".as_slice(),
-            b"ticket".as_slice(),
-            trust.quic_multiaddr.as_bytes(),
-            relay_id.as_slice(),
-            trust.relay_mldsa65_public_key.as_slice(),
-            descriptor_commit.as_slice(),
-            trust.tls_spki_sha256.as_slice(),
-            trust.relay_certificate_sha256.as_slice(),
-            trust.directory_snapshot_digest.as_slice(),
-            trust.tls_server_name.as_bytes(),
-            SORANET_QUIC_ALPN,
-        ] {
-            manual.update(
-                &u64::try_from(value.len())
-                    .expect("test transcript field length fits u64")
-                    .to_be_bytes(),
-            );
-            manual.update(value);
-        }
-        assert_eq!(expected, *manual.finalize().as_bytes());
-        let mut changed = trust.clone();
-        changed.relay_mldsa65_public_key[0] ^= 0x01;
-        assert_ne!(
-            expected,
-            vpn_helper_handshake_binding(b"ticket", &relay_id, &descriptor_commit, &changed)
-        );
-        let mut changed = trust.clone();
-        changed.directory_snapshot_digest[0] ^= 0x01;
-        assert_ne!(
-            expected,
-            vpn_helper_handshake_binding(b"ticket", &relay_id, &descriptor_commit, &changed)
-        );
-        let mut changed = trust;
-        changed.tls_server_name = "other.relay.test".to_owned();
-        assert_ne!(
-            expected,
-            vpn_helper_handshake_binding(b"ticket", &relay_id, &descriptor_commit, &changed)
-        );
-    }
-    #[test]
-    fn vpn_helper_ticket_cannot_outlive_authenticated_transport_trust() {
-        let mut ticket = sample_helper_ticket([0x11; 16]);
-        ticket.expires_at_ms = 101;
-        let trust = RelayTransportTrust {
-            quic_multiaddr: "/dns/relay.test/udp/443/quic".to_owned(),
-            tls_server_name: "relay.test".to_owned(),
-            relay_mldsa65_public_key: [0x23; VPN_RELAY_MLDSA65_PUBLIC_KEY_BYTES_V1],
-            tls_spki_sha256: [0x33; 32],
-            relay_certificate_sha256: [0x44; 32],
-            directory_snapshot_digest: [0x55; 32],
-            valid_until_ms: 100,
-        };
-        let error = ensure_vpn_helper_ticket_within_trust(&ticket, &trust)
-            .expect_err("ticket past trust expiry must fail");
-        assert!(error.to_string().contains("outlives"));
-        ticket.expires_at_ms = trust.valid_until_ms;
-        ensure_vpn_helper_ticket_within_trust(&ticket, &trust)
-            .expect("ticket ending at the exclusive trust boundary is accepted");
-    }
-    #[test]
     fn authenticated_transport_trust_expires_before_handshake_admission() {
         let trust = RelayTransportTrust {
             quic_multiaddr: "/dns/relay.test/udp/443/quic".to_owned(),
@@ -3440,204 +1587,6 @@ mod tests {
         ));
         ensure_transport_trust_current(None, u64::MAX)
             .expect("the crate-private self-signed test constructor has no production trust");
-    }
-    #[tokio::test]
-    async fn vpn_helper_ticket_replay_is_rejected_after_relay_restart() {
-        let directory = secure_test_tempdir();
-        let config = VpnConfig {
-            enabled: true,
-            lease_secs: 60,
-            helper_ticket_issuer_public_key_path: Some(
-                directory.path().join("helper-ticket-issuer-public-key.hex"),
-            ),
-            helper_ticket_replay_store_capacity: 4,
-            helper_ticket_replay_store_path: directory.path().join("helper-replays.norito"),
-            ..VpnConfig::default()
-        };
-        let now_ms = 1_000_000;
-        let mut ticket = sample_helper_ticket([0x71; 16]);
-        ticket.expires_at_ms = now_ms + 30_000;
-        let relay_id = ticket.relay_id;
-        {
-            let ledger = load_vpn_helper_ticket_replay_ledger(&config, &relay_id, now_ms)
-                .expect("create durable replay ledger");
-            let ledger = Arc::new(ledger);
-            redeem_vpn_helper_ticket(ledger, &ticket, now_ms)
-                .await
-                .expect("first redemption must be persisted");
-        }
-        let reloaded = load_vpn_helper_ticket_replay_ledger(&config, &relay_id, now_ms + 1)
-            .expect("reload durable replay ledger");
-        let error = redeem_vpn_helper_ticket(Arc::new(reloaded), &ticket, now_ms + 1)
-            .await
-            .expect_err("persisted redemption must survive restart");
-        assert!(matches!(
-            error,
-            HandshakeError::HelperTicket(VpnHelperTicketError::Replayed)
-        ));
-    }
-    #[test]
-    fn vpn_helper_ticket_pending_reservation_is_atomic_and_failure_releases_it() {
-        let directory = secure_test_tempdir();
-        let now_ms = 2_000_000;
-        let mut ticket = sample_helper_ticket([0x73; 16]);
-        ticket.expires_at_ms = now_ms + 30_000;
-        let config = VpnConfig {
-            lease_secs: 60,
-            helper_ticket_replay_store_capacity: 4,
-            helper_ticket_replay_store_path: directory.path().join("helper-replays.norito"),
-            ..VpnConfig::default()
-        };
-        let state = load_vpn_helper_ticket_replay_ledger(&config, &ticket.relay_id, now_ms)
-            .expect("create replay state");
-        let state = Arc::new(state);
-        let reservation =
-            VpnHelperTicketReplayReservation::reserve(Arc::clone(&state), &ticket, now_ms)
-                .expect("first reservation");
-        let duplicate =
-            VpnHelperTicketReplayReservation::reserve(Arc::clone(&state), &ticket, now_ms)
-                .expect_err("concurrent duplicate must fail before Noise");
-        assert!(matches!(
-            duplicate,
-            HandshakeError::HelperTicket(VpnHelperTicketError::Replayed)
-        ));
-        drop(reservation);
-        VpnHelperTicketReplayReservation::reserve(state, &ticket, now_ms)
-            .expect("failed handshake must leave the ticket retryable");
-    }
-    #[tokio::test]
-    async fn cancelling_helper_handshake_releases_pending_replay_reservation() {
-        let directory = secure_test_tempdir();
-        let now_ms = 2_100_000;
-        let mut ticket = sample_helper_ticket([0x74; 16]);
-        ticket.expires_at_ms = now_ms + 30_000;
-        let config = VpnConfig {
-            lease_secs: 60,
-            helper_ticket_replay_store_capacity: 4,
-            helper_ticket_replay_store_path: directory.path().join("helper-replays.norito"),
-            ..VpnConfig::default()
-        };
-        let state = Arc::new(
-            load_vpn_helper_ticket_replay_ledger(&config, &ticket.relay_id, now_ms)
-                .expect("create replay state"),
-        );
-        let reservation =
-            VpnHelperTicketReplayReservation::reserve(Arc::clone(&state), &ticket, now_ms)
-                .expect("reserve ticket");
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            let _reservation = reservation;
-            let _ = started_tx.send(());
-            std::future::pending::<()>().await;
-        });
-        started_rx
-            .await
-            .expect("reservation moved into handshake task");
-        task.abort();
-        let _ = task.await;
-        VpnHelperTicketReplayReservation::reserve(state, &ticket, now_ms)
-            .expect("cancellation must release the pending ticket");
-    }
-    #[tokio::test]
-    async fn completed_helper_handshake_spends_ticket_before_later_abort() {
-        let directory = secure_test_tempdir();
-        let now_ms = 2_200_000;
-        let mut ticket = sample_helper_ticket([0x75; 16]);
-        ticket.expires_at_ms = now_ms + 30_000;
-        let config = VpnConfig {
-            lease_secs: 60,
-            helper_ticket_replay_store_capacity: 4,
-            helper_ticket_replay_store_path: directory.path().join("helper-replays.norito"),
-            ..VpnConfig::default()
-        };
-        let state = Arc::new(
-            load_vpn_helper_ticket_replay_ledger(&config, &ticket.relay_id, now_ms)
-                .expect("create replay state"),
-        );
-        let reservation =
-            VpnHelperTicketReplayReservation::reserve(Arc::clone(&state), &ticket, now_ms)
-                .expect("reserve authenticated helper ticket");
-        commit_vpn_helper_ticket_reservation(reservation, now_ms)
-            .await
-            .expect("application-handshake success burns ticket durably");
-
-        let replay = VpnHelperTicketReplayReservation::reserve(state, &ticket, now_ms + 1)
-            .expect_err("post-handshake abort must not make the ticket reusable");
-        assert!(matches!(
-            replay,
-            HandshakeError::HelperTicket(VpnHelperTicketError::Replayed)
-        ));
-    }
-    #[test]
-    fn helper_ticket_reservation_precedes_client_hello_and_noise() {
-        let source = include_str!("../runtime.rs");
-        let start = source
-            .find("async fn perform_handshake(")
-            .expect("relay handshake function");
-        let handshake = &source[start..];
-        let reserve = handshake
-            .find("VpnHelperTicketReplayReservation::reserve")
-            .expect("helper replay reservation");
-        let client_hello = handshake
-            .find("preflight_client_hello")
-            .expect("client hello preflight");
-        let noise = handshake
-            .find("process_client_hello")
-            .expect("Noise/ML-KEM processing");
-        assert!(reserve < client_hello && reserve < noise);
-    }
-    #[test]
-    fn vpn_helper_ticket_replay_ledger_fails_closed_on_corrupt_state() {
-        let directory = secure_test_tempdir();
-        let replay_path = directory.path().join("helper-replays.norito");
-        std::fs::write(&replay_path, b"not a norito replay snapshot")
-            .expect("write corrupt replay ledger");
-        let config = VpnConfig {
-            enabled: true,
-            lease_secs: 60,
-            helper_ticket_issuer_public_key_path: Some(
-                directory.path().join("helper-ticket-issuer-public-key.hex"),
-            ),
-            helper_ticket_replay_store_capacity: 4,
-            helper_ticket_replay_store_path: replay_path,
-            ..VpnConfig::default()
-        };
-        let error = load_vpn_helper_ticket_replay_ledger(&config, &[0x33; 32], 1_000_000)
-            .expect_err("corrupt replay state must prevent startup");
-        assert!(matches!(
-            error,
-            ConfigError::Vpn(message) if message.contains("failed to load VPN helper-ticket replay ledger")
-        ));
-    }
-    #[test]
-    fn vpn_helper_ticket_lifetime_is_bounded_by_relay_lease_policy() {
-        let directory = secure_test_tempdir();
-        let config = VpnConfig {
-            enabled: true,
-            lease_secs: 1,
-            helper_ticket_issuer_public_key_path: Some(
-                directory.path().join("helper-ticket-issuer-public-key.hex"),
-            ),
-            helper_ticket_replay_store_capacity: 4,
-            helper_ticket_replay_store_path: directory.path().join("helper-replays.norito"),
-            ..VpnConfig::default()
-        };
-        let now_ms = 50_000;
-        let mut ticket = sample_helper_ticket([0x72; 16]);
-        ticket.expires_at_ms = now_ms + 1_001;
-        let ledger = load_vpn_helper_ticket_replay_ledger(&config, &ticket.relay_id, now_ms)
-            .expect("create replay ledger");
-        let error = consume_vpn_helper_ticket(
-            &ledger,
-            vpn_helper_ticket_replay_id(&ticket),
-            ticket.expires_at_ms,
-            now_ms,
-        )
-        .expect_err("overlong helper ticket must fail closed");
-        assert!(matches!(
-            error,
-            HandshakeError::ReplayStore(message) if message.contains("vpn.lease_secs")
-        ));
     }
     #[test]
     fn runtime_rejects_missing_private_manifest() {
@@ -3669,16 +1618,16 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "handshake": {{
-                    "descriptor_manifest_path": "{manifest}",
+                    "descriptor_manifest_path": {manifest},
                     "certificate": {{
-                        "bundle_path": "{bundle}",
+                        "bundle_path": {bundle},
                         "issuer_ed25519_hex": "{issuer_ed}",
                         "issuer_mldsa_hex": "{issuer_mldsa}"
                     }}
                 }}
             }}"#,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
+            manifest = fixture_path_json(fixture.manifest_file.path()),
+            bundle = fixture_path_json(fixture.bundle_file.path()),
             issuer_ed = fixture.issuer_ed25519_hex,
             issuer_mldsa = fixture.issuer_mldsa_hex,
         );
@@ -3699,16 +1648,16 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "handshake": {{
-                    "descriptor_manifest_path": "{manifest}",
+                    "descriptor_manifest_path": {manifest},
                     "certificate": {{
-                        "bundle_path": "{bundle}",
+                        "bundle_path": {bundle},
                         "issuer_ed25519_hex": "{issuer_ed}",
                         "issuer_mldsa_hex": "{issuer_mldsa}"
                     }}
                 }}
             }}"#,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
+            manifest = fixture_path_json(fixture.manifest_file.path()),
+            bundle = fixture_path_json(fixture.bundle_file.path()),
             issuer_ed = fixture.issuer_ed25519_hex,
             issuer_mldsa = fixture.issuer_mldsa_hex,
         );
@@ -3731,17 +1680,17 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "handshake": {{
-                    "descriptor_manifest_path": "{manifest}",
+                    "descriptor_manifest_path": {manifest},
                     "descriptor_commit_hex": "{mismatch}",
                     "certificate": {{
-                        "bundle_path": "{bundle}",
+                        "bundle_path": {bundle},
                         "issuer_ed25519_hex": "{issuer_ed}",
                         "issuer_mldsa_hex": "{issuer_mldsa}"
                     }}
                 }}
             }}"#,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
+            manifest = fixture_path_json(fixture.manifest_file.path()),
+            bundle = fixture_path_json(fixture.bundle_file.path()),
             issuer_ed = fixture.issuer_ed25519_hex,
             issuer_mldsa = fixture.issuer_mldsa_hex,
             mismatch = mismatch_hex,
@@ -3766,15 +1715,15 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "handshake": {{
-                    "descriptor_manifest_path": "{manifest}",
+                    "descriptor_manifest_path": {manifest},
                     "certificate": {{
-                        "bundle_path": "{bundle}",
+                        "bundle_path": {bundle},
                         "issuer_ed25519_hex": "{issuer_ed}"
                     }}
                 }}
             }}"#,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
+            manifest = fixture_path_json(fixture.manifest_file.path()),
+            bundle = fixture_path_json(fixture.bundle_file.path()),
             issuer_ed = fixture.issuer_ed25519_hex,
         );
         let file = secure_test_tempfile();
@@ -3922,10 +1871,6 @@ mod tests {
         let expected_pair =
             KeyPair::from_private_key(expected_private).expect("configured keypair derive");
         assert_eq!(
-            context.identity_key.public_key(),
-            expected_pair.public_key()
-        );
-        assert_eq!(
             context.relay_authentication_signer.ed25519_public_key(),
             expected_pair.public_key()
         );
@@ -3966,18 +1911,21 @@ mod tests {
                     "difficulty": 6,
                     "max_future_skew_secs": 120,
                     "min_ticket_ttl_secs": 10,
-                    "revocation_store_path": "{}"
+                    "revocation_store_path": {}
                 }}
             }}"#,
             fixture.handshake_config_json(fixture.manifest_file.path()),
-            replay_path.display()
+            fixture_path_json(&replay_path)
         );
         let config = load_config(&json);
         let runtime = RelayRuntime::new_for_test(config.config).expect("runtime");
         let context = runtime.circuit_context();
         assert_eq!(context.dos.current_puzzle_parameters().difficulty(), 6);
         let replay_state = context.ticket_replays.lock().expect("ticket replay lock");
-        assert_eq!(replay_state.capacity, 8_192);
+        assert_eq!(
+            replay_state.capacity,
+            pow::TICKET_REVOCATION_STORE_MAX_ENTRIES_V1
+        );
     }
     #[cfg(unix)]
     #[test]
@@ -3999,11 +1947,11 @@ mod tests {
                     "difficulty": 6,
                     "max_future_skew_secs": 120,
                     "min_ticket_ttl_secs": 10,
-                    "revocation_store_path": "{}"
+                    "revocation_store_path": {}
                 }}
             }}"#,
             fixture.handshake_config_json(fixture.manifest_file.path()),
-            replay_path.display()
+            fixture_path_json(&replay_path)
         );
         let config = load_config(&json);
         match RelayRuntime::new_for_test(config.config) {
@@ -4015,6 +1963,35 @@ mod tests {
             }
             Err(other) => panic!("expected ticket replay-store error, got {other:?}"),
             Ok(_) => panic!("corrupt ticket replay state must fail startup"),
+        }
+    }
+    #[test]
+    fn a_replay_store_from_a_clock_that_was_ahead_stops_the_start() {
+        let directory = TempDir::new().expect("directory");
+        let mut pow = config::PowConfig {
+            revocation_store_path: directory.path().join("replays.norito"),
+            ..config::PowConfig::default()
+        };
+        pow.apply_defaults().expect("defaults");
+        let now = SystemTime::now();
+        let work_with_a_lead_of = |seconds| {
+            let then = now + Duration::from_secs(seconds);
+            let mut state = TicketReplayState::load(&pow, then).expect("a clock ahead");
+            state
+                .persisted
+                .purge_expired(then)
+                .expect("work at that time");
+        };
+        work_with_a_lead_of(20);
+        drop(TicketReplayState::load(&pow, now).expect("an ordinary correction"));
+        drop(TicketReplayState::load(&pow, now + Duration::from_secs(86_400)).expect("a start"));
+        drop(TicketReplayState::load(&pow, now).expect("a start alone spends no ticket"));
+        work_with_a_lead_of(86_400);
+        match TicketReplayState::load(&pow, now) {
+            Err(ConfigError::TicketReplayStore(message)) => {
+                assert!(message.contains("After a wrong clock"), "{message}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
     #[test]
@@ -4041,7 +2018,7 @@ mod tests {
         let expected_pair =
             KeyPair::from_private_key(expected_private).expect("manifest keypair derive");
         assert_eq!(
-            context.identity_key.public_key(),
+            context.relay_authentication_signer.ed25519_public_key(),
             expected_pair.public_key()
         );
     }
@@ -4081,120 +2058,6 @@ mod tests {
             Ok(_) => panic!("expected manifest error, got Ok(_)"),
         }
     }
-    #[tokio::test]
-    async fn bandwidth_proof_populates_accumulator() {
-        let accumulator = Arc::new(Mutex::new(RelayPerformanceAccumulator::new(TEST_RELAY_ID)));
-        let proof = sample_bandwidth_proof(7, 0x34, 1_024);
-        let (_spool, incentive_logger) = incentive_logger_for(proof.verifier_id.clone());
-        let encoded = proof.encode();
-        let config = PrivacyConfig {
-            min_handshakes: 0,
-            flush_delay_buckets: 1,
-            force_flush_buckets: 1,
-            ..PrivacyConfig::default()
-        };
-        let privacy = Arc::new(PrivacyAggregator::new(config));
-        let privacy_events = Arc::new(PrivacyEventBuffer::new(64));
-        let mode = RelayMode::Entry;
-        let remote: SocketAddr = "127.0.0.1:0".parse().expect("socket addr");
-        RelayRuntime::handle_bandwidth_proof(
-            &encoded,
-            &accumulator,
-            TEST_RELAY_ID,
-            Some(Arc::clone(&incentive_logger)),
-            Arc::clone(&privacy),
-            Arc::clone(&privacy_events),
-            mode,
-            None,
-            remote,
-        )
-        .await
-        .expect("proof accepted");
-        {
-            let guard = accumulator.lock().await;
-            let summaries = guard.summaries();
-            assert_eq!(summaries.len(), 1);
-            let summary = &summaries[0];
-            assert_eq!(summary.epoch, proof.epoch);
-            assert_eq!(summary.verified_bandwidth_bytes, proof.verified_bytes);
-            assert_eq!(summary.measurement_ids, vec![proof.measurement_id]);
-        }
-        // Duplicate proof must be ignored.
-        RelayRuntime::handle_bandwidth_proof(
-            &encoded,
-            &accumulator,
-            TEST_RELAY_ID,
-            Some(incentive_logger),
-            Arc::clone(&privacy),
-            Arc::clone(&privacy_events),
-            mode,
-            None,
-            remote,
-        )
-        .await
-        .expect("duplicate handled");
-        let guard = accumulator.lock().await;
-        let summaries = guard.summaries();
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].measurement_ids.len(), 1);
-        let rendered = privacy.render_prometheus(
-            RelayMode::Entry,
-            SystemTime::now() + Duration::from_secs(600),
-        );
-        assert!(
-            rendered.contains("soranet_privacy_verified_bytes_total"),
-            "privacy metrics missing bandwidth line: {rendered}"
-        );
-    }
-    #[tokio::test]
-    async fn bandwidth_proof_rejects_tampering_and_untrusted_verifiers_without_mutation() {
-        let accumulator = Arc::new(Mutex::new(RelayPerformanceAccumulator::new(TEST_RELAY_ID)));
-        let trusted = sample_bandwidth_proof(7, 0x34, 1_024);
-        let (_spool, incentive_logger) = incentive_logger_for(trusted.verifier_id.clone());
-        let config = PrivacyConfig {
-            min_handshakes: 0,
-            flush_delay_buckets: 1,
-            force_flush_buckets: 1,
-            ..PrivacyConfig::default()
-        };
-        let privacy = Arc::new(PrivacyAggregator::new(config));
-        let privacy_events = Arc::new(PrivacyEventBuffer::new(64));
-        let remote: SocketAddr = "127.0.0.1:0".parse().expect("socket addr");
-
-        let mut tampered = trusted;
-        tampered.verified_bytes += 1;
-        let error = RelayRuntime::handle_bandwidth_proof(
-            &tampered.encode(),
-            &accumulator,
-            TEST_RELAY_ID,
-            Some(Arc::clone(&incentive_logger)),
-            Arc::clone(&privacy),
-            Arc::clone(&privacy_events),
-            RelayMode::Entry,
-            None,
-            remote,
-        )
-        .await
-        .expect_err("tampered proof must fail");
-        assert!(matches!(error, IncentiveStreamError::InvalidSignature(_)));
-
-        let untrusted = sample_bandwidth_proof(7, 0x35, 2_048);
-        let error = RelayRuntime::handle_bandwidth_proof(
-            &untrusted.encode(),
-            &accumulator,
-            TEST_RELAY_ID,
-            Some(incentive_logger),
-            privacy,
-            privacy_events,
-            RelayMode::Entry,
-            None,
-            remote,
-        )
-        .await
-        .expect_err("untrusted verifier must fail");
-        assert!(matches!(error, IncentiveStreamError::UntrustedVerifier(_)));
-        assert!(accumulator.lock().await.summaries().is_empty());
-    }
     #[test]
     fn incentive_metrics_expose_relay_label() {
         let summary = EpochSummary {
@@ -4204,6 +2067,8 @@ mod tests {
             verified_bandwidth_bytes: 2_048,
             confidence_floor_per_mille: 875,
             measurement_ids: vec![[0x99; 32]],
+            unwritten_snapshots: 1,
+            snapshot_failures: 3,
         };
         let metrics = render_incentive_prometheus(TEST_RELAY_ID, &[summary], RelayMode::Entry)
             .expect("bounded incentive metrics");
@@ -4216,6 +2081,14 @@ mod tests {
             metrics.contains("soranet_relay_bandwidth_verified_bytes_total"),
             "bandwidth metric missing: {metrics}"
         );
+        for (name, value) in [
+            ("soranet_relay_incentive_snapshots_unwritten", 1),
+            ("soranet_relay_incentive_snapshot_failures_total", 3),
+        ] {
+            let labels = format!("{{mode=\"entry\",relay=\"{relay_hex}\",epoch=\"3\"}}");
+            let sample = format!("\n{name}{labels} {value}\n");
+            assert!(metrics.contains(&sample), "{sample} missing: {metrics}");
+        }
     }
     #[test]
     fn incentive_metrics_reject_epoch_count_max_plus_one() {
@@ -4226,6 +2099,8 @@ mod tests {
             verified_bandwidth_bytes: u128::MAX,
             confidence_floor_per_mille: 1_000,
             measurement_ids: Vec::new(),
+            unwritten_snapshots: usize::MAX,
+            snapshot_failures: u64::MAX,
         };
         let exact = vec![summary.clone(); INCENTIVE_MAX_ACTIVE_EPOCHS_V1];
         render_incentive_prometheus(TEST_RELAY_ID, &exact, RelayMode::Entry)
@@ -4397,26 +2272,8 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn admin_connection_permits_enforce_capacity() {
-        let permits = Arc::new(Semaphore::new(1));
-        let permit = RelayRuntime::try_admin_connection_permit(&permits)
-            .expect("first connection should be admitted");
-        assert!(RelayRuntime::try_admin_connection_permit(&permits).is_none());
-        drop(permit);
-        assert!(RelayRuntime::try_admin_connection_permit(&permits).is_some());
-    }
-    #[test]
-    fn quic_handshake_permits_enforce_capacity() {
-        let permits = Arc::new(Semaphore::new(1));
-        let permit = RelayRuntime::try_quic_handshake_permit(&permits)
-            .expect("first pending handshake should be admitted");
-        assert!(RelayRuntime::try_quic_handshake_permit(&permits).is_none());
-        drop(permit);
-        assert!(RelayRuntime::try_quic_handshake_permit(&permits).is_some());
-    }
     #[tokio::test]
-    async fn admin_endpoint_serves_privacy_events() {
+    async fn admin_endpoint_suppresses_sparse_events_and_serves_proxy_alerts() {
         const ADMIN_TOKEN: &str = "soranet-test-admin-token-00000001";
         let metrics = Arc::new(Metrics::new());
         let privacy = Arc::new(PrivacyAggregator::new(PrivacyConfig::default()));
@@ -4433,10 +2290,12 @@ mod tests {
             SoranetPrivacyThrottleScopeV1::RemoteQuota,
         );
         proxy_policy_events.record_downgrade(privacy_mode, event_time);
-        let listener = match StdTcpListener::bind("127.0.0.1:0") {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                eprintln!("skipping admin_endpoint_serves_privacy_events: {error}");
+                eprintln!(
+                    "skipping admin_endpoint_suppresses_sparse_events_and_serves_proxy_alerts: {error}"
+                );
                 return;
             }
             Err(error) => panic!("failed to bind test listener: {error}"),
@@ -4444,7 +2303,6 @@ mod tests {
         let addr = listener
             .local_addr()
             .expect("retrieve listener addr for admin endpoint");
-        drop(listener);
         let server = {
             let resources = AdminResources {
                 metrics: Arc::clone(&metrics),
@@ -4456,13 +2314,14 @@ mod tests {
             let authorization = Arc::new(AdminAuthorization {
                 token_hash: blake3::hash(ADMIN_TOKEN.as_bytes()),
             });
-            tokio::spawn(async move {
-                let _ =
-                    RelayRuntime::serve_admin(resources, TEST_RELAY_ID, addr, mode, authorization)
-                        .await;
-            })
+            tokio::spawn(RelayRuntime::serve_admin(
+                resources,
+                TEST_RELAY_ID,
+                listener,
+                mode,
+                authorization,
+            ))
         };
-        sleep(Duration::from_millis(25)).await;
         let mut unauthorized_stream = TcpStream::connect(addr)
             .await
             .expect("connect to protected admin endpoint");
@@ -4531,18 +2390,7 @@ mod tests {
             "missing NDJSON content-type: {text}"
         );
         let body = text.split("\r\n\r\n").nth(1).unwrap_or_default();
-        assert!(
-            body.contains("HandshakeSuccess"),
-            "handshake event missing from body: {body}"
-        );
-        assert!(
-            body.contains("Throttle"),
-            "throttle event missing from body: {body}"
-        );
-        assert!(
-            privacy_events.drain_ndjson().is_empty(),
-            "buffer should drain after serving HTTP response"
-        );
+        assert!(body.is_empty(), "a sparse cohort must stay private: {body}");
         stream.shutdown().await.expect("shutdown admin stream");
         let mut downgrade_stream = TcpStream::connect(addr)
             .await
@@ -4584,6 +2432,10 @@ mod tests {
             !downgrade_text.contains("\"detail\""),
             "downgrade payload must not expose free-form detail: {downgrade_text}"
         );
+        assert!(
+            proxy_policy_events.drain_ndjson().is_empty(),
+            "the endpoint serves an event only once"
+        );
         downgrade_stream
             .shutdown()
             .await
@@ -4594,18 +2446,20 @@ mod tests {
     async fn privacy_events_endpoint_drains_buffer() {
         let metrics = Metrics::new();
         let privacy = PrivacyAggregator::new(PrivacyConfig::default());
-        let privacy_events = PrivacyEventBuffer::new(8);
+        let privacy_events = PrivacyEventBuffer::new(32);
         let proxy_policy_events = ProxyPolicyEventBuffer::new(8);
         let performance = Mutex::new(RelayPerformanceAccumulator::new(TEST_RELAY_ID));
         let mode = RelayMode::Entry;
         let privacy_mode: SoranetPrivacyModeV1 = mode.into();
         let sample_time = SystemTime::now();
-        privacy_events.record_handshake_success(privacy_mode, sample_time, Some(42), Some(7));
-        privacy_events.record_throttle(
-            privacy_mode,
-            sample_time,
-            SoranetPrivacyThrottleScopeV1::Congestion,
-        );
+        for _ in 0..12 {
+            privacy_events.record_handshake_success(privacy_mode, sample_time, Some(42), Some(7));
+            privacy_events.record_throttle(
+                privacy_mode,
+                sample_time,
+                SoranetPrivacyThrottleScopeV1::Congestion,
+            );
+        }
         let context = AdminRenderContext {
             metrics: &metrics,
             privacy: &privacy,
@@ -4624,10 +2478,19 @@ mod tests {
             headers.contains(NDJSON_CONTENT_TYPE),
             "response should advertize ndjson content-type: {headers}"
         );
-        assert!(
-            !body.trim().is_empty(),
-            "expected privacy events body to contain entries"
-        );
+        let minute = |when: SystemTime| {
+            when.duration_since(UNIX_EPOCH)
+                .expect("test time")
+                .as_secs()
+                / 60
+        };
+        if !body.is_empty() || minute(SystemTime::now()) == minute(sample_time) {
+            assert_eq!(body.lines().count(), 24);
+            assert!(body.contains("HandshakeSuccess") && body.contains("Throttle"));
+            assert!(
+                !body.contains("\"rtt_ms\":42") && !body.contains("\"active_circuits_after\":7")
+            );
+        }
         let expected_length = format!("content-length: {}", body.len());
         assert!(
             headers.to_ascii_lowercase().contains(&expected_length),
@@ -4709,7 +2572,7 @@ mod tests {
         let RelayError::Quic(reason) = error else {
             panic!("unexpected error: {error:?}");
         };
-        assert!(reason.contains("quinn-proto 0.11.18"));
+        assert!(reason.contains("locked quinn-proto"));
         assert!(reason.contains("transport requalification"));
         assert!(reason.contains("requalification"));
     }

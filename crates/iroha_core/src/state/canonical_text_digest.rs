@@ -5,15 +5,10 @@
 //! (balance settlement, retail fee state, UID binding, enrollment and retail DAY
 //! keys in its prepare, check and apply phases), and consecutive transfers share
 //! their fee asset and accounts. Each digest is a pure function of its inputs, so
-//! every thread keeps its most recent results: a hit returns exactly the value the
-//! original formatting and hashing produce, a miss computes it that original way
-//! (including the original panic or refusal when formatting fails).
-//!
-//! Account text also depends on the chain discriminant in effect on the calling
-//! thread, which is part of every account entry. Only single-key accounts are
-//! kept: their size is one public key, so each table holds at most `RECENT`
-//! bounded identifiers per thread. Multisignature controllers are externally
-//! sized and are always formatted afresh, as before.
+//! every thread keeps its most recent results. Cache misses hash bounded text
+//! directly, including the exact I105 sentinel for the calling thread's chain.
+//! Single-key entries store the fixed account commitment inline. Multisignature
+//! and protocol accounts use the same streaming conversion without caching.
 
 use std::{cell::RefCell, io::Write as _};
 
@@ -67,58 +62,42 @@ thread_local! {
         const { RefCell::new(Recent::new()) };
     static DEFINITIONS: RefCell<Recent<AssetDefinitionId, DefinitionText>> =
         const { RefCell::new(Recent::new()) };
-    static RETAIL_ACTIVATION_PATHS: RefCell<Recent<AssetDefinitionId, StatePath>> =
+    static RETAIL_ACTIVATION_PATHS: RefCell<Recent<AssetDefinitionId, arrayvec::ArrayString<128>>> =
         const { RefCell::new(Recent::new()) };
 }
 
-/// `Hash::new(account.to_string().as_bytes())`.
-///
-/// # Panics
-/// Exactly when `account.to_string()` panics (its canonical text cannot be formed).
+/// `Hash::new(account.to_string().as_bytes())` with no intermediate String.
 pub(crate) fn account(account: &AccountId) -> Hash {
-    if account.try_signatory().is_none() {
-        return Hash::new(account.to_string().as_bytes());
-    }
     let discriminant = chain_discriminant();
-    let recent = ACCOUNTS.with(|recent| {
-        recent.borrow().lookup(|(entry_discriminant, entry)| {
-            *entry_discriminant == discriminant && entry == account
+    let cache = account.class() == iroha_data_model::account::AccountClass::SingleKey;
+    if cache
+        && let Some(digest) = ACCOUNTS.with(|recent| {
+            recent.borrow().lookup(|(entry_discriminant, entry)| {
+                *entry_discriminant == discriminant && entry == account
+            })
         })
-    });
-    if let Some(digest) = recent {
+    {
         return digest;
     }
-    let digest = Hash::new(account.to_string().as_bytes());
-    ACCOUNTS.with(|recent| {
-        recent
-            .borrow_mut()
-            .remember((discriminant, account.clone()), digest);
-    });
+    let digest = Hash::new_from_writer(|writer| {
+        account
+            .id_bytes()
+            .visit_i105(discriminant, |piece| writer.write_all(piece.as_bytes()))
+    })
+    .expect("the hash writer accepts every I105 symbol");
+    if cache {
+        ACCOUNTS.with(|recent| {
+            recent
+                .borrow_mut()
+                .remember((discriminant, account.clone()), digest);
+        });
+    }
     digest
 }
 
 /// `Hash::new(definition.to_string().as_bytes())`.
-///
-/// # Panics
-/// Exactly when `definition.to_string()` panics.
 pub(crate) fn definition(definition: &AssetDefinitionId) -> Hash {
-    if let Some(text) =
-        DEFINITIONS.with(|recent| recent.borrow().lookup(|entry| entry == definition))
-    {
-        return text.digest;
-    }
-    let text = definition.to_string();
-    let digest = Hash::new(text.as_bytes());
-    DEFINITIONS.with(|recent| {
-        recent.borrow_mut().remember(
-            definition.clone(),
-            DefinitionText {
-                digest,
-                len: text.len(),
-            },
-        );
-    });
-    digest
+    definition_within::<64>(definition).expect("the canonical 20-byte definition address fits")
 }
 
 /// The digest of `definition`'s canonical text when that text fits `N` bytes.
@@ -143,25 +122,68 @@ pub(crate) fn definition_within<const N: usize>(definition: &AssetDefinitionId) 
     Some(digest)
 }
 
-/// `compute(definition)` for the retail DAY activation marker path of `definition`.
-///
-/// `compute` must be the pure path constructor; its result is reused for the same
-/// definition on this thread.
-pub(crate) fn retail_activation_path(
+/// Check the current overlay, including uncommitted writes and deletions.
+/// StatePath orders its borrowed strings lexicographically. Live extrema
+/// often settle the query without constructing a bidirectional range.
+pub(super) fn has_prefix(
+    state: &impl mv::storage::StorageReadOnly<StatePath, Vec<u8>>,
+    prefix: &str,
+) -> bool {
+    use std::ops::Bound::{Included, Unbounded};
+
+    let Some((first, _)) = state.first_key_value() else {
+        return false;
+    };
+    if first.as_ref() >= prefix {
+        return first.as_ref().starts_with(prefix);
+    }
+    if let Some((last, _)) = state.last_key_value() {
+        if last.as_ref() < prefix {
+            return false;
+        }
+        if last.as_ref().starts_with(prefix) {
+            return true;
+        }
+    }
+    // Both extrema can lie outside a nonempty matching interval.
+    state
+        .range::<str>((Included(prefix), Unbounded))
+        .next()
+        .is_some_and(|(first, _)| first.as_ref().starts_with(prefix))
+}
+
+/// Look up a digest-keyed row in the current overlay. Every key produced by
+/// `key` must begin with `prefix`.
+/// A hit still requires the exact canonical key, including for malformed rows.
+pub(crate) fn lookup<'a, K: AsRef<str>>(
+    state: &'a impl mv::storage::StorageReadOnly<StatePath, Vec<u8>>,
+    prefix: &str,
+    key: impl FnOnce() -> K,
+) -> Option<(K, &'a [u8])> {
+    if !has_prefix(state, prefix) {
+        return None;
+    }
+    let key = key();
+    debug_assert!(key.as_ref().starts_with(prefix));
+    state.get(key.as_ref()).map(|bytes| (key, bytes.as_slice()))
+}
+
+/// Fixed-capacity spelling of the physical activation key. Retain only the
+/// canonical lookup text, never a policy row, verdict or absence. Every read
+/// still accesses the current overlay and charges its own decoder.
+pub(super) fn retail_activation_lookup(
     definition: &AssetDefinitionId,
-    compute: impl FnOnce(&AssetDefinitionId) -> StatePath,
-) -> StatePath {
+) -> arrayvec::ArrayString<128> {
     if let Some(path) =
         RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow().lookup(|entry| entry == definition))
     {
         return path;
     }
-    let path = compute(definition);
-    RETAIL_ACTIVATION_PATHS.with(|recent| {
-        recent
-            .borrow_mut()
-            .remember(definition.clone(), path.clone())
-    });
+    let spelling =
+        iroha_data_model::asset::retail_daily_limit::retail_state_lookup_v1(definition, None);
+    let path = arrayvec::ArrayString::from(spelling.as_ref())
+        .expect("canonical activation lookup fits the fixed retail path buffer");
+    RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow_mut().remember(definition.clone(), path));
     path
 }
 
@@ -170,13 +192,88 @@ mod tests {
     use super::*;
     use iroha_crypto::KeyPair;
 
-    fn accounts(count: usize) -> Vec<AccountId> {
+    #[test]
+    fn prefix_matches_a_live_scan_across_edge_changes_and_rollback() {
+        use mv::storage::StorageReadOnly;
+
+        fn compare(rows: &impl StorageReadOnly<StatePath, Vec<u8>>) {
+            for prefix in ["", "a", "b", "b/", "b/1", "b/2", "b/9", "b0", "z", "zz"] {
+                assert_eq!(
+                    has_prefix(rows, prefix),
+                    rows.iter().any(|(k, _)| k.as_ref().starts_with(prefix)),
+                    "{prefix:?}"
+                );
+            }
+        }
+        let storage = mv::storage::Storage::<StatePath, Vec<u8>>::new();
+        let mut block = storage.block();
+        compare(&block);
+        for key in ["b/1", "b/3", "a", "z"] {
+            block.insert(key.parse().unwrap(), vec![]);
+            compare(&block);
+        }
+        for commit in [false, true] {
+            let mut tx = block.transaction();
+            for key in ["a", "b/1", "b/3", "z"] {
+                tx.remove(key.parse().unwrap());
+                compare(&tx);
+            }
+            if commit {
+                tx.apply();
+            } else {
+                drop(tx);
+            }
+            compare(&block);
+            assert_eq!(has_prefix(&block, "b/"), !commit);
+        }
+    }
+
+    #[test]
+    fn lookup_requires_the_exact_row_and_observes_live_overlay_changes() {
+        let storage = mv::storage::Storage::<StatePath, Vec<u8>>::new();
+        let mut block = storage.block();
+        let prefix = "wallet/";
+        let path = |key: &str| key.parse::<StatePath>().unwrap();
+        let target = || path("wallet/b");
+        let absent = || -> StatePath { panic!("did not need an account digest") };
+        assert_eq!(lookup(&block, prefix, absent), None);
+        for other in ["wallet", "wallet.", "wallet0/x", "z"] {
+            block.insert(path(other), vec![1]);
+        }
+        assert_eq!(lookup(&block, prefix, absent), None);
+        let mut tx = block.transaction();
+        tx.insert(path(prefix), vec![2]);
+        tx.insert(path("wallet/c"), vec![3]);
+        assert_eq!(lookup(&tx, prefix, target), None);
+        tx.insert(target(), vec![4]);
+        assert_eq!(lookup(&tx, prefix, target), Some((target(), &[4][..])));
+        assert_eq!(
+            lookup(&tx, prefix, || "wallet/b"),
+            Some(("wallet/b", &[4][..]))
+        );
+        drop(tx);
+        assert_eq!(lookup(&block, prefix, absent), None);
+        let mut tx = block.transaction();
+        tx.insert(target(), vec![]);
+        tx.apply();
+        assert_eq!(lookup(&block, prefix, target), Some((target(), &[][..])));
+        block.remove(target());
+        assert_eq!(lookup(&block, prefix, absent), None);
+    }
+
+    fn keys(count: usize) -> Vec<KeyPair> {
         (0..count)
             .map(|index| {
                 let seed = vec![u8::try_from(index + 1).expect("small fixture index"); 32];
-                let key = KeyPair::from_seed(seed, iroha_crypto::Algorithm::Ed25519);
-                AccountId::new(key.public_key().clone())
+                KeyPair::from_seed(seed, iroha_crypto::Algorithm::Ed25519)
             })
+            .collect()
+    }
+
+    fn accounts(count: usize) -> Vec<AccountId> {
+        keys(count)
+            .iter()
+            .map(|key| AccountId::new(key.public_key().clone()))
             .collect()
     }
 
@@ -212,6 +309,39 @@ mod tests {
                 .lookup(|entry| entry == definition)
                 .is_some()
         })
+    }
+
+    #[test]
+    fn sccp_account_and_definition_cache_misses_need_no_heap() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let members = keys(2)
+            .iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+            .collect();
+        let ids = [
+            accounts(1).remove(0),
+            AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap()),
+            iroha_data_model::sccp::escrow::sccp_route_escrow_account_id_v1(
+                &iroha_data_model::NetworkId::from_genesis_hash(
+                    iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"sccp")),
+                ),
+                "test",
+                "xor",
+            ),
+        ];
+        let def = definitions(1).remove(0);
+        let expected_definition = Hash::new(def.to_string());
+        let _guard = iroha_data_model::account::address::ChainDiscriminantGuard::enter(u16::MAX);
+        let expected = ids.each_ref().map(|id| Hash::new(id.to_string()));
+        let allocations = crate::test_allocations::allocations_during(|| {
+            for _ in 0..2 {
+                for (id, digest) in ids.iter().zip(&expected) {
+                    assert_eq!(account(id), *digest);
+                }
+                assert_eq!(definition(&def), expected_definition);
+            }
+        });
+        assert_eq!(allocations, 0);
     }
 
     #[test]
@@ -255,14 +385,11 @@ mod tests {
 
     #[test]
     fn multisignature_accounts_are_formatted_afresh_and_never_remembered() {
-        let members = accounts(3)
-            .into_iter()
-            .map(|id| {
-                iroha_data_model::account::MultisigMember::new(
-                    id.try_signatory().expect("single-key fixture").clone(),
-                    1,
-                )
-                .expect("member")
+        let members = keys(3)
+            .iter()
+            .map(|key| {
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .expect("member")
             })
             .collect();
         let id = AccountId::new_multisig(
@@ -358,26 +485,22 @@ mod tests {
     #[test]
     fn retail_activation_path_is_computed_once_per_recent_definition() {
         let ids = definitions(RECENT + 2);
-        let mut computed = 0;
-        let mut path = |id: &AssetDefinitionId| -> StatePath {
-            retail_activation_path(id, |id| {
-                computed += 1;
-                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id)
-            })
-        };
-        let first = path(&ids[0]);
-        assert_eq!(
-            first,
-            iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(&ids[0])
-        );
-        assert_eq!(path(&ids[0]), first);
-        for id in &ids {
-            assert_eq!(
-                path(id),
-                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id)
-            );
+        RETAIL_ACTIVATION_PATHS.with(|recent| *recent.borrow_mut() = Recent::new());
+        let cursor = || RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow().next);
+        for (index, id) in ids.iter().enumerate() {
+            let canonical =
+                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id);
+            for _ in 0..2 {
+                assert_eq!(retail_activation_lookup(id).as_str(), canonical.as_ref());
+                assert_eq!(cursor(), (index + 1) % RECENT);
+            }
         }
-        // ids[0] hit once; every other definition missed once.
-        assert_eq!(computed, ids.len());
+        // The earliest definition was evicted. A new miss uses the same spelling.
+        assert_eq!(
+            retail_activation_lookup(&ids[0]).as_str(),
+            iroha_data_model::asset::retail_daily_limit::retail_state_lookup_v1(&ids[0], None)
+                .as_ref()
+        );
+        assert_eq!(cursor(), (ids.len() + 1) % RECENT);
     }
 }

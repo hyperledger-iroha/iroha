@@ -81,6 +81,66 @@ fn sorafs_provider_governance_proposer_must_be_a_fully_bonded_citizen() {
         .expect("a fully bonded citizen may propose provider governance");
 }
 #[test]
+fn contract_subject_creation_after_genesis_requires_the_exact_lifecycle_binding() {
+    use crate::smartcontracts::code::ContractSubjectBinding;
+    use iroha_data_model::{events::data::DataEvent, isi::error::AccountAdmissionError};
+
+    original_alice_state_transaction!(state, header, block, stx);
+    assert!(!crate::executor::is_initial_genesis_context(&stx));
+    let address = ContractAddress::derive(stx.network_id(), &ALICE_ID, 41, DataSpaceId::UNIVERSAL)
+        .expect("valid payout contract address");
+    let subject = address.subject_id();
+    stx.world.internal_event_buf.clear();
+    assert!(matches!(
+        Register::account(Account::new(subject.clone())).execute(&ALICE_ID, &mut stx),
+        Err(InstructionExecutionError::AccountAdmission(
+            AccountAdmissionError::ProtocolAccountRegistration
+        ))
+    ));
+    let binding = ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
+    let mut substituted = binding.clone();
+    substituted.subject = BOB_ID.clone();
+    assert!(
+        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(substituted))
+            .is_err()
+    );
+    assert!(stx.world.contract_subject_bindings.get(&address).is_none());
+    assert!(stx.world.account(&subject).is_err());
+    assert!(stx.world.contract_subject_addresses.get(&subject).is_none());
+    assert!(stx.world.internal_event_buf.is_empty());
+
+    for new_binding in [Some(binding), None] {
+        assert_eq!(
+            super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, new_binding)
+                .expect("the lifecycle owns this protocol subject"),
+            subject
+        );
+        assert!(stx.world.account(&subject).is_ok());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&subject),
+            Some(&address)
+        );
+        assert!(stx.world.account_controller(&subject).is_none());
+        assert_eq!(stx.world.internal_event_buf.len(), 1);
+        assert!(matches!(
+            stx.world.internal_event_buf[0].as_ref(),
+            DataEvent::Account(AccountEvent::Created(_))
+        ));
+    }
+
+    let replay = ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
+    assert!(
+        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(replay))
+            .is_err()
+    );
+    stx.world
+        .accounts
+        .remove(subject.clone())
+        .expect("simulate missing retained subject");
+    assert!(super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, None).is_err());
+    assert!(stx.world.account(&subject).is_err());
+}
+#[test]
 fn contract_subject_binding_materializes_missing_account_and_preserves_existing_account() {
     let state = component_state_with_crypto_policy(State::new_for_testing(
         World::default(),
@@ -1308,12 +1368,11 @@ fn prospective_fee_sponsor_enrollment_funds_only_exact_self_bootstrap() {
         transaction::{FeePaymentIntent, TransactionDomain, signed::TransactionPayload},
     };
     let fresh = |seed| {
-        AccountId::new(
+        let pair =
             iroha_crypto::KeyPair::try_from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519)
-                .expect("derive prospective beneficiary")
-                .public_key()
-                .clone(),
-        )
+                .expect("derive prospective beneficiary");
+        // Retain the signing witness for the fee quote without registering the account.
+        iroha_test_samples::sample_account_of(pair.public_key())
     };
     let beneficiary = fresh(0x71);
     let other = fresh(0x72);
@@ -1457,6 +1516,7 @@ fn prospective_fee_sponsor_enrollment_funds_only_exact_self_bootstrap() {
             &pipeline,
             &crate::gas::DEFAULT_ZK_GAS,
             &payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&stx)
                 .expect("original committed fixture time"),
@@ -1476,6 +1536,7 @@ fn prospective_fee_sponsor_enrollment_funds_only_exact_self_bootstrap() {
                 &pipeline,
                 &crate::gas::DEFAULT_ZK_GAS,
                 &payload,
+                &iroha_test_samples::sample_account_witness(&payload.authority),
                 0,
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&stx)
                     .expect("original committed fixture time"),
@@ -1838,6 +1899,47 @@ fn post_genesis_authority_cannot_bootstrap_another_sponsors_program() {
     .expect_err("height-two authority must not manage another sponsor's program");
     assert!(format!("{error:?}").contains("cannot manage fee sponsor program"));
 }
+#[test]
+fn replayed_genesis_header_cannot_restore_root_fee_bootstrap_exceptions() {
+    use iroha_data_model::{
+        block::{BlockHeader, consensus::SumeragiRootScope},
+        isi::SetParameter,
+        parameter::Parameter,
+    };
+
+    let state = State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    seed_committed_world_test_block(&state);
+    let mut block = state.block(BlockHeader::new(NonZeroU64::MIN, None, None, 0, 0));
+    let mut stx = block.transaction();
+    assert!(stx._curr_block.is_genesis());
+    assert!(!crate::executor::is_initial_genesis_context(&stx));
+    let original = stx.root_fee_policy().unwrap().clone();
+    let mut replacement = original.clone();
+    replacement.sponsor_vault_custody_account_id = ALICE_ID.clone();
+    assert_ne!(replacement, original);
+    let update = Parameter::Custom(replacement.into_custom_parameter().unwrap());
+
+    // The synthetic committed history deliberately has no signed root metadata.
+    let error = SetParameter::new(update.clone())
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("a height-one header cannot invent Global scope");
+    assert!(format!("{error:?}").contains("root fee update requires signed root scope"));
+    // Exercise the publication guard independently, even with a valid scope.
+    let error = stx
+        .prepare_parameter_change(&update, None, Some(SumeragiRootScope::Global))
+        .err()
+        .expect("a height-one header cannot reassign the sponsor vault");
+    assert_eq!(
+        error.to_string(),
+        "root fee currency and sponsor custody are immutable after genesis"
+    );
+    assert_eq!(stx.world.parameters.get().root_fees(), Some(&original));
+}
+
 #[test]
 fn replayed_genesis_header_cannot_regain_fee_sponsor_bootstrap_authority() {
     use iroha_data_model::{
@@ -3175,6 +3277,81 @@ fn enacted_validation_fee_asset_references_reject_containing_domain_unregister_a
     assert!(stx.world.domain(&unrelated_domain).is_err());
     assert!(stx.world.asset_definition(&unrelated).is_err());
     assert!(stx.world.asset(&unrelated_asset).is_err());
+}
+
+/// Every later block would refuse to start once such a lane is enacted.
+#[test]
+fn payout_lifecycle_requires_a_reward_lane_with_a_staking_owner() {
+    use crate::execution_attempt::ExecutionAttemptError;
+    use iroha_config::parameters::actual::LaneValidatorMode;
+    use iroha_data_model::isi::governance::ProposeValidationFeePayoutLifecycle;
+    use iroha_model_base::topology::LaneId;
+    const NOW_MS: u64 = 2_678_400_000;
+    let (chain, binding) = crate::validation_fee::tests::signed_payout_lifecycle_registry_fixture();
+    chain.setup_world_at(NOW_MS, |transaction| {
+        crate::validation_fee::tests::register_bound_payout_time_trigger(
+            transaction,
+            &binding,
+            *transaction
+                .world
+                .contract_instances
+                .get(&binding.contract_address)
+                .unwrap(),
+            "staking_owner_payout_tick",
+        );
+        let bond = transaction.gov.citizenship_bond_amount.clone();
+        transaction.world.citizens.insert(
+            ALICE_ID.clone(),
+            crate::state::CitizenshipRecord::new(ALICE_ID.clone(), bond, 1),
+        );
+        let ownerless = |error: &Error| {
+            matches!(error, Error::InvariantViolation(reason)
+                if reason.contains("requires a lane with a staking owner"))
+        };
+        let refused_everywhere =
+            |binding: &iroha_data_model::validation_fee::ValidationFeeTreasuryPayoutBindingV1,
+             transaction: &mut StateTransaction<'_, '_>| {
+                // Attempt start and enactment share this runtime check.
+                let runtime =
+                    super::validate_validation_fee_payout_lifecycle_runtime_before_effect_install(
+                        binding,
+                        transaction,
+                    );
+                assert!(
+                    matches!(&runtime, Err(ExecutionAttemptError::Rejected(error)) if ownerless(error)),
+                    "{runtime:?}"
+                );
+                let before = transaction.world.governance_proposals.iter().count();
+                let proposed = ProposeValidationFeePayoutLifecycle {
+                    payout_binding: binding.clone(),
+                }
+                .execute(&ALICE_ID, transaction);
+                assert!(matches!(&proposed, Err(error) if ownerless(error)), "{proposed:?}");
+                assert_eq!(
+                    transaction.world.governance_proposals.iter().count(),
+                    before
+                );
+            };
+        let mut absent = binding.clone();
+        absent.validator_lane_id = LaneId::new(999);
+        assert_eq!(absent.invariant_error(), None);
+        refused_everywhere(&absent, transaction);
+        // The lane exists, but its data space elects no committee from stake.
+        let elected = transaction.nexus.staking.public_validator_mode;
+        transaction.nexus.staking.public_validator_mode = LaneValidatorMode::AdminManaged;
+        refused_everywhere(&binding, transaction);
+        transaction.nexus.staking.public_validator_mode = elected;
+        super::validate_validation_fee_payout_lifecycle_runtime_before_effect_install(
+            &binding,
+            transaction,
+        )
+        .expect("a stake-elected reward lane stays eligible");
+        ProposeValidationFeePayoutLifecycle {
+            payout_binding: binding.clone(),
+        }
+        .execute(&ALICE_ID, transaction)
+        .expect("the same citizen may propose a stake-elected reward lane");
+    });
 }
 
 #[test]

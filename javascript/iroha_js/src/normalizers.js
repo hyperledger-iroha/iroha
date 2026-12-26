@@ -51,6 +51,23 @@ export function canonicalizeMultihashHex(value, name) {
 
 /** Format a public key with lowercase varints and uppercase key bytes, as on the Rust wire. */
 export function canonicalPublicKeyMultihashHex(value, name) {
+  return publicKeyMultihashParts(value, name).canonical;
+}
+
+/** Read the exact Rust wire spelling, with minimal varints for both code and length. */
+export function parseCanonicalPublicKeyMultihash(value, name) {
+  const { canonical, bytes, fnEnd, lenEnd, payload } = publicKeyMultihashParts(value, name);
+  if (
+    canonical !== value ||
+    (fnEnd > 0 && bytes[fnEnd] === 0) ||
+    (lenEnd > fnEnd + 1 && bytes[lenEnd] === 0)
+  ) {
+    fail(ValidationErrorCode.INVALID_MULTIHASH, `${name} must be a canonical public key`, name);
+  }
+  return { multicodec: decodeVarint(bytes, 0, fnEnd, name), payload };
+}
+
+function publicKeyMultihashParts(value, name) {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length % 2 !== 0) {
     fail(
@@ -125,7 +142,7 @@ export function canonicalPublicKeyMultihashHex(value, name) {
   const lenHex = bytes.subarray(fnEnd + 1, lenEnd + 1).toString(HEX_ENCODING);
   const payloadHex = payload.toString(HEX_ENCODING).toUpperCase();
 
-  return `${fnHex}${lenHex}${payloadHex}`;
+  return { canonical: `${fnHex}${lenHex}${payloadHex}`, bytes, fnEnd, lenEnd, payload };
 }
 
 export function normalizeIdentifierInput(value, normalization, name = "identifier") {
@@ -487,6 +504,15 @@ export function tryNormalizeAssetDefinitionId(value, name = "asset_definition_id
   }
 }
 
+/** Read one exact asset balance suffix. Zero is a valid data space ID. */
+export function parseAssetBalanceScope(scope) {
+  if (typeof scope !== "string") return null;
+  const match = /^dataspace:(0|[1-9][0-9]{0,19})$/u.exec(scope);
+  if (!match) return null;
+  const id = BigInt(match[1]);
+  return id <= 0xffff_ffff_ffff_ffffn ? id : null;
+}
+
 export function normalizeAssetHoldingId(value, name) {
   const raw = assertString(value, name).trim();
   if (raw.length === 0) {
@@ -506,30 +532,32 @@ export function normalizeAssetHoldingId(value, name) {
   if (scope === undefined) {
     return `${normalizedAssetId}#${normalizedAccountId}`;
   }
-  const scopeMatch = /^dataspace:(\d+)$/.exec(scope);
-  if (!scopeMatch) {
+  if (parseAssetBalanceScope(scope) === null) {
     fail(
       ValidationErrorCode.INVALID_ASSET_ID,
       `${name}.scope must use 'dataspace:<id>' when present`,
       name,
     );
   }
-  return `${normalizedAssetId}#${normalizedAccountId}#dataspace:${scopeMatch[1]}`;
+  return `${normalizedAssetId}#${normalizedAccountId}#${scope}`;
 }
 
 export function composeAssetHoldingId(assetId, accountId, dataspaceId, name = "asset_holding_id") {
   const normalizedAssetId = normalizeAssetDefinitionId(assetId, `${name}.assetId`);
   const normalizedAccountId = normalizeAccountId(accountId, `${name}.accountId`);
-  const scope = String(dataspaceId ?? "").trim();
-  if (!scope) return `${normalizedAssetId}#${normalizedAccountId}`;
-  if (!/^\d+$/.test(scope)) {
+  if (dataspaceId === null || dataspaceId === undefined) {
+    return `${normalizedAssetId}#${normalizedAccountId}`;
+  }
+  const exact = typeof dataspaceId === "string" || Number.isSafeInteger(dataspaceId);
+  const scope = exact ? `dataspace:${dataspaceId}` : null;
+  if (parseAssetBalanceScope(scope) === null) {
     fail(
       ValidationErrorCode.INVALID_ASSET_ID,
-      `${name}.scope must use decimal digits when present`,
+      `${name}.scope must be an exact unsigned 64-bit decimal data space ID`,
       `${name}.scope`,
     );
   }
-  return `${normalizedAssetId}#${normalizedAccountId}#dataspace:${scope}`;
+  return `${normalizedAssetId}#${normalizedAccountId}#${scope}`;
 }
 
 export function extractAssetDefinitionId(value, name = "asset_id") {

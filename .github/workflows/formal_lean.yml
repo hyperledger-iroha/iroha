@@ -7,11 +7,14 @@ on:
     paths:
       - "formal/lean/**"
       - "ci/install_pinned_lean.sh"
+      - "ci/provision_hosted_build_swap.py"
+      - "scripts/tests/hosted_build_swap_test.py"
       - "ci/sumeragi_last_row.sh"
       - "scripts/tests/sumeragi_last_row_ci_test.py"
       - ".github/workflows/nightly_sumeragi_soak.yml"
       - "scripts/formal/isi_catalog.py"
       - "scripts/formal/isi_conformance.py"
+      - "scripts/formal/note_adaptive_openings.py"
       - "scripts/formal/parliament_*.py"
       - "scripts/formal/parliament_ballot_probe.rs"
       - "pytests/scripts/parliament_*_test.py"
@@ -90,14 +93,19 @@ on:
       - "scripts/formal/fastpq_amx_contract.py"
       - "scripts/formal/fastpq_public_replay.py"
       - "scripts/formal/fastpq_degree_replay.py"
+      - "scripts/formal/fastpq_challenge_replay.py"
+      - "scripts/zk_semantic_profile_reference.py"
+      - "specs/zk_primitive_workloads.json"
+      - "fixtures/fastpq/q77-transcript-profile.json"
       - "scripts/formal/fastpq_transform_replay.py"
       - "scripts/formal/amx_reservation_replay.py"
       - "scripts/formal/amx_decision_replay.py"
+      - "scripts/formal/amx_relay_replay.py"
       - "pytests/scripts/fastpq_amx_contract_test.py"
       - "crates/fastpq_isi/src/**"
       - "crates/fastpq_prover/src/**"
-      - "crates/iroha/src/workflow/engine.rs"
-      - "crates/iroha/src/workflow/journal.rs"
+      - "crates/iroha_payment/src/workflow/engine.rs"
+      - "crates/iroha_payment/src/workflow/journal.rs"
       - "crates/irohad/src/amx_relay.rs"
       - "crates/irohad/src/amx_relay/**"
       - "scripts/fastpq/check_deep_hiding_candidate.py"
@@ -114,6 +122,7 @@ on:
       - "crates/iroha_allocation/Cargo.toml"
       - "crates/norito/src/**"
       - "crates/norito_derive/src/**"
+      - "crates/norito_derive_syntax/src/**"
       - "crates/iroha_primitives/Cargo.toml"
       - "crates/iroha_primitives/src/lib.rs"
       - "crates/iroha_primitives/src/erasure/mod.rs"
@@ -122,8 +131,10 @@ on:
       - "specs/sumeragi.md"
       - "specs/sumeragi_lanes.md"
       - "crates/iroha_core/src/**"
+      - "crates/iroha_core_privacy/src/privacy_engines/**"
       - "crates/iroha_data_model/src/**"
       - "crates/iroha_executor_data_model/src/**"
+      - "crates/ivm_abi/src/metadata/program_header.rs"
       - ".github/workflows/formal_lean.yml"
   workflow_dispatch:
 
@@ -134,12 +145,27 @@ concurrency:
   group: formal-lean-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+# Both the MIR translation and native conformance jobs compile iroha_core.
+env:
+  CARGO_BUILD_JOBS: "2"
+
 jobs:
   lean:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - &reserve_core_capacity
+        name: Reserve capacity for the Core build
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          python3 -I -S ci/provision_hosted_build_swap.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
@@ -153,6 +179,11 @@ jobs:
           lake build ParliamentUpgrade
           lake env leanchecker ParliamentUpgrade
           lake env lean --run tools/ParliamentUpgradeVectors.lean --check
+      - name: Check the window arithmetic of the runtime upgrade rehearsal
+        working-directory: formal/lean
+        run: |
+          lake build --wfail UpgradeRehearsal
+          lake env leanchecker UpgradeRehearsal
       - name: Check source anchors for SORA Parliament and runtime upgrades
         run: python3 -B scripts/formal/parliament_upgrade_contract.py --check
       - name: Check Sumeragi safety and liveness
@@ -216,6 +247,7 @@ jobs:
         run: |
           lake build Fastpq
           lake env leanchecker Fastpq
+          lake env lean tools/FastpqSecurityAudit.lean
           lake env lean --run tools/FastpqFieldVectors.lean --check
       - name: Check native AMX safety and liveness
         working-directory: formal/lean
@@ -229,6 +261,8 @@ jobs:
         run: python3 -B scripts/formal/sumeragi_contract.py --check
       - name: Check the catalog and its Rust anchors
         run: python3 -B scripts/formal/isi_catalog.py --check
+      - name: Replay the adaptive note openings and their Rust constants
+        run: python3 -B scripts/formal/note_adaptive_openings.py
       - name: Check that the conformance vectors are what the models compute
         run: python3 -B scripts/formal/isi_conformance.py --check
       - name: Build the proof kernel mirror
@@ -237,7 +271,7 @@ jobs:
       - name: Exercise the checkers' rejection controls
         run: |
           python3 -m pip install --disable-pip-version-check pytest
-          python3 -B -m pytest -q scripts/tests/sumeragi_last_row_ci_test.py
+          python3 -B -m pytest -q scripts/tests/hosted_build_swap_test.py scripts/tests/sumeragi_last_row_ci_test.py
           python3 -B -m pytest -q pytests/scripts/parliament_*_test.py
           python3 -B -m pytest -q pytests/scripts/isi_catalog_test.py pytests/scripts/isi_conformance_test.py
           python3 -B -m pytest -q scripts/fastpq/tests/test_deep_hiding_candidate.py -k current_q77_full_closure
@@ -262,6 +296,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - *reserve_core_capacity
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:

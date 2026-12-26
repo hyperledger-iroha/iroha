@@ -2,7 +2,9 @@ import Foundation
 
 /// Typed consumer views of the first-release validator and staking Norito records.
 public enum ValidatorStakingNoritoV1 {
-    /// Immutable ordered BLS validator generation, independent of scheduling epochs.
+    private static let xorScale: UInt32 = 9
+
+    /// Immutable, ordered single-suite validator generation, independent of scheduling epochs.
     public struct ValidatorGeneration: Sendable {
         private let record: Record
         public let networkID: NetworkId
@@ -15,8 +17,10 @@ public enum ValidatorStakingNoritoV1 {
             networkID = try NetworkId(bytes: record.fixed(0, count: 32))
             generation = try record.u64(1)
             validators = try record.vector(2, limit: 31, PeerID.init(noritoPayload:))
-            guard validators.count >= 4, (validators.count - 1) % 3 == 0,
-                  validators.allSatisfy({ $0.algorithm == .blsNormal }) else {
+            guard let suite = validators.first?.algorithm,
+                  suite == .blsNormal || suite == .mlDsa,
+                  validators.count >= 4, (validators.count - 1) % 3 == 0,
+                  validators.allSatisfy({ $0.algorithm == suite }) else {
                 throw CanonicalNoritoDecodingError.invalidField("invalid validator-generation roster")
             }
             for index in 1..<validators.count {
@@ -45,6 +49,18 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
+    /// Signed beacon policy. Only the installed threshold suite carries a transcript.
+    public enum BeaconBinding: Sendable {
+        case bootstrap
+        case installed(InstalledBeacon)
+        case pqV1
+
+        fileprivate var isPQ: Bool {
+            if case .pqV1 = self { return true }
+            return false
+        }
+    }
+
     /// One certified scheduling epoch under an explicit signing generation.
     public struct EpochAuthorization: Sendable {
         public enum Decision: UInt32, Sendable {
@@ -62,7 +78,7 @@ public enum ValidatorStakingNoritoV1 {
         public let lastHeight: UInt64
         public let authorityGeneration: UInt64
         public let authorityID: Data
-        public let beacon: InstalledBeacon?
+        public let beacon: BeaconBinding
         public let previousAuthorizationID: Data
         public let transitionID: Data
         public let decision: Decision
@@ -83,9 +99,14 @@ public enum ValidatorStakingNoritoV1 {
                 guard record.field(7).count == 4 else {
                     throw CanonicalNoritoDecodingError.invalidField("bootstrap beacon must be a unit variant")
                 }
-                beacon = nil
+                beacon = .bootstrap
             case 1:
-                beacon = try InstalledBeacon(noritoPayload: binding.value)
+                beacon = .installed(try InstalledBeacon(noritoPayload: binding.value))
+            case 2:
+                guard record.field(7).count == 4 else {
+                    throw CanonicalNoritoDecodingError.invalidField("PQ beacon must be a unit variant")
+                }
+                beacon = .pqV1
             default:
                 throw CanonicalNoritoDecodingError.invalidField("unknown beacon epoch binding")
             }
@@ -94,8 +115,35 @@ public enum ValidatorStakingNoritoV1 {
             let disposition = try record.variant(10)
             guard record.field(10).count == 4,
                   let decision = Decision(rawValue: disposition.tag),
-                  version == 1, firstHeight > 0, lastHeight >= firstHeight else {
+                  firstHeight > 0, lastHeight >= firstHeight else {
                 throw CanonicalNoritoDecodingError.invalidField("invalid epoch authorization")
+            }
+            if version != 1 {
+                guard version == 2, epoch >= 3, decision == .activate, case .installed = beacon else {
+                    throw CanonicalNoritoDecodingError.invalidField("invalid voting upgrade")
+                }
+            }
+            // Rust treats an all-zero identity as absent.
+            func isAbsent(_ identity: Data) -> Bool { identity.allSatisfy { $0 == 0 } }
+            switch beacon {
+            case .bootstrap where decision != .genesis, .installed where decision == .genesis:
+                throw CanonicalNoritoDecodingError.invalidField("incompatible beacon decision")
+            case let .installed(installed)
+                where isAbsent(installed.sessionID) || isAbsent(installed.transcriptHash):
+                throw CanonicalNoritoDecodingError.invalidField("incompatible beacon decision")
+            default: break
+            }
+            guard !isAbsent(authorityID) else {
+                throw CanonicalNoritoDecodingError.invalidField("epoch authorization names no authority")
+            }
+            // Only plain retention names no frozen attempt.
+            let consistent = decision == .genesis
+                ? epoch == 0 && authorityGeneration == 0 && firstHeight == 1
+                    && isAbsent(previousAuthorizationID) && isAbsent(transitionID)
+                : epoch != 0 && firstHeight != 1 && !isAbsent(previousAuthorizationID)
+                    && isAbsent(transitionID) == (decision == .retain)
+            guard consistent else {
+                throw CanonicalNoritoDecodingError.invalidField("epoch authorization contradicts its decision")
             }
             self.decision = decision
         }
@@ -165,7 +213,7 @@ public enum ValidatorStakingNoritoV1 {
             let proof = try Record(record.field(2), fields: 2)
             constantProofCommitment = try proof.fixed(0, count: 96)
             constantProofResponse = try proof.fixed(1, count: 32)
-            signature = record.field(3)
+            signature = try record.signature(3, expectedBytes: 96)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -185,9 +233,12 @@ public enum ValidatorStakingNoritoV1 {
             self.record = record
             recipientIndex = try record.u16(0)
             validator = record.field(1)
+            guard try PeerID(noritoPayload: validator).algorithm == .blsNormal else {
+                throw CanonicalNoritoDecodingError.invalidField("DKG recipient requires a BLS-normal validator")
+            }
             x25519PublicKey = try record.fixed(2, count: 32)
             mlkem768PublicKey = try Record.byteVector(record.field(3))
-            signature = record.field(4)
+            signature = try record.signature(4, expectedBytes: 96)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -217,7 +268,7 @@ public enum ValidatorStakingNoritoV1 {
             ephemeralX25519PublicKey = try record.fixed(5, count: 32)
             mlkem768Ciphertext = try Record.byteVector(record.field(6))
             encryptedShare = try Record.byteVector(record.field(7))
-            signature = record.field(8)
+            signature = try record.signature(8, expectedBytes: 96)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -241,7 +292,7 @@ public enum ValidatorStakingNoritoV1 {
             dealerCommitmentHash = try record.fixed(2, count: 32)
             encryptedShareHash = try record.fixed(3, count: 32)
             acceptedHeight = try record.u64(4)
-            signature = record.field(5)
+            signature = try record.signature(5, expectedBytes: 96)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -314,7 +365,7 @@ public enum ValidatorStakingNoritoV1 {
             guard (xorAssetDefinitionID[6] & 0xf0) == 0x40,
                   (xorAssetDefinitionID[8] & 0xc0) == 0x80,
                   xorAssetDefinitionID != syntheticXor,
-                  assetScale == 9, !minSelfBond.mantissaLittleEndian.isEmpty,
+                  assetScale == ValidatorStakingNoritoV1.xorScale, !minSelfBond.mantissaLittleEndian.isEmpty,
                   !minNominationBond.mantissaLittleEndian.isEmpty,
                   minSelfBond.scale <= assetScale, minNominationBond.scale <= assetScale,
                   maxValidators >= 4, maxValidators <= 31, (maxValidators - 1) % 3 == 0,
@@ -326,11 +377,12 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
-    /// Original BLS identity and possession proof. Decoding checks shape, not the pairing.
+    /// Original voting key and possession proof. The native verifier authenticates these bytes.
     public struct CommitteeMember: Sendable {
         private let record: Record
         public let validator: Data
-        public let blsPublicKey: Data
+        public let algorithm: SigningAlgorithm
+        public let publicKey: Data
         public let proofOfPossession: Data
 
         public init(noritoPayload: Data) throws {
@@ -339,17 +391,20 @@ public enum ValidatorStakingNoritoV1 {
             validator = record.field(0)
             // PeerId wraps PublicKey's sequence of algorithm byte followed by compressed key.
             let peer = try Record(validator, fields: 1)
-            let key: [UInt8] = try peer.vector(0, limit: 49) { field in
+            let key: [UInt8] = try peer.vector(0, limit: 1_953) { field in
                 guard field.count == 1 else {
                     throw CanonicalNoritoDecodingError.invalidField("non-canonical public-key byte")
                 }
                 return field.first!
             }
             proofOfPossession = try Record.byteVector(record.field(1))
-            guard key.count == 49, key.first == 2, proofOfPossession.count == 96 else {
-                throw CanonicalNoritoDecodingError.invalidField("committee member requires BLS-normal key and possession proof")
+            switch (key.first, key.count, proofOfPossession.count) {
+            case (2, 49, 96): algorithm = .blsNormal
+            case (4, 1_953, 3_309): algorithm = .mlDsa
+            default:
+                throw CanonicalNoritoDecodingError.invalidField("unsupported committee key or possession proof")
             }
-            blsPublicKey = Data(key.dropFirst())
+            publicKey = Data(key.dropFirst())
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -392,7 +447,8 @@ public enum ValidatorStakingNoritoV1 {
             let preparingFirst = selectionHeight.addingReportingOverflow(1)
             let distance = lastHeight.subtractingReportingOverflow(firstHeight)
             let length = distance.partialValue.addingReportingOverflow(1)
-            guard version == 1, record.field(1).contains(where: { $0 != 0 }),
+            let upgrade = version == 2 && selectionEpoch > 0 && committee.first?.algorithm == .mlDsa
+            guard version == 1 || upgrade, record.field(1).contains(where: { $0 != 0 }),
                   selectionAnchor.contains(where: { $0 != 0 }), selectionHeight > 0,
                   authorityGeneration > 0, !target.overflow, targetEpoch == target.partialValue,
                   !preparingFirst.overflow, firstHeight > preparingFirst.partialValue,
@@ -404,7 +460,8 @@ public enum ValidatorStakingNoritoV1 {
                 throw CanonicalNoritoDecodingError.invalidField("invalid frozen committee preparation")
             }
             for index in 1..<committee.count {
-                guard committee[index - 1].blsPublicKey.lexicographicallyPrecedes(committee[index].blsPublicKey) else {
+                guard committee[index].algorithm == committee[0].algorithm,
+                      committee[index - 1].publicKey.lexicographicallyPrecedes(committee[index].publicKey) else {
                     throw CanonicalNoritoDecodingError.invalidField("committee keys must be strictly ordered and unique")
                 }
             }
@@ -443,27 +500,83 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
+    /// ML-DSA-65 readiness envelope. Only the native verifier authenticates its signature.
+    public struct PqSeatReadiness: Sendable {
+        private let record: Record
+        public let validatorIndex: UInt32
+        public let signature: Data
+
+        public init(noritoPayload: Data) throws {
+            let record = try Record(noritoPayload, fields: 2)
+            self.record = record
+            validatorIndex = try record.u32(0)
+            guard validatorIndex < 31, record.field(1).count == 8 + 3_309 else {
+                throw CanonicalNoritoDecodingError.invalidField("invalid PQ seat or signature width")
+            }
+            signature = try Record.byteVector(record.field(1))
+            guard signature.contains(where: { $0 != 0 }) else {
+                throw CanonicalNoritoDecodingError.invalidField("empty PQ readiness signature")
+            }
+        }
+
+        public var noritoPayload: Data { record.encode() }
+    }
+
     /// Prepared credentials, seat evidence and certified terminal outcome.
     public struct CommitteeTransition: Sendable {
         private let record: Record
         public let preparation: CommitteePreparation
         public let credentials: CommitteeCredentials?
         public let readiness: [SeatReadiness]
+        public let pqReadiness: [PqSeatReadiness]
         public let outcome: EpochAuthorization?
 
         public init(noritoPayload: Data) throws {
-            let record = try Record(noritoPayload, fields: 4)
+            let record = try Record(noritoPayload, fields: 5)
             self.record = record
             preparation = try CommitteePreparation(noritoPayload: record.field(0))
             credentials = try record.option(1, CommitteeCredentials.init(noritoPayload:))
             readiness = try record.vector(2, limit: 31, SeatReadiness.init(noritoPayload:))
-            outcome = try record.option(3, EpochAuthorization.init(noritoPayload:))
+            pqReadiness = try record.vector(3, limit: 31, PqSeatReadiness.init(noritoPayload:))
+            outcome = try record.option(4, EpochAuthorization.init(noritoPayload:))
+            if !pqReadiness.isEmpty || outcome?.beacon.isPQ == true {
+                try validatePQShape()
+            }
+        }
+
+        private func validatePQShape() throws {
+            guard credentials == nil, readiness.isEmpty, preparation.version == 1,
+                  preparation.committee.first?.algorithm == .mlDsa else {
+                throw CanonicalNoritoDecodingError.invalidField("mixed PQ and threshold readiness")
+            }
+            for (index, seat) in pqReadiness.enumerated() {
+                guard Int(seat.validatorIndex) < preparation.committee.count,
+                      index == 0 || pqReadiness[index - 1].validatorIndex < seat.validatorIndex else {
+                    throw CanonicalNoritoDecodingError.invalidField("invalid PQ seat order or membership")
+                }
+            }
+            guard let outcome else { return }
+            guard outcome.beacon.isPQ, outcome.networkID == preparation.networkID,
+                  outcome.epoch == preparation.targetEpoch, outcome.firstHeight == preparation.firstHeight,
+                  outcome.lastHeight == preparation.lastHeight,
+                  outcome.previousAuthorizationID == preparation.preparingAuthorizationID else {
+                throw CanonicalNoritoDecodingError.invalidField("mismatched PQ outcome")
+            }
+            switch outcome.decision {
+            case .activate where pqReadiness.count == preparation.committee.count
+                && outcome.authorityGeneration == preparation.authorityGeneration:
+                return
+            case .retainAndCancel where outcome.authorityGeneration == preparation.authorityGeneration - 1:
+                return
+            default:
+                throw CanonicalNoritoDecodingError.invalidField("invalid PQ activation or cancellation")
+            }
         }
 
         public var noritoPayload: Data { record.encode() }
     }
 
-    /// Asset owner, real definition identity and exact dataspace scope.
+    /// Asset owner, real definition identity and exact data space scope.
     public struct AssetID: Sendable {
         private let record: Record
         public let account: Data
@@ -474,19 +587,11 @@ public enum ValidatorStakingNoritoV1 {
             let record = try Record(noritoPayload, fields: 3)
             self.record = record
             account = record.field(0)
-            definition = try Record.fixedByteArray(record.field(1), count: 16)
-            let scope = try record.variant(2)
-            switch scope.tag {
-            case 0:
-                guard record.field(2).count == 4 else {
-                    throw CanonicalNoritoDecodingError.invalidField("global asset scope must be a unit variant")
-                }
-                scopeDataspace = nil
-            case 1:
-                scopeDataspace = try Record.decodeU64(scope.value)
-            default:
-                throw CanonicalNoritoDecodingError.invalidField("unknown asset balance scope")
+            guard AccountIdCodec.isCanonical(account) else {
+                throw CanonicalNoritoDecodingError.invalidField("asset account is not canonical")
             }
+            definition = try Record.fixedByteArray(record.field(1), count: 16)
+            scopeDataspace = try CompactNorito.decodeAssetBalanceScope(record.field(2))
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -524,10 +629,16 @@ public enum ValidatorStakingNoritoV1 {
             }
         }
 
+        // Compare the full mantissa and scale without narrowing to a machine decimal.
+        fileprivate func comparisonValue() throws -> CanonicalNumeric {
+            let value = try CanonicalNorito.decodeCompactQuantity(noritoPayload)
+            return CanonicalNumeric(isNegative: false, scale: scale, digits: value.mantissa.canonicalString)
+        }
+
         public var noritoPayload: Data { record.encode() }
     }
 
-    /// Exact peer identity bound by a bond. Key admission uses the existing SDK validator;
+    /// Exact peer identity bound by a bond. Key admission uses the native key-admission owner;
     /// possession and the retained validator tenure remain native execution checks.
     public struct PeerID: Sendable {
         private let record: Record
@@ -546,21 +657,12 @@ public enum ValidatorStakingNoritoV1 {
                 throw CanonicalNoritoDecodingError.invalidField("unknown peer public-key algorithm")
             }
             let publicKey = Data(key.dropFirst())
-            // Reuse the canonical algorithm envelope and native key admission. SM2's
-            // Norito key includes the signed identifier, unlike fromAccount's SEC1 input.
+            // Reuse the canonical algorithm envelope and native key admission.
             _ = try governancePublicKeyOrderV1(
                 CanonicalNorito.publicKeyMultihash(algorithm: algorithm, payload: publicKey), codingPath: []
             )
-            if algorithm == .sm2 {
-                let length = Int(publicKey[0]) << 8 | Int(publicKey[1])
-                guard let identifier = String(data: publicKey.subdata(in: 2..<(2 + length)), encoding: .utf8) else {
-                    throw CanonicalNoritoDecodingError.invalidField("invalid peer SM2 identifier")
-                }
-                _ = try AccountAddress.fromAccount(publicKey: publicKey.subdata(in: (2 + length)..<publicKey.count),
-                                                   algorithm: algorithm.wireName, distid: identifier)
-            } else {
-                _ = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: algorithm.wireName)
-            }
+            // The payload is the canonical key (an SM2 payload carries its identifier).
+            try AccountAddress.admitPublicKey(publicKey, algorithm: algorithm.wireName)
             self.record = record
             self.algorithm = algorithm
             self.publicKey = publicKey
@@ -692,7 +794,7 @@ public enum ValidatorStakingNoritoV1 {
         }
     }
 
-    /// Exact signed source, destination, amount and custody-state plan.
+    /// Exact signed global XOR transfer with at most nine decimal places and its custody precondition.
     public struct MonetaryPlan: Sendable {
         private let record: Record
         public let networkScope: NetworkId?
@@ -722,18 +824,24 @@ public enum ValidatorStakingNoritoV1 {
             destinationAsset = try AssetID(noritoPayload: record.field(3))
             amount = try Quantity(noritoPayload: record.field(4))
             precondition = try MonetaryPrecondition(noritoPayload: record.field(5))
-            guard validUntilHeight > 0,
+            guard validUntilHeight > 0, precondition.activationHeight > 0,
                   sourceAsset.definition == destinationAsset.definition,
-                  sourceAsset.scopeDataspace == destinationAsset.scopeDataspace,
-                  !amount.mantissaLittleEndian.isEmpty else {
+                  sourceAsset.scopeDataspace == nil, destinationAsset.scopeDataspace == nil,
+                  !amount.mantissaLittleEndian.isEmpty, amount.scale <= ValidatorStakingNoritoV1.xorScale else {
                 throw CanonicalNoritoDecodingError.invalidField("invalid staking monetary plan")
+            }
+            if case .slash(let slash) = precondition {
+                guard !slash.slashableExposure.mantissaLittleEndian.isEmpty,
+                      try slash.slashableExposure.comparisonValue().compared(to: amount.comparisonValue()) != .orderedAscending else {
+                    throw CanonicalNoritoDecodingError.invalidField("slash exceeds retained exposure")
+                }
             }
         }
 
         public var noritoPayload: Data { record.encode() }
     }
 
-    /// Independently accrued fee reward payment, bound to its custody and receipt sequence.
+    /// Fee reward payment bound to its custody and the original beneficiary’s claim sequence.
     /// Authenticated beneficiary ownership and the signing recipient are verified by native execution.
     public struct FeeRewardClaim: Sendable {
         private let record: Record
@@ -756,8 +864,8 @@ public enum ValidatorStakingNoritoV1 {
             amount = try Quantity(noritoPayload: record.field(5))
             expectedClaimSequence = try record.u64(6)
             guard lifecycleSeal.contains(where: { $0 != 0 }),
-                  !beneficiaryID.isEmpty,
-                  !amount.mantissaLittleEndian.isEmpty,
+                  AccountIdCodec.isCanonical(beneficiaryID),
+                  !amount.mantissaLittleEndian.isEmpty, amount.scale <= ValidatorStakingNoritoV1.xorScale,
                   sourceAsset.scopeDataspace == nil, destinationAsset.scopeDataspace == nil,
                   sourceAsset.definition == destinationAsset.definition else {
                 throw CanonicalNoritoDecodingError.invalidField("invalid fee reward claim custody or amount")
@@ -812,11 +920,11 @@ public enum ValidatorStakingNoritoV1 {
             // LaneId is a one-field Norito newtype around the u32 lane number.
             laneID = try Record(record.field(0), fields: 1).u32(0)
             validator = record.field(1)
-            peerID = record.field(2)
-            peerSignature = record.field(3)
-            guard !peerSignature.isEmpty else {
-                throw CanonicalNoritoDecodingError.invalidField("replacement-peer consent is required")
+            guard AccountIdCodec.isCanonical(validator) else {
+                throw CanonicalNoritoDecodingError.invalidField("validator account is not canonical")
             }
+            peerID = try PeerID(noritoPayload: record.field(2)).noritoPayload
+            peerSignature = try record.signature(3)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -843,6 +951,15 @@ private struct Record: Sendable {
     }
 
     func field(_ index: Int) -> Data { fields[index] }
+
+    // Signature and SignatureOf both carry a ConstVec<u8>. Retain the signed field verbatim.
+    func signature(_ index: Int, expectedBytes: Int? = nil) throws -> Data {
+        let bytes = try NoritoLayoutCodec.decodeConstVec(fields[index], layout: .compact)
+        guard bytes.contains(where: { $0 != 0 }), expectedBytes == nil || bytes.count == expectedBytes else {
+            throw CanonicalNoritoDecodingError.invalidField("invalid staking signature payload")
+        }
+        return fields[index]
+    }
 
     func fixed(_ index: Int, count: Int) throws -> Data {
         let payload = fields[index]

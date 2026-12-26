@@ -23,14 +23,13 @@ fn args(input: &Path) -> RegistrationPackageArgs {
         output_name: "new-package".into(),
     }
 }
-fn private_root() -> tempfile::TempDir {
+fn private_root() -> (tempfile::TempDir, PrivateDirectory) {
     let root = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    root
+    let path = root.path().canonicalize().unwrap().join("private");
+    // The parent cleans up the fixture. The native owner creates the actual
+    // sealed-input directory with a private mode or protected DACL.
+    PrivateDirectory::open_or_create(&path).unwrap();
+    (root, PrivateDirectory::open_exact(path).unwrap())
 }
 fn put(directory: &PrivateDirectory, name: &str, bytes: &[u8]) {
     let mut file = directory
@@ -130,8 +129,7 @@ fn preflight_refuses_nonfresh_names_and_incomplete_history() {
 
 #[test]
 fn immutable_pinned_input_refuses_hash_bound_and_replacement() {
-    let root = private_root();
-    let directory = PrivateDirectory::open_exact(root.path().canonicalize().unwrap()).unwrap();
+    let (_root, directory) = private_root();
     put(&directory, "original", b"exact body");
     let hash = Sha256::digest(b"exact body").into();
     assert_eq!(
@@ -141,19 +139,16 @@ fn immutable_pinned_input_refuses_hash_bound_and_replacement() {
     assert!(pinned_original(&directory, "original", 10, [7; 32]).is_err());
     assert!(pinned_original(&directory, "original", 9, hash).is_err());
     let mut reader = OriginalReader::open(&directory, "original", 10).unwrap();
-    fs::rename(
-        directory.path().join("original"),
-        directory.path().join("old"),
-    )
-    .unwrap();
+    let original = directory.path().join("original");
+    let old = directory.path().join("old");
+    fs::rename(&original, &old).unwrap();
     put(&directory, "original", b"exact body");
     assert!(reader.read(&mut [0; 10]).is_err());
 }
 
 #[test]
 fn proof_iterator_opens_only_requested_ordinal_in_each_direction() {
-    let root = private_root();
-    let directory = PrivateDirectory::open_exact(root.path().canonicalize().unwrap()).unwrap();
+    let (_root, directory) = private_root();
     put(&directory, "proof-00000000000000000001.norito", b"first");
     put(&directory, "proof-00000000000000000003.norito", b"last");
     let mut readers = proof_readers(&directory, 3);
@@ -212,8 +207,7 @@ fn pinned_native_genesis_checks_signature_chain_and_canonical_frame() {
 
 #[test]
 fn failed_pin_never_creates_output_and_report_is_machine_readable() {
-    let root = private_root();
-    let directory = PrivateDirectory::open_exact(root.path().canonicalize().unwrap()).unwrap();
+    let (_root, directory) = private_root();
     put(
         &directory,
         "proof-00000000000000000001.norito",
@@ -260,8 +254,7 @@ fn successful_package_reopens_and_altered_commit_never_publishes_a_locator() {
         query::CommittedTransaction,
         transaction::{FeePaymentIntent, TransactionBuilder},
     };
-    let root = private_root();
-    let directory = PrivateDirectory::open_exact(root.path().canonicalize().unwrap()).unwrap();
+    let (_root, directory) = private_root();
     let mut native = NativeFinalityFixture::start("registration-cli-test");
     let genesis_bytes = norito::encode_canonical(native.genesis_proof()).unwrap();
     let second = native.block_with_submitted_work(native.next_header());

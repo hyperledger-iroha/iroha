@@ -6,13 +6,14 @@
 use color_eyre::eyre::{Result, ensure};
 pub use iroha_contract_deploy::{DeploymentPreflight, DeploymentProgress};
 use iroha_data_model::{smart_contract::ContractAlias, transaction::FeePaymentIntent};
+pub use iroha_deploy::managed::{
+    DEFAULT_LOCALNET_STARTUP_TIMEOUT, MAX_LOCALNET_STARTUP_TIMEOUT, ManagedAttachmentFailure,
+    ManagedAttachmentPhase, ManagedAttachmentStatus, ManagedConfirmedAnchor, ManagedContext,
+    ManagedDataspaceStatus, ManagedDeploymentReport, ManagedPhase, ManagedStatus,
+    ManagedValidatorState, ManagedValidatorStatus, PreparedLocalnet,
+};
 use iroha_deploy::managed::{
     InstalledRuntime, ManagedStore, default_state_root, workspace_state_root,
-};
-pub use iroha_deploy::managed::{
-    ManagedAttachmentFailure, ManagedAttachmentPhase, ManagedAttachmentStatus,
-    ManagedConfirmedAnchor, ManagedContext, ManagedDataspaceStatus, ManagedDeploymentReport,
-    ManagedPhase, ManagedStatus, ManagedValidatorState, ManagedValidatorStatus, PreparedLocalnet,
 };
 use musubi::deployment_runtime::{AliasSelection, DeploymentRuntime};
 pub use musubi::deployment_runtime::{ContractInput, SavedDeployment};
@@ -25,8 +26,6 @@ use std::{
 
 /// Execution gas for desktop views and calls: Kagami's default budget.
 const CONTRACT_GAS_LIMIT: u64 = 1_500_000;
-/// Preparation and startup budget for a desktop-created localnet.
-const LOCALNET_STARTUP_BUDGET: Duration = Duration::from_secs(30);
 /// How long a desktop call may sign new work: Kagami's default `--timeout`.
 const CALL_SIGNING_WINDOW_MS: u64 = 60_000;
 
@@ -39,6 +38,7 @@ pub struct DeveloperWorkspace {
     root: PathBuf,
     project: PathBuf,
     runtime: InstalledRuntime,
+    localnet_startup_timeout: Duration,
 }
 
 /// One desktop action's exact target and result, including failures after target acquisition.
@@ -89,7 +89,31 @@ impl DeveloperWorkspace {
             root: store.root().to_path_buf(),
             project,
             runtime,
+            localnet_startup_timeout: DEFAULT_LOCALNET_STARTUP_TIMEOUT,
         })
+    }
+
+    /// Choose the finite budget for subsequent localnet creation and restart requests.
+    ///
+    /// This does not extend an in-flight request, retained signing authority, attachment,
+    /// deployment or publication deadline. Each request still uses the managed worker's
+    /// original deadline and complete readiness checks.
+    ///
+    /// # Errors
+    /// Zero or a duration greater than [`MAX_LOCALNET_STARTUP_TIMEOUT`] is refused.
+    pub fn with_localnet_startup_timeout(mut self, timeout: Duration) -> Result<Self> {
+        ensure!(
+            !timeout.is_zero() && timeout <= MAX_LOCALNET_STARTUP_TIMEOUT,
+            "localnet startup timeout must be greater than zero and at most ten minutes"
+        );
+        self.localnet_startup_timeout = timeout;
+        Ok(self)
+    }
+
+    /// The complete budget supplied to each new localnet startup request.
+    #[must_use]
+    pub fn localnet_startup_timeout(&self) -> Duration {
+        self.localnet_startup_timeout
     }
 
     /// Resolve desktop input against the immutable opened project, not the process directory.
@@ -216,13 +240,11 @@ impl DeveloperWorkspace {
     /// # Errors
     /// Existing or concurrently owned name, generation, custody or startup failure.
     pub fn create_localnet(&self, name: &str) -> Result<ManagedStatus> {
-        self.create_localnet_within(name, LOCALNET_STARTUP_BUDGET)
-    }
-
-    /// [`Self::create_localnet`] with an explicit budget for preparation and startup.
-    fn create_localnet_within(&self, name: &str, budget: Duration) -> Result<ManagedStatus> {
-        Ok(ManagedStore::open(&self.root)?
-            .create_localnet(&self.runtime.localnet_request(name, budget))?)
+        Ok(ManagedStore::open(&self.root)?.create_localnet(
+            &self
+                .runtime
+                .localnet_request(name, self.localnet_startup_timeout),
+        )?)
     }
 
     /// Restart exactly the displayed generation without changing workspace selection.
@@ -234,7 +256,7 @@ impl DeveloperWorkspace {
         Ok(ManagedStore::open(&self.root)?.ensure_captured(
             &self.runtime,
             network.prepared(),
-            Duration::from_secs(30),
+            self.localnet_startup_timeout,
         )?)
     }
 
@@ -580,7 +602,7 @@ impl DeveloperWorkspace {
         let status = store.create_localnet(
             &self
                 .runtime
-                .localnet_request("local", Duration::from_secs(30)),
+                .localnet_request("local", self.localnet_startup_timeout),
         )?;
         ensure!(
             status.phase == ManagedPhase::Ready,
@@ -1075,6 +1097,86 @@ mod tests {
     }
 
     #[test]
+    fn localnet_startup_timeout_is_bounded_and_reaches_fresh_requests() {
+        let temporary = tempfile::tempdir().unwrap();
+        let project = temporary.path().join("project");
+        let installation = temporary.path().join("bin");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&installation).unwrap();
+        for program in ["kagami", "iroha3d"] {
+            std::fs::copy(
+                std::env::current_exe().unwrap(),
+                installation.join(format!("{program}{}", std::env::consts::EXE_SUFFIX)),
+            )
+            .unwrap();
+        }
+        let desktop = DeveloperWorkspace::with_runtime(
+            &temporary.path().join("state"),
+            &project,
+            InstalledRuntime::from_directory(&installation).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(DEFAULT_LOCALNET_STARTUP_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(MAX_LOCALNET_STARTUP_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(
+            desktop.localnet_startup_timeout(),
+            DEFAULT_LOCALNET_STARTUP_TIMEOUT
+        );
+        for timeout in [
+            Duration::from_nanos(1),
+            Duration::from_secs(1),
+            MAX_LOCALNET_STARTUP_TIMEOUT,
+        ] {
+            let configured = desktop
+                .clone()
+                .with_localnet_startup_timeout(timeout)
+                .unwrap();
+            assert_eq!(configured.localnet_startup_timeout(), timeout);
+            assert_eq!(configured.state_root(), desktop.state_root());
+            assert_eq!(
+                configured.resolve_path(Path::new("contract.ko")),
+                desktop.resolve_path(Path::new("contract.ko"))
+            );
+        }
+        for timeout in [
+            Duration::ZERO,
+            MAX_LOCALNET_STARTUP_TIMEOUT + Duration::from_nanos(1),
+            Duration::MAX,
+        ] {
+            assert!(
+                desktop
+                    .clone()
+                    .with_localnet_startup_timeout(timeout)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            desktop.localnet_startup_timeout(),
+            DEFAULT_LOCALNET_STARTUP_TIMEOUT,
+            "configuring a clone preserves the original workspace's budget"
+        );
+
+        // The canonical owner expires this budget before preparation or worker dispatch.
+        // Both actual fresh-entry paths must propagate it, not silently use thirty seconds.
+        let timeout = Duration::from_nanos(1);
+        let configured = desktop.with_localnet_startup_timeout(timeout).unwrap();
+        for error in [
+            configured.create_localnet("bounded").err().unwrap(),
+            configured.action_network(None, true).err().unwrap(),
+        ] {
+            assert!(
+                matches!(
+                    error.downcast_ref::<iroha_deploy::managed::Error>(),
+                    Some(iroha_deploy::managed::Error::Timeout(observed)) if *observed == timeout
+                ),
+                "the explicit startup budget must reach the canonical owner: {error}"
+            );
+        }
+        assert!(configured.contexts().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0);
+    }
+
+    #[test]
     fn desktop_publication_refuses_invalid_input_and_missing_recovery_selection_without_workers() {
         let temporary = tempfile::tempdir().unwrap();
         let project = temporary.path().join("project");
@@ -1276,6 +1378,16 @@ mod tests {
         let base = temporary.path().join("state");
         let desktop = DeveloperWorkspace::with_runtime(&base, &workspace, runtime).unwrap();
         let expected = workspace_state_root(&base, &workspace).unwrap();
+        // Windows retains the caller's drive spelling. Canonicalizing only the
+        // expected path would add a verbatim prefix to one side.
+        #[cfg(windows)]
+        assert_eq!(desktop.state_root(), expected);
+        #[cfg(windows)]
+        assert_eq!(
+            desktop.state_root().canonicalize().unwrap(),
+            expected.canonicalize().unwrap()
+        );
+        #[cfg(not(windows))]
         assert_eq!(desktop.state_root(), expected.canonicalize().unwrap());
         assert_eq!(
             desktop.resolve_path(Path::new("contracts/app.ko")),
@@ -1394,7 +1506,10 @@ mod tests {
         // the real generation much more slowly than the release desktop's budget assumes.
         const BUDGET: Duration = Duration::from_secs(90);
         let failure = desktop
-            .create_localnet_within("fixture", BUDGET)
+            .clone()
+            .with_localnet_startup_timeout(BUDGET)
+            .unwrap()
+            .create_localnet("fixture")
             .unwrap_err();
         let expected = format!(
             "listener handoff failed: owned child exited before listener adoption completed; startup cleanup is unconfirmed: {}",
@@ -1411,6 +1526,28 @@ mod tests {
         assert_create_refuses_retained_context(&desktop, "fixture");
         let network = desktop.network(None).unwrap();
         assert_eq!(network.prepared().peers.len(), 4);
+        // A short explicit restart budget reaches the same owner without starting a worker
+        // or replacing this retained generation. No long dummy-worker wait is needed.
+        let timeout = Duration::from_nanos(1);
+        let bounded = desktop
+            .clone()
+            .with_localnet_startup_timeout(timeout)
+            .unwrap();
+        let error = bounded.start(&network).err().unwrap();
+        assert!(
+            matches!(
+                error.downcast_ref::<iroha_deploy::managed::Error>(),
+                Some(iroha_deploy::managed::Error::Timeout(observed)) if *observed == timeout
+            ),
+            "restart must preserve the explicit startup budget: {error}"
+        );
+        assert_eq!(
+            ManagedStore::open(desktop.state_root())
+                .unwrap()
+                .prepared("fixture")
+                .unwrap(),
+            *network.prepared()
+        );
         // Nothing was deployed, so Resume has nothing to offer.
         assert!(desktop.saved_deployments(&network).unwrap().is_empty());
         // The selected identity must survive the second metadata read, before credentials

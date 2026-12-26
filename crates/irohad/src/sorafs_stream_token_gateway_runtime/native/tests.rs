@@ -9,7 +9,7 @@ use iroha_core::{
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
 use iroha_data_model::{
     Registrable,
-    account::Account,
+    account::{Account, AccountController},
     asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
     domain::Domain,
     isi::{
@@ -60,7 +60,7 @@ use sorafs_manifest::{
     provider_advert::StakePointer,
 };
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     fs,
     sync::{
         Mutex,
@@ -74,6 +74,14 @@ fn key(seed: u8) -> KeyPair {
 }
 fn account(seed: u8) -> AccountId {
     AccountId::new(key(seed).public_key().clone())
+}
+/// A gateway policy map entry: the account of `seed` with its single-key controller.
+fn member(seed: u8) -> (AccountId, AccountController) {
+    let controller = AccountController::single(key(seed).public_key().clone());
+    (
+        controller.account_id().expect("fixture controller commits"),
+        controller,
+    )
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -90,9 +98,7 @@ fn queue() -> Arc<Queue> {
     ))
 }
 fn credentials() -> (tempfile::TempDir, SorafsStreamTokenGatewayNativeConfig) {
-    let parent = std::env::current_dir().unwrap().join("target");
-    fs::create_dir_all(&parent).unwrap();
-    let dir = tempfile::tempdir_in(parent).unwrap();
+    let dir = crate::runtime_credential::credential_fixture_directory(".stream-token-gateway-");
     let private =
         iroha_fs::PrivateDirectory::open_or_create(dir.path().join("credentials")).unwrap();
     let root = private.path().to_path_buf();
@@ -357,8 +363,8 @@ impl Fixture {
                 max_tracked_tokens: 64,
                 lease_ttl_ms: 120_000,
             },
-            operators: BTreeSet::from([account(2)]),
-            observers: BTreeSet::from([account(3)]),
+            operators: BTreeMap::from([member(2)]),
+            observers: BTreeMap::from([member(3)]),
             valid_from_unix_ms: now - 5_000,
             valid_until_unix_ms: now + 600_000,
             max_observation_age_ms: 300_000,
@@ -434,6 +440,10 @@ impl Fixture {
     }
 }
 fn request() -> Request {
+    request_with_nonce("native-provider-attempt")
+}
+/// The fixture request under another provider request nonce, hence another validation context.
+fn request_with_nonce(request_nonce: &str) -> Request {
     let now = now_ms();
     Request {
         serving_attempt_id: [0x61; 32],
@@ -442,7 +452,7 @@ fn request() -> Request {
             [0x42; 32],
             sorafs_manifest::canonical_manifest_root_cid([0x43; 32]),
             "sorafs.sf1@1.0.0".into(),
-            "native-provider-attempt",
+            request_nonce,
             Some(b"Q2Fub25pY2FsVG9rZW4="),
             StreamTokenRequestRouteV1::car_range(64, 1_023).unwrap(),
         )
@@ -818,10 +828,95 @@ fn native_gateway_provider_executes_real_admission_ack_serving_and_release_under
     })();
     let applied = driver.finish();
     result.expect("native proof-backed provider completes without renewing the enclosing deadline");
-    assert!(
-        applied >= 18,
+    assert_eq!(
+        applied, 17,
         "every authority came from exact signed native execution"
     );
+}
+
+#[test]
+fn native_foreground_needs_seven_signed_waits_and_keeps_replay_and_cleanup_separate() {
+    let fixture = Fixture::new();
+    let (_dir, config) = credentials();
+    let queue = queue();
+    let runtime = Arc::new(fixture.runtime(&config, queue.clone()));
+    let driver = NativeDriver::start(fixture, queue);
+    let capture = StreamTokenAdmissionCaptureV1::try_new(
+        runtime.handle().to_owned(),
+        runtime.qualification,
+        4,
+        Duration::from_secs(60),
+        runtime.clone(),
+        runtime.clone(),
+    )
+    .unwrap();
+    let original = request();
+    let deadline = capture.begin_operation().unwrap();
+    let before = driver.committed.lock().unwrap().len();
+    let record = capture.admit(&original, deadline).unwrap();
+    assert_eq!(record.outcome.status, Status::Accepted);
+    {
+        let committed = driver.committed.lock().unwrap();
+        let phases: Vec<_> = committed[before..]
+            .iter()
+            .map(|tx| {
+                let Executable::Instructions(instructions) = tx.instructions() else {
+                    panic!("unexpected native payload");
+                };
+                assert_eq!(instructions.len(), 1);
+                let instruction = instructions[0].as_any();
+                if instruction.is::<AppendSorafsStreamTokenReputationJournalEntry>() {
+                    return "append";
+                }
+                let gateway = instruction
+                    .downcast_ref::<MutateSorafsStreamTokenGateway>()
+                    .unwrap();
+                match &gateway.request.action {
+                    Action::Admit(_) => "admit",
+                    Action::Acknowledge(row) if row == &record => "acknowledge",
+                    Action::Check(check) => match &check.subject {
+                        Subject::Pending { .. } => "pending",
+                        Subject::Admission { .. } => "admission",
+                        Subject::Serving { result, .. } if result.record == record => "serving",
+                        _ => panic!("unexpected native observation"),
+                    },
+                    _ => panic!("unexpected native mutation"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                "admit",
+                "admission",
+                "pending",
+                "append",
+                "admission",
+                "acknowledge",
+                "serving"
+            ]
+        );
+    }
+    let another = request_with_nonce("different-physical-request");
+    assert!(
+        runtime
+            .acknowledge_for_serving(&another, &record, deadline)
+            .is_err()
+    );
+    assert_eq!(driver.committed.lock().unwrap().len(), before + 7);
+    assert_eq!(
+        runtime.acknowledge(&record, deadline).unwrap(),
+        Ack::ExactReplay
+    );
+    assert_eq!(driver.committed.lock().unwrap().len(), before + 9);
+    assert_eq!(capture.release_lease(&record).unwrap(), Ack::Acknowledged);
+    assert_eq!(driver.committed.lock().unwrap().len(), before + 11);
+    assert!(
+        runtime
+            .confirm_serving(&original, &record, deadline)
+            .is_err()
+    );
+    driver.finish();
 }
 
 #[test]
@@ -901,7 +996,7 @@ impl StreamTokenGatewayAdmissionProviderV1 for ForbiddenInjectedProvider {
     fn pending(&self, _: u32, _: Instant) -> Result<Readback, Error> {
         panic!("startup must not reconcile an injected provider")
     }
-    fn pending_for_background(
+    fn pending_for_reconciliation(
         &self,
         _: u32,
         _: Instant,
@@ -1071,6 +1166,55 @@ fn native_gateway_delivery_commits_expiry_before_returning_without_an_append() {
 }
 
 #[test]
+fn native_gateway_roles_must_be_single_key_ed25519_accounts_bound_by_their_credentials() {
+    let fixture = Fixture::new();
+    let (_dir, config) = credentials();
+    let queue = queue();
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key(2).public_key().clone(), 1)
+                    .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    let secp256k1 = AccountId::new(
+        KeyPair::try_from_seed(vec![2; 32], Algorithm::Secp256k1)
+            .unwrap()
+            .public_key()
+            .clone(),
+    );
+    let mut cases = Vec::new();
+    for role in 0..3 {
+        for account in [multisig.clone(), secp256k1.clone()] {
+            let mut changed = config.clone();
+            match role {
+                0 => changed.operator = account,
+                1 => changed.observer = account,
+                _ => changed.reputation_recorder = account,
+            }
+            cases.push(changed);
+        }
+    }
+    let mut swapped = config.clone();
+    std::mem::swap(&mut swapped.operator, &mut swapped.observer);
+    cases.push(swapped);
+    for changed in cases {
+        assert!(matches!(
+            NativeTransactions::new(
+                fixture.chain.state().clone(),
+                queue.clone(),
+                &changed,
+                fixture.policy.qualification
+            ),
+            Err(Error::BindingMismatch)
+        ));
+    }
+    assert_eq!(queue.queued_len(), 0);
+}
+#[test]
 fn native_gateway_recorder_custody_rejects_missing_unsafe_and_substituted_credentials() {
     let fixture = Fixture::new();
     let (_dir, config) = credentials();
@@ -1172,7 +1316,35 @@ fn native_gateway_delivery_rejects_substitution_permission_drift_and_original_de
     let driver = NativeDriver::start(fixture, queue.clone());
     let deadline = Instant::now() + Duration::from_secs(60);
     let request = request();
-    let admitted = runtime.admit(&request, deadline).unwrap();
+    let (admitted, proof) = runtime.admit_for_delivery(&request, deadline).unwrap();
+    let proof = proof.expect("native foreground retains its signed Admission");
+    let mut other = request.clone();
+    other.quota.as_mut().unwrap().max_streams += 1;
+    // These quota terms do not appear in the public record. The complete signed request
+    // and original deadline must both match at the recorder boundary.
+    assert_eq!(
+        runtime.deliver_from_admission(&other, &admitted.record, deadline, *proof),
+        Err(Error::SubstitutedOutcome)
+    );
+    let proof = runtime
+        .checked(Selector::Admission(request.clone()), deadline)
+        .unwrap();
+    assert_eq!(
+        runtime.deliver_from_admission(
+            &request,
+            &admitted.record,
+            deadline.checked_sub(Duration::from_secs(1)).unwrap(),
+            proof
+        ),
+        Err(Error::SubstitutedOutcome)
+    );
+    let proof = runtime
+        .checked(Selector::Admission(request.clone()), deadline)
+        .unwrap();
+    assert_eq!(
+        runtime.pending(1, deadline).unwrap().records,
+        [admitted.record]
+    );
     let queued_before = queue.queued_len();
     let mut substituted = admitted.record;
     substituted.serving_attempt_id[0] ^= 1;
@@ -1204,6 +1376,17 @@ fn native_gateway_delivery_rejects_substitution_permission_drift_and_original_de
         .transactions
         .submit_and_wait(&signed, deadline)
         .unwrap();
+    let before = driver.committed.lock().unwrap().len();
+    assert_eq!(
+        runtime.deliver_from_admission(&request, &admitted.record, deadline, proof),
+        Err(Error::Unavailable),
+        "the original Admission must be reverified after the poll and recorder revocation"
+    );
+    assert_eq!(
+        driver.committed.lock().unwrap().len(),
+        before,
+        "a rejected handoff cannot publish an Append or replacement Check"
+    );
     assert!(
         runtime.deliver(&admitted.record, deadline).is_err(),
         "current recorder permission is checked after actual finalized revocation"
@@ -1221,6 +1404,9 @@ fn native_gateway_consume_refusal_retries_original_check_before_one_capture_sign
     use iroha_core::execution_attempt::ExecutionAttemptError;
     use std::cell::Cell;
 
+    // The pool also accounts for retired fixture and admission snapshots.
+    // Keep them alive across both samples so only this Check can release bytes.
+    let retirement = crossbeam_epoch::pin();
     let fixture = Fixture::new();
     let state = fixture.chain.state().clone();
     let (_dir, config) = credentials();
@@ -1323,6 +1509,7 @@ fn native_gateway_consume_refusal_retries_original_check_before_one_capture_sign
         pool.reserved_bytes() < retained,
         "consumed Check releases its last original binding owner"
     );
+    drop(retirement);
     submits.set(submits.get() + 1);
     runtime
         .transactions
@@ -1344,7 +1531,11 @@ fn native_background_idle_does_not_sign_and_revocation_is_not_idle() {
     let owners = Arc::strong_count(fixture.chain.state());
     for _ in 0..2 {
         assert!(matches!(
-            runtime.pending_for_background(4, Instant::now() + Duration::from_secs(60), &|| None),
+            runtime.pending_for_reconciliation(
+                4,
+                Instant::now() + Duration::from_secs(60),
+                &|| None
+            ),
             Ok(StreamTokenGatewayReconciliationReadV1::Idle)
         ));
     }
@@ -1354,12 +1545,12 @@ fn native_background_idle_does_not_sign_and_revocation_is_not_idle() {
     assert_eq!(Arc::strong_count(fixture.chain.state()), owners);
     assert!(
         runtime
-            .pending_for_background(0, Instant::now() + Duration::from_secs(60), &|| None)
+            .pending_for_reconciliation(0, Instant::now() + Duration::from_secs(60), &|| None)
             .is_err()
     );
     assert!(
         runtime
-            .pending_for_background(4, Instant::now(), &|| None)
+            .pending_for_reconciliation(4, Instant::now(), &|| None)
             .is_err()
     );
 
@@ -1376,7 +1567,7 @@ fn native_background_idle_does_not_sign_and_revocation_is_not_idle() {
     assert_eq!(fixture.chain.commit_at(now, vec![signed]), [true]);
     assert!(
         runtime
-            .pending_for_background(4, Instant::now() + Duration::from_secs(60), &|| None)
+            .pending_for_reconciliation(4, Instant::now() + Duration::from_secs(60), &|| None)
             .is_err(),
         "a genuinely revoked observer must fail fresh preparation despite an empty outbox"
     );
@@ -1395,7 +1586,13 @@ fn native_background_skips_only_the_exact_live_foreground_pending_commitment() {
     let driver = NativeDriver::start(fixture, queue);
     let deadline = Instant::now() + Duration::from_secs(60);
     let original = request();
+    let before_admission = runtime.transactions.sign_calls.load(Ordering::Relaxed);
     let record = runtime.admit(&original, deadline).unwrap().record;
+    assert_eq!(
+        runtime.transactions.sign_calls.load(Ordering::Relaxed),
+        before_admission + 2,
+        "an empty expiry index requires only Admit and its signed Admission Check"
+    );
     let sequence = record.outcome.binding.gateway_sequence;
     let singleton = Readback {
         acknowledged_through_sequence: sequence.checked_sub(1).unwrap(),
@@ -1408,13 +1605,13 @@ fn native_background_skips_only_the_exact_live_foreground_pending_commitment() {
     let signs = || runtime.transactions.sign_calls.load(Ordering::Relaxed);
     let before = signs();
     assert!(matches!(
-        runtime.pending_for_background(1, deadline, &|| Some(digest)),
+        runtime.pending_for_reconciliation(1, deadline, &|| Some(digest)),
         Ok(StreamTokenGatewayReconciliationReadV1::ForegroundInProgress)
     ));
     assert_eq!(signs(), before);
     assert!(
         runtime
-            .pending_for_background(1, Instant::now(), &|| panic!("expired preparation"))
+            .pending_for_reconciliation(1, Instant::now(), &|| panic!("expired preparation"))
             .is_err()
     );
     assert_eq!(signs(), before);
@@ -1422,7 +1619,7 @@ fn native_background_skips_only_the_exact_live_foreground_pending_commitment() {
     assert_eq!(runtime.pending(1, deadline).unwrap(), singleton);
     assert_eq!(signs(), before + 1, "ordinary reconciliation still signs");
     let checked = runtime
-        .pending_for_background(2, deadline, &|| Some(digest))
+        .pending_for_reconciliation(2, deadline, &|| Some(digest))
         .unwrap();
     assert!(
         matches!(checked, StreamTokenGatewayReconciliationReadV1::Checked(page) if page == singleton)
@@ -1430,7 +1627,7 @@ fn native_background_skips_only_the_exact_live_foreground_pending_commitment() {
     assert_eq!(signs(), before + 2, "a different page bound still signs");
     let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256);
     let checked = norito::core::with_decode_limits_scope(limits, || {
-        runtime.pending_for_background(1, deadline, &|| panic!("metered readers must sign"))
+        runtime.pending_for_reconciliation(1, deadline, &|| panic!("metered readers must sign"))
     })
     .unwrap();
     assert!(
@@ -1438,12 +1635,14 @@ fn native_background_skips_only_the_exact_live_foreground_pending_commitment() {
     );
     assert_eq!(signs(), before + 3);
 
-    let mut second = request();
+    // A later serving attempt answers a new provider request. Reusing the original context
+    // with another attempt is a replay-identity conflict that Core rejects.
+    let mut second = request_with_nonce("native-provider-second-attempt");
     second.serving_attempt_id[0] ^= 1;
     let later = runtime.admit(&second, deadline).unwrap().record;
     let before = signs();
     let checked = runtime
-        .pending_for_background(1, deadline, &|| Some(digest))
+        .pending_for_reconciliation(1, deadline, &|| Some(digest))
         .unwrap();
     assert!(
         matches!(checked, StreamTokenGatewayReconciliationReadV1::Checked(page)
@@ -1461,7 +1660,7 @@ fn native_background_recovers_external_pending_and_keeps_startup_checks_signed()
     let queue = queue();
     let runtime = Arc::new(fixture.runtime(&config, queue.clone()));
     assert!(matches!(
-        runtime.pending_for_background(4, Instant::now() + Duration::from_secs(60), &|| None),
+        runtime.pending_for_reconciliation(4, Instant::now() + Duration::from_secs(60), &|| None),
         Ok(StreamTokenGatewayReconciliationReadV1::Idle)
     ));
     assert_eq!(runtime.transactions.sign_calls.load(Ordering::Relaxed), 0);

@@ -125,9 +125,9 @@ fn intact_finalized_inventory_commits_after_all_cached_outputs_are_taken() {
                 );
                 original
                     .state
-                    .verify_sumeragi_execution_witness(
+                    .verify_captured_execution_witness(
                         original.block.as_ref(),
-                        original.witness.wire(),
+                        original.witness.captured(),
                     )
                     .unwrap();
                 assert_eq!(
@@ -272,9 +272,9 @@ fn late_source_mutation_is_refused_and_original_native_publication_survives_extr
                         .unwrap();
                     original
                         .state
-                        .verify_sumeragi_execution_witness(
+                        .verify_captured_execution_witness(
                             original.block.as_ref(),
-                            original.witness.wire(),
+                            original.witness.captured(),
                         )
                         .unwrap();
                 },

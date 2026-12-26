@@ -75,6 +75,26 @@ impl From<WriteDecodeError> for LanePayloadError {
     }
 }
 
+/// Borrow only the original carrier identity and raw lane field. These grant no
+/// authority. Full write/casting materialization belongs to the later payload read.
+pub(crate) fn lane_context_fields(
+    bytes: &[u8],
+) -> Result<(u64, HashOf<BlockHeader>, &[u8]), norito::Error> {
+    let frame = norito::canonical_frame_payload::<crate::state::NativeExecutionProjectionV1>(
+        bytes,
+        norito::core::default_encode_flags(),
+    )?;
+    let [height, hash, lanes, _, _, _] = select::fields(frame)?;
+    let height = u64::from_le_bytes(
+        height
+            .try_into()
+            .map_err(|_| norito::Error::LengthMismatch)?,
+    );
+    let hash = Hash::from_marked_bytes(hash.try_into().map_err(|_| norito::Error::LengthMismatch)?)
+        .ok_or(norito::Error::LengthMismatch)?;
+    Ok((height, HashOf::from_untyped_unchecked(hash), lanes))
+}
+
 /// One immutable original source and carrier selection retained through authentication refusal.
 pub struct LanePayloadRead {
     bytes: ChargedBuffer<u8>,
@@ -118,6 +138,24 @@ impl LanePayloadRead {
             height: verified.block().header().height().get(),
             carrier: verified.block().hash(),
             ordinary_root: verified.ordinary_writes_root(),
+        }
+    }
+
+    /// Select only a source sealed by the original Taira history walk. The same
+    /// ordinary-root and payload checks apply before retaining any configuration.
+    pub(crate) fn from_taira(
+        bytes: ChargedBuffer<u8>,
+        budget: AllocationBudget,
+        verified: &crate::sumeragi::runtime_availability::history::TairaLaneSource,
+    ) -> Self {
+        let (network, height, carrier, ordinary_root) = verified.inputs();
+        Self {
+            bytes,
+            budget,
+            network,
+            height,
+            carrier,
+            ordinary_root,
         }
     }
 

@@ -543,14 +543,15 @@ fn bound_contract_validation_and_elections_invocation_diagnostic() {
     }
     let mut block = state.block(default_header(2));
     let transaction = block.transaction();
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+    let mut program = ivm::ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 1_000,
+        max_cycles: 0,
         abi_version: 1,
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    }
+    .encode();
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let mut vm = ivm::IVM::new(GAS_LIMIT);
     vm.load_program_for_profile(
         &program,

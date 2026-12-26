@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import iroha_torii_client as torii_client
@@ -188,6 +189,7 @@ def test_current_submission_contract_is_exported(name: str) -> None:
         (406, False),
         (413, False),
         (415, False),
+        (422, True),  # Only the Nexus fee rejection header disambiguates a 422.
         (200, True),
         (401, True),
         (409, True),
@@ -432,12 +434,18 @@ def test_explicit_auth_and_session_defaults_are_preserved_with_tuple_timeout() -
     "status_code, reject_code",
     [
         (400, "transaction_rejected"),
+        (400, "PRTRY:SCCP_EVIDENCE_REJECTED"),
+        (400, "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION"),
+        (400, "PRTRY:PROVED_EXECUTION_UNAVAILABLE"),
+        (400, "PRTRY:RUNTIME_REJECTED"),
         (400, None),
+        (403, "PRTRY:UNREGISTERED_AUTHORITY"),
         (403, "PRTRY:QUEUE_GOVERNANCE_REJECTED"),
         (403, None),
         (406, None),
         (413, None),
         (415, None),
+        (422, "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"),
     ],
 )
 def test_exact_documented_rejections_fail_once(
@@ -517,6 +525,10 @@ def test_unknown_outcome_statuses_are_ambiguous_and_never_redispatched(
     [
         (400, "PRTRY:QUEUE_FULL"),
         (403, "PRTRY:TX_SIGNATURE_INVALID"),
+        (403, "PRTRY:NEXUS_FEE_ADMISSION_REJECTED"),
+        (403, "PRTRY:CONFIDENTIAL_POLICY_REJECTED"),
+        (422, "PRTRY:UNREGISTERED_AUTHORITY"),
+        (422, None),
         (406, "transaction_rejected"),
         (413, "invalid_transaction_payload"),
         (415, "PRTRY:QUEUE_GOVERNANCE_REJECTED"),
@@ -525,12 +537,12 @@ def test_unknown_outcome_statuses_are_ambiguous_and_never_redispatched(
 )
 def test_contradictory_or_noncanonical_rejection_evidence_is_ambiguous(
     status_code: int,
-    reject_code: str,
+    reject_code: str | None,
 ) -> None:
     response = Response(
         status_code,
         body=b"contradictory rejection",
-        headers={"x-iroha-reject-code": reject_code},
+        headers={} if reject_code is None else {"x-iroha-reject-code": reject_code},
     )
     session, transport = stock_submission(response)
 
@@ -633,6 +645,53 @@ def test_timeout_that_wins_pending_state_prevents_late_dispatch(
         wait_for_dispatch_slot_release()
 
     assert send_calls == []
+
+
+@pytest.mark.parametrize("stage", ["dispatch", "body", "handoff"])
+def test_exact_deadline_distinguishes_unsent_from_unresolved(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    start, timeout = 10.0, 0.125
+    caller = threading.current_thread()
+    boundary = threading.Event()
+    caller_clock = iter((start, start, start + timeout))
+
+    class Receipt(Response):
+        def iter_content(self, **_: Any):
+            boundary.set()
+            yield self.body
+
+    def monotonic() -> float:
+        in_worker = threading.current_thread() is not caller
+        if not in_worker:
+            # Compute a positive queue wait even if the receipt is ready before
+            # the caller gets scheduled. Only the handoff reaches the cutoff.
+            return next(caller_clock) if stage == "handoff" else start
+        if stage == "dispatch":
+            boundary.set()
+            return start + timeout
+        if boundary.is_set() and stage == "body":
+            return start + timeout
+        return start
+
+    monkeypatch.setattr(transaction_submission, "time", SimpleNamespace(monotonic=monotonic))
+    response = Receipt()
+    session, transport = stock_submission(response)
+    callbacks = NativeCallbacks()
+    expected = (
+        transaction_submission.TransactionSubmissionNotDispatchedError
+        if stage == "dispatch"
+        else transaction_submission.AmbiguousTransactionSubmissionError
+    )
+    with pytest.raises(expected) as caught:
+        submit(session, callbacks, timeout=timeout)
+    wait_for_dispatch_slot_release()
+    assert boundary.is_set()
+    assert caught.value.hash_hex == HASH_HEX
+    assert len(transport.calls) == (0 if stage == "dispatch" else 1)
+    assert callbacks.verify_calls == []
+    if stage != "dispatch":
+        assert response.closed
 
 
 def test_wall_clock_timeout_covers_slow_trickled_body() -> None:
@@ -890,6 +949,30 @@ def test_invalid_202_receipt_bodies_are_ambiguous(
     assert caught.value.status_code == 202
     assert caught.value.cause_kind == "RuntimeError"
     assert callbacks.verify_calls == []
+    assert len(transport.calls) == 1
+    assert response.closed
+
+
+@pytest.mark.parametrize(
+    "declared", ["0", "999", "invalid", "duplicate", str(len(RECEIPT_BYTES))]
+)
+def test_202_receipt_length_binds_the_complete_body(declared: str) -> None:
+    response = Response(
+        headers={"Content-Length": declared},
+        duplicates={"Content-Length"} if declared == "duplicate" else set(),
+        chunks=[RECEIPT_BYTES[:2], RECEIPT_BYTES[2:]],
+    )
+    session, transport = stock_submission(response)
+    callbacks = NativeCallbacks()
+    if declared == str(len(RECEIPT_BYTES)):
+        assert submit(session, callbacks) == callbacks.verified_receipt
+        assert callbacks.verify_calls == [(RECEIPT_BYTES, HASH_HEX, RECEIPT_SIGNER)]
+    else:
+        with pytest.raises(transaction_submission.AmbiguousTransactionSubmissionError) as caught:
+            submit(session, callbacks)
+        assert caught.value.hash_hex == HASH_HEX
+        assert caught.value.status_code == 202
+        assert callbacks.verify_calls == []
     assert len(transport.calls) == 1
     assert response.closed
 

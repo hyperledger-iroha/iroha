@@ -8,7 +8,7 @@ mod anonymous_ballots;
 mod payload_leases;
 mod pending_order;
 mod sumeragi_wake;
-use pending_order::{PendingOrderEntry, PendingOrderIndex};
+use pending_order::{GossipList, PendingOrderEntry, PendingOrderIndex};
 pub(crate) use sumeragi_wake::SumeragiQueueRegistration;
 use sumeragi_wake::SumeragiQueueReservation;
 use sumeragi_wake::SumeragiQueueWake;
@@ -23,7 +23,7 @@ use resident_owner::{QueueResidentLedger, ResidentCounters, ResidentPartition};
 mod router;
 use crate::state::LaneLifecycleError;
 #[cfg(feature = "telemetry")]
-use crate::telemetry::{DataspaceTeuGaugeUpdate, LaneTeuGaugeUpdate};
+use crate::telemetry::{DataspaceTeuGaugeUpdate, LaneHeadroomCache, LaneTeuGaugeUpdate};
 use crate::{
     EventsSender,
     compliance::{LaneComplianceContext, LaneComplianceEngine, LaneComplianceEvaluation},
@@ -46,6 +46,7 @@ use crate::{
     publication_lock::PublicationMutex,
     state::{State, StateReadOnly, WorldReadOnly},
     status,
+    sumeragi::lanes::routing::IngressFeeReads,
     telemetry::StateTelemetry,
     tx::{
         CheckedTransaction, allows_unregistered_authority_with_selection,
@@ -53,7 +54,6 @@ use crate::{
     },
 };
 use core::time::Duration;
-use crossbeam_queue::ArrayQueue;
 use dashmap::{DashMap, mapref::entry::Entry};
 use eyre::Result;
 #[cfg(test)]
@@ -106,6 +106,12 @@ use mv::storage::StorageReadOnly;
 use norito::core as ncore;
 use parking_lot::RwLock;
 pub(crate) use payload_leases::{PendingPayloadLease, PendingPayloadSelection};
+#[cfg(test)]
+pub(crate) use router::account_pattern_refusal;
+pub(crate) use router::{
+    AccountLiteral, matchers_match_with_world, native_execution_target,
+    native_instruction_execution_target, private_genesis_instruction_target,
+};
 pub use router::{
     ConfigLaneRouter, LaneRouter, NativeAmxRoutingPlan, RouteLeg, RouteLegRole, RoutingDecision,
     RoutingPlan, RoutingResolveError, TransactionRoutingView, evaluate_policy_plan_with_catalog,
@@ -115,14 +121,10 @@ pub use router::{
     evaluate_policy_with_catalog_and_world, evaluate_policy_with_catalog_and_world_at,
     resolve_query_routing_decision, resolve_routing_decision,
 };
-pub(crate) use router::{
-    matchers_match_with_world, native_execution_target, native_instruction_execution_target,
-    private_genesis_instruction_target,
-};
 #[cfg(test)]
 use std::sync::mpsc;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     num::{NonZeroU64, NonZeroUsize},
     str::FromStr,
@@ -133,7 +135,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
-    sync::watch,
+    sync::{Notify, watch},
     time::{MissedTickBehavior, interval},
 };
 pub(crate) mod policy_route;
@@ -326,6 +328,7 @@ fn resolve_routing_plan_for_queue_admission(
     policy_route::resolve_plan_for_admission(plan, nexus, committed_height)
 }
 
+#[cfg(test)]
 fn state_height_for_routing(state: &State) -> u64 {
     u64::try_from(state.committed_height()).unwrap_or(u64::MAX)
 }
@@ -371,19 +374,41 @@ pub struct QueueLimits {
     per_lane: BTreeMap<LaneId, LaneSchedulingLimits>,
 }
 impl QueueLimits {
+    fn fallback_from_nexus(nexus: &Nexus) -> LaneSchedulingLimits {
+        LaneSchedulingLimits::new(
+            u64::from(nexus.fusion.exit_teu),
+            u64::from(nexus.da.rotation.window_slots.get()),
+        )
+    }
     /// Build limits using values from the runtime Nexus configuration.
     #[must_use]
     pub fn from_nexus(nexus: &Nexus) -> Self {
-        let fallback = LaneSchedulingLimits::new(
-            u64::from(nexus.fusion.exit_teu),
-            u64::from(nexus.da.rotation.window_slots.get()),
-        );
+        let fallback = Self::fallback_from_nexus(nexus);
         let mut per_lane = BTreeMap::new();
         for lane in nexus.lane_catalog.lanes() {
             let limits = Self::lane_limits_from_policy(lane, fallback);
             per_lane.insert(lane.id, limits);
         }
         Self { fallback, per_lane }
+    }
+    /// Compare the complete projection without rebuilding its map for each admission.
+    fn matches_policy(
+        &self,
+        fallback: LaneSchedulingLimits,
+        lanes: &[iroha_data_model::nexus::LaneConfig],
+    ) -> bool {
+        // LaneCatalog guarantees unique IDs sorted in the same order as the map.
+        // Compare in one pass, using exact membership if iteration order differs.
+        self.fallback == fallback
+            && self.per_lane.len() == lanes.len()
+            && self.per_lane.iter().zip(lanes).all(|((id, stored), lane)| {
+                let expected = Self::lane_limits_from_policy(lane, fallback);
+                if *id == lane.id {
+                    *stored == expected
+                } else {
+                    self.per_lane.get(&lane.id) == Some(&expected)
+                }
+            })
     }
     /// Derive lane-specific limits from typed overrides or fall back to the global defaults.
     pub(crate) fn lane_limits_from_policy(
@@ -421,6 +446,14 @@ static GOV_APPROVERS_METADATA_KEY: LazyLock<Name> = LazyLock::new(|| {
 static CONTRACT_ADDRESS_METADATA_KEY: LazyLock<Name> =
     LazyLock::new(|| Name::from_str("contract_address").expect("static contract metadata key"));
 
+/// Position within a lane builder's finite pass over the admission FIFO.
+/// The first window freezes its upper bound so new arrivals cannot extend this pass.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PendingLaneCursor {
+    from: u64,
+    through: Option<u64>,
+}
+
 /// Queue for admitted transactions.
 ///
 /// Producers publish under one mutation lock. Native lane and global payload builders sample
@@ -451,12 +484,10 @@ pub struct Queue {
     /// of the ballot partition (`specs/parliament_private_ballot_design.md` §3.6). Claimed
     /// after a ballot verified and released when its carrier leaves the queue.
     pending_ballots: parking_lot::Mutex<anonymous_ballots::PendingBallotIndexV1>,
-    /// Ballot proofs being verified now, bounded by the partition's verifier concurrency.
-    ballot_verifications: AtomicUsize,
+    /// Bounded in-flight and completed ballot proofs, rate and retry preference.
+    ballot_verifiers: anonymous_ballots::BallotVerifiers,
     /// Node-local bounds of the ballot partition (`[queue.anonymous_ballots]`).
     ballot_bounds: iroha_config::parameters::actual::QueueAnonymousBallots,
-    /// The verification-rate bucket of the ballot partition, filled at its first use.
-    ballot_verification_rate: parking_lot::Mutex<Option<anonymous_ballots::VerificationRateV1>>,
     /// Node-wide SCCP forgery repeat cache (pairings in flight and refused signatures) and
     /// pairing bucket, shared by every ingress handle.
     forgery_ingress: parking_lot::Mutex<Option<forgery_ingress::ForgeryIngressState>>,
@@ -518,14 +549,15 @@ pub struct Queue {
     expired_cull_batch: NonZeroUsize,
     /// Last time (unix ms) we swept expired transactions.
     last_expired_cull_ms: AtomicU64,
-    /// Queue to gossip transactions
-    tx_gossip: ArrayQueue<EntrypointHash>,
     /// Broadcast queue load so producers can observe backpressure.
     backpressure_tx: watch::Sender<BackpressureState>,
     /// Age budget in milliseconds used to mark queue pressure as latency-saturated.
     pressure_age_budget_ms: AtomicU64,
     /// Optional wake handle for the Sumeragi worker when new transactions are enqueued.
     sumeragi_wake: parking_lot::Mutex<Option<SumeragiQueueWake>>,
+    /// Wakes the transaction gossiper when admissions join the fresh gossip list. One stored
+    /// permit coalesces every admission published while the gossiper is busy.
+    fresh_gossip_wake: Arc<Notify>,
     sumeragi_start_ticket: AtomicU64,
     /// Observe the actual native worker's completed EMPTY answer, never a timer or hint.
     #[cfg(test)]
@@ -571,12 +603,77 @@ impl fmt::Debug for Queue {
             .finish_non_exhaustive()
     }
 }
-/// Candidates the bounded selector checks per hold of the queue mutation fence.
-///
-/// Each candidate is still checked, and its shell shared, under the fence; between chunks
-/// admission and removal may run, so one selection window never stalls them for its whole
-/// scan.
-const SELECTION_FENCE_CHUNK: usize = 256;
+/// Maximum candidates the bounded selector checks per hold of the Queue mutation
+/// fence. Every consulted candidate is checked and shared under the fence. Routing
+/// and decisions about consuming another chunk run after its release.
+pub(crate) const SELECTION_FENCE_CHUNK: usize = 256;
+
+/// Only this exact external signed shape is independent of ballots, SCCP quotas,
+/// forgery evidence and whole-window keepalive selection. This is a property of
+/// the immutable admission, never a prediction from its current eligibility.
+fn plain_transfer(entrypoint: &TransactionEntrypoint) -> bool {
+    use iroha_data_model::{asset::instructions::TransferAsset, isi::TransferBox};
+
+    let TransactionEntrypoint::External(signed) = entrypoint else {
+        return false;
+    };
+    let Executable::Instructions(instructions) = signed.instructions() else {
+        return false;
+    };
+    let [only] = instructions.as_ref() else {
+        return false;
+    };
+    let value = only.as_any();
+    value.is::<TransferAsset>()
+        || matches!(
+            value.downcast_ref::<TransferBox>(),
+            Some(TransferBox::Asset(_))
+        )
+}
+
+/// A bounded immutable list of original admission identities. Only an entirely
+/// ordinary transfer window may have an unresolved tail. No Queue lock or shard
+/// guard is lent to the proposer.
+pub(crate) struct PendingInputWindow<'q, 'state> {
+    queue: &'q Queue,
+    view: &'q StateView<'state>,
+    ready: VecDeque<QueuedTransaction>,
+    remaining: std::vec::IntoIter<(u64, EntrypointHash)>,
+    sccp_budget: SccpExemptBlockBudgetV1,
+    ballots: anonymous_ballots::BallotOfferV1,
+    candidates: usize,
+}
+
+/// The Queue became unavailable between chunks. Discard the entire selection.
+#[derive(Debug)]
+pub(crate) struct SelectionWithdrawn;
+
+impl PendingInputWindow<'_, '_> {
+    /// Every possible keeper must already be materialized before global routing.
+    pub(crate) fn keepalive_candidates(&self) -> impl Iterator<Item = &QueuedTransaction> {
+        self.ready.iter()
+    }
+
+    /// Number of eligible handles actually materialized, including unused lookahead.
+    pub(crate) fn candidates(&self) -> usize {
+        self.candidates
+    }
+
+    /// Continue the same FIFO snapshot on a skip, never a newly acquired window.
+    pub(crate) fn next_candidate(
+        &mut self,
+    ) -> Result<Option<QueuedTransaction>, SelectionWithdrawn> {
+        while self.ready.is_empty() && self.remaining.len() != 0 {
+            let queue = self.queue;
+            let guard = queue.resume_selection().ok_or(SelectionWithdrawn)?;
+            queue
+                .collect_pending_inputs(guard, self, SELECTION_FENCE_CHUNK)
+                .ok_or(SelectionWithdrawn)?;
+        }
+        Ok(self.ready.pop_front())
+    }
+}
+
 const QUEUE_PRESSURE_MIN_AGE_BUDGET_MS: u64 = 2_000;
 const QUEUE_PRESSURE_MAX_AGE_BUDGET_MS: u64 = 5_000;
 /// Fixed queue/index overhead charged to every retained transaction.
@@ -697,6 +794,8 @@ impl Default for BackpressureState {
 /// the exact canonical entrypoint frame the queue already holds.
 #[derive(Clone, Debug)]
 pub struct GossipBatchEntry {
+    /// Local admission identity. A later admission of the same hash is different.
+    pub(crate) incarnation: u64,
     /// Canonical entrypoint identity of the queued transaction.
     pub hash: EntrypointHash,
     /// Lane/dataspace routing decision resolved for this gossip sample.
@@ -1082,11 +1181,9 @@ impl FeeAdmissionReservationStore {
 
 struct QueueAdmissionNotification {
     hash: EntrypointHash,
-    _entrypoint_hash: HashOf<TransactionEntrypoint>,
+    incarnation: u64,
     lane_id: LaneId,
     dataspace_id: DataSpaceId,
-    _enqueue_timestamp_ms: u64,
-    _routing_plan: RoutingPlan,
     signed_transaction_hash: Option<HashOf<iroha_data_model::transaction::SignedTransaction>>,
 }
 
@@ -1095,6 +1192,12 @@ enum GossipEntryState {
     Pending,
     Committed,
     Other,
+}
+/// Batch-local encoder state. All gauges, counters and events still publish in removal order.
+#[cfg(feature = "telemetry")]
+struct DequeueTelemetry<'a> {
+    telemetry: &'a StateTelemetry,
+    headroom: LaneHeadroomCache,
 }
 #[cfg(feature = "telemetry")]
 #[derive(Clone, Copy, Debug)]
@@ -1159,6 +1262,11 @@ pub enum Error {
         /// than any proposer of the committed chain can include.
         reason: String,
     },
+    // `Executable::IvmProved`: no IVM execution relation is registered, so executing the
+    // envelope commits `NotPermitted("zk_proof: IvmProved requires the complete native STARK
+    // execution relation")` after its binding checks. Honest proposers never carry it.
+    /// No profile of this release admits proved IVM execution
+    ProvedExecutionUnavailable,
     /// Transaction routing could not be resolved: {reason}
     UnresolvedRoute {
         /// Deterministic route-resolution failure reason.
@@ -1269,6 +1377,53 @@ enum TeuBacklogPublication {
     /// Once after the caller's whole batch, through [`Queue::publish_teu_backlog_with_state`].
     AfterBatch,
 }
+/// Scratch borrowed for one admission against the caller's fenced view.
+/// Privacy retirements are unique per operation. Shared reads live no
+/// longer than the one committed view acquired for the ordered batch.
+struct AdmissionResources<'a> {
+    gossip_frame: Option<&'a crate::gossiper::GossipFrame<'a>>,
+    retired: &'a mut QueuePrivacyRetirements,
+    reads: &'a mut AdmissionReads,
+}
+
+#[derive(Default)]
+struct AdmissionReads {
+    fees: IngressFeeReads,
+    manifest: Option<ManifestEligibility>,
+}
+
+/// Exactly one authority projection per view, replaced on a route change.
+/// The lane set depends only on the committed catalog and next height. The
+/// Queue's manifest registry can change independently of either.
+struct ManifestEligibility {
+    lane: LaneId,
+    dataspace: DataSpaceId,
+    lanes: BTreeSet<LaneId>,
+    verified: std::cell::RefCell<Option<ManifestSnapshot>>,
+}
+
+impl ManifestEligibility {
+    fn contains(&self, lane: &LaneId) -> bool {
+        self.lanes.contains(lane)
+    }
+}
+
+type ManifestSnapshot = (
+    LaneManifestRegistryHandle,
+    Option<Arc<LaneManifestStatus>>,
+    ManifestAuthorityRules,
+);
+
+/// Own the resolved authority independently of the target status. A different
+/// eligible lane can supply the authority even when the target has policy rules.
+#[derive(Clone)]
+struct ManifestAuthorityRules(Option<Arc<GovernanceRules>>);
+
+impl ManifestAuthorityRules {
+    fn as_ref(&self) -> Option<&GovernanceRules> {
+        self.0.as_deref()
+    }
+}
 /// Exact detached owners retained by the operation which owns the outer guards.
 ///
 /// Each operation supplies a fresh slot for its one possible manifest publication
@@ -1300,6 +1455,10 @@ impl PreparedQueueManifestDiagnostics {
     }
 }
 trait QueueAdmissionStateAccess {
+    /// A gossip admission can lend the exact original transport measurement.
+    fn gossip_frame(&self) -> Option<&crate::gossiper::GossipFrame<'_>> {
+        None
+    }
     /// Committed selection shared by every admission classification.
     fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1;
     /// Check the committed payload grammar before any input can enter the queue.
@@ -1308,6 +1467,11 @@ trait QueueAdmissionStateAccess {
     /// Original allocation pool retained by this exact committed observation.
     fn execution_budget(&self) -> iroha_allocation::AllocationBudget;
     fn authority_exists(&mut self, authority: &AccountId) -> bool;
+    /// Check private carrier capacity on the same committed view as ordinary admission.
+    fn check_private_settlement_carrier(
+        &self,
+        transaction: &SignedTransaction,
+    ) -> Result<(), Error>;
     /// Verification gas schedule of the committed ZK validity policy the admission view holds.
     /// It prices the proposal gas of proof-bearing native instructions.
     fn verification_gas(&mut self) -> ConfidentialGas;
@@ -1340,7 +1504,7 @@ trait QueueAdmissionStateAccess {
         &mut self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-    ) -> BTreeSet<LaneId>;
+    ) -> &ManifestEligibility;
     fn recheck_external_nexus_fee_admission(
         &mut self,
         queue: &Queue,
@@ -1360,8 +1524,11 @@ trait QueueAdmissionStateAccess {
     ) -> Result<Vec<iroha_model_base::domain::DomainId>, Error>;
 }
 struct EagerAdmissionStateAccess<'view, 'state> {
+    gossip_frame: Option<&'view crate::gossiper::GossipFrame<'view>>,
     /// The actual committed observation shared by ordinary and native admission.
     view: &'view StateView<'state>,
+    reads: Option<&'view mut AdmissionReads>,
+    local_manifest: Option<ManifestEligibility>,
     next_block_height: u64,
     ledger_time_ms: u64,
     /// Who submits the transaction; only the SCCP forgery ingress reads it.
@@ -1374,7 +1541,10 @@ impl EagerAdmissionStateAccess<'_, '_> {
         ledger_time_ms: u64,
     ) -> EagerAdmissionStateAccess<'view, 'state> {
         EagerAdmissionStateAccess {
+            gossip_frame: None,
             view,
+            reads: None,
+            local_manifest: None,
             next_block_height,
             ledger_time_ms,
             origin: SubmissionOrigin::Remote,
@@ -1397,6 +1567,9 @@ fn exemption_needs_committed_time(
 }
 
 impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
+    fn gossip_frame(&self) -> Option<&crate::gossiper::GossipFrame<'_>> {
+        self.gossip_frame
+    }
     fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1 {
         self.view.world().runtime_selection()
     }
@@ -1425,6 +1598,68 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
     }
     fn authority_exists(&mut self, authority: &AccountId) -> bool {
         self.view.world().accounts().get(authority).is_some()
+    }
+    fn check_private_settlement_carrier(
+        &self,
+        transaction: &SignedTransaction,
+    ) -> Result<(), Error> {
+        use crate::{
+            execution_attempt::ExecutionAttemptError,
+            private_settlement::{carrier::signed_private_settlement_carrier_binding_v1, policy},
+        };
+        use iroha_data_model::{
+            parameter::system::resource_coherence::validate_private_settlement_continuation_context,
+            privacy::{
+                PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1, PrivacyProtocolPolicyKeyV1,
+                PrivacyRuntimeProtocolIdV1,
+            },
+        };
+
+        // Only an exact carrier needs policy or capacity checks. Execution will
+        // derive its own one-shot binding against the candidate block.
+        let reject = |reason| Error::UnsupportedTransactionAdmission { reason };
+        let Some(binding) = signed_private_settlement_carrier_binding_v1(transaction).map_err(
+            |error| match error {
+                ExecutionAttemptError::Deferred(original) => Error::Deferred(original),
+                ExecutionAttemptError::Rejected(
+                    iroha_data_model::ValidationFail::InternalError(reason),
+                ) => Error::AdmissionInvariant { reason },
+                ExecutionAttemptError::Rejected(error) => reject(error.to_string()),
+            },
+        )?
+        else {
+            return Ok(());
+        };
+        let limit = if binding.is_continuation() {
+            // A later Register policy cannot take away an existing lock's cleanup.
+            PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1
+        } else {
+            let world = self.view.world();
+            let parameters = world.parameters();
+            let key = PrivacyProtocolPolicyKeyV1::new(
+                PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            );
+            let policy = policy::read(
+                parameters,
+                world.privacy_protocol_policies().get(&key),
+                state_view_height_for_routing(self.view),
+            )
+            .map_err(|error| match error {
+                ExecutionAttemptError::Deferred(original) => Error::Deferred(original),
+                ExecutionAttemptError::Rejected(reason) => reject(reason),
+            })?;
+            let limits = parameters.transaction();
+            validate_private_settlement_continuation_context(
+                limits.max_tx_bytes(),
+                limits.max_signatures(),
+                &policy.current_limits,
+            )
+            .map_err(|error| reject(error.to_string()))?;
+            policy.current_limits.max_carrier_bytes
+        };
+        binding
+            .check_size(limit)
+            .map_err(|error| reject(error.to_string()))
     }
     fn verification_gas(&mut self) -> ConfidentialGas {
         self.view.zk.gas
@@ -1517,6 +1752,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
             *self.view.network_id(),
             transaction.payload(),
             pause_time,
+            &self.view.gov.citizenship_bond_amount,
         )
         .map_err(|error| Error::NexusFeeAdmissionRejected {
             code: FeeRejectionCode::OperationNotAllowed,
@@ -1582,13 +1818,28 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
         &mut self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-    ) -> BTreeSet<LaneId> {
-        crate::state::nexus_manifest_authority_eligible_lanes_at_height(
-            lane_id,
-            dataspace_id,
-            &self.view.nexus,
-            self.next_block_height,
-        )
+    ) -> &ManifestEligibility {
+        let slot = match self.reads.as_deref_mut() {
+            Some(reads) => &mut reads.manifest,
+            None => &mut self.local_manifest,
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|prior| prior.lane != lane_id || prior.dataspace != dataspace_id)
+        {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| ManifestEligibility {
+            lane: lane_id,
+            dataspace: dataspace_id,
+            lanes: crate::state::nexus_manifest_authority_eligible_lanes_at_height(
+                lane_id,
+                dataspace_id,
+                &self.view.nexus,
+                self.next_block_height,
+            ),
+            verified: Default::default(),
+        })
     }
     fn recheck_external_nexus_fee_admission(
         &mut self,
@@ -1619,6 +1870,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
             self.next_block_height,
             route_dataspace_id,
             sccp_committed_time_ms,
+            self.reads.as_deref_mut().map(|reads| &mut reads.fees),
         )
     }
     fn extract_lane_identity_metadata(
@@ -1647,7 +1899,92 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
         )
     }
 }
+/// Earliest eligible block time for a signed Keepalive on the newly applied
+/// parent. No deadline means that no candidate time currently establishes K5.
+pub(crate) struct KeepaliveRetirement {
+    next_due_ms: Option<u64>,
+}
+
 impl Queue {
+    /// Observe K5 once on the authenticated tip, before releasing its State
+    /// view. An unavailable dependency gives no authority to retire anything.
+    pub(crate) fn keepalive_retirement(
+        &self,
+        view: &StateView<'_>,
+        scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    ) -> Option<KeepaliveRetirement> {
+        use crate::smartcontracts::isi::sccp::{hold, keepalive, parliament_iface};
+        use iroha_data_model::block::consensus::SumeragiRootScope;
+
+        if self
+            .pending_sccp_exempt
+            .lock()
+            .keepalive_holders(None)
+            .next()
+            .is_none()
+        {
+            return None;
+        }
+        let time = hold::committed_time_ms(view).ok()??;
+        let next_height = u64::try_from(view.height()).ok()?.checked_add(1)?;
+        let world = view.world();
+        let governance = if scope == SumeragiRootScope::Global {
+            parliament_iface::next_governance_progress_on_global_root(
+                world,
+                Some(time),
+                next_height,
+            )
+            .ok()?
+        } else {
+            None
+        };
+        let next_due_ms = keepalive::next_progress_at_ms(world, Some(time), next_height)
+            .into_iter()
+            .chain(governance)
+            .min();
+        Some(KeepaliveRetirement { next_due_ms })
+    }
+
+    /// Apply K5 after exact committed inputs have left the queue. Due work
+    /// starts at the inclusive deadline. Use each original signature's
+    /// creation time plus one, independently of the local keeper and clock.
+    pub(crate) fn retire_obsolete_keepalives(&self, tip: KeepaliveRetirement) -> usize {
+        self.with_resident_refunds(
+            || {
+                let mut removed = 0;
+                let mut after = None;
+                loop {
+                    // Release both read guards before removal. Resume strictly
+                    // after that key without copying the pending transaction set.
+                    let obsolete = self
+                        .pending_sccp_exempt
+                        .lock()
+                        .keepalive_holders(after)
+                        .find(|hash| {
+                            let Some(queued) = self.txs.get(hash) else {
+                                return false;
+                            };
+                            Self::sccp_signed_transaction(queued.as_accepted().entrypoint())
+                                .and_then(|signed| signed.payload().creation_time_ms.checked_add(1))
+                                .is_some_and(|candidate| {
+                                    tip.next_due_ms.is_none_or(|due| candidate < due)
+                                })
+                        });
+                    let Some(hash) = obsolete else { break };
+                    after = Some(hash);
+                    removed += usize::from(self.remove_pending_hash_locked(hash, None).is_some());
+                }
+                removed
+            },
+            |removed| {
+                if removed != 0 {
+                    self.publish_backpressure_state(None);
+                }
+                removed
+            },
+        )
+    }
+
     /// Retain a fresh, still-due Keepalive or retire this authority's obsolete pending source.
     /// The normal removal owner releases its pending index, routing and fee reservations.
     /// # Errors
@@ -1660,7 +1997,7 @@ impl Queue {
         wall_ms: u64,
     ) -> Result<bool, crate::smartcontracts::isi::sccp::keepalive::DueWorkUnavailable> {
         use crate::smartcontracts::isi::sccp::keepalive;
-        let _guard = self.push_remove_lock.lock();
+        let guard = self.push_remove_lock.lock();
         let holder = self.pending_sccp_exempt.lock().keepalive_holder(authority);
         let Some(hash) = holder else {
             return Ok(false);
@@ -1692,7 +2029,11 @@ impl Queue {
             ) == Ok(true);
         drop(queued);
         if !retain {
-            self.remove_pending_hash_locked(hash, None);
+            // The last resident shell can wake the original budget waiter
+            // synchronously. Finish all queue mutations before refunding it.
+            let removed = self.remove_pending_hash_locked(hash, None);
+            drop(guard);
+            drop(removed);
         }
         Ok(retain)
     }
@@ -1710,7 +2051,7 @@ impl Queue {
         let height = u64::try_from(view.height())
             .unwrap_or(u64::MAX)
             .saturating_add(1);
-        pending.keepalive_holders().any(|hash| {
+        pending.keepalive_holders(None).any(|hash| {
             let Some(queued) = self.txs.get(&hash) else {
                 return false;
             };
@@ -1765,7 +2106,8 @@ impl Queue {
     fn remove_pending_hash_locked(
         &self,
         hash: EntrypointHash,
-        telemetry: Option<&StateTelemetry>,
+        #[cfg(feature = "telemetry")] telemetry: Option<&mut DequeueTelemetry<'_>>,
+        #[cfg(not(feature = "telemetry"))] _telemetry: Option<&StateTelemetry>,
     ) -> Option<QueuedTransaction> {
         let removed = self.txs.remove(&hash).map(|(_, tx)| tx);
         if let Some(tx) = removed.as_ref() {
@@ -1797,6 +2139,14 @@ impl Queue {
         }
         removed
     }
+    /// Run a certified fixture's real admission and expiry checks against its original clock.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    pub(crate) fn for_certified_fixture(time_source: TimeSource) -> Self {
+        let mut queue = Self::from_config(Config::default(), tokio::sync::broadcast::channel(1).0);
+        queue.time_source = time_source;
+        queue
+    }
+
     /// Inspect the bounded native pending-input window in component integration tests.
     ///
     /// This samples exactly as the production builders do, then copies the sampled inputs so
@@ -1821,6 +2171,23 @@ impl Queue {
         self.remove_committed_hashes(hashes, None)
     }
 
+    /// Retire committed inputs and refresh the affected lane and data space
+    /// gauges even if the node receives no further transactions.
+    pub(crate) fn remove_committed_hashes_with_state(
+        &self,
+        hashes: impl IntoIterator<Item = EntrypointHash>,
+        state: &State,
+    ) -> usize {
+        #[cfg(feature = "telemetry")]
+        let telemetry = Some(&state.telemetry);
+        #[cfg(not(feature = "telemetry"))]
+        let telemetry = {
+            let _ = state;
+            None
+        };
+        self.remove_committed_hashes(hashes, telemetry)
+    }
+
     /// Retire exact transaction identities after the authenticated G block is applied.
     ///
     /// Each identity is removed by key from every queue index; unrelated queued inputs are
@@ -1833,7 +2200,14 @@ impl Queue {
         self.with_resident_refunds(
             || {
                 let mut removed = 0;
+                #[cfg(feature = "telemetry")]
+                let mut batch = telemetry.map(|telemetry| DequeueTelemetry {
+                    telemetry,
+                    headroom: LaneHeadroomCache::default(),
+                });
                 for hash in hashes {
+                    #[cfg(feature = "telemetry")]
+                    let telemetry = batch.as_mut();
                     removed +=
                         usize::from(self.remove_pending_hash_locked(hash, telemetry).is_some());
                 }
@@ -1861,7 +2235,6 @@ impl Queue {
                 for hash in hashes {
                     self.remove_pending_hash_locked(hash, None);
                 }
-                while self.tx_gossip.pop().is_some() {}
             },
             |()| self.publish_backpressure_state(None),
         )
@@ -1915,6 +2288,7 @@ impl Queue {
                 }
                 state.with_lane_admission_view(|view| {
                     let mut accepted = 0;
+                    let mut reads = AdmissionReads::default();
                     for ((tx, plan), retired) in txs.into_iter().zip(retired.as_mut_slice()) {
                         if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
                             return Err(Failure {
@@ -1937,7 +2311,11 @@ impl Queue {
                             tx,
                             plan,
                             view,
-                            retired,
+                            AdmissionResources {
+                                gossip_frame: None,
+                                retired,
+                                reads: &mut reads,
+                            },
                             SubmissionOrigin::Remote,
                             TeuBacklogPublication::AfterAdmission,
                         )?;
@@ -2479,22 +2857,32 @@ impl Queue {
         &self,
         lane_id: LaneId,
         dataspace_id: DataSpaceId,
-        authority_eligible_lanes: &BTreeSet<LaneId>,
-    ) -> Result<
-        (
-            LaneManifestRegistryHandle,
-            Option<LaneManifestStatus>,
-            Option<GovernanceRules>,
-        ),
-        GovernanceGuardError,
-    > {
-        let guard = self.lane_manifests.read();
-        guard.ensure_lane_ready(lane_id)?;
-        let status = guard.status(lane_id).cloned();
-        let authority_rules = guard
-            .dataspace_authority_rules_for_lanes(lane_id, dataspace_id, authority_eligible_lanes)?
-            .cloned();
-        Ok((Arc::clone(&*guard), status, authority_rules))
+        eligible: &ManifestEligibility,
+    ) -> Result<ManifestSnapshot, GovernanceGuardError> {
+        let source = Arc::clone(&self.lane_manifests.read());
+        // Each operation observes the currently installed immutable registry.
+        // A strong reference to the old owner prevents address reuse. Never
+        // cache a refusal or any transaction-specific authorization decision.
+        if eligible.lane == lane_id
+            && eligible.dataspace == dataspace_id
+            && let Some(previous) = eligible.verified.borrow().as_ref()
+            && Arc::ptr_eq(&previous.0, &source)
+        {
+            return Ok(previous.clone());
+        }
+        source.ensure_lane_ready(lane_id)?;
+        let status = source.status(lane_id).cloned().map(Arc::new);
+        let authority_rules = ManifestAuthorityRules(
+            source
+                .dataspace_authority_rules_for_lanes(lane_id, dataspace_id, &eligible.lanes)?
+                .cloned()
+                .map(Arc::new),
+        );
+        let snapshot = (source, status, authority_rules);
+        if eligible.lane == lane_id && eligible.dataspace == dataspace_id {
+            eligible.verified.replace(Some(snapshot.clone()));
+        }
+        Ok(snapshot)
     }
     fn enforcement_error(alias: &str, reason: impl Into<String>) -> Error {
         Error::GovernanceNotPermitted {
@@ -2502,20 +2890,47 @@ impl Queue {
             reason: reason.into(),
         }
     }
+    /// Queue admission and execution distinguish the same metadata refusal.
+    fn governance_field<T: norito::json::JsonDeserializeOwned>(
+        value: &iroha_primitives::json::Json,
+        invalid: impl FnOnce(norito::Error) -> Error,
+    ) -> Result<T, Error> {
+        crate::execution_attempt::metadata_field(value, invalid).map_err(|error| match error {
+            crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                Error::Deferred(original)
+            }
+            crate::execution_attempt::ExecutionAttemptError::Rejected(completed) => completed,
+        })
+    }
+    /// The refusal of an external transaction whose authority is absent from world state, if
+    /// any: `None` when an exempt shape admits the absent authority.
+    ///
+    /// A local refusal while recognizing a multisig envelope is no verdict on the authority: it
+    /// defers instead of refusing an unregistered signer.
+    fn absent_authority_refusal(
+        transaction: &SignedTransaction,
+        selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+    ) -> Option<Error> {
+        let authority = transaction.authority();
+        match allows_unregistered_authority_with_selection(
+            transaction.instructions(),
+            authority,
+            selection,
+        ) {
+            Ok(true) => None,
+            Ok(false) => Some(Error::UnregisteredAuthority {
+                authority: authority.clone(),
+            }),
+            Err(reason) => Some(Error::Deferred(reason)),
+        }
+    }
+    /// The caller does not call this for a multisig envelope (and defers a local refusal while
+    /// it recognizes one), so this only counts approvals.
     fn enforce_manifest_quorum(
         alias: &str,
         rules: &GovernanceRules,
         tx: &CheckedTransaction<'_>,
-        selection: &iroha_data_model::runtime::definition::RootSelectionV1,
     ) -> Result<(), Error> {
-        if let Some(Executable::Instructions(instructions)) = tx.as_accepted().executable()
-            && instructions_allow_multisig_envelope_authority_with_selection(
-                instructions,
-                selection,
-            )
-        {
-            return Ok(());
-        }
         let Some(quorum) = rules.quorum else {
             return Ok(());
         };
@@ -2684,7 +3099,7 @@ impl Queue {
         let Some(raw) = metadata.get(&*GOV_APPROVERS_METADATA_KEY) else {
             return Ok(approvals);
         };
-        let entries = raw.try_into_any_norito::<Vec<String>>().map_err(|_| {
+        let entries = Self::governance_field::<Vec<String>>(raw, |_| {
             Self::enforcement_error(
                 alias,
                 "`gov_manifest_approvers` metadata must be an array of account identifiers",
@@ -2750,7 +3165,7 @@ impl Queue {
         let metadata_governance_contract_address = metadata
             .get(&*GOV_CONTRACT_ADDRESS_METADATA_KEY)
             .map(|value| {
-                let raw = value.try_into_any_norito::<String>().map_err(|_| {
+                let raw = Self::governance_field::<String>(value, |_| {
                     Self::enforcement_error(
                         alias,
                         "`gov_contract_address` metadata must be a string value",
@@ -2778,7 +3193,7 @@ impl Queue {
         let metadata_contract_address_hint = metadata
             .get(&*CONTRACT_ADDRESS_METADATA_KEY)
             .map(|value| {
-                let raw = value.try_into_any_norito::<String>().map_err(|_| {
+                let raw = Self::governance_field::<String>(value, |_| {
                     Self::enforcement_error(
                         alias,
                         "`contract_address` metadata must be a string value",
@@ -2982,7 +3397,7 @@ impl Queue {
                     format!("runtime upgrade hook requires metadata `{}`", key.as_ref()),
                 ));
             };
-            let value = raw_value.try_into_any_norito::<String>().map_err(|_| {
+            let value = Self::governance_field::<String>(raw_value, |_| {
                 Self::enforcement_error(
                     alias,
                     format!(
@@ -3145,9 +3560,8 @@ impl Queue {
                 pending_ballots: parking_lot::Mutex::new(
                     anonymous_ballots::PendingBallotIndexV1::default(),
                 ),
-                ballot_verifications: AtomicUsize::new(0),
+                ballot_verifiers: anonymous_ballots::BallotVerifiers::default(),
                 ballot_bounds: anonymous_ballots,
-                ballot_verification_rate: parking_lot::Mutex::new(None),
                 forgery_ingress: parking_lot::Mutex::new(None),
                 txs_per_user: DashMap::new(),
                 routing_plans: DashMap::new(),
@@ -3177,16 +3591,10 @@ impl Queue {
                 expired_cull_interval,
                 expired_cull_batch,
                 last_expired_cull_ms: AtomicU64::new(0),
-                // One gossip slot per possible resident: the ordinary capacity and the
-                // ballot partition's own limit, so neither partition takes the other's.
-                tx_gossip: ArrayQueue::new(
-                    capacity
-                        .get()
-                        .saturating_add(anonymous_ballots.pending_limit.get()),
-                ),
                 backpressure_tx,
                 pressure_age_budget_ms: AtomicU64::new(Self::default_pressure_age_budget_ms()),
                 sumeragi_wake: parking_lot::Mutex::new(None),
+                fresh_gossip_wake: Arc::new(Notify::new()),
                 sumeragi_start_ticket: AtomicU64::new(0),
                 #[cfg(test)]
                 empty_native_payloads: AtomicUsize::new(0),
@@ -3442,27 +3850,30 @@ impl Queue {
         next_block_height: u64,
         route_dataspace_id: Option<DataSpaceId>,
         sccp_committed_time_ms: Option<u64>,
+        fee_reads: Option<&mut IngressFeeReads>,
     ) -> Result<Option<FeeAdmissionReservation>, Error> {
         let Some(transaction) = tx.external() else {
             return Ok(None);
         };
         let observation_time_ms = self.nexus_fee_admission_observation_time_ms(tx);
         // Every policy step of one quote reads the same immutable root metadata of `world`.
-        use crate::sumeragi::lanes::routing::{RootScopeReadScope, with_reused_root_scope_reads};
-        let quote = with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, || {
-            quote_external_nexus_fee_admission(
-                world,
-                nexus,
-                pipeline,
-                zk_gas,
-                transaction,
-                observation_time_ms,
-                sccp_committed_time_ms,
-                next_block_height,
-                route_dataspace_id,
-            )
-        })
-        .map_err(Self::map_nexus_fee_admission_error)?;
+        let mut single_read = IngressFeeReads::default();
+        let quote = fee_reads
+            .unwrap_or(&mut single_read)
+            .quote(|| {
+                quote_external_nexus_fee_admission(
+                    world,
+                    nexus,
+                    pipeline,
+                    zk_gas,
+                    transaction,
+                    observation_time_ms,
+                    sccp_committed_time_ms,
+                    next_block_height,
+                    route_dataspace_id,
+                )
+            })
+            .map_err(Self::map_nexus_fee_admission_error)?;
         quote
             .map(|quote| {
                 Self::fee_admission_reservation_from_quote(
@@ -3695,41 +4106,154 @@ impl Queue {
     /// The handles are the queue's own accepted shells: builders copy only the inputs they
     /// actually include. Successive calls advance an advisory, node-local cursor through the
     /// admission FIFO; any removal restarts it at the front. It is never proposal validity.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     pub(crate) fn bounded_pending_inputs(
         self: &Arc<Self>,
         state_view: &StateView<'_>,
         max_scan: NonZeroUsize,
     ) -> Option<Vec<QueuedTransaction>> {
+        self.pending_input_window(state_view, max_scan, 0)
+            .map(|window| window.ready.into())
+    }
+
+    /// A continuation may outlive the build request that observed a new admission.
+    /// Recheck its frozen bound only after completing the pass. A removal can also
+    /// advance this counter and conservatively request one more pass.
+    pub(crate) fn lane_scan_changed(&self, cursor: PendingLaneCursor) -> bool {
+        cursor.through.is_some_and(|through| {
+            through != self.pending_ownership_generation.load(Ordering::Acquire)
+        })
+    }
+
+    /// A lane exhausts its own bounded page, without advancing the global cursor
+    /// or waking unrelated lanes to service its continuation.
+    pub(crate) fn bounded_lane_inputs(
+        &self,
+        state_view: &StateView<'_>,
+        max_scan: NonZeroUsize,
+        cursor: PendingLaneCursor,
+    ) -> Option<(Vec<QueuedTransaction>, Option<PendingLaneCursor>)> {
+        let queue_guard = self.begin_selection()?;
+        let through = cursor
+            .through
+            .unwrap_or_else(|| self.pending_ownership_generation.load(Ordering::Acquire));
+        let (window, next, _) = self
+            .pending_order
+            .lock()
+            .window_from(cursor.from..=through, max_scan.get());
+        let continuation = next.map(|from| PendingLaneCursor {
+            from,
+            through: Some(through),
+        });
+        let count = window.len();
+        let pending = self.prepare_pending_inputs(queue_guard, state_view, window, count)?;
+        Some((pending.ready.into(), continuation))
+    }
+
+    /// Capture the complete bounded global FIFO window and advance its retry cursor once.
+    /// A short suffix still wraps in admission order. When a transfer-only window
+    /// has unused lookahead, initially resolve just one identity per usable slot.
+    /// Skips can still require all of the original remaining candidates.
+    pub(crate) fn pending_input_window<'q, 'state>(
+        &'q self,
+        state_view: &'q StateView<'state>,
+        max_scan: NonZeroUsize,
+        fill_slots: usize,
+    ) -> Option<PendingInputWindow<'q, 'state>> {
+        let queue_guard = self.begin_selection()?;
+        // A suffix long enough to fill the remaining slots can consist entirely
+        // of lane work. Include the older prefix within the same bounded scan
+        // so a prior offer cannot hide ready direct inputs behind that suffix.
+        let wrap_to = if fill_slots != 0 && !state_view.world().sumeragi_lanes().lanes.is_empty() {
+            max_scan.get()
+        } else {
+            fill_slots
+        };
+        let (window, more, transfers_only) = self
+            .pending_order
+            .lock()
+            .next_window(max_scan.get(), wrap_to);
+        let initial = if transfers_only
+            && fill_slots != 0
+            && fill_slots < window.len()
+            && norito::core::unmetered_encode_root()
+            && !cfg!(all(test, sumeragi_core_mutation = "HC346"))
+        {
+            fill_slots
+        } else {
+            window.len()
+        };
+        let pending = self.prepare_pending_inputs(queue_guard, state_view, window, initial)?;
+        if more {
+            self.wake_sumeragi();
+        }
+        Some(pending)
+    }
+
+    fn begin_selection(&self) -> Option<crate::publication_lock::PublicationGuard<'_>> {
         let _ = self.cull_expired_entries_if_due();
         if self.admission_faulted() {
             return None;
         }
-        let mut queue_guard = self.push_remove_lock.lock();
-        if self.admission_faulted() {
-            return None;
+        let guard = self.push_remove_lock.lock();
+        (!self.admission_faulted()).then_some(guard)
+    }
+
+    fn prepare_pending_inputs<'q, 'state>(
+        &'q self,
+        queue_guard: crate::publication_lock::PublicationGuard<'q>,
+        state_view: &'q StateView<'state>,
+        window: Vec<(u64, EntrypointHash)>,
+        initial: usize,
+    ) -> Option<PendingInputWindow<'q, 'state>> {
+        // Keep the original rounded reservation before the first eligibility
+        // check. A refill starts with an empty deque and fits even when the
+        // initial request was smaller than one fence chunk.
+        let capacity = initial
+            .div_ceil(SELECTION_FENCE_CHUNK)
+            .saturating_mul(SELECTION_FENCE_CHUNK)
+            .min(window.len());
+        let mut pending = PendingInputWindow {
+            queue: self,
+            view: state_view,
+            ready: VecDeque::with_capacity(capacity),
+            remaining: window.into_iter(),
+            sccp_budget: SccpExemptBlockBudgetV1::new(state_view.world()),
+            ballots: anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
+                self.time_source.get_unix_time(),
+            )),
+            candidates: 0,
+        };
+        self.collect_pending_inputs(queue_guard, &mut pending, initial)?;
+        Some(pending)
+    }
+
+    fn resume_selection(&self) -> Option<crate::publication_lock::PublicationGuard<'_>> {
+        #[cfg(test)]
+        if let Some((released, resume)) = self.selection_fence_handoff.lock().take() {
+            let _ = released.send(());
+            let _ = resume.recv();
         }
-        let (window, more) = self.pending_order.lock().next_window(max_scan.get());
-        let mut sccp_budget = SccpExemptBlockBudgetV1::new(state_view.world());
+        let guard = self.push_remove_lock.lock();
+        (!self.admission_faulted()).then_some(guard)
+    }
+
+    /// All visits use the original State view, ballot offer and exemption budget.
+    /// A mixed window is exhausted here, including any SCCP committed-time read.
+    fn collect_pending_inputs<'q>(
+        &'q self,
+        mut queue_guard: crate::publication_lock::PublicationGuard<'q>,
+        pending: &mut PendingInputWindow<'_, '_>,
+        count: usize,
+    ) -> Option<()> {
+        let state_view = pending.view;
         let mut sccp_committed_time_ms = None;
-        let mut ballots = anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
-            self.time_source.get_unix_time(),
-        ));
-        let mut pending = Vec::with_capacity(window.len());
-        for (index, (incarnation, hash)) in window.into_iter().enumerate() {
+        for (index, (incarnation, hash)) in pending.remaining.by_ref().take(count).enumerate() {
             if index != 0 && index % SELECTION_FENCE_CHUNK == 0 {
-                // Each check below reads only this candidate under the fence. Entries removed
-                // or readmitted meanwhile fail their lookup or incarnation; later admissions
-                // are outside this window.
+                // Removals and readmissions fail the original incarnation check.
+                // Later admissions are outside the captured window.
                 drop(queue_guard);
-                #[cfg(test)]
-                if let Some((released, resume)) = self.selection_fence_handoff.lock().take() {
-                    let _ = released.send(());
-                    let _ = resume.recv();
-                }
-                queue_guard = self.push_remove_lock.lock();
-                if self.admission_faulted() {
-                    return None;
-                }
+                queue_guard = self.resume_selection()?;
             }
             let Some(tx) = self.txs.get(&hash) else {
                 continue;
@@ -3744,8 +4268,8 @@ impl Queue {
             // window open and the block's ballot budget has room; any other stays resident.
             if let TransactionEntrypoint::AnonymousBallot(envelope) = tx.as_accepted().entrypoint()
             {
-                if self.offer_anonymous_ballot(&hash, envelope, state_view, &mut ballots) {
-                    pending.push(tx.value().clone());
+                if self.offer_anonymous_ballot(&hash, envelope, state_view, &mut pending.ballots) {
+                    pending.ready.push_back(tx.value().clone());
                 }
                 continue;
             }
@@ -3782,16 +4306,18 @@ impl Queue {
             if matches!(
                 class,
                 Some(SccpExemptClassV1::ForgeryEvidence | SccpExemptClassV1::Keepalive)
-            ) || sccp_budget.admit(class)
+            ) || pending.sccp_budget.admit(class)
             {
-                pending.push(tx.value().clone());
+                pending.ready.push_back(tx.value().clone());
             }
         }
         drop(queue_guard);
-        if more {
-            self.wake_sumeragi();
+        pending.candidates += pending.ready.len();
+        if pending.remaining.len() == 0 {
+            // Drop the FIFO identity buffer before the full-window caller routes.
+            pending.remaining = Default::default();
         }
-        Some(pending)
+        Some(())
     }
     /// Copy a bounded FIFO window for unit tests; production builders share handles.
     #[cfg(test)]
@@ -3804,11 +4330,50 @@ impl Queue {
     }
     /// Whether this poll has candidates to inspect, including deferred resends already released.
     pub(crate) fn has_gossip_candidates(&self) -> bool {
-        !self.tx_gossip.is_empty()
+        self.pending_order.lock().gossip_len() != 0
     }
 
-    /// Returns `n` transactions in a batch for gossiping
+    /// Number of admissions waiting for their first offer to peers.
+    pub(crate) fn fresh_gossip_len(&self) -> usize {
+        self.pending_order.lock().fresh_gossip_len()
+    }
+
+    /// The gossiper's admission wake: notified after admissions join the fresh gossip list.
+    pub(crate) fn fresh_gossip_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.fresh_gossip_wake)
+    }
+
+    /// Sample up to `n` transactions from one message-sized window of scheduled admissions,
+    /// fresh admissions before due resends.
     pub fn gossip_batch(&self, n: u32, state_view: &StateView) -> Vec<GossipBatchEntry> {
+        self.gossip_batch_from(&GossipList::ALL, n, state_view)
+    }
+
+    /// Give the due FIFO first use of the same bounded routing window on alternate ticks.
+    pub(crate) fn due_first_gossip_batch(
+        &self,
+        n: u32,
+        state_view: &StateView,
+    ) -> Vec<GossipBatchEntry> {
+        self.gossip_batch_from(&[GossipList::Due, GossipList::Fresh], n, state_view)
+    }
+
+    /// Sample up to `n` admissions not yet offered to any peer, leaving due resends to the
+    /// periodic tick.
+    pub(crate) fn fresh_gossip_batch(
+        &self,
+        n: u32,
+        state_view: &StateView,
+    ) -> Vec<GossipBatchEntry> {
+        self.gossip_batch_from(&[GossipList::Fresh], n, state_view)
+    }
+
+    fn gossip_batch_from(
+        &self,
+        lists: &[GossipList],
+        n: u32,
+        state_view: &StateView,
+    ) -> Vec<GossipBatchEntry> {
         if self.admission_faulted() {
             return Vec::new();
         }
@@ -3817,6 +4382,7 @@ impl Queue {
         #[cfg(not(feature = "telemetry"))]
         let backpressure_telemetry: Option<&StateTelemetry> = None;
         self.gossip_batch_inner(
+            lists,
             n,
             |hash, tracked| {
                 if self.is_expired(tracked.as_accepted()) {
@@ -3835,9 +4401,10 @@ impl Queue {
     }
     /// Gossip from one applied State and exact locally pending identity.
     pub fn gossip_batch_with_state(&self, n: u32, state: &State) -> Vec<GossipBatchEntry> {
-        let _lifecycle = state.lock_lane_lifecycle_work_admission();
-        let view = state.view();
-        self.gossip_batch(n, &view)
+        // A keyed publisher may hold the transaction index writer while
+        // waiting for lane admission to retire the block's fee holds. Give
+        // up the fence on a busy read before trying the view again.
+        state.with_lane_admission_view(|view| self.gossip_batch(n, view))
     }
     /// Sample up to `n` gossip entries from the backlog.
     ///
@@ -3845,6 +4412,7 @@ impl Queue {
     /// copied. Committed inputs met by the sample are retired in one cleanup pass.
     fn gossip_batch_inner<F, R>(
         &self,
+        lists: &[GossipList],
         n: u32,
         mut entry_state: F,
         mut resolve_immutable_routing: R,
@@ -3857,41 +4425,45 @@ impl Queue {
             &QueuedTransaction,
         ) -> Result<Option<RoutingPlan>, RoutingResolveError>,
     {
-        let mut batch = Vec::with_capacity(n as usize);
+        // The caller holds a lifecycle view. A saturated, temporarily unroutable
+        // prefix must yield that view after at most one message of routing work.
+        // Freeze identities, since a concurrent resend can outlive a later position.
+        const WINDOW: usize =
+            iroha_config::parameters::defaults::network::TRANSACTION_GOSSIP_MAX_SIZE.get() as usize;
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut slots = [0; WINDOW];
+        let window = self
+            .pending_order
+            .lock()
+            .gossip_window_of(lists, &mut slots);
+        let mut batch = Vec::with_capacity(window.len().min(n as usize));
         let mut committed = Vec::new();
-        let mut remaining_scan = self.tx_gossip.len();
-        while remaining_scan > 0 && batch.len() < n as usize {
-            remaining_scan -= 1;
-            let Some(hash) = self.tx_gossip.pop() else {
-                break;
+        for &incarnation in window {
+            let Some(hash) = self.pending_order.lock().pop_gossip(incarnation) else {
+                continue;
             };
-            let Some(tracked) = self.txs.get(&hash).map(|entry| entry.value().clone()) else {
-                // NOTE: Transaction already in the blockchain
+            // Release the index before entering the transaction map or resolving a route.
+            let Some(tracked) = self
+                .txs
+                .get(&hash)
+                .filter(|entry| entry.incarnation() == incarnation)
+                .map(|entry| entry.value().clone())
+            else {
+                // Removed or re-admitted after the pop. Its successor owns a separate position.
                 continue;
             };
             match entry_state(hash, &tracked) {
                 GossipEntryState::Pending => {
                     let routing_plan = match resolve_immutable_routing(hash, &tracked) {
                         Ok(Some(routing_plan)) => routing_plan,
-                        Ok(None) => {
-                            if let Err(requeue_hash) = self.tx_gossip.push(hash) {
-                                warn!(
-                                    tx = %requeue_hash,
-                                    "failed to restore transitioning queued transaction to gossip backlog"
-                                );
-                            }
-                            continue;
-                        }
-                        Err(
+                        Ok(None)
+                        | Err(
                             RoutingResolveError::OrdinaryRouteUnavailable { .. }
                             | RoutingResolveError::Deferred(_),
                         ) => {
-                            if let Err(requeue_hash) = self.tx_gossip.push(hash) {
-                                warn!(
-                                    tx = %requeue_hash,
-                                    "failed to restore temporarily unroutable Ordinary input to gossip backlog"
-                                );
-                            }
+                            self.pending_order.lock().schedule_gossip(incarnation);
                             continue;
                         }
                         Err(err) => {
@@ -3901,12 +4473,7 @@ impl Queue {
                                 reason_label = err.as_label(),
                                 "queued transaction failed immutable routing validation before gossip"
                             );
-                            if let Err(requeue_hash) = self.tx_gossip.push(hash) {
-                                warn!(
-                                    tx = %requeue_hash,
-                                    "failed to restore immutable queued transaction to gossip backlog"
-                                );
-                            }
+                            self.pending_order.lock().schedule_gossip(incarnation);
                             self.mark_accepted_work_validation_fault(
                                 hash,
                                 "gossip_routing",
@@ -3917,6 +4484,7 @@ impl Queue {
                         }
                     };
                     batch.push(GossipBatchEntry {
+                        incarnation,
                         hash,
                         routing: routing_plan.coordinator_route(),
                         routing_plan,
@@ -3967,22 +4535,6 @@ impl Queue {
         } else {
             Err(RoutingResolveError::StaleRoutingPlan)
         }
-    }
-    fn sync_nexus_routing_with_state(
-        &self,
-        state: &State,
-        retired: &mut QueuePrivacyRetirements,
-    ) -> Result<Nexus, crate::execution_attempt::ExecutionDeferred> {
-        let nexus = state.nexus_snapshot();
-        if !self.nexus_routing_matches(&nexus) {
-            self.reconfigure_nexus_with_state_retaining_privacy(
-                &nexus,
-                state,
-                self.lane_compliance_engine(),
-                retired,
-            )?;
-        }
-        Ok(nexus)
     }
     fn sync_nexus_routing_with_view(
         &self,
@@ -4123,34 +4675,31 @@ impl Queue {
         tx: &AcceptedTransaction<'_>,
         state: &State,
     ) -> Result<RoutingPlan, RoutingResolveError> {
-        let mut retired_state = QueuePrivacyRetirements::default();
-        let mut retired_view = QueuePrivacyRetirements::default();
+        let mut retired = QueuePrivacyRetirements::default();
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle_guard = state.lock_lane_lifecycle_work_admission();
-                let state_view =
-                    self.synced_routing_view(state, &mut retired_state, &mut retired_view)?;
-                self.local_routing_plan_in_view(tx, &state_view)
-                    .map(|local| local.plan)
+                self.with_synced_routing_view(state, &mut retired, |view| {
+                    self.local_routing_plan_in_view(tx, view)
+                        .map(|local| local.plan)
+                })
             })
     }
-    /// Align routing with `state`, then acquire one committed view and align routing with it.
-    ///
-    /// Callers hold the lane-lifecycle admission fence for as long as they use the view.
-    fn synced_routing_view<'state>(
+    /// Align routing with the committed view used by the operation.
+    /// A busy view releases the admission fence before retrying. Nothing
+    /// mutates the queue until the entire view has been acquired.
+    fn with_synced_routing_view<T>(
         &self,
-        state: &'state State,
-        retired_state: &mut QueuePrivacyRetirements,
-        retired_view: &mut QueuePrivacyRetirements,
-    ) -> Result<StateView<'state>, RoutingResolveError> {
-        self.sync_nexus_routing_with_state(state, retired_state)?;
-        let state_view = state.view();
-        self.sync_nexus_routing_with_view(&state_view, retired_view)?;
-        Ok(state_view)
+        state: &State,
+        retired: &mut QueuePrivacyRetirements,
+        admit: impl FnOnce(&StateView<'_>) -> Result<T, RoutingResolveError>,
+    ) -> Result<T, RoutingResolveError> {
+        state.with_lane_admission_view(|view| {
+            self.sync_nexus_routing_with_view(view, retired)?;
+            admit(view)
+        })
     }
-    /// Derive the resolved local plan of `tx` from a view that routing was aligned with.
-    ///
+
     /// A resident input keeps its queued route. Callers hold the lane-lifecycle admission fence.
     fn local_routing_plan_in_view(
         &self,
@@ -4225,33 +4774,30 @@ impl Queue {
         state: &State,
         advertised: &RoutingPlan,
     ) -> GossipAdmission {
-        let mut retired_state = QueuePrivacyRetirements::default();
-        let mut retired_view = QueuePrivacyRetirements::default();
+        let mut alignment = QueuePrivacyRetirements::default();
         let mut retired = QueuePrivacyRetirements::default();
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                let view =
-                    match self.synced_routing_view(state, &mut retired_state, &mut retired_view) {
-                        Ok(view) => view,
-                        Err(error) => return GossipAdmission::Unrouted(error),
-                    };
-                let local = match self.local_routing_plan_in_view(&tx, &view) {
-                    Ok(local) => local,
-                    Err(error) => return GossipAdmission::Unrouted(error),
-                };
-                if local.plan != *advertised {
-                    return GossipAdmission::PlanMismatch(local.plan);
-                }
-                GossipAdmission::Pushed(self.push_in_fenced_view(
-                    tx,
-                    &view,
-                    Some(local),
-                    &mut retired,
-                    SubmissionOrigin::Remote,
-                    TeuBacklogPublication::AfterBatch,
-                ))
+                self.with_synced_routing_view(state, &mut alignment, |view| {
+                    let local = self.local_routing_plan_in_view(&tx, view)?;
+                    if local.plan != *advertised {
+                        return Ok(GossipAdmission::PlanMismatch(local.plan));
+                    }
+                    Ok(GossipAdmission::Pushed(self.push_in_fenced_view(
+                        tx,
+                        view,
+                        Some(local),
+                        AdmissionResources {
+                            gossip_frame: None,
+                            retired: &mut retired,
+                            reads: &mut AdmissionReads::default(),
+                        },
+                        SubmissionOrigin::Remote,
+                        TeuBacklogPublication::AfterBatch,
+                    )))
+                })
+                .unwrap_or_else(GossipAdmission::Unrouted)
             })
     }
     /// Resolve the complete routing plan for an exact unsigned payload.
@@ -4267,21 +4813,22 @@ impl Queue {
         payload: &TransactionPayload,
         state: &State,
     ) -> Result<RoutingPlan, RoutingResolveError> {
-        let mut retired_state = QueuePrivacyRetirements::default();
+        let mut retired = QueuePrivacyRetirements::default();
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle_guard = state.lock_lane_lifecycle_work_admission();
-                let nexus = self.sync_nexus_routing_with_state(state, &mut retired_state)?;
-                let plan = self
-                    .router
-                    .read()
-                    .try_route_plan_with_state(payload, state)?;
-                resolve_routing_plan_for_queue_admission(
-                    plan,
-                    &nexus,
-                    state_height_for_routing(state),
-                )
+                self.with_synced_routing_view(state, &mut retired, |view| {
+                    let router = Arc::clone(&*self.router.read());
+                    let plan = match router.try_route_plan_without_state(payload)? {
+                        Some(plan) => plan,
+                        None => router.try_route_plan_with_view(payload, view)?,
+                    };
+                    resolve_routing_plan_for_queue_admission(
+                        plan,
+                        view.nexus(),
+                        state_view_height_for_routing(view),
+                    )
+                })
             })
     }
     /// Returns whether the queue currently tracks the entrypoint hash.
@@ -4293,9 +4840,19 @@ impl Queue {
     }
     /// Whether the exact input remains locally pending at this applied State.
     pub fn contains_pending_hash(&self, hash: EntrypointHash, state: &State) -> bool {
+        // A miss needs no State or mutation fence. Drop the shard before waiting
+        // for State and recheck a hit under the fence in case it was removed.
+        if !self.contains_entrypoint_hash(hash) {
+            return false;
+        }
         #[cfg(test)]
         if let Some(reached) = self.pending_hash_state_view_handoff.lock().take() {
             let _ = reached.try_send(());
+        }
+        if let Some(generation) = state.try_uncommitted_entrypoint_generation(&hash)
+            && let Some(pending) = self.external_pending_at_generation(hash, state, generation)
+        {
+            return pending;
         }
         let view = state.view();
         let _guard = self.push_remove_lock.lock();
@@ -4304,6 +4861,29 @@ impl Queue {
                 && !self.is_expired(tx.as_accepted())
                 && !self.anonymous_ballot_decided(&hash, &view)
         })
+    }
+    /// Rejoin a replay-index miss to the original resident under the mutation
+    /// fence. Ordinary external carriers have just one replay identity. Sealed
+    /// reveals and anonymous ballots still need the complete State checks.
+    fn external_pending_at_generation(
+        &self,
+        hash: EntrypointHash,
+        state: &State,
+        generation: u64,
+    ) -> Option<bool> {
+        let _guard = self.push_remove_lock.lock();
+        let Some(tx) = self.txs.get(&hash) else {
+            return Some(false);
+        };
+        if !matches!(tx.entrypoint(), TransactionEntrypoint::External(_))
+            || tx.hash_as_entrypoint() != hash
+            || self.pending_ballots.lock().identity(&hash).is_some()
+        {
+            return None;
+        }
+        let pending = !self.is_expired(tx.as_accepted());
+        crate::state::is_stable_state_view_generation(generation, state.state_view_generation())
+            .then_some(pending)
     }
     /// Whether the byte-identical input still has healthy local pending custody.
     ///
@@ -4330,19 +4910,58 @@ impl Queue {
                     && !self.anonymous_ballot_decided(&hash, &view)
             })
     }
+    /// Authorize a prepared frame at one instant under the Queue mutation fence.
+    /// Route, visibility and committee decisions must all belong to the publication
+    /// sampled before selection. Release the fence before entering the transport.
+    pub(crate) fn gossip_dispatch_current(
+        &self,
+        state: &State,
+        generation: u64,
+        admissions: &[(EntrypointHash, u64)],
+    ) -> bool {
+        let Some(_guard) = self.begin_selection() else {
+            return false;
+        };
+        let now = self.time_source.get_unix_time();
+        !admissions.is_empty()
+            && admissions.iter().all(|(hash, incarnation)| {
+                self.txs.get(hash).is_some_and(|tx| {
+                    (cfg!(all(test, sumeragi_core_mutation = "HC1017"))
+                        || tx.incarnation() == *incarnation)
+                        && !self.is_expired_at(tx.as_accepted(), now)
+                })
+            })
+            && (cfg!(all(test, sumeragi_core_mutation = "HC1016"))
+                || crate::state::is_stable_state_view_generation(
+                    generation,
+                    state.state_view_generation(),
+                ))
+    }
+
+    /// Release delayed sends only to their original, non-reusable FIFO positions.
+    pub(crate) fn requeue_gossip_admissions(&self, admissions: Vec<u64>) {
+        let mut pending = self.pending_order.lock();
+        for incarnation in admissions {
+            pending.schedule_gossip(incarnation);
+        }
+    }
+
+    /// Return admissions a forward pass could not fit in its frame to the fresh list, so
+    /// they still leave before the next tick. Retired admissions are ignored.
+    pub(crate) fn requeue_fresh_gossip_admissions(&self, admissions: Vec<u64>) {
+        let mut pending = self.pending_order.lock();
+        for incarnation in admissions {
+            pending.schedule_fresh_gossip(incarnation);
+        }
+    }
+
     /// Return transactions back to the gossip backlog by their hashes.
     pub fn requeue_gossip_hashes(&self, hashes: impl IntoIterator<Item = EntrypointHash>) {
         for hash in hashes {
-            if !self.txs.contains_key(&hash) {
+            let Some(incarnation) = self.txs.get(&hash).map(|entry| entry.incarnation()) else {
                 continue;
-            }
-            if let Err(err_hash) = self.tx_gossip.push(hash) {
-                warn!(
-                    tx = %err_hash,
-                    "Gossiper is lagging behind, not able to requeue tx for gossiping"
-                );
-                break;
-            }
+            };
+            self.pending_order.lock().schedule_gossip(incarnation);
         }
     }
     fn check_startup_admission(&self) -> Result<(), Error> {
@@ -4399,7 +5018,11 @@ impl Queue {
             tx,
             plan,
             state_view,
-            &mut retired,
+            AdmissionResources {
+                gossip_frame: None,
+                retired: &mut retired,
+                reads: &mut AdmissionReads::default(),
+            },
             SubmissionOrigin::Remote,
             TeuBacklogPublication::AfterAdmission,
         )
@@ -4424,7 +5047,11 @@ impl Queue {
                         tx,
                         view,
                         routing_plan,
-                        &mut retired,
+                        AdmissionResources {
+                            gossip_frame: None,
+                            retired: &mut retired,
+                            reads: &mut AdmissionReads::default(),
+                        },
                         origin,
                         TeuBacklogPublication::AfterAdmission,
                     )
@@ -4441,7 +5068,7 @@ impl Queue {
         tx: AcceptedTransaction<'static>,
         view: &StateView<'_>,
         routing_plan: Option<LocalRoutingPlan>,
-        retired: &mut QueuePrivacyRetirements,
+        resources: AdmissionResources<'_>,
         origin: SubmissionOrigin,
         teu_backlog: TeuBacklogPublication,
     ) -> Result<RoutingDecision, Failure> {
@@ -4451,7 +5078,7 @@ impl Queue {
                 err,
             });
         }
-        if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
+        if let Err(original) = self.sync_nexus_routing_with_view(view, resources.retired) {
             return Err(Failure {
                 tx: Box::new(tx),
                 err: Error::Deferred(original),
@@ -4480,14 +5107,14 @@ impl Queue {
                 });
             }
         };
-        self.admit_in_view(tx, plan, view, retired, origin, teu_backlog)
+        self.admit_in_view(tx, plan, view, resources, origin, teu_backlog)
     }
     fn admit_in_view(
         &self,
         tx: AcceptedTransaction<'static>,
         routing_plan: RoutingPlan,
         view: &StateView<'_>,
-        retired: &mut QueuePrivacyRetirements,
+        resources: AdmissionResources<'_>,
         origin: SubmissionOrigin,
         teu_backlog: TeuBacklogPublication,
     ) -> Result<RoutingDecision, Failure> {
@@ -4533,11 +5160,13 @@ impl Queue {
         };
         let mut access = EagerAdmissionStateAccess::new(view, height, view.query_ledger_time_ms())
             .with_origin(origin);
+        access.gossip_frame = resources.gossip_frame;
+        access.reads = Some(resources.reads);
         let prepared = self.prepare_checked_for_enqueue(
             checked,
             routing_plan,
             &mut access,
-            retired,
+            resources.retired,
             #[cfg(feature = "telemetry")]
             view.telemetry,
         )?;
@@ -4545,23 +5174,10 @@ impl Queue {
         let telemetry = Some(view.telemetry);
         #[cfg(not(feature = "telemetry"))]
         let telemetry = None;
-        match self.enqueue_prepared_admissions(vec![prepared], telemetry, &view.execution_budget())
-        {
-            Ok(notifications) => {
-                #[cfg(feature = "telemetry")]
-                if teu_backlog == TeuBacklogPublication::AfterAdmission {
-                    self.publish_teu_backlog_metrics(telemetry);
-                }
-                #[cfg(not(feature = "telemetry"))]
-                let _ = teu_backlog;
-                self.publish_admission_notifications(&notifications);
-                Ok(route)
-            }
-            Err((notifications, error)) => {
-                self.publish_admission_notifications(&notifications);
-                Err(error)
-            }
-        }
+        let notification =
+            self.enqueue_prepared_admission(prepared, telemetry, &view.execution_budget())?;
+        self.publish_admission_notification(notification, telemetry, teu_backlog);
+        Ok(route)
     }
     /// Return a refused admission to its caller, moving rather than copying the input.
     fn refused(err: Error, checked: CheckedTransaction<'static>) -> Failure {
@@ -4578,6 +5194,18 @@ impl Queue {
         retired: &mut QueuePrivacyRetirements,
         #[cfg(feature = "telemetry")] telemetry_handle: &StateTelemetry,
     ) -> Result<PreparedQueueAdmission, Failure> {
+        // Honest proposers never carry an envelope no profile of this release can execute: it
+        // would only commit the fixed `IvmProved` rejection after the binding checks. The
+        // signed executable alone decides, before any State read, so every node and every
+        // overlay content gets the same verdict.
+        // TODO(M.2): removed with `Executable::IvmProved` when the canonical proved-invocation
+        // instruction replaces it.
+        if matches!(
+            checked.as_accepted().executable(),
+            Some(Executable::IvmProved(_))
+        ) {
+            return Err(Self::refused(Error::ProvedExecutionUnavailable, checked));
+        }
         if let Err(error) = state_access.check_runtime_payload(checked.as_accepted()) {
             return Err(Self::refused(error, checked));
         }
@@ -4641,20 +5269,15 @@ impl Queue {
         }
         let routing_decision = routing_plan.coordinator_route();
         if let Some(transaction) = checked.as_accepted().external() {
-            let authority = transaction.authority();
-            if !state_access.authority_exists(authority)
-                && !allows_unregistered_authority_with_selection(
-                    transaction.instructions(),
-                    authority,
-                    state_access.runtime_selection(),
-                )
-            {
-                return Err(Self::refused(
-                    Error::UnregisteredAuthority {
-                        authority: authority.clone(),
-                    },
-                    checked,
-                ));
+            if !state_access.authority_exists(transaction.authority()) {
+                let refusal =
+                    Self::absent_authority_refusal(transaction, state_access.runtime_selection());
+                if let Some(refusal) = refusal {
+                    return Err(Self::refused(refusal, checked));
+                }
+            }
+            if let Err(error) = state_access.check_private_settlement_carrier(transaction) {
+                return Err(Self::refused(error, checked));
             }
         }
         // SCCP exemption checks use this exact committed view; there is no inherited queue authority.
@@ -4736,24 +5359,33 @@ impl Queue {
         {
             let authority_rules = manifest_authority_rules.as_ref().unwrap_or(policy_rules);
             let alias = status.alias.clone();
-            let allows_multisig_envelope_authority = match checked.as_accepted().executable() {
-                Some(Executable::Instructions(instructions)) => {
-                    instructions_allow_multisig_envelope_authority_with_selection(
-                        instructions,
-                        state_access.runtime_selection(),
-                    )
-                }
-                Some(
-                    Executable::ContractCall(_)
-                    | Executable::IvmProved(_)
-                    | Executable::Ivm(_)
-                    | Executable::Batch(_),
-                )
-                | None => false,
-            };
             let governance_sensitive =
                 Self::tx_requires_manifest_validator_gating(policy_rules, &checked);
             if governance_sensitive {
+                // A multisig envelope's authority comes from multisig membership, so it is exempt
+                // from validator gating and the lane quorum. Every governance-sensitive shape has
+                // a typed top-level instruction, so no all-envelope transaction gets here today
+                // (`an_all_envelope_transaction_is_never_governance_sensitive`); the recognizer is
+                // asked only where its answer is used.
+                let allows_multisig_envelope_authority = match checked.as_accepted().executable() {
+                    Some(Executable::Instructions(instructions)) => {
+                        instructions_allow_multisig_envelope_authority_with_selection(
+                            instructions,
+                            state_access.runtime_selection(),
+                        )
+                    }
+                    Some(
+                        Executable::ContractCall(_)
+                        | Executable::IvmProved(_)
+                        | Executable::Ivm(_)
+                        | Executable::Batch(_),
+                    )
+                    | None => Ok(false),
+                };
+                let allows_multisig_envelope_authority = match allows_multisig_envelope_authority {
+                    Ok(allows) => allows,
+                    Err(reason) => return Err(Self::refused(Error::Deferred(reason), checked)),
+                };
                 let manifest_validators = if authority_rules.validators.is_empty() {
                     None
                 } else {
@@ -4817,12 +5449,13 @@ impl Queue {
                 let quorum_required = !allows_multisig_envelope_authority
                     && authority_rules.quorum.unwrap_or(0).saturating_sub(1) > 0
                     && !authority_rules.validators.is_empty();
-                let quorum_result = Self::enforce_manifest_quorum(
-                    &alias,
-                    authority_rules,
-                    &checked,
-                    state_access.runtime_selection(),
-                );
+                // The envelope exemption replaces the recognizer `enforce_manifest_quorum` used to
+                // repeat: an exempt transaction needs no approvals.
+                let quorum_result = if allows_multisig_envelope_authority {
+                    Ok(())
+                } else {
+                    Self::enforce_manifest_quorum(&alias, authority_rules, &checked)
+                };
                 if quorum_required {
                     match quorum_result {
                         Ok(()) => {
@@ -5023,7 +5656,12 @@ impl Queue {
         let enqueued_at_ms = self.validation_timestamp_ms(checked.as_accepted());
         let expires_at = self
             .expiry_deadline_with_enqueue_timestamp(checked.as_accepted(), Some(enqueued_at_ms));
-        let frame_digest = Self::entrypoint_frame_digest(checked.as_accepted());
+        // Both paths measure the same canonical bytes. No digest is consulted for
+        // validation, replay, routing, fees or the identity of this checked input.
+        let frame_digest = state_access
+            .gossip_frame()
+            .and_then(|original| original.digest_for(&checked.as_accepted().entrypoint_bytes()))
+            .unwrap_or_else(|| Self::entrypoint_frame_digest(checked.as_accepted()));
         #[cfg(feature = "telemetry")]
         let pending_teu = proposal_gas_cost;
         Ok(PreparedQueueAdmission {
@@ -5042,19 +5680,16 @@ impl Queue {
             pending_teu,
         })
     }
-    #[expect(
-        clippy::result_large_err,
-        reason = "Failed enqueue returns the original admission notifications and refusal without another allocation"
-    )]
-    fn enqueue_prepared_admissions(
+    /// Publish one prepared input to the resident indexes. Even a batch admits
+    /// in order, with one independent outcome and wakeup per successful input.
+    fn enqueue_prepared_admission(
         &self,
-        prepared: Vec<PreparedQueueAdmission>,
+        admission: PreparedQueueAdmission,
         telemetry: Option<&StateTelemetry>,
         budget: &iroha_allocation::AllocationBudget,
-    ) -> Result<Vec<QueueAdmissionNotification>, (Vec<QueueAdmissionNotification>, Failure)> {
+    ) -> Result<QueueAdmissionNotification, Failure> {
         budget.with_deferred_refund_notifications(|_| {
-            let mut notifications = Vec::with_capacity(prepared.len());
-            for admission in prepared {
+            let notification = {
                 let PreparedQueueAdmission {
                     checked,
                     hash,
@@ -5070,26 +5705,28 @@ impl Queue {
                     #[cfg(feature = "telemetry")]
                     pending_teu,
                 } = admission;
-                let ledger = {
-                    let _initialization = self.push_remove_lock.lock();
-                    if let Err(err) = self.check_startup_admission() {
-                        return Err((notifications, Self::refused(err, checked)));
-                    }
-                    match self.resident_ledger(budget) {
-                        Ok(ledger) => ledger,
-                        Err(err) => return Err((notifications, Self::refused(err, checked))),
-                    }
+                let plain_transfer = plain_transfer(checked.as_accepted().entrypoint());
+                // Initialization and admission use the same writer. Declare the moved
+                // guard after the mutation so even on unwind it unlocks before the
+                // last resident change republishes the watch.
+                let writer = self.push_remove_lock.lock();
+                if let Err(err) = self.check_startup_admission() {
+                    return Err(Self::refused(err, checked));
+                }
+                let ledger = match self.resident_ledger(budget) {
+                    Ok(ledger) => ledger,
+                    Err(err) => return Err(Self::refused(err, checked)),
                 };
                 let _resident_mutation = ledger.mutation();
-                let guard = self.push_remove_lock.lock();
+                let _guard = writer;
                 if let Err(err) = self.check_startup_admission() {
-                    return Err((notifications, Self::refused(err, checked)));
+                    return Err(Self::refused(err, checked));
                 }
                 if self.txs.contains_key(&hash) {
-                    return Err((notifications, Self::refused(Error::IsInQueue, checked)));
+                    return Err(Self::refused(Error::IsInQueue, checked));
                 }
                 if self.is_expired(checked.as_accepted()) {
-                    return Err((notifications, Self::refused(Error::Expired, checked)));
+                    return Err(Self::refused(Error::Expired, checked));
                 }
                 // A signerless ballot was admitted against its partition's own budget.
                 let partition = ResidentPartition::of(checked.as_accepted());
@@ -5100,45 +5737,39 @@ impl Queue {
                             .saturating_add(Self::retained_byte_cost(encoded_len))
                             > self.max_retained_bytes.get())
                 {
-                    return Err((notifications, Self::refused(Error::Full, checked)));
+                    return Err(Self::refused(Error::Full, checked));
                 }
                 let authority = checked.as_ref().authority_opt().cloned();
                 if authority.as_ref().is_some_and(|id| {
                     self.queued_tx_count_for_user(id) >= self.capacity_per_user.get()
                 }) {
-                    return Err((
-                        notifications,
-                        Self::refused(Error::MaximumTransactionsPerUser, checked),
-                    ));
+                    return Err(Self::refused(Error::MaximumTransactionsPerUser, checked));
                 }
                 if let Some(keys) = sccp_exempt.as_ref()
                     && let Err(error) = self.pending_sccp_exempt.lock().validate_claim(&hash, keys)
                 {
-                    return Err((
-                        notifications,
-                        Self::refused(Self::sccp_pending_claim_error(error), checked),
+                    return Err(Self::refused(
+                        Self::sccp_pending_claim_error(error),
+                        checked,
                     ));
                 }
                 let original_shell =
                     match QueuedTransaction::reserve(ledger, encoded_len, partition) {
                         Ok(shell) => shell,
-                        Err(err) => return Err((notifications, Self::refused(err, checked))),
+                        Err(err) => return Err(Self::refused(err, checked)),
                     };
                 let Some(incarnation) = self.advance_pending_ownership_generation(hash) else {
-                    return Err((
-                        notifications,
-                        Self::refused(
-                            Error::AdmissionInvariant {
-                                reason: "original Queue admission identity exhausted".to_owned(),
-                            },
-                            checked,
-                        ),
+                    return Err(Self::refused(
+                        Error::AdmissionInvariant {
+                            reason: "original Queue admission identity exhausted".to_owned(),
+                        },
+                        checked,
                     ));
                 };
                 if let Some(hold) = fee_reservation
                     && let Err(err) = self.fee_admission_reservations.lock().reserve(hash, hold)
                 {
-                    return Err((notifications, Self::refused(err, checked)));
+                    return Err(Self::refused(err, checked));
                 }
                 // Every fallible policy/capacity decision precedes the original index publication.
                 if !self.insert_pending_order_locked(
@@ -5149,18 +5780,17 @@ impl Queue {
                         expires_at,
                         frame: frame_digest,
                         partition,
+                        plain_transfer,
+                        gossip: Default::default(),
                     },
                 ) {
                     self.fee_admission_reservations.lock().release(&hash);
-                    return Err((
-                        notifications,
-                        Self::refused(
-                            Error::AdmissionInvariant {
-                                reason: "admission FIFO already indexes this incarnation or frame"
-                                    .to_owned(),
-                            },
-                            checked,
-                        ),
+                    return Err(Self::refused(
+                        Error::AdmissionInvariant {
+                            reason: "admission FIFO already indexes this incarnation or frame"
+                                .to_owned(),
+                        },
+                        checked,
                     ));
                 }
                 if let Some(keys) = sccp_exempt {
@@ -5176,7 +5806,7 @@ impl Queue {
                     QueuedTransaction::initialize(original_shell, checked, incarnation),
                 );
                 self.track_active_transaction(partition);
-                self.routing_plans.insert(hash, routing_plan.clone());
+                self.routing_plans.insert(hash, routing_plan);
                 self.tx_enqueued_at_ms.insert(hash, enqueued_at_ms);
                 self.insert_tx_encoded_len(hash, encoded_len);
                 self.tx_gas_cost.insert(hash, proposal_gas_cost);
@@ -5192,59 +5822,66 @@ impl Queue {
                         teu: pending_teu,
                     },
                 );
-                notifications.push(QueueAdmissionNotification {
+                QueueAdmissionNotification {
                     hash,
-                    _entrypoint_hash: hash,
+                    incarnation,
                     lane_id: routing_decision.lane_id,
                     dataspace_id: routing_decision.dataspace_id,
-                    _enqueue_timestamp_ms: enqueued_at_ms,
-                    _routing_plan: routing_plan,
                     signed_transaction_hash,
-                });
-                drop(guard);
-            }
-            // The admitting caller republishes the TEU backlog gauges after this enqueue.
+                }
+            };
+            // Release both mutation guards before notifying observers.
             self.publish_backpressure_state(telemetry);
-            Ok(notifications)
+            Ok(notification)
         })
     }
-    fn publish_admission_notifications(&self, notifications: &[QueueAdmissionNotification]) {
-        if notifications.is_empty() {
-            return;
+    fn publish_admission_notification(
+        &self,
+        notification: QueueAdmissionNotification,
+        telemetry: Option<&StateTelemetry>,
+        teu_backlog: TeuBacklogPublication,
+    ) {
+        #[cfg(feature = "telemetry")]
+        if teu_backlog == TeuBacklogPublication::AfterAdmission {
+            self.publish_teu_backlog_metrics(telemetry);
         }
-        for notification in notifications {
-            if let Err(err_hash) = self.tx_gossip.push(notification.hash) {
-                warn!(
-                    lane_id = %notification.lane_id,
-                    dataspace_id = %notification.dataspace_id,
-                    tx = %err_hash,
-                    "Gossiper is lagging behind, not able to queue tx for gossiping"
-                );
+        #[cfg(not(feature = "telemetry"))]
+        let _ = (telemetry, teu_backlog);
+        {
+            let mut pending = self.pending_order.lock();
+            if cfg!(all(test, sumeragi_core_mutation = "HC1023")) {
+                pending.schedule_gossip(notification.incarnation);
+            } else {
+                pending.schedule_fresh_gossip(notification.incarnation);
             }
-            if let Some(hash) = notification.signed_transaction_hash {
-                let _ = self.events_sender.send(
-                    TransactionEvent {
-                        hash,
-                        block_height: None,
-                        lane_id: notification.lane_id,
-                        dataspace_id: notification.dataspace_id,
-                        status: TransactionStatus::Queued,
-                    }
-                    .into(),
-                );
-            }
-            iroha_logger::debug!(
-                tx = %notification.hash,
-                lane_id = %notification.lane_id,
-                dataspace_id = %notification.dataspace_id,
-                queued = self.queued_len(),
-                "transaction enqueued"
+        }
+        if let Some(hash) = notification.signed_transaction_hash {
+            let _ = self.events_sender.send(
+                TransactionEvent {
+                    hash,
+                    block_height: None,
+                    lane_id: notification.lane_id,
+                    dataspace_id: notification.dataspace_id,
+                    status: TransactionStatus::Queued,
+                }
+                .into(),
             );
         }
+        iroha_logger::debug!(
+            tx = %notification.hash,
+            lane_id = %notification.lane_id,
+            dataspace_id = %notification.dataspace_id,
+            queued = self.queued_len(),
+            "transaction enqueued"
+        );
         trace!(
             len = self.queued_len(),
-            "Transaction queue length after batch admission"
+            "Transaction queue length after admission"
         );
+        // Fresh admissions leave at once instead of waiting for the next gossip tick.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1025")) {
+            self.fresh_gossip_wake.notify_one();
+        }
         self.wake_sumeragi();
     }
     /// Push transaction into queue.
@@ -5585,6 +6222,20 @@ impl Queue {
         };
         Self::duration_to_millis(self.time_source.get_unix_time()).saturating_sub(enqueued_at_ms)
     }
+    /// Count and minimum byte pressure for a nonempty ordinary submission.
+    /// One more input tests the same limits as the coarse watch.
+    fn ordinary_capacity_saturation(
+        &self,
+        tracked: usize,
+        retained_bytes: u64,
+        incoming: NonZeroUsize,
+    ) -> (bool, bool) {
+        let count = self.admission_faulted()
+            || incoming.get() > self.capacity.get().saturating_sub(tracked);
+        let byte_floor = Self::retained_byte_cost_floor_for_transactions(incoming.get());
+        let bytes = retained_bytes.saturating_add(byte_floor) > self.max_retained_bytes.get();
+        (count, bytes)
+    }
     /// The ordinary queue's pressure, from the resident ledger's ordinary counters. The
     /// ballot partition has its own count and byte budget: no ballot is in these counts.
     fn ordinary_pressure_snapshot(&self) -> QueuePressureSnapshot {
@@ -5593,11 +6244,8 @@ impl Queue {
         let retained_bytes = self.ordinary_retained_bytes();
         let max_retained_bytes = self.max_retained_bytes;
         let oldest_queued_tx_age_ms = self.oldest_queued_tx_age_ms();
-        // An inconsistent original admission index remains unavailable until recovery.
-        let saturated_by_count =
-            self.admission_faulted() || tracked_tx_count >= self.capacity.get();
-        let saturated_by_bytes =
-            retained_bytes.saturating_add(TX_RETAINED_OVERHEAD_BYTES) > max_retained_bytes.get();
+        let (saturated_by_count, saturated_by_bytes) =
+            self.ordinary_capacity_saturation(tracked_tx_count, retained_bytes, NonZeroUsize::MIN);
         let age_budget_ms = self.pressure_age_budget_ms.load(Ordering::Relaxed);
         let saturated_by_age =
             queued_tx_count > 0 && oldest_queued_tx_age_ms >= age_budget_ms && age_budget_ms > 0;
@@ -5614,10 +6262,16 @@ impl Queue {
         }
     }
     fn refresh_backpressure_state(&self, telemetry: Option<&StateTelemetry>) -> BackpressureState {
-        let snapshot = self.ordinary_pressure_snapshot();
+        // An installed ledger samples its own atomic counters under the watch
+        // fence. Only telemetry or a cold queue needs the richer snapshot.
+        // Retain the second ledger observation after a concurrent first push.
+        let snapshot = (telemetry.is_some() || self.resident_accounting.get().is_none())
+            .then(|| self.ordinary_pressure_snapshot());
         let state = self.resident_accounting.get().map_or_else(
             || {
-                let state = snapshot.into_backpressure();
+                let state = snapshot
+                    .expect("an installed resident ledger is never removed")
+                    .into_backpressure();
                 let _ = self.backpressure_tx.send_if_modified(|current| {
                     if *current == state {
                         false
@@ -5636,7 +6290,7 @@ impl Queue {
             },
         );
         #[cfg(feature = "telemetry")]
-        if let Some(tel) = telemetry {
+        if let (Some(tel), Some(snapshot)) = (telemetry, snapshot) {
             crate::telemetry::record_state_tx_queue_backpressure(
                 tel,
                 (snapshot.queued_tx_count as u64, self.capacity.get() as u64),
@@ -5649,8 +6303,6 @@ impl Queue {
                 snapshot.oldest_queued_tx_age_ms,
             );
         }
-        #[cfg(not(feature = "telemetry"))]
-        let _ = telemetry;
         state
     }
     /// Remove up to `expired_cull_batch` expired inputs, earliest deadline first.
@@ -5786,7 +6438,7 @@ impl Queue {
     fn record_teu_dequeue(
         &self,
         hash: &EntrypointHash,
-        telemetry: Option<&crate::telemetry::StateTelemetry>,
+        telemetry: Option<&mut DequeueTelemetry<'_>>,
     ) {
         let Some((_, info)) = self.tx_teu.remove(hash) else {
             return;
@@ -5868,13 +6520,14 @@ impl Queue {
     #[cfg(feature = "telemetry")]
     fn publish_teu_backlog_metric_keys(
         &self,
-        telemetry: Option<&crate::telemetry::StateTelemetry>,
+        batch: Option<&mut DequeueTelemetry<'_>>,
         lanes: impl IntoIterator<Item = LaneId>,
         dataspaces: impl IntoIterator<Item = (LaneId, DataSpaceId)>,
     ) {
-        let Some(telemetry) = telemetry else {
+        let Some(batch) = batch else {
             return;
         };
+        let telemetry = batch.telemetry;
         for lane_id in lanes {
             let aggregate = self
                 .lane_teu_pending
@@ -5884,7 +6537,7 @@ impl Queue {
             let limits = self.nexus_limits.read().for_lane(lane_id);
             let committed = aggregate.teu.min(limits.teu_capacity);
             let headroom = limits.teu_capacity.saturating_sub(committed);
-            telemetry.record_nexus_scheduler_lane_teu(
+            telemetry.record_nexus_scheduler_lane_teu_cached(
                 lane_id,
                 LaneTeuGaugeUpdate {
                     capacity: limits.teu_capacity,
@@ -5898,6 +6551,7 @@ impl Queue {
                     trigger_level: 0,
                     starvation_bound_slots: limits.starvation_bound_slots,
                 },
+                &mut batch.headroom,
             );
         }
         for (lane_id, dataspace_id) in dataspaces {
@@ -6053,6 +6707,14 @@ impl Queue {
     pub fn pressure_snapshot(&self) -> QueuePressureSnapshot {
         self.ordinary_pressure_snapshot()
     }
+    /// Refresh the age threshold and the count/byte watch without requesting
+    /// an age measurement. A subsequent rich snapshot uses this threshold.
+    pub fn refresh_pressure_budget(&self, block_time: Duration) {
+        let budget_ms = Self::pressure_age_budget_ms_from_block_time(block_time);
+        self.pressure_age_budget_ms
+            .store(budget_ms, Ordering::Relaxed);
+        self.refresh_backpressure_state(None);
+    }
     /// Refresh the queue age budget from the effective block time and return
     /// the latest pressure snapshot.
     #[must_use]
@@ -6060,11 +6722,46 @@ impl Queue {
         &self,
         block_time: Duration,
     ) -> QueuePressureSnapshot {
-        let budget_ms = Self::pressure_age_budget_ms_from_block_time(block_time);
-        self.pressure_age_budget_ms
-            .store(budget_ms, Ordering::Relaxed);
-        self.refresh_backpressure_state(None);
+        self.refresh_pressure_budget(block_time);
         self.pressure_snapshot()
+    }
+    /// Refresh the same age budget and watch as a full pressure observation, then
+    /// check ordinary admission using only count and byte counters. Age is a
+    /// diagnostic and does not require locking or scanning the FIFO here.
+    /// Actual admission still charges the complete input under the queue writer.
+    ///
+    /// # Errors
+    /// Returns the saturated state when the incoming floor exceeds capacity
+    /// or the admission index is faulted.
+    pub fn check_ingress_capacity(
+        &self,
+        block_time: Duration,
+        incoming: NonZeroUsize,
+    ) -> Result<(), BackpressureState> {
+        self.refresh_pressure_budget(block_time);
+        let tracked = self.ordinary_active_len();
+        let queued = self.ordinary_queued_len();
+        let retained_bytes = self.ordinary_retained_bytes();
+        let (saturated_by_count, saturated_by_bytes) =
+            self.ordinary_capacity_saturation(tracked, retained_bytes, incoming);
+        if !saturated_by_count && !saturated_by_bytes {
+            return Ok(());
+        }
+        iroha_logger::debug!(
+            incoming_tx_count = incoming.get(),
+            queued,
+            tracked,
+            capacity = self.capacity.get(),
+            retained_bytes,
+            max_retained_bytes = self.max_retained_bytes.get(),
+            saturated_by_count,
+            saturated_by_bytes,
+            "rejecting transaction ingress before admission because queue capacity is saturated"
+        );
+        Err(BackpressureState::Saturated {
+            queued,
+            capacity: self.capacity,
+        })
     }
     /// Set the age budget used by queue pressure snapshots in tests.
     #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -6110,11 +6807,13 @@ impl Queue {
         ))
     }
     fn nexus_routing_matches(&self, nexus: &Nexus) -> bool {
-        let expected_limits = QueueLimits::from_nexus(nexus);
         *self.routing_policy.read() == nexus.routing_policy
             && self.lane_catalog.read().as_ref() == &nexus.lane_catalog
             && self.dataspace_catalog.read().as_ref() == &nexus.dataspace_catalog
-            && *self.nexus_limits.read() == expected_limits
+            && self.nexus_limits.read().matches_policy(
+                QueueLimits::fallback_from_nexus(nexus),
+                nexus.lane_catalog.lanes(),
+            )
     }
     /// Align cached Nexus metadata around an explicitly supplied test router.
     #[cfg(test)]
@@ -6394,7 +7093,7 @@ pub mod tests {
             SignedSealedTransactionCommitment, compute_sealed_transaction_commitment,
         },
     };
-    use iroha_executor_data_model::isi::multisig::{MultisigPropose, MultisigSpec};
+    use iroha_executor_data_model::isi::multisig::MultisigPropose;
     use iroha_logger::Level;
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::metadata::Metadata;
@@ -6783,14 +7482,17 @@ pub mod tests {
         let suffix = NEXT_TEST_DOMAIN_SUFFIX.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}{suffix}")
     }
+    /// A random Ed25519 key pair. The queue test admission policy admits Ed25519 and Secp256k1
+    /// but not the default ML-DSA, which would refuse every transaction these keys sign.
     fn checked_random_queue_keypair() -> KeyPair {
-        KeyPair::try_random().expect("queue fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("queue fixture key generation should succeed")
     }
     #[test]
-    fn queue_fixture_key_generation_preserves_default_algorithm() {
+    fn queue_fixture_key_generation_uses_an_admitted_algorithm() {
         assert_eq!(
             checked_random_queue_keypair().public_key().algorithm(),
-            Algorithm::default()
+            Algorithm::Ed25519
         );
     }
     #[test]
@@ -8855,6 +9557,16 @@ pub mod tests {
             vec![activate.clone()],
             metadata,
         );
+        let checked = CheckedTransaction::new_unchecked(tx.clone());
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let read = norito::with_decode_limits_scope(budget, || {
+            Queue::collect_manifest_approvals("gov", &checked)
+        });
+        assert!(
+            matches!(&read, Err(Error::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{read:?}"
+        );
         let err = queue
             .push(tx, state.view())
             .expect_err("duplicate manifest approvers should reject");
@@ -10169,6 +10881,7 @@ pub mod tests {
     }
     include!("queue/current_admission_tests.rs");
     include!("queue/runtime_envelope_admission_tests.rs");
+    include!("queue/proved_execution_admission_tests.rs");
     include!("queue/keepalive_tests.rs");
     include!("queue/domain_admission_tests.rs");
 
@@ -10265,7 +10978,8 @@ pub mod tests {
                 route.revisions.get_mut(&1).expect("revision").liability = 100 * ONE_XOR;
                 store::routes::insert(&mut stx, network, route).expect("backing liability");
                 let mut parameters = (*store::parameters::get(&*stx.world)).expect("SCCP");
-                parameters.max_exempt_transactions_per_block = 1;
+                parameters.max_exempt_transactions_per_block =
+                    iroha_data_model::sccp::params::SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1 + 1;
                 parameters.enabled = false;
                 store::parameters::set(&mut stx, Some(parameters));
                 for (nonce, signer) in recipients.iter().enumerate() {
@@ -11040,7 +11754,7 @@ pub mod tests {
             })
             .collect::<BTreeMap<_, _>>();
         let expiry_before = queue.pending_order.lock().entries();
-        let gossip_len_before = queue.tx_gossip.len();
+        let gossip_len_before = queue.pending_order.lock().gossip_len();
         #[cfg(feature = "telemetry")]
         let teu_before = queue
             .tx_teu
@@ -11114,7 +11828,7 @@ pub mod tests {
             enqueue_times_before
         );
         assert_eq!(queue.pending_order.lock().entries(), expiry_before);
-        assert_eq!(queue.tx_gossip.len(), gossip_len_before);
+        assert_eq!(queue.pending_order.lock().gossip_len(), gossip_len_before);
         assert!(
             matches!(
                 event_receiver.try_recv(),

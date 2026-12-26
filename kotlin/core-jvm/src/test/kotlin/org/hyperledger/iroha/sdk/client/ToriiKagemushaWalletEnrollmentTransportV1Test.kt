@@ -25,6 +25,7 @@ import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletEnrollmentResponseV1
 import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 
 /** Mock HTTP plus real canonical account signing; no native enrollment or bank authorization claim. */
@@ -33,14 +34,14 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
     // Public RFC8032 test key, never application account material.
     private val seed = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
     private val publicKey = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-    private val account = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+    private val account = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
     private val dispatch = byteArrayOf(1, 2, 3)
     private val evidence = byteArrayOf(4, 5, 6)
     private fun auth() = ToriiCanonicalRequestAuth(account, RequestSigner { message ->
         Ed25519Signer().run {
             init(true, Ed25519PrivateKeyParameters(seed, 0)); update(message, 0, message.size); generateSignature()
         }
-    })
+    }, publicKey)
     private class RecordingExecutor : HttpTransportExecutor {
         val requests = ArrayList<TransportRequest>()
         var response: (TransportRequest) -> CompletableFuture<TransportResponse> = { request ->
@@ -81,7 +82,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
         assertEquals("identity", first.headers["Accept-Encoding"]?.single())
         assertEquals("no-store", first.headers["Cache-Control"]?.single())
         assertEquals("is2", first.headers["X-Dataspace-Id"]?.single())
-        assertEquals("0x02000120d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        assertEquals("0x0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10",
             first.headers[CanonicalRequestSigner.HEADER_ACCOUNT]?.single())
         val nonce = first.headers[CanonicalRequestSigner.HEADER_NONCE]!!.single()
         assertFalse(nonce == second.headers[CanonicalRequestSigner.HEADER_NONCE]!!.single())
@@ -147,7 +148,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
     @Test
     fun unsafeAuthConfigurationRejectsBeforeSigningOrDispatch() {
         val executor = RecordingExecutor()
-        val neverSign = ToriiCanonicalRequestAuth(account, RequestSigner { error("must not sign") })
+        val neverSign = ToriiCanonicalRequestAuth(account, RequestSigner { error("must not sign") }, publicKey)
         val request = Request.preKey(dispatch)
         for (base in listOf("http://example.test", "http://localhost", "https://user@example.test", "https://example.test?q=1", "https://example.test#f")) {
             assertFailsWith<IllegalArgumentException> { client(executor, base).buildKagemushaWalletEnrollmentRequestV1(request, neverSign) }
@@ -159,7 +160,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
             client(executor, networkConfigured = false).buildKagemushaWalletEnrollmentRequestV1(request, neverSign)
         }
         assertFailsWith<IllegalArgumentException> {
-            client(executor).buildKagemushaWalletEnrollmentRequestV1(request, ToriiCanonicalRequestAuth("alice@universal", neverSign.signer))
+            client(executor).buildKagemushaWalletEnrollmentRequestV1(request, ToriiCanonicalRequestAuth("alice@universal", neverSign.signer, publicKey))
         }
         for (header in listOf("x-iroha-account", "X-Iroha-Signature", "x-iroha-timestamp-ms", "X-Iroha-Nonce", "X-Iroha-Witness",
             "X-Iroha-Operator-Public-Key", "X-Iroha-Operator-Signature", "X-Iroha-Operator-Timestamp-Ms", "X-Iroha-Operator-Nonce",
@@ -180,7 +181,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
             listOf(MultisigMemberPayload(1, 1, publicKey)))).toI105Default()
         assertFailsWith<IllegalArgumentException> {
             transport.enrollKagemushaWalletV1(request,
-                ToriiCanonicalRequestAuth(multisig, RequestSigner { error("must not sign") }), Runnable {})
+                ToriiCanonicalRequestAuth(multisig, RequestSigner { error("must not sign") }, publicKey), Runnable {})
         }
         val foreignSigner = RequestSigner { message -> Ed25519Signer().run {
             init(true, Ed25519PrivateKeyParameters(ByteArray(32) { 42 }, 0))
@@ -188,7 +189,15 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
         } }
         for (signer in listOf(foreignSigner, RequestSigner { byteArrayOf(1) }, RequestSigner { ByteArray(64) { 1 } })) {
             assertFailsWith<IllegalArgumentException> {
-                transport.enrollKagemushaWalletV1(request, ToriiCanonicalRequestAuth(account, signer), Runnable {})
+                transport.enrollKagemushaWalletV1(request, ToriiCanonicalRequestAuth(account, signer, publicKey), Runnable {})
+            }
+        }
+        // The auth object's key must build the account before anything is signed
+        // (`specs/account_id_commitment.md` sections 5.1 and 6.3).
+        for (key in listOf(TestEd25519Keys.publicKey(42), publicKey.copyOf(31))) {
+            assertFailsWith<IllegalArgumentException> {
+                transport.enrollKagemushaWalletV1(request,
+                    ToriiCanonicalRequestAuth(account, RequestSigner { error("must not sign") }, key), Runnable {})
             }
         }
         assertTrue(executor.requests.isEmpty())
@@ -198,7 +207,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
     fun elapsedDeadlineDuringSigningOrResponsePreventsDeliveryAndRetry() {
         val executor = RecordingExecutor()
         val signing = auth().signer
-        val slowAuth = ToriiCanonicalRequestAuth(account, RequestSigner { message -> Thread.sleep(20); signing.sign(message) })
+        val slowAuth = ToriiCanonicalRequestAuth(account, RequestSigner { message -> Thread.sleep(20); signing.sign(message) }, publicKey)
         val transport = client(executor, timeout = Duration.ofMillis(5))
         val delayedSign = assertFailsWith<CompletionException> {
             transport.enrollKagemushaWalletV1(Request.evidence(dispatch, evidence), slowAuth, Runnable {}).join()
@@ -271,7 +280,7 @@ class ToriiKagemushaWalletEnrollmentTransportV1Test {
         val executor = RecordingExecutor()
         val transport = client(executor)
         val request = Request.evidence(dispatch, evidence)
-        val authentication = ToriiCanonicalRequestAuth(account, auth().signer, 1_700_000_000_000L, "0123456789abcdef0123456789abcdef")
+        val authentication = ToriiCanonicalRequestAuth(account, auth().signer, 1_700_000_000_000L, "0123456789abcdef0123456789abcdef", publicKey)
         assertSame(Response.Pending, transport.enrollKagemushaWalletV1(request, authentication, Runnable {}).join())
         assertFailsWith<IllegalStateException> { transport.enrollKagemushaWalletV1(request, authentication, Runnable {}) }
         assertEquals(1, executor.requests.size)

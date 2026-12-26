@@ -13,8 +13,9 @@ and of the writers of `Core.blocks` (`put_body`, `on_body`, `prune_bodies`,
 crypto)` is the function `hash` (`Core.crypto` is written only by `Core::blank`).
 
 The decisions of `propose`, `try_repropose`, `request_authoring` and
-`on_payload_authored` are `CompiledOwnProposalProgram`'s; `on_verified_tc`'s
-replacement test is `CompiledLearnProgram.newerTc`. Results of other calls
+`on_payload_authored` are `CompiledOwnProposalProgram`'s; `on_verified_tc` writes
+nothing when `tc.view.checked_add(1)` is `None` and its replacement test is
+`CompiledLearnProgram.newerTc`. Results of other calls
 (`leader_eligible()`, `Core.now`, `Core.next_req`, the deadlines, the payload and
 template checks, `record_matches_tip`, `SafetyRecord::resume_view`) are observations.
 
@@ -82,7 +83,7 @@ def waitForWork (req : UInt64) (ready tooLarge : Bool) (r : RequestIn) (wake : U
 structure TickIn where
   now : UInt64
   request : RequestIn
-  /-- `wait_for_work`'s `until`: `now.saturating_add(cfg.chain.idle_wait)`. -/
+  /-- `wait_for_work`'s `until`: `now.saturating_add(cfg.params.payload_retry_interval)`. -/
   wake : UInt64
 
 /-- `build_tick`: a due `Scheduled` or `IdleWait` requests a build; a due finite
@@ -197,11 +198,18 @@ def reproposeEffect (i : ReproposeIn) (b : Option Me) (s : St) : St :=
   | some _ => blockEffect b s
   | none => s
 
-/-- `on_payload_authored` → `propose_block` (its `fresh_build` loans keep it `Some`). -/
+/-- An exact but deferred authoring returns to the bounded build wait before
+reservation. A different request or a late completion leaves the build alone. -/
 def authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) : St :=
-  match onPayloadAuthored i with
-  | some _ => blockEffect b s
-  | none => s
+  match s.build with
+  | .requested req _ _ =>
+    if !s.fresh then s else
+    match authoredCandidate { i with requested := some req.toNat } with
+    | none => s
+    | some _ =>
+      if i.deferReservation then { s with build := .idleWait req i.retryWake, fresh := false }
+      else blockEffect b s
+  | _ => s
 
 /-- `commit_height` (bb35–bb36): `build = Build::Idle; fresh_build = None`. -/
 def commitClear (s : St) : St := { s with build := .idle, fresh := false }
@@ -234,9 +242,12 @@ def restoreRound (r : RestoreIn) (s : St) : St :=
     let s := { s with highTc := r.highTc }
     if decide (r.resume > s.view) then { s with view := r.resume } else s
 
-/-- `on_verified_tc(tc, _)` (bb0–bb5): `high_tc = Some(tc)` when `newerTc`. -/
+/-- `on_verified_tc(tc, _)`: no write when `tc.view.checked_add(1)` is `None` (bb0–bb1, bb3);
+otherwise `high_tc = Some(tc)` when `newerTc` (bb2, bb4–bb8). -/
 def storeTc (tc : TcHead) (s : St) : St :=
-  if CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then { s with highTc := some tc } else s
+  if tc.view.toNat + 1 < 2 ^ 64 then
+    if CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then { s with highTc := some tc } else s
+  else s
 
 /-! ## The block store -/
 
@@ -307,6 +318,10 @@ def writers : List String := [
   "propose.rs::request_authoring | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
   "propose.rs::on_payload_authored | _ = &mut Core.fresh_build;",
+  "propose.rs::on_payload_authored | drop(Core.fresh_build);",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.fresh_build = move _;",
+  "propose.rs::on_payload_authored | Core.build = move _;",
   "propose.rs::propose_block | Core.build = move _;",
   "propose.rs::propose_block | drop(Core.fresh_build);",
   "propose.rs::propose_block | Core.fresh_build = move _;",

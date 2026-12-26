@@ -8,7 +8,7 @@ enum PrivateSettlementAuthContract {
 #[test]
 fn private_settlement_policy_extension_keeps_original_privacy_and_context_shapes() {
     use iroha_data_model::privacy::{
-        PrivacyConsensusLimitsV1, PrivacyRuntimeProtocolIdV1, PrivacyProtocolLimitsUpdateV1,
+        PrivacyConsensusLimitsV1, PrivacyProtocolLimitsUpdateV1, PrivacyRuntimeProtocolIdV1,
         PrivacyRuntimeProtocolLimitsV1, PrivateSettlementPolicyUpdateV1, PrivateSettlementPolicyV1,
         PrivateSettlementProtocolClosureDrainV1,
     };
@@ -106,7 +106,7 @@ struct PrivateSettlementOperationContract {
     auth: PrivateSettlementAuthContract,
 }
 
-const PRIVATE_SETTLEMENT_OPERATION_CONTRACTS: [PrivateSettlementOperationContract; 14] = [
+const PRIVATE_SETTLEMENT_OPERATION_CONTRACTS: [PrivateSettlementOperationContract; 16] = [
     PrivateSettlementOperationContract {
         path: "/v1/nexus/private-settlements/context/{height}",
         method: "post",
@@ -180,11 +180,27 @@ const PRIVATE_SETTLEMENT_OPERATION_CONTRACTS: [PrivateSettlementOperationContrac
         auth: PrivateSettlementAuthContract::Identity("participant_validator_roster_member"),
     },
     PrivateSettlementOperationContract {
+        path: "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+        method: "post",
+        request: Some("#/components/schemas/PrivateSettlementRetainedProofRequestV1"),
+        success: "200",
+        response: "#/components/schemas/PrivateSettlementRetainedProofResponseV1",
+        auth: PrivateSettlementAuthContract::Identity("participant_validator_roster_member"),
+    },
+    PrivateSettlementOperationContract {
         path: "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule",
         method: "post",
         request: Some("#/components/schemas/PrivateSettlementAuditorCapsuleRequestV1"),
         success: "200",
         response: "#/components/schemas/PrivateSettlementAuditorCapsuleResponseV1",
+        auth: PrivateSettlementAuthContract::Identity("governed_local_auditor"),
+    },
+    PrivateSettlementOperationContract {
+        path: "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+        method: "post",
+        request: Some("#/components/schemas/PrivateSettlementRetainedCapsuleRequestV1"),
+        success: "200",
+        response: "#/components/schemas/PrivateSettlementRetainedCapsuleResponseV1",
         auth: PrivateSettlementAuthContract::Identity("governed_local_auditor"),
     },
     PrivateSettlementOperationContract {
@@ -263,7 +279,7 @@ fn private_settlement_openapi_covers_the_exact_catalog_family() {
             (descriptor.path(), method)
         })
         .collect::<BTreeSet<_>>();
-    assert_eq!(catalog.len(), 14);
+    assert_eq!(catalog.len(), 16);
     assert_eq!(documented, catalog);
     assert!(
         !private_settlement::TEST_NETWORK_STATE_COMMITMENT
@@ -297,6 +313,7 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
         "X-Iroha-Timestamp-Ms".to_owned(),
         "X-Iroha-Nonce".to_owned(),
         "X-Iroha-Witness".to_owned(),
+        "X-Iroha-Public-Key".to_owned(),
     ]);
     let operator_headers = BTreeSet::from([
         "X-Iroha-Operator-Public-Key".to_owned(),
@@ -312,6 +329,8 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
             Some(
                 if contract.method == "get"
                     || contract.path.ends_with("/audit-capsule")
+                    || contract.path.ends_with("/retained-proof")
+                    || contract.path.ends_with("/retained-capsule")
                     || contract.path.ends_with("/context/{height}")
                 {
                     "read"
@@ -391,12 +410,14 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                         "X-Iroha-Signature",
                         "X-Iroha-Timestamp-Ms",
                         "X-Iroha-Nonce",
+                        "X-Iroha-Public-Key",
                     ])
                 );
                 assert_eq!(
                     single["forbidden_headers"][0].as_str(),
                     Some("X-Iroha-Witness")
                 );
+                assert_eq!(single["optional_headers"].as_array().map(Vec::len), Some(0));
                 let witness = modes
                     .iter()
                     .find(|mode| mode["kind"].as_str() == Some("multisig_witness"))
@@ -416,7 +437,12 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                         .iter()
                         .map(|header| header.as_str().expect("header name"))
                         .collect::<BTreeSet<_>>(),
-                    BTreeSet::from(["X-Iroha-Signature", "X-Iroha-Timestamp-Ms", "X-Iroha-Nonce",])
+                    BTreeSet::from([
+                        "X-Iroha-Signature",
+                        "X-Iroha-Timestamp-Ms",
+                        "X-Iroha-Nonce",
+                        "X-Iroha-Public-Key",
+                    ])
                 );
                 let security = operation["security"]
                     .as_array()
@@ -432,6 +458,7 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                     BTreeSet::from([
                         "IrohaCanonicalAccount",
                         "IrohaCanonicalNonce",
+                        "IrohaCanonicalPublicKey",
                         "IrohaCanonicalSignature",
                         "IrohaCanonicalTimestampMs",
                     ])
@@ -505,6 +532,48 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                 Some("#/components/schemas/Hash")
             );
         }
+    }
+}
+
+#[test]
+fn private_settlement_proof_responses_require_bounded_canonical_base64() {
+    use iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_PROOF_BYTES_V1 as MAX_BYTES;
+
+    // Spelling out the quartet avoids a nested repetition that exhausts
+    // the JavaScript regex stack on a maximum-length proof.
+    let pattern = format!(
+        "^(?:{})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{{2}}[AEIMQUYcgkosw048]=)?$",
+        "[A-Za-z0-9+/]".repeat(4)
+    );
+    for document in [canonical_document(), generate_spec()] {
+        let schemas = component_schemas(&document);
+        for response in [
+            "PrivateSettlementCommitteeProofResponseV1",
+            "PrivateSettlementRetainedProofResponseV1",
+        ] {
+            assert_eq!(
+                property_ref(schemas, response, "proof"),
+                "#/components/schemas/PrivateSettlementProofBase64V1"
+            );
+        }
+        let proof = &schemas["PrivateSettlementProofBase64V1"];
+        assert_eq!(proof["type"].as_str(), Some("string"));
+        assert_eq!(proof["contentEncoding"].as_str(), Some("base64"));
+        assert_eq!(proof["pattern"].as_str(), Some(pattern.as_str()));
+        assert_eq!(proof["minLength"].as_u64(), Some(4));
+        assert_eq!(
+            proof["x-iroha-max-decoded-bytes"].as_u64(),
+            Some(MAX_BYTES as u64)
+        );
+        let max_length = (MAX_BYTES.div_ceil(3) * 4) as u64;
+        assert_eq!(proof["maxLength"].as_u64(), Some(max_length));
+        // MAX_BYTES and MAX_BYTES + 1 both fill the last quartet. Only
+        // the latter is unpadded, so it must fail the second constraint.
+        assert_eq!(max_length / 4 * 3, MAX_BYTES as u64 + 1);
+        assert_eq!(
+            proof["anyOf"],
+            norito::json!([{"maxLength": (max_length - 4)}, {"pattern": "=$"}])
+        );
     }
 }
 
@@ -625,6 +694,42 @@ fn private_settlement_top_level_v1_dtos_are_strict() {
         (
             "PrivateSettlementAuditorCapsuleRequestV1",
             &["audit_policy"][..],
+        ),
+        (
+            "PrivateSettlementRetainedProofRequestV1",
+            &["manifest", "availability"][..],
+        ),
+        (
+            "PrivateSettlementRetainedCapsuleRequestV1",
+            &["manifest", "availability", "audit_policy"][..],
+        ),
+        (
+            "PrivateSettlementRetainedProofResponseV1",
+            &[
+                "authoritative_height",
+                "manifest",
+                "audit_policy",
+                "committee_authority",
+                "statement",
+                "proof",
+                "delta",
+                "audit_capsule_digest",
+                "availability",
+            ][..],
+        ),
+        (
+            "PrivateSettlementRetainedCapsuleResponseV1",
+            &[
+                "authoritative_height",
+                "manifest",
+                "audit_policy",
+                "access_audit_policy",
+                "committee_authority",
+                "statement",
+                "delta",
+                "audit_capsule",
+                "availability",
+            ][..],
         ),
         (
             "PrivateSettlementAuditApprovalRequestV1",
@@ -785,4 +890,98 @@ fn private_settlement_tagged_v1_dtos_have_exact_closed_variants() {
         statuses,
         BTreeSet::from(["pending", "finalized", "aborted"])
     );
+}
+
+#[test]
+fn priced_swap_routes_require_exact_account_signatures_and_bounded_norito_frames() {
+    use iroha_torii_shared::{
+        private_swap::{PRICED_RESPONSE_MAX_BYTES_V1, PrivateSwapRouteV1::*},
+        route_catalog::private_settlement,
+    };
+
+    const VOTE: &str = "iroha_data_model::nexus::private_swap::PricedPhaseVoteV1";
+    let document = canonical_document();
+    let paths = document["paths"].as_object().unwrap();
+    let routes = [
+        (
+            Availability,
+            "PricedUploadV1",
+            "iroha_core::private_swap::PricedAvailabilityShareV1",
+        ),
+        (Prepare, "PricedPrepareV1", VOTE),
+        (Commit, "PricedCommitV1", VOTE),
+        (
+            Pool,
+            "PricedPoolQueryV1",
+            "iroha_core::private_swap::transport::PricedPoolViewV1",
+        ),
+        (
+            Bundle,
+            "PricedBundleQueryV1",
+            "iroha_core::private_swap::transport::PricedBundleViewV1",
+        ),
+    ];
+    assert_eq!(routes.len(), private_settlement::PRICED_ROUTES.len());
+    assert_eq!(
+        paths
+            .keys()
+            .filter(|path| path.starts_with("/v1/nexus/private-swaps/"))
+            .count(),
+        routes.len()
+    );
+    for (route, request, response) in routes {
+        let descriptor = private_settlement::PRICED_ROUTES
+            .iter()
+            .find(|r| r.path() == route.path())
+            .unwrap();
+        let operation = openapi_operation(&document, route.path(), "post");
+        assert_eq!(
+            operation["x-iroha-route-auth"]["stableRouteId"].as_str(),
+            Some(descriptor.stable_route_id())
+        );
+        assert_eq!(
+            operation["x-iroha-route-auth"]["authentication"].as_str(),
+            Some("canonical_account_signature")
+        );
+        assert_eq!(
+            operation["x-iroha-canonical-auth-v1"]["body_hash_bound"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            operation["x-iroha-canonical-auth-v1"]["exact_request_target"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            operation["x-iroha-redaction-v1"]["request_body_must_not_be_logged"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(operation["requestBody"]["required"].as_bool(), Some(true));
+        let request_name = format!("iroha_core::private_swap::transport::{request}");
+        for (content, name, limit) in [
+            (
+                &operation["requestBody"]["content"],
+                request_name.as_str(),
+                route.request_limit(),
+            ),
+            (
+                &operation["responses"]["200"]["content"],
+                response,
+                PRICED_RESPONSE_MAX_BYTES_V1,
+            ),
+        ] {
+            assert_eq!(content.as_object().unwrap().len(), 1);
+            let schema = &content["application/x-norito"]["schema"];
+            assert_eq!(schema["format"].as_str(), Some("binary"));
+            assert_eq!(schema["x-iroha-norito-schema"].as_str(), Some(name));
+            assert_eq!(schema["x-iroha-norito-frame"].as_str(), Some(name));
+            assert_eq!(schema["maxLength"].as_u64(), Some(limit as u64));
+        }
+        for status in [
+            "200", "400", "401", "403", "404", "406", "413", "415", "429", "503",
+        ] {
+            assert!(private_settlement_response_is_private_no_store(
+                operation, status
+            ));
+        }
+    }
 }

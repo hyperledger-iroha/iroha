@@ -845,6 +845,26 @@ pub fn generate_mlkem_keypair_from_seed(
     let mut rng = deterministic_chacha20_rng(seed, personalization);
     generate_mlkem_keypair(suite, &mut rng)
 }
+/// Reproduce a public FIPS 203 keypair and encapsulation from literal test coins.
+///
+/// For interoperability fixtures only. The two inputs are the public test
+/// values d || z and m, with no additional pseudorandom expansion. Keeping the
+/// operations paired prevents supplying a live peer's encapsulation key.
+///
+/// # Errors
+/// Returns the underlying key generation or encapsulation error.
+#[cfg(feature = "test-vectors")]
+pub fn mlkem_test_vector(
+    suite: MlKemSuite,
+    key_coins: &[u8; 64],
+    encapsulation_coins: &[u8; 32],
+) -> Result<(MlKemKeyPair, MlKemSharedSecret, MlKemCiphertext), MlKemError> {
+    let pair = generate_mlkem_keypair_from_coins(suite, key_coins)?;
+    let (shared, ciphertext) =
+        encapsulate_mlkem_from_coins(suite, pair.public_key(), encapsulation_coins)?;
+    Ok((pair, shared, ciphertext))
+}
+
 fn generate_mlkem_keypair_from_coins(
     suite: MlKemSuite,
     coins: &[u8; 64],
@@ -1364,6 +1384,21 @@ mod tests {
             Ok(_) => panic!("ML-KEM encapsulation all-zero seed material must be rejected"),
             Err(other) => panic!("expected ML-KEM inert encapsulation seed error, got {other:?}"),
         }
+    }
+    #[cfg(feature = "test-vectors")]
+    #[test]
+    fn mlkem_test_vector_replays_literal_coins_and_preserves_validation() {
+        let suite = MlKemSuite::MlKem768;
+        let (pair, shared, ciphertext) =
+            mlkem_test_vector(suite, &[0x11; 64], &[0x22; 32]).unwrap();
+        let direct = generate_mlkem_keypair_from_coins(suite, &[0x11; 64]).unwrap();
+        assert_eq!(pair.public_key(), direct.public_key());
+        let (expected, wire) =
+            encapsulate_mlkem_from_coins(suite, direct.public_key(), &[0x22; 32]).unwrap();
+        assert_eq!(ciphertext.as_bytes(), wire.as_bytes());
+        assert_eq!(shared.as_bytes(), expected.as_bytes());
+        assert!(mlkem_test_vector(suite, &[0; 64], &[0x22; 32]).is_err());
+        assert!(mlkem_test_vector(suite, &[0x11; 64], &[0; 32]).is_err());
     }
     #[test]
     fn direct_keypair_rejects_all_zero_coin_material() {

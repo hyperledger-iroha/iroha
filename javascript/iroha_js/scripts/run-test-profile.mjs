@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { spawn } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -17,10 +17,12 @@ const TEST_DIRECTORY = path.join(SDK_DIRECTORY, "test");
 const PROFILE_FILES = Object.freeze({
   heavy: Object.freeze(["sorafsChunker.oneGib.test.js"]),
   "native-provenance": Object.freeze(["nativeBuildProvenance.test.js"]),
+  "payment-native": Object.freeze(["nativePayment.native.test.js", "nativePayment.positive.native.test.js"]),
   "sorafs-native": Object.freeze([
     "cancelAssetLockV1.test.js",
     "sorafsAppealFinanceValidation.test.js",
     "sorafsFixtureBundleValidation.test.js",
+    "sorafsGatewayKaigi.native.test.js",
     "sorafsOrderbookSubmission.test.js",
     "sorafsOrchestrator.parity.test.js",
     "sorafsPdpValidation.test.js",
@@ -29,6 +31,8 @@ const PROFILE_FILES = Object.freeze({
 
 const UNIT_EXCLUSIONS = new Set([
   "integrationTorii.test.js",
+  // The positive boundary suite consumes a fresh Rust-generated proof corpus.
+  "nativePayment.positive.native.test.js",
   ...PROFILE_FILES.heavy,
 ]);
 
@@ -58,8 +62,13 @@ function selectedTests(profile) {
   const files = PROFILE_FILES[profile];
   if (!files) {
     throw new Error(
-      `unknown JavaScript test profile ${JSON.stringify(profile)}; expected unit, native-provenance, sorafs-native, or heavy`,
+      `unknown JavaScript test profile ${JSON.stringify(profile)}; expected unit, native-provenance, payment-native, sorafs-native, or heavy`,
     );
+  }
+  // Node ignores a listed file that does not exist when another one does.
+  const missing = files.filter((file) => !existsSync(path.join(TEST_DIRECTORY, file)));
+  if (missing.length > 0) {
+    throw new Error(`JavaScript test profile ${profile} names missing files: ${missing.join(", ")}`);
   }
   return [...files];
 }

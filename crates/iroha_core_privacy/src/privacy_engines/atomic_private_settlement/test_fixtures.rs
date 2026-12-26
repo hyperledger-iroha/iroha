@@ -8,11 +8,11 @@ use crate::privacy_engines::{
     ivm_private_note::{
         PrivateNotePlaintextV1, PrivateNoteRelationProfileV1, derive_note_authority_v1,
         derive_profiled_input_commitment_v1, derive_profiled_output_commitment_v1,
-        encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1,
-        ivm_private_recipient_public_key_v1,
+        encrypt_ivm_private_hybrid_note_with_opening_v1,
+        ivm_private_hybrid_recipient_public_key_v1,
     },
 };
-use iroha_crypto::{Algorithm, Hash, HashOf, HybridKeyPair, KeyPair, Signature, SignatureOf};
+use iroha_crypto::{Algorithm, Hash, HashOf, HybridKeyPair, KeyPair, SignatureOf};
 use iroha_data_model::transaction::FeePaymentIntent;
 use iroha_data_model::{
     NetworkId, account::AccountId, asset::AssetDefinitionId, block::BlockHeader, nexus::*,
@@ -43,6 +43,7 @@ pub struct ApsSidecarMaterialFixtureV1 {
     pub validator_keys: Vec<KeyPair>,
     pub pool_governance: PrivateSettlementPoolGovernanceV1,
     pub plaintext: PrivateSettlementAuditPlaintextV1,
+    pub accounts: ApsSettlementAccountsV1,
 }
 
 #[doc(hidden)]
@@ -76,8 +77,9 @@ pub fn encrypted_outputs() -> Vec<PrivacyEncryptedOutputV1> {
     (0_u8..3)
         .map(|index| {
             let commitment = PrivacyCommitmentV1::new([0x40 + index; 32]);
-            let mut ciphertext = vec![0x80 + index; PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1];
-            ciphertext[..4].copy_from_slice(b"IPNE");
+            let mut ciphertext =
+                vec![0x80 + index; PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+            ciphertext[..4].copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
             PrivacyEncryptedOutputV1 {
                 recipient: PrivacyRecipientIdV1::new([0x50 + index; 32]),
                 ephemeral_public_key: PrivacyEncryptionKeyV1::new([0x60 + index; 32]),
@@ -142,6 +144,10 @@ pub fn encryption_opening(seed: u8) -> PrivateSettlementAuditEncryptionOpeningV1
         ephemeral_secret: core::array::from_fn(|index| {
             seed.wrapping_add(u8::try_from(index).expect("opening index fits u8"))
         }),
+        ml_kem_seed: core::array::from_fn(|index| {
+            seed.wrapping_add(0x80)
+                .wrapping_add(u8::try_from(index).expect("opening index fits u8"))
+        }),
     }
 }
 
@@ -159,7 +165,10 @@ pub fn placeholder_view_key_authorization(
         output_ordinal: 0,
         role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
         authorized_account: AccountId::new(signing.public_key().clone()),
-        recipient_view_key: [1; 32],
+        recipient_view_key: PrivateSettlementRecipientViewKeyV1::new(
+            [1; 32],
+            &[1; PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1],
+        ),
         output_active: true,
         note_spending_authority: [2; 32],
         expiry_height: 1,
@@ -171,6 +180,7 @@ pub fn placeholder_view_key_authorization(
             SignatureOf::try_new(signing.private_key(), &body)
                 .expect("placeholder authorization signs"),
         )],
+        None,
     )
 }
 
@@ -213,6 +223,7 @@ pub fn placeholder_payer_authorization(
             SignatureOf::try_new(signing.private_key(), &body)
                 .expect("placeholder payer authorization signs"),
         )],
+        None,
     )
 }
 
@@ -232,6 +243,7 @@ pub fn authorize_payer_inputs(
             SignatureOf::try_new(signer.private_key(), &body)
                 .expect("fixture payer authorization signs"),
         )],
+        None,
     );
 }
 
@@ -252,7 +264,36 @@ pub fn authorize_output_view_keys(
                     SignatureOf::try_new(signer.private_key(), &body)
                         .expect("fixture authorization signs"),
                 )],
+                None,
             );
+    }
+}
+
+/// Signing keys of the payer, recipient and public sponsor of one fixture leg.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ApsSettlementAccountsV1 {
+    pub payer: KeyPair,
+    pub recipient: KeyPair,
+    pub sponsor: KeyPair,
+}
+
+impl ApsSettlementAccountsV1 {
+    /// The canonical fixture seeds (payer `0x38`, recipient `0x39`, sponsor `0x23`) under one
+    /// signature algorithm.
+    #[doc(hidden)]
+    pub fn with_algorithm(algorithm: Algorithm) -> Self {
+        Self::with_algorithms([algorithm; 3])
+    }
+
+    /// The canonical fixture seeds under the payer, recipient and sponsor algorithms, in order.
+    #[doc(hidden)]
+    pub fn with_algorithms([payer, recipient, sponsor]: [Algorithm; 3]) -> Self {
+        Self {
+            payer: KeyPair::from_seed(vec![0x38; 32], payer),
+            recipient: KeyPair::from_seed(vec![0x39; 32], recipient),
+            sponsor: KeyPair::from_seed(vec![0x23; 32], sponsor),
+        }
     }
 }
 
@@ -261,15 +302,39 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
     min_approvals: u8,
     ordinal: u8,
 ) -> ApsSidecarMaterialFixtureV1 {
-    assert!(ordinal < 2);
-    let local = usize::from(ordinal);
-    let other = usize::from(ordinal == 0);
+    aps_sidecar_material_fixture_with_accounts_v1(
+        min_approvals,
+        ordinal,
+        ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+        PrivateSettlementCapsulePaddingV1::KiB16,
+    )
+}
+
+/// Build one valid fixture leg for the given payer, recipient and sponsor keys under a policy
+/// whose class is `padding`, sealing its capsule in that class. With the canonical Ed25519
+/// accounts and `KiB16` this is exactly the canonical fixture.
+#[doc(hidden)]
+pub fn aps_sidecar_material_fixture_with_accounts_v1(
+    min_approvals: u8,
+    ordinal: u8,
+    accounts: ApsSettlementAccountsV1,
+    padding: PrivateSettlementCapsulePaddingV1,
+) -> ApsSidecarMaterialFixtureV1 {
+    aps_sidecar_material_fixture_for_payment_v1(min_approvals, ordinal, accounts, padding, 0)
+}
+
+/// Build a payment on the same fixture route, pool and anchor. Each call generates
+/// auditor encryption keys, so callers cannot assume matching policy digests.
+/// A different payment seed selects fresh input notes, nullifiers, view keys and bundle terms.
+#[doc(hidden)]
+pub fn aps_sidecar_material_fixture_for_payment_v1(
+    min_approvals: u8,
+    ordinal: u8,
+    accounts: ApsSettlementAccountsV1,
+    padding: PrivateSettlementCapsulePaddingV1,
+    payment_seed: u8,
+) -> ApsSidecarMaterialFixtureV1 {
     assert!((1..=2).contains(&min_approvals));
-    let route = route(7 + u64::from(ordinal));
-    let signing = KeyPair::from_seed(vec![0x21; 32], Algorithm::Ed25519);
-    let auditor = AccountId::new(signing.public_key().clone());
-    let mut hybrid_rng = iroha_crypto::rng_from_seed_slice(b"sidecar auditor encryption key");
-    let hybrid = HybridKeyPair::generate(&mut hybrid_rng).expect("hybrid key");
     let mut additional_auditors = Vec::new();
     if min_approvals == 2 {
         let additional_signing = KeyPair::from_seed(vec![0x31; 32], Algorithm::Ed25519);
@@ -284,6 +349,43 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
             hybrid: additional_hybrid,
         });
     }
+    sidecar_material(
+        ordinal,
+        accounts,
+        padding,
+        additional_auditors,
+        payment_seed,
+    )
+}
+
+/// Seal a fixture for a unanimous policy containing the primary auditor and
+/// each supplied credential. The capsule and all dependent bindings are rebuilt.
+#[doc(hidden)]
+pub fn aps_sidecar_material_fixture_with_auditors_v1(
+    ordinal: u8,
+    accounts: ApsSettlementAccountsV1,
+    padding: PrivateSettlementCapsulePaddingV1,
+    additional_auditors: Vec<ApsAuditorCredentialV1>,
+) -> ApsSidecarMaterialFixtureV1 {
+    sidecar_material(ordinal, accounts, padding, additional_auditors, 0)
+}
+
+fn sidecar_material(
+    ordinal: u8,
+    accounts: ApsSettlementAccountsV1,
+    padding: PrivateSettlementCapsulePaddingV1,
+    additional_auditors: Vec<ApsAuditorCredentialV1>,
+    payment_seed: u8,
+) -> ApsSidecarMaterialFixtureV1 {
+    let min_approvals = u8::try_from(additional_auditors.len() + 1).expect("fixture auditor count");
+    assert!(ordinal < 2);
+    let local = usize::from(ordinal);
+    let other = usize::from(ordinal == 0);
+    let route = route(7 + u64::from(ordinal));
+    let signing = KeyPair::from_seed(vec![0x21; 32], Algorithm::Ed25519);
+    let auditor = AccountId::new(signing.public_key().clone());
+    let mut hybrid_rng = iroha_crypto::rng_from_seed_slice(b"sidecar auditor encryption key");
+    let hybrid = HybridKeyPair::generate(&mut hybrid_rng).expect("hybrid key");
     let mut governed_auditors = vec![PrivateSettlementAuditorV1 {
         auditor_id: auditor.clone(),
         signing_key: signing.public_key().clone(),
@@ -308,6 +410,7 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         activation_height: 5,
         retirement_height: Some(500),
         min_approvals,
+        capsule_padding: padding,
         auditors: governed_auditors,
     })
     .expect("policy");
@@ -330,19 +433,24 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         validator_pops,
     };
     let authority_digest = authority.digest().expect("authority digest");
-    let sponsor_key = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
-    let mut manifest = AtomicPrivateSettlementV1 {
-        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
-        network_id: network(1),
-        bundle_id: hash(0x24),
-        authority_context_height: 10,
-        expiry_height: 100,
-        sponsor: AccountId::new(sponsor_key.public_key().clone()),
-        public_fee_intent: FeePaymentIntent::authority(Vec::new(), None),
-        fee_intent_digest: hash(0x25),
-        reimbursement_terms_commitment: hash(0x26),
-        reimbursement_leg_ordinal: ordinal,
-        legs: vec![
+    let ApsSettlementAccountsV1 {
+        payer,
+        recipient,
+        sponsor: sponsor_key,
+    } = accounts.clone();
+    let mut manifest = AtomicPrivateSettlementV1::new(
+        ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        network(1),
+        hash(0x24),
+        10,
+        100,
+        AccountId::new(sponsor_key.public_key().clone()),
+        None,
+        FeePaymentIntent::authority(Vec::new(), None),
+        hash(0x25),
+        hash(0x26),
+        ordinal,
+        vec![
             PrivateSettlementLegCommitmentV1 {
                 ordinal,
                 route,
@@ -364,13 +472,11 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
                 delta_digest: hash(0x2F),
             },
         ],
-    };
+    );
     manifest.legs.sort_unstable_by_key(|leg| leg.ordinal);
     manifest.fee_intent_digest = manifest
         .computed_fee_intent_digest()
         .expect("fee intent digest");
-    let payer = KeyPair::from_seed(vec![0x38; 32], Algorithm::Ed25519);
-    let recipient = KeyPair::from_seed(vec![0x39; 32], Algorithm::Ed25519);
     let asset_definition_id = AssetDefinitionId::derive_from_components(
         DomainId::try_new("bank-a", "regulated").expect("fixture domain"),
         "cbdc".parse().expect("fixture asset name"),
@@ -390,10 +496,12 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
     .expect("restricted pool governance");
     let input_spending_secrets = [[0x81; 32], [0x82; 32]];
     let output_spending_secrets = [[0x91; 32], [0x92; 32], [0x93; 32]];
-    let output_view_secrets = [[0xA1; 32], [0xA2; 32], [0xA3; 32]];
-    let output_view_keys = output_view_secrets
-        .map(|secret| ivm_private_recipient_public_key_v1(&secret).expect("recipient view key"));
+    let output_view_secrets = [0xA1, 0xA2, 0xA3].map(|seed| [seed ^ payment_seed; 64]);
+    let output_view_keys = output_view_secrets.map(|secret| {
+        ivm_private_hybrid_recipient_public_key_v1(&secret).expect("recipient view key")
+    });
     let mut plaintext = PrivateSettlementAuditPlaintextV1 {
+        account_batch: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: manifest.network_id,
         bundle_id: manifest.bundle_id,
@@ -403,35 +511,38 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         payer: AccountId::new(payer.public_key().clone()),
         payer_authorization: placeholder_payer_authorization(&payer),
         recipient: AccountId::new(recipient.public_key().clone()),
-        sponsor: manifest.sponsor.clone(),
+        sponsor: manifest.sponsor().clone(),
         asset_definition_id,
         asset_binding_salt: [0x3A; 32],
         amount: 42,
         sponsor_reimbursement_amount: 5,
         fee_intent_digest: manifest.fee_intent_digest,
         settlement_expiry_height: manifest.expiry_height,
-        reimbursement_terms_salt: [0x3B; 32],
+        reimbursement_terms_salt: [0x3B ^ payment_seed; 32],
         memo: b"settlement memo canary".to_vec(),
         policy_references: vec![pool_governance.governance_digest],
-        inputs: vec![active_opening(0x90, 47), dummy_opening(0x91)],
+        inputs: vec![
+            active_opening(0x90 ^ payment_seed, 47),
+            dummy_opening(0x91 ^ payment_seed),
+        ],
         outputs: vec![
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
-                recipient_view_key: output_view_keys[0],
+                recipient_view_key: output_view_keys[0].clone(),
                 view_key_authorization: placeholder_view_key_authorization(&recipient),
                 encryption_opening: encryption_opening(0xB1),
                 note: active_opening(0x40, 42),
             },
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::PayerChange,
-                recipient_view_key: output_view_keys[1],
+                recipient_view_key: output_view_keys[1].clone(),
                 view_key_authorization: placeholder_view_key_authorization(&payer),
                 encryption_opening: encryption_opening(0xC1),
                 note: dummy_opening(0x41),
             },
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::SponsorReimbursement,
-                recipient_view_key: output_view_keys[2],
+                recipient_view_key: output_view_keys[2].clone(),
                 view_key_authorization: placeholder_view_key_authorization(&sponsor_key),
                 encryption_opening: encryption_opening(0xD1),
                 note: active_opening(0x42, 5),
@@ -445,9 +556,10 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         .expect("reimbursement terms");
     manifest.bundle_id = manifest.computed_bundle_id().expect("bundle id");
     plaintext.bundle_id = manifest.bundle_id;
-    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let mut encrypted_outputs = encrypted_outputs();
     let mut statement = PrivateSettlementProofStatementV1 {
+        account_funding: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),
@@ -458,13 +570,11 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         authority_context_height: manifest.authority_context_height,
         pool_id: manifest.legs[local].pool_id,
         asset_binding_commitment: manifest.legs[local].asset_binding_commitment,
-        old_root: PrivacyRootV1::new([0x31; 32]),
-        new_root: PrivacyRootV1::new([0x34; 32]),
-        old_epoch: 1,
-        new_epoch: 2,
+        anchor_root: PrivacyRootV1::new([0x31; 32]),
+        anchor_epoch: 1,
         nullifiers: vec![
-            PrivacyNullifierV1::new([0x32; 32]),
-            PrivacyNullifierV1::new([0x33; 32]),
+            PrivacyNullifierV1::new([0x32 ^ payment_seed; 32]),
+            PrivacyNullifierV1::new([0x33 ^ payment_seed; 32]),
         ],
         output_commitments: encrypted_outputs
             .iter()
@@ -546,14 +656,15 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
             derive_profiled_output_commitment_v1(&note, index, settlement_relation)
                 .expect("output commitment");
         encrypted_outputs.push(
-            encrypt_ivm_private_wallet_note_for_commitment_with_opening_v1(
+            encrypt_ivm_private_hybrid_note_with_opening_v1(
                 &mut output_rng,
                 statement.pool_id,
                 program_id,
                 &note,
                 output.note.commitment,
-                output.recipient_view_key,
+                &output.recipient_view_key,
                 &output.encryption_opening.ephemeral_secret,
+                &output.encryption_opening.ml_kem_seed,
             )
             .expect("encrypted output"),
         );
@@ -592,7 +703,6 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
     let audit_capsule = seal_private_settlement_audit_capsule_v1_with_rng(
         &audit_plaintext,
         aad,
-        PrivateSettlementCapsulePaddingV1::KiB16,
         &policy,
         &mut capsule_rng,
     )
@@ -605,16 +715,15 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         statement: statement.clone(),
         proof,
         delta: PrivateSettlementDeltaV1 {
+            account_batch_digest: None,
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             bundle_id: statement.bundle_id,
             leg_ordinal: statement.leg_ordinal,
             route,
             pool_id: statement.pool_id,
             asset_binding_commitment: statement.asset_binding_commitment,
-            old_root: statement.old_root,
-            new_root: statement.new_root,
-            old_epoch: statement.old_epoch,
-            new_epoch: statement.new_epoch,
+            anchor_root: statement.anchor_root,
+            anchor_epoch: statement.anchor_epoch,
             nullifiers: statement.nullifiers.clone(),
             output_commitments: statement.output_commitments.clone(),
             encrypted_outputs,
@@ -639,7 +748,7 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
                 retention_until_height: 120,
             },
             signers_bitmap: 0b0111,
-            aggregate_signature: vec![1; 96],
+            quorum_signature: PrivateSettlementQuorumSignatureV1::BlsNormal([1; 96].into()),
         },
     };
     payload.delta.proof_digest = payload.proof_digest();
@@ -659,22 +768,11 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         .availability
         .signature_preimage()
         .expect("availability preimage");
-    let availability_signatures = validator_keys[..3]
-        .iter()
-        .map(|key| {
-            Signature::try_new(key.private_key(), &availability_preimage)
-                .expect("availability signature")
-                .payload()
-                .to_vec()
-        })
-        .collect::<Vec<_>>();
-    let signature_refs = availability_signatures
-        .iter()
-        .map(Vec::as_slice)
-        .collect::<Vec<_>>();
-    payload.availability.aggregate_signature =
-        iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-            .expect("availability aggregate");
+    payload.availability.quorum_signature = PrivateSettlementQuorumSignatureV1::sign_by_members(
+        [&validator_keys[0], &validator_keys[1], &validator_keys[2]],
+        &availability_preimage,
+    )
+    .expect("availability quorum");
     manifest.legs[local].availability_certificate_digest = payload
         .availability
         .digest()
@@ -700,6 +798,7 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         validator_keys,
         pool_governance,
         plaintext,
+        accounts,
     }
 }
 

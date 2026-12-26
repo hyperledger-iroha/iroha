@@ -376,6 +376,38 @@ fn prepared_bundle_verifier_accepts_exact_canonical_resultless_proposal() {
     assert_eq!(validated.validator_pops().len(), 4);
 }
 #[test]
+fn prepared_bundle_verifier_names_no_signer_for_a_witness_that_does_not_bind() {
+    // `with_authority` keeps the carried witness, so the first transaction's
+    // witness binds neither its new authority nor the verifier key.
+    let (manifest, key_pair, block, _) = prepared_proposal_fixture();
+    let other = checked_genesis_fixture_keypair();
+    let verifier = checked_genesis_fixture_keypair();
+    let transactions = block
+        .external_transactions()
+        .cloned()
+        .enumerate()
+        .map(|(index, transaction)| {
+            if index == 0 {
+                transaction.with_authority(AccountId::new(other.public_key().clone()))
+            } else {
+                transaction
+            }
+        })
+        .collect();
+    let block = SignedBlock::genesis(transactions, key_pair.private_key(), None, None);
+    let wire = block
+        .encode_wire()
+        .expect("encode modified verifier fixture");
+    let error =
+        validate_prepared_genesis_bundle(&wire, &manifest, verifier.public_key(), block.hash())
+            .expect_err("a witness that does not bind its authority must fail");
+    assert_eq!(
+        error.to_string(),
+        "signed genesis authority witness is refused: \
+         transaction authority witness does not match the authority"
+    );
+}
+#[test]
 fn prepared_bundle_verifier_rejects_noncanonical_wrong_hash_and_key() {
     let (manifest, key_pair, block, wire) = prepared_proposal_fixture();
     let wrong_hash = HashOf::from_untyped_unchecked(Hash::new(b"wrong genesis hash"));

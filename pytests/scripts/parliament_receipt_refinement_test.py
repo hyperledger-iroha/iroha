@@ -28,9 +28,23 @@ def test_installed_custody_program(gate, rules):
     ("status", "ExecutionFailed,", "ExecutionFailed, Another,"),
     ("new", "receipts: Vec::new()", "receipts: vec![receipt]"),
     ("validate", " | GovernanceAttemptStatusV1::Superseded", " | GovernanceAttemptStatusV1::Active"),
-    ("fits", "< u64::from", "<= u64::from"),
-    ("admit", "receipt.anchor.position <=", "receipt.anchor.position <"),
-    ("admit", "held.governance_attempt_id == receipt.governance_attempt_id", "false"),
+    ("fits", "self.receipts.len()", "0"),
+    ("count_fits", "< u64::from", "<= u64::from"),
+    ("check_next", "receipt.anchor.position <=", "receipt.anchor.position <"),
+    ("check_next", "held.borrow().governance_attempt_id == receipt.governance_attempt_id", "false"),
+    ("check_next", "receipt.validate().map_err(Error::Receipt)?;", ""),
+    ("check_next", "receipt.anchor.timestamp_ms != timestamp_ms", "false"),
+    ("check_next", "canonical_frame_len(receipt)", "canonical_frame_len(&height)"),
+    ("check_next", "Self::count_fits(previous.len())", "true"),
+    ("validate_ordered", "receipts.first()", "receipts.last()"),
+    ("validate_ordered", "first.anchor.height", "receipt.anchor.height"),
+    ("validate_ordered", "first.anchor.timestamp_ms", "receipt.anchor.timestamp_ms"),
+    ("validate_ordered", "receipts.iter().enumerate()", "receipts.iter().enumerate().skip(1)"),
+    ("validate_ordered", "&receipts[..index]", "&receipts[..0]"),
+    ("validate_ordered", ")?;", ");"),
+    ("admit", "self.height, self.timestamp_ms", "receipt.anchor.height, receipt.anchor.timestamp_ms"),
+    ("admit", "&self.receipts, &receipt", "&[], &receipt"),
+    ("admit", "&receipt)?;", "&receipt);"),
     ("admit", "try_reserve(1)", "try_reserve(0)"),
     ("admit", "self.receipts.push(receipt);", ""),
     ("count", "= 16;", "= 17;"),
@@ -47,6 +61,8 @@ def test_changed_receipt_rules_are_rejected(gate, rules, method, before, after):
 def test_publishing_before_reservation_is_detected(gate, rules):
     actual = gate.sources()["admit"]
     push = "self.receipts.push(receipt);"
-    body = actual.replace(push, "").replace("let bytes =", push + "let bytes =")
+    check = "Self::check_next("
+    assert actual.count(push) == actual.count(check) == 1
+    body = actual.replace(push, "").replace(check, push + check)
     with pytest.raises(ValueError, match="Rust items differ"):
         gate.match_rust_tokens({"admit": body}, {"admit": rules["admit"]}, ROOT)

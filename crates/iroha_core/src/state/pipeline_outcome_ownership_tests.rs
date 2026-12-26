@@ -155,7 +155,7 @@ fn assert_pipeline_receipt_has_canonical_owner(nested: bool) {
             &HashOf::new(output),
             &attempt.output_merkle_commitment().unwrap()
         ));
-        overlay.verify_execution_output_seal(&attempt).unwrap();
+        overlay.verified_execution_output(&attempt).unwrap();
         let wire = attempt.encode_wire().unwrap();
         if let Some(expected) = &expected_wire {
             assert_eq!(&wire, expected);

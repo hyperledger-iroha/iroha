@@ -97,7 +97,6 @@ AVAILABILITY_KINDS = {"PayloadManifest", "PayloadRow"}
 # ---------------------------------------------------------------------------
 # Items
 
-_HEADER = re.compile(r"fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{")
 _TOKEN = re.compile(r"::(sign|sign_prepare|sign_proposal)\b")
 _CORE_SIGN = re.compile(r"(?:\w+::)*(?:<impl Core>|Core)::sign")
 _SIGNER = re.compile(r"<(.+) as (?:[\w:]+::)?Signer>::(\w+)")
@@ -119,20 +118,22 @@ def _lines(mir):
 def _body(mir, lineno):
     """(name, params, ret, body) of the function whose header is at `lineno` (1-based)."""
     lines = _lines(mir)
-    m = _HEADER.fullmatch(lines[lineno - 1])
-    require(m, f"function header at line {lineno}")
+    name, params, result = reader.function_header(lines[lineno - 1])
     end = lineno
     while end < len(lines) and lines[end] != "}":
         end += 1
-    require(end < len(lines), f"unterminated {m[1]}")
-    return m[1], m[2], m[3], "\n".join(lines[lineno:end])
+    require(end < len(lines), f"unterminated {name}")
+    return name, params, result, "\n".join(lines[lineno:end])
 
 
 def _unique(mir, pattern, what):
     """The single function (lineno, name, params, ret, body) whose header matches `pattern`,
     ignoring compile-time (CTFE) copies identical to it."""
-    hits = [i for i, line in enumerate(_lines(mir), 1)
-            if line.startswith("fn ") and re.fullmatch(pattern, line)]
+    # Keep the pinned scan inside this function on Python 3.11 and later.
+    hits = []
+    for i, line in enumerate(_lines(mir), 1):
+        if line.startswith("fn ") and re.fullmatch(pattern, line):
+            hits.append(i)
     require(hits, f"missing {what}")
     bodies = {_body(mir, i) for i in hits}
     require(len(bodies) == 1, f"{len(hits)} different definitions of {what}")
@@ -140,8 +141,10 @@ def _unique(mir, pattern, what):
 
 
 def _const_body(mir, pattern, what):
-    hits = [i for i, line in enumerate(_lines(mir), 1)
-            if line.startswith("const ") and re.fullmatch(pattern, line)]
+    hits = []
+    for i, line in enumerate(_lines(mir), 1):
+        if line.startswith("const ") and re.fullmatch(pattern, line):
+            hits.append(i)
     require(len(hits) == 1, f"{len(hits)} definitions of {what}")
     lines = _lines(mir)
     end = hits[0]
@@ -169,11 +172,10 @@ def scan(mir):
     current = None
     for lineno, line in enumerate(_lines(mir), 1):
         if line.startswith("fn "):
-            m = _HEADER.fullmatch(line)
-            require(m, f"function header at line {lineno}")
-            current = (display(m[1]), lineno)
-            if _TOKEN.search(m[1]):
-                definitions.append((display(m[1]), lineno, m[1], m[2], m[3]))
+            name, params, result = reader.function_header(line)
+            current = (display(name), lineno)
+            if _TOKEN.search(name):
+                definitions.append((display(name), lineno, name, params, result))
             continue
         if line == "}" or line.startswith(("const ", "static ", "alloc", "// ")):
             current = None
@@ -210,10 +212,10 @@ def _definitions(mir):
             require(re.fullmatch(r"machine::<impl at " + re.escape(SRC) + r"machine/mod\.rs:\d+:\d+: \d+:\d+>::sign",
                                  name), "Core::sign owner")
             require(params == "_1: &mut Core, _2: usize, _3: SigningKind, _4: u64, _5: u64, _6: &[u8]"
-                    and ret == "std::option::Option<Signature>", "Core::sign signature")
+                    and ret == "std::option::Option<IndividualWire>", "Core::sign signature")
         else:
             require(params.startswith("_1: &Self, ")
-                    and ret == "std::result::Result<Signature, SigningError>", f"{caller} signature")
+                    and ret == "std::result::Result<IndividualWire, SigningError>", f"{caller} signature")
 
 
 # ---------------------------------------------------------------------------
@@ -630,11 +632,11 @@ CORE_SIGN_BODY = """
 3 _14 = discriminant(_10); | switchInt(move _14) -> [0: bb5, 1: bb6, otherwise: bb4];
 4 unreachable;
 5 _15 = copy ((_10 as Continue).0: &machine::LocalKey); | _9 = &((*_15).1: std::option::Option<std::sync::Arc<dyn crypto::Signer>>); | _8 = std::option::Option::<Arc<dyn Signer>>::as_ref(move _9) -> [return: bb7, unwind continue];
-6 _0 = <std::option::Option<Signature> as FromResidual<std::option::Option<Infallible>>>::from_residual(const std::option::Option::<Infallible>::None) -> [return: bb13, unwind continue];
+6 _0 = <std::option::Option<IndividualWire> as FromResidual<std::option::Option<Infallible>>>::from_residual(const std::option::Option::<Infallible>::None) -> [return: bb13, unwind continue];
 7 _7 = <std::option::Option<&Arc<dyn Signer>> as Try>::branch(move _8) -> [return: bb8, unwind continue];
 8 _16 = discriminant(_7); | switchInt(move _16) -> [0: bb9, 1: bb10, otherwise: bb4];
 9 _17 = copy ((_7 as Continue).0: &std::sync::Arc<dyn crypto::Signer>); | _19 = <Arc<dyn Signer> as Deref>::deref(copy _17) -> [return: bb11, unwind continue];
-10 _0 = <std::option::Option<Signature> as FromResidual<std::option::Option<Infallible>>>::from_residual(const std::option::Option::<Infallible>::None) -> [return: bb13, unwind continue];
+10 _0 = <std::option::Option<IndividualWire> as FromResidual<std::option::Option<Infallible>>>::from_residual(const std::option::Option::<Infallible>::None) -> [return: bb13, unwind continue];
 11 _18 = <dyn Signer as Signer>::sign(copy _19, copy _6) -> [return: bb12, unwind continue];
 12 _0 = Core::signing_outcome(copy _1, copy _3, copy _4, copy _5, copy _18) -> [return: bb13, unwind continue];
 13 return;

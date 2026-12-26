@@ -10,6 +10,9 @@ pub(crate) mod tests_runtime_handlers {
     include!("lib_runtime_handlers/part_7.rs");
     include!("lib_runtime_handlers/part_8.rs");
     include!("lib_runtime_handlers/part_9.rs");
+    mod hosted_http_gateway {
+        include!("lib_runtime_handlers/hosted_http.rs");
+    }
     include!("lib_runtime_handlers/da_query_auth.rs");
     include!("lib_runtime_handlers/da_ingest_http.rs");
     include!("lib_runtime_handlers/account_asset_visibility.rs");
@@ -19,6 +22,9 @@ pub(crate) mod tests_runtime_handlers {
     include!("lib_runtime_handlers/current_transaction_admission.rs");
     include!("lib_runtime_handlers/anonymous_ballot_http.rs");
     include!("lib_runtime_handlers/ledger_state_rows_http.rs");
+    include!("lib_runtime_handlers/kaigi_membership_http.rs");
+    include!("lib_runtime_handlers/governance_account_reads_http.rs");
+    include!("lib_runtime_handlers/game_session_proof.rs");
     include!("lib_runtime_handlers/iso_payment_outcome.rs");
     include!("lib_runtime_handlers/signed_attachment_refusal.rs");
     include!("lib_runtime_handlers/iso_payment_outcome_past_fetch_budget.rs");

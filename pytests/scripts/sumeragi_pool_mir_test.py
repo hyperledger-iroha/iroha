@@ -28,16 +28,44 @@ def test_regenerates(gate, sumeragi_reducer_mir):
     assert gate.program(sumeragi_reducer_mir) == gate.OUTPUT.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(("header", "operand", "frame"), [
+    ("::signer(_1: &Core)", "Option::<Me>::filter::<", "signer"),
+    ("::my_index(_1: &Core)", "const ZeroSized: ", "myIndex"),
+    ("::report(_1: &mut Core", "as Iterator>::filter::<", "report"),
+])
+def test_frame_rejects_foreign_closure(gate, sumeragi_reducer_mir, header, operand, frame):
+    """A closure at the same line and column in a different module has a different owner."""
+    owner = operand + "{closure@crates/iroha_sumeragi/src/machine/"
+    mutated = replace_in_item(sumeragi_reducer_mir, header, owner + "mod.rs:", owner + "votes.rs:")
+    with pytest.raises(gate.Unsupported, match=rf"{frame} bb\d+ frame projection"):
+        gate.project_frames(mutated)
+
+
 @pytest.mark.parametrize(("header", "old", "new"), [
     # Treat an already occupied slot as free. This would overwrite custody.
-    ("::pool_insert(_1: &mut Core", "0: bb3, otherwise: bb18", "0: bb3, otherwise: bb3"),
+    ("::pool_insert(_1: &mut Core", "0: bb3, otherwise: bb19", "0: bb3, otherwise: bb3"),
+    # Neither allocation ownership nor replacement cleanup may redirect a vote.
+    ("::insert(_1: &mut Pools", "drop((*_17)) -> [return: bb7, unwind: bb8]",
+     "drop((*_17)) -> [return: bb9, unwind: bb8]"),
+    ("::insert(_1: &mut Pools", "bb8 (cleanup): {\n        (*_17) = move _18;",
+     "bb8 (cleanup): {\n        (*_17) = std::option::Option::<Vote>::None;"),
+    ("::insert(_1: &mut Pools", "switchInt(copy _20) -> [0: bb11, otherwise: bb13]",
+     "switchInt(copy _20) -> [0: bb13, otherwise: bb11]"),
+    ("fn form_qc::{closure#1}", "<IndividualWire as Clone>::clone(move _3)",
+     "other_signature(move _3)"),
+    ("::route(_1: &mut Core", "_26 = <Vote as Clone>::clone(copy _2)",
+     "_26 = other_vote(copy _2)"),
+    ("::clone(_1: &Vote) -> Vote", "height: move _8, view: move _10",
+     "height: move _10, view: move _8"),
+    ("::clone(_1: &signatures::Storage) -> signatures::Storage",
+     "_0 = signatures::Storage::Pq(move _6)", "_0 = other_signature(move _6)"),
     # Suppress the duplicate check while keeping set and padding validation.
     ("fn form_qc(", "0: bb45, otherwise: bb48", "0: bb45, otherwise: bb45"),
     # A full quorum can no longer form when this comparison includes equality.
     ("::try_form_qc(_1: &mut Core", "_14 = Lt(move _15, copy _12)", "_14 = Le(move _15, copy _12)"),
     # Call try_commit even after try_prepare left the original height.
-    ("::raise_stage(_1: &mut Core", "0: bb24, otherwise: bb23", "0: bb23, otherwise: bb23"),
-    ("::on_vote(_1: &mut Core", "0: bb39, otherwise: bb42", "0: bb39, otherwise: bb39"),
+    ("::raise_stage(_1: &mut Core", "0: bb27, otherwise: bb26", "0: bb26, otherwise: bb26"),
+    ("::on_vote(_1: &mut Core", "0: bb39, otherwise: bb49", "0: bb39, otherwise: bb39"),
     ("fn form_qc(", "_22 = Gt(move _23, copy _11)", "_22 = Ge(move _23, copy _11)"),
     # Both fields are u64s. A type-only checker would accept this preimage.
     ("::preimage(_1: &Vote)", "_6 = copy ((*_1).4: u64);", "_6 = copy ((*_1).3: u64);"),

@@ -54,12 +54,31 @@ fn bridge_finality_response_checks_scope_and_returns_the_authenticated_block() {
             .and_then(|candidate| candidate.verify_next(&mut staged))
             .is_err()
     );
+    let mut response = read(staged.root_scope());
+    response.client = response
+        .client
+        .with_request_deadline(std::time::Instant::now());
+    let Err(error) = response.prepare_next() else {
+        panic!("expired proof response was prepared");
+    };
+    assert!(matches!(
+        error.downcast_ref::<crate::Error>(),
+        Some(crate::Error::Timeout {
+            operation: "activation evidence"
+        })
+    ));
     let mut expired = read(staged.root_scope()).prepare_next().unwrap();
     expired.client = expired
         .client
         .with_request_deadline(std::time::Instant::now());
     let error = expired.verify_next(&mut staged).unwrap_err();
     assert!(error.to_string().contains("deadline elapsed"));
+    assert!(matches!(
+        error.downcast_ref::<crate::Error>(),
+        Some(crate::Error::Timeout {
+            operation: "activation evidence"
+        })
+    ));
     assert_eq!(staged.authenticated_height(), None);
     let prepared = read(staged.root_scope()).prepare_next().unwrap();
     let (prepared_proof, prepared_block) = prepared.verify_next(&mut staged).unwrap();

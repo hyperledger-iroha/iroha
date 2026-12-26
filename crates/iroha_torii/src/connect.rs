@@ -1564,6 +1564,7 @@ impl Bus {
                 proto::ConnectControlV1::Approve {
                     wallet_ct,
                     account_id,
+                    account_public_key,
                     permissions,
                     proof,
                     sig_wallet,
@@ -1632,9 +1633,14 @@ impl Bus {
                             return;
                         }
                     };
-                    let Some(signatory) = account.try_signatory() else {
+                    // Only a single-key account approves a session
+                    // (`specs/account_id_commitment.md` section 6.4). The
+                    // frame decoder already admitted `account_public_key` as a
+                    // canonical key; the verifier binds it to the account
+                    // before it checks the signature.
+                    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
                         drop(approved);
-                        warn!(sid = ?hex::encode(frame.sid), "connect: rejecting approval for a multisig account without a typed intent");
+                        warn!(sid = ?hex::encode(frame.sid), "connect: rejecting approval for an account that is not single key");
                         self.terminate_session_if_current(
                             frame.sid,
                             &sess,
@@ -1643,9 +1649,9 @@ impl Bus {
                         )
                         .await;
                         return;
-                    };
+                    }
                     if let Err(error) = connect_sdk::verify_wallet_approval_signature(
-                        signatory,
+                        account_public_key,
                         &open_binding.constraints,
                         &frame.sid,
                         &open_binding.app_pk,
@@ -2889,7 +2895,7 @@ struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            frame_max_bytes: 64_000,
+            frame_max_bytes: iroha_config::parameters::defaults::connect::FRAME_MAX_BYTES,
             relay_enabled: true,
             relay_strategy: RelayStrategy::Broadcast,
             ws_max_sessions: 10_000,

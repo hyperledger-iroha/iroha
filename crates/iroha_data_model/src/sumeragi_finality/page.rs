@@ -312,7 +312,19 @@ impl SumeragiFinalityVerifier {
                 if stop.load(atomic::Ordering::Relaxed) {
                     return None;
                 }
-                tip = Some(worker.verify(proof).ok()?);
+                let verified = worker.verify(proof).ok()?;
+                let schedule = &verified.commitment().schedule;
+                if parent.is_some()
+                    && schedule.boundary.is_some()
+                    && schedule.current.authorization.epoch != 0
+                    && worker.selection_for(&schedule.current).is_none()
+                {
+                    // The selecting result may belong to another worker. Even
+                    // plain Retain must not silently skip its pending election.
+                    // Fall back to the original contiguous verifier.
+                    return None;
+                }
+                tip = Some(verified);
             }
             tip
         })?;

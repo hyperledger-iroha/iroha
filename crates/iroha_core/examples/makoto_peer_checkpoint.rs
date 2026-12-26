@@ -29,7 +29,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str = "makoto_peer_checkpoint --genesis SIGNED_BLOCK --genesis-hash HASH --chain-id LABEL --store KURA_DIRECTORY [--store-owner UID] [--chain-discriminant U16] (--last-height N | --anchor N | --tip N | --receipts N)";
 
 fn hex(data: &[u8]) -> String {
-    data.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(data)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,7 +242,8 @@ fn checkpoint(
         norito::json!({"key": (hex(member.public_key.to_bytes().1)), "pop": (hex(&member.proof_of_possession))})
     }).collect();
     let mut doc = norito::json!({
-        "height": at, "block_hash": (hex(hash.as_bytes())),
+        "height": at, "block_hash": (hex(hash.as_bytes())), "wire_profile": 2,
+        "genesis_hash": (hex(genesis.hash().as_ref())), "chain_id_hex": (hex(chain.as_bytes())),
         "execution_result": (hex(result.as_bytes())), "instance": instance,
         "epochs": [{
             "epoch": (id.epoch), "context": (hex(id.context.as_bytes())), "first": (at + 1), "last": (selected.authorization.last_height),
@@ -258,8 +259,6 @@ fn checkpoint(
             "iroha_block_hash".into(),
             hex(previous.header().hash().as_ref()).into(),
         );
-        fields.insert("genesis_hash".into(), hex(genesis.hash().as_ref()).into());
-        fields.insert("chain_id_hex".into(), hex(chain.as_bytes()).into());
     }
     Ok(doc)
 }
@@ -342,14 +341,21 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_core::kura::BlockStore;
+    use iroha_core::{
+        kura::BlockStore,
+        state::{World, WorldReadOnly},
+    };
 
     #[test]
-    fn founding_runtime_selection_matches_the_original_world_cell() {
-        assert_eq!(
-            baseline_runtime_selection().unwrap(),
-            "58c67be9f7e7c326b8dfb0222d0174a597989b52205a7a81d2adb832bc8c7d8b"
-        );
+    fn founding_runtime_selection_matches_the_original_world_cell() -> Result<()> {
+        // Catalog additions can change the selection. Compare the checkpoint
+        // exporter with the value a fresh World actually commits.
+        let world = World::new();
+        let cell = iroha_data_model::sumeragi_finality::world_state_value_hash_v1(
+            world.view().runtime_selection(),
+        )?;
+        assert_eq!(baseline_runtime_selection()?, hex(cell.as_ref()));
+        Ok(())
     }
 
     const GENESIS: &[u8] =
@@ -357,7 +363,6 @@ mod tests {
     const NEXT: &[u8] = include_bytes!("../../../fixtures/core/first_release_history/block-2.wire");
     const THIRD: &[u8] =
         include_bytes!("../../../fixtures/core/first_release_history/block-3.wire");
-    const PIN: &str = "b6fbb15d1ca0259dcdbd5f55b06687c3e36665e3a11de9aa13f1c55871c6cb99";
 
     #[test]
     fn reconstructs_every_captured_checkpoint_field_from_published_evidence() -> Result<()> {
@@ -365,6 +370,13 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("kura");
         fs::create_dir(&path)?;
+        let manifest: Value = norito::json::from_slice(include_bytes!(
+            "../../../fixtures/core/first_release_history/manifest.json"
+        ))?;
+        let pin = manifest["blocks"][0]["block_hash"]
+            .as_str()
+            .ok_or("missing genesis pin")?;
+        let chain = manifest["chain_id"].as_str().ok_or("missing chain ID")?;
         let root = temp.path().join("signed.nrt");
         let proposal = decode_framed_signed_block(GENESIS)?.canonical_resultless_proposal()?;
         fs::write(&root, proposal.encode_wire()?)?;
@@ -374,8 +386,8 @@ mod tests {
         let args = || Args {
             chain_discriminant: None,
             genesis: root.clone(),
-            hash: PIN.into(),
-            chain: "sumeragi-node-test".into(),
+            hash: pin.into(),
+            chain: chain.into(),
             store: path.clone(),
             #[cfg(unix)]
             owner: None,
@@ -384,10 +396,7 @@ mod tests {
         assert!(export(args()).is_err());
         store.append_block_to_chain(&decode_framed_signed_block(NEXT)?)?;
         let actual: Value = norito::json::from_str(&export(args())?)?;
-        let expected: Value = norito::json::from_slice(include_bytes!(
-            "../../../tests/interop/makoto/observer_checkpoint.json"
-        ))?;
-        assert_eq!(actual, expected);
+        assert_eq!(actual, manifest["observer_checkpoint"]);
         #[cfg(unix)]
         assert!(
             export(Args {
@@ -414,6 +423,7 @@ mod tests {
         let third_root = hex::decode(third["world_root"].as_str().unwrap())?;
         assert_eq!((second_root.len(), third_root.len()), (32, 32));
         assert_ne!(second_root, third_root);
+        assert_eq!(third["world_root"], manifest["world_state_root"]);
         let receipts_at = |height| -> Result<Value> {
             Ok(norito::json::from_str(&export(Args {
                 output: Output::Receipts(height),
@@ -427,9 +437,6 @@ mod tests {
         assert_eq!(receipts_at(2)?, Value::Array(vec![second]));
         assert!(receipts_at(1).is_err());
         assert!(receipts_at(4).is_err());
-        let manifest: Value = norito::json::from_slice(include_bytes!(
-            "../../../fixtures/core/first_release_history/manifest.json"
-        ))?;
         let pinned = &manifest["execution_tip"];
         assert_eq!(third["height"], pinned["height"]);
         for field in ["core_hash", "result"] {
@@ -528,13 +535,19 @@ mod tests {
             output: Output::Bootstrap(2),
         };
         let checkpoint: Value = norito::json::from_str(&export(args())?)?;
+        assert_eq!(checkpoint["wire_profile"].as_u64(), Some(2));
+        assert_eq!(checkpoint["genesis_hash"].as_str().unwrap(), args().hash);
+        assert_eq!(
+            checkpoint["chain_id_hex"].as_str().unwrap(),
+            hex(fixture.chain_id().as_bytes())
+        );
         assert_eq!(checkpoint["epochs"][0]["last"].as_u64(), Some(3));
         let named: Value = norito::json::from_str(&export(Args {
             chain_discriminant: Some(753),
             ..args()
         })?)?;
         assert_eq!(named["chain_discriminant"].as_u64(), Some(753));
-        for (height, expected_epoch, seats) in [(2, 0, 4), (3, 1, 7), (6, 2, 4)] {
+        for (height, expected_epoch, seats) in [(2, 0, 4), (3, 1, 4), (6, 2, 7), (9, 3, 4)] {
             let anchor: Value = norito::json::from_str(&export(Args {
                 output: Output::Anchor(height),
                 ..args()
@@ -546,6 +559,7 @@ mod tests {
                 hex(signed_anchor.hash().as_ref())
             );
             assert_eq!(anchor["height"].as_u64(), Some(height));
+            assert_eq!(anchor["wire_profile"].as_u64(), Some(2));
             assert_eq!(anchor["epochs"][0]["epoch"].as_u64(), Some(expected_epoch));
             assert_eq!(anchor["epochs"][0]["first"].as_u64(), Some(height + 1));
             assert_eq!(
@@ -559,17 +573,18 @@ mod tests {
             );
         }
         let receipts: Value = norito::json::from_str(&export(Args {
-            output: Output::Receipts(7),
+            output: Output::Receipts(10),
             ..args()
         })?)?;
         let rows = receipts.as_array().expect("certified receipt array");
-        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.len(), 9);
         for (offset, row) in rows.iter().enumerate() {
             let height = 2 + offset as u64;
             let (epoch, seats) = match height {
                 2..=3 => (0, 4),
-                4..=6 => (1, 7),
-                7 => (2, 4),
+                4..=6 => (1, 4),
+                7..=9 => (2, 7),
+                10 => (3, 4),
                 _ => unreachable!(),
             };
             let tip: Value = norito::json::from_str(&export(Args {
@@ -613,7 +628,7 @@ mod tests {
                     "--genesis",
                     "x",
                     "--genesis-hash",
-                    PIN,
+                    "pin",
                     "--chain-id",
                     "c",
                     "--store",
@@ -634,7 +649,7 @@ mod tests {
             "--genesis",
             "g",
             "--genesis-hash",
-            PIN,
+            "pin",
             "--chain-id",
             "c",
             "--store",

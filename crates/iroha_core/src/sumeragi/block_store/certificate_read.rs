@@ -8,6 +8,7 @@ use iroha_data_model::block::SignedBlock;
 use iroha_sumeragi::{
     availability::{AvailabilityFrame, MAX_AVAILABILITY_FRAME_BYTES},
     message::{BlockHeader, ByteAdmissionError, Qc},
+    types::{ML_DSA_SIGNATURE_LEN, SIGNATURE_LEN},
 };
 use norito::core as ncore;
 
@@ -280,8 +281,14 @@ fn table_range(raw: &[u8]) -> Result<Range<usize>, norito::Error> {
     let table = &bytes[range.clone()];
     let count = table.get(..4).ok_or(norito::Error::LengthMismatch)?;
     let count = u32::from_be_bytes(count.try_into().expect("exact count")) as usize;
+    // Before allocating the retained backing, mirror AvailabilityFrame::has_valid_structure.
+    // One manifest signature and one signature per row must all have the same
+    // width. Restoration authenticates that width and every signature against
+    // the original author from the scheduled committee.
     if !(2..=iroha_sumeragi::availability::MAX_DA_CHUNK_COUNT as usize).contains(&count)
-        || table.len() != 100 + 128 * count
+        || ![SIGNATURE_LEN, ML_DSA_SIGNATURE_LEN]
+            .into_iter()
+            .any(|width| table.len() == 4 + width + count * (32 + width))
     {
         return Err(norito::Error::LengthMismatch);
     }

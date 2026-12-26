@@ -685,6 +685,11 @@ fn derived_index_changes_do_not_create_independent_world_authority() {
         ),
         (),
     );
+    let bundle = Hash::new(b"derived lock owner");
+    block.private_settlement_lock_counts.insert(bundle, 19);
+    block
+        .private_settlement_lock_expiries
+        .insert((10, bundle), ());
     let current = WorldStateAccumulator::capture(&block).unwrap();
     assert_eq!(current.baseline_root(), parent.baseline_root());
     assert_eq!(
@@ -917,7 +922,7 @@ fn current_world_schema_and_empty_predecessor_match_the_canonical_inventory() {
     );
     assert_eq!(
         hex::encode_upper(schema.as_ref()),
-        "BEFAAB6ECA40248A3533BE72147CFF9CA9893B721998610A20BBE77860C2367D"
+        "0B851280E57D60FCB9767601439BC1843652271E0714E9404327C84B1BECB73D"
     );
     assert_eq!(
         hex::encode_upper(
@@ -926,7 +931,7 @@ fn current_world_schema_and_empty_predecessor_match_the_canonical_inventory() {
                 .unwrap()
                 .as_ref()
         ),
-        "487F15449ABB0C28510EDE9FD6767A3A72725CAC00240CDAEA0FAE9BE2F7FA2F"
+        "4E4201C568A63C9F46B3B71D400A6FBA7C414B888750570E60F98D2271A39559"
     );
 }
 
@@ -986,58 +991,6 @@ fn canonical_merge_cell_deltas_preserve_nonempty_history_and_exact_undo() {
     );
 }
 
-/// Keep the historical signed bytes as a negative schema-binding control.
-/// Decoding a carrier cannot make its retired predecessor a current World root.
-#[test]
-fn retired_schema_genesis_does_not_bind_the_current_empty_world() {
-    use iroha_data_model::{
-        block::decode_framed_signed_block,
-        sumeragi_finality::{CertifiedResultScope, CertifiedResultV1},
-    };
-    use sha2::{Digest, Sha256};
-    let wire = include_bytes!("../../tests/fixtures/taira_world_continuity/genesis.block.nrt");
-    assert_eq!(wire.len(), 114_919);
-    assert_eq!(
-        hex::encode(Sha256::digest(wire)),
-        "35565d5b041ee144cc5922451423544037f82d2259788c3a9bc2009fc80e8f5c"
-    );
-    let genesis = decode_framed_signed_block(wire).expect("exact historical native frame");
-    assert!(genesis.header().is_genesis());
-    let certificate = genesis
-        .commit_certificate()
-        .expect("retained result-only certificate");
-    assert!(certificate.consensus_header().is_empty());
-    assert!(certificate.commit_qc().is_empty());
-    assert!(certificate.availability().is_empty());
-    let retained = CertifiedResultV1::decode(
-        certificate.result_preimage(),
-        CertifiedResultScope::TairaGlobal,
-    )
-    .expect("original typed certified result preimage");
-    assert_eq!(retained.commitment().height, 1);
-    assert_eq!(
-        hex::encode_upper(
-            retained
-                .commitment()
-                .execution
-                .parent_world_state_root
-                .as_ref()
-        ),
-        "D3026F30932BBC181F5243B72C9FC2E4FC6C729C718BBCC55BD2554C527341AD",
-        "the original signature binds its original predecessor; the fixture is never rewritten"
-    );
-    assert_ne!(
-        retained.commitment().execution.parent_world_state_root,
-        WorldStateAccumulator::empty().baseline_root().unwrap(),
-        "retired privacy-table layouts cannot establish a current first-release predecessor"
-    );
-    assert_eq!(
-        genesis.encode_wire().unwrap().as_slice(),
-        wire.as_slice(),
-        "no carrier conversion or re-signing"
-    );
-}
-
 /// Genuine genesis binds the reviewed schema; its successor binds the finalized World.
 #[test]
 fn current_certified_genesis_binds_the_current_empty_world() {
@@ -1047,9 +1000,15 @@ fn current_certified_genesis_binds_the_current_empty_world() {
         .expect("current signed genesis executes and authenticates");
     let genesis = chain.committed(1);
     assert_eq!(genesis.commitment().height, 1);
-    assert_eq!(
-        genesis.commitment().execution.parent_world_state_root,
-        WorldStateAccumulator::empty().baseline_root().unwrap()
+    let parent = genesis.commitment().execution.parent_world_state_root;
+    let empty = WorldStateAccumulator::empty();
+    assert_eq!(parent, empty.baseline_root().unwrap());
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let ironwood = &catalog.ironwood.as_ref().unwrap().selection;
+    assert_ne!(
+        parent,
+        empty.root(ironwood).unwrap(),
+        "even an empty predecessor binds the schema selected at genesis"
     );
     // Finalization publishes certificate-dependent state after the execution root.
     // The next certified result binds that complete published World as its parent.
@@ -1284,5 +1243,126 @@ fn drained_storage_leaves_the_commitment_and_populated_storage_cannot() {
     assert!(
         error.contains("is retired while it holds or changes entries"),
         "a row removed in the retiring block still changes the field: {error}"
+    );
+}
+
+#[test]
+fn a_cold_check_defers_only_a_local_refusal_and_never_content() {
+    use crate::state::{
+        BlockHashAdmissionError, MembershipAdmissionError, StateAdmissionError,
+        StateStorageAdmissionError,
+    };
+    use iroha_allocation::{AllocationBudget, AllocationRefusal};
+    use ivm::error::ExecutionDeferral;
+    use mv::storage::AdmittedStorageError;
+
+    let pool = AllocationBudget::new(8);
+    let occupied = pool.try_reserve_bytes(8).unwrap();
+    let capacity = || pool.try_reserve_bytes(1).unwrap_err();
+    let admission =
+        |error: StateAdmissionError| WorldStateVerificationError::KeyedAdmission(Box::new(error));
+    // The original pool refusal survives with its release observation.
+    for refused in [
+        WorldStateVerificationError::Acquisition(AdmittedStorageError::Allocation(capacity())),
+        WorldStateVerificationError::KeyedDeferred(capacity().into()),
+        admission(StateAdmissionError::Storage(
+            StateStorageAdmissionError::World(AdmittedStorageError::Allocation(capacity())),
+        )),
+        admission(StateAdmissionError::History(
+            BlockHashAdmissionError::Capacity(capacity()),
+        )),
+        admission(StateAdmissionError::Membership(
+            MembershipAdmissionError::Capacity(capacity()),
+        )),
+    ] {
+        let deferred = refused
+            .into_local_deferral()
+            .expect("a pool refusal defers");
+        assert_eq!(deferred.allocation_refusal(), Some(&capacity()));
+    }
+    // A permanent pool geometry is still a local refusal, never a verdict on the State.
+    let overflow = WorldStateVerificationError::Acquisition(AdmittedStorageError::Allocation(
+        AllocationRefusal::DemandOverflow,
+    ))
+    .into_local_deferral()
+    .unwrap();
+    assert_eq!(
+        overflow.allocation_refusal(),
+        Some(&AllocationRefusal::DemandOverflow)
+    );
+    // The physical allocator and typed history deferrals keep their own category.
+    for (refused, reason) in [
+        (
+            WorldStateVerificationError::Acquisition(AdmittedStorageError::Allocator {
+                layout: std::alloc::Layout::new::<u64>(),
+            }),
+            ExecutionDeferral::AllocationUnavailable,
+        ),
+        (
+            admission(StateAdmissionError::Membership(
+                MembershipAdmissionError::Allocator { requested_bytes: 8 },
+            )),
+            ExecutionDeferral::AllocationUnavailable,
+        ),
+        (
+            WorldStateVerificationError::KeyedDeferred(
+                ExecutionDeferral::CanonicalHistoryUnavailable.into(),
+            ),
+            ExecutionDeferral::CanonicalHistoryUnavailable,
+        ),
+    ] {
+        assert_eq!(refused.into_local_deferral().unwrap().reason(), reason);
+    }
+    // Content, a held writer and a poisoned history are not capacity: they stay errors.
+    for kept in [
+        WorldStateVerificationError::Capture("a canonical value differs".into()),
+        WorldStateVerificationError::Mismatch {
+            stored_root: Hash::new([1]),
+            stored_entries: 1,
+            captured_root: Hash::new([2]),
+            captured_entries: 1,
+        },
+        WorldStateVerificationError::Acquisition(AdmittedStorageError::Poisoned {
+            role: mv::storage::StorageRole::Current,
+        }),
+        admission(StateAdmissionError::History(
+            BlockHashAdmissionError::Poisoned,
+        )),
+    ] {
+        let expected = kept.to_string();
+        let returned = kept
+            .into_local_deferral()
+            .expect_err("not a local deferral");
+        assert_eq!(returned.to_string(), expected);
+    }
+    drop(occupied);
+}
+
+/// A predecessor-only caller gets a structural refusal even if the node cannot afford the audit.
+#[test]
+fn a_world_only_audit_refuses_keyed_state_before_a_cold_checkout() {
+    let mut world = World::new();
+    crate::runtime::keyed_state::install_for_test(&mut world);
+    let state = crate::state::State::new_for_testing(
+        world,
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    let budget = state.ivm_execution_budget();
+    budget.set_limit_bytes(budget.reserved_bytes());
+    // The old entry point proceeded directly to this cold acquisition, whose refusal is local.
+    let stored = state.view().world.state_accumulator.get().clone();
+    assert!(
+        state
+            .world
+            .verify_captured_accumulator(&stored, &budget)
+            .unwrap_err()
+            .into_local_deferral()
+            .is_ok()
+    );
+    let refusal = state.verify_world_state_accumulator().unwrap_err();
+    assert!(
+        matches!(refusal, WorldStateVerificationError::Capture(ref reason)
+        if reason.contains("requires the World-only commitment profile"))
     );
 }

@@ -15,10 +15,7 @@ use iroha_data_model::{
     parameter::{Parameter, RuntimeCheckpointPolicyV1},
     runtime::{
         checkpoint::{StartupFloorAttestationV1, StartupFloorV1},
-        lifecycle::{
-            ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1,
-            committee_digest,
-        },
+        lifecycle::{ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1, SupportAttestationV1},
     },
 };
 
@@ -274,11 +271,8 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     .expect("excluding an unpublished identity keeps the drafted successor");
                 assert!(!applied.published.contains_key(&unpublished));
             }
-            let committee: Vec<_> = fixture_keys()
-                .into_iter()
-                .map(|key| key.public_key().clone())
-                .collect();
             let mut record = ChangeSetRecordV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 change_set: change.clone(),
                 status: ChangeSetStatusV1::Scheduled,
                 proposed_ms: 0,
@@ -300,7 +294,6 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                         change_set: change.id().unwrap(),
                         predecessor: change.predecessor,
                         successor: change.successor,
-                        committee: committee_digest(&committee).unwrap(),
                         tested_checkpoint: 1,
                         valid_from: 0,
                         valid_until: u64::MAX,
@@ -372,7 +365,15 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 Some(3),
                 "the successful governed Disable/Deactivate survives removal of its restriction"
             );
-            log(&mut chain); // H4: disabled metadata must stop advancing the old code high water.
+            // Upstream approval was installed on the World-only predecessor.
+            // Adopt keyed State through both governed steps before certifying
+            // the floor. Neither adoption may renew use of the retired code.
+            crate::runtime::keyed_state::activate_for_test(&mut chain);
+            assert!(crate::runtime::keyed_state::selected(
+                chain.state().world_view().runtime_selection()
+            ));
+            log(&mut chain);
+            let floor_height = chain.height();
             assert_eq!(
                 chain
                     .state()
@@ -397,10 +398,10 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 ),
                 "an identity exclusion still waits for an effective startup floor"
             );
-            let floor_block = chain.committed(4);
+            let floor_block = chain.committed(floor_height);
             let floor = StartupFloorV1 {
                 network: chain.network_id(),
-                height: 4,
+                height: floor_height,
                 block_hash: *floor_block.block_hash().as_ref(),
                 committed_ms: floor_block.block_time_ms(),
             };
@@ -589,7 +590,9 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 // The joined API requires the State-owned complete-World observation, then
                 // refuses the same still-unretired compiled alias without granting deletion.
                 {
-                    use crate::runtime::retirement::{source_candidate, source_ownership::*};
+                    use crate::runtime::retirement::{
+                        source_candidate, source_ownership::*, tests::change_retained_source,
+                    };
                     use sha2::Digest as _;
                     let directory = tempfile::tempdir().unwrap();
                     let bytes = b"fn reviewed_retirement_owner() {}\n";
@@ -640,7 +643,11 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     assert_eq!(missing, Some(missing_alias));
                     // The retained native file owner detects changed custody before the digest
                     // comparison. Preserve that original I/O refusal instead of reclassifying it.
-                    std::fs::write(directory.path().join("retired.rs"), b"changed").unwrap();
+                    change_retained_source(
+                        &sources,
+                        directory.path().join("retired.rs"),
+                        b"changed",
+                    );
                     assert!(matches!(
                         source_candidate::verify_source_candidate(
                             &sources,
@@ -702,12 +709,15 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 .is_err()
             );
             drop(view);
-            // Authenticated restore cannot erase a member of the conservative census.
-            chain.setup_world_at(20_000, |tx| {
-                tx.world.runtime_retirements.remove(old);
-            });
+            // Test a missing census member on a disposable restore candidate.
+            // No fixture edit can republish the already certified keyed tip.
+            {
+                let mut incomplete = chain.state().world.block();
+                incomplete.runtime_retirements.remove(old);
+                assert!(validate_root(&incomplete, first.receipt.root, chain.height()).is_err());
+            }
             let view = chain.state().view();
-            assert!(validate_root(view.world(), first.receipt.root, chain.height()).is_err());
+            validate_root(view.world(), first.receipt.root, chain.height()).unwrap();
         })
         .unwrap()
         .join()

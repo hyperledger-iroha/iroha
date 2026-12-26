@@ -33,11 +33,14 @@ mod jurisdiction;
 mod nexus;
 mod offline;
 mod operator_key;
+mod owned_process_group;
 mod runtime;
 mod sccp;
 mod soracloud;
 mod space_directory;
 mod staking;
+/// Stock validator and public mirror operations.
+pub mod stock_operator;
 mod subscriptions;
 mod sumeragi;
 mod taira;
@@ -93,6 +96,19 @@ use iroha_service_model::soranet::AnonymityPolicy;
 use norito::json::{self, JsonDeserialize, JsonSerialize};
 use sorafs_manifest::alias_cache::AliasCachePolicy;
 use url::Url;
+
+/// Allocate a fixed-size stream chunk and propagate the original capacity error.
+fn zeroed_stream_buffer() -> Result<Vec<u8>> {
+    try_zeroed_buffer(64 * 1024)
+}
+
+fn try_zeroed_buffer(length: usize) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(length)?;
+    buffer.resize(length, 0);
+    Ok(buffer)
+}
+
 fn compiled_build_identity() -> core::result::Result<
     iroha_core::release_identity::BuildIdentity,
     iroha_core::release_identity::BuildIdentityError,
@@ -505,10 +521,11 @@ struct Args {
     ///
     /// By default, `iroha` reads `client.toml` from the current directory; relative paths are
     /// resolved against the current directory. Runtime commands require a readable configuration,
-    /// while offline helpers (`tools address|crypto|ivm|version`) run without one. `taira doctor`
-    /// and the runtime-authorized `taira public-reset` surface never read client configuration or
-    /// ledger signing material. `dataspace` builds its runtime client directly from its definition
-    /// and explicitly selected public trust profile.
+    /// while offline helpers (`tools address|crypto|ivm|version`) run without one. `taira doctor`,
+    /// `taira inrou-workspace`, `taira inrou-guest-qualification` and the runtime-authorized
+    /// `taira public-reset` surface never read client configuration or ledger signing material.
+    /// `dataspace` builds its runtime client directly from its definition and explicitly selected
+    /// public trust profile.
     #[arg(short, long, value_name("PATH"))]
     config: Option<PathBuf>,
     /// Read an owner-private regular inherited configuration descriptor without environment overrides.
@@ -750,6 +767,24 @@ trait RunContext {
         wait_for_confirmation: bool,
         gas_limit: Option<u64>,
     ) -> Result<()> {
+        self.submit_with_receipt_fields(
+            instructions,
+            metadata,
+            wait_for_confirmation,
+            gas_limit,
+            &[],
+        )
+    }
+    /// Submit like [`Self::submit_with_metadata_and_gas`] and report the command's own `fields`
+    /// with the submission, so that standard output stays one JSON document.
+    fn submit_with_receipt_fields(
+        &mut self,
+        instructions: impl Into<Executable>,
+        metadata: Metadata,
+        wait_for_confirmation: bool,
+        gas_limit: Option<u64>,
+        fields: &[(&'static str, String)],
+    ) -> Result<()> {
         let executable = instructions.into();
         let executable = match executable {
             Executable::ContractCall(invocation) => {
@@ -828,19 +863,34 @@ trait RunContext {
                 .wrap_err(err_msg.clone())?;
             (hash, i18n.t("info.tx_submitted_no_confirmation"))
         };
+        self.print_submission(hash, &transaction, &fee_quote, &confirmation_msg, fields)
+    }
+    /// Print one submitted transaction followed by the command's own `fields`.
+    fn print_submission(
+        &mut self,
+        hash: HashOf<SignedTransaction>,
+        transaction: &SignedTransaction,
+        fee_quote: &FeeQuoteResponse,
+        confirmation: &str,
+        fields: &[(&'static str, String)],
+    ) -> Result<()> {
         match self.output_format() {
             CliOutputFormat::Json => {
-                let result = json_utils::json_object(transaction_submission_receipt_fields(
-                    hash,
-                    &transaction,
-                    &fee_quote,
-                )?)?;
-                self.print_data(&result)
+                let mut receipt =
+                    transaction_submission_receipt_fields(hash, transaction, fee_quote)?;
+                for (name, value) in fields {
+                    receipt.push((*name, json_utils::json_value(value)?));
+                }
+                self.print_data(&json_utils::json_object(receipt)?)
             }
             CliOutputFormat::Text => {
-                print_fee_quote_text(self, &fee_quote)?;
-                self.println(confirmation_msg)?;
-                self.println(format!("{}: {}", i18n.t("label.hash"), hash))?;
+                print_fee_quote_text(self, fee_quote)?;
+                self.println(confirmation)?;
+                let label = self.i18n().t("label.hash");
+                self.println(format!("{label}: {hash}"))?;
+                for (name, value) in fields {
+                    self.println(format!("{name}: {value}"))?;
+                }
                 Ok(())
             }
         }
@@ -1235,11 +1285,14 @@ mod app {
     fn taikai_allows_fallback_config(command: &crate::commands::taikai::Command) -> bool {
         use crate::commands::taikai::{Command as TaikaiCommand, IngestCommand};
         match command {
+            TaikaiCommand::OpenStream(_) => false,
             TaikaiCommand::Bundle(_)
             | TaikaiCommand::CekRotate(_)
             | TaikaiCommand::RptAttest(_)
             | TaikaiCommand::Ingest(IngestCommand::Edge(_)) => true,
-            TaikaiCommand::Ingest(IngestCommand::Watch(args)) => !args.publish_da,
+            TaikaiCommand::Ingest(IngestCommand::Watch(args)) => {
+                !args.publish_da && args.stream_transaction_hash.is_none()
+            }
         }
     }
     fn sorafs_allows_fallback_config(command: &crate::commands::sorafs::Command) -> bool {
@@ -1252,22 +1305,31 @@ mod app {
                 ReserveCommand::Quote(_) | ReserveCommand::Ledger(_) | ReserveCommand::Lifecycle(_),
             )
             | SorafsCommand::Incentives(
-                IncentivesCommand::Compute(_)
+                IncentivesCommand::BudgetDigest(_)
+                | IncentivesCommand::Compute(_)
                 | IncentivesCommand::OpenDispute(_)
                 | IncentivesCommand::Dashboard(_),
             ) => true,
             SorafsCommand::Incentives(IncentivesCommand::Service(command)) => match command {
                 IncentivesServiceCommand::Process(args) => !args.submit_transfer,
+                IncentivesServiceCommand::Record(args) => !args.submit_transfer,
                 IncentivesServiceCommand::Init(_)
-                | IncentivesServiceCommand::Record(_)
                 | IncentivesServiceCommand::Dispute(_)
                 | IncentivesServiceCommand::Dashboard(_)
                 | IncentivesServiceCommand::Audit(_)
                 | IncentivesServiceCommand::ShadowRun(_)
-                | IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::AdoptBudget(_)
+                | IncentivesServiceCommand::Halt(_)
+                | IncentivesServiceCommand::Resume(_)
+                | IncentivesServiceCommand::SubmissionStatus(_)
                 | IncentivesServiceCommand::Daemon(_) => true,
+                IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::OwedTransfers(_)
+                | IncentivesServiceCommand::ResolveSubmissions(_)
+                | IncentivesServiceCommand::SignReport(_) => false,
             },
-            SorafsCommand::Pin(_)
+            SorafsCommand::Incentives(IncentivesCommand::Finalize(_))
+            | SorafsCommand::Pin(_)
             | SorafsCommand::Alias(_)
             | SorafsCommand::Replication(_)
             | SorafsCommand::Storage(_)
@@ -1282,7 +1344,8 @@ mod app {
             | SorafsCommand::Billing(_)
             | SorafsCommand::Hedging(_)
             | SorafsCommand::Gc(_)
-            | SorafsCommand::Fetch(_) => false,
+            | SorafsCommand::Fetch(_)
+            | SorafsCommand::PrivateRead(_) => false,
         }
     }
 }
@@ -1293,7 +1356,7 @@ mod tools {
         /// Account address helpers (canonical I105 conversions)
         #[command(subcommand)]
         Address(crate::address::Command),
-        /// Cryptography helpers (SM2/SM3/SM4)
+        /// Account signing policy and SM2/SM3/SM4 helpers
         #[command(subcommand)]
         Crypto(crate::crypto::Command),
         /// IVM/ABI helpers (e.g., compute ABI hash)
@@ -1523,7 +1586,7 @@ pub fn main_entry(build: CompiledBuildMetadata) -> std::process::ExitCode {
             .map(|arg| arg.to_string_lossy().into_owned()),
     );
     let output = OutputSelection::resolve(explicit_output, machine, stdout_is_terminal());
-    match run() {
+    match run(&raw_args) {
         Ok(status) => status,
         Err(report) => {
             let rendered = render_cli_error(&report, output);
@@ -1538,8 +1601,7 @@ fn args_command(build: CompiledBuildMetadata) -> clap::Command {
     Args::command().version(build.version())
 }
 #[allow(clippy::too_many_lines)]
-fn run() -> ReportResult<std::process::ExitCode, MainError> {
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+fn run(raw_args: &[std::ffi::OsString]) -> ReportResult<std::process::ExitCode, MainError> {
     let language_override = language_override_from_args(
         raw_args
             .iter()
@@ -1549,7 +1611,7 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
     let help_language = detect_language(language_override.as_deref());
     let help_i18n = Localizer::new(Bundle::Cli, help_language);
     let cmd = args_command(build_metadata());
-    let matches = match cmd.try_get_matches_from(&raw_args) {
+    let matches = match cmd.try_get_matches_from(raw_args) {
         Ok(matches) => matches,
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp => {
@@ -1611,12 +1673,39 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
         return Ok(std::process::ExitCode::SUCCESS);
     }
     error_stack::Report::set_color_mode(color_mode());
+    #[cfg(unix)]
+    if let Command::Taira(taira::Command::Join(join)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira join")?;
+        return map_command_result(join.run(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    #[cfg(unix)]
+    if let Command::Taira(taira::Command::SignBootstrap(sign)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira sign-bootstrap")?;
+        return map_command_result(sign.run(&mut io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
     if let Command::Taira(taira::Command::Doctor(doctor)) = &args.command {
         reject_irrelevant_taira_doctor_globals(&args)?;
         return map_command_result(
             doctor.run_without_client_config(effective_output_format(&args), io::stdout()),
         )
         .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::InrouWorkspace(workspace)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira inrou-workspace")?;
+        return map_command_result(
+            workspace.run_without_client_config(effective_output_format(&args), io::stdout()),
+        )
+        .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    #[cfg(unix)]
+    if let Command::Taira(taira::Command::InrouGuestQualification(qualification)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira inrou-guest-qualification")?;
+        return map_command_result(qualification.exec()).map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Some(result) = run_local_payment_credit(&args, io::stdout()) {
+        return result.map(|()| std::process::ExitCode::SUCCESS);
     }
     if let Some(result) = run_local_dataspace_profile(&args, io::stdout()) {
         return result.map(|()| std::process::ExitCode::SUCCESS);
@@ -1807,6 +1896,27 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
         context.transaction_metadata = Some(metadata);
     }
     map_command_result(args.command.run(&mut context)).map(|()| std::process::ExitCode::SUCCESS)
+}
+// Receiver credit verifies its own inputs without opening even a default payer configuration.
+fn run_local_payment_credit(
+    args: &Args,
+    mut output: impl std::io::Write,
+) -> Option<ReportResult<(), MainError>> {
+    let Command::App(app::Command::Nexus(nexus::Command::Payment(
+        nexus::payment::Command::Credit(credit),
+    ))) = &args.command
+    else {
+        return None;
+    };
+    if let Err(error) = reject_irrelevant_local_tool_globals(args, "app nexus payment credit") {
+        return Some(Err(error));
+    }
+    let result = nexus::payment::credit(credit).and_then(|value| {
+        output
+            .write_all(render_json_output(&value, effective_output(args).json_lines)?.as_bytes())?;
+        Ok(())
+    });
+    Some(map_command_result(result))
 }
 fn run_local_dataspace_profile(
     args: &Args,
@@ -2270,7 +2380,7 @@ fn account_admission_hint(err: &(dyn std::error::Error + 'static)) -> Option<Str
                     )
                 }
                 AccountAdmissionError::AlgorithmNotAllowed(algorithm) => format!(
-                    "Signing algorithm `{algorithm}` is not permitted for implicit account creation; register the account explicitly or use an allowed key."
+                    "Signing algorithm `{algorithm}` is not permitted by the committed crypto admission policy; use a key whose algorithm the policy admits."
                 ),
                 AccountAdmissionError::GenesisDomainForbidden => {
                     "Implicit account creation in the genesis domain is forbidden; register the destination explicitly."
@@ -2283,6 +2393,32 @@ fn account_admission_hint(err: &(dyn std::error::Error + 'static)) -> Option<Str
                 AccountAdmissionError::MinInitialAmountUnsatisfied(minimum) => format!(
                     "First receipt below the minimum for `{}` (required {}, provided {}).",
                     minimum.asset_definition, minimum.required, minimum.provided
+                ),
+                AccountAdmissionError::MultisigRegistrationRequired => {
+                    "A multisig account must be registered with its policy before it can receive assets or sign; submit `multisig register` first."
+                        .to_string()
+                }
+                AccountAdmissionError::AccountControllerConflict => {
+                    "The account's recorded controller differs from the one supplied; an account's controller record is never replaced."
+                        .to_string()
+                }
+                AccountAdmissionError::AccountControllerMismatch => {
+                    "The supplied controller does not derive this account ID.".to_string()
+                }
+                AccountAdmissionError::AccountControllerRequired => {
+                    "Registering this account requires its controller (the multisig policy).".to_string()
+                }
+                AccountAdmissionError::InvalidAccountController(reason) => {
+                    format!("The supplied account controller is invalid: {reason}")
+                }
+                AccountAdmissionError::ProtocolAccountRegistration => {
+                    "Protocol accounts are created by the protocol and cannot be registered.".to_string()
+                }
+                AccountAdmissionError::ProtocolAccountNotCreated => {
+                    "This protocol account does not exist yet and cannot be created implicitly.".to_string()
+                }
+                AccountAdmissionError::UnassignedCurve(curve) => format!(
+                    "Curve id {curve} is not assigned to any signing algorithm; use an allowed key."
                 ),
             });
         }
@@ -4165,7 +4301,7 @@ mod multisig {
         Approve(Approve),
         /// Propose cancellation of an existing multisig transaction
         Cancel(Cancel),
-        /// Inspect a multisig account controller and print the CTAP2 payload + digest
+        /// Verify the controller commitment and display the multisig policy
         Inspect(Inspect),
     }
     impl Run for Command {
@@ -4183,9 +4319,10 @@ mod multisig {
     }
     #[derive(clap::Args, Debug)]
     pub struct Register {
-        /// List of signatories for the multisig account (canonical I105 literal)
+        /// Public keys of the multisig members (multihash literals). An account ID is a
+        /// commitment and does not show its key (`specs/account_id_commitment.md` section 7.3).
         #[arg(short, long, num_args(2..))]
-        pub signatories: Vec<String>,
+        pub signatories: Vec<PublicKey>,
         /// Relative weights of signatories' responsibilities
         #[arg(short, long, num_args(2..))]
         pub weights: Vec<u8>,
@@ -4206,23 +4343,27 @@ mod multisig {
             if self.signatories.len() != self.weights.len() {
                 return Err(eyre!("signatories and weights must be equal in length"));
             }
-            let mut signatories = Vec::with_capacity(self.signatories.len());
-            for literal in self.signatories {
-                let account = resolve_account_id(context, &literal)
-                    .wrap_err_with(|| format!("failed to resolve signatory `{literal}`"))?;
-                signatories.push(account);
-            }
-            let mut signatories_with_weights = BTreeMap::new();
-            for (account, weight) in signatories.into_iter().zip(self.weights) {
+            // A multisig policy's members are keys (`specs/account_id_commitment.md`
+            // section 7.3).
+            let mut seen = BTreeSet::new();
+            let mut members = Vec::with_capacity(self.signatories.len());
+            for (key, weight) in self.signatories.into_iter().zip(self.weights) {
                 if weight == 0 {
                     return Err(eyre!("signatory weights must be non-zero"));
                 }
-                if signatories_with_weights.insert(account, weight).is_some() {
+                if !seen.insert(key.clone()) {
                     return Err(eyre!("duplicate signatory entries are not allowed"));
                 }
+                let literal = key.to_string();
+                members.push(
+                    iroha::data_model::account::MultisigMember::new(key, u16::from(weight))
+                        .wrap_err_with(|| format!("invalid multisig signatory `{literal}`"))?,
+                );
             }
             let quorum =
                 NonZeroU16::new(self.quorum).ok_or_else(|| eyre!("quorum should not be 0"))?;
+            let policy = iroha::data_model::account::MultisigPolicy::new(quorum.get(), members)
+                .wrap_err("the signatories, weights and quorum form no multisig account")?;
             let transaction_ttl_ms = self
                 .transaction_ttl
                 .as_millis()
@@ -4230,9 +4371,8 @@ mod multisig {
                 .ok()
                 .and_then(NonZeroU64::new)
                 .ok_or_else(|| eyre!("ttl should be between 1 ms and 584942417 years"))?;
-            let spec = MultisigSpec::new(signatories_with_weights, quorum, transaction_ttl_ms);
-            let instruction = MultisigRegister::from_spec(None::<DomainId>, spec)
-                .wrap_err("the signatories, weights and quorum form no multisig account")?;
+            let spec = MultisigSpec::new(policy, transaction_ttl_ms);
+            let instruction = MultisigRegister::from_spec(None::<DomainId>, spec);
             if !context.output_instructions() {
                 context.println(format!("multisig account id: {}", instruction.account))?;
             }
@@ -4258,15 +4398,8 @@ mod multisig {
     }
     impl Run for Propose {
         fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+            let transaction_ttl_ms = proposal_ttl_ms(self.transaction_ttl)?;
             let instructions: Vec<InstructionBox> = parse_json_stdin(context)?;
-            let transaction_ttl_ms = self.transaction_ttl.map(|duration| {
-                duration
-                    .as_millis()
-                    .try_into()
-                    .ok()
-                    .and_then(NonZeroU64::new)
-                    .expect("ttl should be between 1 ms and 584942417 years")
-            });
             let account = resolve_account_id(context, &self.account)
                 .wrap_err("failed to resolve --account")?;
             if !context.output_instructions() {
@@ -4342,14 +4475,7 @@ mod multisig {
     }
     impl Run for Cancel {
         fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-            let transaction_ttl_ms = self.transaction_ttl.map(|duration| {
-                duration
-                    .as_millis()
-                    .try_into()
-                    .ok()
-                    .and_then(NonZeroU64::new)
-                    .expect("ttl should be between 1 ms and 584942417 years")
-            });
+            let transaction_ttl_ms = proposal_ttl_ms(self.transaction_ttl)?;
             let account = resolve_account_id(context, &self.account)
                 .wrap_err("failed to resolve --account")?;
             if !context.output_instructions() {
@@ -4394,22 +4520,24 @@ mod multisig {
     }
     impl Run for Inspect {
         fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-            use iroha::data_model::prelude::FindAccountById;
+            use iroha::data_model::prelude::{FindAccountById, FindAccountController};
             let account_id = resolve_account_id(context, &self.account)
                 .wrap_err("failed to resolve --account")?;
             let client = context.client_from_config()?;
             let account: Account = client
                 .query_single(FindAccountById::new(account_id.clone()))
                 .wrap_err_with(|| format!("account `{account_id}` not found"))?;
-            let controller = account
-                .id()
-                .controller()
+            // The ID is a commitment: the policy is the account's controller record
+            // (`specs/account_id_commitment.md` section 7.1).
+            let controller_record = client
+                .query_single(FindAccountController::new(account_id.clone()))
+                .wrap_err_with(|| format!("account `{account_id}` has no controller record"))?;
+            let controller = controller_record
                 .multisig_policy()
                 .ok_or_else(|| eyre!("account `{}` is not multisig-controlled", account_id))?;
-            let ctap2 = controller.encode_ctap2();
-            let digest = controller.digest_blake2b256();
-            let ctap2_hex = hex::encode_upper(&ctap2);
-            let digest_hex = hex::encode_upper(digest);
+            if account.id() != &account_id || !account_id.is_bound_to(&controller_record) {
+                return Err(eyre!("controller does not match account `{account_id}`"));
+            }
             if self.json {
                 let members = controller
                     .members()
@@ -4450,25 +4578,15 @@ mod multisig {
                     json::Value::from(controller.total_weight()),
                 );
                 doc_map.insert("members".to_string(), json::Value::from(members));
-                doc_map.insert(
-                    "ctap2_cbor_hex".to_string(),
-                    json::Value::from(format!("0x{ctap2_hex}")),
-                );
-                doc_map.insert(
-                    "digest_blake2b256_hex".to_string(),
-                    json::Value::from(format!("0x{digest_hex}")),
-                );
                 let doc = json::Value::from(doc_map);
                 context.print_data(&doc)
             } else {
                 context.println(format!(
-                    "Account: {}\nVersion: {}\nThreshold: {}\nTotal Weight: {}\nCTAP2 CBOR: 0x{}\nDigest (BLAKE2b-256, \"iroha-ms-policy\"): 0x{}",
+                    "Account: {}\nVersion: {}\nThreshold: {}\nTotal Weight: {}",
                     account.id(),
                     controller.version(),
                     controller.threshold(),
                     controller.total_weight(),
-                    ctap2_hex,
-                    digest_hex,
                 ))?;
                 context.println("Members (algorithm, weight, public key hex):")?;
                 for member in controller.members() {
@@ -4535,55 +4653,58 @@ mod multisig {
             }
         }
     }
-    fn spec_key() -> Name {
-        "multisig/spec".parse().expect("valid multisig spec key")
-    }
     const COLLECTING_SIGNATURES_STATUS: &str = "COLLECTING_SIGNATURES";
+
+    /// Convert the optional CLI duration before reading instructions or contacting Torii.
+    fn proposal_ttl_ms(ttl: Option<humantime::Duration>) -> Result<Option<NonZeroU64>> {
+        ttl.map(|duration| {
+            u64::try_from(duration.as_millis())
+                .ok()
+                .and_then(NonZeroU64::new)
+                .ok_or_else(|| eyre!("Multisig TTL must be between 1 and {} ms", u64::MAX))
+        })
+        .transpose()
+    }
+
+    /// Only a policy that derives the resolved account can supply its cap.
+    fn policy_ttl_of(response: iroha::client::MultisigSpecResponse) -> Result<NonZeroU64> {
+        let derived = response.spec.account_id();
+        if derived != response.resolved_multisig_account_id {
+            eyre::bail!("Multisig specification does not control the resolved account");
+        }
+        Ok(response.spec.transaction_ttl_ms)
+    }
+
+    /// Preview the native policy TTL for the exact account and check any override.
+    /// A failed policy read leaves enforcement to the node (section 7.3).
     fn surface_policy_ttl<C: RunContext>(
         context: &mut C,
         multisig_account: &AccountId,
         override_ttl_ms: Option<NonZeroU64>,
     ) -> Result<()> {
-        use iroha::data_model::prelude::FindAccountById;
         let client = context.client_from_config()?;
-        let account = match client.query_single(FindAccountById::new(multisig_account.clone())) {
-            Ok(account) => account,
+        let request = iroha::client::MultisigSpecRequest {
+            multisig_account_id: Some(multisig_account.clone()),
+            multisig_account_alias: None,
+        };
+        let policy_ttl_ms = match client.post_multisig_spec(&request).and_then(policy_ttl_of) {
+            Ok(ttl) => ttl,
             Err(err) => {
                 context.println(format!(
-                    "Unable to fetch multisig policy for {multisig_account}: {err}"
+                    "Unable to fetch multisig policy for {multisig_account}: {err}. The node will enforce the policy TTL cap."
                 ))?;
                 return Ok(());
             }
         };
-        let Some(policy) = account
-            .metadata()
-            .get(&spec_key())
-            .map(|value| value.clone().try_into_any_norito::<MultisigSpec>())
-            .transpose()
-            .wrap_err("Failed to parse multisig spec from account metadata")?
-        else {
-            context.println(format!(
-                "No multisig/spec metadata found for {multisig_account}; TTL overrides above the policy cap will be rejected by the node."
-            ))?;
-            return Ok(());
-        };
-        if let Some(ttl_ms) = override_ttl_ms {
-            validate_ttl_override(ttl_ms, policy.transaction_ttl_ms)?;
-            emit_ttl_hint(
-                context,
-                ttl_ms,
-                policy.transaction_ttl_ms,
-                Some(multisig_account),
-            )?;
-        } else {
-            emit_ttl_hint(
-                context,
-                policy.transaction_ttl_ms,
-                policy.transaction_ttl_ms,
-                Some(multisig_account),
-            )?;
+        if let Some(requested) = override_ttl_ms {
+            validate_ttl_override(requested, policy_ttl_ms)?;
         }
-        Ok(())
+        emit_ttl_hint(
+            context,
+            override_ttl_ms.unwrap_or(policy_ttl_ms),
+            policy_ttl_ms,
+            Some(multisig_account),
+        )
     }
     fn validate_ttl_override(
         requested_ttl_ms: NonZeroU64,
@@ -4598,23 +4719,29 @@ mod multisig {
         }
         Ok(())
     }
+    /// Keep both numeric durations even if the deadline cannot be displayed as RFC 3339.
     fn emit_ttl_hint<C: RunContext>(
         context: &mut C,
         effective_ttl_ms: NonZeroU64,
         policy_ttl_ms: NonZeroU64,
         account: Option<&AccountId>,
     ) -> Result<()> {
-        let now = SystemTime::now();
-        let expiry = now
+        // humantime cannot display dates before the epoch or beyond year 9999.
+        const YEAR_10000_UNIX_SECONDS: u64 = 253_402_300_800;
+        let expiry = SystemTime::now()
             .checked_add(Duration::from_millis(effective_ttl_ms.get()))
-            .map(humantime::format_rfc3339)
+            .filter(|deadline| {
+                deadline
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .is_ok_and(|elapsed| elapsed.as_secs() < YEAR_10000_UNIX_SECONDS)
+            })
             .map_or_else(
-                || "expiry exceeds supported range".to_string(),
-                |value| value.to_string(),
+                || "expiry exceeds supported range".to_owned(),
+                |time| format!("expires approximately {}", humantime::format_rfc3339(time)),
             );
         let account_note = account.map_or_else(String::new, |id| format!(" on {id}"));
         context.println(format!(
-            "Multisig TTL{account_note}: using {effective_ttl_ms} ms (policy cap {policy_ttl_ms} ms), expires approximately {expiry}"
+            "Multisig TTL{account_note}: using {effective_ttl_ms} ms (policy cap {policy_ttl_ms} ms), {expiry}"
         ))
     }
     #[derive(Debug, Clone, PartialEq, Eq, crate::json_macros::JsonSerialize)]
@@ -4956,6 +5083,314 @@ mod multisig {
             assert!(message.contains("exceeds the policy cap"));
             assert!(message.contains("6000"));
             assert!(message.contains("5000"));
+        }
+        /// Record the exact HTTP requests. The account has no metadata copy of the native spec.
+        #[derive(Debug)]
+        struct TtlTransport {
+            account: AccountId,
+            spec: Option<Vec<u8>>,
+            requests: std::sync::Mutex<Vec<iroha::http::TransportRequest>>,
+        }
+        impl iroha::http::HttpTransport for TtlTransport {
+            fn send_blocking(
+                &self,
+                request: iroha::http::TransportRequest,
+            ) -> Result<iroha::http::Response<Vec<u8>>> {
+                use iroha::data_model::{
+                    Registrable as _,
+                    account::Account,
+                    query::{QueryResponse, SingularQueryOutputBox},
+                };
+                let response = iroha::http::Response::builder();
+                let json = "application/json";
+                let (status, content_type, body) = match request.url.path() {
+                    "/v1/node/capabilities" => (
+                        200,
+                        json,
+                        norito::json::to_vec(
+                            &norito::json!({"data_model_version": (iroha::data_model::DATA_MODEL_VERSION)}),
+                        )?,
+                    ),
+                    "/v1/query" => {
+                        let account = Account::new(self.account.clone()).build(&self.account);
+                        let output = SingularQueryOutputBox::Account(account);
+                        (
+                            200,
+                            "application/x-norito",
+                            norito::to_bytes(&QueryResponse::Singular(output))?,
+                        )
+                    }
+                    "/v1/multisig/spec" => match &self.spec {
+                        Some(bytes) => (200, json, bytes.clone()),
+                        None => (
+                            503,
+                            json,
+                            br#"{"code":"route_unavailable","message":"policy unavailable"}"#
+                                .to_vec(),
+                        ),
+                    },
+                    other => eyre::bail!("unexpected TTL request to {other}"),
+                };
+                self.requests.lock().unwrap().push(request);
+                Ok(response
+                    .status(status)
+                    .header("content-type", content_type)
+                    .body(body)?)
+            }
+            fn send(
+                &self,
+                request: iroha::http::TransportRequest,
+            ) -> iroha::http::TransportFuture<'_> {
+                Box::pin(async move { self.send_blocking(request) })
+            }
+        }
+        /// Collect the TTL preview and dispatch only through the recording transport.
+        struct TtlContext {
+            config: Config,
+            i18n: Localizer,
+            lines: Vec<String>,
+            transport: std::sync::Arc<TtlTransport>,
+        }
+        impl TtlContext {
+            /// Serve the given policy for the requested account, or a 503 when absent.
+            fn new(account: &AccountId, spec: Option<MultisigSpec>) -> Self {
+                Self {
+                    config: fallback_config(),
+                    i18n: Localizer::new(Bundle::Cli, iroha_i18n::Language::English),
+                    lines: Vec::new(),
+                    transport: std::sync::Arc::new(TtlTransport {
+                        account: account.clone(),
+                        spec: spec.map(|spec| {
+                            norito::json::to_vec(&iroha::client::MultisigSpecResponse {
+                                resolved_multisig_account_id: account.clone(),
+                                spec,
+                            })
+                            .expect("spec response")
+                        }),
+                        requests: std::sync::Mutex::new(Vec::new()),
+                    }),
+                }
+            }
+            /// The command must issue just one selector-explicit native read.
+            fn assert_spec_read(&self) {
+                let requests = self.transport.requests.lock().unwrap();
+                let paths: Vec<_> = requests.iter().map(|request| request.url.path()).collect();
+                assert_eq!(paths, ["/v1/multisig/spec"]);
+                assert_eq!(requests[0].method, iroha::http::Method::POST);
+                let selector: iroha::client::MultisigSpecRequest =
+                    norito::json::from_slice(&requests[0].body).unwrap();
+                assert_eq!(
+                    selector.multisig_account_id.as_ref(),
+                    Some(&self.transport.account)
+                );
+                assert_eq!(selector.multisig_account_alias, None);
+            }
+        }
+        impl RunContext for TtlContext {
+            fn config(&self) -> &Config {
+                &self.config
+            }
+            fn client_from_config(&self) -> Result<Client> {
+                Ok(Client::builder(self.config.clone())
+                    .http_transport(self.transport.clone())
+                    .build()?)
+            }
+            fn transaction_metadata(&self) -> Option<&Metadata> {
+                None
+            }
+            fn input_instructions(&self) -> bool {
+                false
+            }
+            fn output_instructions(&self) -> bool {
+                false
+            }
+            fn i18n(&self) -> &Localizer {
+                &self.i18n
+            }
+            fn print_data<T: JsonSerialize + ?Sized>(&mut self, _data: &T) -> Result<()> {
+                Ok(())
+            }
+            fn println(&mut self, data: impl std::fmt::Display) -> Result<()> {
+                self.lines.push(data.to_string());
+                Ok(())
+            }
+        }
+
+        /// Bind the response to an account derived from exactly the policy Torii serves.
+        fn ttl_fixture(ttl_ms: u64) -> (AccountId, MultisigSpec) {
+            use iroha::data_model::account::{MultisigMember, MultisigPolicy};
+
+            let member = MultisigMember::new(fixture_key_pair(0x5D).public_key().clone(), 1)
+                .expect("member");
+            let policy = MultisigPolicy::new(1, vec![member]).expect("policy");
+            let spec = MultisigSpec::new(policy, NonZeroU64::new(ttl_ms).unwrap());
+            (spec.account_id(), spec)
+        }
+
+        /// A missing metadata copy must not hide the native TTL or its expiry preview.
+        #[test]
+        fn native_ttl_without_metadata_uses_the_exact_spec_route() {
+            let (account, spec) = ttl_fixture(5_000);
+            let mut context = TtlContext::new(&account, Some(spec));
+            surface_policy_ttl(&mut context, &account, None).unwrap();
+            context.assert_spec_read();
+            assert_eq!(context.lines.len(), 1);
+            assert!(context.lines[0].starts_with(&format!(
+                "Multisig TTL on {account}: using 5000 ms (policy cap 5000 ms), expires approximately "
+            )), "{:?}", context.lines);
+            assert!(!context.lines[0].contains("exceeds supported range"));
+        }
+
+        /// The policy returned over HTTP bounds the requested duration.
+        #[test]
+        fn native_ttl_override_is_checked_against_the_fetched_cap() {
+            let (account, spec) = ttl_fixture(5_000);
+            let mut context = TtlContext::new(&account, Some(spec.clone()));
+            surface_policy_ttl(&mut context, &account, NonZeroU64::new(4_000)).unwrap();
+            context.assert_spec_read();
+            assert!(context.lines[0].contains("using 4000 ms (policy cap 5000 ms)"));
+            let mut context = TtlContext::new(&account, Some(spec));
+            let error = surface_policy_ttl(&mut context, &account, NonZeroU64::new(6_000))
+                .expect_err("an override above the fetched cap is refused");
+            context.assert_spec_read();
+            assert!(error.to_string().contains("exceeds the policy cap"));
+            assert!(context.lines.is_empty());
+        }
+
+        /// An unavailable route warns about enforcement and lets submission proceed.
+        #[test]
+        fn native_ttl_route_failure_warns_and_leaves_enforcement_to_the_node() {
+            let (account, _) = ttl_fixture(5_000);
+            let mut context = TtlContext::new(&account, None);
+            surface_policy_ttl(&mut context, &account, NonZeroU64::new(6_000)).unwrap();
+            context.assert_spec_read();
+            assert_eq!(context.lines.len(), 1);
+            assert!(
+                context.lines[0]
+                    .contains(&format!("Unable to fetch multisig policy for {account}"))
+            );
+            assert!(context.lines[0].contains("The node will enforce the policy TTL cap."));
+        }
+
+        /// An echoed identifier alone cannot bind an invalid or unrelated policy.
+        #[test]
+        fn native_ttl_requires_a_valid_policy_bound_to_the_resolved_account() {
+            let (account, spec) = ttl_fixture(5_000);
+            let unrelated = AccountId::new(fixture_key_pair(0x5C).public_key().clone());
+            // An invalid threshold is now rejected by the policy decoder.
+            // Send that response as bytes through the same recording transport.
+            let mut invalid = TtlContext::new(&account, Some(spec.clone()));
+            let bytes = std::sync::Arc::get_mut(&mut invalid.transport)
+                .unwrap()
+                .spec
+                .as_mut()
+                .unwrap();
+            let mut value: norito::json::Value = norito::json::from_slice(bytes).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .get_mut("spec")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .get_mut("policy")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("threshold".to_owned(), norito::json!(2));
+            *bytes = norito::json::to_vec(&value).unwrap();
+            assert!(
+                norito::json::from_slice::<iroha::client::MultisigSpecResponse>(bytes).is_err()
+            );
+            for (resolved, mut context, reason) in [
+                (
+                    unrelated.clone(),
+                    TtlContext::new(&unrelated, Some(spec)),
+                    "does not control",
+                ),
+                (account, invalid, "Unable to fetch multisig policy"),
+            ] {
+                surface_policy_ttl(&mut context, &resolved, NonZeroU64::new(6_000)).unwrap();
+                context.assert_spec_read();
+                assert_eq!(context.lines.len(), 1);
+                assert!(context.lines[0].contains(reason), "{:?}", context.lines);
+                assert!(context.lines[0].contains("The node will enforce the policy TTL cap."));
+            }
+        }
+
+        /// A cap beyond year 9999 keeps its numeric hint without formatting an invalid date.
+        #[test]
+        fn native_ttl_outside_rfc3339_keeps_the_numeric_hint() {
+            let (account, spec) = ttl_fixture(253_402_300_800_000);
+            let mut context = TtlContext::new(&account, Some(spec));
+            surface_policy_ttl(&mut context, &account, None).unwrap();
+            context.assert_spec_read();
+            assert_eq!(
+                context.lines,
+                [format!(
+                    "Multisig TTL on {account}: using 253402300800000 ms (policy cap 253402300800000 ms), expiry exceeds supported range"
+                )]
+            );
+        }
+
+        /// Both commands validate the optional duration before reading stdin or sending requests.
+        fn assert_invalid_proposal_ttl(duration: Duration) {
+            let (account, spec) = ttl_fixture(5_000);
+            let mut context = TtlContext::new(&account, Some(spec));
+            let nonce = MultisigProposalNonce::new([1; 32]).unwrap();
+            let proposal_id =
+                MultisigProposalId::derive(&context.config.network_id, &account, &nonce);
+            let propose = Propose {
+                account: account.to_string(),
+                proposal_nonce: nonce,
+                transaction_ttl: Some(duration.into()),
+            };
+            let cancel = Cancel {
+                account: account.to_string(),
+                proposal_id,
+                proposal_nonce: nonce,
+                instructions_hash: HashOf::new(&Vec::<InstructionBox>::new()),
+                transaction_ttl: Some(duration.into()),
+            };
+            for result in [propose.run(&mut context), cancel.run(&mut context)] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Multisig TTL must be between")
+                );
+            }
+            assert!(context.transport.requests.lock().unwrap().is_empty());
+        }
+
+        /// Zero is not an instruction TTL.
+        #[test]
+        fn propose_and_cancel_reject_zero_ttl() {
+            assert_invalid_proposal_ttl(Duration::ZERO);
+        }
+
+        /// Positive durations below the millisecond resolution cannot be represented.
+        #[test]
+        fn propose_and_cancel_reject_submillisecond_ttl() {
+            assert_invalid_proposal_ttl(Duration::from_nanos(999_999));
+        }
+
+        /// Durations outside the wire range are ordinary input errors.
+        #[test]
+        fn propose_and_cancel_reject_oversized_ttl() {
+            assert_invalid_proposal_ttl(Duration::MAX);
+        }
+
+        /// Omitting the override and both inclusive endpoints are valid.
+        #[test]
+        fn proposal_ttl_preserves_the_optional_millisecond_range() {
+            assert_eq!(proposal_ttl_ms(None).unwrap(), None);
+            for millis in [1, u64::MAX] {
+                assert_eq!(
+                    proposal_ttl_ms(Some(Duration::from_millis(millis).into())).unwrap(),
+                    NonZeroU64::new(millis)
+                );
+            }
         }
         #[test]
         fn selector_explicit_collection_merges_pages_and_authorities_deterministically() {
@@ -8406,7 +8841,8 @@ mod settlement {
             fn crosswalk_snapshot(contents: &str) -> ReferenceDataSnapshots {
                 let mut file = NamedTempFile::new().expect("snapshot file");
                 file.write_all(contents.as_bytes()).expect("write snapshot");
-                load_reference_crosswalk(Some(file.path()))
+                let path = file.into_temp_path();
+                load_reference_crosswalk(Some(&path))
                     .expect("load crosswalk")
                     .expect("snapshot present")
             }
@@ -8984,8 +9420,7 @@ mod multisig_json_tests {
         DEFAULT_MULTISIG_TTL_MS, MultisigRegister, MultisigSpec,
     };
     use iroha_model_base::domain::DomainId;
-    use std::collections::BTreeMap;
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::num::NonZeroU64;
     fn fixture_key_pair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("fixture seed must derive a valid keypair")
@@ -9005,11 +9440,13 @@ mod multisig_json_tests {
     #[test]
     fn multisig_register_payload_contains_account() {
         let account = multisig_account();
-        let mut signatories = BTreeMap::new();
-        signatories.insert(account.clone(), 1);
+        let member = iroha::data_model::account::MultisigMember::new(
+            fixture_key_pair(0xD6).public_key().clone(),
+            1,
+        )
+        .expect("member");
         let spec = MultisigSpec::new(
-            signatories,
-            NonZeroU16::new(1).expect("nonzero quorum"),
+            iroha::data_model::account::MultisigPolicy::new(1, vec![member]).expect("policy"),
             NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero ttl"),
         );
         let register = MultisigRegister::with_account(account.clone(), None::<DomainId>, spec);

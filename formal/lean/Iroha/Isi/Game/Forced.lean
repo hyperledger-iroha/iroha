@@ -13,8 +13,9 @@ def challengeGuards (ctx : Ctx A) (s : Session) (epoch slot : Nat) (g : Sig) : G
     ((s.players[slot]?).isSome, .notFound),
     ((s.players[slot]?).any (fun p => p.dnf.isNone), .policy),
     ((s.players[slot]?).any (fun p =>
-      ctx.crypto.signed p.key g (ctx.crypto.challengeHash s.network s.id s.epoch slot)),
-      .verification) ]
+      ctx.crypto.signed s.profile p.key g (ctx.crypto.challengeHash s.network s.id s.epoch slot)),
+      .verification),
+    (ctx.mayRelay s, .policy) ]
 
 def challenged (s : Session) (d : Nat) : Session := { s with phase := .selecting, deadline := d }
 
@@ -67,7 +68,7 @@ theorem challenge_authority {ctx : Ctx A} {id epoch slot : Nat} {g : Sig} {w w' 
     (h : (challenge ctx id epoch slot g).run w = .ok ((), w')) :
     ∃ s p, w.fam.sessions id = some s ∧ s.players[slot]? = some p ∧ p.dnf = none ∧
       epoch = s.epoch ∧ s.phase = .playing ∧
-      ctx.crypto.signed p.key g (ctx.crypto.challengeHash s.network s.id s.epoch slot) = true := by
+      ctx.crypto.signed s.profile p.key g (ctx.crypto.challengeHash s.network s.id s.epoch slot) = true := by
   obtain ⟨s, d, hs, hg, _⟩ := challenge_ok.1 h
   simp only [challengeGuards, passed_cons, Bool.and_eq_true, beq_iff_eq] at hg
   obtain ⟨⟨h1, h2⟩, h3, h4, h5, _⟩ := hg
@@ -98,10 +99,11 @@ def commitGuards (ctx : Ctx A) (s : Session) (a : InputCommit) : Guards :=
       a.start == s.nextTick, .policy),
     ((s.players[a.slot]?).isSome, .notFound),
     ((s.players[a.slot]?).any (fun p => p.dnf.isNone), .policy),
-    ((s.players[a.slot]?).any (fun p => ctx.crypto.signed p.key a.sig
+    ((s.players[a.slot]?).any (fun p => ctx.crypto.signed s.profile p.key a.sig
       (ctx.crypto.inputHash s.network a.session a.epoch a.start a.slot a.commitment)),
       .verification),
-    (((s.commitments[a.slot]?).getD none).all (· == a.commitment), .policy) ]
+    (((s.commitments[a.slot]?).getD none).all (· == a.commitment), .policy),
+    (ctx.mayRelay s, .policy) ]
 
 def withCommitment (s : Session) (a : InputCommit) : Session :=
   { s with commitments := s.commitments.set a.slot (some a.commitment) }
@@ -143,7 +145,7 @@ theorem commitInputs_authority {ctx : Ctx A} {a : InputCommit} {w w' : World (St
     (h : (commitInputs ctx a).run w = .ok ((), w')) :
     ∃ s p, w.fam.sessions a.session = some s ∧ s.players[a.slot]? = some p ∧ p.dnf = none ∧
       s.phase = .commit ∧ ctx.height ≤ s.deadline ∧ a.epoch = s.epoch ∧ a.start = s.nextTick ∧
-      ctx.crypto.signed p.key a.sig
+      ctx.crypto.signed s.profile p.key a.sig
         (ctx.crypto.inputHash s.network a.session a.epoch a.start a.slot a.commitment) = true := by
   obtain ⟨s, d, hs, hg, _⟩ := commitInputs_ok.1 h
   simp only [commitGuards, passed_cons, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hg

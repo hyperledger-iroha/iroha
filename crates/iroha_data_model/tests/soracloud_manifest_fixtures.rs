@@ -212,7 +212,7 @@ fn expected_container_manifest() -> SoraContainerManifestV1 {
 fn expected_service_route() -> SoraRouteTargetV1 {
     SoraRouteTargetV1 {
         host: "portal.sora".to_string(),
-        path_prefix: "/app".to_string(),
+        path_prefix: "/api".to_string(),
         service_port: NonZeroU16::new(8080).expect("nonzero"),
         visibility: SoraRouteVisibilityV1::Public,
         tls_mode: SoraTlsModeV1::Required,
@@ -364,6 +364,8 @@ fn expected_inrou_http_deployment_bundle() -> SoraDeploymentBundleV1 {
     container.capabilities.network = SoraNetworkPolicyV1::Isolated;
     let mut service = expected_service_manifest();
     service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
+    // Keep every replica and disk quota case within the prepaid balance.
+    service.economics.lease_duration_blocks = NonZeroU64::new(5).expect("five-block lease");
     service.replicas = NonZeroU16::new(2).expect("nonzero");
     service.placement_targets = expected_inrou_placement_targets(service.replicas.get());
     service.state_bindings.clear();

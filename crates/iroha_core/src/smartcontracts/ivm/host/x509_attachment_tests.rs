@@ -374,8 +374,9 @@ fn x509_source_limit_uses_complete_transaction_limit_independent_of_attachment_e
     let mut config = crate::sumeragi::test_chain::TestChainConfig::new(world, 0);
     config.genesis_parameters.extend([
         Parameter::Transaction(TransactionParameter::MaxTxBytes(nonzero!(10_000_000_u64))),
+        // The smallest expansion cap that still admits every permitted attachment.
         Parameter::Transaction(TransactionParameter::MaxDecompressedBytes(nonzero!(
-            512_u64
+            9_437_184_u64
         ))),
     ]);
     let state = signed_contract_host_state(config);
@@ -388,6 +389,6 @@ fn x509_source_limit_uses_complete_transaction_limit_independent_of_attachment_e
             .transaction()
             .max_decompressed_bytes()
             .get(),
-        512
+        9_437_184
     );
 }

@@ -31,7 +31,7 @@ fn admit_taira_inrou_source(mut source: UnpublishedDeploymentBundleV1) -> SoraDe
     source.service.placement_targets = test_inrou_placement_targets(4);
     let mut admitted = source
         .into_admitted(BTreeMap::from([(
-            SoraInrouGuestIsaV1::Aarch64,
+            SoraInrouGuestIsaV1::X8664,
             sample_published_inrou_artifact(0xAB),
         )]))
         .expect("publish canonical Taira Inrou source");
@@ -84,9 +84,9 @@ fn taira_source_guest_image_json(value: &mut Value) -> &mut BTreeMap<String, Val
         .and_then(Value::as_object_mut)
         .and_then(|inrou| inrou.get_mut("guest_images"))
         .and_then(Value::as_object_mut)
-        .and_then(|images| images.get_mut("aarch64"))
+        .and_then(|images| images.get_mut("x86_64"))
         .and_then(Value::as_object_mut)
-        .expect("canonical Taira source AArch64 image object")
+        .expect("canonical Taira source x86_64 image object")
 }
 #[test]
 fn unpublished_inrou_workspace_json_requires_explicit_null_artifact() {
@@ -144,7 +144,7 @@ fn unpublished_inrou_publication_constructs_admitted_bundle_and_refreshes_hash()
             .inrou
             .as_ref()
             .expect("Inrou manifest")
-            .guest_images[&SoraInrouGuestIsaV1::Aarch64]
+            .guest_images[&SoraInrouGuestIsaV1::X8664]
             .published_artifact,
         sample_published_inrou_artifact(0xAB)
     );
@@ -252,6 +252,26 @@ fn taira_inrou_canary_validator_accepts_exact_v1_bundle() {
         .expect("canonical Taira Inrou V1 source bundle");
 }
 #[test]
+fn taira_inrou_canary_rejects_aarch64_guest_profile() {
+    let mut bundle = canonical_taira_inrou_bundle_fixture();
+    let images = &mut bundle
+        .container
+        .inrou
+        .as_mut()
+        .expect("Inrou manifest")
+        .guest_images;
+    let mut image = images
+        .remove(&SoraInrouGuestIsaV1::X8664)
+        .expect("OVH guest");
+    image.kernel_image_path = "/inrou/aarch64/vmlinux".to_owned();
+    image.rootfs_image_path = "/inrou/aarch64/rootfs.ext4".to_owned();
+    image.initrd_image_path = Some("/inrou/aarch64/initrd.img".to_owned());
+    images.insert(SoraInrouGuestIsaV1::Aarch64, image);
+    let error = validate_taira_inrou_canary_container(&bundle.container)
+        .expect_err("the Taira guest ISA must match the native validator host");
+    assert!(error.to_string().contains("x86_64"), "{error}");
+}
+#[test]
 fn taira_inrou_canary_storage_accounts_for_distinct_temporary_and_shared_limits() {
     let bundle = canonical_taira_inrou_bundle_fixture();
     let resources = &bundle.container.resources;
@@ -349,9 +369,9 @@ fn taira_inrou_workspace_generator_emits_exact_private_deploy_layout() {
     let kernel = temp.path().join("kernel.source");
     let rootfs = temp.path().join("rootfs.source");
     let initrd = temp.path().join("initrd.source");
-    fs::write(&kernel, b"aarch64-kernel").expect("write kernel source");
-    fs::write(&rootfs, b"aarch64-rootfs").expect("write rootfs source");
-    fs::write(&initrd, b"aarch64-initrd").expect("write initrd source");
+    fs::write(&kernel, b"x86_64-kernel").expect("write kernel source");
+    fs::write(&rootfs, b"x86_64-rootfs").expect("write rootfs source");
+    fs::write(&initrd, b"x86_64-initrd").expect("write initrd source");
     let output = temp.path().join("workspace");
 
     let receipt = create_taira_inrou_canary_workspace(&kernel, &rootfs, &initrd, &output)
@@ -362,7 +382,7 @@ fn taira_inrou_workspace_generator_emits_exact_private_deploy_layout() {
     );
     assert_eq!(
         receipt.guest_total_bytes,
-        u64::try_from(b"aarch64-kernel".len() + b"aarch64-rootfs".len() + b"aarch64-initrd".len())
+        u64::try_from(b"x86_64-kernel".len() + b"x86_64-rootfs".len() + b"x86_64-initrd".len())
             .expect("guest fixture length")
     );
     let mut root_entries = fs::read_dir(&output)
@@ -386,9 +406,9 @@ fn taira_inrou_workspace_generator_emits_exact_private_deploy_layout() {
         ]
     );
     let inrou = output.join("inrou");
-    let aarch64 = inrou.join("aarch64");
-    let mut guest_entries = fs::read_dir(&aarch64)
-        .expect("read AArch64 workspace")
+    let x86_64 = inrou.join("x86_64");
+    let mut guest_entries = fs::read_dir(&x86_64)
+        .expect("read x86_64 workspace")
         .map(|entry| {
             entry
                 .expect("guest entry")
@@ -400,16 +420,16 @@ fn taira_inrou_workspace_generator_emits_exact_private_deploy_layout() {
     guest_entries.sort();
     assert_eq!(guest_entries, ["initrd.img", "rootfs.ext4", "vmlinux"]);
     assert_eq!(
-        fs::read(aarch64.join("vmlinux")).expect("read copied kernel"),
-        b"aarch64-kernel"
+        fs::read(x86_64.join("vmlinux")).expect("read copied kernel"),
+        b"x86_64-kernel"
     );
     assert_eq!(
-        fs::read(aarch64.join("rootfs.ext4")).expect("read copied rootfs"),
-        b"aarch64-rootfs"
+        fs::read(x86_64.join("rootfs.ext4")).expect("read copied rootfs"),
+        b"x86_64-rootfs"
     );
     assert_eq!(
-        fs::read(aarch64.join("initrd.img")).expect("read copied initrd"),
-        b"aarch64-initrd"
+        fs::read(x86_64.join("initrd.img")).expect("read copied initrd"),
+        b"x86_64-initrd"
     );
     let bundle_payload = fs::read(output.join("bundle.tgz")).expect("read bundle");
     assert_eq!(
@@ -623,7 +643,7 @@ fn taira_inrou_workspace_generator_emits_exact_private_deploy_layout() {
         .inrou
         .as_ref()
         .expect("staged Inrou manifest")
-        .guest_images[&SoraInrouGuestIsaV1::Aarch64]
+        .guest_images[&SoraInrouGuestIsaV1::X8664]
         .published_artifact;
     assert_eq!(
         published.manifest_digest_hex,
@@ -651,7 +671,7 @@ fn taira_inrou_workspace_generator_emits_exact_private_deploy_layout() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        for directory in [&output, &inrou, &aarch64] {
+        for directory in [&output, &inrou, &x86_64] {
             let metadata = fs::symlink_metadata(directory).expect("workspace directory mode");
             assert_eq!(metadata.mode() & 0o7777, 0o700);
         }
@@ -659,9 +679,9 @@ fn taira_inrou_workspace_generator_emits_exact_private_deploy_layout() {
             output.join("container_manifest.json"),
             output.join("service_manifest.json"),
             output.join("bundle.tgz"),
-            aarch64.join("vmlinux"),
-            aarch64.join("rootfs.ext4"),
-            aarch64.join("initrd.img"),
+            x86_64.join("vmlinux"),
+            x86_64.join("rootfs.ext4"),
+            x86_64.join("initrd.img"),
         ] {
             let metadata = fs::symlink_metadata(file).expect("workspace file mode");
             assert_eq!(metadata.mode() & 0o7777, 0o600);
@@ -722,7 +742,7 @@ fn taira_inrou_canary_bundle_payload_rejects_byte_tampering() {
         .expect_err("trailing archive bytes must fail");
 }
 fn taira_inrou_canary_python_command() -> Command {
-    let mut command = Command::new("python3");
+    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
     command
         .arg("-I")
         .arg(
@@ -1158,7 +1178,7 @@ fn app_infra_mutation_preflight_binds_exact_authoritative_state() {
     }
 }
 #[test]
-fn service_mutation_preflight_binds_state_and_rejects_identity_drift() {
+fn service_mutation_precondition_binds_the_exact_current_revision() {
     let bundle = canonical_taira_inrou_bundle_fixture();
     let service_name = bundle.service.service_name.to_string();
     let candidate_version = bundle.service.service_version.clone();
@@ -1241,30 +1261,53 @@ fn service_mutation_preflight_binds_state_and_rejects_identity_drift() {
             assert!(error.to_string().contains("invalid"), "{error:#}");
         }
     }
-    preflight_service_upgrade_identity(
-        &status,
-        &bundle.service,
-        bundle.container.runtime,
-        MutationMode::Upgrade,
-        "service test",
-    )
-    .expect("unchanged service identity must pass");
-
-    let mut drifted = bundle.service;
-    drifted.route.as_mut().expect("canonical Taira route").host =
-        "replacement.taira.sora.org".to_owned();
-    assert!(
-        preflight_service_upgrade_identity(
-            &status,
-            &drifted,
-            bundle.container.runtime,
-            MutationMode::Upgrade,
-            "service test",
-        )
-        .expect_err("route drift must fail before publication")
-        .to_string()
-        .contains("cannot change route identity")
-    );
+}
+#[test]
+fn generated_inrou_terms_cover_all_replicas_without_raising_operator_quota() {
+    let (dir, _) = service_fixture("inrou_quota", InitTemplate::HttpService);
+    let http = UnpublishedDeploymentBundleV1 {
+        container: load_json(&dir.join("container_manifest.json")).unwrap(),
+        service: load_json(&dir.join("service_manifest.json")).unwrap(),
+    };
+    let split = build_split_app_live_service_bundle("travel_ops", "travel.sora", "1.0.0").unwrap();
+    // Runtime for 86,400 blocks plus the aggregate disk allocation rounded up
+    // to 9, 10 and 7 GiB respectively. Admission also reserves one MiB of egress.
+    for (mut source, replicas, fixed) in [
+        (http, 1, "41.04"),
+        (split, 1, "43.2"),
+        (canonical_taira_inrou_source_fixture(), 4, "36.72"),
+    ] {
+        assert_eq!(source.service.replicas.get(), replicas);
+        assert_eq!(source.service.rollout.max_unavailable_replicas, replicas);
+        let terms = &source.service.economics;
+        assert_eq!(
+            terms.prepaid_runtime_balance,
+            "50".parse::<Quantity>().unwrap()
+        );
+        validate_unpublished_deployment_source(&source).unwrap();
+        let fixed = fixed.parse::<Quantity>().unwrap();
+        source.service.economics.prepaid_runtime_balance = fixed.clone();
+        let error = validate_unpublished_deployment_source(&source).unwrap_err();
+        assert!(format!("{error:#}").contains("prepaid_runtime_balance"));
+        assert_eq!(source.service.economics.prepaid_runtime_balance, fixed);
+        source.service.economics.prepaid_runtime_balance = fixed
+            .checked_add(&source.service.economics.egress_price_per_mib)
+            .unwrap();
+        validate_unpublished_deployment_source(&source).unwrap();
+    }
+}
+#[test]
+fn inrou_upgrade_budget_rejects_full_restart_only_on_upgrade() {
+    let mut source = canonical_taira_inrou_source_fixture();
+    assert_eq!(source.service.rollout.max_unavailable_replicas, 4);
+    validate_inrou_upgrade_budget(MutationMode::Upgrade, &source).unwrap();
+    source.service.rollout.max_unavailable_replicas = 3;
+    validate_inrou_upgrade_budget(MutationMode::Deploy, &source).unwrap();
+    let error = validate_inrou_upgrade_budget(MutationMode::Upgrade, &source)
+        .expect_err("all four replicas can stop during atomic replacement");
+    assert!(error.to_string().contains("max_unavailable_replicas"));
+    source.container.runtime = SoraContainerRuntimeV1::Ivm;
+    validate_inrou_upgrade_budget(MutationMode::Upgrade, &source).unwrap();
 }
 #[test]
 fn taira_inrou_canary_validator_rejects_non_atomic_rollout() {
@@ -1275,6 +1318,9 @@ fn taira_inrou_canary_validator_rejects_non_atomic_rollout() {
         // requires 100. Assert the policy field, not which validator runs first.
         assert_taira_canary_validation_error(&bundle, "canary_percent");
     }
+    let mut bundle = canonical_taira_inrou_bundle_fixture();
+    bundle.service.rollout.max_unavailable_replicas = 3;
+    assert_taira_canary_validation_error(&bundle, "max_unavailable_replicas");
 }
 #[test]
 fn taira_inrou_canary_validator_accepts_published_v1_bundle() {
@@ -1285,8 +1331,8 @@ fn taira_inrou_canary_validator_accepts_published_v1_bundle() {
         .as_mut()
         .expect("Inrou manifest")
         .guest_images
-        .get_mut(&SoraInrouGuestIsaV1::Aarch64)
-        .expect("AArch64 image")
+        .get_mut(&SoraInrouGuestIsaV1::X8664)
+        .expect("x86_64 image")
         .published_artifact = SoraPublishedInrouGuestImageArtifactV1 {
         manifest_digest_hex: "ab".repeat(32),
         content_cid: encode_content_cid(&sorafs_manifest::canonical_manifest_root_cid([0xAB; 32])),
@@ -1342,9 +1388,9 @@ fn taira_inrou_canary_rejects_retired_ssh_field_and_path_drift() {
         .as_mut()
         .expect("Inrou manifest")
         .guest_images
-        .get_mut(&SoraInrouGuestIsaV1::Aarch64)
-        .expect("AArch64 image")
-        .rootfs_image_path = "/inrou/aarch64/other.ext4".to_owned();
+        .get_mut(&SoraInrouGuestIsaV1::X8664)
+        .expect("x86_64 image")
+        .rootfs_image_path = "/inrou/x86_64/other.ext4".to_owned();
     refresh_taira_container_reference(&mut guest_path);
     assert_taira_canary_validation_error(
         &guest_path,
@@ -1405,7 +1451,7 @@ fn canonical_taira_stage_receipt_fixture() -> TairaInrouStageReceiptV1 {
         bundle_hash: "hash".to_owned(),
         bundle_content_cid: "cid".to_owned(),
         bundle_manifest_digest_hex: "11".repeat(32),
-        guest_isa: SoraInrouGuestIsaV1::Aarch64.as_str().to_owned(),
+        guest_isa: SoraInrouGuestIsaV1::X8664.as_str().to_owned(),
         guest_payload_dir: TAIRA_INROU_STAGE_GUEST_PAYLOAD_DIR_V1.to_owned(),
         guest_manifest_file: TAIRA_INROU_STAGE_GUEST_MANIFEST_FILE_V1.to_owned(),
         guest_content_cid: "guest-cid".to_owned(),
@@ -1472,24 +1518,9 @@ fn install_taira_validator_fixture_runtime(root: &mut toml::Table, signer_seed: 
         "signer".to_owned(),
         toml::Value::Table(taira_validator_fixture_signer(signer_seed)),
     );
-    let mut egress = toml::Table::new();
-    egress.insert("default_allow".to_owned(), toml::Value::Boolean(false));
-    egress.insert("allowed_hosts".to_owned(), toml::Value::Array(Vec::new()));
-    egress.insert(
-        "rate_per_minute".to_owned(),
-        toml::Value::Integer(i64::from(defaults::taira::INROU_EGRESS_RATE_PER_MINUTE)),
-    );
-    egress.insert(
-        "max_bytes_per_minute".to_owned(),
-        toml::Value::Integer(
-            i64::try_from(defaults::taira::INROU_EGRESS_MAX_BYTES_PER_MINUTE)
-                .expect("Taira egress byte budget fits TOML integer"),
-        ),
-    );
     let mut runtime = toml::Table::new();
     runtime.insert("production_mode".to_owned(), toml::Value::Boolean(true));
     runtime.insert("submission".to_owned(), toml::Value::Table(submission));
-    runtime.insert("egress".to_owned(), toml::Value::Table(egress));
     root.insert("soracloud_runtime".to_owned(), toml::Value::Table(runtime));
 }
 #[cfg(unix)]
@@ -2048,17 +2079,17 @@ fn taira_stage_regular_file_read_enforces_exact_byte_limit() {
 #[test]
 fn taira_stage_requires_exact_three_member_layout() {
     let canonical = vec![
-        "aarch64/vmlinuz".to_owned(),
-        "aarch64/rootfs.ext4".to_owned(),
-        "aarch64/initrd.img".to_owned(),
+        "x86_64/vmlinuz".to_owned(),
+        "x86_64/rootfs.ext4".to_owned(),
+        "x86_64/initrd.img".to_owned(),
     ];
     let logical = taira_stage_logical_member_paths(&canonical).expect("canonical members");
     assert_eq!(logical.len(), 3);
     assert!(taira_stage_logical_member_paths(&canonical[..2]).is_err());
     let traversal = vec![
-        "aarch64/vmlinuz".to_owned(),
+        "x86_64/vmlinuz".to_owned(),
         "../rootfs.ext4".to_owned(),
-        "aarch64/initrd.img".to_owned(),
+        "x86_64/initrd.img".to_owned(),
     ];
     assert!(taira_stage_logical_member_paths(&traversal).is_err());
 }
@@ -2066,15 +2097,15 @@ fn taira_stage_requires_exact_three_member_layout() {
 #[test]
 fn taira_streaming_plan_matches_canonical_eager_directory_plan() {
     let temp = taira_test_tempdir("taira-streaming-plan-");
-    let aarch64 = temp.path().join("aarch64");
-    fs::create_dir(&aarch64).expect("aarch64 directory");
-    fs::write(aarch64.join("initrd.img"), vec![0x11; 333_333]).expect("initrd");
-    fs::write(aarch64.join("rootfs.ext4"), vec![0x22; 1_500_321]).expect("rootfs");
-    fs::write(aarch64.join("vmlinuz"), vec![0x33; 700_777]).expect("kernel");
+    let x86_64 = temp.path().join("x86_64");
+    fs::create_dir(&x86_64).expect("x86_64 directory");
+    fs::write(x86_64.join("initrd.img"), vec![0x11; 333_333]).expect("initrd");
+    fs::write(x86_64.join("rootfs.ext4"), vec![0x22; 1_500_321]).expect("rootfs");
+    fs::write(x86_64.join("vmlinuz"), vec![0x33; 700_777]).expect("kernel");
     let members = vec![
-        "aarch64/vmlinuz".to_owned(),
-        "aarch64/rootfs.ext4".to_owned(),
-        "aarch64/initrd.img".to_owned(),
+        "x86_64/vmlinuz".to_owned(),
+        "x86_64/rootfs.ext4".to_owned(),
+        "x86_64/initrd.img".to_owned(),
     ];
     let profile = sorafs_chunker::ChunkProfile::DEFAULT;
     let (eager, payload) =
@@ -2088,7 +2119,7 @@ fn taira_streaming_plan_matches_canonical_eager_directory_plan() {
 #[test]
 fn taira_streaming_plan_matches_eager_for_many_and_spanning_chunks() {
     let temp = taira_test_tempdir("taira-streaming-boundaries-");
-    let directory = temp.path().join("aarch64");
+    let directory = temp.path().join("x86_64");
     fs::create_dir(&directory).unwrap();
     let spanning_chunk = 2 * 1024 * 1024 + 17;
     let files = [
@@ -2107,7 +2138,7 @@ fn taira_streaming_plan_matches_eager_for_many_and_spanning_chunks() {
     let members: Vec<_> = files
         .iter()
         .rev()
-        .map(|(name, _)| format!("aarch64/{name}"))
+        .map(|(name, _)| format!("x86_64/{name}"))
         .collect();
     for chunk_size in [4093, spanning_chunk] {
         let profile = sorafs_chunker::ChunkProfile {
@@ -2208,16 +2239,13 @@ fn taira_stage_creation_rejects_symlinked_intermediate_parent() {
     );
     assert!(!real_parent.join("stage").exists());
 }
-const STATIC_ASSETS_V1: [&str; 21] = [
+const STATIC_ASSETS_V1: [&str; 18] = [
     include_str!("../assets/v1/tests/http_local.sh"),
     include_str!("../assets/v1/tests/exit_130.sh"),
     include_str!("../assets/v1/tests/http_build_sync.sh"),
-    include_str!("../assets/v1/tests/http_deploy.sh"),
-    include_str!("../assets/v1/tests/http_upgrade.sh"),
     include_str!("../assets/v1/tests/app_local.sh"),
     include_str!("../assets/v1/tests/exit_130.sh"),
     include_str!("../assets/v1/tests/app_build_sync.sh"),
-    include_str!("../assets/v1/tests/app_release.sh"),
     include_str!("../assets/v1/tests/split_release_build.sh"),
     include_str!("../assets/v1/tests/inrou_reuse_build.sh"),
     concat!(
@@ -2372,6 +2400,7 @@ fn test_inrou_preseed_helper(root: &Path) -> (Option<PathBuf>, Option<String>) {
     );
     (Some(helper), Some(digest))
 }
+#[cfg(not(windows))]
 fn test_inrou_preseed_receipt_output(root: &Path, label: &str) -> PathBuf {
     let directory = root.join(format!("{label}-inrou-qualification"));
     fs::create_dir_all(&directory).expect("create test Inrou qualification directory");
@@ -2394,6 +2423,7 @@ fn qualify_test_inrou_service(
     bundle_file: &Path,
     key_pair: &KeyPair,
     label: &str,
+    network: Option<&str>,
 ) -> PathBuf {
     let receipt_out = test_inrou_preseed_receipt_output(root, label);
     let (inrou_preseed_helper, inrou_preseed_helper_sha256) = test_inrou_preseed_helper(root);
@@ -2403,10 +2433,15 @@ fn qualify_test_inrou_service(
         bundle_file: bundle_file.to_path_buf(),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_targets: test_inrou_preseed_targets(root),
+        inrou_preseed_placements: Vec::new(),
         inrou_preseed_max_capacity_bytes: test_inrou_preseed_capacity(),
         inrou_preseed_helper,
         inrou_preseed_helper_sha256,
         receipt_out: receipt_out.clone(),
+        network: PreseedNetworkArgs {
+            torii_url: network.map(str::to_owned),
+            api_token_file: None,
+        },
         timeout_secs: 5,
     }
     .run(key_pair)
@@ -2416,14 +2451,19 @@ fn qualify_test_inrou_service(
 fn sync_test_app_manifests(root: &Path) {
     SyncManifestsArgs {
         app_manifest: Some(root.join("app_manifest.json")),
-        container: root.join("container_manifest.json"),
-        service: root.join("service_manifest.json"),
+        container: None,
+        service: None,
         bundle_file: None,
     }
     .run()
     .expect("synchronize fixture manifests with exact app bundle bytes");
 }
-fn qualify_test_inrou_app(root: &Path, key_pair: &KeyPair, label: &str) -> PathBuf {
+fn qualify_test_inrou_app(
+    root: &Path,
+    key_pair: &KeyPair,
+    label: &str,
+    network: Option<&str>,
+) -> PathBuf {
     // Fixture scripts emit repeatable bytes without invoking a separately built CLI.
     // Bind those bytes here; preseed's next build must match these exact hashes.
     AppBuildAndSyncArgs {
@@ -2435,18 +2475,37 @@ fn qualify_test_inrou_app(root: &Path, key_pair: &KeyPair, label: &str) -> PathB
     sync_test_app_manifests(root);
     let receipt_out = test_inrou_preseed_receipt_output(root, label);
     let (inrou_preseed_helper, inrou_preseed_helper_sha256) = test_inrou_preseed_helper(root);
-    InrouAppPreseedArgs {
+    let preseed = InrouAppPreseedArgs {
         manifest: root.join("app_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_targets: test_inrou_preseed_targets(root),
+        inrou_preseed_placements: Vec::new(),
         inrou_preseed_max_capacity_bytes: test_inrou_preseed_capacity(),
         inrou_preseed_helper,
         inrou_preseed_helper_sha256,
         receipt_out: receipt_out.clone(),
+        network: PreseedNetworkArgs {
+            torii_url: network.map(str::to_owned),
+            api_token_file: None,
+        },
         timeout_secs: 5,
+    };
+    #[cfg(not(windows))]
+    preseed
+        .run(key_pair)
+        .expect("offline app preseed must produce the exact qualification");
+    #[cfg(windows)]
+    {
+        // Prepare the complete production app artifact set, then supply the same
+        // offline receipt fixture used by Windows service publication tests.
+        let prepared = preseed
+            .prepare(key_pair)
+            .expect("prepare exact app artifacts");
+        let PreseedPreparation::Local(config) = prepared.config else {
+            panic!("fixture must validate the local Inrou operator roster");
+        };
+        publish_test_inrou_qualification(&receipt_out, &config, &prepared.artifacts);
     }
-    .run(key_pair)
-    .expect("offline app preseed must produce the exact qualification");
     receipt_out
 }
 fn test_inrou_preseed_config(
@@ -2538,11 +2597,33 @@ fn app_scaffold_args(
         overwrite: false,
     }
 }
+fn write_json<T: JsonSerialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    write_json_files(&[(path.to_path_buf(), json_file_bytes(value)?)])
+}
 fn single_api_fixture(temp_name: &str) -> (PathBuf, AppInitOutput) {
     app_fixture(temp_name, AppInitTemplate::SingleApi)
 }
 fn split_app_fixture(temp_name: &str) -> (PathBuf, AppInitOutput) {
     app_fixture(temp_name, AppInitTemplate::SplitApp)
+}
+/// Pack the scaffold's real entrypoint once. Every build during preseed and release
+/// must retain these exact archive bytes without invoking a separately built CLI.
+fn install_split_release_build(root: &Path, script: &str) {
+    let live = root.join("services/live");
+    BundlePackArgs {
+        source: live.join("app/server.mjs"),
+        archive_path: "app/server.mjs".to_owned(),
+        output: live.join("build/live-api.tgz"),
+        executable: true,
+    }
+    .run()
+    .expect("pack split app live bundle");
+    install_build_script(root, script);
+}
+fn install_build_script(root: &Path, script: &str) {
+    let path = root.join("build-and-sync.sh");
+    fs::write(&path, script).expect("write release build script");
+    mark_template_file_executable(&path).expect("mark release build script executable");
 }
 fn assert_request_has_no_inline_signing_fields(request: &impl JsonSerialize) {
     let Value::Object(body) = norito::json::to_value(request).expect("serialize Soracloud request")

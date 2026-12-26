@@ -46,6 +46,10 @@ structure RT where
   provenance : Option (Option (List Nat × Nat))
   scheduled : Nat → Bool
   applies : ChangeSet → Bool
+  /-- Committed width and the projected owner transition at proposal admission.
+  Scheduling reads the then-current policy again. Neither value enters the proposal. -/
+  window : Nat
+  spartan : ChangeSet → Bool
   /-- `bound_to(selection, wire)`. -/
   boundTo : Nat → List Nat
   containments : Nat → Option Containment
@@ -72,6 +76,11 @@ def noticeOf (p : Notice × Notice) : RAction → Notice
   | .schedule c => if c.disables then p.2 else p.1
   | .cancel _ => p.1
 
+/-- The exclusive end must be representable even for an exact-height cutover. -/
+def validProposalWindow (r : RT) (c : ChangeSet) : Bool :=
+  let width := if r.spartan c then 1 else r.window
+  decide (0 < width ∧ c.effective + width ≤ 18446744073709551615)
+
 /-- `admit_proposal`: `es = none` is the baseline instruction, which checks no provenance. -/
 def admitChecks (s : State RT) (x : RAction) (es : Option (List Endorsement)) : List (Bool × Err) :=
   let r := s.runtime
@@ -82,7 +91,7 @@ def admitChecks (s : State RT) (x : RAction) (es : Option (List Endorsement)) : 
    (match x with
     | .schedule c => [(c.network == s.network, .policy), (c.universal, .policy),
         (r.policy.all (fun p => decide (s.height + (noticeOf p x).blocks ≤ c.effective)), .policy),
-        (c.id.isSome, .malformed), (r.applies c, .policy)]
+        (c.id.isSome, .malformed), (r.applies c, .policy), (validProposalWindow r c, .policy)]
     | .cancel id => [(r.scheduled id, .notFound)]))
 
 /-- `record_review`. -/
@@ -188,7 +197,7 @@ theorem provenance_not_checked {c rc a x w w'} (p : Option (Option (List Nat × 
   · cases x <;> exact h₂
 
 isi "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>(", "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/containment.rs::pub fn record_review("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
@@ -233,7 +242,7 @@ theorem endorsed {c rc a k es w w' signers threshold}
   exact of_decide_eq_true this
 
 isi "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeEndorsedRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::pub fn check_provenance(", "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_change_set_provenance("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeEndorsedRuntimeUpgradeProposal", "crates/iroha_core/src/smartcontracts/isi/world.rs::fn propose_runtime_upgrade(", "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(", "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(", "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(", "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover(", "crates/iroha_core/src/runtime/change_set.rs::pub fn check_provenance(", "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_change_set_provenance("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
@@ -248,10 +257,14 @@ variable {R : Type}
 def permission : Perm := ⟨"CanProposeSccpRouteGovernance", []⟩
 
 /-- Only a route registration reserves a destination word. Only releasing stranded funds may
-register a recipient or move escrow and its settlement charges. Payloads bind the action fields. -/
+register a recipient or move escrow and its settlement charges. Client changes project every
+action with a LightClient subject, and attestations project their deployment's source network.
+The remaining table actions include quarantine. Payloads bind the other action fields. -/
 inductive Action where
   | registerRoute (word payload : Nat)
   | releaseStranded (payload : Nat)
+  | changeClient (network payload : Nat)
+  | attestProgress (route payload : Nat)
   | updateTables (payload : Nat)
   deriving DecidableEq
 
@@ -285,6 +298,8 @@ structure Env where
   /-- Action-specific static field checks and canonical integer bounds within their payloads. -/
   validPayload : Input → Bool
   subject : Action → Nat
+  /-- `SccpNetworkV1::source_chain`: the network whose light client authenticates a route. -/
+  sourceChain : (route : Nat) → Nat
   fingerprint : Input → Nat
   operatorCertificate : AccountId → Nat → Nat → Nat
   timestampMs : Nat
@@ -299,6 +314,16 @@ def selected (s : SccpGovernanceState) (a : AccountId) : Bool :=
 def words (i : Input) : List Nat := i.actions.filterMap fun
   | .registerRoute word _ => some word
   | _ => none
+
+/-- `mixed_client_progress`: revisions advance after the entire batch, so either
+ordering of an attestation and a change to the client of its route's source chain is
+inadmissible. Several routes can share that client. -/
+def mixedClientProgress (e : Env) (i : Input) : Bool :=
+  i.actions.any fun
+    | .attestProgress n _ => i.actions.any fun
+      | .changeClient m _ => m == e.sourceChain n
+      | _ => false
+    | _ => false
 
 def staticValid (e : Env) (i : Input) (network : Nat) : Bool :=
   let heads := i.bases.map Prod.fst
@@ -327,7 +352,8 @@ def runActions (e : Env) (b : Binding) :
     let (last, finalLedger, later) ← runActions e b rest next nextLedger
     return (last, finalLedger, ops ++ later)
 
-/-- Preflight compares every base head and rejects any previously used destination word.
+/-- Preflight compares every base head and rejects any previously used destination word
+and any attestation batched with changes to the verifier for the same source chain.
 Enactment checks the native cause and escrow balance, applies actions in order and increments
 each distinct subject exactly once. Static validation binds the canonical base keys to the
 action subjects before preflight reads the live revision of each key. -/
@@ -335,7 +361,8 @@ def prepare (e : Env) (a : AccountId) (i : Input) (w : World (State R)) :
     Except Err (SccpGovernanceState × List ValueEffect) := do
   let s := w.fam.sccp
   unless staticValid e i w.fam.network do throw .malformed
-  unless i.bases.all (fun p => s.revision p.1 == p.2) && !(words i).any s.wordUsed do throw .policy
+  unless i.bases.all (fun p => s.revision p.1 == p.2) && !(words i).any s.wordUsed &&
+      !mixedClientProgress e i do throw .policy
   let proposal := e.fingerprint i
   let cert := e.operatorCertificate a w.fam.height proposal
   if cert == 0 || proposal == 0 then throw .verification
@@ -404,6 +431,14 @@ theorem authority {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok
     w.fam.sccp.initialized = true ∧ w.fam.sccp.operator = some (some a) := by
   simpa [selected] using ((ok_iff ..).1 h).1
 
+theorem separate_progress {e a i} {w w' : World (State R)} (h : (exec e a i).run w = .ok ((), w')) :
+    mixedClientProgress e i = false := by
+  obtain ⟨_, _, _, _, hp, _⟩ := (ok_iff ..).1 h
+  cases hm : mixedClientProgress e i with
+  | false => rfl
+  | true =>
+    cases hs : staticValid e i w.fam.network <;> simp [prepare, hs, hm] at hp <;> cases hp
+
 /-- On the ordinary Parliament route the first failure or the closed ballot always refuses. -/
 theorem parliament_refuses (e : Env) (a : AccountId) (i : Input) (w : World (State R))
     (h : selected w.fam.sccp a = false) :
@@ -447,21 +482,33 @@ theorem keeps_register {e a i} {w w' : World (State R)} (h : (exec e a i).run w 
 isi "iroha.instruction.v1::governance::ProposeSccpRouteGovernance" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeSccpRouteGovernance",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_sccp_route_governance_proposer(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub(crate) fn parliament_binding_ballot_available(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn require_parliament_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn is_test_network_operator(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn enact_as_operator(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(super) fn preflight_rejection_in(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn mixed_client_progress(",
+    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn source_chain(self)",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn enact_as(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn apply_action(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::fn verify(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn ceiling(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn qualified_sccp_attempt_latency_ms(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub(super) fn shared_pass_active(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub(crate) fn parliament_sccp_attempt_latency_ms(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn sccp_reconciliation_available(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn reviewed_reconciliation(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn require_attempt_hold(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn register_route(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn release_stranded(",
-    "crates/iroha_data_model/src/sccp/governance.rs::pub fn validate_static(&self, live: &NetworkId)"]
+    "crates/iroha_data_model/src/sccp/governance.rs::pub fn validate_static(&self, live: &NetworkId)",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn shared_rejection_in("]
   model := exec
   characterization := [ok_iff]
   authority := [authority]
   effects := [within]
   conservation := [supply_kept]
-  invariant := [keeps_register]
+  invariant := [keeps_register, separate_progress]
   property := [parliament_refuses]
 
 end ProposeSccpRouteGovernance

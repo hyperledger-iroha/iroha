@@ -16,7 +16,6 @@ use crate::fastpq::{
 };
 use iroha_data_model::{
     fastpq::{TransferDeltaTranscript, TransferSmtWitness, TransferTranscript},
-    isi::governance::{CastPlainBallot, CastZkBallot},
     parameter::FastpqSourceLimitsV1,
 };
 use iroha_primitives::{
@@ -61,7 +60,7 @@ fn widest_quantity() -> Result<Quantity, TailError> {
         BigInt::from_twos_bytes(&bytes).map_err(|error| TailError::Fault(error.to_string()))?;
     let numeric = Numeric::try_new(integer, MAX_DECIMAL_SCALE)
         .map_err(|error| TailError::Fault(error.to_string()))?;
-    Quantity::try_from_numeric(numeric).map_err(|error| TailError::Fault(error.to_string()))
+    Quantity::from_canonical_numeric(numeric).map_err(|error| TailError::Fault(error.to_string()))
 }
 
 fn classify(error: EntryFrameLengthError) -> TailError {
@@ -92,6 +91,12 @@ fn measure_tail(
         || tails.len() > limits.max_deltas
     {
         return Err(TailError::Intrinsic);
+    }
+    // A Nexus burn has no transfer exemplar. Still admit this entry through
+    // the original frame sizer, including its independent E=1 and codec checks.
+    if tails.is_empty() {
+        return measure_fastpq_source_entry_frame_usage(hash, std::iter::empty(), limits)
+            .map_err(classify);
     }
     // Count actual variable identities before cloning any into source exemplars.
     let mut identity_bytes = 0_u64;
@@ -149,15 +154,14 @@ fn check(
     let ceiling = state
         .fastpq_rejection_tail_context(hash)
         .map_err(TailError::Fault)?;
-    let mut tails = Vec::with_capacity(2);
+    // The optional gas receiver must outlive the references in the array.
+    let receiver;
+    // At most one ordered ballot penalty and one pipeline gas transfer.
+    let mut tails = arrayvec::ArrayVec::<TransferIdentities<'_>, 2>::new();
     // Penalties settle first. The owner is always the authenticated authority,
     // never a caller-controlled plain owner or a ZK public-input hint.
     if let Some(ballot) = ballot {
-        let referendum = if let Some(plain) = ballot.as_any().downcast_ref::<CastPlainBallot>() {
-            &plain.referendum_id
-        } else if let Some(zk) = ballot.as_any().downcast_ref::<CastZkBallot>() {
-            &zk.election_id
-        } else {
+        let Some(referendum) = crate::state::governance_ballot_selector(ballot) else {
             return Err(TailError::Fault(
                 "signed ballot binding has a non-ballot instruction".into(),
             ));
@@ -189,26 +193,20 @@ fn check(
             .find(|charge| charge.kind == FeeChargeKind::PipelineGas && !charge.max_bound.is_zero())
             .map(|charge| (quote, charge))
     });
-    let receiver = if gas.is_some() {
-        Some(
-            crate::pipeline_gas_policy::receiver_id(&state.pipeline.gas.tech_account_id).map_err(
-                |error| match crate::execution_attempt::norito_decode_attempt_error(
-                    error,
-                    |error| format!("invalid committed pipeline gas receiver: {error}"),
-                ) {
+    if let Some((quote, charge)) = gas {
+        receiver = crate::pipeline_gas_policy::receiver_id(&state.pipeline.gas.tech_account_id)
+            .map_err(|error| {
+                match crate::execution_attempt::norito_decode_attempt_error(error, |error| {
+                    format!("invalid committed pipeline gas receiver: {error}")
+                }) {
                     crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
                         TailError::ReceiverDeferred(reason)
                     }
                     crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
                         TailError::Fault(error)
                     }
-                },
-            )?,
-        )
-    } else {
-        None
-    };
-    if let Some((quote, charge)) = gas {
+                }
+            })?;
         let payer = match &quote.debit_source {
             FeeDebitSource::Account(account) if account == authority => account,
             FeeDebitSource::SponsorProgram(program)
@@ -228,9 +226,7 @@ fn check(
         };
         tails.push(TransferIdentities {
             from: payer,
-            to: receiver
-                .as_ref()
-                .ok_or_else(|| TailError::Fault("gas receiver is absent".into()))?,
+            to: &receiver,
             asset: &charge.asset_definition_id,
         });
     }

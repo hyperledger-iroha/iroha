@@ -1,5 +1,5 @@
 //! Public native authority descriptors retain canonical nested owners and exclude runtime proof.
-use super::{IntoSchema, MetaMap, Metadata, find_missing_schema_references};
+use super::{EXPORTED, IntoSchema, MetaMap, Metadata, assert_exported};
 use iroha_data_model::{
     isi::sorafs::MutateSorafsFinalPromotionAuthority,
     sorafs::final_promotion_authority::{
@@ -26,17 +26,7 @@ fn authority_schema() -> MetaMap {
 #[test]
 fn final_promotion_export_contains_the_complete_canonical_public_schema() {
     let expected = authority_schema();
-    let exported = crate::build_schemas();
-    let exported: std::collections::BTreeMap<_, _> = exported.iter().collect();
-    for (id, descriptor) in expected.iter() {
-        assert_eq!(
-            exported.get(id).copied(),
-            Some(descriptor),
-            "missing or substituted public descriptor: {}",
-            descriptor.type_name
-        );
-    }
-    assert!(find_missing_schema_references(&expected).is_empty());
+    assert_exported(&expected);
     // The native Check and shared Manifest request/operation descriptors retain their owners.
     // No direct Manifest dependency or duplicate schema definitions are needed in the generator.
     for name in [
@@ -122,7 +112,7 @@ fn final_promotion_check_export_keeps_the_public_request_and_original_record_own
         .find(|field| field.name == "request")
         .unwrap()
         .ty;
-    let (_, request) = schemas.iter().find(|(id, _)| **id == request_type).unwrap();
+    let request = schemas.get_entry(request_type).unwrap();
     assert_eq!(request.type_name, "SignerFinalPromotionRequestV1");
     let Metadata::Enum(subject) = schemas.get::<FinalPromotionCheckSubjectV1>().unwrap() else {
         panic!("Check must retain a closed phase enum");
@@ -196,9 +186,8 @@ fn receipt_check_schema_pins_canonical_operator_and_distinct_observer_permission
         std::any::TypeId::of::<CanOperateSorafsFinalPromotion>()
     );
     assert_ne!(std::any::TypeId::of::<CanCheckSorafsFinalPromotion>(), std::any::TypeId::of::<iroha_executor_data_model::permission::sorafs::CanCheckSorafsFinalPromotionAccountCustody>());
-    let exported = crate::build_schemas();
     assert_eq!(
-        exported.get::<CanCheckSorafsFinalPromotion>(),
+        EXPORTED.get::<CanCheckSorafsFinalPromotion>(),
         schemas.get::<CanCheckSorafsFinalPromotion>()
     );
 }

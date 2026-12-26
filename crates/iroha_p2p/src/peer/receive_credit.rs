@@ -1,7 +1,8 @@
 //! Receiver-issued reservations for one-message authenticated transport records.
 //!
-//! A grant owns source bytes, alignment scratch, dispatch bytes and one exact
-//! occurrence before its header may be written. No capacity acquisition remains
+//! Each grant owns source bytes, alignment scratch, dispatch bytes and one exact
+//! occurrence before its header may be written. A run funds every record independently.
+//! No capacity acquisition remains
 //! between a granted data header and its payload. The unique reader owns every
 //! unspent grant; delivered guards retain the `PeerId` registry owner after reconnect.
 //!
@@ -28,6 +29,9 @@ const MAX_CRYPTO_OVERHEAD: usize = 64;
 /// Conservative per-message envelope allowance, including the bounded header.
 pub(super) const ENVELOPE_BYTES: usize = record::HEADER_CAP + 4 + MAX_CRYPTO_OVERHEAD;
 const CLASS_COUNT: usize = Class::ALL.len();
+/// Maximum number of outstanding records in each direction and class.
+/// Unanswered requests and unspent grants share the same fixed window.
+const CREDIT_WINDOW: usize = 8;
 
 /// The per-source partitions are shared by current and draining tenures.
 #[derive(Debug)]
@@ -46,6 +50,11 @@ pub struct Pool {
     dispatch: InboundDispatchByteBudgets,
     geometry: [u8; 32],
     max_plaintext: [usize; CLASS_COUNT],
+    /// Charged bytes that one stream may hold in unspent grants per class.
+    grant_limits: [usize; CLASS_COUNT],
+    /// Combined optional Low charges per source. Even if all sources hold
+    /// their full advances, a maximum ordinary Low frame still fits.
+    advance_charge: usize,
     class_bytes: [Arc<SharedByteBudget>; CLASS_COUNT],
     counts: [usize; CLASS_COUNT],
     fallback: [usize; CLASS_COUNT],
@@ -88,6 +97,7 @@ impl Pool {
         }
         let mut counts = [0; CLASS_COUNT];
         let mut byte_caps = [0; CLASS_COUNT];
+        let mut grant_limits = [0; CLASS_COUNT];
         let mut fallback = [0; CLASS_COUNT];
         for class in Class::ALL {
             let i = class.index();
@@ -132,7 +142,23 @@ impl Pool {
             if bytes > byte_caps[i] {
                 return Err(Error::FrameTooLarge);
             }
+            // Only ordinary Low traffic can use spare capacity for lookahead.
+            // Divide by the configured source bound, never the current number
+            // of connections. A peer cannot claim a larger window just
+            // because other peers are offline.
+            // This is a ceiling on offers, not a reservation or a new pool.
+            grant_limits[i] = if class == Class::Low {
+                let share = byte_caps[i]
+                    .checked_div(frames.source_geometry.max_sources)
+                    .ok_or(Error::Format)?;
+                share.max(bytes)
+            } else {
+                bytes
+            };
         }
+        let low = Class::Low.index();
+        let advance_charge = (byte_caps[low] - (max_plaintext[low] + ENVELOPE_BYTES))
+            / frames.source_geometry.max_sources;
         // Fund the protected Safety maximum completely first. All other high
         // classes retain a positive minimal private rank. Distribute only the
         // checked residual.
@@ -184,6 +210,8 @@ impl Pool {
             byte_caps.map(|n| n as u64),
             fallback.map(|n| n as u64),
             max_plaintext.map(|n| n as u64),
+            grant_limits.map(|n| n as u64),
+            advance_charge as u64,
         ))
         .map_err(Error::NoritoCodec)?;
         let geometry = iroha_crypto::Hash::new(&encoded).into();
@@ -207,6 +235,8 @@ impl Pool {
             dispatch,
             geometry,
             max_plaintext,
+            grant_limits,
+            advance_charge,
             class_bytes,
             counts,
             fallback,
@@ -350,10 +380,10 @@ impl BoundSource {
         Some(Reservation {
             class,
             plaintext,
+            scope: GrantScope::Class,
             scratch: Some(scratch),
             retention: GrantRetention {
                 class,
-                _pool: Arc::clone(&self.pool),
                 _credits: self.credits.clone(), // strong registry owner survives all tenures
                 _partition: Arc::clone(&self.partition),
                 _credit: credit,
@@ -372,7 +402,6 @@ impl BoundSource {
 #[derive(Debug)]
 pub(super) struct GrantRetention {
     pub(super) class: Class,
-    _pool: Arc<Pool>,
     _credits: AuthenticatedSourceCredits,
     _partition: Arc<SourcePartition>,
     _credit: AuthenticatedSourceCreditGuard,
@@ -388,6 +417,7 @@ pub(super) struct GrantRetention {
     _source: SharedByteLease,
     _private: Option<SharedByteLease>,
     _dispatch: SharedByteLease,
+    // Owns the pool through the release of every sublease above.
     _released: ReleaseNotify,
 }
 #[derive(Debug)]
@@ -408,8 +438,8 @@ impl Drop for ReleaseNotify {
 }
 /// Registration of one stream that waits for released receive capacity.
 ///
-/// Create it, then enable the `changed` notification, then retry the
-/// reservation; drop it once the stream stops waiting.
+/// Register and create the `changed` notification before retrying the
+/// reservation. Drop the registration once the stream stops waiting.
 pub(super) struct BlockedOnRelease<'a>(&'a Pool);
 impl<'a> BlockedOnRelease<'a> {
     pub(super) fn register(pool: &'a Pool) -> Self {
@@ -425,10 +455,20 @@ impl Drop for BlockedOnRelease<'_> {
     }
 }
 
+/// A downgraded request still requires public gossip, but only a fully
+/// funded run can be followed by an idle tail marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrantScope {
+    Class,
+    PublicGossip,
+    Run,
+}
+
 /// Single-use exact byte/count ownership; cannot be cloned or reconstructed.
 struct Reservation {
     class: Class,
     plaintext: usize,
+    scope: GrantScope,
     scratch: Option<SharedByteLease>,
     retention: GrantRetention,
 }
@@ -451,9 +491,11 @@ impl Reservation {
     }
 }
 
-struct PendingGrant {
+struct PendingRequest {
     header: Header,
-    reservation: Reservation,
+    reservation: Option<Reservation>,
+    /// Only an uncommitted suffix of advances can be handed back.
+    advance: bool,
 }
 
 /// The unique stream reader owns unspent grants. Dropping it first closes the
@@ -461,8 +503,14 @@ struct PendingGrant {
 /// a grant while a reader still has authority to consume its data record.
 struct Ledger {
     // Source/control cells drop last, after all unspent grants are reclaimed.
-    requests: [Option<Header>; CLASS_COUNT],
-    grants: [Option<PendingGrant>; CLASS_COUNT],
+    requests: [VecDeque<PendingRequest>; CLASS_COUNT],
+    /// The granted prefix owns exact reservations. Only its head may spend
+    /// one and only the first ungranted request may acquire one.
+    granted: [usize; CLASS_COUNT],
+    /// Sum of canonical lengths plus one envelope per outstanding grant.
+    /// Consuming a header advances this window, not the physical leases.
+    unspent_bytes: [usize; CLASS_COUNT],
+    /// Sequence at the head, advanced only by an exact Data header.
     next: [u64; CLASS_COUNT],
     cursor: usize,
     #[cfg(test)]
@@ -473,78 +521,205 @@ impl Ledger {
     fn new(source: BoundSource) -> Self {
         Self {
             source,
-            requests: [None; CLASS_COUNT],
-            grants: std::array::from_fn(|_| None),
+            requests: std::array::from_fn(|_| VecDeque::with_capacity(CREDIT_WINDOW)),
+            granted: [0; CLASS_COUNT],
+            unspent_bytes: [0; CLASS_COUNT],
             next: [1; CLASS_COUNT],
             cursor: 0,
             #[cfg(test)]
             reservation_attempts: [0; CLASS_COUNT],
         }
     }
-    /// Whether a received request still waits for its grant.
-    fn has_ungranted_request(&self) -> bool {
-        self.requests.iter().any(Option::is_some)
+    /// Each grant must fit in full, regardless of its eventual representation.
+    fn grant_candidate(&self, i: usize) -> Option<usize> {
+        let request = self.requests[i].get(self.granted[i])?;
+        let size = usize::try_from(request.header.plaintext).ok()?;
+        let charge = size.checked_add(ENVELOPE_BYTES)?;
+        (self.unspent_bytes[i].checked_add(charge)? <= self.source.pool.grant_limits[i])
+            .then_some(size)
+    }
+    /// A full byte window needs Data or a handback on this stream.
+    fn has_grant_candidate(&self) -> bool {
+        (0..CLASS_COUNT).any(|i| self.grant_candidate(i).is_some())
     }
     fn request(&mut self, header: Header) -> Result<(), Error> {
         let i = header.class()?.index();
-        if header.kind()? != Kind::Request
-            || header.sequence != self.next[i]
-            || self.requests[i].is_some()
-            || self.grants[i].is_some()
-        {
+        if header.sequence == u64::MAX {
             return Err(Error::Format);
+        }
+        match header.kind()? {
+            Kind::Request => {}
+            Kind::RequestRun => header.check_advance()?,
+            _ => return Err(Error::Format),
         }
         if usize::try_from(header.plaintext).map_err(|_| Error::Format)?
             > self.source.pool.max_plaintext[i]
         {
             return Err(Error::FrameTooLarge);
         }
-        self.requests[i] = Some(header);
+        // A real request can cross the grant in flight. It relinquishes
+        // the unused suffix even when it asks for exactly the same length.
+        if self.requests[i]
+            .back()
+            .is_some_and(|last| last.advance && header.sequence <= last.header.sequence)
+        {
+            self.release_suffix(header.sequence, None)?;
+        }
+        let queue = &mut self.requests[i];
+        if queue.len() >= CREDIT_WINDOW
+            || self.next[i].checked_add(queue.len() as u64) != Some(header.sequence)
+        {
+            return Err(Error::Format);
+        }
+        queue.push_back(PendingRequest {
+            header,
+            reservation: None,
+            advance: false,
+        });
         Ok(())
     }
+    /// Credit never expires locally. A Return identifies the entire
+    /// unspent suffix by its first exact sequence and length.
+    fn return_advance(&mut self, header: Header) -> Result<(), Error> {
+        self.release_suffix(header.sequence, Some(header))
+    }
+    fn release_suffix(&mut self, sequence: u64, handback: Option<Header>) -> Result<(), Error> {
+        let i = Class::Low.index();
+        let queue = &mut self.requests[i];
+        let index = sequence
+            .checked_sub(self.next[i])
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(Error::Format)?;
+        let first = queue.get(index).ok_or(Error::Format)?.header;
+        if handback.is_some_and(|h| h != first.with_kind(Kind::Return))
+            || !queue.iter().skip(index).all(|p| p.advance)
+        {
+            return Err(Error::Format);
+        }
+        // There can be only one run, with one common canonical charge.
+        let count = queue.len() - index;
+        self.granted[i] -= count;
+        self.unspent_bytes[i] -= count * (first.plaintext as usize + ENVELOPE_BYTES);
+        queue.truncate(index);
+        // A handback can precede Data already committed by the sender.
+        // Never allow a second handback to walk that boundary backwards.
+        for request in queue {
+            request.advance = false;
+        }
+        Ok(())
+    }
+    /// Attempt a pair, then a complete group of four. Every lease must
+    /// be live before the grant is visible. Never wait for optional space.
+    fn extend_grant(&mut self, header: Header, size: usize) -> Kind {
+        let i = Class::Low.index();
+        let charge = size + ENVELOPE_BYTES;
+        let pool = &self.source.pool;
+        let fits = |count: usize| {
+            header.sequence <= u64::MAX - count as u64
+                && count <= pool.counts[i]
+                && charge <= pool.advance_charge / (count - 1)
+                && charge <= pool.grant_limits[i] / count
+        };
+        if !fits(2) {
+            return Kind::Grant;
+        }
+        let Some(second) = self.source.reserve(Class::Low, size) else {
+            return Kind::Grant;
+        };
+        // A partially funded second pair drops here, including its count,
+        // scratch and dispatch leases. Only complete pairs enter the FIFO.
+        let extra = if fits(record::GOSSIP_RUN) {
+            self.source
+                .reserve(Class::Low, size)
+                .and_then(|third| Some([third, self.source.reserve(Class::Low, size)?]))
+        } else {
+            None
+        };
+        let kind = if extra.is_some() {
+            Kind::GrantRun
+        } else {
+            Kind::GrantPair
+        };
+        let mut next = header.with_kind(Kind::Request);
+        for mut reservation in std::iter::once(second).chain(extra.into_iter().flatten()) {
+            next.sequence += 1;
+            reservation.scope = GrantScope::Run;
+            self.requests[i].push_back(PendingRequest {
+                header: next,
+                reservation: Some(reservation),
+                advance: true,
+            });
+            self.granted[i] += 1;
+            self.unspent_bytes[i] += charge;
+        }
+        kind
+    }
     fn next_grant(&mut self) -> Result<Option<Header>, Error> {
-        // Each class has one pending request. Repeated ranks determine its
-        // service weight, but a blocked class needs only one attempt per pass.
+        // Repeated ranks determine service weight. A blocked class gets
+        // one attempt per pass, never a cheaper request from further back.
         let mut blocked = [false; CLASS_COUNT];
         for offset in 0..Class::SCHEDULE.len() {
             let rank = (self.cursor + offset) % Class::SCHEDULE.len();
             let i = Class::SCHEDULE[rank].index();
-            let Some(request) = self.requests[i] else {
-                continue;
-            };
             if blocked[i] {
                 continue;
             }
-            let size = usize::try_from(request.plaintext).map_err(|_| Error::Format)?;
+            let Some(size) = self.grant_candidate(i) else {
+                continue;
+            };
+            let index = self.granted[i];
+            let header = self.requests[i][index].header;
             #[cfg(test)]
             {
                 self.reservation_attempts[i] += 1;
             }
-            let Some(reservation) = self.source.reserve(request.class()?, size) else {
+            let Some(mut reservation) = self.source.reserve(header.class()?, size) else {
                 blocked[i] = true;
                 continue;
             };
-            let grant = request.with_kind(Kind::Grant);
-            self.grants[i] = Some(PendingGrant {
-                header: grant,
-                reservation,
-            });
-            self.requests[i] = None;
+            self.granted[i] += 1;
+            let charge = size + ENVELOPE_BYTES;
+            self.unspent_bytes[i] += charge;
             self.cursor = (rank + 1) % Class::SCHEDULE.len();
-            return Ok(Some(grant));
+            let grant = if header.kind()? == Kind::RequestRun {
+                // A real queued successor always gets its own grant.
+                let kind = if self.requests[i].len() == 1 {
+                    self.extend_grant(header, size)
+                } else {
+                    Kind::Grant
+                };
+                reservation.scope = if kind == Kind::Grant {
+                    GrantScope::PublicGossip
+                } else {
+                    GrantScope::Run
+                };
+                kind
+            } else {
+                Kind::Grant
+            };
+            self.requests[i][index].reservation = Some(reservation);
+            return Ok(Some(header.with_kind(grant)));
         }
         Ok(None)
     }
     fn consume(&mut self, data: &Header) -> Result<Reservation, Error> {
         let i = data.class()?.index();
-        let grant = self.grants[i].as_ref().ok_or(Error::Format)?;
-        if data.kind()? != Kind::Data || grant.header.with_kind(Kind::Data) != *data {
+        let queue = &mut self.requests[i];
+        let head = queue.front_mut().ok_or(Error::Format)?;
+        // Compression only changes the stored body. The logical frame must
+        // match the exact grant, including the full canonical length.
+        let mut expected = head.header.with_kind(Kind::Data);
+        expected.zstd_len = data.zstd_len;
+        if expected != *data || data.body_len().is_err() {
             return Err(Error::Format);
         }
         let next = self.next[i].checked_add(1).ok_or(Error::Format)?;
-        let grant = self.grants[i].take().expect("exact grant just compared");
+        let reservation = head.reservation.take().ok_or(Error::Format)?;
+        queue.pop_front();
+        self.granted[i] -= 1;
+        self.unspent_bytes[i] -= reservation.plaintext + ENVELOPE_BYTES;
         self.next[i] = next;
-        Ok(grant.reservation)
+        Ok(reservation)
     }
 }
 
@@ -555,7 +730,7 @@ pub fn writer_partitions(
     limits: OutboundFrameQueueLimits,
 ) -> Result<[usize; CLASS_COUNT], Error> {
     // These replace the old per-connection plaintext/encrypted queue pools.
-    // At most one post per class plus its encryption copy is resident.
+    // Retain the conservative two-body charge even though sealing is in place.
     let mut bytes = [0; CLASS_COUNT];
     for (i, maximum) in maximum.iter().enumerate() {
         if *maximum == 0 {

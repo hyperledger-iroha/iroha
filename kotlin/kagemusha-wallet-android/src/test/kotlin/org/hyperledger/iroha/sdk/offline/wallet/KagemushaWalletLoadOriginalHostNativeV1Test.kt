@@ -135,7 +135,7 @@ class KagemushaWalletLoadOriginalHostNativeV1Test {
             try {
                 val auth = ToriiCanonicalRequestAuth(payer, RequestSigner { message ->
                     NativeSignerBridge.signDetached(SigningAlgorithm.ED25519, privateKey, message)
-                })
+                }, publicKey)
                 return client.getKagemushaWalletLoadIssuanceOriginalV1(selected, auth, Runnable {}).join()
             } finally { client.close() }
         }

@@ -2,7 +2,7 @@
 """Archive and explicitly retire one closed, inactive public Taira source tree.
 
 Python 3.11+, local canonical optimizations Git/GPG, and the existing pinned
-MacStadium routes are required. The guest requires root, Linux/AArch64 and Git.
+OVH routes are required. The host requires root, Linux/x86_64 and Git.
 Only one explicitly pinned release85..93 source closure is admitted. Neither
 runtime secrets, receipts, native history nor any deployment authority are
 created, archived or removed. Archive is read-only on the guest; retire is an
@@ -22,7 +22,6 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import select
-import shlex
 import stat
 import struct
 import subprocess
@@ -784,14 +783,14 @@ BOOTSTRAP = common.BOOTSTRAP.replace("8388608", str(MAX_ENVELOPE)).replace(
 
 @contextlib.contextmanager
 def session(route, envelope, modules, evidence):
-    argv = list(retry.validate_ssh(route))
-    argv[-1] = "/usr/bin/python3 -I -c " + shlex.quote(BOOTSTRAP)
+    argv = list(retry.validate_ovh_guest(route))
+    argv[-1] = retry.ovh_validator_command(BOOTSTRAP)
     raw = canonical({**envelope, "modules": {name: {"source": base64.b64encode(modules[name]).decode(), "sha256": sha(modules[name])} for name in MODULES}})
     need(len(raw) <= MAX_ENVELOPE, "source bootstrap exceeds bound")
     fd = os.open(evidence, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as errors:
         child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-            env={key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}, umask=0o077)
+            env={key: os.environ[key] for key in ("PATH", "HOME", "SSH_AUTH_SOCK") if key in os.environ}, umask=0o077)
         try:
             child.stdin.write(struct.pack(">I", len(raw)) + raw)
             child.stdin.close()
@@ -811,21 +810,8 @@ def call(route, envelope, modules, evidence):
 
 
 def remote(envelope):
-    if envelope["operation"] == "backing-observe":
-        return common.remote(envelope)
-    if envelope["operation"] == "backing-capacity":
-        need(sys.platform == "darwin" and type(envelope["bytes"]) is int and 0 <= envelope["bytes"] <= MAX_TOTAL,
-             "bounded source metadata physical demand required")
-        import taira_disk_capacity as capacity
-        path = str(common.direct(envelope["path"]))
-        result = capacity.evaluate({"schema": capacity.PLAN_SCHEMA, "allocations": [
-            {"path": path, "label": "source retirement guest allocation including reserve", "bytes": envelope["bytes"], "inodes": 1},
-            {"path": path, "label": "source retirement physical operating reserve", "bytes": RESERVE, "inodes": 256}]})
-        need(result["passed"], "insufficient physical capacity for source retirement")
-        frame(1, result)
-        return
-    need(sys.platform == "linux" and platform.machine() in {"aarch64", "arm64"} and os.geteuid() == 0,
-         "approved root AArch64 Linux guest required")
+    need(sys.platform == "linux" and platform.machine() == "x86_64" and os.geteuid() == 0,
+         "approved OVH root x86_64 Linux host required")
     plan, deployment, proof = envelope["plan"], envelope["deployment"], envelope["proof"]
     validate_plan(plan)
     operation = envelope["operation"]
@@ -835,7 +821,7 @@ def remote(envelope):
     elif operation == "archive":
         archive_stream(plan, deployment, proof, envelope["admission"], 1)
     elif operation == "retire-capacity":
-        frame(1, retirement_capacity(envelope["admission"], envelope["archive_sha256"])[0])
+        frame(1, retirement_capacity(envelope["admission"], envelope["archive_sha256"])[1])
     elif operation == "retire":
         result = retire(plan, deployment, proof, envelope["admission"], envelope["archive_sha256"])
         result["storage_after"] = common.trim_and_observe(deployment["runtime_root"])
@@ -909,8 +895,7 @@ def main():
 
 def execute_authenticated(args, plan, archived, modules, git):
     """All operational work continues in freshly loaded signed controller bytes."""
-    retry.validate_ssh(plan["guest_ssh"])
-    retry.validate_ssh(plan["backing_ssh"])
+    retry.validate_ovh_routes(plan["guest_ssh"], plan["edge_ssh"])
     deployment = common.deployment_projection(plan)
     expected_proof = canonical_proof(args.repo_root, plan, git)
     output = common.direct(args.output_dir)
@@ -926,12 +911,12 @@ def execute_authenticated(args, plan, archived, modules, git):
         common.fresh_directory(output)
         envelope = {"plan": plan, "deployment": deployment, "proof": proof, "admission": admission, "archive_sha256": digest}
         capacity = call(plan["guest_ssh"], {**envelope, "operation": "retire-capacity"}, modules, output / "capacity.stderr")
-        before = call(plan["backing_ssh"], {"operation": "backing-capacity", "path": plan["backing_path"],
-            "bytes": sum(row["bytes"] for row in capacity["allocations"])}, modules, output / "backing.stderr")
+        need(capacity.get("schema") == "taira.disk-capacity.result.v1"
+             and capacity.get("passed") is True and capacity.get("errors") == [],
+             "retirement capacity observation differs")
         with held_archive(args.archive_dir, archived):
             result = call(plan["guest_ssh"], {**envelope, "operation": "retire"}, modules, output / "retire.stderr")
-        result["backing_before"] = before
-        result["backing_after"] = call(plan["backing_ssh"], {"operation": "backing-observe", "path": plan["backing_path"]}, modules, output / "backing-after.stderr")
+        result["host_capacity_before"] = capacity
         write_new(output / "completed.json", canonical(result))
     print(canonical(result).decode(), end="")
 

@@ -30,7 +30,7 @@ def hosted : Bundle :=
   { bundle 1 with
     service := 9, plane := .http, runtime := .inrou, targets := [(validator, 3)], guests := [(0, 5)]
     inrouManifest := 1, cpuCost := some 260, memoryCost := some 402653184, ephemeral := 100
-    training := false }
+    economics := ⟨0, 1, 100, 1, 1, 1, 10⟩, training := false }
 
 def host : Host := ⟨validator, 3, [0], 5, 1, 300, 500000000, 10000, 1, 100000, true⟩
 
@@ -58,9 +58,33 @@ witness "soracloud::AdvertiseSoracloudInrouHost" := advertise_succeeds
 
 def placed : W := after (InrouHost.Advertise.exec validator ⟨host, fun _ => true⟩) served
 
-theorem withdraw_succeeds : (InrouHost.Withdraw.exec validator ⟨validator, fun _ => true⟩).succeeds placed = true := by
+theorem heartbeat_eligibility :
+    InrouHost.Advertise.refreshOnly placed.fam
+      { host with advertisedAt := 1000, heartbeatExpires := 101000 } = true ∧
+    InrouHost.Advertise.refreshOnly placed.fam { host with heartbeatExpires := 99999 } = false ∧
+    InrouHost.Advertise.refreshOnly placed.fam { host with maxCpu := 301 } = false := by
+  decide +kernel
+
+theorem withdraw_succeeds : (InrouHost.Withdraw.exec validator ⟨validator, 1, fun _ => true⟩).succeeds placed = true := by
   decide +kernel
 witness "soracloud::WithdrawSoracloudInrouHost" := withdraw_succeeds
+
+def withdrawn : W :=
+  after (InrouHost.Withdraw.exec validator ⟨validator, 1, fun _ => true⟩) placed
+
+def advert (h : Host) : Prog State Unit := InrouHost.Advertise.exec validator ⟨h, fun _ => true⟩
+
+/-- After a withdrawal the delayed original advert and a repeated withdrawal are refused, and a newer
+advert is accepted. An expired advert and one with too long a life are refused as well. -/
+theorem withdrawal_fences :
+    (advert host).succeeds withdrawn = false ∧
+    (advert { host with advertisedAt := 2 }).succeeds withdrawn = true ∧
+    (advert { host with advertisedAt := 2, heartbeatExpires := 1000 }).succeeds withdrawn = false ∧
+    (advert { host with advertisedAt := 900000, heartbeatExpires := 3601001 }).succeeds withdrawn =
+      false ∧
+    (InrouHost.Withdraw.exec validator ⟨validator, 1, fun _ => true⟩).succeeds withdrawn = false ∧
+    (InrouHost.Withdraw.exec validator ⟨validator, 2, fun _ => true⟩).succeeds placed = false := by
+  decide +kernel
 
 /-- The replica opens its first usage checkpoint of lease epoch 1. -/
 def report : Usage.Report := ⟨9, 1, 1, 77, 1, 5, 0, false, true, true⟩
@@ -71,7 +95,7 @@ witness "soracloud::ReportSoracloudServiceLeaseUsage" := leaseUsage_succeeds
 
 def reported : W := after (LeaseUsage.exec validator report) placed
 
-def replica : ReplicaRuntime := ⟨9, 1, 1, 77, validator, 3, 0, true, 100, 1, 1, 0, 1⟩
+def replica : ReplicaRuntime := ⟨9, 1, 1, 77, validator, 3, 0, true, 100, 1, 1, 0, 1, 1, 0⟩
 
 theorem setRuntime_succeeds : (Replica.SetRuntime.exec validator ⟨replica, true⟩).succeeds reported = true := by
   decide +kernel
@@ -79,8 +103,22 @@ witness "soracloud::SetSoracloudInrouReplicaRuntimeState" := setRuntime_succeeds
 
 def running : W := after (Replica.SetRuntime.exec validator ⟨replica, true⟩) reported
 
-theorem clearRuntime_succeeds : (Replica.ClearRuntime.exec validator ⟨9, 1, 1, 77, true⟩).succeeds running = true := by
+theorem clearRuntime_succeeds : (Replica.ClearRuntime.exec validator ⟨9, 1, 1, 77, 1, 1, true⟩).succeeds running = true := by
   decide +kernel
 witness "soracloud::ClearSoracloudInrouReplicaRuntimeState" := clearRuntime_succeeds
+
+def observe (r : ReplicaRuntime) : Prog State Unit := Replica.SetRuntime.exec validator ⟨r, true⟩
+
+/-- Repeated, stale-process, future and unknown-configuration observations are refused, and a clear
+that names another observation leaves the row alone. -/
+theorem replica_fences :
+    (observe replica).succeeds running = false ∧
+    (observe { replica with updatedAt := 2 }).succeeds running = true ∧
+    (observe { replica with updatedAt := 2, process := 2 }).succeeds running = false ∧
+    (observe { replica with updatedAt := 1001 }).succeeds running = false ∧
+    (observe { replica with updatedAt := 2, configGen := 1 }).succeeds running = false ∧
+    (Replica.ClearRuntime.exec validator ⟨9, 1, 1, 77, 1, 2, true⟩).succeeds running = false ∧
+    (Replica.ClearRuntime.exec validator ⟨9, 1, 1, 77, 2, 1, true⟩).succeeds running = false := by
+  decide +kernel
 
 end Iroha.Isi.Witness.SoracloudInrou

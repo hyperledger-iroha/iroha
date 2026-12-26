@@ -14,7 +14,6 @@ def authShape (c : Codec) (a : Authorization) : Bool :=
 
 def validPayout (c : Codec) (p : Payout) : Bool :=
   let k := p.custody
-  ([k.treasury,p.vault,k.reward] ++ p.providers).all (fun a => (c.identityLength a).any (· ≤ 256)) &&
   p.codeHash != 0 && p.poolHash != 0 && p.entrypoint == "autonomous_validation_fee_tick" &&
   k.treasury != p.vault && k.reward != p.vault && k.treasury != k.reward &&
   k.wrapper.subject == k.treasury && p.poolContract.subject == p.vault && k.asset != k.xor &&

@@ -2,7 +2,7 @@
 
 use super::{
     Client, WireFormatPreference,
-    capability_test_support::AsyncOnlyTransport,
+    capability_test_support::{AsyncOnlyTransport, multisig_member_context},
     evidence_http_tests::{base_url, client_with_base_url},
     kagemusha::MAX_RESPONSE_BYTES,
 };
@@ -324,6 +324,16 @@ async fn load_read_refuses_zero_ids_or_witness_authority_before_dispatch() {
             Err(Error::InvalidRequest { operation: OP, .. })
         ));
     }
+    // A multisig member key is not the payer account's own single key.
+    assert!(matches!(
+        multisig_member_context(&client)
+            .account_client()
+            .unwrap()
+            .kagemusha()
+            .load_issuance(&value.scheme_id, &value.wallet_id, &REQUEST)
+            .await,
+        Err(Error::InvalidRequest { operation: OP, .. })
+    ));
     let mut builder = client.to_builder();
     builder
         .headers

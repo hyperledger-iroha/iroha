@@ -313,7 +313,11 @@ def test_queue_signed_proposal_gas_admission_prefix_preserves_literal_spaces() -
 
 
 @pytest.mark.parametrize("original,replacement,message", (
+    ("Self::refused(Error::ProvedExecutionUnavailable, checked)", "Self::refused(Error::Full, checked)",
+     "signed proposal gas admission prefix changed"),
     ("Self::refused(Error::RuntimeRejected(rejection), checked)", "Self::refused(Error::Full, checked)",
+     "signed proposal gas admission prefix changed"),
+    ("state_access.check_private_settlement_carrier(transaction)", "Ok::<(), Error>(())",
      "signed proposal gas admission prefix changed"),
     ("Err(original) => return Err(Self::refused(original, checked)),", "Err(_original) => {},",
      "signed proposal gas admission prefix changed"),
@@ -1420,7 +1424,15 @@ def test_strip_rust_comments_keeps_literals_and_agrees_with_the_shared_lexer() -
         assert dropped not in stripped
 
 
-FEE_BOUNDARY_PATHS = ('crates/iroha_core/src/validation_fee.rs', 'crates/iroha_core/src/deferred_authority.rs', 'crates/iroha_core/src/retail_fee.rs', 'crates/iroha_core/src/smartcontracts/isi/asset.rs', 'crates/iroha_core/src/tx.rs', 'crates/iroha_core/src/lib.rs')
+FEE_BOUNDARY_PATHS = (
+    "crates/iroha_core/src/validation_fee.rs",
+    "crates/iroha_core/src/deferred_authority.rs",
+    "crates/iroha_core/src/retail_fee.rs",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs",
+    "crates/iroha_core/src/tx.rs",
+    "crates/iroha_core/src/lib.rs",
+    "crates/iroha_core/src/tx/authority_admission.rs",
+)
 
 
 def _fee_boundary_sources() -> dict[str, str]:
@@ -1496,6 +1508,26 @@ def test_signed_staking_fee_boundary_rejects_omitted_guards(
         _check_fee_boundary(sources)
 
 
+def test_proved_execution_refusal_is_fixed_and_returned_before_dispatch() -> None:
+    """Neither a different error nor a discarded refusal satisfies the binding."""
+    overlay = guard.read("crates/iroha_core/src/pipeline/overlay.rs")
+    executor = guard.read("crates/iroha_core/src/executor.rs")
+    guard.require_proved_execution_refusal(overlay, executor)
+    with pytest.raises(RuntimeError, match="changed proved execution refusal"):
+        guard.require_proved_execution_refusal(
+            overlay.replace("IvmProved requires the complete", "IvmProved  requires the complete"),
+            executor,
+        )
+    with pytest.raises(RuntimeError, match="must return the fixed refusal"):
+        guard.require_proved_execution_refusal(
+            overlay,
+            executor.replace(
+                "return Err(overlay_build_error_to_attempt_validation_fail(",
+                "let _ = Err(overlay_build_error_to_attempt_validation_fail(",
+            ),
+        )
+
+
 def test_proved_trigger_registration_cannot_downgrade_to_plain_ivm() -> None:
     """A proof-carrying trigger must fail before its bytecode is registered."""
     source = guard.read("crates/iroha_core/src/smartcontracts/isi/triggers/set.rs")
@@ -1511,14 +1543,17 @@ def test_proved_trigger_registration_cannot_downgrade_to_plain_ivm() -> None:
         guard.require_proved_trigger_rejection(source + "\nlet bytes = proved.bytecode;\n")
 
 
-def test_source_contract_cli_help() -> None:
-    """The read-only command documents its prerequisites without checking sources."""
+@pytest.mark.parametrize("columns", [60, 80, 120])
+def test_source_contract_cli_help(columns: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the documented prerequisites independently of terminal wrapping."""
+    monkeypatch.setenv("COLUMNS", str(columns))
     result = subprocess.run(
         [sys.executable, guard.__file__, "--help"], capture_output=True, text=True
     )
     assert result.returncode == 0
-    assert "read-only" in result.stdout
-    assert "no third-party dependencies" in result.stdout
+    description = " ".join(result.stdout.split())
+    assert "read-only" in description
+    assert "no third-party dependencies" in description
     assert result.stderr == ""
 
 
@@ -2018,7 +2053,10 @@ CONSTRUCTION_POLICY_PATH = "crates/iroha_core/src/state/canonical_runtime/static
      "            foreign_state,\n            &acquired.world,\n        ));"),
     (CONSTRUCTION_PATH, "            self,\n            &acquired.world,\n        ));",
      "            self,\n            &foreign.world,\n        ));"),
-    (CONSTRUCTION_PATH, "network_signatures_prechecked: false,", "network_signatures_prechecked: true,"),
+    (CONSTRUCTION_PATH, "network_signatures: Vec::new(),", "network_signatures: foreign_signatures,"),
+    (CONSTRUCTION_PATH, "pending_public_lane_slash_observability = Some(SlashObservations::default());",
+     "pending_public_lane_slash_observability = Some(other_observations);"),
+    (CONSTRUCTION_PATH, "genesis_runtime_foundation: None,", "genesis_runtime_foundation: Some(foreign_foundation),"),
     (CONSTRUCTION_PATH, "ivm_elections_cache: ivm_elections::SnapshotCache::new(),",
      "ivm_elections_cache: foreign_cache,"),
     (CONSTRUCTION_PATH, "ivm_zk_roots_cache: ivm_zk_roots::SnapshotCache::new(),",
@@ -2166,6 +2204,11 @@ def test_construction_guard_requires_each_exact_paired_cfg(
      'get_or_insert_with(|| da_hydration::DaRewindReleases::new(foreign))'),
     (CONSTRUCTION_HYDRATION_PATH, '.try_read()\n            .is_some_and(|ready|',
      '.read()\n            .is_some_and(|ready|'),
+    (CONSTRUCTION_HYDRATION_PATH, 'authenticate_native_da_body(block.as_ref(), height_u64, *expected_hash)?;', ''),
+    (CONSTRUCTION_HYDRATION_PATH, 'if header.da_commitments_hash()',
+     'if foreign.header().da_commitments_hash()'),
+    (CONSTRUCTION_HYDRATION_PATH, '|| header.da_pin_intents_hash()',
+     '&& header.da_pin_intents_hash()'),
     (CONSTRUCTION_HYDRATION_PATH, 'bundle.intents().to_vec()',
      'bundle.intents().iter().rev().cloned().collect()'),
     (CONSTRUCTION_HYDRATION_PATH, 'matches!(ready.as_ref(), Some(Ok(())))',
@@ -2177,6 +2220,10 @@ def test_construction_guard_requires_each_exact_paired_cfg(
     (CONSTRUCTION_PATH, '        let mut finish = Some(finish);', '        return finish(foreign_block);\n        let mut finish = Some(finish);'),
     (CONSTRUCTION_PATH, 'finish_state_block_construction(|| {', 'finish_state_block_construction(|| { drop(original.take());'),
     (CONSTRUCTION_PATH, '.expect("original State finish continuation")', '.expect("original  State finish continuation")'),
+    (CONSTRUCTION_PATH, 'prepared_transfer_digests: Default::default(),',
+     'prepared_transfer_digests: foreign_digests,'),
+    (STATE_PATH, 'prepared_transfer_digests: crate::fastpq::PreparedTransferDigests,',
+     "prepared_transfer_digests: &'state crate::fastpq::PreparedTransferDigests,"),
     (STATE_PATH, '            fields.block_hashes.release_writers();', '            drop(fields.block_hashes);'),
 ))
 def test_construction_guard_refuses_custody_substitution_or_early_release(
@@ -2379,7 +2426,9 @@ def test_block_start_phase_calls_reject_disconnected_or_late_owners(mutation: st
 
 
 @pytest.mark.parametrize("original,replacement", (
-    ("barrier.manifest.expiry_height < now_h", "barrier.manifest.expiry_height <= now_h"),
+    (".private_settlement_lock_expiries", ".private_settlement_lock_counts"),
+    (".first_key_value()", ".last_key_value()"),
+    ("*expiry < now_h", "*expiry <= now_h"),
     ("let mut expiry = sb.try_transaction()?;", "let mut expiry = sb.try_transaction().unwrap();"),
     ("expiry.apply();", "drop(expiry);"),
     ("*enact_at_height < now_h", "*enact_at_height > now_h"),
@@ -2847,7 +2896,8 @@ def test_retained_world_validation_keeps_each_original_stage_and_success_owner(
 
 
 @pytest.mark.parametrize("original,replacement", (
-    ("        self.try_publish_with_queue_fees(None)\n    }", "        self.try_publish_with_queue_fees(None).discard()\n    }"),
+    ("        self.try_publish_with_queue_fees(None)\n    }",
+     "        self.try_publish_with_queue_fees(None).discard()\n    }"),
     ("self.try_publish().into_result()", "Ok(())"),
     (".unwrap_or_else(|| StatePublication::new(self.state_ref, self.pipeline.state_capture))",
      ".unwrap_or_else(|| StatePublication::new(other_state, self.pipeline.state_capture))"),
@@ -2862,6 +2912,7 @@ def test_retained_world_validation_keeps_each_original_stage_and_success_owner(
     ("self.publication = Some(original);\n        if terminal {",
      "self.publication = None;\n        if terminal {"),
     ("*published = true;", "*published = false;"),
+    ("let tip = keyed_cut.as_ref().map(|cut| cut.tip);", "let tip = None;"),
 ))
 def test_retained_publication_rejects_substituted_or_repeated_owners(
     original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,
@@ -2941,11 +2992,18 @@ def test_state_binds_its_retained_publication_module(original: str, replacement:
      "self.call(|reply| Request::Replay(block.clone(), commit_qc.clone(), reply))",
      "self.call(|reply| Request::Commit(block.clone(), commit_qc.clone(), reply))"),
     ("crates/iroha_core/src/sumeragi/executor.rs",
-     "let _ = reply.send(self.replay(&block, &qc));",
-     "let _ = reply.send(self.commit(&block, &qc));"),
+     "let result = self.replay(&block, &qc);",
+     "let result = self.commit(&block, &qc);"),
     ("crates/iroha_core/src/sumeragi/executor.rs",
-     "pending.matches(block, qc) && pending.telemetry_origin == origin",
-     "pending.matches(block, qc)"),
+     "drop((block, qc));", ""),
+    ("crates/iroha_core/src/sumeragi/executor.rs",
+     "drop((block, qc));\n                let _ = reply.send(result);",
+     "let _ = reply.send(result);\n                drop((block, qc));"),
+    ("crates/iroha_core/src/sumeragi/executor.rs",
+     "&& pending.telemetry_origin == origin", ""),
+    ("crates/iroha_core/src/sumeragi/executor.rs",
+     "return if pending.matches(self.live.as_ref(), block, qc)",
+     "return if pending.matches(None, block, qc)"),
     ("crates/iroha_core/src/sumeragi/executor.rs",
      "|original| original != origin", "|original| false"),
     ("crates/iroha_core/src/sumeragi/executor.rs",
@@ -2962,8 +3020,6 @@ def test_state_binds_its_retained_publication_module(original: str, replacement:
     ("crates/iroha_core/src/sumeragi/executor.rs",
      'self.recovery = Some("prepared certificate lost its original pool custody".into());',
      "self.recovery = None;"),
-    ("crates/iroha_core/src/sumeragi/executor.rs",
-     "match publish(overlay, fees)", "match publish(overlay, None)"),
 ))
 def test_parliament_replay_origin_retains_actual_authenticated_execution(
     path: str, original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,
@@ -3086,6 +3142,17 @@ def test_replay_dispatch_preserves_typed_admission_and_channel_refusal(
      "boundary.persist(&foreign.kura).map_err(|error| {"),
     ("tip.height() == block_height && tip.iroha_hash() == block_header_hash",
      "tip.height() == block_height"),
+    ("if published_tip.is_some() {", "if native_execution_tip.get().is_some() {"),
+    ("if published_tip.is_some() {", "if true {"),
+    ("learned_history_boundary(&*world, now_ms)",
+     "crate::runtime::checkpoint::history_boundary(&*world, now_ms)"),
+    (".chain(state_ref.kura.upgrade_checkpoint().copied())", ""),
+    ("crate::runtime::keyed_state::selected(world.runtime_selection())", "true"),
+    ("history_boundary(world, now_ms)", "history_boundary(world, 0)"),
+    ("fn learned_history_boundary(", "#[cfg(test)]\nfn learned_history_boundary("),
+    ("release_lower = clock.and_then(|_| visibility_monotonic_ns());",
+     "release_lower = clock.and_then(|_| visibility_monotonic_ns());\n"
+     "                if release_lower.is_none() { return Ok(()); }"),
 ))
 def test_publication_retains_original_block_capture_policy(
     original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,
@@ -3191,9 +3258,17 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
      "let parent = self.parent_source(state, context, applied).unwrap();"),
     (guard.EPOCH_BEACON_PATH, "let native = current.mode == ConsensusMode::Npos\n",
      "let native = current.mode != ConsensusMode::Npos\n"),
-    (guard.EPOCH_BEACON_PATH, "height.checked_add(1) == Some(current.authorization.last_height);",
-     "height.checked_add(2) == Some(current.authorization.last_height);"),
-    (guard.EPOCH_BEACON_PATH, "        && height.checked_add(1)", "        || height.checked_add(1)"),
+    (guard.EPOCH_BEACON_PATH, "height.checked_add(1) == Some(current.authorization.last_height)",
+     "height.checked_add(2) == Some(current.authorization.last_height)"),
+    (guard.EPOCH_BEACON_PATH, "        && (height.checked_add(1)", "        || (height.checked_add(1)"),
+    (guard.EPOCH_BEACON_PATH, "pq && height.checked_add(2)", "height.checked_add(2)"),
+    (guard.EPOCH_BEACON_PATH, "pq && height.checked_add(2)", "pq && height.checked_add(3)"),
+    (guard.EPOCH_BEACON_PATH, "world.global_beacon_key_sessions().iter().next().is_some()", "false"),
+    (guard.EPOCH_BEACON_PATH, "        if supplied.is_some() {", "        if false {"),
+    (guard.BEACON_PRODUCER_PATH, "if required => Some(PqDuty::PublicFrame)", "=> Some(PqDuty::PublicFrame)"),
+    (guard.BEACON_PRODUCER_PATH, "self.pq_duty = pq_duty;", "self.pq_duty = None;"),
+    (guard.BEACON_READINESS_PATH, "super::super::required(root_scope, world, current, context.height)",
+     "super::super::required(root_scope, world, current, context.height + 1)"),
     # The retired rule: a committed Parliament slot row is consensus demand.
     (guard.EPOCH_BEACON_PATH, NATIVE_ONLY,
      NATIVE_ONLY.replace("Ok(native)", PARLIAMENT_DISJUNCT)),
@@ -3261,9 +3336,9 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
      "    fn governance_slots(world: &impl WorldReadOnly) -> usize {\n"
      "        world.parliament_attempts().iter().count()\n    }\n"
      "    pub(crate) fn refresh_readiness("),
-    (guard.BEACON_PRODUCER_PATH, "        let active = if required {",
+    (guard.BEACON_PRODUCER_PATH, "        let active = if required && pq_duty.is_none() {",
      "        let _ = state.world().parliament_required_beacon_pulse_slots();\n"
-     "        let active = if required {"),
+     "        let active = if required && pq_duty.is_none() {"),
     # The in-file unit test of the retained index row.
     (guard.EPOCH_BEACON_PATH, "assert_eq!(required(scope, &view, &epoch, 7), Ok(false));",
      "assert_eq!(required(scope, &view, &epoch, 7), Ok(true));"),
@@ -3288,13 +3363,13 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
      "authenticated_global_threshold_beacon_roster_hash_iter_v1(&record.session, peers)",
      "authenticated_global_threshold_beacon_roster_hash_iter_v1(&record.session, foreign_peers)"),
     (guard.BEACON_PRODUCER_PATH,
-     "let active = if required {",
+     "let active = if required && pq_duty.is_none() {",
      "let active = if true {"),
     (guard.BEACON_PRODUCER_PATH,
      "            super::validate_pending_slot(state.world(), current, context.height)\n"
      "                .map_err(NativeBeaconError::Source)?;\n", ""),
     (guard.BEACON_PRODUCER_PATH,
-     "        if self.prepared.as_ref() == Some(context) {\n            return Ok(());\n        }\n", ""),
+     "        if self.prepared.as_ref() == Some(context) {\n            return Ok(current);\n        }\n", ""),
     (guard.BEACON_PRODUCER_PATH, "        self.active = active;\n", "        self.active = None;\n"),
     (guard.BEACON_PRODUCER_PATH,
      "            Some(active) => Some(active.finalized.ok_or(NativeBeaconError::AwaitingShares {\n"
@@ -3303,8 +3378,8 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
     (guard.BEACON_PRODUCER_PATH,
      "        if self.prepared.as_ref() != Some(&source) {\n"
      "            return Err(NativeBeaconError::Context);\n        }\n", ""),
-    (guard.BEACON_PRODUCER_PATH, "        let active = if required {",
-     "        let _ = attempt.requires_beacon_pulse_at(slot);\n        let active = if required {"),
+    (guard.BEACON_PRODUCER_PATH, "        let active = if required && pq_duty.is_none() {",
+     "        let _ = attempt.requires_beacon_pulse_at(slot);\n        let active = if required && pq_duty.is_none() {"),
     (guard.BEACON_PRODUCER_PATH,
      "            signer\n"
      "                .attest_partial_signing_capability(active.aggregator.session(), index)\n"
@@ -3343,8 +3418,8 @@ def test_beacon_requirement_rejects_lost_demand_or_unauthenticated_activation(
      "        || world.active_global_beacon_key_session().is_some()\n"),
     (guard.EPOCH_BEACON_PATH, '"private root cannot own global epoch or beacon control"',
      '"private root cannot own global epoch, Parliament, or beacon control"'),
-    (guard.EPOCH_BEACON_PATH, "world.active_global_beacon_key_session().is_some()", "false"),
-    (guard.EPOCH_BEACON_PATH, "        || world.global_beacon_pulses().iter().next().is_some()", "        || false"),
+    (guard.EPOCH_BEACON_PATH, "|| world.active_global_beacon_key_session().is_some()", "|| false"),
+    (guard.EPOCH_BEACON_PATH, "        || world.global_beacon_pulses().iter().next().is_some()\n", "        || false\n"),
     (guard.EPOCH_BEACON_PATH, "if !owns_global_control(scope, world, current)?", "if false"),
     (guard.EPOCH_BEACON_PATH, "(1, None) if supplied.is_none() => {}", "(1, None) => {}"),
     (guard.EPOCH_BEACON_PATH, "context.validate().map_err(str::to_owned)?;", ""),
@@ -3397,8 +3472,8 @@ def test_beacon_requirement_preserves_authenticated_root_scope_and_parent_cut(
     (guard.BEACON_READINESS_PATH, "    pub(crate) fn refresh_readiness(",
      "    const GOVERNANCE_NOTE: &'static str = \"Parliament slots create no demand\";\n"
      "    pub(crate) fn refresh_readiness("),
-    (guard.BEACON_PRODUCER_PATH, "        let active = if required {",
-     "        // Parliament state is not consulted.\n        let active = if required {"),
+    (guard.BEACON_PRODUCER_PATH, "        let active = if required && pq_duty.is_none() {",
+     "        // Parliament state is not consulted.\n        let active = if required && pq_duty.is_none() {"),
 ))
 def test_beacon_requirement_accepts_comment_literal_and_layout_changes(
     path: str, anchor: str, replacement: str,
@@ -3415,7 +3490,7 @@ def test_beacon_requirement_checks_root_before_reusing_prepared_context() -> Non
     sources = _beacon_sources()
     producer = sources[guard.BEACON_PRODUCER_PATH]
     guard.require_parliament_beacon_requirement(*sources.values())
-    early_return = "        if self.prepared.as_ref() == Some(context) {\n            return Ok(());\n        }\n"
+    early_return = "        if self.prepared.as_ref() == Some(context) {\n            return Ok(current);\n        }\n"
     scope_start = "        let root_scope = crate::sumeragi::lanes::routing::committed_root_scope(state.world())"
     assert producer.count(early_return) == producer.count(scope_start) == 1
     moved = producer.replace(early_return, "").replace(scope_start, early_return + scope_start)
@@ -3485,6 +3560,17 @@ def test_native_beacon_pulse_application_baseline_and_entrypoint() -> None:
      "                                    2,\n"),
     (BLOCK_PATH, '    include!("block/native_header_source.rs");',
      '    // include!("block/native_header_source.rs");'),
+    (guard.NATIVE_HEADER_SOURCE_PATH, "            native_header,\n            native_payload,",
+     "            foreign_header,\n            native_payload,"),
+    (guard.NATIVE_HEADER_SOURCE_PATH, "successor_context.pq_beacon = None;", ""),
+    (guard.NATIVE_HEADER_SOURCE_PATH,
+     "                    native_header,\n                    evidence,",
+     "                    foreign_header,\n                    evidence,"),
+    (guard.NATIVE_HEADER_SOURCE_PATH, "if evidence.is_some() {", "if false {"),
+    (guard.NATIVE_HEADER_SOURCE_PATH, "return Ok((None, draw));", "return Ok((pulse, draw));"),
+    (guard.SCHEDULE_EXECUTION_PATH, "if pq != lease.is_some()", "if false"),
+    (guard.SCHEDULE_EXECUTION_PATH, "!lease.matches(height, expected_context)", "false"),
+    (guard.SCHEDULE_EXECUTION_PATH, "selected.current() != current", "false"),
     (guard.NATIVE_HEADER_SOURCE_PATH,
      "crate::sumeragi::epoch_beacon::control::decode(&native_header.control_witness)",
      "crate::sumeragi::epoch_beacon::control::decode(&ControlWitness::empty())"),
@@ -3657,7 +3743,7 @@ def test_native_beacon_application_requires_signed_or_committed_original_root(
         guard.require_native_beacon_pulse_application(*sources.values())
 
 
-@pytest.mark.parametrize("path,declaration,original,replacement", (('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'depth > MAX_OPAQUE_DEFERRED_PROPOSAL_DEPTH', 'false'), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'reject_opaque_committee_operation(instruction, index)?;', 'let _ = instruction;'), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'resolve(&approval)', 'None'), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'if visited.insert(identity)', 'if false'), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'proposal.instructions.iter(),', '&[], '), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'proved.overlay.iter(),', '&[], '), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'std::slice::from_ref(instruction),', '&[], '), ('crates/iroha_core/src/validation_fee.rs', 'pub(crate) fn enforce_validation_fee_admission(', 'active_policy(state_transaction)?', 'None::<()>'), ('crates/iroha_core/src/validation_fee.rs', 'pub(crate) fn enforce_validation_fee_admission(', 'crate::retail_fee::admit(tx, state_transaction)?;', 'let _ = tx;'), ('crates/iroha_core/src/validation_fee.rs', 'fn reject_ivm_proved_completed_axt_effects(', 'OpaqueIvmProvedAxtEffects', 'OpaqueAcceptedEffects'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn admit(', 'RETAIL_FEE_ASSESSMENT_METADATA_KEY', 'UNAUTHENTICATED_ASSESSMENT_KEY'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn admit(', 'Some(*tx.hash().as_ref())', 'Some([0; 32])'), ('crates/iroha_core/src/retail_fee.rs', 'fn bind_assessment(', 'now >= assessment.expires_at_ms', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'fn bind_assessment(', 'if stx.world.retail_fee_assessment.is_some()', 'if false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn admit_deferred(', '&& reviewed.replace(assessment).is_some()', '&& false'), ('crates/iroha_core/src/retail_fee.rs', 'fn decode_assessment_marker(', 'log.msg.len() > 4096', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'fn decode_assessment_marker(', 'norito::decode_canonical(&bytes)', 'norito::decode_from_bytes(&bytes)'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn execute_assessment_marker(', 'stx.multisig_deferred_execution_stack.is_empty()', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn execute_assessment_marker(', '!stx.world.retail_fee_assessment_marker_pending', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn execute_assessment_marker(', 'stx.world.retail_fee_assessment.as_ref() != Some(&assessment)', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn execute_assessment_marker(', 'stx.world.retail_fee_assessment_marker_pending = false;', 'stx.world.retail_fee_assessment_marker_pending = true;'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn record_payment(', 'if stx.world.retail_fee_assessment.is_none()', 'if false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn record_payment(', 'approved_amount == amount', 'true'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'if stx.world.retail_fee_assessment_marker_pending', 'if false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'if !stx.world.retail_fee_exempt_payments.is_empty()', 'if false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'observed.iter().any(|(id, _)| id != source)', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'from.checked_sub(assessment.fee_minor)', 'Some(from)'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'source_transaction_hash: Some(source_transaction_hash)', 'source_transaction_hash: Some([0; 32])'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment: Some(assessment.clone())', 'assessment: None'), ('crates/iroha_core/src/tx.rs', 'pub(crate) fn validate_stateful_admission(', 'crate::validation_fee::enforce_validation_fee_admission(tx, state_transaction)', 'Ok::<(), ExecutionAttemptError<TransactionRejectionReason>>(())'), ('crates/iroha_core/src/tx.rs', 'fn execute_signed_transaction_in_overlay(', 'crate::retail_fee::finalize(state_transaction)?;', 'let _ = state_transaction;'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.retail_enrolled != expected.retail_enrolled', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.account_id != expected.account_id', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.billing_month_start_ms != expected.billing_month_start_ms', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.policy_revision != expected.policy_revision', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.payments_used_before != expected.payments_used_before', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.qualifying_payments != expected.qualifying_payments', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.fee_minor != expected.fee_minor', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.state_commitment != expected.state_commitment', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.intent_hash != expected.intent_hash', 'false')))
+@pytest.mark.parametrize("path,declaration,original,replacement", (('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'depth > MAX_OPAQUE_DEFERRED_PROPOSAL_DEPTH', 'false'), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'reject_opaque_committee_operation(instruction, index)?;', 'let _ = instruction;'), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'resolve(&approval)', 'None'), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'if visited.insert(identity)', 'if false'), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'proposal.instructions.iter(),', '&[], '), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'proved.overlay.iter(),', '&[], '), ('crates/iroha_core/src/deferred_authority.rs', "fn reject_opaque_committee_operations_with<'a, F>(", 'std::slice::from_ref(instruction),', '&[], '), ('crates/iroha_core/src/validation_fee.rs', 'pub(crate) fn enforce_validation_fee_admission(', 'active_policy(state_transaction)?', 'None::<()>'), ('crates/iroha_core/src/validation_fee.rs', 'pub(crate) fn enforce_validation_fee_admission(', 'crate::retail_fee::admit(tx, state_transaction)?;', 'let _ = tx;'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn admit(', 'RETAIL_FEE_ASSESSMENT_METADATA_KEY', 'UNAUTHENTICATED_ASSESSMENT_KEY'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn admit(', 'Some(*tx.hash().as_ref())', 'Some([0; 32])'), ('crates/iroha_core/src/retail_fee.rs', 'fn bind_assessment(', 'now >= assessment.expires_at_ms', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'fn bind_assessment(', 'if stx.world.retail_fee_assessment.is_some()', 'if false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn admit_deferred(', '&& reviewed.replace(assessment).is_some()', '&& false'), ('crates/iroha_core/src/retail_fee.rs', 'fn decode_assessment_marker(', 'log.msg.len() > 4096', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'fn decode_assessment_marker(', 'norito::decode_canonical(&bytes)', 'norito::decode_from_bytes(&bytes)'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn execute_assessment_marker(', 'stx.multisig_deferred_execution_stack.is_empty()', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn execute_assessment_marker(', '!stx.world.retail_fee_assessment_marker_pending', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn execute_assessment_marker(', 'stx.world.retail_fee_assessment.as_ref() != Some(&assessment)', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn execute_assessment_marker(', 'stx.world.retail_fee_assessment_marker_pending = false;', 'stx.world.retail_fee_assessment_marker_pending = true;'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn record_payment(', 'if stx.world.retail_fee_assessment.is_none()', 'if false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn record_payment(', 'approved_amount == amount', 'true'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'if stx.world.retail_fee_assessment_marker_pending', 'if false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'if !stx.world.retail_fee_exempt_payments.is_empty()', 'if false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'observed.iter().any(|(id, _)| id != source)', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'from.checked_sub(assessment.fee_minor)', 'Some(from)'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'source_transaction_hash: Some(source_transaction_hash)', 'source_transaction_hash: Some([0; 32])'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment: Some(assessment.clone())', 'assessment: None'), ('crates/iroha_core/src/tx.rs', 'pub(crate) fn validate_stateful_admission(', 'crate::validation_fee::enforce_validation_fee_admission(tx, state_transaction)', 'Ok::<(), ExecutionAttemptError<TransactionRejectionReason>>(())'), ('crates/iroha_core/src/tx.rs', 'fn execute_signed_transaction_in_overlay(', 'crate::retail_fee::finalize(state_transaction)?;', 'let _ = state_transaction;'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.retail_enrolled != expected.retail_enrolled', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.account_id != expected.account_id', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.billing_month_start_ms != expected.billing_month_start_ms', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.policy_revision != expected.policy_revision', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.payments_used_before != expected.payments_used_before', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.qualifying_payments != expected.qualifying_payments', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.fee_minor != expected.fee_minor', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.state_commitment != expected.state_commitment', 'false'), ('crates/iroha_core/src/retail_fee.rs', 'pub(crate) fn finalize(', 'assessment.intent_hash != expected.intent_hash', 'false')))
 def test_native_fee_boundary_rejects_changed_live_authority_or_assessment(
     path: str, declaration: str, original: str, replacement: str,
 ) -> None:
@@ -3665,11 +3751,14 @@ def test_native_fee_boundary_rejects_changed_live_authority_or_assessment(
     sources = _fee_boundary_sources()
     _check_fee_boundary(sources)
     body = guard.rust_item(sources[path], declaration, path)
-    assert body.count(original) == 1
-    sources[path] = sources[path].replace(body, body.replace(original, replacement, 1), 1)
-    sources[path] += "\n/* " + original + " */\n"
-    with pytest.raises(RuntimeError):
-        _check_fee_boundary(sources)
+    # Typed and opaque proposals each need their own live traversal.
+    sites = list(re.finditer(re.escape(original), body))
+    assert len(sites) == (2 if original == "proposal.instructions.iter()," else 1)
+    for site in sites:
+        mutated = body[:site.start()] + replacement + body[site.end():]
+        changed = sources[path].replace(body, mutated, 1) + "\n/* " + original + " */\n"
+        with pytest.raises(RuntimeError):
+            _check_fee_boundary({**sources, path: changed})
 
 
 @pytest.mark.parametrize("method", ("fn apply(", "fn apply_after_batch_preflight("))
@@ -3704,6 +3793,33 @@ def test_native_fee_boundary_requires_unconditional_registered_owners(module: st
     assert sources[path].count(CORE_MODULE_LINT + declaration) == 1
     sources[path] = sources[path].replace(CORE_MODULE_LINT + declaration, attributes + declaration, 1)
     with pytest.raises(RuntimeError, match="must be unconditional"):
+        _check_fee_boundary(sources)
+
+
+@pytest.mark.parametrize("path,declaration", (
+    (FEE_BOUNDARY_PATHS[4], "mod authority_admission;"),
+    (FEE_BOUNDARY_PATHS[4], "pub(crate) use authority_admission::{"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt("),
+))
+def test_native_fee_boundary_requires_live_multisig_observer(path: str, declaration: str) -> None:
+    """A test-only decoder or re-export cannot protect the live recursive scan."""
+    sources = _fee_boundary_sources()
+    _check_fee_boundary(sources)
+    assert sources[path].count(declaration) == 1
+    sources[path] = sources[path].replace(declaration, "#[cfg(test)]\n" + declaration, 1)
+    with pytest.raises(RuntimeError, match="must be unconditional"):
+        _check_fee_boundary(sources)
+
+
+def test_native_fee_boundary_requires_the_decoding_helper_to_be_exported() -> None:
+    """The transaction module must expose the observed decoder used at the call site."""
+    sources = _fee_boundary_sources()
+    _check_fee_boundary(sources)
+    path = FEE_BOUNDARY_PATHS[4]
+    export = guard.rust_item(sources[path], "pub(crate) use authority_admission::{", path)
+    assert export.count("multisig_instruction_attempt,") == 1
+    sources[path] = sources[path].replace(export, export.replace("multisig_instruction_attempt,", ""))
+    with pytest.raises(RuntimeError, match=re.escape(path)):
         _check_fee_boundary(sources)
 
 
@@ -3810,8 +3926,18 @@ def test_block_start_due_execution_keeps_original_local_deferral(replacement: st
     (FEE_BOUNDARY_PATHS[1], "pub fn reject_opaque_instruction_authority<'a>(",
      "error.map_rejection(|error|", "Attempt::Rejected(|error|"),
     (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
-     "Attempt::Deferred(reason) => return Err(Attempt::Deferred(reason))",
-     "Attempt::Deferred(_) => None"),
+     "Err(Attempt::Deferred(reason)) => return Err(Attempt::Deferred(reason))",
+     "Err(Attempt::Deferred(_)) => None"),
+    (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
+     "Err(Attempt::Rejected(_)) => None", "Err(Attempt::Rejected(_)) => return Ok(())"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
+     "norito::core::classify_decode_attempt", "unobserved_decode"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
+     "multisig_instruction_decode_attempt(", "ordinary_instruction_decode_attempt("),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
+     "std::convert::identity", "|_| ()"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
+     "canonical_decode_attempt_error(", "discard_attempt_error("),
     (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
      "error.map_rejection(|error|", "Attempt::Rejected(|error|"),
     (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
@@ -3935,8 +4061,12 @@ def test_validator_boundary_keeps_complete_original_generation_and_credentials()
 
 
 @pytest.mark.parametrize("original,replacement", (
-    (".validate_against_preparing_authorization(&context.authorization)?;",
-     ".validate_against_preparing_authorization(&foreign.authorization)?;"),
+    ("context.validate_preparation(&transition.preparation)?;",
+     "context.validate_preparation(&foreign.preparation)?;"),
+    ("validate_readiness_policy(context.authorization.beacon, &transition)?;",
+     "validate_readiness_policy(foreign.authorization.beacon, &transition)?;"),
+    ("if context.authorization.beacon != BeaconEpochBindingV1::PqV1", "if false"),
+    ("!= Some(previous.session_id)", "!= Some(foreign.session_id)"),
     (".get(&credentials.beacon.session_id)", ".get(&foreign.beacon.session_id)"),
 ))
 def test_validator_boundary_rejects_substituted_generation_or_credentials(
@@ -3953,6 +4083,31 @@ def test_validator_boundary_rejects_substituted_generation_or_credentials(
     changed = source.replace(boundary, boundary.replace(original, replacement, 1), 1)
     with pytest.raises(RuntimeError, match=re.escape(path)):
         guard.require_validator_committee_boundary(changed)
+
+
+@pytest.mark.parametrize("path,original,replacement", (
+    ("crates/iroha_data_model/src/sumeragi/epoch.rs",
+     "preparation.validate_against_preparing_authorization(&self.authorization)?;",
+     "preparation.validate_against_preparing_authorization(&foreign.authorization)?;"),
+    ("crates/iroha_data_model/src/sumeragi/epoch.rs",
+     "committee_algorithm(&preparation.committee)?", "committee_algorithm(&foreign.committee)?"),
+    ("crates/iroha_core/src/state/validator_committee.rs",
+     "transition.credentials.is_some() || !transition.readiness.is_empty()\n", "false\n"),
+    ("crates/iroha_core/src/state/validator_committee.rs",
+     "        !transition.pq_readiness.is_empty()\n", "        false\n"),
+))
+def test_validator_boundary_preserves_preparation_and_readiness_owners(
+    path: str, original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not accept a stale generation or readiness for the other beacon policy."""
+    original_read = guard.read
+    source = original_read(path)
+    assert source.count(original) == 1
+    changed = source.replace(original, replacement, 1)
+    monkeypatch.setattr(guard, "read", lambda target: changed if target == path else original_read(target))
+    committee = guard.read("crates/iroha_core/src/state/validator_committee.rs")
+    with pytest.raises(RuntimeError, match=re.escape(path)):
+        guard.require_validator_committee_boundary(committee)
 
 
 @pytest.mark.parametrize("old,new", (
@@ -5136,18 +5291,23 @@ def test_production_checker_enforces_pulse_isolation_state_and_model_pins(
 
 
 KURA_RETAINED_PATH = "crates/iroha_core/src/kura/publication_lease/retained.rs"
-RETIRED_KEYED_DROP = (
-    "            drop(\n                self.publication\n                    .as_mut()\n"
-    "                    .expect(\"publication\")\n                    .retired_keyed\n"
-    "                    .take(),\n            );\n"
-)
+KEYED_RETIREMENT = """            let publication = self.publication.as_mut().expect("publication");
+            let retired = publication.retired_keyed.take();
+            if publication.published
+                && let Some((previous, Some(tip))) = retired
+            {
+                // A fixed-size notice only, outside all State and lifecycle writers.
+                // Proof construction and disk I/O belong to the local worker.
+                previous.notify_session_export(tip);
+            }
+"""
 CHECKPOINT_PUBLISH = '            if self\n                .publication\n                .as_ref()\n                .is_some_and(|publication| publication.published)\n                && let Some(checkpoint) = self\n                    .publication\n                    .as_mut()\n                    .expect("publication")\n                    .runtime_checkpoint\n                    .take()\n            {\n                checkpoint.publish();\n            }\n'
 TERMINAL_RELEASE = (
     "        if terminal {\n            mv::BlockRetirement::release_writers(self);\n"
     + CHECKPOINT_PUBLISH
     + "            // Releasing persistent nodes can wake allocation waiters. All publication\n"
     "            // fences and physical writers must be free before dropping retired versions.\n"
-    + RETIRED_KEYED_DROP + "        }\n"
+    + KEYED_RETIREMENT + "        }\n"
 )
 TERMINAL_NOTICES = (
     "        // Every attempt scope has ended; reversible fields recovered above and\n"
@@ -5260,15 +5420,19 @@ def test_kura_claim_cleanup_live_noop_cannot_hide_behind_disabled_copy(
     (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
      "            .geometry_cleanup\n            .retire_notices();",
      "            .geometry_cleanup.release_writers();"),
-    # Retired keyed versions drop after the terminal writers, before Kura notices.
+    # Each mutation isolates retirement from the unchanged runtime checkpoint.
     (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE,
-     "        if terminal {\n" + RETIRED_KEYED_DROP
-     + "            mv::BlockRetirement::release_writers(self);\n        }\n"),
-    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE,
-     "        if terminal {\n            mv::BlockRetirement::release_writers(self);\n        }\n"),
+     "        if terminal {\n" + KEYED_RETIREMENT
+     + "            mv::BlockRetirement::release_writers(self);\n" + CHECKPOINT_PUBLISH + "        }\n"),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", KEYED_RETIREMENT, ""),
     (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE + TERMINAL_NOTICES,
-     "        if terminal {\n            mv::BlockRetirement::release_writers(self);\n        }\n"
-     + TERMINAL_NOTICES + RETIRED_KEYED_DROP),
+     TERMINAL_RELEASE.replace(KEYED_RETIREMENT, "") + TERMINAL_NOTICES + KEYED_RETIREMENT),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
+     "if publication.published", "if true"),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
+     "previous.notify_session_export(tip);", ""),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
+     "let terminal = original.poisoned", "previous.notify_session_export(tip); let terminal = original.poisoned"),
     (KURA_RETAINED_PATH, "impl Drop for Acquisition<'_, '_>",
      "self.fences.release_into(self.releases);", "drop(&mut self.fences);"),
     (KURA_RETAINED_PATH, "impl Drop for KuraPhysicalScope<'_, '_>",
@@ -5358,9 +5522,20 @@ def test_publication_keeps_original_kura_release_custody(
         guard.require_publication_kura_cleanup(changed if path == PUBLICATION_PATH else publication)
 
 
+DAEMON_PREPARE_CALL = """PreparedStartup::prepare(
+            config,
+            genesis,
+            runtime_deps.sumeragi_pq_finality.as_deref(),
+        )"""
+DAEMON_PINNED_PREPARE = f"Box::pin({DAEMON_PREPARE_CALL})"
+DAEMON_AWAITED_PREPARE = f"{DAEMON_PINNED_PREPARE}\n        .await?"
+
+
 @pytest.mark.parametrize("original,replacement", (
-    ("Box::pin(PreparedStartup::prepare(config, genesis)).await?", "Box::pin(PreparedStartup::prepare(config, genesis)).await.unwrap()"),
-    ("Box::pin(PreparedStartup::prepare(config, genesis)).await?", "Box::pin(PreparedStartup::prepare(other_config, genesis)).await?"),
+    (DAEMON_AWAITED_PREPARE, f"{DAEMON_PINNED_PREPARE}.await.unwrap()"),
+    ("            config,", "            other_config,"),
+    ("            genesis,", "            other_genesis,"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "None"),
     ("            prepared,", "            other_prepared,"),
     ("            runtime_deps,", "            other_runtime_deps,"),
     ("            musubi_publication_factory,", "            other_factory,"),
@@ -5504,6 +5679,8 @@ def test_current_parliament_route_descriptors_keep_value_and_live_owner(
     ("crates/iroha_torii/src/lib.rs", "fn handler_gov_parliament_tle_partial_release() {}"),
     ("crates/iroha_torii/src/gov.rs", "fn handle_gov_parliament_tle_release_context_read() {}"),
     ("crates/irohad/src/main.rs", "fn revived() { deps.with_parliament_tle_release_coordinator(provider); }"),
+    (DAEMON_PATH, "fn policy() { expose(config.gov.parliament_tle_key_lifecycle); }"),
+    (DAEMON_PATH, "fn policy() { expose(config.gov.parliament_tle_partial_release_signer_provider_revision); }"),
     (RUNTIME_DEPS_PATH, "fn with_parliament_tle_partial_release_signer() {}"),
     ("crates/iroha_torii_shared/src/route_catalog.rs", 'const RENAMED: &str = "/v1/gov/parliament/ballots/{ballot_attempt_id}/partial-release";'),
     ("crates/iroha_torii_shared/src/route_catalog.rs", 'const RENAMED: &str = "/v1/gov/parliament/new-release";'),
@@ -5530,6 +5707,10 @@ def test_retired_parliament_release_exposure_refuses_resurrection(
     ("crates/iroha_torii/src/gov.rs", "    let transition_kind = body.transition.kind();",
      "    release_share_inline(); let transition_kind = body.transition.kind();"),
     (DAEMON_PATH, ".with_vpn_relay_trust(vpn_relay_trust);", ".with_renamed_release_provider(provider).with_vpn_relay_trust(vpn_relay_trust);"),
+    (DAEMON_PATH, ".with_private_settlement_phase_signer(private_phase_signer);",
+     ".with_private_settlement_phase_signer(private_phase_signer).with_renamed_release_provider(provider);"),
+    (DAEMON_PATH, ".with_private_settlement_phase_signer(private_phase_signer);",
+     ".with_renamed_release_provider(provider).with_private_settlement_phase_signer(private_phase_signer);"),
 ))
 def test_retired_release_cannot_hide_in_current_registered_owners(
     path: str, original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,
@@ -5559,10 +5740,14 @@ DAEMON_BOXED_ENTRY = "pub(crate) async fn start_with_runtime_deps("
 
 
 @pytest.mark.parametrize("original,replacement", (
-    ("Box::pin(PreparedStartup::prepare(config, genesis))", "PreparedStartup::prepare(config, genesis)"),
+    (DAEMON_PINNED_PREPARE, DAEMON_PREPARE_CALL),
     ("Box::pin(Self::activate_with_runtime_deps(", "Self::activate_with_runtime_deps("),
-    ("Box::pin(PreparedStartup::prepare(config, genesis)).await?", "Box::pin(PreparedStartup::prepare(config, genesis))"),
-    ("Box::pin(PreparedStartup::prepare(config, genesis)).await?", "Box::pin(PreparedStartup::prepare(config, genesis)).await.ok()"),
+    (DAEMON_AWAITED_PREPARE, DAEMON_PINNED_PREPARE),
+    (DAEMON_AWAITED_PREPARE, f"{DAEMON_PINNED_PREPARE}.await.ok()"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "None"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "other.sumeragi_pq_finality.as_deref()"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "other_runtime_deps.sumeragi_pq_finality.as_deref()"),
+    ("runtime_deps.sumeragi_pq_finality.as_deref()", "runtime_deps.sumeragi_pq_finality.take().as_deref()"),
     ("let prepared = Box::pin", "return Err(fake_error); let prepared = Box::pin"),
     ("let prepared = Box::pin", "let prepared = if false { Box::pin"),
     ("let prepared = Box::pin", "let prepared = other_prepare(); let _unused = Box::pin"),
@@ -5589,7 +5774,7 @@ def test_daemon_boxed_startup_rejects_changed_handoff(
     changed = item.replace(original, ("/* " + original + " */" if retain_comment else "") + replacement, 1)
     # Removing the activation Box requires removing its matching close parenthesis.
     if original == "Box::pin(Self::activate_with_runtime_deps(":
-        changed = changed.replace("        ))\n        .await", "        )\n        .await", 1)
+        changed = changed.replace("        ))\n        .await\n", "        )\n        .await\n", 1)
     daemon = daemon.replace(item, changed, 1)
     with pytest.raises(RuntimeError, match="propagate original preparation"):
         guard.require_threshold_signer_startup_readiness(runtime_deps, daemon)
@@ -5656,6 +5841,8 @@ def test_beacon_borrow_is_required_by_executed_beacon_guard() -> None:
     ("parent_result: context.parent_result", "parent_result: other.parent_result"),
     ("if self.prepared.as_ref() != Some(&source)", "if false"),
     ("return Err(NativeBeaconError::Context);", "return Ok(ControlWitness::empty());"),
+    ("*original == source", "true"),
+    ("self.pq_election == Some(source)", "true"),
     ("let pulse = match &self.active", "return Ok(ControlWitness::empty()); let pulse = match &self.active"),
     ("None => None", "None => Some(foreign_pulse)"),
     ("Some(active.finalized.ok_or(NativeBeaconError::AwaitingShares {\n                height: context.height,\n            })?)", "active.finalized"),
@@ -6048,9 +6235,12 @@ N14_NON_WORLD = "            if !*non_world_frozen {"
 N14_ACCUMULATOR = "            if !crate::runtime::keyed_state::selected(world.runtime_selection.get()) {"
 N14_RESUME_FN = "pub(crate) fn resume_barrier("
 N14_CENSUS_FN = "pub(super) fn barrier_census("
-N14_TABLE_BARRIER_FN = (
-    "    fn barrier(&self, world: &mut WorldBlock<'_>, cursor: &[u8]) -> MigrationBoundaryResult<()> {"
-)
+N14_TABLE_BARRIER_FN = guard.N14_TABLE_BARRIER_FN
+N14_CALLBACK = """migration.code.barrier(
+                world,
+                held.cursor(entry),
+                matches!(entry.status, MigrationStatusV1::Complete(_)),
+            )"""
 N14_WORLD_TRANSITIONS = "    fn apply_block_start_world_transitions<E: std::fmt::Debug>("
 N14_WORLD_CALL = "        Self::apply_block_start_world_transitions(&mut sb, now_h, current_slot)?;\n"
 N14_CLEANUP_REFUSAL = "a suspended original must recover every partial reacquisition before its notices"
@@ -6267,9 +6457,12 @@ N14_ENGINE_MUTATIONS = (
     pytest.param(N14_MIGRATION_PATH, N14_RESUME_FN,
                  "scratch::barrier_census(world, progress.completed_through)?",
                  "scratch::barrier_census(world, None)?", N14_PROGRESS_REFUSAL, id="census_restarts"),
-    pytest.param(N14_MIGRATION_PATH, N14_RESUME_FN, "migration.code.barrier(world, held.cursor(entry))?;",
-                 "let _ = migration.code.barrier(world, held.cursor(entry));",
+    pytest.param(N14_MIGRATION_PATH, N14_RESUME_FN, N14_CALLBACK + "?;",
+                 "let _ = " + N14_CALLBACK + ";",
                  N14_PROGRESS_REFUSAL, id="callback_refusal_swallowed"),
+    pytest.param(N14_MIGRATION_PATH, N14_RESUME_FN,
+                 "matches!(entry.status, MigrationStatusV1::Complete(_))", "false",
+                 N14_PROGRESS_REFUSAL, id="completed_copy_treated_as_partial"),
     pytest.param(N14_MIGRATION_PATH, None, "    completed_through: Option<DefinitionId>,\n}",
                  "    pub(crate) completed_through: Option<DefinitionId>,\n}",
                  N14_PROGRESS_REFUSAL, id="progress_supplied_by_caller"),
@@ -6282,6 +6475,12 @@ N14_ENGINE_MUTATIONS = (
                  N14_CHILD_REFUSAL, id="successful_mirror_discarded"),
     pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN, "                    storage: &mut child,\n",
                  "                    storage: successor,\n", N14_CHILD_REFUSAL, id="mirror_outside_child"),
+    pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN, "source.touched_entries().len()", "source.len()",
+                 N14_CHILD_REFUSAL, id="mirror_exceeds_journal_budget"),
+    pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN, "remaining != 0 || ", "",
+                 N14_CHILD_REFUSAL, id="mirror_skips_touched_rows"),
+    pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN, " || child.len() != source.len()", "",
+                 N14_CHILD_REFUSAL, id="mirror_ignores_successor_length"),
     pytest.param(N14_STORAGE_PATH, N14_TABLE_BARRIER_FN,
                  "mv::storage::AdmittedStorageError::Planning(original)",
                  "mv::storage::AdmittedStorageError::Allocation(original.into())",
@@ -6411,34 +6610,25 @@ def test_n14_guard_accepts_comment_and_layout_changes(
 """, "",
     ),
     (
-        """allows_unregistered_authority_with_selection(
-                    transaction.instructions(),
-                    authority,
-                    state_access.runtime_selection(),
-                )""",
-        "allows_unregistered_authority(transaction.instructions(), authority)",
+        "Self::absent_authority_refusal(transaction, state_access.runtime_selection())",
+        "None",
     ),
     (
         """instructions_allow_multisig_envelope_authority_with_selection(
-                        instructions,
-                        state_access.runtime_selection(),
-                    )""",
+                            instructions,
+                            state_access.runtime_selection(),
+                        )""",
         "instructions_allow_multisig_envelope_authority(instructions)",
     ),
     (
-        """Self::enforce_manifest_quorum(
-                    &alias,
-                    authority_rules,
-                    &checked,
-                    state_access.runtime_selection(),
-                )""",
         "Self::enforce_manifest_quorum(&alias, authority_rules, &checked)",
+        "Ok(())",
     ),
 ))
 def test_queue_signed_proposal_gas_pins_merged_runtime_admission(
     original: str, replacement: str,
 ) -> None:
-    """Each merged payload/selection admission check remains mandatory before gas quoting."""
+    """Payload, authority and quorum checks remain mandatory before gas quoting."""
     sources = [guard.read(path) for path in QUEUE_GAS_PATHS]
     guard.require_queue_signed_proposal_gas(*sources)
     item = guard.rust_item(sources[1], GAS_ADMISSION, QUEUE_GAS_PATHS[1])
@@ -6448,12 +6638,16 @@ def test_queue_signed_proposal_gas_pins_merged_runtime_admission(
         guard.require_queue_signed_proposal_gas(*sources)
 
 
-@pytest.mark.parametrize("expression", (
-    "proposal.instructions.iter()", "instructions.iter()", "nested.iter()",
-    "proved.overlay.iter()", "std::slice::from_ref(instruction)",
+@pytest.mark.parametrize("expression,index", (
+    ("proposal.instructions.iter()", 0),  # typed current-binding proposal
+    ("proposal.instructions.iter()", 1),  # opaque multisig proposal
+    ("instructions.iter()", 0), ("nested.iter()", 0),
+    ("proved.overlay.iter()", 0), ("std::slice::from_ref(instruction)", 0),
 ))
-def test_native_fee_boundary_requires_original_selection_in_every_recursive_call(expression: str) -> None:
-    """All five deferred instruction forms retain their original committed selection."""
+def test_native_fee_boundary_requires_original_selection_in_every_recursive_call(
+    expression: str, index: int,
+) -> None:
+    """Both proposal forms and all other traversals retain the committed selection."""
     sources = _fee_boundary_sources()
     _check_fee_boundary(sources)
     path = FEE_BOUNDARY_PATHS[1]
@@ -6462,26 +6656,28 @@ def test_native_fee_boundary_requires_original_selection_in_every_recursive_call
     pattern = (r"reject_opaque_committee_operations_with\(\s*" + re.escape(expression)
                + r",\s*visited,\s*depth \+ 1,\s*resolve,\s*selection,\s*\)\?;")
     matches = list(re.finditer(pattern, body))
-    assert len(matches) == 1
-    original = matches[0].group(0)
-    mutated = original.replace("selection,", "foreign_selection,")
-    sources[path] = sources[path].replace(body, body.replace(original, mutated, 1), 1)
+    assert len(matches) == (2 if expression == "proposal.instructions.iter()" else 1)
+    match = matches[index]
+    mutated = match.group().replace("selection,", "foreign_selection,")
+    sources[path] = sources[path].replace(body, body[:match.start()] + mutated + body[match.end():], 1)
     with pytest.raises(RuntimeError, match=re.escape(path)):
         _check_fee_boundary(sources)
 
 
-@pytest.mark.parametrize("declaration,original", (
-    ("pub fn reject_opaque_instruction_authority<'a>(", "state_transaction.world.runtime_selection.get(),"),
-    ("fn reject_opaque_committee_operations_with<'a, F>(",
+@pytest.mark.parametrize("path,declaration,original", (
+    (FEE_BOUNDARY_PATHS[1], "pub fn reject_opaque_instruction_authority<'a>(",
+     "state_transaction.world.runtime_selection.get(),"),
+    (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
+     "crate::tx::multisig_instruction_attempt(instruction, selection)"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
      "crate::runtime::ironwood::admission::multisig_instruction(instruction, selection)"),
 ))
 def test_native_fee_boundary_requires_committed_selection_at_entry_and_decode(
-    declaration: str, original: str,
+    path: str, declaration: str, original: str,
 ) -> None:
     """The recursive owner receives State selection and uses it during multisig admission."""
     sources = _fee_boundary_sources()
     _check_fee_boundary(sources)
-    path = FEE_BOUNDARY_PATHS[1]
     body = guard.rust_item(sources[path], declaration, path)
     assert body.count(original) == 1
     sources[path] = sources[path].replace(body, body.replace(original, "foreign_selection,", 1), 1)

@@ -141,8 +141,9 @@ impl SumeragiLaneRecord {
         self.active_from <= anchor && self.closing.is_none_or(|closing| anchor < closing)
     }
 
-    /// Global height at which a closing lane retires (`c + A + 1`), or `None` while the lane is
-    /// not closing.
+    /// Earliest Global removal height and last eligible merge carrier (`c + A + 1`),
+    /// or `None` while the lane is open. A registered settlement can delay removal
+    /// without extending the merge window. Custody clocks start at actual removal.
     #[must_use]
     pub fn retirement_height(&self) -> Option<u64> {
         self.closing.map(|closing| {
@@ -425,7 +426,11 @@ pub struct SumeragiLaneAutoscale {
     /// Members of an elastic lane committee, drawn from the global validators.
     /// This must be `3f + 1` for `1 <= f <= 10`.
     pub committee_size: u32,
-    /// Transactions per second one default-route lane is expected to carry.
+    /// Transactions per second one default-route lane is expected to carry: a routing target,
+    /// not execution capacity. Every merged transaction executes on the global chain, whose
+    /// ceiling is its block input slots per block cadence whatever the lane count, so scale-out
+    /// never opens a lane whose combined target would exceed that ceiling
+    /// (`specs/sumeragi_lanes.md` §0, §6.2).
     pub per_lane_target_tps: u32,
     /// Samples (global blocks) a decision reads.
     pub window: u32,

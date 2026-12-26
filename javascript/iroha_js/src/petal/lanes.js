@@ -11,6 +11,7 @@
 // | F0 ... F3 | 840 field cells of one sector x 1 bit  | 105 B    | 83 B | 22 B   |
 // | T0 ... T3 | 360 lit petals of one sector x 2 bits  | 90 B     | 68 B | 22 B   |
 //
+// Each turn lane can append up to 16 parity bytes using four extra petals apiece.
 // The katakana tiles of the bands above and below the square carry four more
 // lanes (`P0`, `K0`, `P1`, `K1`, see `kana.js`). Bit order is
 // most-significant-bit first.
@@ -42,6 +43,7 @@ import { PetalXorshift32 } from "./prng.js";
 import { PetalReedSolomon, RS_INVALID_SHAPE, RS_UNCORRECTABLE, rsCorrect } from "./rs.js";
 import { PetalError, toBytes } from "./support.js";
 import {
+  MAX_SECTOR_CARRIERS,
   TURN_CARRIERS,
   TURN_LABELS,
   TURN_POSITIONS,
@@ -49,18 +51,19 @@ import {
   carrierOrderTable,
   carrierPositionOf,
   carriersInto,
+  extendTurnWord,
 } from "./turns.js";
 
 /** Length of an atom in bytes. */
 export const ATOM_LEN = 16;
 /** Bytes of the per-lane header (`tag`, `frame` high, `frame` low). */
 export const LANE_HEADER_LEN = 3;
-/** Atoms carried by lane D on frames that do not carry a beacon. */
+/** Atoms carried by lane D when it has no beacon. */
 export const D_ATOMS = 1;
-/** Atoms carried by each field lane. */
+/** Atom slots per field lane. The rotating beacon occupies one slot in one sector. */
 export const FIELD_ATOMS = 5;
 /** Most atoms one frame can carry (the four field lanes and lane D). */
-export const ATOMS_PER_FRAME = SECTORS * FIELD_ATOMS + D_ATOMS;
+export const ATOMS_PER_FRAME = SECTORS * FIELD_ATOMS - 1 + D_ATOMS;
 
 /** Codeword length of lane D in bytes. */
 export const D_WORD = D_BITS / 8;
@@ -316,7 +319,7 @@ export class PetalFrameCells {
     kanaPilotSymbolsInto(glyphs, light);
     /** The glyph (0-15, see `glyphs.js`) every katakana tile shows, in `kanaTiles` order. */
     this.kanaGlyphs = kanaGlyphs === undefined ? glyphs : glyphArray(kanaGlyphs);
-    /** Whether every katakana tile is light (`1`: filled, glyph in ink) or dark (`0`: glyph in pink). */
+    /** Whether each katakana tile is light (`1`, glyph in ink) or dark (`0`, glyph in the row colour). */
     this.kanaLight = kanaLight === undefined ? light : cellArray(kanaLight, KANA_TILE_COUNT, "kanaLight");
   }
 
@@ -367,16 +370,15 @@ export class PetalFrameCells {
     if (turnWords.some((word) => word.length !== TURN_WORD)) {
       throw new RangeError("turn lane word length mismatch");
     }
-    const chosen = new Uint16Array(TURN_CARRIERS);
+    const chosen = new Uint16Array(MAX_SECTOR_CARRIERS);
     for (let sector = 0; sector < SECTORS; sector += 1) {
       for (const cell of carrierOrderTable()[sector]) {
         this.turns[cell] = 0;
       }
-      if (!carriersInto(this.petals, sector, chosen, 0)) {
-        continue;
-      }
-      const word = turnWords[sector];
-      for (let index = 0; index < chosen.length; index += 1) {
+      const count = carriersInto(this.petals, sector, chosen, 0, MAX_SECTOR_CARRIERS);
+      if (!count) continue;
+      const word = extendTurnWord(sector, turnWords[sector], count >> 2);
+      for (let index = 0; index < count; index += 1) {
         this.turns[chosen[index]] = carrierPositionOf(word, index);
       }
     }

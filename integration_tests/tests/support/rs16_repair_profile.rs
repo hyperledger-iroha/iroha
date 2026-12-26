@@ -142,6 +142,7 @@ fn eight_paid_blocks_meet_observer_repair_limits() -> Result<()> {
     current_host()?;
     rs16_last_row::with_network(
         "eight_paid_blocks_meet_observer_repair_limits",
+        4,
         |network, rt, runs| {
             let observer = &network.observers()[0];
             let signer = &network.validators()[0];

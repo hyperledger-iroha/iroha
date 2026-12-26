@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Guard the binaries selected by an ordinary workspace build.
 
-The check runs ``cargo metadata --locked`` and compares the resolved default
-feature graph with the first-release shipping inventory below. It also pins
-the exact declared binary owners and count so developer generators, probes,
+The check joins locked Cargo target declarations to the workspace's normal
+and build dependency features and compares them with the shipping inventory.
+It also pins the exact declared binary owners and count so generators, probes,
 benchmarks, and evidence tools cannot silently disappear or be replaced behind explicit
 non-default features such as ``dev-tools``.
 """
@@ -46,7 +46,7 @@ EXPECTED_DEFAULT_BINS = frozenset(
         ("soranet-relay", "soranet-relay"),
     }
 )
-# Non-default generators, probes, and evidence tools retain explicit ownership.
+# Operator commands, generators, probes and evidence tools retain explicit ownership.
 EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
     {
         ("build-support", "clippy-inventory"),
@@ -60,8 +60,16 @@ EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
         ("fastpq_prover", "fastpq_metal_bench"),
         ("integration_tests", "refresh_nexus_streaming_fixtures"),
         ("integration_tests", "sorafs-gateway-fixtures"),
+        ("iroha_adoption_import", "taira-observe-boundary"),
+        ("iroha_adoption_import", "taira-proof-export"),
+        ("iroha_adoption_import", "taira-replay-parliament"),
+        ("iroha_adoption_import", "taira-review-manifests"),
+        ("iroha_adoption_import", "taira-review-runtime"),
+        ("iroha_adoption_import", "taira-verify-history"),
+        ("iroha_adoption_import", "taira-verify-snapshot"),
         ("iroha_cli", "account_literal_reencode"),
         ("iroha_cli", "gov_instruction"),
+        ("iroha_cli", "iroha-stock"),
         ("iroha_cli", "taira_fee_sponsor_program"),
         ("iroha_core", "fastpq_fixture_capture"),
         # Read-only governance preflights run from a source checkout, never shipped.
@@ -82,10 +90,14 @@ EXPECTED_DECLARED_BINS = EXPECTED_DEFAULT_BINS | frozenset(
         ("iroha_genesis", "genesis_inspect"),
         ("iroha_genesis", "genesis_resign"),
         ("iroha_kagami", "iroha_authenticated_tool_controller"),
+        ("iroha_kaigi_route", "kaigi-hub"),
         ("iroha_native_source_delivery", "iroha_native_source_delivery"),
         ("iroha_release_bundle", "iroha_release_bundle"),
         ("iroha_test_network", "taira_beacon_bootstrap"),
+        ("iroha_torii", "iroha-taira-connect"),
         ("iroha_torii", "iroha-verify-iso-native-payment"),
+        ("irohad", "iroha3d_pq"),
+        ("irohad", "iroha_test_amx_crash"),
         ("irohad", "iroha_test_runtime_provider_broker"),
         ("irohad", "sorafs_external_software_signer"),
         ("ivm", "gas_probe"),
@@ -143,16 +155,52 @@ EXPECTED_DECLARED_BIN_COUNT = len(EXPECTED_DECLARED_BINS)
 
 
 def load_metadata(root: Path) -> dict[str, Any]:
-    """Load the locked Cargo metadata graph for ``root``."""
+    """Load workspace targets with the features selected by an ordinary build."""
 
     result = subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1"],
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         cwd=root,
         check=True,
         text=True,
         stdout=subprocess.PIPE,
     )
-    return json.loads(result.stdout)
+    metadata = json.loads(result.stdout)
+    # Cargo metadata unifies dev-dependency features, including Torii's test
+    # fixtures. Ask Cargo for the ordinary graph across all supported targets.
+    tree = subprocess.run(
+        [
+            "cargo", "tree", "--locked", "--workspace", "--target", "all",
+            "--edges", "normal,build", "--depth", "0", "--no-dedupe",
+            "--prefix", "none", "--format", "{p}\t{f}", "--color", "never",
+        ],
+        cwd=root,
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
+    )
+    metadata["resolve"] = {"nodes": workspace_feature_nodes(metadata, tree.stdout)}
+    return metadata
+
+
+def workspace_feature_nodes(metadata: dict[str, Any], tree: str) -> list[dict[str, Any]]:
+    """Join Cargo roots to workspace IDs and include both host and target features."""
+    packages = {
+        (package["name"], "v" + package["version"]): package["id"]
+        for package in metadata["packages"]
+    }
+    enabled: dict[str, set[str]] = {}
+    for line in tree.splitlines():
+        if not line:
+            continue
+        label, separator, members = line.partition("\t")
+        key = tuple(label.split(maxsplit=2)[:2])
+        if not separator or key not in packages:
+            raise ValueError(f"unexpected Cargo workspace root: {line!r}")
+        # A package can occur as both a build dependency and a target.
+        enabled.setdefault(packages[key], set()).update(filter(None, members.split(",")))
+    if enabled.keys() != set(metadata["workspace_members"]):
+        raise ValueError("Cargo tree did not cover the complete workspace")
+    return [{"id": key, "features": sorted(features)} for key, features in enabled.items()]
 
 
 def resolved_default_bins(metadata: dict[str, Any]) -> set[tuple[str, str]]:

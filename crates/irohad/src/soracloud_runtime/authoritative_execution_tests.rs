@@ -14,13 +14,11 @@ fn push_committed_test_block_hash(state: &mut Arc<State>, height: u64) -> Result
         NonZeroU64::new(height).ok_or_else(|| eyre::eyre!("block height must be non-zero"))?,
         view.latest_block_hash(),
         None,
-        0,
+        height.checked_mul(100).expect("test block timestamp"),
         0,
     );
     drop(view);
-    Arc::get_mut(state)
-        .ok_or_else(|| eyre::eyre!("test state must be uniquely owned while advancing height"))?
-        .push_block_hash_for_testing(header.hash());
+    state.append_committed_block_header_for_tests(header);
     Ok(())
 }
 
@@ -38,7 +36,7 @@ fn execute_apartment_returns_authoritative_status_and_commitment() -> Result<()>
     push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = tempfile::tempdir()?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp_dir)?),
+        test_reconciling_runtime_config(canonical_test_runtime_state_dir(&temp_dir)?),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -76,7 +74,7 @@ fn apartment_execution_fails_closed_at_committed_lease_expiry_height() -> Result
     push_committed_test_block_hash(&mut state, 1)?;
     let temp_dir = tempfile::tempdir()?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp_dir)?),
+        test_reconciling_runtime_config(canonical_test_runtime_state_dir(&temp_dir)?),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -113,7 +111,7 @@ fn apartment_execution_fails_closed_at_committed_lease_expiry_height() -> Result
         "authoritative row status must be derived at the committed height boundary"
     );
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp_dir)?),
+        test_reconciling_runtime_config(canonical_test_runtime_state_dir(&temp_dir)?),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;

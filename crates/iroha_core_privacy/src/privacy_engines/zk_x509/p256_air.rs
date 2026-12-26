@@ -210,7 +210,7 @@ pub fn p256_arithmetic_opened_scalar_source_bits_v1<A: PolynomialAirFieldV1>(
 }
 /// Select the `a`, `b`, and `c` limb cells addressed by this opened coefficient row.
 ///
-/// The first sixteen verifier-preprocessed coefficient selectors form the limb selector. This
+/// The verifier-preprocessed range slot selects the coefficient index modulo 16. This
 /// projection is therefore a polynomial in the opened arithmetic row and fixed preprocessing; it
 /// never decodes a proof-supplied row index.
 pub fn p256_arithmetic_opened_operand_limbs_v1<A: PolynomialAirFieldV1>(
@@ -773,12 +773,10 @@ fn push_stark_range_residues_v1<A: PolynomialAirFieldV1>(
     if bits.is_empty() || bits.len() >= u64::BITS as usize {
         return Err(ZkX509P256AirErrorV1::Topology);
     }
-    let mut packed = A::ZERO;
-    for (index, bit) in bits.iter().copied().enumerate() {
+    for &bit in bits {
         residues.push(boolean_residue_v1(bit));
-        packed = packed.add(bit.mul_base(F(1_u64 << index)));
     }
-    residues.push(selected.sub(packed));
+    residues.push(selected.sub(A::pack_bits_v1(bits)));
     Ok(())
 }
 /// Evaluate one P-256 arithmetic row as a fixed-width polynomial vector.
@@ -804,6 +802,7 @@ pub fn evaluate_p256_arithmetic_stark_residues_v1(
     )
 }
 /// Exact same integer-arithmetic polynomial relation over F or Fp4.
+#[cfg(test)]
 pub fn evaluate_p256_arithmetic_stark_residues_over_field_v1<A: PolynomialAirFieldV1>(
     current: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
     next: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
@@ -811,6 +810,37 @@ pub fn evaluate_p256_arithmetic_stark_residues_over_field_v1<A: PolynomialAirFie
     next_aux: &[A; P256_ARITHMETIC_STARK_AUX_WIDTH_V1],
     fixed: &[A; P256_ARITHMETIC_STARK_FIXED_WIDTH_V1],
 ) -> Result<Vec<A>, ZkX509P256AirErrorV1> {
+    arithmetic_residues_and_operands_v1(current, next, current_aux, next_aux, fixed)
+        .map(|(residues, _)| residues)
+}
+
+/// Evaluate the native constraints and return the same range-selected limbs for the copy bus.
+#[cfg(test)]
+pub(super) fn arithmetic_residues_and_operands_v1<A: PolynomialAirFieldV1>(
+    current: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
+    next: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
+    current_aux: &[A; P256_ARITHMETIC_STARK_AUX_WIDTH_V1],
+    next_aux: &[A; P256_ARITHMETIC_STARK_AUX_WIDTH_V1],
+    fixed: &[A; P256_ARITHMETIC_STARK_FIXED_WIDTH_V1],
+) -> Result<(Vec<A>, [A; 3]), ZkX509P256AirErrorV1> {
+    arithmetic_residue_prefix_v1::<A, P256_ARITHMETIC_STARK_CONSTRAINT_COUNT_V1>(
+        current,
+        next,
+        current_aux,
+        next_aux,
+        fixed,
+    )
+}
+
+/// Reserve the complete caller-selected row width after validation. Only the native
+/// prefix is emitted here, with its own unchanged count check.
+pub(super) fn arithmetic_residue_prefix_v1<A: PolynomialAirFieldV1, const CAPACITY: usize>(
+    current: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
+    next: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
+    current_aux: &[A; P256_ARITHMETIC_STARK_AUX_WIDTH_V1],
+    next_aux: &[A; P256_ARITHMETIC_STARK_AUX_WIDTH_V1],
+    fixed: &[A; P256_ARITHMETIC_STARK_FIXED_WIDTH_V1],
+) -> Result<(Vec<A>, [A; 3]), ZkX509P256AirErrorV1> {
     if current
         .iter()
         .chain(next)
@@ -821,14 +851,18 @@ pub fn evaluate_p256_arithmetic_stark_residues_over_field_v1<A: PolynomialAirFie
     {
         return Err(ZkX509P256AirErrorV1::Constraint);
     }
-    let mut residues = Vec::with_capacity(P256_ARITHMETIC_STARK_CONSTRAINT_COUNT_V1);
-    for (limb_start, bits_start) in [
-        (A_START, A_BITS),
-        (B_START, B_BITS),
-        (C_START, C_BITS),
-        (Q_START, Q_BITS),
+    const {
+        assert!(CAPACITY >= P256_ARITHMETIC_STARK_CONSTRAINT_COUNT_V1);
+    }
+    let mut residues = Vec::with_capacity(CAPACITY);
+    let operands = p256_arithmetic_opened_operand_limbs_v1(current, fixed);
+    let quotient = stark_selected_limb_v1(current, Q_START, fixed, STARK_RANGE_SLOT_START);
+    for (selected, bits_start) in [
+        (operands[0], A_BITS),
+        (operands[1], B_BITS),
+        (operands[2], C_BITS),
+        (quotient, Q_BITS),
     ] {
-        let selected = stark_selected_limb_v1(current, limb_start, fixed, STARK_RANGE_SLOT_START);
         push_stark_range_residues_v1(
             &mut residues,
             selected,
@@ -842,16 +876,9 @@ pub fn evaluate_p256_arithmetic_stark_residues_over_field_v1<A: PolynomialAirFie
     let modulus_limb = (0..LIMBS).fold(A::ZERO, |sum, limb| {
         sum.add(fixed[STARK_RANGE_SLOT_START + limb].mul(fixed[STARK_MODULUS_LIMBS_START + limb]))
     });
-    for (
-        limb_start,
-        difference,
-        difference_bits,
-        borrow_before,
-        borrow_after,
-        next_borrow_before,
-    ) in [
+    for (value, difference, difference_bits, borrow_before, borrow_after, next_borrow_before) in [
         (
-            A_START,
+            operands[0],
             A_DIFFERENCE,
             A_DIFFERENCE_BITS,
             A_BORROW_BEFORE,
@@ -859,7 +886,7 @@ pub fn evaluate_p256_arithmetic_stark_residues_over_field_v1<A: PolynomialAirFie
             A_BORROW_BEFORE,
         ),
         (
-            B_START,
+            operands[1],
             B_DIFFERENCE,
             B_DIFFERENCE_BITS,
             B_BORROW_BEFORE,
@@ -867,7 +894,7 @@ pub fn evaluate_p256_arithmetic_stark_residues_over_field_v1<A: PolynomialAirFie
             B_BORROW_BEFORE,
         ),
         (
-            C_START,
+            operands[2],
             C_DIFFERENCE,
             C_DIFFERENCE_BITS,
             C_BORROW_BEFORE,
@@ -882,7 +909,6 @@ pub fn evaluate_p256_arithmetic_stark_residues_over_field_v1<A: PolynomialAirFie
         )?;
         residues.push(boolean_residue_v1(current[borrow_before]));
         residues.push(boolean_residue_v1(current[borrow_after]));
-        let value = stark_selected_limb_v1(current, limb_start, fixed, STARK_RANGE_SLOT_START);
         residues.push(
             canonicality.mul(
                 value
@@ -984,7 +1010,7 @@ pub fn evaluate_p256_arithmetic_stark_residues_over_field_v1<A: PolynomialAirFie
     if residues.len() != P256_ARITHMETIC_STARK_CONSTRAINT_COUNT_V1 {
         return Err(ZkX509P256AirErrorV1::Topology);
     }
-    Ok(residues)
+    Ok((residues, operands))
 }
 fn append_range_residues_v1(residues: &mut Vec<F>, value: F, bits: &[F]) {
     let mut packed = F::ZERO;
@@ -1930,6 +1956,23 @@ pub(super) fn arithmetic_residues_original_for_test_v1<A: PolynomialAirFieldV1>(
     next_aux: &[A; P256_ARITHMETIC_STARK_AUX_WIDTH_V1],
     fixed: &[A; P256_ARITHMETIC_STARK_FIXED_WIDTH_V1],
 ) -> Result<Vec<A>, ZkX509P256AirErrorV1> {
+    // Keep the reference range equation independent of widened packing.
+    fn push_stark_range_residues_v1<A: PolynomialAirFieldV1>(
+        residues: &mut Vec<A>,
+        selected: A,
+        bits: &[A],
+    ) -> Result<(), ZkX509P256AirErrorV1> {
+        if bits.is_empty() || bits.len() >= u64::BITS as usize {
+            return Err(ZkX509P256AirErrorV1::Topology);
+        }
+        let mut packed = A::ZERO;
+        for (i, &bit) in bits.iter().enumerate() {
+            residues.push(boolean_residue_v1(bit));
+            packed = packed.add(bit.mul_base(F(1_u64 << i)));
+        }
+        residues.push(selected.sub(packed));
+        Ok(())
+    }
     if current
         .iter()
         .chain(next)

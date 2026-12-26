@@ -113,11 +113,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Source-access contract bytes of the sealed point lookup and ordered scan capabilities included in a migration adapter identity.",
+        reason: "Sealed migration adapter identity binding source access, bounded row effects and the full barrier after copy completion.",
         literals: &[
-            r"table-migration.v1/original-refusal/fixed-original-scratch/source-point",
-            r"table-migration.v1/original-refusal/fixed-original-scratch/source-point-and-scan",
-            r"table-migration.v1/original-refusal/fixed-original-scratch/source-scan",
+            r"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point",
+            r"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-point-and-scan",
+            r"table-migration.v1/original-refusal/fixed-original-scratch/bounded-rows/full-barrier/source-scan",
         ],
     },
     OtherDomains {
@@ -266,8 +266,9 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "KAGEMUSHA Spartan module name, instruction wire IDs and Norito payload schema names for verifier installation, activation and Unload.",
+        reason: "KAGEMUSHA ordinary redemption and Spartan module names, instruction wire IDs and Norito payload schema names for verifier installation, activation and Unload.",
         literals: &[
+            r"iroha.kagemusha.redemption.v1",
             r"iroha.kagemusha.spartan.Activate.v1",
             r"iroha.kagemusha.spartan.InstallPrograms.v1",
             r"iroha.kagemusha.spartan.Unload.v1",
@@ -279,8 +280,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Release catalog module name that drafts the scoped State read permission.",
-        literals: &[r"iroha.permission.state_scope.v1"],
+        reason: "Release catalog names for scoped State reads and single-service administration.",
+        literals: &[
+            r"iroha.permission.soracloud_service.v1",
+            r"iroha.permission.state_scope.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Payload hash of one SoraCloud agent wallet event binding the resolved asset definition and the selected manifest spending limit.",
+        literals: &[r"soracloud.agent.wallet-limit.v1"],
     },
     OtherDomains {
         usage: Use::Name,
@@ -293,6 +302,19 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[
             r"iroha:runtime:taira-read-scope:plan:v1\0",
             r"iroha:runtime:taira-read-scope:signature:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Dedicated scheduling wire for the test-network Parliament candidate grant.",
+        literals: &[r"iroha.runtime.parliament_candidate_activation.schedule.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Identity and signature domains of a Parliament candidate activation plan signed by the four validators.",
+        literals: &[
+            r"iroha:runtime:parliament-candidate-activation:plan:v1\0",
+            r"iroha:runtime:parliament-candidate-activation:signature:v1\0",
         ],
     },
     OtherDomains {
@@ -377,7 +399,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root",
+        reason: "Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, Parliament citizen restrictions, native payment return allowances, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root",
         literals: &[
             r"asset_fi_link_attestation_v1/",
             r"asset_fi_link_v1/",
@@ -391,12 +413,99 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"asset_uid_usage_v1/",
             r"sc/native/asset_escrow_scope_v1/",
             r"sc/native/asset_fi_transfer_receipt_v1/",
+            r"sc/native/parliament_citizen_v1/",
+            r"sc/native/payment_return_v1/",
         ],
     },
     OtherDomains {
         usage: Use::Name,
         reason: "Exact wire identity of the native off-chain signing key instruction, including its built-in dispatch entry. It selects the instruction layout; neither the identifier nor its registration computes a digest or grants the instruction authority",
         literals: &[r"iroha.account.signing_key.set.v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Module name of the iroha.kaigi.sessions.v1 addition and exact wire identities of its six added instructions (specs/kaigi_sessions.md): media key, tariff, deposit, claim, refund and removal of a closed call. Each selects a definition or an instruction layout; none computes a digest or grants authority",
+        literals: &[
+            r"iroha.kaigi.media_key.set.v1",
+            r"iroha.kaigi.prune.v1",
+            r"iroha.kaigi.sessions.v1",
+            r"iroha.kaigi.tariff.set.v1",
+            r"iroha.kaigi.usage.claim.v1",
+            r"iroha.kaigi.usage.fund.v1",
+            r"iroha.kaigi.usage.refund.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Module name of the iroha.governance.referenda.v1 addition and exact wire identity of its one added instruction (specs/governance_pipeline.md), the creation of a citizen referendum. Each selects a definition or an instruction layout; neither computes a digest or grants authority",
+        literals: &[
+            r"iroha.governance.citizen_referendum.create.v1",
+            r"iroha.governance.referenda.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Identity of one run of a typed Kaigi call, and the signing preimage of a member's usage voucher (specs/kaigi_sessions.md). The identity frames the network, call, host and creation time; the voucher frames one off-ledger acknowledgement for a signature. Neither commits State content",
+        literals: &[
+            r"iroha:kaigi:instance:v1\0",
+            r"iroha:kaigi:usage-voucher:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Signing preimages and identifiers of the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md): the hub's grant, the host's ticket and revocation, the holder's opening and renewal proofs, the hub's challenge answers, the route identifier and the replay-record key. Relays and hubs check them; no transaction carries them and none commits State content",
+        literals: &[
+            r"iroha.soranet.kaigi.hub.hello.v1",
+            r"iroha.soranet.kaigi.hub.holder.v1",
+            r"iroha.soranet.kaigi.hub.relay.v1",
+            r"iroha.soranet.kaigi.route.grant.v1",
+            r"iroha.soranet.kaigi.route.id.v1",
+            r"iroha.soranet.kaigi.route.open.v1",
+            r"iroha.soranet.kaigi.route.renew.v1",
+            r"iroha.soranet.kaigi.route.replay.v1",
+            r"iroha.soranet.kaigi.route.revocation.v1",
+            r"iroha.soranet.kaigi.route.ticket.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Exact wire identities of the five instructions of the iroha.private_swap.v1 addition (specs/private_swap.md), including their built-in dispatch entries and catalog bindings: swap-pool registration and update, priced Prepare registration, Commit recording and release after expiry. Each selects an instruction layout; none computes a digest or grants authority",
+        literals: &[
+            r"iroha.private_swap.record_priced_commit.v1",
+            r"iroha.private_swap.register_pool.v1",
+            r"iroha.private_swap.register_priced_prepare.v1",
+            r"iroha.private_swap.release_expired.v1",
+            r"iroha.private_swap.update_pool.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, availability certificate, availability signature preimage, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)",
+        literals: &[
+            r"iroha:nexus:priced-private-settlement:apx-proof:v1\0",
+            r"iroha:nexus:priced-private-settlement:availability-certificate:v1\0",
+            r"iroha:nexus:priced-private-settlement:availability-signature:v1\0",
+            r"iroha:nexus:priced-private-settlement:bundle-id:v1\0",
+            r"iroha:nexus:priced-private-settlement:carrier:v1\0",
+            r"iroha:nexus:priced-private-settlement:manifest:v1\0",
+            r"iroha:nexus:priced-private-settlement:phase-body:v1\0",
+            r"iroha:nexus:priced-private-settlement:phase-signature:v1\0",
+            r"iroha:nexus:priced-private-settlement:prepared:v1\0",
+            r"iroha:nexus:priced-private-settlement:proof-binding:v1\0",
+            r"iroha:nexus:priced-private-settlement:receipt:v1\0",
+            r"iroha:nexus:priced-private-settlement:shared-evidence:v1\0",
+            r"iroha:private-swap:config:v1",
+            r"iroha:private-swap:order:v1",
+            r"iroha:private-swap:pool-id:v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "Store-local bindings of a committee member's priced private-settlement sidecar records (specs/private_swap.md): the address of one staged priced Prepare result, keyed by bundle identifier and leg ordinal, and the digest of the member's local leg object recorded with it. Both stay in the member's own sidecar store; neither is signed, carried or committed, and neither is a commitment over State",
+        literals: &[
+            r"iroha:nexus:priced-private-settlement:committee-local-leg:v1\0",
+            r"iroha:nexus:priced-private-settlement:committee-staged-leg:v1\0",
+        ],
     },
     OtherDomains {
         usage: Use::Record,
@@ -513,6 +622,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
+        reason: "The SCCP service statement binds service evidence, committed timing and resource parameters, and the computed attempt latency bound for comparison with the qualified statement digest",
+        literals: &[r"PARL/SCCP/SERVICE/v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
         reason: "Anonymous Parliament lifecycle receipt digests bind the one attempt State or ballot board record that a positioned block-start item left, as its committed governance block-start output names it. A reader recomputes each from that record; the anonymous tables themselves are committed by the World root. They are record identities in a block output, not a State root, accumulator or State-read authority",
         literals: &[r"PARL/ATTEMPT-STATE/v1", r"PARL/BOARD-RECORD/v1"],
     },
@@ -528,6 +642,15 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.sccp.forgery_evidence.v1",
             r"iroha.sccp.governance.v1",
             r"iroha.sccp.liability.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "SCCP risk catalog module and wire identifiers for reconciliation funding and authenticated committee rotation.",
+        literals: &[
+            r"iroha.sccp.fund_reconciliation.v1",
+            r"iroha.sccp.prove_rotation.v1",
+            r"iroha.sccp.risk.v1",
         ],
     },
     OtherDomains {
@@ -578,6 +701,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
+        reason: "The SCCP reconciliation review binds independent evidence to the exact ballot qualification digest covered by the review",
+        literals: &[r"SCCP/RECONCILIATION/v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
         reason: "SCCP fast-pause effect binds its network identity, external network and head; certificate identity binds the exact certificate content. These are record identities, not a commitment over the complete State",
         literals: &[
             r"iroha.sccp.fast_pause.certificate.id.v1",
@@ -611,6 +739,114 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.ram_lfe.v1.phone_control.challenge",
             r"iroha.ram_lfe.v1.phone_control.credential",
             r"iroha.ram_lfe.v1.phone_control.provider_policy",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Test,
+        reason: "Unrelated parameter name used to verify that the FX corridor registry ignores other parameters",
+        literals: &[r"iroha:fx_corridor_policies_other"],
+    },
+    OtherDomains {
+        usage: Use::ResultBinding,
+        reason: "The ML-DSA global execution witness and the Taira activation digest bind the certified block, result and committee keys. Both use the original result identity.",
+        literals: &[
+            r"iroha:sumeragi-global-execution:ml-dsa-65:v1\0",
+            r"iroha:taira-global-execution:ml-dsa-65:activation:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Signing context for the Taira chain identifier and one canonical monetary migration plan carrying independently computed source and target roots.",
+        literals: &[r"iroha:taira:monetary-migration:attest:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Prefix of the ordinary genesis log entry carrying the stopped source digest for a Taira opening.",
+        literals: &[r"iroha.taira.opening.v1/"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Taira opening evidence binds the network, certified tip, World root, policy and snapshot digest of one stopped execution. Validators sign the review of both source and target records.",
+        literals: &[
+            r"iroha.taira.genesis-review.v1\0",
+            r"iroha.taira.stopped-state.v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Consent message for keeping a direct deployment across a Taira opening. It frames the digest of one authenticated stopped source and the later genesis time; the four incumbent signers and the proven deployer sign it before the genesis review. It names that evidence and commits no State content.",
+        literals: &[r"iroha.taira.subject-consent.v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Temporary network ID for deriving network-independent genesis parameters. Execution rebuilds the keyed State profile with the signed network identity.",
+        literals: &[r"iroha:keyed-state:genesis-draft:v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The PQ beacon hashes ceremony messages, cross-points, frozen contributions and the reconstructed pulse for one slot.",
+        literals: &[
+            r"iroha:sumeragi-pq-beacon:cross-point:v1\0",
+            r"iroha:sumeragi-pq-beacon:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "The PQ beacon binds a dealer vault, locally sealed row and stored delivery to their original ceremony and participants.",
+        literals: &[
+            r"iroha:sumeragi-pq-beacon:dealer-vault:v1\0",
+            r"iroha:sumeragi-pq-beacon:local-row:v1\0",
+            r"iroha:sumeragi-pq-beacon:stored-delivery:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "PQ beacon transport labels for row encryption key derivation and encapsulation randomness.",
+        literals: &[
+            r"iroha/sumeragi/pq-beacon/v1",
+            r"iroha/sumeragi/pq-beacon/v1/row/encapsulate",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Stock application identifier, gameplay checkpoint message and additional validator witness over one session record, certified block identity and roster. The witness binds the supplied record to a result and cannot establish State inclusion on its own",
+        literals: &[
+            r"sora-cars/iroha/stock/checkpoint/v1\0",
+            r"sora-cars/iroha/stock/finalized-state/v1\0",
+            r"sora-cars/iroha/stock/v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Precondition,
+        reason: "Stock settlement source digest of the exact pre-settlement game session. Verification selects the original session independently and checks this single expected value",
+        literals: &[r"sora-cars/iroha/stock/source/v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "RAM-LFE identifiers for the affine public key without an evaluation key and for a network-bound BFV program commitment",
+        literals: &[
+            r"iroha:ram-lfe:taira:v1:affine-no-evaluation-key\0",
+            r"iroha:ram-lfe:taira:v1:bfv-program\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Role-specific signing contexts for supplied execution, opening, identifier resolution and phone canonicality attestations. Each signature binds a record without committing State or selecting an authority",
+        literals: &[
+            r"iroha.identifier.phone_retail_canonicality.v1",
+            r"iroha.identifier.resolution.v1",
+            r"iroha.ram_lfe.execution.v1",
+            r"iroha.ram_lfe.opening.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Test,
+        reason: "Exact terminated signing contexts used to check the attestation message bytes and separation of signer roles",
+        literals: &[
+            r"iroha.identifier.phone_retail_canonicality.v1\0",
+            r"iroha.identifier.resolution.v1\0",
+            r"iroha.ram_lfe.execution.v1\0",
+            r"iroha.ram_lfe.opening.v1\0",
         ],
     },
     OtherDomains {
@@ -689,7 +925,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Enrollment eligibility policy/request identities, signed response preimage and exact operation-original binding; pre-key permit and issuer expiry-proof signing preimages, selected scope data and seven original input frames. Each hashes one supplied record or message, with independent current provider, registration, role and original-journal checks still required. The expiry proof binds narrow pre-E2 cleanup only, not a permit or ledger action",
+        reason: "Enrollment eligibility policy/request identities, signed response preimage and exact operation-original binding; pre-key permit and issuer expiry-proof signing preimages, selected scope data and eight original input frames, the account key after the account. Each hashes one supplied record or message, with independent current provider, registration, role and original-journal checks still required. The expiry proof binds narrow pre-E2 cleanup only, not a permit or ledger action",
         literals: &[
             r"iroha:kagemusha:eligibility:policy:v1\0",
             r"iroha:kagemusha:eligibility:request:v1\0",
@@ -745,6 +981,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "The redemption attribution digest binds one canonical payout to its scheme, asset and scoped reserve. The World ledger authenticates the row.",
+        literals: &[r"iroha:kagemusha:redemption-attribution:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "The redemption count namespace addresses a single root-local ledger row. Its value is independent of the row contents.",
+        literals: &[r"iroha:kagemusha:redemption-count:v1\0"],
+    },
+    OtherDomains {
         usage: Use::Seed,
         reason: "KAGEMUSHA ledger lookup identifiers: a fixed custody-index key, receipt-indexed ordinary Load event paths, and derived reserve-asset and reserve-definition keys. They address exact identities in the committed ledger; they neither commit State contents nor establish finality, signing authority or completion",
         literals: &[
@@ -758,6 +1004,28 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Seed,
         reason: "Derived key-less bond vault account: a non-signing Ed25519 point derived from the bond identifier. It names protocol custody of funded payment assets; it commits no State content and grants no signing authority",
         literals: &[r"iroha:bond:vault:v1"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Derived key-less Kaigi deposit custody account: one protocol account identifier per network. It names protocol custody of the money that members deposited for calls; it commits no State content and grants no signing authority",
+        literals: &[r"iroha:kaigi:usage-custody:v1"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Protocol-account domains of the data model's registry (account/protocol_domains.rs, specs/account_id_commitment.md section 2.2) whose deriving owners are outside this scan: configuration profiles, the localnet and SORA network genesis builders, and contract subjects from the account-ID cutover. Each derives a key-less, non-signing account identifier from its owner's fields; none commits State content or grants signing authority",
+        literals: &[
+            r"iroha:config:profile:keyless-role:v1",
+            r"iroha:config:profile:protocol-custody:v1",
+            r"iroha:contract-subject:v1",
+            r"iroha:localnet:gas-custody:v1",
+            r"iroha:localnet:stream-token-reserve-custody:v1",
+            r"iroha:localnet:stream-token-reserve-treasury:v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Personalization of the account-ID commitment (account/commitment.rs, specs/account_id_commitment.md section 3.1): the digest that ends every 50-byte account identifier, over a controller or a protocol account's fields. It derives identifiers only; it commits no State content, and until the account-ID cutover nothing on the wire or in State uses it",
+        literals: &[r"iroha:acct:id:v1"],
     },
     OtherDomains {
         usage: Use::ResultBinding,
@@ -848,6 +1116,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
+        reason: "ML-DSA readiness message for one seat in the frozen target committee. The participant signs the network, transition identity and seat index.",
+        literals: &[r"iroha:validator-committee-seat-readiness:ml-dsa-65:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
         reason: "Signing digest of the complete prospective validator-seat readiness context and its exact canonical occupant: network, frozen preparation attempt, target epoch and bounds, ordered BLS generation identity, seat index and installed target beacon session/transcript. The adaptive share-possession challenge wraps this digest under its separate beacon domain; authenticated transition state supplies preparation, credentials and activation authority, and this record digest authenticates no State opening",
         literals: &[r"iroha:validator-seat-readiness:v1"],
     },
@@ -897,6 +1170,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:beacon-sortition:v1:parliament:policy_jury|",
             r"iroha:beacon-sortition:v1:parliament:review|",
             r"iroha:beacon-sortition:v1:parliament:rules|",
+            r"iroha:beacon-sortition:v1:sccp:pause-panel|",
             r"iroha:contract-address:v1",
             r"iroha:direct-execution:v1\0",
             r"iroha:lane-relay:committee-member:v1",
@@ -1074,9 +1348,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.private_dataspace.anchor.v1",
             r"iroha.private_dataspace.register.v1",
             r"iroha.private_settlement.abort_atomic_bundle.v1",
+            r"iroha.private_settlement.activate_padded_pool.v1",
             r"iroha.private_settlement.activate_pool.v1",
             r"iroha.private_settlement.finalize_atomic_bundle.v1",
             r"iroha.private_settlement.register_atomic_prepare.v1",
+            r"iroha.private_settlement.rotate_padded_pool_policy.v1",
             r"iroha.private_settlement.rotate_pool_policy.v1",
             r"iroha.streaming.snapshot.v1",
             r"iroha.sumeragi.amx.begin.v1",
@@ -1274,6 +1550,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"sorafs_pin_accounting_v1/expiry/",
             r"sorafs_pin_accounting_v1/global",
             r"sorafs_pin_accounting_v1/lineage/",
+            r"sorafs_pin_accounting_v1/recycle_cursor",
+            r"sorafs_pin_accounting_v1/replication/",
             r"sorafs_pin_accounting_v1/status/",
             r"user/sorafs_reserve_state_v1",
         ],
@@ -1318,6 +1596,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:ivm:queued-call-hash:v1|",
             r"iroha:jurisdiction:attestation:v1\x00",
             r"iroha:jurisdiction:sdn:commitment:v1\x00",
+            r"iroha:native-payment:full-return-id:v1\0",
+            r"iroha:native-payment:partial-return-id:v1\0",
             r"iroha:nft-market:v1:owner-reservation:exact-terms:atomic-payment:immutable-content:height-expiry:one-shot",
             r"iroha:nft:custody:v1",
             r"iroha:nft:exact-price-offer:v1\0",
@@ -1612,6 +1892,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:nexus:private-settlement:asset-binding:v1\0",
             r"iroha:nexus:private-settlement:audit-approval-acknowledgement-attestation:v1\0",
             r"iroha:nexus:private-settlement:audit-approval-acknowledgement:v1\0",
+            r"iroha:nexus:private-settlement:audit-approval-signature:v1\0",
             r"iroha:nexus:private-settlement:audit-approval:v1\0",
             r"iroha:nexus:private-settlement:audit-capsule:v1\0",
             r"iroha:nexus:private-settlement:audit-plaintext:v1\0",
@@ -1646,6 +1927,36 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:nexus:private-settlement:statement:v1\0",
             r"iroha:nexus:private-settlement:verified-leg:v1\0",
         ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Private-settlement account bridge identifier, commitment and evidence domains (specs/private_settlement.md): each hashes one record or message, namely a funding or redemption ticket's note binding, the signed batch authorization evidence of a funding lock, the native funding-lock identifier, the account plan digest, and the cohort group and per-route pool identifiers of a fixed account cohort. None is a digest over a table or cell, and none commits to State content",
+        literals: &[
+            r"iroha.private-settlement.account-batch.authorization.v1",
+            r"iroha.private-settlement.account-batch.plan.v1",
+            r"iroha.private-settlement.account-cohort.pool.v1",
+            r"iroha.private-settlement.account-cohort.v1",
+            r"iroha.private-settlement.account-lock.v1",
+            r"iroha.private-settlement.account-ticket.commit.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Private-settlement account bridge retirement values (specs/private_settlement.md): the shareable retirement nonce a wallet derives from its ticket opening, and the retired spending authority the verifier derives from that nonce. Both are derived identifiers outside the note spending-key domain; neither commits State content or grants signing authority",
+        literals: &[
+            r"iroha.private-settlement.account-ticket.retirement-nonce.v1",
+            r"iroha.private-settlement.account-ticket.retirement.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "In-process key of the sidecar store's provisional-admission verdict memory: one digest of a native verification's exact input (canonical proof intent, statement and proof bytes, genesis hash and authoritative height). It lives only in bounded process memory and is never persisted, signed, carried or committed; it is not a commitment over State and grants no admission by itself",
+        literals: &[r"iroha:private-settlement:provisional-proof-verification:v1"],
+    },
+    OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "The committee member's bounded sidecar cache keys a successful APX1 and APZ1 verification by member, network, height, intent, pool configuration and both evidence digests. This key stays in process memory and grants no State or publication authority",
+        literals: &[r"iroha:nexus:priced-private-settlement:verified-apx1-apz1:v1\0"],
     },
     OtherDomains {
         usage: Use::Record,
@@ -1693,16 +2004,19 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.sorafs.v1.provider_admission.initialize",
             r"iroha.sorafs.v1.publication.assert",
             r"iroha.soranet.privacy.collector-id.v1\0",
+            r"iroha.soranet.relay-bandwidth-proof.v1",
             r"iroha.soranet.vpn.account-hash.v1",
+            r"iroha.soranet.vpn.helper-handshake-dual-auth.v1",
             r"iroha.soranet.vpn.helper-network-policy.v1",
+            r"iroha.soranet.vpn.helper-ticket-hash.v1",
             r"iroha.soranet.vpn.helper-ticket.signature.v1",
+            r"iroha.soranet.vpn.session-open.v1",
             r"iroha.soranet.vpn.signed-session-receipt-hash.v1",
             r"iroha.soranet.vpn.tariff-meter.v1",
             r"iroha.soranet.vpn.usage-voucher-hash.v1",
             r"iroha.soranet.vpn.usage-voucher.v1",
             r"iroha.taikai.anchor-receipt.v1",
             r"iroha:soracloud:runtime-provenance:v1\x00",
-            r"iroha:sorafs:test-reserve-custody:v1",
             r"soracloud.inrou.placement-incarnation.v1",
             r"soracloud.service.config.snapshot.v1",
             r"soracloud.service.secret.snapshot.v1",
@@ -1795,6 +2109,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.events.data.ironwood.v1",
             r"iroha.events.data.v1",
             r"iroha.events.ivm_c10.v1",
+            r"iroha.game.stock_replay.v1",
+            r"iroha.game.stock_replay_migration.v1",
             r"iroha.game_partition.v1",
             r"iroha.governance.parliament.anonymous.v1",
             r"iroha.governance.parliament.anonymous.v1:RuntimeEnactmentReceiptV1:RuntimeEnactmentResultsV1:per-block-16:receipt-max-1024:admit-before-apply-v1",
@@ -1805,12 +2121,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.parameter.content_and_router_policy.v1",
             r"iroha.parameters.v1",
             r"iroha.permission.content_publish.v1",
+            r"iroha.private_settlement.padding.v1",
+            r"iroha.private_swap.v1",
             r"iroha.runtime.deferred_consent.v1",
             r"iroha.runtime.endorsed_change_set_proposal.v1",
             r"iroha.runtime.ivm_c10.v1",
             r"iroha.runtime.ivm_c10.v1:ExecutionOutputC10V1:TransactionResultC10V1:EventBoxC10V1:profile-bound-dispatch-v1",
             r"iroha.runtime.lifecycle.v1",
             r"iroha.sorafs.authority_governance.v1",
+            r"iroha.sorafs.placement.v1",
+            r"iroha.sorafs.reliability.v1",
             r"iroha.world.lthash16.v1",
             r"iroha:ironwood:qualification-evidence:v1\0",
             r"iroha:runtime:addition:v1\0",
@@ -1909,7 +2229,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.test-network.parliament-tle.dealers.v1\0",
             r"iroha.test-network.parliament-tle.event.v1\0",
             r"iroha.test-network.parliament-tle.session.v1\0",
-            r"iroha:contract-subject:hash-to-point:v1:",
             r"iroha:native-commitment:frame:v1\0",
             r"iroha:test-network:private-settlement:staged-lock-evidence:v1\0",
             r"iroha:test:cutover",

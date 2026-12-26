@@ -922,7 +922,7 @@ described under Protocol Behavior.
     "name": "iroha.accounts.transactions",
     "arguments": {
       "path": {
-        "account_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
+        "account_id": "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3"
       },
       "filter": "block_height >= 1200 and result_ok = true",
       "limit": 20

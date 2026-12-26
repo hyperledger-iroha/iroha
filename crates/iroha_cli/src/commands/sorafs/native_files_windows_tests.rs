@@ -17,8 +17,8 @@ use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os};
 
 use super::super::{
     HANDSHAKE_TOKEN_FILE_MAX_BYTES_V1, HandshakeTokenFingerprintArgs, HandshakeTokenIdArgs,
-    HandshakeTokenIssueArgs, MlDsaSuiteArg, URL_SAFE_NO_PAD, load_guard_cache_key_file,
-    persist_guard_set, tests::TestContext,
+    HandshakeTokenIssueArgs, URL_SAFE_NO_PAD, load_guard_cache_key_file, persist_guard_set,
+    tests::TestContext,
 };
 use super::*;
 
@@ -458,7 +458,6 @@ fn native_handshake_real_issue_verify_and_id_keep_bearer_off_summary() {
     let output = root.join("token");
     let mut context = TestContext::new();
     let mut args = HandshakeTokenIssueArgs {
-        suite: MlDsaSuiteArg::MlDsa44,
         issuer_secret_key: secret,
         issuer_public_key: Some(public.clone()),
         issuer_public_hex: None,

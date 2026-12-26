@@ -46,7 +46,7 @@ impl<'a> From<&'a FastpqExecutionBalanceV1> for QuantityBalanceInput<'a> {
 }
 
 /// Views of the values computed by the original transfer preparation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct QuantityTransferInput<'a> {
     pub(super) source: QuantityBalanceInput<'a>,
     pub(super) destination: QuantityBalanceInput<'a>,
@@ -58,7 +58,7 @@ pub(super) struct QuantityTransferInput<'a> {
 }
 
 /// Views of the values that the original supply preparation will actually apply.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct QuantitySupplyInput<'a> {
     pub(super) balance: QuantityBalanceInput<'a>,
     pub(super) amount: &'a Quantity,
@@ -69,7 +69,7 @@ pub(super) struct QuantitySupplyInput<'a> {
 }
 
 /// Allocation-free inputs; only the existing owned canonical DTO is serialized.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum QuantityKindInput<'a> {
     Transfer(QuantityTransferInput<'a>),
     Mint(QuantitySupplyInput<'a>),
@@ -324,6 +324,20 @@ impl QuantityTape {
     }
 }
 
+/// The pinned num-bigint BigDigits::clone copies a zero or single native
+/// digit inline, even when the source was prepared with a heap-backed Vec.
+/// Its entire destination is already paid for in the effect or write array.
+/// Wider clones must use the fallible exact-allocation path. Use the same
+/// predicate in the reservation pass and again before materialization.
+pub(super) fn quantity_clone_is_inline(value: &Quantity) -> bool {
+    let digit_bits = if cfg!(target_pointer_width = "64") {
+        64
+    } else {
+        32
+    };
+    value.mantissa().bit_len() <= digit_bits
+}
+
 fn visit_layouts(
     kind: QuantityKindInput<'_>,
     mut visit: impl FnMut(Layout) -> Result<(), QuantityCaptureIssue>,
@@ -370,6 +384,9 @@ fn visit_layouts(
         }
     };
     for quantity in quantities {
+        if quantity_clone_is_inline(quantity) {
+            continue;
+        }
         visit(
             quantity
                 .admission_clone_layout()
@@ -425,6 +442,9 @@ fn clone_quantity(
     reservation: &mut AllocationReservation,
     ledger: &mut ChargedBuffer<AllocationCharge>,
 ) -> Result<Quantity, QuantityCaptureIssue> {
+    if quantity_clone_is_inline(value) {
+        return Ok(value.clone());
+    }
     retain(
         value
             .admission_clone_layout()
@@ -477,26 +497,37 @@ fn clone_kind(
     })
 }
 
+/// One immutable observation of both rollback levels, used only for preparation.
+/// Neither the original rows nor the required lengths are trusted after the callback.
+pub(super) struct QuantityInsert<'a, V> {
+    pub(super) baseline: Option<&'a V>,
+    pub(super) current: Option<&'a V>,
+    pub(super) pending_capacity: Option<usize>,
+    pub(super) parent_capacity: Option<usize>,
+}
+
 /// Keyed archive with exact admitted backing; absent maps allocate nothing.
 ///
-/// Rows hold one sorted run followed by a short sorted tail of newer keys.
-/// Lookups search both. A tail longer than [`tail_limit`] merges into the run
-/// without allocating, so a block of singleton publications moves O(n·√n)
-/// rows instead of shifting the whole suffix for every key. Freezing restores
-/// a single sorted run: frozen rows are always key-ordered.
+/// A large block can reserve a bounded position index before execution and
+/// append new rows in execution order. Without it, mutable rows form three
+/// sorted runs. Freezing restores one key-ordered run on the original backing.
+/// No lookup, publication or merge acquires additional credits.
 pub(super) struct QuantityArchiveMap<V> {
     rows: Option<ChargedBuffer<(Hash, V)>>,
-    /// Length of the leading sorted run; `rows[sorted..]` is the sorted tail.
-    sorted: usize,
+    positions: Option<ChargedBuffer<u32>>,
+    /// The sorted runs end at `prefix_end`, `middle_end` and `rows.len()`.
+    prefix_end: usize,
+    middle_end: usize,
     frozen: Option<ChargedShared<FrozenQuantityArchive<V>>>,
 }
 
-/// Longest unmerged tail for `len` rows. A tail insertion shifts half the tail
-/// on average and a merge moves each run row once per tail length of
-/// insertions, so the row moves per insertion are smallest near `√(2·len)`.
+/// Inserting shifts O(t) rows in a tail of length t. A middle run of length
+/// t² costs O(t²) moves every t inserts, and the prefix costs O(n) moves
+/// every t² inserts with spare backing. Balance t and n/t² by rounding the
+/// cube root up to the next larger power of two. The minimum is 16 rows.
 fn tail_limit(len: usize) -> usize {
     const MIN_TAIL: usize = 16;
-    len.saturating_mul(2).isqrt().max(MIN_TAIL)
+    (2_usize << (len.max(1).ilog2() / 3)).max(MIN_TAIL)
 }
 
 /// The same original immutable map backing after its completed source finalizer.
@@ -523,7 +554,9 @@ impl<V> Default for QuantityArchiveMap<V> {
     fn default() -> Self {
         Self {
             rows: None,
-            sorted: 0,
+            positions: None,
+            prefix_end: 0,
+            middle_end: 0,
             frozen: None,
         }
     }
@@ -536,6 +569,73 @@ impl<V> std::fmt::Debug for QuantityArchiveMap<V> {
     }
 }
 impl<V> QuantityArchiveMap<V> {
+    /// Index positions only. Every key and payload stays in the original
+    /// admitted storage. The index survives growth because growth preserves
+    /// physical order. Never allocate scratch during a child publication.
+    pub(super) fn plan_appends(&mut self, count: usize, scratch: &AllocationBudget) {
+        if count < 128 || self.is_frozen() || !self.is_empty() || self.positions.is_some() {
+            return;
+        }
+        let slots = (count.min(32_768) * 2).next_power_of_two();
+        if let Ok(mut positions) = ChargedBuffer::new(slots, scratch) {
+            for _ in 0..slots {
+                positions.push_reserved(0);
+            }
+            self.positions = Some(positions);
+        }
+    }
+
+    /// A bounded probe is exact even for hostile collisions. Indexing is
+    /// abandoned *before* inserting a key that would exceed the same bound.
+    /// Zero denotes vacant, and a stored position is one-based. There are
+    /// no removals or tombstones while the index is live.
+    fn probe(&self, slots: &[u32], hash: &Hash) -> Result<usize, Option<usize>> {
+        let bytes: &[u8] = hash.as_ref();
+        let start = u32::from_le_bytes(bytes[..4].try_into().expect("hash prefix")) as usize;
+        let rows = self.rows();
+        for offset in 0..48 {
+            let slot = start.wrapping_add(offset) & (slots.len() - 1);
+            let pos = slots[slot] as usize;
+            if pos == 0 {
+                return Err(Some(slot));
+            }
+            if rows[pos - 1].0 == *hash {
+                return Ok(pos - 1);
+            }
+        }
+        Err(None)
+    }
+
+    fn finish_appends(&mut self) {
+        if let Some(mut positions) = self.positions.take()
+            && let Some(rows) = &mut self.rows
+        {
+            // Reuse the admitted index for the permutation. Sort small source
+            // positions instead of repeatedly moving complete tapes and journals.
+            // A cycle closes when its final row is already in place.
+            let rows = rows.as_mut_slice();
+            let order = &mut positions.as_mut_slice()[..rows.len()];
+            for (index, slot) in order.iter_mut().enumerate() {
+                *slot = u32::try_from(index).expect("bounded position");
+            }
+            order.sort_unstable_by_key(|&source| rows[source as usize].0);
+            for start in 0..order.len() {
+                let mut destination = start;
+                loop {
+                    let source = order[destination] as usize;
+                    order[destination] = u32::try_from(destination).expect("bounded position");
+                    if source == start {
+                        break;
+                    }
+                    rows.swap(destination, source);
+                    destination = source;
+                }
+            }
+            self.prefix_end = rows.len();
+            self.middle_end = self.prefix_end;
+        }
+    }
+
     pub(super) fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         self.frozen.as_ref().map_or_else(
             || {
@@ -591,26 +691,35 @@ impl<V> QuantityArchiveMap<V> {
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Rows in the leading sorted run; a frozen archive is one complete run.
-    fn sorted_len(&self) -> usize {
-        if self.is_frozen() {
-            self.rows().len()
-        } else {
-            self.sorted
+    /// Find an existing row in any run, or its insertion point in the tail.
+    fn position(&self, hash: &Hash) -> Result<usize, usize> {
+        let rows = self.rows();
+        if let Ok(index) = rows[..self.prefix_end].binary_search_by_key(hash, |(key, _)| *key) {
+            return Ok(index);
         }
-    }
-    fn position(&self, hash: &Hash) -> Option<usize> {
-        let (run, tail) = self.rows().split_at(self.sorted_len());
-        match run.binary_search_by_key(hash, |(key, _)| *key) {
-            Ok(index) => Some(index),
-            Err(_) => tail
-                .binary_search_by_key(hash, |(key, _)| *key)
-                .ok()
-                .map(|index| run.len() + index),
+        if let Ok(index) =
+            rows[self.prefix_end..self.middle_end].binary_search_by_key(hash, |(key, _)| *key)
+        {
+            return Ok(self.prefix_end + index);
         }
+        rows[self.middle_end..]
+            .binary_search_by_key(hash, |(key, _)| *key)
+            .map(|index| self.middle_end + index)
+            .map_err(|index| self.middle_end + index)
     }
     pub(super) fn get(&self, hash: &Hash) -> Option<&V> {
-        self.position(hash).map(|index| &self.rows()[index].1)
+        // Rollback-local journals usually contain just the current entry. Avoid
+        // consulting any sorted-run boundaries or the append index in this case.
+        match self.rows() {
+            [] => return None,
+            [(key, value)] => return (key == hash).then_some(value),
+            _ => {}
+        }
+        let pos = match &self.positions {
+            Some(slots) => self.probe(slots.as_slice(), hash).ok(),
+            None => self.position(hash).ok(),
+        };
+        pos.map(|index| &self.rows()[index].1)
     }
     pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = (&Hash, &V)> {
         self.rows().iter().map(|(key, value)| (key, value))
@@ -641,6 +750,32 @@ impl<V> QuantityArchiveMap<V> {
             return Ok(Some(backing));
         }
         ChargedBuffer::new(required, budget).map(Some)
+    }
+
+    /// Size both levels for this replacement using the same lookups as validation.
+    /// A transfer followed by its fee updates the sole pending row. The parent
+    /// then grows exactly when this key had no baseline. Other pending entries
+    /// still have to be reconciled individually against the parent.
+    pub(super) fn prepare_insert<'a>(
+        &'a self,
+        pending: &'a Self,
+        hash: &Hash,
+    ) -> QuantityInsert<'a, V> {
+        let baseline = self.get(hash);
+        let current = pending.get(hash);
+        let pending_capacity = pending.len().checked_add(usize::from(current.is_none()));
+        let parent_capacity = if pending.len() == usize::from(current.is_some()) {
+            self.len().checked_add(usize::from(baseline.is_none()))
+        } else {
+            self.merged_len(pending)
+                .and_then(|n| n.checked_add(usize::from(baseline.is_none() && current.is_none())))
+        };
+        QuantityInsert {
+            baseline,
+            current,
+            pending_capacity,
+            parent_capacity,
+        }
     }
 
     /// Exact count after replacing overlapping keys and admitting every new key.
@@ -675,7 +810,7 @@ impl<V> QuantityArchiveMap<V> {
     pub(super) fn grow(&mut self, mut successor: ChargedBuffer<(Hash, V)>) {
         assert!(!self.is_frozen(), "completed quantity source cannot grow");
         assert!(successor.as_slice().is_empty() && successor.capacity() >= self.len());
-        // Rows move in order, so the run and tail boundaries are unchanged.
+        // Rows move in order, so the run boundaries are unchanged.
         if let Some(previous) = &mut self.rows {
             for row in previous.drain_all() {
                 successor.push_reserved(row);
@@ -683,22 +818,15 @@ impl<V> QuantityArchiveMap<V> {
         }
         self.rows = Some(successor);
     }
-    /// Merge the sorted tail into the leading run without allocating.
+    /// Finish both levels before moving the backing into its immutable shell.
     fn merge_tail(&mut self) {
-        let Some(rows) = self.rows.as_mut() else {
-            self.sorted = 0;
-            return;
-        };
-        let len = rows.as_slice().len();
-        let run = self.sorted;
-        if run != 0 && run != len {
-            if rows.spare_capacity_mut().len() >= len - run {
-                merge_through_spare(rows, run);
-            } else {
-                merge_by_rotation(rows.as_mut_slice(), run);
-            }
+        self.finish_appends();
+        if let Some(rows) = self.rows.as_mut() {
+            merge_runs(rows, self.prefix_end, self.middle_end);
+            merge_runs(rows, 0, self.prefix_end);
+            self.prefix_end = rows.as_slice().len();
+            self.middle_end = self.prefix_end;
         }
-        self.sorted = len;
     }
     /// Replace/insert inside the capacity already reserved before callback execution.
     pub(super) fn insert_reserved(&mut self, hash: Hash, value: V) {
@@ -706,29 +834,54 @@ impl<V> QuantityArchiveMap<V> {
             !self.is_frozen(),
             "completed quantity source cannot replace a tape"
         );
-        let sorted = self.sorted;
+        if let Some(slots) = &self.positions {
+            match self.probe(slots.as_slice(), &hash) {
+                Ok(pos) => {
+                    self.rows.as_mut().expect("indexed row").as_mut_slice()[pos].1 = value;
+                    return;
+                }
+                Err(Some(slot)) if self.len() < slots.capacity() / 2 => {
+                    let rows = self
+                        .rows
+                        .as_mut()
+                        .expect("original reserved archive backing");
+                    rows.push_reserved((hash, value));
+                    // The table has at most 65,536 slots and stays at most half full.
+                    self.positions
+                        .as_mut()
+                        .expect("index in use")
+                        .as_mut_slice()[slot] =
+                        u32::try_from(rows.as_slice().len()).expect("bounded position");
+                    return;
+                }
+                Err(_) => self.finish_appends(),
+            }
+        }
+        let position = self.position(&hash);
         let rows = self
             .rows
             .as_mut()
             .expect("original reserved archive backing");
-        if let Ok(index) = rows.as_slice()[..sorted].binary_search_by_key(&hash, |(key, _)| *key) {
-            rows.as_mut_slice()[index].1 = value;
-            return;
-        }
-        match rows.as_slice()[sorted..].binary_search_by_key(&hash, |(key, _)| *key) {
-            Ok(index) => rows.as_mut_slice()[sorted + index].1 = value,
+        match position {
+            Ok(index) => rows.as_mut_slice()[index].1 = value,
             Err(index) => {
-                rows.insert_reserved(sorted + index, (hash, value));
+                rows.insert_reserved(index, (hash, value));
                 let len = rows.as_slice().len();
-                if len - sorted > tail_limit(len) {
-                    self.merge_tail();
+                let limit = tail_limit(len);
+                if len - self.middle_end > limit {
+                    merge_runs(rows, self.prefix_end, self.middle_end);
+                    self.middle_end = len;
+                    if len - self.prefix_end >= limit * limit {
+                        merge_runs(rows, 0, self.prefix_end);
+                        self.prefix_end = len;
+                    }
                 }
             }
         }
     }
 
     /// Transfer complete pending replacements after World application with no allocation.
-    /// Each pending row replaces its key or joins the sorted tail; child keys are unique.
+    /// Each pending row replaces its key or joins the parent; child keys are unique.
     pub(super) fn apply_pending(
         &mut self,
         mut pending: Self,
@@ -756,22 +909,35 @@ impl<V> std::ops::Index<&Hash> for QuantityArchiveMap<V> {
     }
 }
 
-/// Merge the sorted `rows[run..]` into the sorted `rows[..run]` through spare capacity.
-///
-/// The tail is parked in the first spare slots and merged backwards, so each run
-/// row moves at most once and each tail row twice. Keys are distinct.
-fn merge_through_spare<V>(rows: &mut ChargedBuffer<(Hash, V)>, run: usize) {
-    let len = rows.as_slice().len();
-    let tail = len - run;
+/// Merge adjacent sorted runs `[start..split]` and `[split..]` in place.
+/// The prefix before `start` is never part of either run or its scratch.
+fn merge_runs<V>(rows: &mut ChargedBuffer<(Hash, V)>, start: usize, split: usize) {
+    let run = split - start;
+    let tail = rows.as_slice().len() - split;
+    if run == 0 || tail == 0 {
+        return;
+    }
     let spare = rows.spare_capacity_mut();
-    assert!(spare.len() >= tail, "parked tail fits in spare capacity");
+    if spare.len() < tail {
+        let suffix = &mut rows.as_mut_slice()[start..];
+        // Rotating a short tail is linear when tail² <= run. A complete
+        // middle run can be much larger. Bound its work with an allocation-free
+        // sort of these distinct keys even under an exact-capacity admission.
+        if tail > 32 && tail > run / tail {
+            suffix.sort_unstable_by_key(|row| row.0);
+        } else {
+            merge_by_rotation(suffix, run);
+        }
+        return;
+    }
+    let len = run + tail;
     let parked = spare.as_mut_ptr().cast::<(Hash, V)>();
-    let base = rows.as_mut_slice().as_mut_ptr();
-    // SAFETY: `base` covers the `len` initialized rows and `parked` the first
+    let base = rows.as_mut_slice()[start..].as_mut_ptr();
+    // SAFETY: `base` covers the `len` initialized suffix rows and `parked` the first
     // `tail` spare slots of the same allocation; the two ranges are disjoint and
-    // obtained in that order, so neither borrow invalidates the other. The tail
-    // is bit-copied into the spare slots, after which its original slots are
-    // logically vacant. The loop keeps `write == left + right`: unread run rows
+    // never accessed through overlapping borrows. The tail is bit-copied into
+    // the spare slots, leaving its original slots logically vacant.
+    // The loop keeps `write == left + right`: unread run rows
     // are `base[..left]`, unread parked rows `parked[..right]`, and every slot
     // in `base[write..len]` holds exactly one moved row. Each step fills slot
     // `write - 1` from a run row strictly below it or from a parked row, so no
@@ -820,6 +986,69 @@ fn merge_by_rotation<V>(rows: &mut [(Hash, V)], run: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_appends_preserve_growth_replacements_freeze_and_scratch_refusal() {
+        let count = 20_000;
+        let pool = AllocationBudget::new(4 << 20);
+        for bytes in [0, 1 << 20] {
+            let scratch = AllocationBudget::new(bytes);
+            let mut map = QuantityArchiveMap::default();
+            map.plan_appends(count, &scratch);
+            assert_eq!(map.positions.is_some(), bytes != 0);
+            let mut expected = std::collections::BTreeMap::new();
+            for i in 0..count {
+                let hash = Hash::new(i.to_le_bytes());
+                let next = map.prepare_growth(None, i + 1, &pool).unwrap();
+                if let Some(backing) = next {
+                    map.grow(backing);
+                }
+                assert_eq!(map.get(&hash), None);
+                map.insert_reserved(hash, i);
+                assert_eq!(map.get(&hash), Some(&i));
+                map.insert_reserved(hash, i + 1);
+                expected.insert(hash, i + 1);
+            }
+            assert_eq!(map.positions.is_some(), bytes != 0);
+            let original = map.rows().as_ptr();
+            let mut shell = pool
+                .try_reserve(ChargedShared::<FrozenQuantityArchive<usize>>::allocation_layout())
+                .unwrap();
+            let frozen = map
+                .freeze(ChargedShared::reserve_from(&mut shell).unwrap())
+                .unwrap();
+            assert_eq!(frozen.rows().as_ptr(), original);
+            assert!(frozen.rows().iter().copied().eq(expected.into_iter()));
+            assert_eq!(scratch.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn bounded_collisions_and_extra_rows_convert_back_before_the_next_insert() {
+        let budget = AllocationBudget::new(1 << 20);
+        for collided in [true, false] {
+            let mut map = QuantityArchiveMap::default();
+            map.plan_appends(128, &budget);
+            map.grow(QuantityArchiveMap::reserve(256, &budget).unwrap());
+            let mut keys = Vec::new();
+            for i in 0_u32..200 {
+                let mut bytes = [0xff; 32];
+                if !collided {
+                    bytes[..4].copy_from_slice(&i.to_le_bytes());
+                }
+                bytes[4..8].copy_from_slice(&i.to_le_bytes());
+                let hash = Hash::prehashed(bytes);
+                keys.push(hash);
+                assert_eq!(map.get(&hash), None);
+                map.insert_reserved(hash, i);
+                assert_eq!(map.positions.is_some(), i < if collided { 48 } else { 128 });
+                for (j, h) in keys.iter().enumerate() {
+                    assert_eq!(map.get(h).copied().map(|n| n as usize), Some(j));
+                }
+            }
+            assert_sorted_runs(&map);
+        }
+    }
 
     #[test]
     fn completed_map_moves_original_backing_into_exact_prepaid_shared_shell() {
@@ -948,6 +1177,50 @@ mod tests {
     }
 
     #[test]
+    fn prepared_insert_matches_union_for_every_rollback_overlap() {
+        use std::collections::BTreeMap;
+        let budget = AllocationBudget::new(1 << 20);
+        for indexed in [false, true] {
+            for mask in 0_u32..64 {
+                let mut parent = QuantityArchiveMap::default();
+                let mut pending = QuantityArchiveMap::default();
+                if indexed {
+                    parent.plan_appends(512, &budget);
+                    assert!(parent.positions.is_some());
+                }
+                let mut committed = BTreeMap::new();
+                let mut local = BTreeMap::new();
+                for (map, reference, shift) in [
+                    (&mut parent, &mut committed, 0),
+                    (&mut pending, &mut local, 3),
+                ] {
+                    map.grow(QuantityArchiveMap::reserve(3, &budget).unwrap());
+                    for i in 0..3_u8 {
+                        if mask & (1 << (shift + i)) != 0 {
+                            let hash = Hash::new([i]);
+                            map.insert_reserved(hash, shift + i);
+                            reference.insert(hash, shift + i);
+                        }
+                    }
+                }
+                for i in 0..4_u8 {
+                    let hash = Hash::new([i]);
+                    let prepared = parent.prepare_insert(&pending, &hash);
+                    assert_eq!(prepared.baseline, committed.get(&hash));
+                    assert_eq!(prepared.current, local.get(&hash));
+                    let mut child = local.clone();
+                    child.insert(hash, 9);
+                    assert_eq!(prepared.pending_capacity, Some(child.len()));
+                    let mut published = committed.clone();
+                    published.extend(child);
+                    assert_eq!(prepared.parent_capacity, Some(published.len()));
+                }
+            }
+        }
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn singleton_children_reuse_geometric_backing_and_publish_sorted_unique_rows() {
         let budget = AllocationBudget::new(1 << 20);
         let mut map = QuantityArchiveMap::<u64>::default();
@@ -971,7 +1244,7 @@ mod tests {
         }
         assert_eq!(replacements, 12);
         assert_eq!(map.len(), 2048);
-        assert_sorted_run_and_tail(&map);
+        assert_sorted_runs(&map);
         let mut overlap = QuantityArchiveMap::default();
         overlap.grow(QuantityArchiveMap::reserve(3, &budget).unwrap());
         for i in [1u32, 2047, 2048] {
@@ -982,7 +1255,7 @@ mod tests {
         let successor = map.prepare_growth(None, required, &budget).unwrap();
         map.apply_pending(overlap, successor);
         assert_eq!(map.len(), 2049);
-        assert_sorted_run_and_tail(&map);
+        assert_sorted_runs(&map);
         for i in [1u32, 2047, 2048] {
             assert_eq!(map.get(&Hash::new(i.to_le_bytes())), Some(&99));
         }
@@ -1004,24 +1277,29 @@ mod tests {
         assert_eq!(budget.reserved_bytes(), 0);
     }
 
-    fn assert_sorted_run_and_tail<V>(map: &QuantityArchiveMap<V>) {
-        let (run, tail) = map.rows().split_at(map.sorted_len());
-        assert!(run.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    fn assert_sorted_runs<V>(map: &QuantityArchiveMap<V>) {
+        let (prefix, rest) = map.rows().split_at(map.prefix_end);
+        let (middle, tail) = rest.split_at(map.middle_end - map.prefix_end);
+        let limit = tail_limit(map.len());
+        assert!(prefix.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(middle.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert!(tail.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        assert!(tail.len() <= tail_limit(map.len()));
-        assert!(tail.iter().all(|(key, _)| {
-            run.binary_search_by_key(key, |(run_key, _)| *run_key)
-                .is_err()
-        }));
+        assert!(middle.len() < limit * limit);
+        assert!(tail.len() <= limit);
+        // Searching earlier runs first detects any duplicate across runs.
+        for (index, (key, _)) in rest.iter().enumerate() {
+            assert_eq!(map.position(key), Ok(prefix.len() + index));
+        }
     }
 
     #[test]
-    fn tail_limit_grows_with_the_square_root_above_the_minimum() {
+    fn tail_limit_follows_the_cube_root_with_a_small_minimum() {
         assert_eq!(tail_limit(0), 16);
-        assert_eq!(tail_limit(128), 16);
-        assert_eq!(tail_limit(1024), 45);
-        assert_eq!(tail_limit(2048), 64);
-        assert_eq!(tail_limit(usize::MAX), usize::MAX.isqrt());
+        assert_eq!(tail_limit(4095), 16);
+        assert_eq!(tail_limit(4096), 32);
+        assert_eq!(tail_limit(20_000), 32);
+        assert_eq!(tail_limit(32_768), 64);
+        assert!(tail_limit(usize::MAX).checked_pow(2).is_some());
     }
 
     #[test]
@@ -1037,12 +1315,12 @@ mod tests {
             map.insert_reserved(keys[index], index as u64);
         }
         map.merge_tail();
-        assert_eq!(map.sorted_len(), 3);
+        assert_eq!(map.prefix_end, 3);
         for index in [6_usize, 0, 4, 2] {
             map.insert_reserved(keys[index], index as u64);
         }
-        assert_eq!(map.sorted_len(), 3);
-        assert_sorted_run_and_tail(&map);
+        assert_eq!(map.prefix_end, 3);
+        assert_sorted_runs(&map);
         // Replacing a key in the run or in the tail keeps one row per key.
         map.insert_reserved(keys[3], 30);
         map.insert_reserved(keys[4], 40);
@@ -1054,7 +1332,7 @@ mod tests {
         map.merge_tail();
         assert_eq!(map.rows().as_ptr(), backing);
         assert_eq!(budget.reserved_bytes(), reserved);
-        assert_eq!(map.sorted_len(), 7);
+        assert_eq!(map.prefix_end, 7);
         let expected = keys
             .iter()
             .enumerate()
@@ -1070,14 +1348,14 @@ mod tests {
         assert_eq!(map.rows(), expected.as_slice());
         let late = Hash::new([200]);
         map.insert_reserved(late, 200);
-        assert_eq!(map.sorted_len(), 7);
+        assert_eq!(map.prefix_end, 7);
         let mut reservation = budget.try_reserve(shell_layout).unwrap();
         let owner = map
             .freeze(ChargedShared::reserve_from(&mut reservation).unwrap())
             .unwrap();
         assert_eq!(owner.rows().len(), 8);
         assert!(owner.rows().windows(2).all(|pair| pair[0].0 < pair[1].0));
-        assert_eq!(map.sorted_len(), 8);
+        assert_eq!(map.prefix_end, 8);
         assert_eq!(map.get(&late), Some(&200));
         assert_eq!(map.get(&keys[0]), Some(&0));
     }
@@ -1104,7 +1382,7 @@ mod tests {
             for (value, key) in keys.iter().enumerate().skip(24) {
                 map.insert_reserved(*key, value as u64);
             }
-            assert_eq!(map.sorted_len(), 24);
+            assert_eq!(map.prefix_end, 24);
             map
         };
         // Exact capacity has no spare slot; ample capacity parks the tail.
@@ -1126,8 +1404,8 @@ mod tests {
         // Growth moves rows in order and keeps the tail boundary.
         let mut grown = build(40);
         grown.grow(QuantityArchiveMap::reserve(80, &budget).unwrap());
-        assert_eq!(grown.sorted_len(), 24);
-        assert_sorted_run_and_tail(&grown);
+        assert_eq!(grown.prefix_end, 24);
+        assert_sorted_runs(&grown);
         grown.merge_tail();
         assert_eq!(grown.rows(), ample.rows());
         // Every row is dropped exactly once after either merge path.
@@ -1161,7 +1439,50 @@ mod tests {
     }
 
     #[test]
-    fn two_run_archive_matches_an_ordered_reference_under_mixed_publications() {
+    fn twenty_thousand_entries_freeze_identically_with_exact_and_spare_backing() {
+        const COUNT: usize = 20_000;
+        let keys = (0..COUNT)
+            .map(|i| Hash::new(i.to_le_bytes()))
+            .collect::<Vec<_>>();
+        let shell = ChargedShared::<FrozenQuantityArchive<usize>>::allocation_layout();
+        for capacity in [COUNT, COUNT.next_power_of_two()] {
+            let bytes = Layout::array::<(Hash, usize)>(capacity).unwrap().size();
+            let budget = AllocationBudget::new(bytes + shell.size());
+            let mut map = QuantityArchiveMap::default();
+            map.grow(QuantityArchiveMap::reserve(capacity, &budget).unwrap());
+            let backing = map.rows().as_ptr();
+            let mut expected = Vec::with_capacity(COUNT);
+            for (i, key) in keys.iter().copied().enumerate() {
+                map.insert_reserved(key, i);
+                expected.push((key, i));
+            }
+            assert_sorted_runs(&map);
+            assert!(
+                0 < map.prefix_end && map.prefix_end < map.middle_end && map.middle_end < COUNT
+            );
+            // Replace one existing row in each run even with no remaining slots.
+            for index in [0, map.prefix_end, map.middle_end] {
+                let (key, i) = map.rows()[index];
+                map.insert_reserved(key, COUNT + i);
+                expected[i].1 += COUNT;
+            }
+            assert_eq!(map.len(), COUNT);
+            assert_eq!(budget.reserved_bytes(), bytes);
+            let mut reservation = budget.try_reserve(shell).unwrap();
+            let owner = map
+                .freeze(ChargedShared::reserve_from(&mut reservation).unwrap())
+                .unwrap();
+            expected.sort_unstable_by_key(|row| row.0);
+            assert_eq!(owner.rows(), expected);
+            assert_eq!(owner.rows().as_ptr(), backing);
+            assert_eq!(budget.reserved_bytes(), bytes + shell.size());
+            drop((map, owner, reservation));
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn three_run_archive_matches_an_ordered_reference_under_mixed_publications() {
         use std::collections::BTreeMap;
         let budget = AllocationBudget::new(1 << 22);
         let shell_layout = ChargedShared::<FrozenQuantityArchive<u64>>::allocation_layout();
@@ -1206,7 +1527,7 @@ mod tests {
             );
             reference.extend(published);
             assert_eq!(map.len(), reference.len());
-            assert_sorted_run_and_tail(&map);
+            assert_sorted_runs(&map);
             if step % 97 == 0 {
                 for (key, value) in &reference {
                     assert_eq!(map.get(key), Some(value));
@@ -1222,6 +1543,51 @@ mod tests {
         assert_eq!(owner.rows(), expected.as_slice());
         for (key, value) in &expected {
             assert_eq!(map.get(key), Some(value));
+        }
+    }
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    #[test]
+    fn inline_and_nested_copies_preserve_canonical_values_and_exact_charges() {
+        let bits = if cfg!(target_pointer_width = "64") {
+            64
+        } else {
+            32
+        };
+        for (value, inline) in [
+            (Quantity::zero(), true),
+            (Quantity::one(), true),
+            (Quantity::from((1_u128 << bits) - 1), true),
+            (Quantity::from(1_u128 << bits), false),
+            (Quantity::from(u128::MAX), false),
+        ] {
+            // Exercise heap-backed inputs as well as native constructors.
+            for original in [&value, &value.try_clone_for_admission().unwrap()] {
+                assert_eq!(quantity_clone_is_inline(original), inline);
+                let count = usize::from(!inline);
+                let demand = count
+                    * (size_of::<AllocationCharge>()
+                        + original.admission_clone_layout().unwrap().size());
+                let budget = AllocationBudget::new(demand);
+                {
+                    let mut reservation = budget.try_reserve_bytes(demand).unwrap();
+                    let mut ledger =
+                        ChargedBuffer::from_reservation(count, &mut reservation).unwrap();
+                    let copied = clone_quantity(original, &mut reservation, &mut ledger).unwrap();
+                    assert_eq!(reservation.remaining_bytes(), 0);
+                    assert_eq!(ledger.as_slice().len(), count);
+                    assert_eq!(budget.reserved_bytes(), demand);
+                    assert_eq!(
+                        norito::encode_canonical(&copied).unwrap(),
+                        norito::encode_canonical(original).unwrap()
+                    );
+                }
+                assert_eq!(budget.reserved_bytes(), 0);
+            }
         }
     }
 }

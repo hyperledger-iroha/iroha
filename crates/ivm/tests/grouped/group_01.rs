@@ -12,6 +12,8 @@ mod abi_policy;
 mod abi_syscall_list_golden;
 #[path = "../abi_syscall_sorted.rs"]
 mod abi_syscall_sorted;
+#[path = "../../../iroha_data_model/tests/fixtures/abi_v1_hash.rs"]
+mod abi_v1_fixture;
 #[path = "../acceleration_simd.rs"]
 mod acceleration_simd;
 #[path = "../api.rs"]
@@ -24,10 +26,6 @@ mod arithmetic_checked_boundaries;
 mod axt_descriptor_builder;
 #[path = "../axt_host_flow.rs"]
 mod axt_host_flow;
-#[path = "../baseline_v1_differential.rs"]
-mod baseline_v1_differential;
-#[path = "../baseline_v1_fixtures.rs"]
-mod baseline_v1_fixtures;
 #[path = "../beep_test.rs"]
 mod beep_test;
 #[path = "../bit_ops.rs"]

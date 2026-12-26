@@ -30,6 +30,8 @@ use super::{
     AnonymousParliamentErrorV1 as Error, election::AnonymousSeatingV1, stage_for_body,
 };
 
+pub(crate) mod latency;
+
 /// Cost of a `DrawGeneration` item: the largest Parliament item.
 pub const DRAW_GENERATION_COST_V1: u32 = 32;
 /// Cost of a `CloseInvitations` item, which may seal and publish a credential list.

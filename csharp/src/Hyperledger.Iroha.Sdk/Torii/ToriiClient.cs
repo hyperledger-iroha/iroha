@@ -32,6 +32,12 @@ public sealed partial class ToriiClient : IDisposable
     private const int SseMaximumLineBytes = DefaultJsonResponseMaxBytes;
     private const int DefaultTextResponseMaxBytes = 1024 * 1024;
     private const int ErrorResponseMaxBytes = 64 * 1024;
+    private const string PipelineStatusPath = "/v1/pipeline/transactions/status";
+    private const string PipelineSubmissionPath = "/v1/pipeline/transactions";
+    private const string PinRegistrationPath = "/v1/sorafs/pin/register";
+    private const string PipelineStatusNotFoundCode = "pipeline_transaction_status_not_found";
+    private const int PipelineStatusNotFoundMaxBytes = 4096;
+    private const int PipelineStatusMaxBytes = 64 * 1024;
     private const int FeeSponsorProgramResponseMaxBytes = 64 * 1024;
     private const int FeeQuoteResponseMaxBytes = 64 * 1024;
     private const int SoraFsBufferedContentMaxBytes = 16 * 1024 * 1024;
@@ -1394,8 +1400,7 @@ public sealed partial class ToriiClient : IDisposable
                 "detached contract call");
             var publicKey = Convert.FromHexString(normalizedRequest.PublicKeyHex!);
             var signature = Convert.FromBase64String(normalizedRequest.SignatureBase64!);
-            if (!publicKey.AsSpan().SequenceEqual(
-                    PreparedEd25519PublicKeyFromAccountId(normalizedRequest.Authority, "detached contract call"))
+            if (!Ed25519KeyBuildsAccount(publicKey, normalizedRequest.Authority)
                 || signature.Length != Ed25519Signer.SignatureLength
                 || !Ed25519Signer.Verify(IrohaHash.Hash(payload), signature, publicKey))
             {
@@ -1411,9 +1416,14 @@ public sealed partial class ToriiClient : IDisposable
         return response;
     }
 
-    /// <summary>Quotes the exact unsigned transaction payload using account-signed Torii auth.</summary>
+    /// <summary>
+    /// Quotes the unsigned payload and its Ed25519 transaction witness. Supply the transaction
+    /// signer's public key in <paramref name="authorityPublicKey"/> even when a separate
+    /// off-chain key authenticates the HTTP request.
+    /// </summary>
     public async Task<ToriiFeeQuoteResponse> QuoteFeesAsync(
         UnsignedTransactionPayload payload,
+        byte[] authorityPublicKey,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(payload);
@@ -1427,7 +1437,7 @@ public sealed partial class ToriiClient : IDisposable
         }
 
         var response = await PostFeeQuoteAsync(
-            new ToriiFeeQuoteRequest { Payload = payload },
+            new ToriiFeeQuoteRequest(payload, authorityPublicKey),
             cancellationToken);
         ValidateFeeQuoteResponse(
             response,
@@ -1665,22 +1675,20 @@ public sealed partial class ToriiClient : IDisposable
                 transaction.VersionedNoritoBytes,
                 nameof(transaction)),
             "application/x-norito");
-        using var response = await SendAsync(
+        using var response = await SendExpectingStatusAsync(
             HttpMethod.Post,
-            "/v1/sorafs/pin/register",
+            PinRegistrationPath,
+            query: null,
             content: content,
+            expectedStatusCode: HttpStatusCode.Accepted,
+            allowedStatusCode: null,
             accept: "application/json",
             cancellationToken: cancellationToken);
-        if (response.StatusCode != HttpStatusCode.Accepted)
-        {
-            throw new HttpRequestException(
-                $"SoraFS pin registration must return HTTP 202, got {(int)response.StatusCode}.");
-        }
-
-        using var document = await ParseBoundedJsonContentRejectingDuplicatePropertiesAsync(
-            response.Content,
-            "SoraFS pin registration response",
-            cancellationToken);
+        var expectedHash = transaction.TransactionHashHex;
+        RequireAdmissionHeaders(response, expectedHash, requireIdentity: false);
+        const string context = "SoraFS pin registration response";
+        var body = await ReadTransactionJsonBodyAsync(response, 1_048_576, context, cancellationToken);
+        using var document = await ParseTransactionJsonAsync(body, context, cancellationToken);
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object)
         {
@@ -1694,15 +1702,20 @@ public sealed partial class ToriiClient : IDisposable
                 "SoraFS pin registration response must contain only status, tx_hash_hex, and manifest_digest_hex.");
         }
 
-        var status = root.GetProperty("status").GetString();
+        var status = RequireJsonStringProperty(root, "status", $"{context}.status");
         if (!string.Equals(status, "submitted", StringComparison.Ordinal))
         {
             throw new JsonException("SoraFS pin registration response status must be submitted.");
         }
+        var hash = RequireCanonicalLowercaseSoraFsPinDigest(root, "tx_hash_hex");
+        if (hash != expectedHash)
+        {
+            throw new JsonException($"{context} does not identify the signed transaction.");
+        }
         return new ToriiSoraFsPinRegisterResponse
         {
             Status = "submitted",
-            TxHashHex = RequireCanonicalLowercaseSoraFsPinDigest(root, "tx_hash_hex"),
+            TxHashHex = hash,
             ManifestDigestHex = RequireCanonicalLowercaseSoraFsPinDigest(
                 root,
                 "manifest_digest_hex"),
@@ -1713,9 +1726,8 @@ public sealed partial class ToriiClient : IDisposable
         JsonElement root,
         string field)
     {
-        var value = root.GetProperty(field).GetString();
-        if (value is null
-            || value.Length != 64
+        var value = RequireJsonStringProperty(root, field, $"SoraFS pin registration response.{field}");
+        if (value.Length != 64
             || value.Any(character =>
                 character is not (>= '0' and <= '9')
                 and not (>= 'a' and <= 'f')))
@@ -2050,21 +2062,40 @@ public sealed partial class ToriiClient : IDisposable
         ReadOnlyMemory<byte> versionedNoritoBytes,
         CancellationToken cancellationToken = default)
     {
-        var normalizedBytes = NormalizeVersionedSignedTransactionPayload(
-            versionedNoritoBytes,
-            nameof(versionedNoritoBytes));
+        // ReadOnlyMemory can still alias a caller-owned buffer during preflight.
+        var wire = versionedNoritoBytes.ToArray();
+        NormalizeVersionedSignedTransactionPayload(wire, nameof(versionedNoritoBytes));
         RequireCanonicalRequestCredentials("/v1/node/capabilities");
         EnsureOneShotTransportIsVerified();
+        var hash = SignedTransactionEnvelope.ComputeSignedTransactionHashHex(
+            wire.AsSpan(1), nameof(versionedNoritoBytes));
         await EnsureCanonicalTransactionContractAsync(cancellationToken);
-        using var content = CreateBinaryContent(normalizedBytes, "application/x-norito");
+        using var content = new ByteArrayContent(wire);
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/x-norito");
         using var response = await SendExpectingStatusAsync(
             HttpMethod.Post,
-            "/v1/pipeline/transactions",
+            PipelineSubmissionPath,
             query: null,
             content: content,
             expectedStatusCode: HttpStatusCode.Accepted,
             allowedStatusCode: null,
             cancellationToken: cancellationToken);
+        RequireAdmissionHeaders(response, hash, requireIdentity: true);
+    }
+
+    private static void RequireAdmissionHeaders(HttpResponseMessage response, string hash, bool requireIdentity)
+    {
+        // Torii sends both identities for signed pipeline transactions, including
+        // empty acknowledgments. Pin registrations carry their identity in JSON.
+        bool Matches(string name) => response.Headers.NonValidated.TryGetValues(name, out var values)
+            ? values.Count == 1 && values.Single() == hash
+            : !requireIdentity;
+
+        if (response.Headers.Contains(ToriiApiException.RejectCodeHeaderName)
+            || !Matches("x-iroha-entrypoint-hash") || !Matches("x-iroha-signed-transaction-hash"))
+        {
+            throw new HttpRequestException($"HTTP 202 does not confirm admission of signed transaction {hash}.");
+        }
     }
 
     private void EnsureOneShotTransportIsVerified()
@@ -2076,6 +2107,7 @@ public sealed partial class ToriiClient : IDisposable
         }
     }
 
+    /// <summary>Returns null only for a Torii absence matching this exact hash and scope.</summary>
     public async Task<PipelineTransactionStatus?> GetPipelineTransactionStatusAsync(
         string transactionHashHex,
         string scope = "global",
@@ -2091,7 +2123,7 @@ public sealed partial class ToriiClient : IDisposable
 
         using var response = await SendExpectingStatusAsync(
             HttpMethod.Get,
-            "/v1/pipeline/transactions/status",
+            PipelineStatusPath,
             query,
             content: null,
             HttpStatusCode.OK,
@@ -2099,25 +2131,94 @@ public sealed partial class ToriiClient : IDisposable
             cancellationToken,
             accept: "application/json");
 
-        if (response.StatusCode == HttpStatusCode.NotFound)
+        const string context = "pipeline transaction status response";
+        var missing = response.StatusCode == HttpStatusCode.NotFound;
+        var hasRejection = response.Headers.NonValidated.TryGetValues(
+            ToriiApiException.RejectCodeHeaderName, out var codes);
+        if (!missing && hasRejection)
         {
+            throw new JsonException($"{context} HTTP 200 contradicts the rejection header.");
+        }
+        var body = await ReadTransactionJsonBodyAsync(
+            response, missing ? PipelineStatusNotFoundMaxBytes : PipelineStatusMaxBytes,
+            context, cancellationToken);
+        if (hasRejection && (codes.Count != 1 || codes.Single() != PipelineStatusNotFoundCode))
+        {
+            throw CreateApiExceptionFromBody(response, body);
+        }
+
+        try
+        {
+            using var document = await ParseTransactionJsonAsync(body, context, cancellationToken);
+            if (!missing)
+            {
+                return ParsePipelineTransactionStatus(document.RootElement, normalizedHash, normalizedScope);
+            }
+            ValidatePipelineStatusAbsence(document.RootElement, normalizedHash, normalizedScope);
             return null;
         }
-
-        if (!string.Equals(
-                response.Content.Headers.ContentType?.MediaType,
-                "application/json",
-                StringComparison.OrdinalIgnoreCase))
+        catch (JsonException) when (missing)
         {
-            throw new JsonException(
-                "pipeline transaction status response must use the application/json media type.");
+            // Retain the actual HTTP error and Torii diagnostics for unrelated 404s.
+            throw CreateApiExceptionFromBody(response, body);
         }
+    }
 
-        using var document = await ParseBoundedJsonContentRejectingDuplicatePropertiesAsync(
-            response.Content,
-            $"pipeline transaction status response for `{response.RequestMessage?.RequestUri}`",
-            cancellationToken);
-        return ParsePipelineTransactionStatus(document.RootElement, normalizedHash, normalizedScope);
+    private static async Task<byte[]> ReadTransactionJsonBodyAsync(
+        HttpResponseMessage response, int maximumBytes, string context, CancellationToken cancellationToken)
+    {
+        var headers = response.Content.Headers.NonValidated;
+        var json = headers.TryGetValues("Content-Type", out var mediaTypes)
+            && mediaTypes.Count == 1
+            && MediaTypeHeaderValue.TryParse(mediaTypes.Single(), out var mediaType)
+            && string.Equals(mediaType.MediaType, "application/json", StringComparison.OrdinalIgnoreCase);
+        if (!json && response.IsSuccessStatusCode)
+        {
+            throw new JsonException($"{context} must use the application/json media type.");
+        }
+        var body = await ReadBoundedResponseBodyAsync(response.Content, maximumBytes, context, cancellationToken);
+        if (headers.TryGetValues("Content-Length", out var lengths)
+            && (lengths.Count != 1
+                || !long.TryParse(lengths.Single(), NumberStyles.None, CultureInfo.InvariantCulture, out var length)
+                || length != body.Length))
+        {
+            throw new InvalidDataException($"{context} does not match Content-Length.");
+        }
+        if (!json)
+        {
+            throw CreateApiExceptionFromBody(response, body);
+        }
+        return body;
+    }
+
+    private static async Task<JsonDocument> ParseTransactionJsonAsync(
+        byte[] body, string context, CancellationToken cancellationToken)
+    {
+        // JsonDocument's stream reader otherwise consumes a leading UTF-8 BOM.
+        if (body.AsSpan().StartsWith(Encoding.UTF8.Preamble))
+        {
+            throw new JsonException($"{context} must not contain a byte order mark.");
+        }
+        using var stream = new MemoryStream(body, writable: false);
+        return await ParseJsonDocumentRejectingDuplicatePropertiesAsync(stream, context, cancellationToken);
+    }
+
+    private static void ValidatePipelineStatusAbsence(JsonElement root, string hash, string scope)
+    {
+        const string context = "pipeline transaction status absence";
+        var envelope = RequireJsonObject(root, context);
+        RequireExactJsonFields(envelope, context, "code", "message", "details");
+        _ = RequireJsonStringProperty(envelope, "message", $"{context}.message");
+        var details = RequireJsonObjectProperty(envelope, "details", $"{context}.details");
+        RequireExactJsonFields(details, context, PipelineStatusNotFoundCode);
+        var lookup = RequireJsonObjectProperty(details, PipelineStatusNotFoundCode, context);
+        RequireExactJsonFields(lookup, context, "hash", "scope");
+        if (RequireJsonStringProperty(envelope, "code", context) != PipelineStatusNotFoundCode
+            || RequireJsonStringProperty(lookup, "hash", context) != hash
+            || RequireJsonStringProperty(lookup, "scope", context) != scope)
+        {
+            throw new JsonException($"{context} does not match the requested hash and scope.");
+        }
     }
 
     internal async Task<HttpResponseMessage> SendAsync(
@@ -2229,13 +2330,16 @@ public sealed partial class ToriiClient : IDisposable
             cancellationToken);
         var expectedRequestUri = request.RequestUri;
         var response = await HttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        if (path.StartsWith("/v1/vpn/", StringComparison.Ordinal)
+        var transactionRoute = path is PipelineStatusPath or PipelineSubmissionPath or PinRegistrationPath;
+        if ((transactionRoute || path.StartsWith("/v1/vpn/", StringComparison.Ordinal))
             && response.RequestMessage?.RequestUri is Uri responseUri
             && expectedRequestUri is not null
             && responseUri != expectedRequestUri)
         {
             response.Dispose();
-            throw new HttpRequestException("Sora VPN requests must not follow redirects.");
+            throw new HttpRequestException(transactionRoute
+                ? "Transaction requests must not follow redirects."
+                : "Sora VPN requests must not follow redirects.");
         }
 
         if (response.StatusCode == expectedStatusCode
@@ -2322,6 +2426,7 @@ public sealed partial class ToriiClient : IDisposable
             foreach (var headerName in new[]
                      {
                          "X-Iroha-Account", "X-Iroha-Nonce", "X-Iroha-Signature", "X-Iroha-Timestamp-Ms",
+                         CanonicalRequestHeaders.PublicKeyHeaderName,
                      })
             {
                 if (HttpClient.DefaultRequestHeaders.Contains(headerName))
@@ -4384,7 +4489,11 @@ public sealed partial class ToriiClient : IDisposable
         if (!string.Equals(prepared.Schema, ToriiAccountOnboardingPreparedTransactionV1.SchemaV1, StringComparison.Ordinal)
             || !string.Equals(prepared.Operation, ToriiAccountOnboardingPreparedTransactionV1.OperationV1, StringComparison.Ordinal)
             || !string.Equals(prepared.Receipt.PlanHash, expectedReceipt.PlanHash, StringComparison.Ordinal)
-            || !string.Equals(prepared.Receipt.Signature, expectedReceipt.Signature, StringComparison.Ordinal))
+            || !string.Equals(prepared.Receipt.Signature, expectedReceipt.Signature, StringComparison.Ordinal)
+            || !string.Equals(
+                prepared.Receipt.AuthorityPublicKey,
+                expectedReceipt.AuthorityPublicKey,
+                StringComparison.Ordinal))
         {
             throw new JsonException("prepared onboarding response differs from its exact receipt or protocol identity.");
         }
@@ -4447,7 +4556,10 @@ public sealed partial class ToriiClient : IDisposable
                 prepared,
                 transaction.Wire),
             prepared.ServerSignature,
-            signerPublicKey,
+            PreparedBoundEd25519AuthorityKey(
+                expectedReceipt.AuthorityPublicKey,
+                expectedAuthority,
+                "prepared onboarding response"),
             "prepared onboarding response");
     }
 
@@ -4513,7 +4625,8 @@ public sealed partial class ToriiClient : IDisposable
         ToriiPreparedTransactionSignatureV1.Verify(
             ToriiPreparedTransactionSignatureV1.OnboardingProofRequiredTranscript(proofRequired),
             proofRequired.ServerSignature,
-            PreparedEd25519PublicKeyFromAccountId(
+            PreparedBoundEd25519AuthorityKey(
+                expectedReceipt.AuthorityPublicKey,
                 expectedAuthority,
                 "proof-required onboarding response"),
             "proof-required onboarding response");
@@ -4691,7 +4804,10 @@ public sealed partial class ToriiClient : IDisposable
                 prepared,
                 transaction.Wire),
             prepared.ServerSignature,
-            signerPublicKey,
+            PreparedBoundEd25519AuthorityKey(
+                policy.FaucetAuthorityPublicKey,
+                policy.FaucetAuthority,
+                "prepared faucet response"),
             "prepared faucet response");
     }
 
@@ -4775,7 +4891,8 @@ public sealed partial class ToriiClient : IDisposable
         byte[] FeePayment,
         byte[] Executable,
         byte[] Metadata,
-        byte[] Signature);
+        byte[] Signature,
+        WireSingleKeyWitness AuthorityWitness);
 
     private static PreparedTransactionWireV1 ValidatePreparedWire(
         string transactionHashHex,
@@ -4809,6 +4926,7 @@ public sealed partial class ToriiClient : IDisposable
 
         byte[] signature;
         byte[] payload;
+        WireSingleKeyWitness witness;
         try
         {
             var transaction = new CanonicalNoritoReader(
@@ -4818,6 +4936,7 @@ public sealed partial class ToriiClient : IDisposable
             signature = transaction.ReadField("signature").ToArray();
             payload = transaction.ReadField("payload").ToArray();
             var multisigSignatures = transaction.ReadField("multisig_signatures");
+            var authorityWitness = transaction.ReadField("authority_witness");
             transaction.RequireEnd();
             if (signature.Length == 0
                 || payload.Length == 0
@@ -4826,6 +4945,13 @@ public sealed partial class ToriiClient : IDisposable
                 throw new JsonException(
                     $"{context}.signed_transaction_wire_hex has a noncanonical signature, payload, or multisig field.");
             }
+
+            witness = AuthorityWitnessCodec.RequireSingleKeyBinding(
+                authorityWitness,
+                TransactionWireCodec.PayloadAuthorityField(payload, nameof(wireHex), NoritoWireLayout.Compact),
+                $"{context} SignedTransaction.authority_witness",
+                nameof(wireHex),
+                NoritoWireLayout.Compact);
         }
         catch (ArgumentException error)
         {
@@ -4894,7 +5020,8 @@ public sealed partial class ToriiClient : IDisposable
                 feePayment,
                 executable.ToArray(),
                 metadata,
-                signature);
+                signature,
+                witness);
         }
         catch (ArgumentException error)
         {
@@ -4940,7 +5067,6 @@ public sealed partial class ToriiClient : IDisposable
             throw new JsonException($"{context} metadata differs from its exact operation binding.");
         }
 
-        byte[] signerPublicKey;
         if (expectedAuthority is not null)
         {
             var exactAuthority = ToriiAccountOnboardingReceiptVerifier.RequireCanonicalAccountId(
@@ -4951,16 +5077,17 @@ public sealed partial class ToriiClient : IDisposable
             {
                 throw new JsonException($"{context} transaction authority differs from the signed receipt.");
             }
-            signerPublicKey = PreparedEd25519PublicKeyFromAccountId(
-                exactAuthority,
-                context);
         }
-        else
+
+        // The signer is the carried witness, which the wire reader bound to the authority
+        // (specs/account_id_commitment.md section 5.3); no key is read out of the account id.
+        if (transaction.AuthorityWitness.Curve != CurveId.Ed25519
+            || transaction.AuthorityWitness.PublicKey.Length != Ed25519Signer.PublicKeyLength)
         {
-            signerPublicKey = DecodePreparedEd25519Authority(
-                transaction.Authority,
-                context);
+            throw new JsonException($"{context} authority is not one Ed25519 signer.");
         }
+
+        var signerPublicKey = transaction.AuthorityWitness.PublicKey.ToArray();
 
         var signature = DecodePreparedEd25519Signature(transaction.Signature, context);
         if (!Ed25519Signer.Verify(
@@ -5232,12 +5359,14 @@ public sealed partial class ToriiClient : IDisposable
                 $"{context} new account",
                 nameof(encoded));
             var id = account.ReadField("id");
+            var controller = account.ReadField("controller");
             var metadata = account.ReadField("metadata");
             var label = account.ReadField("label");
             var uaid = account.ReadField("uaid");
             var opaqueIds = account.ReadField("opaque_ids");
             account.RequireEnd();
             if (!id.SequenceEqual(encoding.EncodeAccountId(accountId))
+                || !controller.SequenceEqual(new byte[] { 0 })
                 || !metadata.SequenceEqual(encoding.EncodeEmptyMetadata())
                 || !label.SequenceEqual(new byte[] { 0 })
                 || !uaid.SequenceEqual(new byte[] { 0 })
@@ -5285,47 +5414,48 @@ public sealed partial class ToriiClient : IDisposable
         return decoded;
     }
 
-    private static byte[] PreparedEd25519PublicKeyFromAccountId(
-        string accountId,
+    /// <summary>
+    /// The server-signature key: the receipt's or the trusted faucet policy's key, bound to the
+    /// authority (<c>specs/account_id_commitment.md</c> sections 5.1 and 6.2), never read out of
+    /// the account id.
+    /// </summary>
+    private static byte[] PreparedBoundEd25519AuthorityKey(
+        string publicKeyMultihash,
+        string authority,
         string context)
-    {
-        var account = AccountAddress.Parse(accountId);
-        if (account.AddressClass != AddressClass.SingleKey
-            || !string.Equals(account.Algorithm, "ed25519", StringComparison.Ordinal)
-            || account.PublicKey.Length != Ed25519Signer.PublicKeyLength)
-        {
-            throw new JsonException($"{context} authority is not one Ed25519 signer.");
-        }
-        return account.PublicKey;
-    }
-
-    private static byte[] DecodePreparedEd25519Authority(byte[] encodedAuthority, string context)
     {
         try
         {
-            var authority = new CanonicalNoritoReader(
-                encodedAuthority,
-                $"{context} authority",
-                nameof(encodedAuthority));
-            if (authority.ReadUInt32LittleEndian("kind") != 0)
-            {
-                throw new JsonException($"{context} transaction authority must be one signer.");
-            }
-            var encodedController = authority.ReadField("controller").ToArray();
-            authority.RequireEnd();
-            var compactController = DecodePreparedConstVec(
-                encodedController,
-                33,
-                $"{context} authority controller");
-            if (compactController.Length != 33 || compactController[0] != 0)
-            {
-                throw new JsonException($"{context} transaction authority must use Ed25519.");
-            }
-            return compactController[1..];
+            return ToriiAccountOnboardingReceiptVerifier.RequireBoundEd25519AuthorityKey(
+                publicKeyMultihash,
+                authority,
+                "authority_public_key");
         }
         catch (ArgumentException error)
         {
-            throw new JsonException($"{context} transaction authority is noncanonical.", error);
+            throw new JsonException($"{context} authority key is not the authority's key.", error);
+        }
+    }
+
+    /// <summary>
+    /// True when <paramref name="publicKey"/>, an Ed25519 key, builds the account
+    /// <paramref name="accountId"/>: <c>FromPublicKey(key) == authority</c>
+    /// (<c>specs/account_id_commitment.md</c> section 5.1). No key is read out of the id.
+    /// </summary>
+    private static bool Ed25519KeyBuildsAccount(byte[] publicKey, string accountId)
+    {
+        if (publicKey.Length != Ed25519Signer.PublicKeyLength)
+        {
+            return false;
+        }
+
+        try
+        {
+            return AccountAddress.FromPublicKey(publicKey, CurveId.Ed25519) == AccountAddress.Parse(accountId);
+        }
+        catch (AccountAddressException error) when (error.Code != AccountAddressErrorCode.NativeBridgeUnavailable)
+        {
+            return false;
         }
     }
 
@@ -6242,10 +6372,7 @@ public sealed partial class ToriiClient : IDisposable
         }
         try
         {
-            return AccountAddress.Parse(left)
-                .ControllerBytes()
-                .AsSpan()
-                .SequenceEqual(AccountAddress.Parse(right).ControllerBytes());
+            return AccountAddress.Parse(left) == AccountAddress.Parse(right);
         }
         catch (AccountAddressException)
         {

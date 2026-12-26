@@ -22,7 +22,7 @@ enum CanonicalUnsignedTransactionTestSupport {
     payload.writeField(domain.data)
     payload.writeField(
       try AccountAddress.parseEncoded(authority)
-        .compactNoritoAccountControllerPayload()
+        .noritoAccountIdPayload()
     )
     payload.writeField(CompactNorito.encodeUInt64(creationTimeMs))
     payload.writeField(executable)
@@ -146,7 +146,7 @@ enum CanonicalUnsignedTransactionTestSupport {
     var source = CompactNoritoWriter()
     source.writeField(
       try AccountAddress.parseEncoded(request.authority)
-        .compactNoritoAccountControllerPayload()
+        .noritoAccountIdPayload()
     )
     guard let definition = AssetDefinitionAddress.decode(request.assetDefinitionId) else {
       throw ToriiClientError.invalidPayload("test asset definition is invalid")
@@ -167,7 +167,7 @@ enum CanonicalUnsignedTransactionTestSupport {
       }
       scope.writeUInt32LE(1)
       var dataspacePayload = CompactNoritoWriter()
-      dataspacePayload.writeUInt64LE(dataspace)
+      dataspacePayload.writeField(CompactNorito.encodeUInt64(dataspace))
       scope.writeField(dataspacePayload.data)
     }
     source.writeField(scope.data)
@@ -177,7 +177,7 @@ enum CanonicalUnsignedTransactionTestSupport {
     transferBody.writeField(try CanonicalNorito.encodeCompactQuantity(request.amount))
     transferBody.writeField(
       try AccountAddress.parseEncoded(request.destination)
-        .compactNoritoAccountControllerPayload()
+        .noritoAccountIdPayload()
     )
 
     var transferBox = CompactNoritoWriter()

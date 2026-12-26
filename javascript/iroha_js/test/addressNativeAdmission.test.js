@@ -6,40 +6,37 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { AccountAddress, AccountAddressErrorCode } from "../src/address.js";
+import { bls12_381 } from "@noble/curves/bls12-381.js";
+import { AccountAddress, AccountAddressErrorCode, validatePublicKeyForCurve } from "../src/address.js";
 import { AccountAddress as DistAccountAddress } from "../dist/address.js";
 import { AccountAddress as PublicAccountAddress } from "@iroha/iroha-js/address";
 import { getCurveEntryById } from "../src/curveRegistry.js";
 import { makeNativeTest, nativeBinding } from "./helpers/native.js";
 
 const VALID_KEY_HEX = "68f4b6017d0f876a55c80a82b8388a54aad264d367269e2de8be079c935b5f96";
-const HEADER = { version: 0, classId: 0, normVersion: 1, extFlag: false };
+const OTHER_KEY_HEX = "7ea0e3bd52e207c9d3b0eba65c0704e66fca2d8e165a175218b174fc4160e413";
 import { BAD_KEYS } from "./fixtures/malformedAccountKeys.js";
 const nativeTest = makeNativeTest(test, {
-  require: ["accountAddressParseEncoded", "accountAddressRender"],
+  require: ["accountAddressParseEncoded", "accountAddressRender", "accountPublicKeyAdmit"],
 });
 
-function canonicalKey(curve, key) {
-  const length = key.length;
-  return Buffer.concat([
-    Buffer.from(length > 255 ? [2, 2, curve, length >> 8, length & 255] : [2, 0, curve, length]),
-    key,
-  ]);
-}
+nativeTest("native receipt key admission agrees with the browser for both BLS groups", () => {
+  for (const [curve, group] of [[3, bls12_381.G1], [5, bls12_381.G2]]) {
+    assert.equal(nativeBinding.accountPublicKeyAdmit(curve, group.Point.BASE.toBytes(true)), undefined);
+    assert.throws(() => nativeBinding.accountPublicKeyAdmit(curve, group.Point.ZERO.toBytes(true)),
+      /ERR_INVALID_PUBLIC_KEY/u);
+  }
+});
 
-nativeTest("every account constructor and decoder rejects all twelve malformed key vectors", () => {
+// An account ID carries no key (specs/account_id_commitment.md section 2), so
+// only the constructors that commit to a key can refuse one.
+nativeTest("every account constructor rejects all twelve malformed key vectors", () => {
   for (const [name, curve, hex] of BAD_KEYS) {
     const publicKey = Buffer.from(hex, "hex");
-    const canonical = canonicalKey(curve, publicKey);
-    assert.throws(() => nativeBinding.accountAddressRender(canonical, 753), undefined, name);
     for (const Address of [AccountAddress, DistAccountAddress, PublicAccountAddress]) {
       for (const call of [
         () => Address.fromAccount({ publicKey, algorithm: getCurveEntryById(curve).algorithm }),
-        () => Address.fromCanonicalBytes(canonical),
-        () => new Address(HEADER, { tag: 0, curve, publicKey }),
-        () => new Address({ ...HEADER, classId: 1 }, {
-          tag: 1, version: 1, threshold: 1, members: [{ curve, weight: 1, publicKey }],
-        }),
+        () => Address.fromMultisigPolicy({ threshold: 1, members: [{ curve, weight: 1, publicKey }] }),
       ]) {
         assert.throws(call, { code: AccountAddressErrorCode.INVALID_PUBLIC_KEY }, name);
       }
@@ -47,41 +44,75 @@ nativeTest("every account constructor and decoder rejects all twelve malformed k
   }
 });
 
-nativeTest("admitted account controller is isolated from caller and property mutation", () => {
+nativeTest("key admission refuses all twelve malformed key vectors without building an account", () => {
+  // Rust `CurveId::admit_public_key` on the key alone (spec section 6.7).
+  nativeBinding.accountPublicKeyAdmit(1, Buffer.from(VALID_KEY_HEX, "hex"));
+  for (const [name, curve, hex] of BAD_KEYS) {
+    const publicKey = Buffer.from(hex, "hex");
+    assert.throws(() => nativeBinding.accountPublicKeyAdmit(curve, publicKey), /ERR_INVALID_PUBLIC_KEY: /u, name);
+    assert.throws(
+      () => validatePublicKeyForCurve(curve, publicKey, "public key"),
+      { code: AccountAddressErrorCode.INVALID_PUBLIC_KEY },
+      name,
+    );
+  }
+  // The host draft refuses these two with this code (series6-js-host.patch).
+  for (const curve of [255, 256]) {
+    assert.throws(() => nativeBinding.accountPublicKeyAdmit(curve, Buffer.from(VALID_KEY_HEX, "hex")), /ERR_UNKNOWN_CURVE: /u);
+  }
+});
+
+nativeTest("canonical decoders report the fault Rust's decoder reports first", () => {
+  // Section 2.3 order: empty input, extension flag, class, version,
+  // normalization version, length, curve byte. Each input carries two faults.
+  const id = [...AccountAddress.fromAccount({
+    algorithm: "ed25519",
+    publicKey: Buffer.from(VALID_KEY_HEX, "hex"),
+  }).canonicalBytes()];
+  const {
+    INVALID_CURVE_BYTE, INVALID_HEADER_VERSION, INVALID_LENGTH, INVALID_NORM_VERSION,
+    UNEXPECTED_EXTENSION_FLAG, UNKNOWN_ADDRESS_CLASS,
+  } = AccountAddressErrorCode;
+  const cases = [
+    ["extension flag, then an unknown class", [0x1d, ...id.slice(1)], UNEXPECTED_EXTENSION_FLAG],
+    ["unknown class, then a reserved version", [0x3c, ...id.slice(1)], UNKNOWN_ADDRESS_CLASS],
+    ["reserved version, then normalization version 1", [0x22, ...id.slice(1)], INVALID_HEADER_VERSION],
+    ["normalization version 1, then a short ID", [0x02, ...id.slice(1, -1)], INVALID_NORM_VERSION],
+    ["short ID, then no curve", [0x04, 0x00, ...id.slice(2, -1)], INVALID_LENGTH],
+    ["single key without a curve", [0x04, 0x00, ...id.slice(2)], INVALID_CURVE_BYTE],
+    ["multisig with a curve", [0x0c, 0x01, ...id.slice(2)], INVALID_CURVE_BYTE],
+  ];
+  for (const [name, bytes, expected] of cases) {
+    const canonical = Uint8Array.from(bytes);
+    assert.throws(
+      () => nativeBinding.accountAddressRender(canonical, 753),
+      (error) => /^([A-Z_][A-Z0-9_]*): /u.exec(error.message)?.[1] === expected,
+      `Rust: ${name}`,
+    );
+    for (const Address of [AccountAddress, DistAccountAddress]) {
+      assert.throws(() => Address.fromCanonicalBytes(canonical), { code: expected }, name);
+    }
+  }
+});
+
+nativeTest("account IDs are isolated from caller and property mutation", () => {
   for (const Address of [AccountAddress, DistAccountAddress, PublicAccountAddress]) {
     let forgedReceiverReads = 0;
     const forgedReceiver = new Proxy(Object.create(Address.prototype), {
       get() { forgedReceiverReads += 1; throw new Error("receiver state must remain private"); },
     });
     for (const receiver of [undefined, null, {}, forgedReceiver]) {
-      assert.throws(() => Address.prototype.controllerInfo.call(receiver), TypeError);
+      assert.throws(() => Address.prototype.canonicalBytes.call(receiver), TypeError);
     }
     assert.equal(forgedReceiverReads, 0);
+    assert.throws(() => new Address({ version: 0, classId: 0, normVersion: 1, extFlag: false }, {}), TypeError);
     const publicKey = Buffer.from(VALID_KEY_HEX, "hex");
-    const header = { ...HEADER };
-    const controller = { tag: 0, curve: 1, publicKey };
-    const address = new Address(header, controller);
+    const address = Address.fromAccount({ algorithm: "ed25519", publicKey });
     const original = address.canonicalHex();
-    const snapshot = address.controllerInfo();
-    assert.deepEqual(snapshot, {
-      tag: 0, curve: 1, publicKey: Uint8Array.from(publicKey),
-    });
-    assert.ok(Object.isFrozen(snapshot));
-    assert.throws(() => { snapshot.curve = 99; }, TypeError);
-    assert.throws(() => { snapshot.publicKey = new Uint8Array(32); }, TypeError);
-    snapshot.publicKey.fill(0);
+    assert.ok(Object.isFrozen(address));
+    assert.equal(address.canonicalBytes().length, 50);
     publicKey.fill(0);
-    header.classId = 1;
-    controller.curve = 99;
-    address._header = header;
-    address._controller = controller;
     assert.equal(address.canonicalHex(), original);
-    const freshSnapshot = address.controllerInfo();
-    assert.notStrictEqual(freshSnapshot, snapshot);
-    assert.notStrictEqual(freshSnapshot.publicKey, snapshot.publicKey);
-    assert.equal(freshSnapshot.tag, 0);
-    assert.equal(freshSnapshot.curve, 1);
-    assert.equal(Buffer.from(freshSnapshot.publicKey).toString("hex"), VALID_KEY_HEX);
     const bytes = address.canonicalBytes();
     bytes.fill(0);
     assert.equal(address.canonicalHex(), original);
@@ -94,83 +125,67 @@ nativeTest("admitted account controller is isolated from caller and property mut
   }
 });
 
-nativeTest("controller snapshots preserve normalized multisig policy and nested key isolation", () => {
-  const otherKeyHex = "7ea0e3bd52e207c9d3b0eba65c0704e66fca2d8e165a175218b174fc4160e413";
+nativeTest("multisig IDs commit to the canonical member order and copy their inputs", () => {
   for (const Address of [AccountAddress, DistAccountAddress, PublicAccountAddress]) {
     const members = [
-      { curve: 1, weight: 2, publicKey: Buffer.from(otherKeyHex, "hex") },
+      { curve: 1, weight: 2, publicKey: Buffer.from(OTHER_KEY_HEX, "hex") },
       { curve: 1, weight: 1, publicKey: Buffer.from(VALID_KEY_HEX, "hex") },
     ];
-    const policy = { tag: 1, version: 1, threshold: 2, members };
-    const address = new Address({ ...HEADER, classId: 1 }, policy);
+    const policy = { version: 1, threshold: 2, members };
+    const address = Address.fromMultisigPolicy(policy);
+    const reordered = Address.fromMultisigPolicy({ ...policy, members: [...members].reverse() });
+    assert.equal(reordered.canonicalHex(), address.canonicalHex());
     const canonical = address.canonicalHex();
     const literal = address.toI105();
-    const snapshot = address.controllerInfo();
-    assert.equal(snapshot.tag, 1);
-    assert.equal(snapshot.version, 1);
-    assert.equal(snapshot.threshold, 2);
-    assert.deepEqual(snapshot.members.map(({ curve, weight, publicKey }) => ({
-      curve, weight, publicKey: Buffer.from(publicKey).toString("hex"),
-    })), [
-      { curve: 1, weight: 1, publicKey: VALID_KEY_HEX },
-      { curve: 1, weight: 2, publicKey: otherKeyHex },
-    ]);
-    assert.ok(Object.isFrozen(snapshot));
-    assert.ok(Object.isFrozen(snapshot.members));
-    for (const member of snapshot.members) {
-      assert.ok(Object.isFrozen(member));
-      assert.deepEqual(Object.keys(member).sort(), ["curve", "publicKey", "weight"]);
-      assert.throws(() => { member.weight = 99; }, TypeError);
-      assert.throws(() => { member.publicKey = new Uint8Array(32); }, TypeError);
-      member.publicKey.fill(0);
-    }
-    assert.throws(() => { snapshot.threshold = 99; }, TypeError);
-    assert.throws(() => snapshot.members.push({}), TypeError);
+    assert.deepEqual([...address.canonicalBytes().subarray(0, 2)], [0x0c, 0x00]);
     for (const member of members) member.publicKey.fill(0);
     members.length = 0;
     policy.threshold = 99;
-    address._controller = { tag: 0, curve: 99, publicKey: new Uint8Array(32) };
     assert.equal(address.canonicalHex(), canonical);
     assert.equal(address.toI105(), literal);
-    const fresh = address.controllerInfo();
-    assert.notStrictEqual(fresh, snapshot);
-    assert.notStrictEqual(fresh.members, snapshot.members);
-    assert.equal(fresh.threshold, 2);
-    for (let index = 0; index < fresh.members.length; index += 1) {
-      assert.notStrictEqual(fresh.members[index], snapshot.members[index]);
-      assert.notStrictEqual(fresh.members[index].publicKey, snapshot.members[index].publicKey);
-    }
-    assert.deepEqual(fresh.members.map(({ publicKey }) => Buffer.from(publicKey).toString("hex")),
-      [VALID_KEY_HEX, otherKeyHex]);
-    assert.deepEqual(Address.fromI105(literal).controllerInfo(), fresh);
+    assert.equal(Address.fromI105(literal).canonicalHex(), canonical);
   }
 });
 
-nativeTest("controller snapshots normalize extended single-key wire controllers", () => {
+nativeTest("ML-DSA account IDs are 50-byte commitments of the whole key", () => {
   const key = Buffer.from(readFileSync(
     new URL("../../../fixtures/account/ml_dsa_public_key.hex", import.meta.url), "utf8",
   ).trim(), "hex");
   for (const Address of [AccountAddress, DistAccountAddress, PublicAccountAddress]) {
     const address = Address.fromAccount({ algorithm: "ml-dsa", publicKey: key });
     const canonical = address.canonicalHex();
-    assert.equal(address.canonicalBytes()[1], 2);
-    const snapshot = address.controllerInfo();
-    assert.equal(snapshot.tag, 0);
-    assert.equal(getCurveEntryById(snapshot.curve).algorithm, "ml-dsa");
-    assert.deepEqual(Buffer.from(snapshot.publicKey), key);
-    snapshot.publicKey.fill(0);
-    assert.deepEqual(Buffer.from(address.controllerInfo().publicKey), key);
+    assert.deepEqual([...address.canonicalBytes().subarray(0, 2)], [0x04, 0x02]);
+    assert.equal(address.canonicalBytes().length, 50);
+    const other = Buffer.from(key);
+    other[other.length - 1] ^= 1;
+    assert.notEqual(Address.fromAccount({ algorithm: "ml-dsa", publicKey: other }).canonicalHex(), canonical);
+    key.fill(0x5a, 0, 1);
     assert.equal(address.canonicalHex(), canonical);
   }
 });
 
-test("account controller snapshot declarations narrow tags and protect policy metadata", () => {
+nativeTest("the published payment QR API agrees with native I105 admission for ML-DSA", async () => {
+  const { NetworkId, encodePaymentQrV1, decodePaymentQrV1 } = await import("@iroha/iroha-js");
+  const vectors = JSON.parse(readFileSync(
+    new URL("../../../fixtures/sdk/payment_qr_v1.json", import.meta.url), "utf8",
+  ));
+  const { accountId, chainDiscriminant } = vectors;
+  const context = { networkId: NetworkId.parse(vectors.networkId), chainDiscriminant };
+  for (const { name, fields, digits } of vectors.valid) {
+    assert.equal(encodePaymentQrV1({ accountId, fields }, context), digits, name);
+    assert.deepEqual(decodePaymentQrV1(digits, context), { accountId, fields }, name);
+  }
+  const { fields } = vectors.valid[0];
+  assert.throws(() => encodePaymentQrV1({ accountId, fields }, { ...context, chainDiscriminant: 753 }));
+});
+
+test("account address declarations expose only the ID and its constructors", () => {
   const result = spawnSync(process.execPath, [
     fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)),
     "--noEmit", "--strict", "--exactOptionalPropertyTypes", "--noUncheckedIndexedAccess",
     "--module", "NodeNext",
     "--moduleResolution", "NodeNext", "--target", "ES2022", "--types", "node",
-    fileURLToPath(new URL("./fixtures/typescript/accountControllerInfo.types.ts", import.meta.url)),
+    fileURLToPath(new URL("./fixtures/typescript/accountAddress.types.ts", import.meta.url)),
   ], { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" });
   assert.equal(result.status, 0, `tsc failed:\n${result.stdout}\n${result.stderr}`);
 });
@@ -181,11 +196,9 @@ test("account admission fails closed without a verified native binding", () => {
     for (const path of ['./src/address.js', './dist/address.js', '@iroha/iroha-js/address']) {
       const { AccountAddress } = await import(path);
       const publicKey = Buffer.from('${VALID_KEY_HEX}', 'hex');
-      const canonical = Buffer.concat([Buffer.from([2,0,1,32]),publicKey]);
       for (const call of [
         () => AccountAddress.fromAccount({algorithm: "ed25519", publicKey}),
-        () => AccountAddress.fromCanonicalBytes(canonical),
-        () => new AccountAddress(${JSON.stringify(HEADER)}, {tag:0,curve:1,publicKey}),
+        () => AccountAddress.fromMultisigPolicy({threshold: 1, members: [{curve: 1, weight: 1, publicKey}]}),
       ]) assert.throws(call, {code:'ERR_IROHA_NATIVE_BINDING',nativeStatus:'missing_file'});
     }
   `;
@@ -214,32 +227,6 @@ test("browser account admission has no structural validation fallback", async ()
   const publicKey = Buffer.from(VALID_KEY_HEX, "hex");
   for (const call of [
     () => BrowserAddress.fromAccount({ algorithm: "ed25519", publicKey }),
-    () => BrowserAddress.fromCanonicalBytes(canonicalKey(1, publicKey)),
-    () => new BrowserAddress(HEADER, { tag: 0, curve: 1, publicKey }),
+    () => BrowserAddress.fromMultisigPolicy({ threshold: 1, members: [{ curve: 1, weight: 1, publicKey }] }),
   ]) assert.throws(call, { code: "ERR_IROHA_NATIVE_BINDING", nativeStatus: "browser_unavailable" });
-});
-
-nativeTest("controller snapshots cannot mutate canonical single-key or multisig ownership", () => {
-  const single = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: Buffer.from(VALID_KEY_HEX, "hex") });
-  const member = single.controllerInfo();
-  const multi = new AccountAddress(
-    { version: 0, classId: 1, normVersion: 1, extFlag: false },
-    { tag: 1, version: 1, threshold: 1, members: [{ curve: member.curve, publicKey: member.publicKey, weight: 1 }] },
-  );
-  for (const address of [single, multi]) {
-    const original = address.canonicalHex();
-    const snapshot = address.controllerInfo();
-    if (snapshot.tag === 1) {
-      snapshot.members[0].publicKey.fill(0);
-      assert.throws(() => { snapshot.members[0].weight = 0; }, TypeError);
-      assert.throws(() => { snapshot.threshold = 0; }, TypeError);
-      assert.throws(() => { snapshot.members.length = 0; }, TypeError);
-    } else {
-      snapshot.publicKey.fill(0);
-      assert.throws(() => { snapshot.curve = 0; }, TypeError);
-    }
-    assert.throws(() => { snapshot.tag = 99; }, TypeError);
-    assert.equal(address.canonicalHex(), original);
-    assert.notEqual(address.controllerInfo().tag, 99);
-  }
 });

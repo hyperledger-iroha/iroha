@@ -14,11 +14,11 @@ def msRow : Row := ⟨msAccount, msSpec, none⟩
 
 def identityCodecs : Codecs :=
   ⟨fun a => some [UInt8.ofNat a.id], fun b => some ("ed25519", b), fun _ _ => msAccount,
-   fun b => if b = [1] then some msRow else none, fun _ => none, fun _ => none,
+   fun b => if b = [1] then some msRow else none, fun _ => none,
    fun a => a.id, fun _ => none, fun _ => "h"⟩
 
 def identityNames : Names :=
-  ⟨fun k => if k = 100 then some [1] else none, fun _ => none, fun _ => none, fun _ => ⟨5⟩,
+  ⟨fun k => if k = 100 then some [1] else none, fun _ => none, fun _ => ⟨5⟩,
    fun _ => "wonderland"⟩
 
 /-- The proposal created by `proposeArgs` (see `RegistryMultisig`) with approvals `rest`. -/
@@ -40,7 +40,7 @@ def msCodec : MultisigPropose.Codec :=
 def emptySelection : DeferredCapture.Selection := ⟨0, 0, 0, [], [], [], [], []⟩
 
 def msBase : Multisig.State :=
-  ⟨5, 10, 0, some 7, [], fun _ => none, fun _ => none, fun _ => none, none, 0⟩
+  ⟨5, 10, 0, some 7, [], fun _ => none, fun _ => none, fun _ => none, fun _ => false, none, 0⟩
 
 /-- A live proposal of the multisig account approved by alice. -/
 def msLiveRow : (Nat × String) × Multisig.Bytes := ((100, "77"), [9, 1])

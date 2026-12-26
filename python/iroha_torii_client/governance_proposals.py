@@ -9,9 +9,13 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import Enum
-from typing import Any, Optional, Union, cast
+from typing import Any, Optional, Sequence, Union, cast
 
-from ._account_id import decode_canonical_i105_account_id
+from ._account_id import (
+    AccountIdLayoutError,
+    account_id_is_single_key,
+    decode_canonical_i105_account_id,
+)
 from ._canonical_values import _canonical_quantity, _offline_canonical_asset_definition_id
 
 _U64_MAX = (1 << 64) - 1
@@ -30,7 +34,9 @@ _SCCP_SUBJECTS = (
     "fast_hold",
     "fast_pause_control",
 )
-_SCCP_TON_NETWORKS = ("ton_mainnet", "ton_testnet")
+_SCCP_TON_NETWORKS = ("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
+# The light client of `ton_testnet` verifies this route, which has none of its own.
+_SCCP_NETWORKS_WITHOUT_LIGHT_CLIENT = ("ton_testnet_kusd",)
 _SCCP_NETWORKS = ("ethereum_mainnet", "bsc_mainnet", *_SCCP_TON_NETWORKS)
 _SCCP_ACTIONS = {
     "register_route": (
@@ -60,7 +66,7 @@ _SCCP_PARAMETER_BOUNDS = {
     "committee_heartbeat_ms": (3_600_000, _JSON_SAFE_UINT_MAX),
     "forgery_evidence_grace_ms": (86_400_000, 2_592_000_000),
     "destination_progress_cap_ms": (0, 2_592_000_000),
-    "outbound_ttl_ms": (86_400_000, 7_776_000_000),
+    "outbound_ttl_ms": (86_400_000, 2_502_000_000),
     "max_exempt_transactions_per_block": (8, 1024),
     "fast_pause_panel_seats": (5, 9),
     "fast_pause_panel_term_ms": (3_600_000, _JSON_SAFE_UINT_MAX),
@@ -255,6 +261,25 @@ def _account_id(value: Any, context: str) -> str:
     except ValueError as exc:
         raise TypeError(f"{context} must be an exact canonical I105 account id") from exc
     return literal
+
+
+def _require_distinct_single_key_providers(canonical_ids: Sequence[bytes], context: str) -> None:
+    """Require five distinct single-key reference providers.
+
+    Rust admits a provider only if its account is single-key
+    (``AccountClass::SingleKey``): the class the owner reads from the header,
+    whatever the key's curve or width. Complete canonical originals are compared, so
+    changing the I105 network sentinel cannot make a repeated signing key appear to
+    be an independent provider.
+    """
+
+    message = f"{context} requires five distinct single-signature provider controllers"
+    try:
+        single_key = all(account_id_is_single_key(raw) for raw in canonical_ids)
+    except AccountIdLayoutError as exc:
+        raise TypeError(message) from exc
+    if not single_key or len(canonical_ids) != 5 or len(set(canonical_ids)) != 5:
+        raise TypeError(message)
 
 
 def _asset_definition_id(value: Any, context: str) -> str:
@@ -548,6 +573,9 @@ def _sccp_parameters(value: Any, context: str) -> None:
         raise TypeError(f"{context}.fast_pause_panel_seats must be 5, 7 or 9")
     # Python integer arithmetic preserves every joint bound exactly.
     floor = record["fast_pause_hold_ms"] + 2 * record["committee_heartbeat_ms"] + 86_400_000
+    send_horizon = record["outbound_ttl_ms"] + record["committee_heartbeat_ms"] + 86_400_000
+    if record["committee_validity_ms"] < send_horizon:
+        raise TypeError(f"{context}.outbound_ttl_ms must leave one heartbeat and the pin margin")
     if record["committee_validity_ms"] < floor:
         raise TypeError(
             f"{context}.committee_validity_ms is below the hold, heartbeat and pin margin"
@@ -630,6 +658,8 @@ def _sccp_light_client(value: Any, name: str, context: str) -> None:
         )
         if derived and integer != 0:
             raise TypeError(f"{context}.{field} must be zero for TON")
+    if params["set_retention_ms"] < params["ws_bound_ms"]:
+        raise TypeError(f"{context}.set_retention_ms must be at least ws_bound_ms")
     for field in u32_fields:
         _uint(params[field], f"{context}.{field}", 0xFFFF_FFFF, positive=True)
 
@@ -708,6 +738,8 @@ def _sccp_action(
         context,
     )
     name = None if tag == "parameters" else _sccp_network(record["network"], f"{context}.network")
+    if tag == "light_client" and name in _SCCP_NETWORKS_WITHOUT_LIGHT_CLIENT:
+        raise TypeError(f"{context}.network must name a network with its own light client")
     if "revision" in record:
         _uint(record["revision"], f"{context}.revision", 0xFFFF_FFFF, positive=True)
     if action == "register_route":
@@ -947,12 +979,10 @@ class GovernanceValidationFeePayoutBinding:
         if not isinstance(providers, list) or len(providers) != 5:
             raise TypeError(f"{context} requires five independently controlled reference providers")
         provider_ids = tuple(_account_id(item, f"{context}.reference_provider_accounts[{index}]") for index, item in enumerate(providers))
-        # Admission remains with the actual Rust account codec. Compare complete
-        # single-controller originals, so changing the I105 network sentinel cannot
-        # make a repeated signing key appear to be an independent provider.
-        controllers = [decode_canonical_i105_account_id(item) for item in provider_ids]
-        if any(len(raw) < 2 or raw[1] != 0 for raw in controllers) or len(set(controllers)) != 5:
-            raise TypeError(f"{context} requires five distinct single-signature provider controllers")
+        # Admission remains with the actual Rust account codec.
+        _require_distinct_single_key_providers(
+            [decode_canonical_i105_account_id(item) for item in provider_ids], context
+        )
         values["reference_provider_accounts"] = provider_ids
         for field in ("reference_feed_config_version", "max_sbd_per_attempt_minor", "max_sbd_per_day_minor", "min_interval_ms", "max_source_age_ms", "min_reward_claim_xor_minor", "max_slippage_bps", "validator_lane_id"):
             maximum = 0xFFFFFFFF if field in ("reference_feed_config_version", "validator_lane_id") else _U64_MAX

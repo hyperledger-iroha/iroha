@@ -64,6 +64,7 @@ use iroha_sccp::{
             mpt_proof_from_rpc_json, receipt_from_rpc_json, receipt_root_and_proof,
             successful_receipt, transfer_log, update_from_beacon_json, voided_log,
         },
+        taira_account,
         ton::{BitsV1, CellArenaV1, SyntheticTonChainV1, SyntheticTonEventV1},
     },
     v1::{
@@ -92,12 +93,6 @@ fn slot(offset: u64) -> u64 {
 
 fn params() -> SccpLightClientParamsV1 {
     SccpLightClientParamsV1::defaults_for(ETH).expect("external network")
-}
-
-fn taira_recipient() -> Vec<u8> {
-    let mut bytes = vec![0x02, 0x01, 0x20];
-    bytes.extend_from_slice(&keccak256(&[b"SCCP/FIXTURE/TAIRA/V1", &[1]]));
-    bytes
 }
 
 /// A light client bootstrapped at `slot(64)` of the synthetic chain.
@@ -136,7 +131,7 @@ fn inbound_payload(nonce: u64) -> SccpTransferPayloadV1 {
         1,
         1_000_000_000,
         vec![0x5e; 20],
-        taira_recipient(),
+        taira_account(1),
     )
     .expect("valid inbound payload")
 }
@@ -950,7 +945,34 @@ fn reinitializing_a_frozen_light_client_discards_forged_sets_and_checkpoints() {
     .expect("a frozen light client is re-initialized");
     assert_eq!(initial.purge, SccpLcPurgeV1::DiscardUnvetted);
     assert_eq!(initial.superseded_sets, []);
+    // Even a replacement cannot add an optional root to a permanent pin.
+    let mut pin = initial.checkpoints[0];
+    assert!(pin.data.state_root.take().is_some());
+    memory.record_checkpoints(ETH, &[pin]);
+    assert_eq!(
+        light_client::initialize_light_client(
+            &memory,
+            ETH,
+            SccpLcInitExpectationV1::Unusable,
+            &params(),
+            &bootstrap,
+            reinit_at,
+        ),
+        Err(SccpLcError::ConflictsWithStoredData(
+            SccpLcConflictV1::Checkpoint {
+                source_height: pin.data.source_height
+            }
+        ))
+    );
+    memory.remove_checkpoint(ETH, pin.data.source_height);
+    let mut existing_pin = initial.checkpoints[0];
+    existing_pin.recorded_at_taira_ms -= 1;
+    memory.record_checkpoints(ETH, &[existing_pin]);
     memory.install(ETH, &initial);
+    assert_eq!(
+        memory.checkpoint(ETH, existing_pin.data.source_height),
+        Some(existing_pin)
+    );
     // Neither the forged checkpoint nor the forged committee survives.
     assert_eq!(
         light_client::verify_proof(&memory, ETH, &fake_burn, reinit_at),
@@ -1011,6 +1033,19 @@ fn reinitializing_an_aged_light_client_keeps_its_checkpoints() {
     assert_eq!(light_client::is_aged(&memory, ETH, deadline), Ok(true));
     let bootstrap = chain.bootstrap_at_unix_ms(deadline);
     let bootstrap_height = chain.slot_at_unix_ms(deadline);
+    let mut changed = params();
+    changed.checkpoint_stride += 1;
+    assert_eq!(
+        light_client::initialize_light_client(
+            &memory,
+            ETH,
+            SccpLcInitExpectationV1::Unusable,
+            &changed,
+            &bootstrap,
+            deadline,
+        ),
+        Err(SccpLcError::CheckpointStrideChangeRequiresFreeze)
+    );
     // A kept record at the bootstrap height that describes another block blocks the action.
     let mut conflicting = memory.checkpoint(ETH, slot(160)).expect("recorded");
     conflicting.data.source_height = bootstrap_height;
@@ -1407,7 +1442,7 @@ fn external_sender(network: SccpNetworkV1) -> Vec<u8> {
     let domain = u8::try_from(network.domain_id()).expect("SCCP domains fit in a byte");
     let body = keccak256(&[b"SCCP/FIXTURE/EXTERNAL/V1", &[domain]]);
     match network {
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             let mut bytes = vec![0; 4];
             bytes.extend_from_slice(&body);
             bytes
@@ -1451,17 +1486,11 @@ fn void_normalized(kind: &str, first_nonce: u64, count: u64, message_id: &[u8; 3
 
 fn transfer_vector(network: SccpNetworkV1) -> Value {
     let sender = external_sender(network);
-    let recipient = if network == SccpNetworkV1::TonTestnet {
-        // This row also passes through Core settlement, which opens the recipient's controller.
-        let key =
-            iroha_crypto::KeyPair::try_from_seed(vec![20; 32], iroha_crypto::Algorithm::Ed25519)
-                .expect("fixed recipient key");
-        let account = iroha_data_model::account::AccountId::new(key.public_key().clone());
-        iroha_data_model::account::AccountAddress::from_account_id(&account)
-            .and_then(|address| address.canonical_bytes())
-            .expect("canonical fixture recipient")
+    let recipient = if network.source_chain() == SccpNetworkV1::TonTestnet {
+        // These rows also pass through Core settlement, which opens the recipient's controller.
+        taira_account(20)
     } else {
-        taira_recipient()
+        taira_account(1)
     };
     let payload =
         SccpTransferPayloadV1::inbound(network, 7, 1, 1_000_000_000, sender.clone(), recipient)
@@ -1493,7 +1522,7 @@ fn transfer_vector(network: SccpNetworkV1) -> Value {
             entries.push(("log", log_value(&log)));
             entries.push(("normalized", transfer_normalized(&EMITTER, &payload)));
         }
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet | SccpNetworkV1::TonTestnetKusd => {
             let owner: [u8; 32] = sender[4..].try_into().expect("36-byte TON account");
             let body = ton_transfer_body(
                 &payload.message_id(&TAIRA).expect("id"),
@@ -1702,7 +1731,9 @@ fn ton_verifier_normalized(vector: &Value) -> Value {
     );
     let minter: [u8; 32] = field_bytes(vector, "minter").try_into().expect("32 bytes");
     let t0: u32 = 1_790_000_000;
-    let chain = match ton {
+    // A light client follows a chain, which the two testnet routes share.
+    let source = ton.source_chain();
+    let chain = match source {
         SccpNetworkV1::TonMainnet => SyntheticTonChainV1::new([0x54; 32]),
         SccpNetworkV1::TonTestnet => SyntheticTonChainV1::testnet([0x54; 32]),
         _ => panic!("expected a TON profile"),
@@ -1710,14 +1741,14 @@ fn ton_verifier_normalized(vector: &Value) -> Value {
     let mut memory = SccpLcMemoryStateV1::new();
     let initial = light_client::initialize_light_client(
         &memory,
-        ton,
+        source,
         SccpLcInitExpectationV1::Absent,
-        &SccpLightClientParamsV1::defaults_for(ton).expect("external"),
+        &SccpLightClientParamsV1::defaults_for(source).expect("external"),
         &chain.bootstrap(100, 0, t0, t0 + 65_536),
         u64::from(t0) * 1_000 + 60_000,
     )
     .expect("bootstrap");
-    memory.install(ton, &initial);
+    memory.install(source, &initial);
     let proof = chain.signed_event_proof(minter, event, t0 + 500);
     let event = light_client::verify_proof(&memory, ton, &proof, u64::from(t0 + 2_000) * 1_000)
         .expect("the TON vector verifies")
@@ -1868,9 +1899,10 @@ fn native_transfer_event_fixture_matches_the_verifier() {
             Some("ethereum-mainnet"),
             Some("bsc-mainnet"),
             Some("ton-mainnet"),
-            Some("ton-testnet")
+            Some("ton-testnet"),
+            Some("ton-testnet-kusd")
         ],
-        "one transfer vector per external source"
+        "one transfer vector per route"
     );
     assert_eq!(voids.len(), 2, "the EVM expired and frozen voids");
     assert!(

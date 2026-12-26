@@ -366,7 +366,7 @@ fn original_private_home_requires_canonical_single_root_geometry() {
             4 => tx.nexus.routing_policy.default_lane = LaneId::new(1),
             5 => tx.nexus.autoscale.enabled = true,
             6 => tx.nexus.autoscale.last_transition_height = 1,
-            7 => tx.world.dataspace_catalog = DataSpaceCatalog::default(),
+            7 => *tx.world.dataspace_catalog = DataSpaceCatalog::default(),
             _ => unreachable!(),
         }
         assert!(

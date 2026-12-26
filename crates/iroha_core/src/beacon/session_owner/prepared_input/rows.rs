@@ -37,17 +37,13 @@ macro_rules! bytes_field {
     };
 }
 macro_rules! signature_field {
-    ($owner:ty, $index:literal) => {
+    ($owner:ty, $index:literal $(, $seat:ident)?) => {
         impl DecodeField<$index, Signature> for $owner {
             type Value = ();
             fn decode_field(&mut self, field: CanonicalField<'_, Signature>) -> DecodeResult<()> {
+                let width = self.$($seat.)?algorithm.signature_payload_len();
                 field.with_payload(|bytes| {
-                    self.signature.decode_payload(bytes).map_err(|error| {
-                        crypto_error(
-                            error,
-                            iroha_crypto::Algorithm::BlsNormal.signature_payload_len(),
-                        )
-                    })
+                    self.signature.decode_payload(bytes).map_err(|error| crypto_error(error, width))
                 })
             }
         }
@@ -63,13 +59,16 @@ pub(super) trait Row: SerializePayload + Sized {
 
 pub(super) struct Peer {
     pub(super) key: PreparedPublicKeyDecode,
+    algorithm: Algorithm,
     width: usize,
     ready: bool,
 }
 impl Peer {
     fn new(source: &PublicKey, budget: &AllocationBudget) -> Result<Self, SessionGraphError> {
+        let (algorithm, key) = public_key(source, budget)?;
         Ok(Self {
-            key: public_key(source, budget)?,
+            key,
+            algorithm,
             width: source.retained_allocation_layout().size(),
             ready: false,
         })
@@ -104,11 +103,11 @@ impl DecodeField<0, PublicKey> for Peer {
         if bytes
             .first()
             .copied()
-            .and_then(|tag| iroha_crypto::Algorithm::try_from(tag).ok())
-            != Some(iroha_crypto::Algorithm::BlsNormal)
+            .and_then(|tag| Algorithm::try_from(tag).ok())
+            != Some(self.algorithm)
         {
             return Err(norito::Error::InvalidValue {
-                context: "DKG seat requires a canonical BLS normal key",
+                context: "DKG key differs from the authenticated identity algorithm",
             }
             .into());
         }
@@ -146,15 +145,17 @@ impl PreparedRecipient {
         source: &PublicKey,
         budget: &AllocationBudget,
     ) -> Result<Self, SessionGraphError> {
+        let validator = Peer::new(source, budget)?;
+        let algorithm = validator.algorithm;
         Ok(Self {
             recipient_index: 0,
-            validator: Peer::new(source, budget)?,
+            validator,
             x25519_public_key: [0; 32],
             mlkem768_public_key: Bytes::new(
                 soranet_pq::MlKemSuite::MlKem768.public_key_len(),
                 budget,
             )?,
-            signature: signature(budget)?,
+            signature: signature(algorithm, budget)?,
             ready: false,
         })
     }
@@ -171,7 +172,7 @@ impl DecodeField<1, PeerId> for PreparedRecipient {
 }
 inline_field!(PreparedRecipient, 2, x25519_public_key, [u8; 32]);
 bytes_field!(PreparedRecipient, 3, mlkem768_public_key);
-signature_field!(PreparedRecipient, 4);
+signature_field!(PreparedRecipient, 4, validator);
 impl Row for PreparedRecipient {
     type Wire = GlobalThresholdBeaconDkgRecipientKeyV1;
     fn decode(&mut self, bytes: &[u8]) -> DecodeResult<()> {
@@ -222,11 +223,13 @@ pub(super) struct PreparedDealer {
     pub(super) coefficient_commitments: CopySequence<[u8; 96]>,
     pub(super) constant_term_proof: GlobalThresholdBeaconDkgConstantProofV1,
     pub(super) signature: PreparedSignatureDecode,
+    algorithm: Algorithm,
     ready: bool,
 }
 impl PreparedDealer {
     pub(super) fn new(
         threshold: u16,
+        algorithm: Algorithm,
         budget: &AllocationBudget,
     ) -> Result<Self, SessionGraphError> {
         Ok(Self {
@@ -236,7 +239,8 @@ impl PreparedDealer {
                 commitment: [0; 96],
                 response: [0; 32],
             },
-            signature: signature(budget)?,
+            signature: signature(algorithm, budget)?,
+            algorithm,
             ready: false,
         })
     }
@@ -310,10 +314,14 @@ pub(super) struct Edge {
     pub(super) mlkem768_ciphertext: Bytes,
     pub(super) encrypted_share: Bytes,
     pub(super) signature: PreparedSignatureDecode,
+    algorithm: Algorithm,
     ready: bool,
 }
 impl Edge {
-    pub(super) fn new(budget: &AllocationBudget) -> Result<Self, SessionGraphError> {
+    pub(super) fn new(
+        algorithm: Algorithm,
+        budget: &AllocationBudget,
+    ) -> Result<Self, SessionGraphError> {
         Ok(Self {
             dealer_index: 0,
             recipient_index: 0,
@@ -329,7 +337,8 @@ impl Edge {
                 iroha_crypto::threshold_bls::DAS_REN_PRIVATE_SHARE_CIPHERTEXT_BYTES_V1,
                 budget,
             )?,
-            signature: signature(budget)?,
+            signature: signature(algorithm, budget)?,
+            algorithm,
             ready: false,
         })
     }
@@ -406,17 +415,22 @@ pub(super) struct Acceptance {
     pub(super) encrypted_share_hash: [u8; 32],
     pub(super) accepted_height: u64,
     pub(super) signature: PreparedSignatureDecode,
+    algorithm: Algorithm,
     ready: bool,
 }
 impl Acceptance {
-    pub(super) fn new(budget: &AllocationBudget) -> Result<Self, SessionGraphError> {
+    pub(super) fn new(
+        algorithm: Algorithm,
+        budget: &AllocationBudget,
+    ) -> Result<Self, SessionGraphError> {
         Ok(Self {
             dealer_index: 0,
             recipient_index: 0,
             dealer_commitment_hash: [0; 32],
             encrypted_share_hash: [0; 32],
             accepted_height: 0,
-            signature: signature(budget)?,
+            signature: signature(algorithm, budget)?,
+            algorithm,
             ready: false,
         })
     }

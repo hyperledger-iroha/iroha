@@ -5,6 +5,12 @@ summary: Standard operating procedure for SNNet-1b salt rotation & recovery.
 
 # SoraNet Salt Rotation SOP
 
+> **Mostly not implemented.** The code can render and check a `SaltAnnouncementV1`
+> (`tools/soranet-handshake-harness`), and a gateway loads such files from a local
+> directory (`torii.sorafs_gateway.salt_schedule_dir`). The signed envelope, the Torii
+> routes, IPNS publication, use by relays and clients, the `soranet_salt_*` metrics and
+> `check_soranet_salt_skew.sh` do not exist.
+
 This runbook is the canonical operating procedure for publishing the daily
 SoraNet salt announcement defined by SNNet-1b. It supersedes earlier draft
 notes and is binding for Salt Council members, directory operators, and relay

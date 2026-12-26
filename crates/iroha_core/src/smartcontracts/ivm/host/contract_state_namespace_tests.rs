@@ -714,8 +714,7 @@ fn state_get_reserves_exact_available_gas_for_base_overlay_miss_and_tombstone() 
 /// The activation receipts carry authority. Every key a deployed contract writes is scoped to its
 /// own namespace, and a path its interface does not declare is refused outright. Generic programs
 /// cannot reach these syscalls at all
-/// (`generic_summary_rejects_contract_only_syscalls_with_stable_reason`), and a proved artifact
-/// cannot name a receipt (`pipeline::overlay`).
+/// (`generic_summary_rejects_contract_only_syscalls_with_stable_reason`).
 #[test]
 fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
     let declared: StatePath = "declared_user_key".parse().unwrap();
@@ -725,6 +724,9 @@ fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
         "runtime/taira_keyed_state/profile_cutover/certificate",
         "runtime/taira_read_scope/certificate",
         "runtime/taira_parliament_bootstrap/certificate",
+        crate::runtime::lifecycle_activation::taira_migration::CERTIFICATE_PATH,
+        "runtime/parliament_candidate_activation/grant",
+        "runtime/parliament_candidate_activation/certificate",
         "sorafs/repair/certificate",
     ] {
         let receipt: StatePath = text.parse().unwrap();
@@ -750,6 +752,35 @@ fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
             assert!(host.durable_state_overlay.is_empty(), "{text}");
         }
     }
+}
+
+#[test]
+fn parliament_citizen_restrictions_reject_artifacts_and_generic_writes() {
+    for suffix in ["", "/slashed_until_ms/00", "/suspended_until_ms/00"] {
+        let path: StatePath = format!("sc/native/parliament_citizen_v1{suffix}")
+            .parse()
+            .unwrap();
+        assert!(validate_reserve_durable_state_path(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_write_allowed(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_read_allowed(&path).is_err());
+    }
+    let other: StatePath = "sc/native/parliament_citizen_v1x/key".parse().unwrap();
+    assert!(validate_reserve_durable_state_path(&other).is_ok());
+}
+
+#[test]
+fn native_payment_return_allowance_rejects_durable_artifacts_and_generic_calls() {
+    for text in [
+        "sc/native/payment_return_v1",
+        "sc/native/payment_return_v1/paid",
+    ] {
+        let path: StatePath = text.parse().unwrap();
+        assert!(validate_reserve_durable_state_path(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_read_allowed(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_write_allowed(&path).is_err());
+    }
+    let other: StatePath = "sc/native/payment_return_v1x/paid".parse().unwrap();
+    assert!(validate_reserve_durable_state_path(&other).is_ok());
 }
 
 #[test]
@@ -857,5 +888,29 @@ fn fi_receipt_physical_namespace_is_opaque_without_reserving_old_logical_keys() 
         vm.set_register(10, ptr);
         host.syscall(ivm_sys::SYSCALL_STATE_DEL, &mut vm).unwrap();
         assert_eq!(host.durable_state_overlay.get(&path), Some(&None));
+    }
+}
+
+#[test]
+fn sealed_commitment_namespace_refuses_generic_set_and_delete() {
+    let mut host = local_contract_host(fixture_account("alice"));
+    let mut vm = IVM::new(10_000);
+    let path: StatePath = format!("sealed_tx_commitment_{}", "ab".repeat(32))
+        .parse()
+        .unwrap();
+    let path_ptr = store_state_path_tlv(&mut vm, &path);
+    let value_ptr = store_tlv(
+        &mut vm,
+        PointerType::NoritoBytes,
+        &norito::to_bytes(&7_u64).unwrap(),
+    );
+    for syscall in [ivm_sys::SYSCALL_STATE_SET, ivm_sys::SYSCALL_STATE_DEL] {
+        vm.set_register(10, path_ptr);
+        vm.set_register(11, value_ptr);
+        assert!(matches!(
+            host.syscall(syscall, &mut vm),
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+        ));
+        assert!(host.durable_state_overlay.is_empty());
     }
 }

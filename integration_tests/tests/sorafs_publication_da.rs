@@ -191,14 +191,15 @@ async fn finalized_inclusion(
                         .find(|pin| pin.storage_ticket == receipt.storage_ticket)
                 })
                 .ok_or_else(|| eyre!("authenticated inclusion block omitted the pin"))?;
-            ensure!(
-                pin == &pin_proof.intent
-                    && pin.authorization.owner == cli_publisher_id()
-                    && pin
-                        .pin_scope_authorization
-                        .has_valid_canonical_signatures(&expected.pin_scope_digest())
-                    && pin.authorization.has_valid_canonical_signatures()
-            );
+            ensure!(pin == &pin_proof.intent && pin.authorization.owner == cli_publisher_id());
+            // Each witness set verifies or says why not: a verifier this build lacks
+            // reads apart from a refused witness.
+            pin.pin_scope_authorization
+                .verify_canonical_signatures(&expected.pin_scope_digest())
+                .map_err(|error| eyre!("finalized pin-scope witnesses: {error}"))?;
+            pin.authorization
+                .verify_canonical_signatures()
+                .map_err(|error| eyre!("finalized ingest authorization witnesses: {error}"))?;
             // A different in-flight ordinary publication transaction can win the proposer race.
             // Authenticate a positive fee from the actual inclusion block's execution outputs.
             let charged = (0..block.network_entrypoint_count()).find_map(|index| {
@@ -618,6 +619,8 @@ fn four_peer_multipart_da_publication_and_cold_parity_recovery() -> Result<()> {
         let paid = SetParameter::new(Parameter::Custom(fees.into_custom_parameter()?));
         let published = Box::pin(create_publication_network(
             |builder| builder.with_genesis_instruction(paid),
+            3,
+            ADMISSION_SECS,
             configure_da,
         ))
         .await?;

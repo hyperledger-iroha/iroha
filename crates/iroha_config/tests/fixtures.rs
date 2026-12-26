@@ -225,6 +225,13 @@ fn minimal_config_snapshot() {
         defaults::runtime_provider_broker::ENDPOINT_PATH,
         "<platform-default broker endpoint>",
     );
+    // PathBuf::join inserts native separators at these three boundaries.
+    // Keep the rest of the debug view, including string escapes, exact.
+    #[cfg(windows)]
+    let rendered = rendered
+        .replace(r"tests/fixtures\\", "tests/fixtures/")
+        .replace(r".\\storage-sumeragi-", "./storage-sumeragi-")
+        .replace(r"./storage\\sccp/", "./storage/sccp/");
     expect_file!["fixtures/minimal_config_snapshot.txt"].assert_eq(&format!("{rendered}\n"));
 }
 /// A minimal node config inherits application-sized budgets without deployment overrides.
@@ -377,7 +384,17 @@ fn torii_ram_lfe_parses() {
     let program = &runtime.programs[0];
     let expected_program_id = "phone_retail".parse().expect("program id");
     assert_eq!(program.program_id, expected_program_id);
-    assert_eq!(program.secret.as_bytes(), &[0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(
+        program.secret.as_bytes(),
+        [0x01, 0x02, 0x03, 0x04].repeat(8)
+    );
+    let expected_signer = KeyPair::try_from_seed(vec![0x5a; 32], Algorithm::MlDsa87).unwrap();
+    assert_eq!(
+        KeyPair::from_private_key(program.signer_private_key.clone())
+            .unwrap()
+            .public_key(),
+        expected_signer.public_key()
+    );
     assert_eq!(
         program.hidden_program,
         iroha_crypto::default_bfv_programmed_hidden_program(),
@@ -437,6 +454,42 @@ fn torii_max_content_len_defaults_to_sixty_four_megabytes() {
         "minimal configs must retain the per-query phase when aggregate concurrency increases"
     );
 }
+
+#[test]
+fn torii_endpoint_execution_has_an_independent_finite_limit() {
+    let default = load_config_from_fixtures("minimal_with_trusted_peers.toml").unwrap();
+    assert_eq!(
+        default.torii.endpoint_execution_max_bytes.get(),
+        512 * 1024 * 1024
+    );
+    let read_limit = |bytes: u64| {
+        ConfigReader::new()
+            .without_env()
+            .read_toml_with_extends(fixtures_dir().join("minimal_with_trusted_peers.toml"))
+            .unwrap()
+            .with_toml_source(TomlSource::inline(
+                format!("[torii]\nendpoint_execution_max_bytes = {bytes}")
+                    .parse()
+                    .unwrap(),
+            ))
+            .read_and_complete::<UserConfig>()
+            .unwrap()
+            .parse()
+    };
+    let explicit = read_limit(4096).unwrap();
+    assert_eq!(explicit.torii.endpoint_execution_max_bytes.get(), 4096);
+    assert_eq!(
+        explicit.pipeline.ivm_execution_max_bytes,
+        default.pipeline.ivm_execution_max_bytes
+    );
+    assert_eq!(
+        explicit.torii.query_fanout_max_retained_bytes.get(),
+        default.torii.query_fanout_max_retained_bytes.get()
+    );
+    let error = read_limit(0).unwrap_err();
+    assert!(format!("{error:?}").contains("torii.endpoint_execution_max_bytes must be positive"));
+}
+
 #[test]
 fn sccp_history_cache_has_its_own_finite_default_and_exact_override() {
     let default = load_config_from_fixtures("minimal_with_trusted_peers.toml").unwrap();
@@ -679,6 +732,13 @@ fn nexus_atomic_private_settlement_local_custody_loads_from_fixture() {
     let private = &config.nexus.atomic_private_settlement;
     assert_eq!(private.sidecar_max_records.get(), 512);
     assert_eq!(private.sidecar_max_total_bytes.get(), 6_442_450_944);
+    assert_eq!(private.sidecar_max_unbound_records_per_sponsor.get(), 48);
+    assert_eq!(
+        private.sidecar_max_unbound_bytes_per_sponsor.get(),
+        603_979_776
+    );
+    assert_eq!(private.max_inflight_requests.get(), 64);
+    assert_eq!(private.max_inflight_requests_per_account.get(), 12);
 }
 
 #[test]
@@ -753,6 +813,9 @@ fn nexus_atomic_private_settlement_local_custody_bounds_are_exact() {
             atomic_private_settlement: NexusAtomicPrivateSettlement {
                 sidecar_max_records: records,
                 sidecar_max_total_bytes: bytes,
+                // The sponsor quotas stay omitted, so they derive from these
+                // totals and this matrix exercises only the store bounds.
+                ..NexusAtomicPrivateSettlement::default()
             },
             ..Nexus::default()
         };
@@ -770,6 +833,173 @@ fn nexus_atomic_private_settlement_local_custody_bounds_are_exact() {
                     .sidecar_max_total_bytes
                     .get(),
                 bytes
+            );
+        }
+    }
+}
+
+#[test]
+fn nexus_atomic_private_settlement_admission_bounds_are_exact() {
+    use defaults::nexus::atomic_private_settlement::{
+        MAX_INFLIGHT_REQUESTS, MAX_INFLIGHT_REQUESTS_LIMIT, MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
+        SIDECAR_MAX_RECORDS, SIDECAR_MAX_TOTAL_BYTES, SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+        SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR,
+    };
+    use iroha_config::parameters::user::{Nexus, NexusAtomicPrivateSettlement};
+    use iroha_config_base::util::Emitter;
+
+    // Defaults stay inside the store totals and the in-flight ceiling.
+    const _: () = assert!(SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR <= SIDECAR_MAX_RECORDS);
+    const _: () = assert!(SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR <= SIDECAR_MAX_TOTAL_BYTES);
+    const _: () = assert!(MAX_INFLIGHT_REQUESTS_PER_ACCOUNT <= MAX_INFLIGHT_REQUESTS);
+    const _: () = assert!(MAX_INFLIGHT_REQUESTS <= MAX_INFLIGHT_REQUESTS_LIMIT);
+
+    let base = NexusAtomicPrivateSettlement::default();
+    // Expected (sponsor records, sponsor bytes, in-flight, per-account), or
+    // `None` when the configuration is refused.
+    let defaults = Some((
+        SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR,
+        SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+        MAX_INFLIGHT_REQUESTS,
+        MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
+    ));
+    let cases: [(
+        &str,
+        NexusAtomicPrivateSettlement,
+        Option<(u32, u64, u32, u32)>,
+    ); 13] = [
+        ("defaults", base, defaults),
+        (
+            "omitted children follow lowered parents",
+            NexusAtomicPrivateSettlement {
+                sidecar_max_records: 16,
+                sidecar_max_total_bytes: 1 << 20,
+                max_inflight_requests: 4,
+                ..base
+            },
+            Some((16, 1 << 20, 4, 4)),
+        ),
+        (
+            "explicit children are kept",
+            NexusAtomicPrivateSettlement {
+                sidecar_max_unbound_records_per_sponsor: Some(5),
+                sidecar_max_unbound_bytes_per_sponsor: Some(7),
+                max_inflight_requests_per_account: Some(3),
+                ..base
+            },
+            Some((5, 7, MAX_INFLIGHT_REQUESTS, 3)),
+        ),
+        (
+            "sponsor records equal to the store",
+            NexusAtomicPrivateSettlement {
+                sidecar_max_unbound_records_per_sponsor: Some(base.sidecar_max_records),
+                ..base
+            },
+            Some((
+                base.sidecar_max_records,
+                SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+                MAX_INFLIGHT_REQUESTS,
+                MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
+            )),
+        ),
+        (
+            "zero sponsor records",
+            NexusAtomicPrivateSettlement {
+                sidecar_max_unbound_records_per_sponsor: Some(0),
+                ..base
+            },
+            None,
+        ),
+        (
+            "explicit sponsor records above the store",
+            NexusAtomicPrivateSettlement {
+                sidecar_max_unbound_records_per_sponsor: Some(base.sidecar_max_records + 1),
+                ..base
+            },
+            None,
+        ),
+        (
+            "zero sponsor bytes",
+            NexusAtomicPrivateSettlement {
+                sidecar_max_unbound_bytes_per_sponsor: Some(0),
+                ..base
+            },
+            None,
+        ),
+        (
+            "explicit sponsor bytes above the store",
+            NexusAtomicPrivateSettlement {
+                sidecar_max_unbound_bytes_per_sponsor: Some(base.sidecar_max_total_bytes + 1),
+                ..base
+            },
+            None,
+        ),
+        (
+            "zero in-flight requests",
+            NexusAtomicPrivateSettlement {
+                max_inflight_requests: 0,
+                ..base
+            },
+            None,
+        ),
+        (
+            "in-flight requests at the ceiling",
+            NexusAtomicPrivateSettlement {
+                max_inflight_requests: MAX_INFLIGHT_REQUESTS_LIMIT,
+                ..base
+            },
+            Some((
+                SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR,
+                SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR,
+                MAX_INFLIGHT_REQUESTS_LIMIT,
+                MAX_INFLIGHT_REQUESTS_PER_ACCOUNT,
+            )),
+        ),
+        (
+            "in-flight requests above the ceiling",
+            NexusAtomicPrivateSettlement {
+                max_inflight_requests: MAX_INFLIGHT_REQUESTS_LIMIT + 1,
+                ..base
+            },
+            None,
+        ),
+        (
+            "zero per-account requests",
+            NexusAtomicPrivateSettlement {
+                max_inflight_requests_per_account: Some(0),
+                ..base
+            },
+            None,
+        ),
+        (
+            "explicit per-account requests above the global bound",
+            NexusAtomicPrivateSettlement {
+                max_inflight_requests_per_account: Some(base.max_inflight_requests + 1),
+                ..base
+            },
+            None,
+        ),
+    ];
+    for (label, settlement, expected) in cases {
+        let mut emitter = Emitter::<ParseError>::new();
+        let nexus = Nexus {
+            atomic_private_settlement: settlement,
+            ..Nexus::default()
+        };
+        let parsed = nexus.parse(&mut emitter);
+        assert_eq!(parsed.is_some(), expected.is_some(), "{label}");
+        assert_eq!(emitter.into_result().is_ok(), expected.is_some(), "{label}");
+        if let (Some(actual), Some((records, bytes, inflight, per_account))) = (parsed, expected) {
+            let actual = actual.atomic_private_settlement;
+            assert_eq!(
+                (
+                    actual.sidecar_max_unbound_records_per_sponsor.get(),
+                    actual.sidecar_max_unbound_bytes_per_sponsor.get(),
+                    actual.max_inflight_requests.get(),
+                    actual.max_inflight_requests_per_account.get(),
+                ),
+                (records, bytes, inflight, per_account),
+                "{label}"
             );
         }
     }
@@ -2066,7 +2296,7 @@ fn taira_config_enables_untrusted_cid_hosting() {
         .collect();
     assert_eq!(
         dataspace_aliases,
-        ["universal", "dpn", "is2", "bpng", "cbsi", "is"],
+        ["universal", "dpn", "is2", "public", "cbsi", "is"],
         "only physically distinct validator/storage topologies belong in the dataspace catalog"
     );
     let universal = &dataspaces[0];
@@ -2124,7 +2354,7 @@ fn taira_config_enables_untrusted_cid_hosting() {
             ("zk", "universal"),
             ("dpn", "dpn"),
             ("is2", "is2"),
-            ("bpng", "bpng"),
+            ("public", "public"),
             ("cbsi", "cbsi"),
             ("is", "is"),
         ],
@@ -2300,25 +2530,10 @@ fn taira_config_enables_untrusted_cid_hosting() {
             "Taira must not retain retired Inrou selector `{retired}`"
         );
     }
-    let egress = runtime
-        .get("egress")
-        .and_then(TomlValue::as_table)
-        .expect("Taira must configure Soracloud egress budgets");
-    assert_eq!(
-        egress.get("default_allow").and_then(TomlValue::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        egress
-            .get("rate_per_minute")
-            .and_then(TomlValue::as_integer),
-        Some(600)
-    );
-    assert_eq!(
-        egress
-            .get("max_bytes_per_minute")
-            .and_then(TomlValue::as_integer),
-        Some(100 * 1024 * 1024)
+    // Guests have no outbound network, so a budget here would promise a limit that no code applies.
+    assert!(
+        !runtime.contains_key("egress"),
+        "Taira must not configure an unenforced Soracloud egress budget"
     );
     assert_eq!(
         runtime
@@ -2512,7 +2727,7 @@ fn gost_config_rejects_tc26_consensus_keys() {
     let message = strip_ansi_codes(&format!("{error:?}"));
     assert_contains!(
         message,
-        "public_key/private_key must be BLS-normal for consensus"
+        "public_key/private_key must be ML-DSA-65 or BLS-normal for consensus"
     );
 }
 #[test]
@@ -2597,8 +2812,7 @@ fn nexus_evidence_preparation_pool_covers_all_offenders_and_local_observations()
 
     let prune_plan = defaults::nexus::storage::CONSENSUS_EVIDENCE_PRUNE_PLAN_BYTES;
     let pending_plan = defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES;
-    let pending_peer_keys =
-        defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_PEER_KEYS_MAX_BYTES;
+    let pending_max = defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_MAX_BYTES;
     let one_plan = defaults::nexus::storage::CONSENSUS_EVIDENCE_ONE_PLAN_BYTES;
     assert_eq!(prune_plan, 3_968);
     assert_eq!(
@@ -2608,16 +2822,18 @@ fn nexus_evidence_preparation_pool_covers_all_offenders_and_local_observations()
             * std::mem::size_of::<defaults::nexus::storage::ConsensusPenaltyPendingEntry>()
     );
     assert_eq!(
-        defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES,
+        defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES,
         49
     );
     assert_eq!(
-        pending_peer_keys,
-        4 * 31
-            * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS
-            * defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES
+        defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES,
+        1_953
     );
-    assert_eq!(one_plan, prune_plan + pending_plan + pending_peer_keys);
+    let row = std::mem::size_of::<defaults::nexus::storage::ConsensusPenaltyPendingEntry>();
+    let bls = 1_024 * (row + 49);
+    let ml_dsa = 31 * (row + 1_953);
+    assert_eq!(pending_max, 4 * 31 * bls.max(ml_dsa));
+    assert_eq!(one_plan, prune_plan + pending_max);
     assert_eq!(
         NexusStorage::default().consensus_evidence_preparation_bytes,
         8 * one_plan + 9 * 1024 * 1024
@@ -2655,7 +2871,7 @@ fn nexus_evidence_preparation_pool_covers_all_offenders_and_local_observations()
 }
 
 #[test]
-fn nexus_stake_index_pool_is_finite_and_admits_one_share_group_and_account_keys() {
+fn nexus_stake_index_pool_is_finite_and_admits_one_share_group_with_inline_accounts() {
     use iroha_config::parameters::{
         defaults,
         user::{Nexus, NexusStorage},
@@ -2681,7 +2897,7 @@ fn nexus_stake_index_pool_is_finite_and_admits_one_share_group_and_account_keys(
         };
         let actual = nexus
             .parse(&mut emitter)
-            .expect("one share, group and three Ed25519 key copies fit");
+            .expect("one self-bonded share and its group fit with all quantity charges");
         emitter.into_result().expect("valid finite index pool");
         assert_eq!(actual.storage.consensus_stake_index_bytes, bytes);
     }
@@ -2696,7 +2912,7 @@ fn nexus_stake_index_pool_is_finite_and_admits_one_share_group_and_account_keys(
     assert!(nexus.parse(&mut emitter).is_none());
     let error = emitter
         .into_result()
-        .expect_err("partial nested-and-flat backing must fail");
+        .expect_err("one byte below the stake-index minimum must fail");
     let expected =
         format!("nexus.storage.consensus_stake_index_bytes must be at least {minimum} bytes");
     assert_contains!(strip_ansi_codes(&format!("{error:?}")), expected.as_str());

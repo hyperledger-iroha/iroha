@@ -410,11 +410,30 @@ test("package publishes the exact general-purpose subpath inventory", () => {
     "./race",
     "./smart-contract-deployment",
     "./sorafs",
+    "./stock-settlement",
     "./sumeragi-typed",
     "./torii",
     "./torii-browser",
     "./transaction-codec",
   ]);
+});
+
+test("Stock approval and receipt verification ship on the dedicated typed subpath", async () => {
+  assert.deepEqual(packageJson.exports["./stock-settlement"], {
+    types: "./stock-settlement.d.ts",
+    browser: "./dist/stockSettlement.js",
+    import: "./dist/stockSettlement.js",
+  });
+  assert.deepEqual(packageJson.typesVersions["*"]["stock-settlement"], ["./stock-settlement.d.ts"]);
+  assert.ok(packageJson.files.includes("stock-settlement.d.ts"));
+  const stock = await import("@iroha/iroha-js/stock-settlement");
+  for (const name of [
+    "approveStockSettlementV1", "approveStockClaimV1",
+    "verifyNativeStockFinalityV1", "verifyNativeStockReceiptV1",
+  ]) {
+    assert.equal(typeof stock[name], "function", name);
+    assert.equal(Object.hasOwn(packageExports, name), false, name);
+  }
 });
 
 test("package publishes the typed Sumeragi parser through its lazy subpath", () => {
@@ -507,12 +526,17 @@ test("package Nexus browser export has an enforced browser-only dependency graph
   assert.deepEqual(
     inputs.filter((input) => input.startsWith("dist/")).sort(),
     [
+      "dist/accountControllerRead.js",
+      "dist/accountId.js",
+      "dist/accountIdCommitment.js",
       "dist/address.js",
       "dist/addressErrors.js",
       "dist/addressPrimitives.js",
       "dist/aigisVerify.js",
+      "dist/authorityWitness.js",
       "dist/blake2b.js",
       "dist/blockProofVerification.js",
+      "dist/canonicalLimits.js",
       "dist/commonLiterals.js",
       "dist/connect.browser.js",
       "dist/connectApproval.js",
@@ -557,13 +581,16 @@ test("package Nexus browser export has an enforced browser-only dependency graph
       "dist/normalizers.js",
       "dist/numericV1.js",
       "dist/offchainSigning.js",
+      "dist/pipelineTransactionStatus.js",
       "dist/privacyExact12Network.js",
       "dist/privacyX509Wire.js",
       "dist/proofAttachment.js",
       "dist/retailFeeAssessment.js",
       "dist/sorafsReplicationProfiles.js",
       "dist/strictLosslessJson.js",
+      "dist/toriiBoundedResponse.js",
       "dist/transactionCodec.js",
+      "dist/transactionSubmissionReceipt.js",
       "dist/validationError.js",
       "dist/validationThrow.js",
     ],
@@ -612,7 +639,11 @@ test("package Nexus browser defaults build, finalize, and submit the shared cano
     toriiBaseUrl: "https://torii.example",
     async fetchImpl(url, init) {
       submissions.push({ url, init, body: Uint8Array.from(init.body) });
-      return mockNexusResponse(204);
+      const hash = nexusFixture.expected.signed_transaction_hash_hex;
+      return mockNexusResponse(202, "", {
+        "x-iroha-entrypoint-hash": hash,
+        "x-iroha-signed-transaction-hash": hash,
+      });
     },
   });
   const draft = client.buildTransferDraft({
@@ -645,6 +676,7 @@ test("package Nexus browser defaults build, finalize, and submit the shared cano
     nexusFixture.expected.signed_transaction_hash_hex,
   );
   assert.equal(submissions.length, 1);
+  assert.equal(receipt.submission, null);
   assert.equal(submissions[0].url, "https://torii.example/v1/pipeline/transactions");
   assert.equal(submissions[0].init.method, "POST");
   assert.equal(submissions[0].init.headers["Content-Type"], "application/x-norito");

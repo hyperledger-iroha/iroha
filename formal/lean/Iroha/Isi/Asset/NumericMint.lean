@@ -85,6 +85,7 @@ theorem Mint.token (a k q w v) (h : (Mint.exec a k q).run w = .ok ((),v)) :
 
 isi "iroha.mint" / "Asset" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Mint<Quantity, Asset>",
+    "crates/iroha_core/src/state.rs::fn stored_asset_definition<'world>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn asset_quantity_fields<'world>(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_mint_asset(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
@@ -102,6 +103,7 @@ isi "iroha.mint" / "Asset" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn assert_numeric_spec_with(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_usage_policy_for_accounts<'a>(",
     "crates/iroha_core/src/state.rs::pub fn numeric_spec_for(",
+    "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
     "crates/iroha_core/src/retail_fee.rs::fn registry(",
     "crates/iroha_core/src/retail_fee.rs::fn project(",
     "crates/iroha_core/src/retail_fee.rs::fn funds_available(",

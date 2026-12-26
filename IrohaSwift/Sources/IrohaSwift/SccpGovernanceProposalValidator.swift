@@ -10,7 +10,11 @@ struct SccpGovernanceProposalValidator {
         "route", "route_control", "light_client", "parameters", "forgery_hold",
         "fast_hold", "fast_pause_control",
     ]
-    private static let networks = ["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]
+    private static let networks = [
+        "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "ton_testnet_kusd",
+    ]
+    // This route is verified by the light client of `ton_testnet` and has none of its own.
+    private static let networksWithoutLightClient: Set<String> = ["ton_testnet_kusd"]
     private static let actions: [String: (subject: String, fields: Set<String>)] = [
         "register_route": ("route", ["revision", "deployment", "initial_committee", "max_wrapped_supply"]),
         "activate_revision": ("route", ["revision"]),
@@ -36,7 +40,7 @@ struct SccpGovernanceProposalValidator {
         "committee_heartbeat_ms": 3_600_000...safeMaximum,
         "forgery_evidence_grace_ms": 86_400_000...2_592_000_000,
         "destination_progress_cap_ms": 0...2_592_000_000,
-        "outbound_ttl_ms": 86_400_000...7_776_000_000,
+        "outbound_ttl_ms": 86_400_000...2_502_000_000,
         "max_exempt_transactions_per_block": 8...1024,
         "fast_pause_panel_seats": 5...9,
         "fast_pause_panel_term_ms": 3_600_000...safeMaximum,
@@ -86,7 +90,7 @@ struct SccpGovernanceProposalValidator {
 
     private func isTon(_ index: Int) -> Bool {
         let profile = Self.networks[index]
-        return profile == "ton_mainnet" || profile == "ton_testnet"
+        return ["ton_mainnet", "ton_testnet", "ton_testnet_kusd"].contains(profile)
     }
 
     private func network(_ value: ToriiJSONValue?, _ label: String) throws -> Int {
@@ -110,6 +114,10 @@ struct SccpGovernanceProposalValidator {
         let fields = shape.subject == "parameters" ? shape.fields : shape.fields.union(["network"])
         let body = try object(entry["payload"], fields, label)
         let net = shape.subject == "parameters" ? 0 : try network(body["network"], "\(label).network")
+        guard shape.subject != "light_client" || !Self.networksWithoutLightClient.contains(Self.networks[net])
+        else {
+            throw invalid("\(label).network must name a network with its own light client")
+        }
         if shape.fields.contains("revision") {
             try uint(body["revision"], "\(label).revision", 1...UInt64(UInt32.max))
         }
@@ -211,6 +219,10 @@ struct SccpGovernanceProposalValidator {
             let derived = isTon(net) && ["ws_bound_ms", "checkpoint_stride"].contains(field)
             try uint(params[field], "\(label).\(field)", derived ? 0...0 : 1...Self.safeMaximum)
         }
+        let retention = try uint(params["set_retention_ms"], "\(label).set_retention_ms")
+        guard try uint(params["ws_bound_ms"], "\(label).ws_bound_ms") <= retention else {
+            throw invalid("\(label).set_retention_ms must be at least ws_bound_ms")
+        }
         for field in counts {
             try uint(params[field], "\(label).\(field)", 1...UInt64(UInt32.max))
         }
@@ -274,7 +286,8 @@ struct SccpGovernanceProposalValidator {
         // Each operand is at most 2^53 - 1. UInt64 keeps the joint bounds exact
         // (including products above the safe Double range) without overflowing.
         let floor = values["fast_pause_hold_ms"]! + 2 * values["committee_heartbeat_ms"]! + 86_400_000
-        guard values["committee_validity_ms"]! >= floor,
+        let sendHorizon = values["outbound_ttl_ms"]! + values["committee_heartbeat_ms"]! + 86_400_000
+        guard values["committee_validity_ms"]! >= max(floor, sendHorizon),
             2 * values["fast_pause_seat_accept_window_ms"]! <= values["fast_pause_panel_term_ms"]!
         else {
             throw invalid("\(label) violates the committee validity or panel acceptance window bound")

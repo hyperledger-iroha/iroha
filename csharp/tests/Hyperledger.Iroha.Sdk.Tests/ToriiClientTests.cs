@@ -20,14 +20,14 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 public sealed partial class ToriiClientTests
 {
     private const string AccountOnboardingToken = "0123456789abcdef0123456789ABCDEF";
-    private const string OnboardingFixtureAuthority = "sorauﾛ1PﾀR2LBﾃﾋQ8ﾅﾚHｱﾍmtX5Aﾉｽ2ｽヱﾙVｳﾁoJXWpﾄﾖFｸｼ8RC99U";
-    private const string OnboardingFixtureAccountId = "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L";
+    private const string OnboardingFixtureAuthority = "soraQﾌﾆﾋｽﾊｼNｴmﾓｲbRDﾇﾜｲﾖｦimﾅMｸﾒRﾚVﾚCsQﾇｳobe614mﾈEｶCxﾘqVｳfﾄｱｴｲﾘﾓﾘYEQ51U";
+    private const string OnboardingFixtureAccountId = "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5";
     private static readonly NetworkId OnboardingFixtureNetworkId = NetworkId.Parse(CanonicalNetworkId);
     private static readonly NetworkId SharedOnboardingReceiptNetworkId = NetworkId.Parse(
         "hash:401B9BA192DD11919F87FA6C430F475D80F8BD0B7F83EF1B858977A5CE203769#AE2D");
     private const string OnboardingFixtureAlias = "merchant@banka.paynet";
     private static readonly byte[] CanonicalPrivateKeySeed = Convert.FromHexString("616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032");
-    private const string CanonicalAccountId = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+    private const string CanonicalAccountId = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string CanonicalNetworkId = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private const string AlternateNetworkId = "hash:82531CE8EAE8BFF6BEECA4698BFD13A3BC8BEC5F0EE0D23D428C97FC17AB0F3B#3E94";
     private static readonly string MultisigMemberAccountId1 = TestAccountId(0x41);
@@ -101,7 +101,7 @@ public sealed partial class ToriiClientTests
         "hash:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB#ABA2";
     private const string ContractManifestAbiHashLiteral =
         "hash:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD#F071";
-    private static readonly string ToriiTransactionHashHex = new('c', 64);
+    private static readonly string ToriiTransactionHashHex = new string('c', 63) + "d";
     private static readonly string VpnQuoteIdHex = new('1', 64);
     private static readonly string VpnSessionIdHex = new('5', 32);
     private static readonly string VpnQuoteSessionIdHex = new('6', 32);
@@ -114,12 +114,17 @@ public sealed partial class ToriiClientTests
     private static readonly string VpnDescriptorCommitHex = string.Concat(Enumerable.Repeat("cd", 32));
     private static readonly string VpnRelayCertificateSha256Hex = string.Concat(Enumerable.Repeat("ef", 32));
     private static readonly string VpnDirectorySnapshotDigestHex = string.Concat(Enumerable.Repeat("42", 32));
-    private static readonly string VpnHelperTicketHex = "5356504e48543100" + new string('0', (788 - 8) * 2);
+    private static readonly string VpnHelperTicketHex = "5356504e48543100" + new string('0', (789 - 8) * 2);
     private static readonly string SoraFsManifestDigestHex = new('d', 64);
     private static readonly string SoraFsManifestIdHex = new('e', 64);
-    private static readonly string ExplorerBlockHashHex = new('8', 64);
+    private static readonly string ExplorerBlockHashHex = new string('8', 63) + "9";
     private static readonly string ExplorerPreviousBlockHashHex = new('9', 64);
     private static readonly string ExplorerTransactionsHashHex = new('f', 64);
+    // Torii writes every block, transaction and entrypoint hash of an explorer row as a checksummed literal.
+    private static readonly string ExplorerTransactionHashLiteral = TestNoritoHashLiteral(ToriiTransactionHashHex);
+    private static readonly string ExplorerBlockHashLiteral = TestNoritoHashLiteral(ExplorerBlockHashHex);
+    private static readonly string ExplorerPreviousBlockHashLiteral = TestNoritoHashLiteral(ExplorerPreviousBlockHashHex);
+    private static readonly string ExplorerTransactionsHashLiteral = TestNoritoHashLiteral(ExplorerTransactionsHashHex);
     private static readonly string ExplorerSignatureHex = new('a', 128);
     private static readonly string VerifiedSourceManifestIdHex = new('4', 64);
     private static readonly string VerifiedSourcePayloadDigestHex = new('5', 64);
@@ -566,10 +571,10 @@ public sealed partial class ToriiClientTests
 
     [Theory]
     [InlineData(" ")]
-    [InlineData(" sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
-    [InlineData("sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53 ")]
-    [InlineData("\u00A0sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
-    [InlineData("sorauﾛ1N\u0000ｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
+    [InlineData(" soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
+    [InlineData("soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E ")]
+    [InlineData("\u00A0soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
+    [InlineData("soraQｹPﾁ\u0000EﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
     public void CanonicalRequestCredentialsRejectNonExactAccountIdsBeforeToriiRequestSetup(string accountId)
     {
         Assert.Throws<ArgumentException>(() => new CanonicalRequestCredentials(
@@ -1786,7 +1791,7 @@ public sealed partial class ToriiClientTests
             Content = new StringContent($$"""
                 {
                   "canonical_id": "{{ExplorerDirectoryAccountId}}",
-                  "literal": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                  "literal": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                   "network_prefix": 753,
                   "error_correction": "M",
                   "modules": 192,
@@ -1797,13 +1802,13 @@ public sealed partial class ToriiClientTests
         });
 
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
-        var snapshot = await client.GetExplorerAccountQrAsync("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", cancellationToken: TestContext.Current.CancellationToken);
+        var snapshot = await client.GetExplorerAccountQrAsync("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal(ExplorerDirectoryAccountId, snapshot.CanonicalId);
-        Assert.Equal("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", snapshot.Literal);
+        Assert.Equal("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", snapshot.Literal);
         Assert.Equal(753, snapshot.NetworkPrefix);
         Assert.Equal("<svg/>", snapshot.Svg);
-        Assert.Equal("/v1/explorer/accounts/sorau%EF%BE%9B1P%EF%BE%89%EF%BD%B3%EF%BE%87mE%EF%BD%B4W%EF%BD%B5ebH%EF%BE%916%EF%BE%94%EF%BE%99%EF%BD%B2%E3%83%B0iwuCWErJ7u%EF%BD%BDoPG%EF%BD%B1%EF%BE%94nj%EF%BE%91K%EF%BE%8BTCW2PV/qr", handler.LastRequest!.RequestUri!.AbsolutePath);
+        Assert.Equal("/v1/explorer/accounts/soraQ%EF%BD%BAUS3%EF%BD%B7aa%EF%BD%B6%E3%83%B0%EF%BE%9BRk%EF%BE%83gyY%EF%BE%9AMQ%EF%BD%B1FQ3%EF%BD%B6%EF%BE%9A%EF%BE%81bPK%EF%BE%94%EF%BE%81%EF%BE%95u%EF%BE%9598FJF%EF%BD%BEz%EF%BD%BD%EF%BE%8D%EF%BE%99r4jWNK%E3%83%B0H%EF%BD%A6fA%EF%BE%92vgDDU8SJ/qr", handler.LastRequest!.RequestUri!.AbsolutePath);
     }
 
     [Fact]
@@ -1817,7 +1822,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "id": "{{ExplorerDirectoryAccountId}}",
-                      "i105_address": "{{ExplorerDirectoryAccountId}}",
+                      "controller": { "status": "too_large" },
                       "network_prefix": 753,
                       "metadata": { "tier": "gold" },
                       "owned_domains": 1,
@@ -1842,7 +1847,7 @@ public sealed partial class ToriiClientTests
         Assert.True(page.HasMore);
         Assert.Single(page.Items);
         Assert.Equal(ExplorerDirectoryAccountId, page.Items[0].Id);
-        Assert.Equal(ExplorerDirectoryAccountId, page.Items[0].I105Address);
+        Assert.Same(ToriiAccountControllerRead.TooLarge, page.Items[0].Controller);
         Assert.Equal("gold", page.Items[0].Metadata!["tier"]!.GetValue<string>());
         Assert.Equal("/v1/explorer/accounts/query", handler.LastRequest!.RequestUri!.PathAndQuery);
     }
@@ -1855,7 +1860,7 @@ public sealed partial class ToriiClientTests
             Content = new StringContent($$"""
                 {
                   "id": "{{ExplorerDirectoryAccountId}}",
-                  "i105_address": "{{ExplorerDirectoryAccountId}}",
+                  "controller": { "status": "recorded", "record": { "Single": "ed0120AB" } },
                   "network_prefix": 753,
                   "metadata": { "tier": "gold" },
                   "owned_domains": 1,
@@ -1869,7 +1874,8 @@ public sealed partial class ToriiClientTests
         var account = await client.GetExplorerAccountAsync("member@universal", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal(ExplorerDirectoryAccountId, account.Id);
-        Assert.Equal(ExplorerDirectoryAccountId, account.I105Address);
+        Assert.Equal(ToriiAccountControllerRead.RecordedStatus, account.Controller.Status);
+        Assert.Equal("ed0120AB", account.Controller.Record!.Value.GetProperty("Single").GetString());
         Assert.Equal((uint)2, account.OwnedAssets);
         Assert.Equal("gold", account.Metadata!["tier"]!.GetValue<string>());
         Assert.Equal("/v1/explorer/accounts/member%40universal", handler.LastRequest!.RequestUri!.AbsolutePath);
@@ -1962,7 +1968,7 @@ public sealed partial class ToriiClientTests
         {
             "accounts-page",
             "items[0].id",
-            ExplorerDirectoryResponseJson("accounts-page", "items[0].id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            ExplorerDirectoryResponseJson("accounts-page", "items[0].id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -1977,16 +1983,16 @@ public sealed partial class ToriiClientTests
             yield return new object?[]
             {
                 "account-detail",
-                "i105_address",
-                ExplorerDirectoryResponseJson("account-detail", "i105_address", invalidAccountId),
+                "id",
+                ExplorerDirectoryResponseJson("account-detail", "id", invalidAccountId),
                 "canonical I105",
             };
         }
         yield return new object?[]
         {
             "account-detail",
-            "i105_address",
-            ExplorerDirectoryResponseJson("account-detail", "i105_address", "i105:sorauロ 1Nholder"),
+            "id",
+            ExplorerDirectoryResponseJson("account-detail", "id", "i105:sorauロ 1Nholder"),
             "whitespace",
         };
         yield return new object?[]
@@ -2021,7 +2027,7 @@ public sealed partial class ToriiClientTests
         {
             "domain-detail",
             "owned_by",
-            ExplorerDirectoryResponseJson("domain-detail", "owned_by", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001"),
+            ExplorerDirectoryResponseJson("domain-detail", "owned_by", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001"),
             "control characters",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -2070,7 +2076,7 @@ public sealed partial class ToriiClientTests
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
         {
             yield return new object[] { "accounts-page", "items[0].id", ExplorerDirectoryResponseJson("accounts-page", "items[0].id", invalidAccountId), "canonical I105" };
-            yield return new object[] { "account-detail", "i105_address", ExplorerDirectoryResponseJson("account-detail", "i105_address", invalidAccountId), "canonical I105" };
+            yield return new object[] { "account-detail", "id", ExplorerDirectoryResponseJson("account-detail", "id", invalidAccountId), "canonical I105" };
         }
         yield return new object[] { "account-detail", "network_prefix", ExplorerDirectoryResponseJson("account-detail", "network_prefix", "753"), "unsigned integer" };
         yield return new object[] { "account-detail", "owned_assets", ExplorerDirectoryResponseJson("account-detail", "owned_assets", "2"), "unsigned integer" };
@@ -2099,14 +2105,37 @@ public sealed partial class ToriiClientTests
     }
 
     [Fact]
-    public void RawExplorerAccountWriteRejectsMalformedI105Address()
+    public void ExplorerAccountUsesOneCanonicalIdAndRequiresController()
+    {
+        var payload = ExplorerDirectoryAccountJsonObject();
+        var account = Assert.IsType<ToriiExplorerAccount>(payload.Deserialize<ToriiExplorerAccount>());
+        Assert.Same(ToriiAccountControllerRead.Absent, account.Controller);
+        Assert.True(JsonNode.DeepEquals(payload, JsonSerializer.SerializeToNode(account)));
+
+        payload["i105_address"] = ExplorerDirectoryAccountId;
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        payload.Remove("id");
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+
+        payload = ExplorerDirectoryAccountJsonObject();
+        payload.Remove("controller");
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        payload["controller"] = null;
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        payload["controller"] = new JsonObject { ["status"] = "recorded" };
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(account with { Controller = null! }));
+    }
+
+    [Fact]
+    public void RawExplorerAccountWriteRejectsMalformedId()
     {
         var response = ValidExplorerAccount();
-        SetPrivateField(response, "i105Address", "i105:sorauロ 1Nholder");
+        SetPrivateField(response, "id", "i105:sorauロ 1Nholder");
 
         var error = Assert.Throws<JsonException>(() => JsonSerializer.Serialize(response));
 
-        Assert.Contains("i105_address", error.Message);
+        Assert.Contains("explorer account.id", error.Message);
         Assert.Contains("whitespace", error.Message);
     }
 
@@ -2122,6 +2151,7 @@ public sealed partial class ToriiClientTests
                     {
                       "id": "rose#wonderland.paynet",
                       "owning_domain": "wonderland.paynet",
+                      "owning_dataspace": null,
                       "mintable": "Infinitely",
                       "logo": "https://cdn.example/rose.svg",
                       "metadata": { "category": "flora" },
@@ -2147,6 +2177,7 @@ public sealed partial class ToriiClientTests
 
         Assert.Single(page.Items);
         Assert.Equal(ExplorerAssetDefinitionOwnerAccountId, page.Items[0].OwnedBy);
+        Assert.Null(page.Items[0].OwningDataspace);
         Assert.Equal("975", page.Items[0].CirculatingQuantity);
         Assert.Equal("flora", page.Items[0].Metadata!["category"]!.GetValue<string>());
         Assert.Equal(
@@ -2163,6 +2194,7 @@ public sealed partial class ToriiClientTests
                 {
                   "id": "rose#wonderland.paynet",
                   "owning_domain": null,
+                  "owning_dataspace": "18446744073709551615",
                   "mintable": "Infinitely",
                   "logo": null,
                   "metadata": { "category": "flora" },
@@ -2180,6 +2212,8 @@ public sealed partial class ToriiClientTests
 
         Assert.Equal("Infinitely", definition.Mintable);
         Assert.Null(definition.OwningDomain);
+        Assert.Equal(ulong.MaxValue, definition.OwningDataspace);
+        Assert.Equal("18446744073709551615", JsonSerializer.SerializeToNode(definition)!["owning_dataspace"]!.GetValue<string>());
         Assert.Equal(ExplorerAssetDefinitionOwnerAccountId, definition.OwnedBy);
         Assert.Equal("975", definition.CirculatingQuantity);
         Assert.Equal("/v1/explorer/asset-definitions/rose%23wonderland.paynet", handler.LastRequest!.RequestUri!.AbsolutePath);
@@ -2728,7 +2762,7 @@ public sealed partial class ToriiClientTests
         {
             "asset-definitions-page",
             "items[0].owned_by",
-            ExplorerInventoryResponseJson("asset-definitions-page", "items[0].owned_by", "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\u0001"),
+            ExplorerInventoryResponseJson("asset-definitions-page", "items[0].owned_by", "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\u0001"),
             "control characters",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -2794,7 +2828,7 @@ public sealed partial class ToriiClientTests
         {
             "assets-page",
             "items[0].account_id",
-            ExplorerInventoryResponseJson("assets-page", "items[0].account_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            ExplorerInventoryResponseJson("assets-page", "items[0].account_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -2832,7 +2866,7 @@ public sealed partial class ToriiClientTests
         {
             "nft-detail",
             "owned_by",
-            ExplorerInventoryResponseJson("nft-detail", "owned_by", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001"),
+            ExplorerInventoryResponseJson("nft-detail", "owned_by", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001"),
             "control characters",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -2965,6 +2999,12 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "asset-definitions-page", "items", ExplorerInventoryDuplicatePropertyJson("asset-definitions-page", "items"), "must not appear more than once" };
         yield return new object[] { "asset-definitions-page", "items[0].assets", ExplorerInventoryResponseJson("asset-definitions-page", "items[0].assets", "12"), "unsigned integer" };
         yield return new object[] { "asset-definitions-page", "owning_domain", ExplorerInventoryWithoutItemPropertyJson("asset-definitions-page", "owning_domain"), "must be present" };
+        yield return new object[] { "asset-definitions-page", "owning_dataspace", ExplorerInventoryWithoutItemPropertyJson("asset-definitions-page", "owning_dataspace"), "must be present" };
+        yield return new object[] { "asset-definition-detail", "owning_dataspace", ExplorerInventoryResponseJson("asset-definition-detail", "owning_dataspace", 42), "must be a string" };
+        foreach (var invalidId in new[] { "01", "+1", "1.0", "18446744073709551616" })
+        {
+            yield return new object[] { "asset-definition-detail", "owning_dataspace", ExplorerInventoryResponseJson("asset-definition-detail", "owning_dataspace", invalidId), "canonical unsigned" };
+        }
         yield return new object[] { "asset-definition-detail", "total_quantity", ExplorerInventoryDuplicateItemPropertyJson("asset-definition-detail", "total_quantity"), "must not appear more than once" };
         yield return new object[] { "assets-page", "items[0].value", ExplorerInventoryResponseJson("assets-page", "items[0].value", 25), "string" };
         yield return new object[] { "asset-detail", "account_id", ExplorerInventoryResponseJson("asset-detail", "account_id", 1), "string" };
@@ -3030,14 +3070,14 @@ public sealed partial class ToriiClientTests
         var account = new ToriiExplorerAccount
         {
             Id = ExplorerDirectoryAccountId,
-            I105Address = ExplorerDirectoryAccountId,
+            Controller = ToriiAccountControllerRead.TooLarge,
             NetworkPrefix = 753,
             Metadata = new JsonObject(),
             OwnedDomains = 1,
             OwnedAssets = 2,
             OwnedNfts = 3,
         };
-        var replacementAccount = account with { Id = CanonicalAccountId, I105Address = CanonicalAccountId };
+        var replacementAccount = account with { Id = CanonicalAccountId };
         var accountItems = new List<ToriiExplorerAccount> { account };
         var accountsPage = new Page<ToriiExplorerAccount>([..accountItems], null);
 
@@ -3045,6 +3085,7 @@ public sealed partial class ToriiClientTests
         var roundTripAccounts = Assert.IsType<Page<ToriiExplorerAccount>>(
             ReadExplorerPage<ToriiExplorerAccount>(JsonSerializer.Serialize(new { items = accountsPage.Items, next_cursor = accountsPage.NextCursor })));
         Assert.Equal(ExplorerDirectoryAccountId, Assert.Single(roundTripAccounts.Items).Id);
+        Assert.Same(ToriiAccountControllerRead.TooLarge, Assert.Single(roundTripAccounts.Items).Controller);
 
         var domain = new ToriiExplorerDomain
         {
@@ -3259,7 +3300,7 @@ public sealed partial class ToriiClientTests
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
         {
             yield return new object[] { "account-detail", "id", invalidAccountId };
-            yield return new object[] { "account-detail", "i105_address", invalidAccountId };
+            yield return new object[] { "accounts-page", "id", invalidAccountId };
             yield return new object[] { "domain-detail", "owned_by", invalidAccountId };
             yield return new object[] { "asset-definition-detail", "owned_by", invalidAccountId };
             yield return new object[] { "asset-detail", "account_id", invalidAccountId };
@@ -3297,7 +3338,7 @@ public sealed partial class ToriiClientTests
             "account-qr",
             "canonical_id",
             RemoveTopLevelJsonField(
-                ExplorerSupplementalResponseJson("account-qr", "canonical_id", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+                ExplorerSupplementalResponseJson("account-qr", "canonical_id", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
                 "canonical_id"),
             "must not be null",
         };
@@ -3305,7 +3346,7 @@ public sealed partial class ToriiClientTests
         {
             "account-qr",
             "canonical_id",
-            ExplorerSupplementalResponseJson("account-qr", "canonical_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            ExplorerSupplementalResponseJson("account-qr", "canonical_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -3330,7 +3371,7 @@ public sealed partial class ToriiClientTests
             "account-qr",
             "literal",
             RemoveTopLevelJsonField(
-                ExplorerSupplementalResponseJson("account-qr", "literal", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+                ExplorerSupplementalResponseJson("account-qr", "literal", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
                 "literal"),
             "must not be null",
         };
@@ -3537,7 +3578,7 @@ public sealed partial class ToriiClientTests
         {
             "asset-definition-snapshot",
             "top_holders[0].account_id",
-            ExplorerSupplementalResponseJson("asset-definition-snapshot", "top_holders[0].account_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            ExplorerSupplementalResponseJson("asset-definition-snapshot", "top_holders[0].account_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -3724,14 +3765,14 @@ public sealed partial class ToriiClientTests
         };
         yield return new object[] { "account-qr", "explorer account QR response.audit.nonce", ExplorerSupplementalUnknownExtensionDuplicateJson("account-qr"), "must not appear more than once" };
         yield return new object[] { "account-qr", "canonical_id", ExplorerSupplementalResponseJson("account-qr", "canonical_id", null), "must not be null" };
-        yield return new object[] { "account-qr", "canonical_id", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "canonical_id", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "canonical_id"), "must not be null" };
+        yield return new object[] { "account-qr", "canonical_id", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "canonical_id", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "canonical_id"), "must not be null" };
         yield return new object[] { "account-qr", "canonical_id", ExplorerSupplementalResponseJson("account-qr", "canonical_id", 1), "string" };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
         {
             yield return new object[] { "account-qr", "canonical_id", ExplorerSupplementalResponseJson("account-qr", "canonical_id", invalidAccountId), "canonical I105" };
         }
         yield return new object[] { "account-qr", "literal", ExplorerSupplementalResponseJson("account-qr", "literal", null), "must not be null" };
-        yield return new object[] { "account-qr", "literal", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "literal", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "literal"), "must not be null" };
+        yield return new object[] { "account-qr", "literal", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "literal", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "literal"), "must not be null" };
         yield return new object[] { "account-qr", "network_prefix", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "network_prefix", 753), "network_prefix"), "must not be null" };
         yield return new object[] { "account-qr", "network_prefix", ExplorerSupplementalResponseJson("account-qr", "network_prefix", "753"), "integer" };
         yield return new object[] { "account-qr", "error_correction", ExplorerSupplementalResponseJson("account-qr", "error_correction", null), "must not be null" };
@@ -3905,11 +3946,11 @@ public sealed partial class ToriiClientTests
                   "next_cursor": "bmV4dA",
                   "items": [
                     {
-                      "hash": "{{ExplorerBlockHashHex}}",
+                      "hash": "{{ExplorerBlockHashLiteral}}",
                       "height": 42,
                       "created_at": "2026-03-29T00:00:00Z",
-                      "prev_block_hash": "{{ExplorerPreviousBlockHashHex}}",
-                      "transactions_hash": "{{ExplorerTransactionsHashHex}}",
+                      "prev_block_hash": "{{ExplorerPreviousBlockHashLiteral}}",
+                      "transactions_hash": "{{ExplorerTransactionsHashLiteral}}",
                       "transactions_rejected": 1,
                       "transactions_total": 4
                     }
@@ -3989,11 +4030,11 @@ public sealed partial class ToriiClientTests
         {
             Content = new StringContent($$"""
                 {
-                  "hash": "{{ExplorerBlockHashHex}}",
+                  "hash": "{{ExplorerBlockHashLiteral}}",
                   "height": 7,
                   "created_at": "2026-03-29T02:00:00Z",
                   "prev_block_hash": null,
-                  "transactions_hash": "{{ExplorerTransactionsHashHex}}",
+                  "transactions_hash": "{{ExplorerTransactionsHashLiteral}}",
                   "transactions_rejected": 0,
                   "transactions_total": 2
                 }
@@ -4024,7 +4065,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "authority": "{{ExplorerTransactionAuthorityAccountId}}",
-                      "hash": "{{ToriiTransactionHashHex}}",
+                      "hash": "{{ExplorerTransactionHashLiteral}}",
                       "block": 5,
                       "created_at": "2026-03-29T03:00:00Z",
                       "executable": "Instructions",
@@ -4070,7 +4111,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "authority": "{{ExplorerTransactionAuthorityAccountId}}",
-                      "hash": "{{ToriiTransactionHashHex}}",
+                      "hash": "{{ExplorerTransactionHashLiteral}}",
                       "block": 9,
                       "created_at": "2026-03-29T06:59:00Z",
                       "executable": "Instructions",
@@ -4103,7 +4144,7 @@ public sealed partial class ToriiClientTests
             Content = new StringContent($$"""
                 {
                   "authority": "{{ExplorerTransactionAuthorityAccountId}}",
-                  "hash": "{{ToriiTransactionHashHex}}",
+                  "hash": "{{ExplorerTransactionHashLiteral}}",
                   "block": 8,
                   "created_at": "2026-03-29T04:00:00Z",
                   "executable": "Instructions",
@@ -4520,7 +4561,7 @@ public sealed partial class ToriiClientTests
                       "created_at": "2026-03-29T05:00:00Z",
                       "kind": "Transfer",
                       "box": {"wire_id":"iroha.transfer","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},
-                      "transaction_hash": "{{ToriiTransactionHashHex}}",
+                      "transaction_hash": "{{ExplorerTransactionHashLiteral}}",
                       "transaction_status": "Committed",
                       "block": 12,
                       "index": 1
@@ -4567,7 +4608,7 @@ public sealed partial class ToriiClientTests
                       "created_at": "2026-03-29T07:59:00Z",
                       "kind": "Transfer",
                       "box": {"wire_id":"iroha.transfer","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},
-                      "transaction_hash": "{{ToriiTransactionHashHex}}",
+                      "transaction_hash": "{{ExplorerTransactionHashLiteral}}",
                       "transaction_status": "Committed",
                       "block": 14,
                       "index": 0
@@ -4697,7 +4738,7 @@ public sealed partial class ToriiClientTests
                   "created_at": "2026-03-29T06:00:00Z",
                   "kind": "SetKeyValue",
                   "box": {"wire_id":"iroha.set_key_value","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},
-                  "transaction_hash": "{{ToriiTransactionHashHex}}",
+                  "transaction_hash": "{{ExplorerTransactionHashLiteral}}",
                   "transaction_status": "Rejected",
                   "block": 13,
                   "index": 2
@@ -4724,7 +4765,7 @@ public sealed partial class ToriiClientTests
         {
             "blocks-page",
             "items[0].hash",
-            " " + ExplorerBlockHashHex,
+            " " + ExplorerBlockHashLiteral,
             "surrounding whitespace",
         };
         yield return new object[]
@@ -4738,15 +4779,15 @@ public sealed partial class ToriiClientTests
         {
             "block",
             "transactions_hash",
-            "0x" + ExplorerTransactionsHashHex,
-            "32-byte hex string",
+            ExplorerTransactionsHashHex,
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
             "transactions-page",
             "items[0].hash",
-            ToriiTransactionHashHex[..32] + " " + ToriiTransactionHashHex[32..],
-            "whitespace",
+            ToriiTransactionHashHex,
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
@@ -4795,7 +4836,7 @@ public sealed partial class ToriiClientTests
             "instructions-page",
             "items[0].transaction_hash",
             "tx-ins",
-            "32-byte hex string",
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
@@ -4894,21 +4935,21 @@ public sealed partial class ToriiClientTests
             "blocks",
             "hash",
             "block-abc",
-            "32-byte hex string",
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
             "transactions",
             "hash",
             "tx-abc",
-            "32-byte hex string",
+            "checksummed Norito Hash literal",
         };
         yield return new object[]
         {
             "instructions",
             "transaction_hash",
             "tx-set-kv",
-            "32-byte hex string",
+            "checksummed Norito Hash literal",
         };
     }
 
@@ -5002,11 +5043,24 @@ public sealed partial class ToriiClientTests
     public static IEnumerable<object[]> InvalidRawExplorerSsePayloads()
     {
         yield return new object[] { "blocks", "explorer block", "null", "must not be null" };
-        yield return new object[] { "blocks", "hash", ExplorerSsePayloadJson("blocks", "hash", "block-abc"), "32-byte hex string" };
-        yield return new object[] { "blocks", "hash", "{\"hash\":\"" + ExplorerBlockHashHex + "\",\"hash\":\"" + ExplorerBlockHashHex + "\"}", "must not appear more than once" };
+        yield return new object[] { "blocks", "hash", ExplorerSsePayloadJson("blocks", "hash", "block-abc"), "checksummed Norito Hash literal" };
+        yield return new object[] { "blocks", "hash", "{\"hash\":\"" + ExplorerBlockHashLiteral + "\",\"hash\":\"" + ExplorerBlockHashLiteral + "\"}", "must not appear more than once" };
         yield return new object[] { "blocks", "created_at", ExplorerSsePayloadMissingFieldJson("blocks", "created_at"), "must not be null" };
         yield return new object[] { "blocks", "created_at", ExplorerSsePayloadJson("blocks", "created_at", "2026-03-29T00:00:00Z\u0001"), "control characters" };
-        yield return new object[] { "blocks", "prev_block_hash", ExplorerSsePayloadJson("blocks", "prev_block_hash", "0X" + ExplorerPreviousBlockHashHex), "lowercase 32-byte hex string" };
+        yield return new object[] { "blocks", "created_at", ExplorerSsePayloadJson("blocks", "created_at", null), "must not be null" };
+        yield return new object[] { "blocks", "created_at", ExplorerSsePayloadJson("blocks", "created_at", " "), "non-empty string" };
+        foreach (var time in new[]
+        {
+            "unknown", "2026-03-29", "2026-02-30T00:00:00Z", "2026-03-29T24:00:00Z", "2026-03-29T00:00:00",
+            "2026-03-29T00:00:00+00:00", "2026-03-29T00:00:00.Z", "2026-03-29T00:00:00.1234567890Z", "2026-03-29T00:00:00,5Z",
+        })
+        {
+            yield return new object[] { "blocks", "created_at", ExplorerSsePayloadJson("blocks", "created_at", time), "RFC 3339 UTC time" };
+        }
+
+        yield return new object[] { "blocks", "hash", ExplorerSsePayloadJson("blocks", "hash", ExplorerBlockHashHex), "checksummed Norito Hash literal" };
+        yield return new object[] { "blocks", "hash", ExplorerSsePayloadJson("blocks", "hash", ExplorerBlockHashLiteral[..70] + ExplorerPreviousBlockHashLiteral[70..]), "invalid Norito Hash checksum" };
+        yield return new object[] { "blocks", "prev_block_hash", ExplorerSsePayloadJson("blocks", "prev_block_hash", "0X" + ExplorerPreviousBlockHashHex), "checksummed Norito Hash literal" };
         yield return new object[] { "blocks", "height", ExplorerSsePayloadMissingFieldJson("blocks", "height"), "must not be null" };
         yield return new object[] { "blocks", "height", ExplorerSsePayloadJson("blocks", "height", -1), "unsigned integer" };
         yield return new object[] { "blocks", "transactions_rejected", ExplorerSsePayloadMissingFieldJson("blocks", "transactions_rejected"), "must not be null" };
@@ -5018,8 +5072,8 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "transactions", "authority", ExplorerSsePayloadJson("transactions", "authority", "merchant@sora"), "canonical I105" };
         yield return new object[] { "transactions", "authority", ExplorerSsePayloadJson("transactions", "authority", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object[] { "transactions", "authority", ExplorerSsePayloadJson("transactions", "authority", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
-        yield return new object[] { "transactions", "authority", "{\"authority\":\"" + ExplorerTransactionAuthorityAccountId + "\",\"authority\":\"" + ExplorerTransactionAuthorityAccountId + "\",\"hash\":\"" + ToriiTransactionHashHex + "\"}", "must not appear more than once" };
-        yield return new object[] { "transactions", "hash", ExplorerSsePayloadJson("transactions", "hash", ToriiTransactionHashHex.ToUpperInvariant()), "lowercase 32-byte hex string" };
+        yield return new object[] { "transactions", "authority", "{\"authority\":\"" + ExplorerTransactionAuthorityAccountId + "\",\"authority\":\"" + ExplorerTransactionAuthorityAccountId + "\",\"hash\":\"" + ExplorerTransactionHashLiteral + "\"}", "must not appear more than once" };
+        yield return new object[] { "transactions", "hash", ExplorerSsePayloadJson("transactions", "hash", ToriiTransactionHashHex.ToUpperInvariant()), "checksummed Norito Hash literal" };
         yield return new object[] { "transactions", "block", ExplorerSsePayloadMissingFieldJson("transactions", "block"), "must not be null" };
         yield return new object[] { "transactions", "block", ExplorerSsePayloadJson("transactions", "block", -1), "unsigned integer" };
         yield return new object[] { "transactions", "created_at", ExplorerSsePayloadMissingFieldJson("transactions", "created_at"), "must not be null" };
@@ -5035,7 +5089,7 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "instructions", "created_at", ExplorerSsePayloadMissingFieldJson("instructions", "created_at"), "must not be null" };
         yield return new object[] { "instructions", "created_at", ExplorerSsePayloadJson("instructions", "created_at", "2026-03-29T00:00:00Z\u0001"), "control characters" };
         yield return new object[] { "instructions", "kind", ExplorerSsePayloadJson("instructions", "kind", " SetKeyValue"), "surrounding whitespace" };
-        yield return new object[] { "instructions", "transaction_hash", ExplorerSsePayloadJson("instructions", "transaction_hash", "0X" + ToriiTransactionHashHex), "lowercase 32-byte hex string" };
+        yield return new object[] { "instructions", "transaction_hash", ExplorerSsePayloadJson("instructions", "transaction_hash", "0X" + ToriiTransactionHashHex), "checksummed Norito Hash literal" };
         yield return new object[] { "instructions", "transaction_status", ExplorerSsePayloadJson("instructions", "transaction_status", ""), "non-empty" };
         yield return new object[] { "instructions", "block", ExplorerSsePayloadMissingFieldJson("instructions", "block"), "must not be null" };
         yield return new object[] { "instructions", "block", ExplorerSsePayloadJson("instructions", "block", -1), "unsigned integer" };
@@ -5069,6 +5123,7 @@ public sealed partial class ToriiClientTests
         yield return new object?[] { "blocks", "Hash", ContractCodeHashHex.ToUpperInvariant() };
         yield return new object?[] { "blocks", "CreatedAt", "" };
         yield return new object?[] { "blocks", "CreatedAt", "2026-03-29T00:00:00Z\u0001" };
+        yield return new object?[] { "blocks", "CreatedAt", "2026-03-29" };
         yield return new object?[] { "blocks", "PreviousBlockHash", new string('9', 63) };
         yield return new object?[] { "blocks", "TransactionsHash", "0X" + ExplorerTransactionsHashHex };
 
@@ -5143,7 +5198,7 @@ public sealed partial class ToriiClientTests
     public static IEnumerable<object[]> InvalidRawExplorerPagePayloads()
     {
         yield return new object[] { "blocks-page", "items", MissingExplorerField, "items" };
-        yield return new object[] { "blocks-page", "items[0].hash", "block-abc", "32-byte hex string" };
+        yield return new object[] { "blocks-page", "items[0].hash", "block-abc", "checksummed Norito Hash literal" };
         yield return new object[] { "blocks-page", "items[0].created_at", MissingExplorerField, "must not be null" };
         yield return new object[] { "blocks-page", "items[0].height", MissingExplorerField, "must not be null" };
         yield return new object[] { "blocks-page", "items[0].transactions_total", MissingExplorerField, "must not be null" };
@@ -5151,7 +5206,7 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "transactions-page", "items[0].authority", "merchant@sora", "canonical I105" };
         yield return new object[] { "transactions-page", "items[0].authority", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "canonical I105" };
         yield return new object[] { "transactions-page", "items[0].authority", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ", "canonical I105" };
-        yield return new object[] { "transactions-page", "items[0].hash", "tx-abc", "32-byte hex string" };
+        yield return new object[] { "transactions-page", "items[0].hash", "tx-abc", "checksummed Norito Hash literal" };
         yield return new object[] { "transactions-page", "items[0].block", MissingExplorerField, "must not be null" };
         yield return new object[] { "transactions-page", "items[0].created_at", MissingExplorerField, "must not be null" };
         yield return new object[] { "transactions-latest", "items", MissingExplorerField, "items" };
@@ -5169,7 +5224,7 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "instructions-page", "items[0].authority", "merchant@sora", "canonical I105" };
         yield return new object[] { "instructions-page", "items[0].authority", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "canonical I105" };
         yield return new object[] { "instructions-page", "items[0].authority", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ", "canonical I105" };
-        yield return new object[] { "instructions-page", "items[0].transaction_hash", "tx-ins", "32-byte hex string" };
+        yield return new object[] { "instructions-page", "items[0].transaction_hash", "tx-ins", "checksummed Norito Hash literal" };
         yield return new object[] { "instructions-page", "items[0].created_at", MissingExplorerField, "must not be null" };
         yield return new object[] { "instructions-page", "items[0].box", MissingExplorerField, "must not be null" };
         yield return new object[] { "instructions-page", "items[0].index", MissingExplorerField, "must not be null" };
@@ -5200,14 +5255,14 @@ public sealed partial class ToriiClientTests
     public static IEnumerable<object?[]> InvalidDirectExplorerDirectoryInventoryMetadata()
     {
         yield return new object?[] { "account", "Id", "i105:sorauロ 1Nholder" };
-        yield return new object?[] { "account", "I105Address", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001" };
+        yield return new object?[] { "account", "Id", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
         yield return new object?[] { "domain", "Id", "wonderland paynet" };
         yield return new object?[] { "domain", "Logo", "" };
         yield return new object?[] { "domain", "OwnedBy", "i105:sorauロ 1Nowner" };
         yield return new object?[] { "asset-definition", "Id", "rose #wonderland.paynet" };
         yield return new object?[] { "asset-definition", "Mintable", "In finitely" };
         yield return new object?[] { "asset-definition", "Logo", " https://cdn.example/rose.svg" };
-        yield return new object?[] { "asset-definition", "OwnedBy", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001" };
+        yield return new object?[] { "asset-definition", "OwnedBy", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
         yield return new object?[] { "asset-definition", "TotalQuantity", "-1" };
         yield return new object?[] { "asset-definition", "LockedQuantity", "01" };
         yield return new object?[] { "asset-definition", "CirculatingQuantity", "1.0" };
@@ -5216,7 +5271,7 @@ public sealed partial class ToriiClientTests
         yield return new object?[] { "asset", "AccountId", "i105:sorauロ 1Nholder" };
         yield return new object?[] { "asset", "Value", "+1" };
         yield return new object?[] { "nft", "Id", "" };
-        yield return new object?[] { "nft", "OwnedBy", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001" };
+        yield return new object?[] { "nft", "OwnedBy", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
         yield return new object?[] { "rwa-parent", "Rwa", "ore mine#wonderland" };
         yield return new object?[] { "rwa-parent", "Quantity", "1.20" };
         yield return new object?[] { "rwa", "Id", "lot gold#wonderland" };
@@ -5292,7 +5347,7 @@ public sealed partial class ToriiClientTests
         yield return new object?[] { "distribution", "Median", "01" };
         yield return new object?[] { "distribution", "P90", "1.0" };
         yield return new object?[] { "distribution", "P99", "7\u0001" };
-        yield return new object?[] { "top-holder", "AccountId", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV" };
+        yield return new object?[] { "top-holder", "AccountId", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ" };
         yield return new object?[] { "top-holder", "Balance", "1.20" };
         yield return new object?[] { "snapshot", "DefinitionId", "rose#wonderland.paynet\u0001" };
         yield return new object?[] { "snapshot", "TotalSupply", "-1" };
@@ -5492,9 +5547,9 @@ public sealed partial class ToriiClientTests
     {
         yield return new object?[] { null, null, null, "accountId", "null or whitespace" };
         yield return new object?[] { "", null, null, "accountId", "null or whitespace" };
-        yield return new object?[] { " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", null, null, "accountId", "whitespace" };
-        yield return new object?[] { "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV ", null, null, "accountId", "whitespace" };
-        yield return new object?[] { "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001", null, null, "accountId", "control characters" };
+        yield return new object?[] { " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", null, null, "accountId", "whitespace" };
+        yield return new object?[] { "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ ", null, null, "accountId", "whitespace" };
+        yield return new object?[] { "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001", null, null, "accountId", "control characters" };
         yield return new object?[] { "merchant@sora", null, null, "accountId", "canonical I105" };
         yield return new object?[] { "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", null, null, "accountId", "canonical I105" };
         yield return new object?[] { "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ", null, null, "accountId", "canonical I105" };
@@ -5533,7 +5588,7 @@ public sealed partial class ToriiClientTests
     {
         yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", null), "must not be null" };
         yield return new object?[] { "account_id", RemoveTopLevelJsonField(AccountAliasLookupResponseJson("account_id", AliasLookupAccountId), "account_id"), "must not be null" };
-        yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "surrounding whitespace" };
+        yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "surrounding whitespace" };
         yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", "merchant@sora"), "canonical I105" };
         yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
@@ -6287,7 +6342,7 @@ public sealed partial class ToriiClientTests
         Assert.Equal("1000000.25", session.LeaseFee);
         Assert.Equal(VpnRelayMldsa65PublicKeyHex, session.RelayMldsa65PublicKeyHex);
         Assert.Equal(VpnHelperTicketHex, session.HelperTicketHex);
-        Assert.Equal(1576, session.HelperTicketHex.Length);
+        Assert.Equal(1578, session.HelperTicketHex.Length);
     }
 
     public static IEnumerable<object[]> InvalidVpnSessionCreateRequests()
@@ -6430,11 +6485,11 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "session-create", "session_id", new string('a', 64), "16-byte hex string" };
         yield return new object[] { "receipt-submit", "session_id", new string('b', 64), "16-byte hex string" };
         yield return new object[] { "session-create", "helper_ticket_hex", string.Empty, "non-empty string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", "0x" + VpnHelperTicketHex, "788-byte hex string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex.ToUpperInvariant(), "lowercase 788-byte hex string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..1456], "788-byte hex string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..^1], "788-byte hex string" };
-        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..^2], "788-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", "0x" + VpnHelperTicketHex, "789-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex.ToUpperInvariant(), "lowercase 789-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..1456], "789-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..^1], "789-byte hex string" };
+        yield return new object[] { "session-create", "helper_ticket_hex", VpnHelperTicketHex[..^2], "789-byte hex string" };
         yield return new object[] { "session-get", "payment_tx_hash", VpnPaymentTransactionHashHex[..32] + " " + VpnPaymentTransactionHashHex[32..], "whitespace" };
         yield return new object[] { "session-get", "payment_tx_hash", new string('A', 64), "lowercase" };
         yield return new object[] { "session-get", "relay_mldsa65_public_key_hex", new string('A', 3904), "lowercase" };
@@ -6867,11 +6922,11 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "session", "bytes_out", RemoveTopLevelJsonField(VpnSessionRawResponseJson("bytes_out", 456), "bytes_out"), "must not be null" };
         yield return new object[] { "session", "helper_ticket_hex", RemoveTopLevelJsonField(VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex), "helper_ticket_hex"), "must not be null" };
         yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", null), "must not be null" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", "0x" + VpnHelperTicketHex), "788-byte hex string" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex.ToUpperInvariant()), "lowercase 788-byte hex string" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..1456]), "788-byte hex string" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..^1]), "788-byte hex string" };
-        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..^2]), "788-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", "0x" + VpnHelperTicketHex), "789-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex.ToUpperInvariant()), "lowercase 789-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..1456]), "789-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..^1]), "789-byte hex string" };
+        yield return new object[] { "session", "helper_ticket_hex", VpnSessionRawResponseJson("helper_ticket_hex", VpnHelperTicketHex[..^2]), "789-byte hex string" };
         yield return new object[] { "session", "status", VpnSessionRawResponseJson("status", null), "must not be null" };
         yield return new object[] { "receipt", "vpn receipt.audit", VpnReceiptUnknownExtensionDuplicateJson(), "not allowed" };
         yield return new object[] { "receipt", "vpn receipt.settle_lease_instruction.audit", VpnReceiptSettleInstructionUnknownExtensionDuplicateJson(), "not allowed" };
@@ -7256,7 +7311,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "policy_id": "phone#retail",
-                      "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                      "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                       "active": true,
                       "normalization": "phone_e164",
                       "program_id": "identifier_lookup_retail",
@@ -7317,7 +7372,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "policy_id": {{JsonSerializer.Serialize(policyId)}},
-                      "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                      "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                       "active": true,
                       "normalization": "phone_e164",
                       "program_id": "identifier_lookup_retail",
@@ -8058,7 +8113,7 @@ public sealed partial class ToriiClientTests
     public async Task RegisterSoraFsPinManifestAsyncPostsOnlySignedNoritoAndReturnsAdmission()
     {
         var transaction = ValidSignedTransactionEnvelope();
-        var transactionHashHex = new string('a', 64);
+        var transactionHashHex = transaction.TransactionHashHex;
         var manifestDigestHex = new string('b', 64);
         using var handler = new RecordingHandler(request =>
         {
@@ -8086,6 +8141,62 @@ public sealed partial class ToriiClientTests
         Assert.Equal("submitted", admission.Status);
         Assert.Equal(transactionHashHex, admission.TxHashHex);
         Assert.Equal(manifestDigestHex, admission.ManifestDigestHex);
+    }
+
+    [Theory]
+    [InlineData("identity")]
+    [InlineData("header")]
+    [InlineData("rejection")]
+    [InlineData("redirect")]
+    [InlineData("media")]
+    [InlineData("oversize")]
+    public async Task RegisterSoraFsPinManifestAsyncRejectsUnboundAdmission(string variation)
+    {
+        var transaction = ValidSignedTransactionEnvelope();
+        var other = new string('1', 64);
+        var calls = 0;
+        using var handler = new RecordingHandler(_ =>
+        {
+            calls++;
+            var body = new JsonObject
+            {
+                ["status"] = "submitted",
+                ["tx_hash_hex"] = variation == "identity" ? other : transaction.TransactionHashHex,
+                ["manifest_digest_hex"] = new string('b', 64),
+            }.ToJsonString();
+            var response = JsonResponse(body, HttpStatusCode.Accepted);
+            switch (variation)
+            {
+                case "header":
+                    response.Headers.Add("x-iroha-entrypoint-hash", other);
+                    break;
+                case "rejection":
+                    response.Headers.Add(ToriiApiException.RejectCodeHeaderName, "route_unavailable");
+                    break;
+                case "redirect":
+                    response.RequestMessage = new HttpRequestMessage(HttpMethod.Post, "https://torii.example/other");
+                    break;
+                case "media":
+                    response.Content.Headers.ContentType = new("text/plain");
+                    break;
+                case "oversize":
+                    response.Content.Headers.ContentLength = 1_048_577;
+                    break;
+            }
+            return response;
+        });
+        using var client = new ToriiClient(
+            new Uri("https://torii.example"), new HttpClient(handler), options: null,
+            TransactionSubmissionTransportAssurance.OneShotWithoutRedirectsOrRetries);
+        var exception = variation switch
+        {
+            "identity" or "media" => typeof(JsonException),
+            "oversize" => typeof(InvalidDataException),
+            _ => typeof(HttpRequestException),
+        };
+        await Assert.ThrowsAsync(exception, () =>
+            client.RegisterSoraFsPinManifestAsync(transaction, TestContext.Current.CancellationToken));
+        Assert.Equal(1, calls);
     }
 
     [Theory]
@@ -8471,7 +8582,7 @@ public sealed partial class ToriiClientTests
                     {
                       "kind": "Singular",
                       "value": {
-                        "id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"
+                        "id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"
                       }
                     }
                     """),
@@ -8486,7 +8597,7 @@ public sealed partial class ToriiClientTests
         using var response = await client.SubmitSignedQueryAsync(queryBytes, query: "limit=1", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal("Singular", response.RootElement.GetProperty("kind").GetString());
-        Assert.Equal("sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT", response.RootElement.GetProperty("value").GetProperty("id").GetString());
+        Assert.Equal("soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK", response.RootElement.GetProperty("value").GetProperty("id").GetString());
     }
 
     [Fact]
@@ -8514,8 +8625,8 @@ public sealed partial class ToriiClientTests
                 {
                   "kind": "Singular",
                   "value": {
-                    "id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
-                    "id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+                    "id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
+                    "id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
                   }
                 }
                 """),
@@ -8880,7 +8991,7 @@ public sealed partial class ToriiClientTests
                 Content = new StringContent($$"""
                     : keepalive
 
-                    data: {"hash":"{{ExplorerBlockHashHex}}","height":42,"created_at":"2026-03-29T00:00:00Z","prev_block_hash":"{{ExplorerPreviousBlockHashHex}}","transactions_hash":"{{ExplorerTransactionsHashHex}}","transactions_rejected":1,"transactions_total":3}
+                    data: {"hash":"{{ExplorerBlockHashLiteral}}","height":42,"created_at":"2026-03-29T00:00:00Z","prev_block_hash":"{{ExplorerPreviousBlockHashLiteral}}","transactions_hash":"{{ExplorerTransactionsHashLiteral}}","transactions_rejected":1,"transactions_total":3}
 
                     """),
             };
@@ -8914,7 +9025,7 @@ public sealed partial class ToriiClientTests
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent($$"""
-data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ToriiTransactionHashHex}}","block":1,"created_at":"2026-03-29T00:00:00Z","executable":"Instructions","status":"Committed"}
+data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ExplorerTransactionHashLiteral}}","block":1,"created_at":"2026-03-29T00:00:00Z","executable":"Instructions","status":"Committed"}
 
 """),
             };
@@ -8942,7 +9053,7 @@ data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ToriiTr
                 Content = new StringContent($$"""
                     : keepalive
 
-                    data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ToriiTransactionHashHex}}","block":99,"created_at":"2026-03-29T01:02:03Z","executable":"Instructions","status":"Rejected"}
+                    data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ExplorerTransactionHashLiteral}}","block":99,"created_at":"2026-03-29T01:02:03Z","executable":"Instructions","status":"Rejected"}
 
                     """),
             };
@@ -8975,7 +9086,7 @@ data: {"authority":"{{ExplorerTransactionAuthorityAccountId}}","hash":"{{ToriiTr
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent($$$"""
-data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2026-03-29T00:00:00Z","kind":"Transfer","box":{"wire_id":"iroha.transfer","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},"transaction_hash":"{{{ToriiTransactionHashHex}}}","transaction_status":"Committed","block":1,"index":0}
+data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2026-03-29T00:00:00Z","kind":"Transfer","box":{"wire_id":"iroha.transfer","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},"transaction_hash":"{{{ExplorerTransactionHashLiteral}}}","transaction_status":"Committed","block":1,"index":0}
 
 """),
             };
@@ -9003,7 +9114,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 Content = new StringContent($$$"""
                     : keepalive
 
-                    data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2026-03-29T04:05:06Z","kind":"SetKeyValue","box":{"wire_id":"iroha.set_key_value","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},"transaction_hash":"{{{ToriiTransactionHashHex}}}","transaction_status":"Committed","block":7,"index":2}
+                    data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2026-03-29T04:05:06Z","kind":"SetKeyValue","box":{"wire_id":"iroha.set_key_value","framed_sha256":"9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a","instruction":"AQIDBA=="},"transaction_hash":"{{{ExplorerTransactionHashLiteral}}}","transaction_status":"Committed","block":7,"index":2}
 
                     """),
             };
@@ -9062,7 +9173,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
 
         Assert.Equal("opaque-1", resolved.OpaqueId);
         Assert.Equal("receipt-1", resolved.ReceiptHash);
-        Assert.Equal("sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT", resolved.AccountId);
+        Assert.Equal("soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK", resolved.AccountId);
         Assert.Equal("bfv-programmed-v1", resolved.Backend);
         Assert.NotNull(resolved.SignaturePayload);
         Assert.Equal("phone#retail", resolved.SignaturePayload!["payload"]!["policy_id"]!.GetValue<string>());
@@ -9096,7 +9207,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         Assert.Equal("phone#retail", resolved.PolicyId);
         Assert.Equal("opaque-1", resolved.OpaqueId);
         Assert.Equal("receipt-1", resolved.ReceiptHash);
-        Assert.Equal("sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT", resolved.AccountId);
+        Assert.Equal("soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK", resolved.AccountId);
         Assert.Equal(1710000000000L, resolved.ResolvedAtMilliseconds);
         Assert.Equal(1710003600000L, resolved.ExpiresAtMilliseconds);
         Assert.Equal("bfv-programmed-v1", resolved.Backend);
@@ -9258,7 +9369,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             Content = new StringContent(RetiredIdentifierResolveResponseJson(
                 "ABCD",
                 "DEADBEEF",
-                """{"policy_id":"phone#retail","account_id":"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"}""")),
+                """{"policy_id":"phone#retail","account_id":"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"}""")),
         });
 
         using var client = CreateRuntimeAuthenticatedClient(handler);
@@ -9462,7 +9573,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 """
                 {
                   "policy_id": "phone#retail",
-                  "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+                  "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
                   "opaque_id": "opaque-1",
                   "receipt_hash": "receipt-1",
                   "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -9512,9 +9623,9 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
     }
 
     [Theory]
-    [InlineData("""{"payload":{"account_id":" sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"}}""", "identifier resolve response.payload.account_id", "whitespace")]
+    [InlineData("""{"payload":{"account_id":" soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"}}""", "identifier resolve response.payload.account_id", "whitespace")]
     [InlineData("""{"payload":{"account_id":"sorauﾛ1Nmer chant"}}""", "identifier resolve response.payload.account_id", "whitespace")]
-    [InlineData("""{"payload":{"account_id":"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\u0001"}}""", "identifier resolve response.payload.account_id", "control")]
+    [InlineData("""{"payload":{"account_id":"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\u0001"}}""", "identifier resolve response.payload.account_id", "control")]
     [InlineData("""{"payload":{"opaque_id":" opaque-1"}}""", "identifier resolve response.payload.opaque_id", "whitespace")]
     [InlineData("""{"payload":{"receipt_hash":"receipt-1 "}}""", "identifier resolve response.payload.receipt_hash", "whitespace")]
     [InlineData("""{"payload":{"uaid":" uaid:0123456789abcdef"}}""", "identifier resolve response.payload.uaid", "whitespace")]
@@ -9624,7 +9735,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[] { "alias", AccountAliasIndexResponseJson("alias", "merchant @paynet.universal"), "whitespace" };
         yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", null), "must not be null" };
         yield return new object?[] { "account_id", RemoveTopLevelJsonField(AccountAliasIndexResponseJson("account_id", AliasIndexAccountId), "account_id"), "must not be null" };
-        yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"), "surrounding whitespace" };
+        yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"), "surrounding whitespace" };
         yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", "merchant@sora"), "canonical I105" };
         yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
@@ -9702,7 +9813,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             AccountId = AliasIndexAccountId,
             Source = "on_chain",
         };
-        SetPrivateField(response, "accountId", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT");
+        SetPrivateField(response, "accountId", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK");
 
         var error = Assert.Throws<JsonException>(() => JsonSerializer.Serialize(response));
 
@@ -9906,7 +10017,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[]
         {
             "dataspaces[0].accounts[0].account_id",
-            UaidPortfolioResponseJson("dataspaces[0].accounts[0].account_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            UaidPortfolioResponseJson("dataspaces[0].accounts[0].account_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         yield return new object?[]
@@ -10110,7 +10221,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[]
         {
             "dataspaces[0].accounts[0]",
-            UaidBindingsResponseJson("dataspaces[0].accounts[0]", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"),
+            UaidBindingsResponseJson("dataspaces[0].accounts[0]", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"),
             "surrounding whitespace",
         };
         yield return new object?[]
@@ -10366,7 +10477,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[]
         {
             "items[0].accounts[0]",
-            UaidManifestsResponseJson("items[0].accounts[0]", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"),
+            UaidManifestsResponseJson("items[0].accounts[0]", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"),
             "surrounding whitespace",
         };
         yield return new object?[]
@@ -10472,7 +10583,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object[] { "account", "UAID portfolio account", "[]", "object" };
         yield return new object[] { "account", "assets", UaidPortfolioAccountDuplicatePropertyJson("assets"), "must not appear more than once" };
         yield return new object[] { "account", "UAID portfolio account", UaidPortfolioAccountUnknownExtensionDuplicateJson(), "unknown field" };
-        yield return new object[] { "account", "account_id", RemoveTopLevelJsonField(UaidPortfolioAccountJson("account_id", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "account_id"), "must not be null" };
+        yield return new object[] { "account", "account_id", RemoveTopLevelJsonField(UaidPortfolioAccountJson("account_id", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "account_id"), "must not be null" };
         yield return new object[] { "account", "account_id", UaidPortfolioAccountJson("account_id", null), "must not be null" };
         yield return new object[] { "account", "account_id", UaidPortfolioAccountJson("account_id", 1), "string" };
         yield return new object[] { "account", "account_id", UaidPortfolioAccountJson("account_id", "merchant@sora"), "canonical I105" };
@@ -10547,7 +10658,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object[] { "dataspace", "accounts", UaidBindingsDataspaceJson("accounts", 1), "array" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", null), "must not be null" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", 1), "string" };
-        yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"), "surrounding whitespace" };
+        yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"), "surrounding whitespace" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", "merchant@sora"), "canonical I105" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
@@ -10715,7 +10826,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             Dataspaces = [dataspace],
         };
-        SetPrivateField(dataspace, "accounts", new[] { " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT" });
+        SetPrivateField(dataspace, "accounts", new[] { " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK" });
 
         var error = Assert.Throws<JsonException>(() => JsonSerializer.Serialize(response));
 
@@ -10937,6 +11048,142 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         Assert.True(status.IsTerminal);
     }
 
+    private const string StatusMissCode = "pipeline_transaction_status_not_found";
+
+    private static string StatusMiss(string hash, string scope) => $$"""
+        {
+          "code": "{{StatusMissCode}}",
+          "message": "No status available.",
+          "details": {"{{StatusMissCode}}": {"hash": "{{hash}}", "scope": "{{scope}}"} }
+        }
+        """;
+
+    [Theory]
+    [InlineData("local", null)]
+    [InlineData("global", StatusMissCode)]
+    public async Task GetPipelineTransactionStatusAsyncAcceptsOnlyScopedAbsence(string scope, string? header)
+    {
+        var hash = new string('1', 64);
+        using var handler = new RecordingHandler(_ =>
+        {
+            var response = JsonResponse(StatusMiss(hash, scope).PadRight(4096), HttpStatusCode.NotFound);
+            response.Content.Headers.ContentType!.Parameters.Add(new("profile", "\"a,b\""));
+            if (header is not null)
+            {
+                response.Headers.Add(ToriiApiException.RejectCodeHeaderName, header);
+            }
+            return response;
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        Assert.Null(await client.GetPipelineTransactionStatusAsync(hash, scope, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData("route")]
+    [InlineData("hash")]
+    [InlineData("scope")]
+    [InlineData("code")]
+    [InlineData("extra")]
+    [InlineData("duplicate")]
+    [InlineData("media")]
+    [InlineData("blank-header")]
+    [InlineData("conflicting-header")]
+    [InlineData("repeated-header")]
+    public async Task GetPipelineTransactionStatusAsyncPropagatesUnrelatedNotFound(string variation)
+    {
+        var hash = new string('1', 64);
+        using var handler = new RecordingHandler(_ =>
+        {
+            var json = StatusMiss(hash, "global");
+            var body = variation switch
+            {
+                "route" => """{"code":"route_unavailable","message":"No route"}""",
+                "hash" => StatusMiss(new string('3', 64), "global"),
+                "scope" => StatusMiss(hash, "local"),
+                "code" => json.Replace(StatusMissCode, "other_code", StringComparison.Ordinal),
+                "extra" => json.Insert(1, "\"extra\":true,"),
+                "duplicate" => json.Insert(1, "\"message\":\"duplicate\","),
+                _ => json,
+            };
+            var response = JsonResponse(body, HttpStatusCode.NotFound);
+            if (variation == "media")
+            {
+                response.Content.Headers.ContentType = new("text/plain");
+            }
+            if (variation.EndsWith("-header", StringComparison.Ordinal))
+            {
+                string[] codes = variation switch
+                {
+                    "blank-header" => [""],
+                    "repeated-header" => [StatusMissCode, StatusMissCode],
+                    _ => ["route_unavailable"],
+                };
+                response.Headers.TryAddWithoutValidation(ToriiApiException.RejectCodeHeaderName, codes);
+            }
+            return response;
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var error = await Assert.ThrowsAsync<ToriiApiException>(() =>
+            client.GetPipelineTransactionStatusAsync(hash, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(HttpStatusCode.NotFound, error.StatusCode);
+        if (variation == "route")
+        {
+            Assert.Equal("route_unavailable", error.Code);
+        }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, "oversize")]
+    [InlineData(HttpStatusCode.NotFound, "oversize")]
+    [InlineData(HttpStatusCode.OK, "length")]
+    [InlineData(HttpStatusCode.NotFound, "length")]
+    [InlineData(HttpStatusCode.OK, "redirect")]
+    [InlineData(HttpStatusCode.NotFound, "redirect")]
+    [InlineData(HttpStatusCode.OK, "rejection")]
+    [InlineData(HttpStatusCode.OK, "bom")]
+    public async Task GetPipelineTransactionStatusAsyncRejectsInvalidTransport(
+        HttpStatusCode statusCode, string variation)
+    {
+        var hash = new string('1', 64);
+        using var handler = new RecordingHandler(_ =>
+        {
+            var body = statusCode == HttpStatusCode.NotFound ? StatusMiss(hash, "global") : $$"""
+                {
+                  "hash": "{{hash}}", "status": {"kind": "Applied", "block_height": 9},
+                  "scope": "global", "resolved_from": "state"
+                }
+                """;
+            var response = JsonResponse(variation switch
+            {
+                "oversize" => body.PadRight(statusCode == HttpStatusCode.NotFound ? 4097 : 65537),
+                "bom" => "\uFEFF" + body,
+                _ => body,
+            }, statusCode);
+            if (variation == "length")
+            {
+                response.Content.Headers.ContentLength = body.Length + 1;
+            }
+            if (variation == "redirect")
+            {
+                response.RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://torii.example/other");
+            }
+            if (variation == "rejection")
+            {
+                response.Headers.Add(ToriiApiException.RejectCodeHeaderName, "route_unavailable");
+            }
+            return response;
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var exception = variation switch
+        {
+            "redirect" => typeof(HttpRequestException),
+            "rejection" or "bom" => typeof(JsonException),
+            _ => typeof(InvalidDataException),
+        };
+        await Assert.ThrowsAsync(exception, () =>
+            client.GetPipelineTransactionStatusAsync(hash, cancellationToken: TestContext.Current.CancellationToken));
+    }
+
     [Fact]
     public async Task GetPipelineTransactionStatusAsyncAcceptsExactLocalScope()
     {
@@ -11029,6 +11276,8 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             HttpContent content = mediaType is null
                 ? new ByteArrayContent("{}"u8.ToArray())
                 : new StringContent("{}", Encoding.UTF8, mediaType);
+            // Reject invalid media before attempting to read or size the body.
+            content.Headers.ContentLength = long.MaxValue;
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         });
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
@@ -11970,10 +12219,10 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 MaxAttempts = 200,
             }, cancellationToken: TestContext.Current.CancellationToken);
 
-        Assert.Equal("000000000000008f", solution.NonceHex);
-        Assert.Equal("00131aaf07fbd1946655b49ba9ec69c43e153c60ffab73b49b8f04de4de02694", solution.DigestHex);
-        Assert.Equal(11, solution.LeadingZeroBits);
-        Assert.Equal(144, solution.Attempts);
+        Assert.Equal("00000000000000bb", solution.NonceHex);
+        Assert.Equal("00e5339151af5a282bb74665a3871fd92ab23d1f5aed2dd84c415454d93ce3e6", solution.DigestHex);
+        Assert.Equal(8, solution.LeadingZeroBits);
+        Assert.Equal(188, solution.Attempts);
     }
 
     [Fact]
@@ -12138,14 +12387,14 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
         var solution = await client.SolveAccountFaucetAsync(CanonicalAccountId, new ToriiAccountFaucetSolveOptions { MaxAttempts = 200 }, cancellationToken: TestContext.Current.CancellationToken);
 
-        Assert.Equal("000000000000008f", solution.NonceHex);
+        Assert.Equal("00000000000000bb", solution.NonceHex);
         Assert.Equal(CanonicalAccountId, solution.AccountId);
         Assert.Equal((ulong)68, solution.AnchorHeight);
         Assert.Equal(
             new ToriiAccountFaucetClaimV1(
                 CanonicalAccountId,
                 68,
-                "000000000000008f"),
+                "00000000000000bb"),
             solution.ToClaim());
     }
 
@@ -12321,7 +12570,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[] { "account", "alias", AliasResolutionResponseJson("account", "alias", "merchant @paynet.universal"), "whitespace" };
         yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", null), "must not be null" };
         yield return new object?[] { "account", "account_id", RemoveTopLevelJsonField(AliasResolutionResponseJson("account", "account_id", AliasResolutionAccountId), "account_id"), "must not be null" };
-        yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"), "surrounding whitespace" };
+        yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"), "surrounding whitespace" };
         yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", "merchant@sora"), "canonical I105" };
         yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
@@ -15635,7 +15884,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object[] { valid with { MultisigAccountAlias = null, MultisigAccountId = "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" }, "MultisigAccountId", "canonical I105" };
         yield return new object[] { valid with { MultisigAccountAlias = null, MultisigAccountId = "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ" }, "MultisigAccountId", "canonical I105" };
         yield return new object[] { valid with { MultisigAccountAlias = " ops@universal" }, "MultisigAccountAlias", "whitespace" };
-        yield return new object[] { valid with { SignerAccountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV " }, "SignerAccountId", "whitespace" };
+        yield return new object[] { valid with { SignerAccountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ " }, "SignerAccountId", "whitespace" };
         yield return new object[] { valid with { SignerAccountId = "merchant@sora" }, "SignerAccountId", "canonical I105" };
         yield return new object[] { valid with { SignerAccountId = "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" }, "SignerAccountId", "canonical I105" };
         yield return new object[] { valid with { SignerAccountId = "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ" }, "SignerAccountId", "canonical I105" };
@@ -15678,7 +15927,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             Content = new StringContent("""
                 {
                   "ok": false,
-                  "resolved_multisig_account_id": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+                  "resolved_multisig_account_id": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
                 }
                 """),
         });
@@ -15710,7 +15959,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             Content = new StringContent($$"""
                 {
                   "ok": true,
-                  "resolved_multisig_account_id": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                  "resolved_multisig_account_id": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                   "signing_message_b64": {{JsonSerializer.Serialize(signingMessage)}}
                 }
                 """),
@@ -15793,7 +16042,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
 
     [Theory]
     [InlineData("multisig-contract-propose", "multisig contract-call response.resolved_multisig_account_id", "sorau ﾛ1Nmultisig", "whitespace")]
-    [InlineData("multisig-contract-approve", "multisig contract-call response.resolved_multisig_account_id", "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\u0001", "control characters")]
+    [InlineData("multisig-contract-approve", "multisig contract-call response.resolved_multisig_account_id", "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\u0001", "control characters")]
     [InlineData("multisig-contract-propose", "multisig contract-call response.resolved_multisig_account_id", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "canonical I105")]
     [InlineData("multisig-contract-approve", "multisig contract-call response.resolved_multisig_account_id", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ", "canonical I105")]
     public async Task MultisigResponsesRejectNonExactResolvedAccountIds(
@@ -15824,7 +16073,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "multisig-contract-propose",
             RemoveTopLevelJsonField(
-                MultisigResponseJson("resolved_multisig_account_id", "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"),
+                MultisigResponseJson("resolved_multisig_account_id", "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"),
                 "resolved_multisig_account_id"),
         };
         yield return new object[] { "multisig-contract-approve", MultisigResponseJson("resolved_multisig_account_id", null) };
@@ -15832,7 +16081,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "multisig-contract-approve",
             RemoveTopLevelJsonField(
-                MultisigResponseJson("resolved_multisig_account_id", "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"),
+                MultisigResponseJson("resolved_multisig_account_id", "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"),
                 "resolved_multisig_account_id"),
         };
     }
@@ -15864,21 +16113,21 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "generic",
             "ok",
-            "{\"ok\":true,\"ok\":true,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\"}",
+            "{\"ok\":true,\"ok\":true,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\"}",
             "must not appear more than once",
         };
         yield return new object[]
         {
             "contract-call",
             "ok",
-            "{\"ok\":\"true\",\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\"}",
+            "{\"ok\":\"true\",\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\"}",
             "boolean",
         };
         yield return new object[]
         {
             "generic",
             "ok",
-            "{\"ok\":false,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\"}",
+            "{\"ok\":false,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\"}",
             "must be true",
         };
         yield return new object[]
@@ -15900,7 +16149,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             "contract-call",
             "resolved_multisig_account_id",
             RemoveTopLevelJsonField(
-                MultisigResponseJson("resolved_multisig_account_id", "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"),
+                MultisigResponseJson("resolved_multisig_account_id", "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"),
                 "resolved_multisig_account_id"),
             "must not be null",
         };
@@ -15915,7 +16164,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "generic",
             "resolved_multisig_account_id",
-            MultisigResponseJson("resolved_multisig_account_id", " sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"),
+            MultisigResponseJson("resolved_multisig_account_id", " soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"),
             "surrounding whitespace",
         };
         yield return new object[]
@@ -15954,7 +16203,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "generic",
             "proposal_id",
-            "{\"ok\":true,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\",\"proposal_id\":\""
+            "{\"ok\":true,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\",\"proposal_id\":\""
                 + MultisigProposalIdHex
                 + "\",\"proposal_id\":\""
                 + MultisigProposalIdHex
@@ -15971,14 +16220,14 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "generic",
             "creation_time_ms",
-            "{\"ok\":true,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\",\"creation_time_ms\":-1}",
+            "{\"ok\":true,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\",\"creation_time_ms\":-1}",
             "unsigned integer",
         };
         yield return new object[]
         {
             "contract-call",
             "creation_time_ms",
-            "{\"ok\":true,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\",\"creation_time_ms\":0}",
+            "{\"ok\":true,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\",\"creation_time_ms\":0}",
             "positive",
         };
         yield return new object[] { "generic", "signing_message_b64", MultisigResponseJson("signing_message_b64", ""), "non-empty base64 string" };
@@ -17200,7 +17449,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return operation switch
         {
             "accounts-page" => client.ExplorerAccounts.GetPageAsync(),
-            "account-detail" => client.GetExplorerAccountAsync("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            "account-detail" => client.GetExplorerAccountAsync("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "domains-page" => client.ExplorerDomains.GetPageAsync(),
             "domain-detail" => client.GetExplorerDomainAsync("wonderland.paynet"),
             _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, "Unknown explorer directory response operation."),
@@ -17321,7 +17570,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
     {
         return operation switch
         {
-            "account-qr" => client.GetExplorerAccountQrAsync("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            "account-qr" => client.GetExplorerAccountQrAsync("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "asset-definition-econometrics" => client.GetExplorerAssetDefinitionEconometricsAsync("rose#wonderland.paynet"),
             "asset-definition-snapshot" => client.GetExplorerAssetDefinitionSnapshotAsync("rose#wonderland.paynet"),
             "health" => client.GetExplorerHealthAsync(),
@@ -17403,10 +17652,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return (operation, field) switch
         {
             ("account-detail", "id") => SerializeWithPrivateField(ValidExplorerAccount(), "id", accountId),
-            ("account-detail", "i105_address") => SerializeWithPrivateField(
-                ValidExplorerAccount(),
-                "i105Address",
-                accountId),
+            ("accounts-page", "id") => SerializeAccountPage(),
             ("domain-detail", "owned_by") => SerializeWithPrivateField(ValidExplorerDomain(), "ownedBy", accountId),
             ("asset-definition-detail", "owned_by") => SerializeWithPrivateField(
                 ValidExplorerAssetDefinition(),
@@ -17421,6 +17667,13 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 operation,
                 "Unknown explorer account write operation."),
         };
+
+        string SerializeAccountPage()
+        {
+            var account = ValidExplorerAccount();
+            SetPrivateField(account, "id", accountId);
+            return JsonSerializer.Serialize(new { items = new[] { account }, next_cursor = (string?)null });
+        }
     }
 
     private static string SerializeWithPrivateField(object response, string fieldName, object? value)
@@ -19096,10 +19349,6 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             {
                 Id = RequiredStringValue(value),
             },
-            ("account", "I105Address") => ValidExplorerAccount() with
-            {
-                I105Address = RequiredStringValue(value),
-            },
             ("domain", "Id") => ValidExplorerDomain() with
             {
                 Id = RequiredStringValue(value),
@@ -19209,7 +19458,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new ToriiExplorerAccount
         {
             Id = ExplorerDirectoryAccountId,
-            I105Address = ExplorerDirectoryAccountId,
+            Controller = ToriiAccountControllerRead.Absent,
             NetworkPrefix = 753,
             Metadata = new JsonObject(),
             OwnedDomains = 1,
@@ -19355,7 +19604,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new ToriiExplorerAccountQrSnapshot
         {
             CanonicalId = ExplorerDirectoryAccountId,
-            Literal = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            Literal = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             NetworkPrefix = 753,
             ErrorCorrection = "M",
             Modules = 192,
@@ -20258,7 +20507,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             PolicyId = "phone#retail",
             ProgramId = "identifier_lookup_retail",
             OutputOpeningPublicKey = "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            Owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            Owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             Active = true,
             Normalization = "phone_e164",
             ResolverPublicKey = "ed0120abcd",
@@ -20282,7 +20531,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["policy_id"] = "phone#retail",
-            ["owner"] = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            ["owner"] = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             ["active"] = true,
             ["normalization"] = "phone_e164",
             ["program_id"] = "identifier_lookup_retail",
@@ -20303,7 +20552,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             {
               "{{propertyName}}": "phone#retail",
               "{{propertyName}}": "phone#retail",
-              "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
               "active": true,
               "normalization": "phone_e164",
               "program_id": "identifier_lookup_retail",
@@ -20361,7 +20610,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 {
                   "{{propertyName}}": "phone#retail",
                   "{{propertyName}}": "phone#retail",
-                  "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                  "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                   "active": true,
                   "normalization": "phone_e164",
                   "program_id": "identifier_lookup_retail",
@@ -22741,10 +22990,6 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             case "id":
                 target["id"] = JsonValueForExplorer(value);
                 break;
-            case "items[0].i105_address":
-            case "i105_address":
-                target["i105_address"] = JsonValueForExplorer(value);
-                break;
             case "items[0].logo":
             case "logo":
                 target["logo"] = JsonValueForExplorer(value);
@@ -22836,7 +23081,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["id"] = ExplorerDirectoryAccountId,
-            ["i105_address"] = ExplorerDirectoryAccountId,
+            ["controller"] = new JsonObject { ["status"] = "absent" },
             ["network_prefix"] = 753,
             ["metadata"] = new JsonObject
             {
@@ -22911,6 +23156,9 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             case "items[0].owning_domain":
             case "owning_domain":
                 target["owning_domain"] = JsonValueForExplorer(value);
+                break;
+            case "owning_dataspace":
+                target["owning_dataspace"] = JsonValueForExplorer(value);
                 break;
             case "items[0].logo":
             case "logo":
@@ -23086,6 +23334,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             ["id"] = "rose#wonderland.paynet",
             ["owning_domain"] = "wonderland.paynet",
+            ["owning_dataspace"] = null,
             ["mintable"] = "Infinitely",
             ["logo"] = "https://cdn.example/rose.svg",
             ["metadata"] = new JsonObject
@@ -23354,9 +23603,9 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "account-qr" => $$"""
                 {
-                  "{{propertyName}}": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-                  "{{propertyName}}": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-                  "literal": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                  "{{propertyName}}": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+                  "{{propertyName}}": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+                  "literal": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                   "network_prefix": 753,
                   "error_correction": "M",
                   "modules": 192,
@@ -23467,7 +23716,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["canonical_id"] = ExplorerDirectoryAccountId,
-            ["literal"] = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            ["literal"] = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             ["network_prefix"] = 753,
             ["error_correction"] = "M",
             ["modules"] = 192,
@@ -23851,11 +24100,11 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
     {
         return new JsonObject
         {
-            ["hash"] = ExplorerBlockHashHex,
+            ["hash"] = ExplorerBlockHashLiteral,
             ["height"] = 42,
             ["created_at"] = "2026-03-29T00:00:00Z",
-            ["prev_block_hash"] = ExplorerPreviousBlockHashHex,
-            ["transactions_hash"] = ExplorerTransactionsHashHex,
+            ["prev_block_hash"] = ExplorerPreviousBlockHashLiteral,
+            ["transactions_hash"] = ExplorerTransactionsHashLiteral,
             ["transactions_rejected"] = 1,
             ["transactions_total"] = 4,
         };
@@ -23866,7 +24115,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["authority"] = ExplorerTransactionAuthorityAccountId,
-            ["hash"] = ToriiTransactionHashHex,
+            ["hash"] = ExplorerTransactionHashLiteral,
             ["block"] = 5,
             ["created_at"] = "2026-03-29T03:00:00Z",
             ["executable"] = "Instructions",
@@ -23908,7 +24157,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 ["framed_sha256"] = ExplorerInstructionFrameSha256,
                 ["instruction"] = ExplorerInstructionFrameBase64,
             },
-            ["transaction_hash"] = ToriiTransactionHashHex,
+            ["transaction_hash"] = ExplorerTransactionHashLiteral,
             ["transaction_status"] = "Committed",
             ["block"] = 13,
             ["index"] = 2,
@@ -27182,18 +27431,16 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         var address = AccountAddress.Parse(
             accountId,
             AccountAddress.DefaultChainDiscriminant);
-        if (!string.Equals(address.Algorithm, "ed25519", StringComparison.Ordinal))
+        if (address.CurveIdentifier != CurveId.Ed25519)
         {
             throw new ArgumentException(
                 "The verifying-key transaction fixture requires an Ed25519 authority.",
                 nameof(accountId));
         }
 
-        var compactPublicKey = new byte[1 + address.PublicKey.Length];
-        address.PublicKey.CopyTo(compactPublicKey, 1);
-        return VkConcat(
-            VkUInt32(0),
-            VkCompactField(VkByteVector(compactPublicKey)));
+        // The authority field is the byte string of the 50 ID bytes: the u64 count, then the bytes.
+        var id = address.CanonicalBytes();
+        return VkConcat(VkUInt64(checked((ulong)id.Length)), id);
     }
 
     private static byte[] VkFields(params byte[][] fields) =>
@@ -27604,7 +27851,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
               "opaque_id": "opaque-1",
               "receipt_hash": "receipt-1",
               "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-              "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "resolved_at_ms": 1710000000000,
               "expires_at_ms": 1710003600000,
               "backend": "bfv-programmed-v1",
@@ -27665,7 +27912,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return $$"""
             {
               "policy_id": {{JsonSerializer.Serialize(policyId)}},
-              "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "opaque_id": "opaque-1",
               "receipt_hash": "receipt-1",
               "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

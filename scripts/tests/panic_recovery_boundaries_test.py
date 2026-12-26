@@ -60,6 +60,71 @@ def test_daemon_recoverable_workers_have_no_bare_blocking(relative: str) -> None
     assert module._bare_blocking_lines(source) == []
 
 
+@pytest.mark.parametrize(
+    "relative",
+    (
+        "crates/iroha_torii/src/lib_pipeline_handlers.rs",
+        "crates/iroha_torii/src/da/taikai.rs",
+    ),
+)
+def test_batch_workers_reject_loss_of_a_recovery_boundary(relative: str) -> None:
+    guard = load_guard_module()
+    source = (guard.ROOT / relative).read_text(encoding="utf-8")
+    assert relative in guard.NO_BARE_BLOCKING
+    assert guard._required_recovery_marker_failures(relative, source) == []
+    for marker in guard.REQUIRED_SNIPPETS[relative]:
+        altered = source.replace(marker, "missing_recovery_step")
+        assert guard._required_recovery_marker_failures(relative, altered) == [
+            f"{relative}: missing audited recovery marker {marker!r}"
+        ]
+
+
+def test_makoto_http_fixture_workers_are_sealed_with_the_torii_tests() -> None:
+    guard = load_guard_module()
+    parent = guard.ROOT / "crates/iroha_torii/src/tests/lib_runtime_handlers"
+    owner = parent / "ledger_state_rows_http.rs"
+    fixture = parent / "makoto_keyed_cut.rs"
+    references, failures = guard._rust_textual_source_references(owner, guard.ROOT)
+    assert failures == []
+    assert fixture in references
+    _, counts = guard._source_inventory(fixture, guard.ROOT)
+    assert counts["task_spawn"] == counts["spawn_blocking"] == 1
+
+
+def test_paid_push_replay_seals_only_the_two_shared_driver_files(tmp_path: Path) -> None:
+    guard = load_guard_module()
+    owner = guard.ROOT / "crates/iroha_torii/src/push/tests/paid_recovery.rs"
+    driver = Path("crates/iroha_core/tests/sumeragi_driver_replay")
+    fixtures = {driver / "joined.rs": 0, driver / "publication.rs": 1}
+    references, failures = guard._rust_textual_source_references(owner, guard.ROOT)
+    assert failures == []
+    assert set(references) == {guard.ROOT / relative for relative in fixtures}
+    for relative, expected in fixtures.items():
+        assert relative in guard.AUDITED_SOURCE_PATHS
+        _, counts = guard._source_inventory(guard.ROOT / relative, guard.ROOT)
+        assert counts["task_spawn"] == expected
+
+    # A sibling or another directory's file with the same basename cannot
+    # use the two reviewed module paths to enter the source inventory.
+    torii = tmp_path / "crates/iroha_torii/src"
+    torii.mkdir(parents=True)
+    targets = [driver / "other.rs", driver.parent / "other/joined.rs"]
+    for target in targets:
+        (tmp_path / target).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / target).write_text("fn outside() {}\n", encoding="utf-8")
+    (torii / "lib.rs").write_text(
+        "".join(
+            f'#[path = "../../../{target.as_posix()}"] mod other_{i};\n'
+            for i, target in enumerate(targets)
+        ),
+        encoding="utf-8",
+    )
+    sources, failures = guard.torii_rust_source_closure(tmp_path)
+    assert sources == [torii / "lib.rs"]
+    assert len(failures) == len(targets)
+    assert all("escapes the audited source roots" in error for error in failures)
+
+
 READ_INDEX_FOLDS = (
     "crates/iroha_torii/src/multisig_approval_landings.rs",
     "crates/iroha_torii/src/routing/asset_movements.rs",
@@ -108,6 +173,7 @@ def test_read_index_folds_reject_raw_thread_workers(relative: str) -> None:
         "crates/iroha_core/src/executor_restricted_dataspace_read_tests.rs",
         "crates/iroha_core/src/executor_content_publish_permission_tests.rs",
         "crates/iroha_core/src/executor_initial_permission_authority.rs",
+        "crates/iroha_core/src/executor_controller_record.rs",
         "crates/iroha_core/src/executor_execution_fee.rs",
         "crates/iroha_core/src/executor_execution_effects.rs",
         "crates/iroha_core/src/executor_raw_ivm_work_tests.rs",
@@ -293,6 +359,56 @@ def test_core_recovery_root_scope_does_not_admit_unreviewed_module_neighbors(
         f"crates/iroha_core/src/{owner_relative}:1: mod source path escapes "
         "the audited source roots: unreviewed.rs"
     ]
+
+
+def test_paid_push_replay_seals_only_the_imported_core_fixtures(tmp_path: Path) -> None:
+    module = load_guard_module()
+    owner = tmp_path / "crates/iroha_torii/src/push/tests/paid_recovery.rs"
+    owner.parent.mkdir(parents=True)
+    relative = "../../../../iroha_core/tests/sumeragi_driver_replay"
+    imports = (
+        f'#[path = "{relative}/joined.rs"] mod joined;\n'
+        f'#[path = "{relative}/publication.rs"] mod publication;\n'
+    )
+    owner.write_text(imports, encoding="utf-8")
+    fixtures = tmp_path / "crates/iroha_core/tests/sumeragi_driver_replay"
+    fixtures.mkdir(parents=True)
+    joined = fixtures / "joined.rs"
+    publication = fixtures / "publication.rs"
+    joined.write_text("fn replay() {}\n", encoding="utf-8")
+    publication.write_text(
+        "fn publish() { std::thread::scope(|s| { s.spawn(|| {}); }); }\n",
+        encoding="utf-8",
+    )
+
+    sources, failures = module.torii_rust_source_closure(tmp_path)
+    assert failures == []
+    assert {joined.resolve(), publication.resolve()} <= {p.resolve() for p in sources}
+    records, _, counts = module.torii_boundary_inventory(tmp_path)
+    assert counts["task_spawn"] == 1
+    for fixture in (joined, publication):
+        original = fixture.read_text(encoding="utf-8")
+        fixture.write_text(original + "fn changed_replay() {}\n", encoding="utf-8")
+        observed = module.torii_boundary_inventory(tmp_path)
+        assert observed[2] == counts
+        errors = module.closed_torii_boundary_inventory_failures(
+            tmp_path, records, observed_inventory=observed,
+        )
+        assert any("source inventory drifted" in error for error in errors), errors
+        fixture.write_text(original, encoding="utf-8")
+
+    sibling = fixtures / "other.rs"
+    sibling.write_text("fn other() {}\n", encoding="utf-8")
+    owner.write_text(
+        imports + f'#[path = "{relative}/other.rs"] mod other;\n', encoding="utf-8",
+    )
+    sources, failures = module.torii_rust_source_closure(tmp_path)
+    assert sibling.resolve() not in {p.resolve() for p in sources}
+    assert failures == [
+        "crates/iroha_torii/src/push/tests/paid_recovery.rs:3: #[path] source path "
+        f"escapes the audited source roots: {relative}/other.rs"
+    ]
+
 
 def test_shared_signer_fixture_is_an_exact_audited_source(tmp_path: Path) -> None:
     module = load_guard_module()
@@ -1896,6 +2012,7 @@ def test_token_issuance_policy_reads_cannot_be_reordered_or_move_outside_worker(
 @pytest.mark.parametrize("relative", [
     "crates/iroha_core/src/executor_tests.rs",
     "crates/iroha_core/src/executor_privacy_occurrence_tests.rs",
+    "crates/iroha_core/src/executor_proved_refusal_tests.rs",
     "crates/iroha_core/src/executor/attachment_custody.rs",
     "crates/iroha_core/src/executor/attachment_custody/tests.rs",
     "crates/iroha_core/src/executor/attachment_custody/pgc_bootstrap.rs",

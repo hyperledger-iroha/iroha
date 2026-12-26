@@ -5,7 +5,7 @@
 use crate::{
     kura::Kura,
     query::store::LiveQueryStore,
-    state::{State, World, WorldBlock},
+    state::{RetainedEvidenceRecord, State, World, WorldBlock},
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::sccp::{
@@ -26,10 +26,10 @@ use iroha_data_model::{
         },
     },
     sccp::{
-        commitment::{SccpBlockCommitmentV1, SccpHistoryStateV1},
+        commitment::SccpBlockCommitmentV1,
         control::{SccpControlRecordV1, SccpLeafRefV1},
         deployment::{SccpDeploymentV1, SccpEvmDeploymentV1},
-        escrow::sccp_xor_route_escrow_account_id_v1,
+        escrow::sccp_network_escrow_account_id_v1,
         governance::{
             SccpGovernanceActionV1, SccpGovernanceProposalV1, SccpGovernanceSubjectV1,
             SccpSetParametersActionV1,
@@ -56,6 +56,27 @@ use std::num::NonZeroU64;
 /// Return a blank test State with explicit ordinary crypto authoring only.
 pub fn blank_state() -> State {
     blank_state_with_staking(None)
+}
+
+/// Publish one fixture record and its original preimage through the World evidence writers.
+pub(crate) fn publish_fixture_evidence(world: &World, id: Hash, record: RetainedEvidenceRecord) {
+    world
+        .consensus_evidence
+        .try_with_admitted_block(|block| {
+            block
+                .try_insert_admitted(id, record)
+                .map_err(|(_, error)| error)
+        })
+        .expect("admit the fixture evidence and its undo entry");
+}
+
+/// Remove a known fixture record in its own block, retaining it in the undo map.
+pub(super) fn remove_fixture_evidence(world: &World, id: Hash) -> RetainedEvidenceRecord {
+    world
+        .consensus_evidence
+        .try_with_admitted_block(|block| block.try_remove_admitted(id).map_err(|(_, error)| error))
+        .expect("admit the fixture evidence removal")
+        .expect("the original retained fixture record exists")
 }
 
 /// Construct a component State after the caller explicitly chooses its original
@@ -105,7 +126,12 @@ fn ed25519(seed: u8) -> KeyPair {
 
 /// Return a deterministic account.
 pub fn authority(seed: u8) -> AccountId {
-    AccountId::new(ed25519(seed).public_key().clone())
+    AccountId::new(authority_key(seed))
+}
+
+/// Return the key of the deterministic account [`authority`] of `seed`.
+pub fn authority_key(seed: u8) -> iroha_crypto::PublicKey {
+    ed25519(seed).public_key().clone()
 }
 
 /// Return a deterministic peer: a committee member of the consensus inputs of a height.
@@ -127,7 +153,7 @@ fn address(seed: u8) -> [u8; 20] {
     [seed; 20]
 }
 
-/// Populated values of the eight SCCP v1 instructions.
+/// Populated values of the SCCP v1 instructions.
 pub struct SampleInstructions;
 
 impl SampleInstructions {
@@ -146,6 +172,30 @@ impl SampleInstructions {
             expected_revision: 1,
             amount: Numeric::new(1_500_000_000_u64, 9),
             recipient: vec![0x22; 20],
+        }
+    }
+
+    /// Return an explicit voluntary contribution to a specific reconciliation window.
+    pub(crate) fn fund() -> iroha_data_model::isi::sccp::FundSccpReconciliationV1 {
+        iroha_data_model::isi::sccp::FundSccpReconciliationV1 {
+            network: SccpNetworkV1::EthereumMainnet,
+            revision: 1,
+            quarantine_certificate_id: [7; 32],
+            opened_at_ms: 1,
+            expected_liability: 0,
+            amount: Numeric::new(1_u64, 0),
+        }
+    }
+
+    /// Return a bounded rotation proof with its original header.
+    pub(crate) fn rotation() -> iroha_data_model::isi::sccp::ProveSccpRotationV1 {
+        iroha_data_model::isi::sccp::ProveSccpRotationV1 {
+            network: SccpNetworkV1::EthereumMainnet,
+            revision: 1,
+            proof: SccpSourceProofBytesV1::new(vec![1]).expect("bounded proof"),
+            header: [2; 221],
+            result_body: [3; 32],
+            anchor: None,
         }
     }
 
@@ -235,6 +285,8 @@ impl SampleInstructions {
                 anchor: None,
             }
             .into(),
+            Self::fund().into(),
+            Self::rotation().into(),
         ]
     }
 }
@@ -256,7 +308,7 @@ pub fn sample_signed_transaction() -> SignedTransaction {
 
 /// Return an empty route of `network` with one staged revision `1`.
 pub fn sample_route(network: SccpNetworkV1) -> SccpRouteV1 {
-    let escrow = sccp_xor_route_escrow_account_id_v1(&network_id(7), network)
+    let escrow = sccp_network_escrow_account_id_v1(&network_id(7), network)
         .expect("an external network has a route");
     let mut route = SccpRouteV1::empty(network, escrow).expect("an external network has a route");
     let deployment = SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
@@ -359,8 +411,13 @@ pub fn sample_generation(
 pub fn populate_every_sccp_map(
     block: &mut WorldBlock<'_>,
     seed: u8,
+    taira: &NetworkId,
     budget: &iroha_allocation::AllocationBudget,
 ) {
+    use iroha_data_model::sccp::registry::SccpRouteActivationV1;
+    use iroha_sccp::v1::{hashes, history::HistoryAccumulatorV1, payload::SccpTransferPayloadV1};
+    use mv::storage::StorageReadOnly as _;
+
     let network = SccpNetworkV1::EthereumMainnet;
     let height = u64::from(seed) + 10;
     *block.sccp_parameters.get_mut() = Some(SccpParametersV1::taira_default());
@@ -391,43 +448,113 @@ pub fn populate_every_sccp_map(
         .sccp_anchor_chunks
         .try_insert_admitted(u64::from(seed), word(seed))
         .unwrap();
+    // Both snapshot images must describe the same deployment and enclosing
+    // network. The seed picks distinct parties, not the next nonce or index.
+    let mut route = block.sccp_routes.get(&network).cloned().unwrap_or_else(|| {
+        let mut route = sample_route(network);
+        route.escrow = sccp_network_escrow_account_id_v1(taira, network).unwrap();
+        route
+    });
+    let revision = route.revisions.get_mut(&1).unwrap();
+    revision.activation = SccpRouteActivationV1::Bidirectional;
+    revision.ever_activated = true;
+    let nonce = revision.next_outbound_nonce;
+    let amount = 1_000_000_000;
+    revision.next_outbound_nonce += 1;
+    revision.liability += amount;
+    let deadline_ms = height * 4_000 + 604_800_000;
+    let sender = authority(seed);
+    let account = super::outbound::sender_bytes(&sender).unwrap();
+    let peer = address(seed).to_vec();
+    let outbound = SccpTransferPayloadV1::outbound(
+        network,
+        nonce,
+        1,
+        deadline_ms,
+        amount,
+        account.clone(),
+        peer.clone(),
+    )
+    .unwrap();
+    let inbound = SccpTransferPayloadV1::inbound(network, nonce, 1, amount, peer, account).unwrap();
+    let id = outbound.message_id(taira.as_bytes()).unwrap();
+    let leaf = hashes::transfer_leaf(&id, &revision.destination_word);
+    // Positioned controls precede transaction leaves at this height.
+    let control_nonce = revision.next_control_nonce;
+    revision.next_control_nonce += 1;
+    // A repeated Parliament lift still consumes a nonce and permits the following send.
+    revision.destination_paused = false;
+    let fields = iroha_sccp::v1::control::ControlLeafV1 {
+        route_revision: 1,
+        control_nonce,
+        track: iroha_sccp::v1::control::TRACK_PARLIAMENT,
+        parliament_paused: u8::from(revision.destination_paused),
+        fast_pause_until_ms: 0,
+        certificate_id: word(seed),
+        effect_hash: [5; 32],
+    };
+    let control = iroha_sccp::v1::control::control_leaf(
+        taira.as_bytes(),
+        network,
+        &revision.destination_word,
+        &fields,
+    )
+    .unwrap();
+    block.sccp_control_messages.insert(
+        (network, 1, control_nonce),
+        SccpControlRecordV1 {
+            track: fields.track,
+            parliament_paused: revision.destination_paused,
+            fast_pause_until_ms: fields.fast_pause_until_ms,
+            height,
+            commitment_index: 0,
+            leaf: control,
+            certificate_id: fields.certificate_id,
+            effect_hash: fields.effect_hash,
+        },
+    );
+    block.sccp_block_leaves.insert(
+        (height, 0),
+        SccpLeafRefV1::control(network, 1, control_nonce),
+    );
     block
         .sccp_block_leaves
-        .insert((height, 0), SccpLeafRefV1::transfer(word(seed)));
+        .insert((height, 1), SccpLeafRefV1::transfer(id));
+    let root = hashes::node(&control, &leaf);
+    let history = block.sccp_history.get_mut();
+    let history_index = history.size;
+    let history_leaf = hashes::history_leaf(height, &root, 2);
+    history.peaks =
+        HistoryAccumulatorV1::appended_peaks(history_index, &history.peaks, &history_leaf).unwrap();
+    history.size += 1;
     block.sccp_block_commitments.insert(
         height,
         SccpBlockCommitmentV1 {
-            root: word(seed),
-            message_count: 1,
-            history_index: u64::from(seed),
+            root,
+            message_count: 2,
+            history_index,
         },
     );
-    *block.sccp_history.get_mut() = SccpHistoryStateV1 {
-        size: 1,
-        peaks: vec![word(seed)],
-    };
     block
         .sccp_history_leaves
-        .insert(u64::from(seed), (height, word(seed)));
+        .insert(history_index, (height, history_leaf));
     block.sccp_outbound_messages.insert(
-        word(seed),
+        id,
         SccpOutboundMessageRecordV1 {
             network,
             revision: 1,
-            nonce: u64::from(seed),
+            nonce,
             height,
-            commitment_index: 0,
-            deadline_ms: height * 4_000 + 604_800_000,
-            sender: authority(seed),
-            amount: 1_000_000_000,
-            payload: vec![seed; 8],
-            leaf: word(seed),
+            commitment_index: 1,
+            deadline_ms,
+            sender,
+            amount,
+            payload: outbound.encode().unwrap(),
+            leaf,
             status: SccpOutboundStatusV1::Recorded,
         },
     );
-    block
-        .sccp_outbound_by_nonce
-        .insert((network, 1, u64::from(seed)), word(seed));
+    block.sccp_outbound_by_nonce.insert((network, 1, nonce), id);
     block.sccp_fast_pauses.insert(
         network,
         super::pause_record::RetainedSccpFastPause::admit(&sample_fast_pause(seed), budget)
@@ -451,32 +578,19 @@ pub fn populate_every_sccp_map(
         super::pause_record::RetainedSccpPausePanel::admit(&sample_pause_panel(seed), budget)
             .expect("funded panel"),
     );
-    block.sccp_control_messages.insert(
-        (network, 1, u64::from(seed)),
-        SccpControlRecordV1 {
-            track: 1,
-            parliament_paused: seed.is_multiple_of(2),
-            fast_pause_until_ms: 0,
-            height,
-            commitment_index: 1,
-            leaf: word(seed),
-            certificate_id: word(seed),
-            effect_hash: [5; 32],
-        },
-    );
-    block.sccp_routes.insert(network, sample_route(network));
     block
         .sccp_destination_words
-        .insert(word(seed), (network, 1));
+        .insert(route.revisions[&1].destination_word, (network, 1));
+    block.sccp_routes.insert(network, route);
     block
         .sccp_governance_revisions
         .insert(SccpGovernanceSubjectV1::Route(network), u64::from(seed));
     block.sccp_inbound_messages.insert(
-        word(seed),
+        inbound.message_id(taira.as_bytes()).unwrap(),
         SccpInboundRecordV1 {
             network,
             revision: 1,
-            payload: vec![seed; 8],
+            payload: inbound.encode().unwrap(),
             source_locator: SccpSourceLocatorV1 {
                 source_height: height,
                 block_hash: word(seed),
@@ -489,7 +603,7 @@ pub fn populate_every_sccp_map(
     );
     block
         .sccp_pending_counts
-        .insert((network, 1), (u64::from(seed), 0));
+        .insert((network, 1), (nonce + 1, 0));
     block.sccp_light_clients.insert(
         network,
         SccpLightClientV1 {
@@ -549,41 +663,169 @@ pub fn populate_every_sccp_map(
     );
 }
 
+/// Execute signed NPoS genesis through the original validator registrations and
+/// `InitializeSccpV1`. Signer and operator inputs must precede genesis construction.
+pub(crate) fn signed_sccp_chain(
+    cadence: NonZeroU64,
+    configure_identity: impl FnOnce(&mut crate::sumeragi::test_chain::TestChainConfig),
+) -> crate::sumeragi::test_chain::CertifiedTestChain {
+    use crate::{
+        state::WorldReadOnly as _,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+    use iroha_data_model::parameter::{
+        Parameter, SumeragiParameter, system::SumeragiNposParameters,
+    };
+
+    let mut config = TestChainConfig::new(World::new(), 1_000);
+    configure_identity(&mut config);
+    config.consensus_mode = iroha_data_model::parameter::system::SumeragiConsensusMode::Npos;
+    config.genesis_block_cadence_ms = cadence;
+    // Preserve SCCP's original one-hour epoch duration in both signed cadence fixtures.
+    let epoch_ms = iroha_data_model::sccp::params::SCCP_MIN_EPOCH_MS_V1;
+    let epoch_length_blocks = NonZeroU64::new(epoch_ms / cadence.get()).unwrap();
+    assert_eq!(
+        epoch_length_blocks.get().checked_mul(cadence.get()),
+        Some(epoch_ms)
+    );
+    let npos = SumeragiNposParameters {
+        epoch_length_blocks,
+        max_validators: 4,
+        ..SumeragiNposParameters::default()
+    };
+    config.genesis_parameters.extend([
+        Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
+            npos.epoch_length_blocks,
+        )),
+        Parameter::Custom(npos.into_custom_parameter()),
+    ]);
+    let mut staking = crate::sumeragi::test_chain::staking_fixture_policy(
+        SumeragiNposParameters::default().xor_asset_definition_id,
+    );
+    staking.unbonding_delay_ms = SCCP_UNBONDING_DELAY_MS;
+    staking.max_slash_bps = 1;
+    super::forgery::tests::replace_original_staking_parameter(&mut config, &staking);
+    let keys = super::forgery::tests::keys();
+    config.validator_keys = Some(keys.clone());
+    super::forgery::tests::register_genesis_members(&mut config, &keys, &staking);
+    config
+        .genesis_instructions
+        .push(SampleInstructions::initialize().into());
+    let chain = CertifiedTestChain::start(config).expect("original signed SCCP genesis");
+    assert_eq!(
+        chain.state().view().world().parameters().staking_policy(),
+        Some(&staking)
+    );
+    chain
+}
+
+/// Run signed-instruction component checks against an initialized Global parent.
+/// The successor block remains an isolated execution fixture.
+pub(crate) fn with_signed_record_block(
+    test: impl FnOnce(&mut crate::state::StateBlock<'_>, &AccountId),
+) {
+    let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
+        config.genesis_key = ed25519(55);
+    });
+    let state = chain.state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1")
+        .expect("selected SCCP recovery module");
+    let header = BlockHeader::new(
+        NonZeroU64::new(2).unwrap(),
+        state.view().latest_block_hash(),
+        None,
+        2_000,
+        0,
+    );
+    let mut block = state.block(header);
+    test(&mut block, chain.genesis_account());
+}
+
 /// EVM contract address of the outbound fixture's Ethereum revision 1.
 pub const OUTBOUND_FIXTURE_CONTRACT: [u8; 20] = [0xc0; 20];
 
-/// Install live SCCP for an outbound record (§4.4): Taira default parameters, the route
-/// escrows, and Ethereum revision 1 in `Bidirectional` with `max_wrapped_supply`.
+/// Add Ethereum revision 1 in `Bidirectional` to the signed SCCP genesis fixture (§4.4).
 pub fn install_outbound_route(
     state_transaction: &mut crate::state::StateTransaction<'_, '_>,
     max_wrapped_supply: u128,
 ) {
     use super::{escrow, store};
+    use crate::state::StateReadOnly as _;
     use iroha_data_model::sccp::registry::SccpRouteActivationV1;
+    use mv::storage::StorageReadOnly as _;
 
-    store::parameters::set(state_transaction, Some(SccpParametersV1::taira_default()));
-    escrow::create_route_escrows(state_transaction).expect("route escrows");
-    let mut route = store::routes::get(&*state_transaction.world, &SccpNetworkV1::EthereumMainnet)
+    let network = SccpNetworkV1::EthereumMainnet;
+    assert_eq!(
+        store::parameters::get(&*state_transaction.world).as_ref(),
+        Some(&SccpParametersV1::taira_default())
+    );
+    let mut route = store::routes::get(&*state_transaction.world, &network)
         .cloned()
-        .expect("route");
+        .expect("original SCCP route");
+    assert!(route.revisions.is_empty());
+    assert_eq!(
+        Some(&route.escrow),
+        escrow::escrow_account(state_transaction.network_id(), network).as_ref()
+    );
+    assert!(
+        state_transaction
+            .world
+            .accounts
+            .get(&route.escrow)
+            .is_some()
+    );
+
+    // Pin the same backed committee that the exposure check will inspect.
+    install_exposure_fixture(state_transaction, network);
     let mut revision = SccpRouteRevisionV1::staged(
         1,
         SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
             address: OUTBOUND_FIXTURE_CONTRACT,
             runtime_code_hash: word(0x34),
         }),
-        iroha_data_model::sccp::deployment::SccpCommitteePinV1 {
-            generation: 1,
-            committee_root: [0x44; 32],
-            start_height: 1,
-            until_ms: 1_801_209_600_000,
-        },
+        sample_pin(
+            store::committee_generations::get(&*state_transaction.world, &1)
+                .expect("backed SCCP generation"),
+        ),
         max_wrapped_supply,
         2,
     );
     revision.activation = SccpRouteActivationV1::Bidirectional;
     route.revisions.insert(1, revision);
-    store::routes::insert(state_transaction, SccpNetworkV1::EthereumMainnet, route).expect("route");
+    store::routes::insert(state_transaction, network, route).expect("route");
+}
+
+/// Define `network`'s asset if this world lacks it, owned by `holder`, and mint `units` Taira
+/// units of it to `holder`.
+pub fn mint_route_asset(
+    stx: &mut crate::state::StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+    holder: &AccountId,
+    units: u128,
+) {
+    use crate::{smartcontracts::Execute as _, state::WorldReadOnly as _};
+    use iroha_data_model::{
+        asset::{AssetBalancePolicy, AssetDefinition, AssetId},
+        isi::{Mint, Register},
+    };
+
+    let definition = super::escrow::route_asset(network).expect("route");
+    if stx.world.asset_definition(&definition).is_err() {
+        Register::asset_definition(AssetDefinition::numeric(
+            definition.clone(),
+            "asset".to_owned(),
+            AssetBalancePolicy::Global,
+            None,
+        ))
+        .execute(holder, stx)
+        .expect("route asset definition");
+    }
+    Mint::asset_quantity(
+        super::escrow::unit_quantity(units).expect("quantity"),
+        AssetId::of(definition, holder.clone()),
+    )
+    .execute(holder, stx)
+    .expect("route asset balance");
 }
 
 /// Set `holder`'s XOR balance to `units` Taira units.
@@ -599,7 +841,7 @@ pub fn set_xor_balance(
     };
 
     let asset = AssetId::of(sccp_taira_xor_asset_definition_id(), holder.clone());
-    let quantity = super::escrow::xor_quantity(units).expect("XOR quantity");
+    let quantity = super::escrow::unit_quantity(units).expect("XOR quantity");
     let (_, value) = Asset::new(asset.clone(), quantity).into_key_value();
     state_transaction.world.assets.insert(asset, value);
 }
@@ -661,7 +903,7 @@ pub fn funded_xor_state_with_network(
         [definition],
         [Asset::new(
             AssetId::of(xor, holder.clone()),
-            super::escrow::xor_quantity(balance).expect("quantity"),
+            super::escrow::unit_quantity(balance).expect("quantity"),
         )],
         [],
     );
@@ -689,12 +931,39 @@ pub fn funded_xor_state_with_network(
     )
     .unwrap();
     parameters.commit();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
     state
 }
 
-/// Initialize SCCP (Taira default parameters and the route escrows) unless it already
-/// exists, and add revision `revision` of `network` with `activation` and the cap
-/// `max_wrapped_supply`. `RegisterRoute` enactment is fail-closed, so tests seed their routes.
+/// Register the component's protocol escrows inside its initial genesis transaction.
+pub(crate) fn create_empty_routes(stx: &mut crate::state::StateTransaction<'_, '_>) {
+    super::store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
+    super::escrow::create_escrows_for(stx, &super::escrow::FOUNDATION_ROUTES)
+        .expect("register all five component fixture escrows");
+}
+
+/// Register protocol accounts at genesis for tests that add revisions in later blocks.
+/// Publish only the World overlay, without synthesizing certified history.
+pub(super) fn initialize_route_escrows(state: &State) {
+    let mut genesis = state.block(header(1));
+    let mut stx = genesis.transaction();
+    create_empty_routes(&mut stx);
+    stx.apply();
+    genesis
+        .commit_world_overlay_for_testing()
+        .expect("publish genesis escrow accounts and empty routes");
+}
+
+/// Fund a component fixture and register its empty routes at genesis before later work.
+pub(crate) fn funded_route_state(holder: &AccountId, balance: u128) -> State {
+    let state = funded_xor_state(holder, balance);
+    initialize_route_escrows(&state);
+    state
+}
+
+/// Add revision `revision` of `network` with `activation` and the cap `max_wrapped_supply`.
+/// At genesis this can also initialize the routes. At later heights, first call
+/// [`initialize_route_escrows`]. `RegisterRoute` enactment is fail-closed.
 pub fn install_value_route(
     stx: &mut crate::state::StateTransaction<'_, '_>,
     network: SccpNetworkV1,
@@ -702,10 +971,9 @@ pub fn install_value_route(
     activation: iroha_data_model::sccp::registry::SccpRouteActivationV1,
     max_wrapped_supply: u128,
 ) {
-    use super::{escrow, store};
+    use super::store;
     if store::parameters::get(&*stx.world).is_none() {
-        store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
+        create_empty_routes(stx);
     }
     let mut route = store::routes::get(&*stx.world, &network)
         .cloned()
@@ -735,18 +1003,27 @@ pub fn xor_balance(
     world: &(impl crate::state::WorldReadOnly + ?Sized),
     account: &AccountId,
 ) -> u128 {
-    use iroha_data_model::{asset::AssetId, sccp::escrow::sccp_taira_xor_asset_definition_id};
+    route_balance(world, SccpNetworkV1::EthereumMainnet, account)
+}
+
+/// Return the balance of `account` in Taira units of the asset `network`'s route carries.
+pub fn route_balance(
+    world: &(impl crate::state::WorldReadOnly + ?Sized),
+    network: SccpNetworkV1,
+    account: &AccountId,
+) -> u128 {
+    use iroha_data_model::asset::AssetId;
     use mv::storage::StorageReadOnly;
     world
         .assets()
         .get(&AssetId::of(
-            sccp_taira_xor_asset_definition_id(),
+            super::escrow::route_asset(network).expect("route"),
             account.clone(),
         ))
         .filter(|quantity| !quantity.as_ref().is_zero())
         .map_or(0, |quantity| {
             iroha_sccp::v1::amount::taira_units(quantity.as_ref().as_numeric())
-                .expect("a canonical XOR balance")
+                .expect("a canonical balance")
         })
 }
 
@@ -770,7 +1047,7 @@ pub fn assert_escrow_invariant(world: &(impl crate::state::WorldReadOnly + ?Size
             })
             .sum();
         assert_eq!(
-            xor_balance(world, &route.escrow),
+            route_balance(world, *network, &route.escrow),
             liability + route.stranded,
             "{context}: {network:?} escrow balance != Σ liability {liability} + stranded {}",
             route.stranded
@@ -964,4 +1241,104 @@ pub fn generation_fixture_data(
     data.end = source.end;
     data.dest_cleared_lc = source.dest_cleared_lc;
     data
+}
+
+/// Seed authenticated-state-shaped exposure inputs for component checking.
+/// The synthetic head is only for eligibility. No source proof verifies against it.
+pub fn install_exposure_fixture(
+    stx: &mut crate::state::StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+) {
+    install_exposure_with_bond(stx, network, 10_000_000 * ONE_XOR, 1_000);
+}
+
+/// Install the fixture committee with an explicit self-bond and slash rate for boundary vectors.
+pub fn install_exposure_with_bond(
+    stx: &mut crate::state::StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+    bond: u128,
+    max_slash_bps: u16,
+) {
+    use super::store;
+    use iroha_crypto::PublicKey;
+    use iroha_data_model::{
+        nexus::{PublicLaneStakeShare, PublicLaneValidatorRecord, PublicLaneValidatorStatus},
+        sccp::generation::SccpGenerationMemberV1,
+    };
+    use iroha_model_base::{peer::PeerId, topology::LaneId};
+    let mut policy = crate::sumeragi::test_chain::staking_fixture_policy(
+        iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
+    );
+    policy.max_slash_bps = max_slash_bps;
+    stx.world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            policy.into_custom_parameter().unwrap(),
+        ))
+        .unwrap();
+    let amount = super::escrow::unit_quantity(bond).expect("fixture self-bond");
+    let mut generation = sample_generation_at(1, 1);
+    generation.members.clear();
+    for index in 0..generation.keys.len() {
+        let validator = authority(u8::try_from(index + 50).unwrap());
+        generation.members.push(Some(SccpGenerationMemberV1 {
+            lane_id: LaneId::SINGLE,
+            validator: validator.clone(),
+            activation_height: 1,
+        }));
+        stx.world.public_lane_validators.insert(
+            (LaneId::SINGLE, validator.clone()),
+            PublicLaneValidatorRecord {
+                lane_id: LaneId::SINGLE,
+                validator: validator.clone(),
+                peer_id: PeerId::new(
+                    PublicKey::from_bytes(Algorithm::BlsNormal, &generation.keys[index]).unwrap(),
+                ),
+                stake_account: validator.clone(),
+                total_stake: amount.clone(),
+                self_stake: amount.clone(),
+                metadata: iroha_model_base::metadata::Metadata::default(),
+                status: PublicLaneValidatorStatus::Active,
+                activation_height: 1,
+                election_exit_height: None,
+                deactivation_height: None,
+            },
+        );
+        stx.world.public_lane_stake_shares.insert(
+            (LaneId::SINGLE, validator.clone(), validator.clone()),
+            PublicLaneStakeShare {
+                lane_id: LaneId::SINGLE,
+                validator: validator.clone(),
+                staker: validator,
+                lots: [(1, amount.clone())].into(),
+                bonded: amount.clone(),
+                pending_unbonds: std::collections::BTreeMap::default(),
+                metadata: iroha_model_base::metadata::Metadata::default(),
+            },
+        );
+    }
+
+    install_generation(stx, 1, &generation).expect("backed generation");
+    store::committee_current::set(stx, 1);
+    let chain = network.source_chain();
+    store::light_clients::insert(stx, chain, exposure_client(chain)).expect("fixture client");
+}
+
+/// Synthetic freshness input only. No source proof verifies against this head.
+pub fn exposure_client(network: SccpNetworkV1) -> SccpLightClientV1 {
+    let seed = 1u8;
+    let height = 1u64;
+    SccpLightClientV1 {
+        params: SccpLightClientParamsV1::defaults_for(network).expect("external network"),
+        head: SccpLcHeadV1 {
+            latest_set_id: u64::from(seed),
+            latest_finalized: SccpLcPointV1 {
+                source_height: height,
+                block_hash: word(seed),
+                source_time_ms: height * 12_000,
+            },
+            last_progress_taira_ms: height * 4_000,
+        },
+        frozen: None,
+        state_hash: word(seed),
+    }
 }

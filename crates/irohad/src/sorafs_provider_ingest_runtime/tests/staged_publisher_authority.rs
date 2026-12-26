@@ -10,6 +10,7 @@ use iroha_core::{
 use iroha_data_model::sorafs::pin_registry::{
     ChunkerProfileHandle, ManifestDigest, ManifestRootCid, PinPolicy, StorageClass,
 };
+use iroha_executor_data_model::permission::sorafs::CanCompleteSorafsReplicationOrder;
 use iroha_model_base::metadata::Metadata;
 use sorafs_manifest::capacity::{
     REPLICATION_ORDER_VERSION_V1, ReplicationAssignmentV1, ReplicationOrderSlaV1,
@@ -95,6 +96,24 @@ impl Fixture {
         };
         native.commit(
             |tx| {
+                let owner = pin.submitted_by.clone();
+                tx.world.add_account_permission(
+                    &owner,
+                    CanCompleteSorafsReplicationOrder {
+                        provider_id: provider,
+                    }
+                    .into(),
+                );
+                tx.world
+                    .provider_ingest_completion_authorities_mut_for_testing()
+                    .insert(
+                        provider,
+                        ProviderIngestCompletionAuthorityV1::new(
+                            owner.clone(),
+                            owner,
+                            test_signer_policy(1),
+                        ),
+                    );
                 tx.world.pin_manifests_mut_for_testing().insert(digest, pin);
                 tx.world
                     .replication_orders_mut_for_testing()
@@ -137,6 +156,19 @@ impl Fixture {
     }
 }
 
+/// The node refused its own read. That is no verdict on the assignment, so it is repeated.
+fn assert_deferred(result: std::result::Result<(), StorageError>) {
+    let error = result.expect_err("a refused local read cannot establish authority");
+    assert!(
+        matches!(&error, StorageError::Io(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "{error:?}"
+    );
+    assert_eq!(
+        classify_authority_error(&error),
+        ProviderIngestLocalStorageErrorV1::SourceInterrupted
+    );
+}
+
 fn assert_refused(result: std::result::Result<(), StorageError>) {
     assert!(
         matches!(result, Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied),
@@ -150,7 +182,7 @@ fn staged_publisher_callback_refuses_admission_expiry_at_unchanged_head() {
     let expiry = fixture.native.envelope().retention_epoch;
     let now = Cell::new(expiry - 1);
     let head = fixture.head();
-    let (revision, mut current) = staged_publisher_authority_callback_v1(
+    let (revision, mut current) = provider_ingest_authority_callback_v1(
         &fixture.native.state,
         &fixture.authorization,
         || Ok(now.get()),
@@ -167,10 +199,10 @@ fn staged_publisher_callback_refuses_admission_expiry_at_unchanged_head() {
 }
 
 #[test]
-fn staged_publisher_callback_rechecks_decode_refusal_and_exact_retry() {
+fn staged_publisher_callback_defers_a_refused_decode_and_exact_retry_succeeds() {
     let fixture = Fixture::new();
     let head = fixture.head();
-    let (_, mut current) = staged_publisher_authority_callback_v1(
+    let (_, mut current) = provider_ingest_authority_callback_v1(
         &fixture.native.state,
         &fixture.authorization,
         || Ok(NOW + 2),
@@ -178,7 +210,7 @@ fn staged_publisher_callback_rechecks_decode_refusal_and_exact_retry() {
     .unwrap();
     current().unwrap();
     let unavailable = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, 64);
-    assert_refused(norito::with_decode_limits_scope(unavailable, &mut current));
+    assert_deferred(norito::with_decode_limits_scope(unavailable, &mut current));
     assert_eq!(fixture.head(), head);
     current().unwrap();
     assert_eq!(fixture.head(), head);
@@ -191,7 +223,7 @@ fn staged_publisher_callback_rechecks_durable_finality_and_exact_retry() {
     let chain = fixture.native.chain();
     let (_, original_qc) = chain.committed_body(head.0).unwrap().unwrap();
     let original_qc = norito::encode_canonical(&original_qc).unwrap();
-    let (_, mut current) = staged_publisher_authority_callback_v1(
+    let (_, mut current) = provider_ingest_authority_callback_v1(
         &fixture.native.state,
         &fixture.authorization,
         || Ok(NOW + 2),
@@ -211,4 +243,55 @@ fn staged_publisher_callback_rechecks_durable_finality_and_exact_retry() {
         .unwrap();
     current().unwrap();
     assert_eq!(fixture.head(), head);
+}
+
+#[test]
+fn publication_refuses_rotated_completion_authority_and_lost_permission() {
+    let mut fixture = Fixture::new();
+    let state = Arc::clone(&fixture.native.state);
+    let provider = fixture.native.provider();
+    let owner = AccountId::new(key(1).public_key().clone());
+    let (_, mut current) =
+        provider_ingest_authority_callback_v1(&state, &fixture.authorization, || Ok(NOW + 4))
+            .unwrap();
+    current().unwrap();
+    fixture.native.commit(
+        |tx| {
+            tx.world
+                .provider_ingest_completion_authorities_mut_for_testing()
+                .insert(
+                    provider,
+                    ProviderIngestCompletionAuthorityV1::new(
+                        owner.clone(),
+                        owner.clone(),
+                        test_signer_policy(2),
+                    ),
+                );
+        },
+        true,
+    );
+    assert_refused(current());
+    let (_, mut rotated) =
+        provider_ingest_authority_callback_v1(&state, &fixture.authorization, || Ok(NOW + 4))
+            .unwrap();
+    rotated().unwrap();
+    fixture.native.commit(
+        |tx| {
+            assert!(
+                tx.world.remove_account_permission(
+                    &owner,
+                    &CanCompleteSorafsReplicationOrder {
+                        provider_id: provider,
+                    }
+                    .into()
+                )
+            );
+        },
+        true,
+    );
+    assert_refused(rotated());
+    assert!(
+        provider_ingest_authority_callback_v1(&state, &fixture.authorization, || Ok(NOW + 4))
+            .is_err()
+    );
 }

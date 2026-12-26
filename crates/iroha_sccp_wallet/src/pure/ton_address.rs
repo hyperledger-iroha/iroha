@@ -86,7 +86,7 @@ pub fn parse_ton_account(network: SccpNetworkV1, text: &str) -> Result<[u8; 32],
         return Err(TonAddressError::Checksum);
     }
     let flags = bytes[0];
-    if flags & FLAG_TESTNET_ONLY != 0 && network != SccpNetworkV1::TonTestnet {
+    if flags & FLAG_TESTNET_ONLY != 0 && network.source_chain() != SccpNetworkV1::TonTestnet {
         return Err(TonAddressError::TestnetOnly);
     }
     let flags = flags & !FLAG_TESTNET_ONLY;

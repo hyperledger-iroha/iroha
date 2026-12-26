@@ -24,6 +24,8 @@ fn authenticated_finalized_service_captures_nominators_once_before_current_mutat
     let second = crate::validation_fee_rewards::tests::account(4);
     let late = crate::validation_fee_rewards::tests::account(5);
     let peer = chain.validators()[0].0.clone();
+    let mut terms = crate::smartcontracts::isi::staking::tests::delegation_fixture_terms();
+    terms.insert("operator_commission_bps".parse().unwrap(), 1_000_u32);
     let stakes = BTreeMap::from([
         (validator.clone(), Quantity::from(20u32)),
         (first.clone(), Quantity::from(30u32)),
@@ -67,7 +69,7 @@ fn authenticated_finalized_service_captures_nominators_once_before_current_mutat
                 stake_account: validator.clone(),
                 total_stake: Quantity::from(100u32),
                 self_stake: Quantity::from(20u32),
-                metadata: iroha_model_base::metadata::Metadata::default(),
+                metadata: terms.clone(),
                 status: PublicLaneValidatorStatus::Active,
                 activation_height: 1,
                 election_exit_height: None,
@@ -81,9 +83,10 @@ fn authenticated_finalized_service_captures_nominators_once_before_current_mutat
                     lane_id: LaneId::SINGLE,
                     validator: validator.clone(),
                     staker: staker.clone(),
+                    lots: [(1, bonded.clone())].into(),
                     bonded: bonded.clone(),
                     pending_unbonds: BTreeMap::new(),
-                    metadata: iroha_model_base::metadata::Metadata::default(),
+                    metadata: terms.clone(),
                 },
             );
         }
@@ -166,6 +169,7 @@ fn authenticated_finalized_service_captures_nominators_once_before_current_mutat
                 lane_id: LaneId::SINGLE,
                 validator: validator.clone(),
                 staker: late,
+                lots: [(1, Quantity::from(9_000u32))].into(),
                 bonded: Quantity::from(9_000u32),
                 pending_unbonds: BTreeMap::new(),
                 metadata: iroha_model_base::metadata::Metadata::default(),
@@ -203,9 +207,16 @@ fn authenticated_finalized_service_captures_nominators_once_before_current_mutat
     assert_eq!(
         captured.exposure,
         vec![ValidationFeeRewardExposure {
+            commission_bps: 1_000,
             service_blocks: 1,
             stakes
         }]
+    );
+    let paid =
+        iroha_data_model::validation_fee_rewards::allocate_page(100, 1, 0, &captured).unwrap();
+    assert_eq!(
+        (paid[&validator], paid[&first], paid[&second]),
+        (28, 27, 45)
     );
     assert_eq!(
         read_state(&stx, &binding).unwrap().service_height,

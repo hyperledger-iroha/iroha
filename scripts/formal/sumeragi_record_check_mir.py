@@ -93,7 +93,7 @@ def impl_header(path, name, signature):
 
 LAYOUT_EXPECTED = {
     "SafetyRecord": ["instance", "epoch", "key", "height", "parent_commit_qc", "proposal", "proposal_signature",
-                     "prepare", "prepare_signature", "timeout", "lock", "high_tc"],
+                     "prepare", "prepare_signature", "timeout", "lock", "high_tc", "first_prepare"],
     "Qc": ["kind", "instance", "epoch", "height", "view", "block_hash", "result", "signers", "agg_sig"],
     "TimeoutCert": ["instance", "epoch", "height", "view", "entries", "agg_sig", "high_pqc"],
     "RecordedTimeout": ["view", "high_pqc"],
@@ -102,6 +102,8 @@ LAYOUT_EXPECTED = {
     "machine::LocalKey": ["pk", "signer", "abstain_below", "unanchored", "restore"],
 }
 
+# The decoder observes first_prepare only through prepare_signature_verifies.
+# Direct reads in this fragment must still fail closed until translated.
 # Rust field -> (Lean projection, type tag, Rust type as the MIR prints it). `Epoch` is the pair
 # `(epoch, epochContext)` of `EpochId`.
 FIELDS = {
@@ -112,9 +114,9 @@ FIELDS = {
         "height": ("height", "u64", "u64"),
         "parent_commit_qc": ("parentCommitQc", "Opt:Qc", "std::option::Option<message::Qc>"),
         "proposal": ("proposal", "Opt:RProposal", "std::option::Option<safety::RecordedProposal>"),
-        "proposal_signature": ("proposalSignature", "Opt:Sig", "std::option::Option<types::Signature>"),
+        "proposal_signature": ("proposalSignature", "Opt:Sig", "std::option::Option<types::signatures::IndividualWire>"),
         "prepare": ("prepare", "Opt:RVote", "std::option::Option<safety::RecordedVote>"),
-        "prepare_signature": ("prepareSignature", "Opt:Sig", "std::option::Option<types::Signature>"),
+        "prepare_signature": ("prepareSignature", "Opt:Sig", "std::option::Option<types::signatures::IndividualWire>"),
         "timeout": ("timeout", "Opt:RTimeout", "std::option::Option<safety::RecordedTimeout>"),
         "lock": ("lock", "Opt:Qc", "std::option::Option<message::Qc>"),
         "high_tc": ("highTc", "Opt:Tc", "std::option::Option<message::TimeoutCert>"),
@@ -151,7 +153,7 @@ RUST_REF_TAG = {"&safety::SafetyRecord": "Rec", "&message::Qc": "Qc", "&message:
 ARG_TAG = {"&Qc": "Qc", "&TimeoutCert": "Tc", "&RecordedTimeout": "RTimeout", "&RecordedProposal": "RProposal"}
 # Lean names of captures that are Lean-unfriendly.
 RENAME = {"self": "r"}
-OPT_INNER = {"Signature": "Sig", "RecordedVote": "RVote", "RecordedProposal": "RProposal",
+OPT_INNER = {"IndividualWire": "Sig", "RecordedVote": "RVote", "RecordedProposal": "RProposal",
              "RecordedTimeout": "RTimeout", "Qc": "Qc", "TimeoutCert": "Tc", "&Qc": "Qc",
              "&TimeoutCert": "Tc", "&RecordedTimeout": "RTimeout", "&RecordedProposal": "RProposal"}
 
@@ -339,9 +341,9 @@ class Library:
         self.layout = {k: {i: n for i, n in enumerate(v)} for k, v in LAYOUT_EXPECTED.items()}
         check_layouts(mir)
         self.main = checked_graph(item(mir, impl_header(SAFETY, "check_consistency",
-                                                        "(_1: &SafetyRecord) -> std::result::Result<(), RecordError>")))
+                                                        "(_1: &SafetyRecord) -> std::result::Result<(), safety::RecordError>")))
         self.decode_text = item(mir, impl_header(SAFETY, "decode",
-                                                 "(_1: &dyn Crypto, _2: &[u8]) -> std::result::Result<SafetyRecord, RecordError>"))
+                                                 "(_1: &dyn crypto::Crypto, _2: &[u8]) -> std::result::Result<SafetyRecord, safety::RecordError>"))
         self.decode = checked_graph(self.decode_text)
         self.closure_items, self.closure_args = {}, {}
         pattern = (r"^fn [\w:]*<impl at " + re.escape(SAFETY) + r":\d+:\d+: \d+:\d+>::check_consistency::"
@@ -471,13 +473,13 @@ class Walk:
             v = self.operand(m[1], env)
             require(v.t == "u64", v)
             return V(f"some {wrap(v.e)}", "Opt:u64")
-        if s == "RecordError::Inconsistent":
+        if s == "safety::RecordError::Inconsistent":
             return V(".inconsistent", "RecordError")
-        if m := re.fullmatch(r"std::result::Result::<SafetyRecord, RecordError>::Ok\(move (_\d+)\)", s):
+        if m := re.fullmatch(r"std::result::Result::<SafetyRecord, safety::RecordError>::Ok\(move (_\d+)\)", s):
             v = self.operand(m[1], env)
             require(v.t == "Rec", v)
             return V(f".ok {wrap(v.e)}", "Result")
-        if m := re.fullmatch(r"std::result::Result::<SafetyRecord, RecordError>::Err\(move (_\d+)\)", s):
+        if m := re.fullmatch(r"std::result::Result::<SafetyRecord, safety::RecordError>::Err\(move (_\d+)\)", s):
             v = self.operand(m[1], env)
             require(v.t == "RecordError", v)
             return V(f".error {v.e}", "Result")
@@ -590,7 +592,7 @@ class Walk:
             require(len(a) == 2 and a[0].t == "Opt:" + OPT_INNER.get(m[1], "?") and a[1].t == "closure", (n, a))
             fn = self.closure_fn(a[1].e, a[0].t[4:])
             return V(atom(f"({wrap(a[0].e)}.all {wrap(fn)})"), "Bool")
-        if n == "PublicKey::is_well_formed":
+        if n == "types::PublicKey::is_well_formed":
             require(len(a) == 1 and a[0].t == "Key", a)
             return V(atom(f"(chk.keyWellFormed {wrap(a[0].e)})"), "Bool")
         if n == "<VoteKind as PartialEq>::eq":
@@ -625,20 +627,20 @@ class Walk:
         if n == "core::bool::<impl bool>::then_some::<()>":
             require([x.t for x in a] == ["Bool", "unit"], a)
             return V(("thenSome", a[0].e), "OptUnit")
-        if n == "std::option::Option::<()>::ok_or::<RecordError>":
+        if n == "std::option::Option::<()>::ok_or::<safety::RecordError>":
             require([x.t for x in a] == ["OptUnit", "RecordError"], a)
             return V(("app", "okOr", a[0].e[1], a[1].e), "Result")
         # The tail of `decode`.
         if n == "SafetyRecord::check_consistency":
             require(len(a) == 1 and a[0].t == "Rec", a)
             return V(f"checkConsistency chk {wrap(a[0].e)}", "CC")
-        if n == "<std::result::Result<(), RecordError> as Try>::branch":
+        if n == "<std::result::Result<(), safety::RecordError> as Try>::branch":
             require(len(a) == 1 and a[0].t == "CC", a)
             return V(("try", a[0].e), "TryCC")
         if m := re.fullmatch(r"SafetyRecord::(prepare|proposal)_signature_verifies", n):
             require([x.t for x in a] == ["Rec", "Crypto"], a)
             return V(atom(f"({m[1]}SigOk {wrap(a[0].e)})"), "Bool")
-        if n == "<std::result::Result<SafetyRecord, RecordError> as FromResidual<std::result::Result<Infallible, RecordError>>>::from_residual":
+        if n == "<std::result::Result<SafetyRecord, safety::RecordError> as FromResidual<std::result::Result<Infallible, safety::RecordError>>>::from_residual":
             require(len(a) == 1 and a[0].t == "Residual", a)
             return V(f".error {a[0].e}", "Result")
         raise Unsupported(f"{self.name}: call {name}")
@@ -711,11 +713,64 @@ def normal_targets(op):
     return re.findall(r"\bbb\d+\b", re.sub(r"unwind: bb\d+", "", op.rsplit(" -> ", 1)[-1]))
 
 
+def check_suite_binding(lib, entry):
+    """The envelope's two protocol hashes guard the normal consistency edge.
+
+    The checksum, canonical decoding and crypto primitive remain frame
+    observations. Neither the suite selector nor a failed comparison may
+    bypass the guard on the way to the record check.
+    """
+    require(fields(lib.mir, "RecordEnvelope") == {
+        "signature_suite": 0, "certified_result_contract": 1, "record": 2,
+    }, "record envelope layout")
+    require(fields(lib.mir, "SafetyRecord").get("key") == 2, "record key layout")
+    selector = checked_graph(item(lib.mir, re.escape("fn signature_suite(_1: &types::PublicKey) -> &[u8]")))
+    require(selector == {
+        "bb0": ["_2 = types::PublicKey::is_mldsa(copy _1) -> [return: bb1, unwind continue];"],
+        "bb1": ["switchInt(move _2) -> [0: bb3, otherwise: bb2];"],
+        "bb2": ["_0 = const safety::ML_DSA_SIGNATURE_SUITE;", "goto -> bb4;"],
+        "bb3": ["_0 = const safety::BLS_SIGNATURE_SUITE;", "goto -> bb4;"],
+        "bb4": ["return;"],
+    }, "signature suite selection")
+    width = reducer.method(lib.mir, "crates/iroha_sumeragi/src/types.rs", "is_mldsa",
+                           "(_1: &types::PublicKey) -> bool")
+    require(checked_graph(width) == {
+        "bb0": ["_3 = &((*_1).0: std::vec::Vec<u8>);",
+                "_2 = std::vec::Vec::<u8>::len(move _3) -> [return: bb1, unwind continue];"],
+        "bb1": ["_0 = Eq(move _2, const iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES);", "return;"],
+    }, "signature suite key width")
+
+    g = lib.decode
+    region = {
+        "bb20": ["_30 = move ((_25 as Continue).0: safety::RecordEnvelope);",
+                 "_55 = const true;", "_24 = move _30;", "_32 = &(_24.0: types::Hash32);",
+                 "_36 = &((_24.2: safety::SafetyRecord).2: types::PublicKey);",
+                 "_35 = signature_suite(copy _36) -> [return: bb22, unwind: bb47];"],
+        "bb22": ["_34 = <dyn crypto::Crypto as crypto::Crypto>::hash(copy _1, copy _35) -> [return: bb23, unwind: bb47];"],
+        "bb23": ["_33 = &_34;", "_31 = <Hash32 as PartialEq>::ne(move _32, move _33) -> [return: bb24, unwind: bb47];"],
+        "bb24": ["switchInt(move _31) -> [0: bb25, otherwise: bb28];"],
+        "bb25": ["_38 = &(_24.1: types::Hash32);", "_41 = const safety::CERTIFIED_RESULT_CONTRACT;",
+                 "_40 = <dyn crypto::Crypto as crypto::Crypto>::hash(copy _1, move _41) -> [return: bb26, unwind: bb47];"],
+        "bb26": ["_39 = &_40;", "_37 = <Hash32 as PartialEq>::ne(move _38, move _39) -> [return: bb27, unwind: bb47];"],
+        "bb27": [f"switchInt(move _37) -> [0: {entry}, otherwise: bb28];"],
+        "bb28": ["_42 = safety::RecordError::WrongProtocol;",
+                 "_0 = std::result::Result::<SafetyRecord, safety::RecordError>::Err(move _42);", "goto -> bb45;"],
+    }
+    require(all(g.get(bb) == rows for bb, rows in region.items()), "signature suite comparison")
+    for block, rows in g.items():
+        if block in region:
+            continue
+        for target in normal_targets(rows[-1]):
+            require(target != entry and (target not in region or target == "bb20"),
+                    f"decode bypasses suite guard from {block} to {target}")
+
+
 def decode_program(lib):
     g = lib.decode
     calls = [pc for pc, code in g.items() if "SafetyRecord::check_consistency(" in code[-1]]
     require(len(calls) == 1, f"check_consistency calls in decode: {calls}")
     entry = calls[0]
+    check_suite_binding(lib, entry)
     code = g[entry]
     require(len(code) == 4, f"decode {entry}: {code}")
     flag = re.fullmatch(r"(_\d+) = const false;", code[0])
@@ -730,9 +785,9 @@ def decode_program(lib):
     require(env_def and len(env_def) == 1 and re.fullmatch(r"move (_\d+)", env_def[0]), f"envelope {env_def}")
     cont = re.findall(r"^" + env_def[0][5:] + r" = move \(\((_\d+) as Continue\)\.0: safety::RecordEnvelope\);$", text, re.M)
     require(len(cont) == 1, f"envelope payload {cont}")
-    branch = re.findall(r"^" + cont[0] + r" = <std::result::Result<RecordEnvelope, RecordError> as Try>::branch\(move (_\d+)\) -> ", text, re.M)
+    branch = re.findall(r"^" + cont[0] + r" = <std::result::Result<RecordEnvelope, safety::RecordError> as Try>::branch\(move (_\d+)\) -> ", text, re.M)
     require(len(branch) == 1, f"envelope branch {branch}")
-    mapped = re.findall(r"^" + branch[0] + r" = std::result::Result::<RecordEnvelope, norito::Error>::map_err::<RecordError, \{closure@[^}]+\}>\(move (_\d+), const ZeroSized: \{closure@[^}]+\}\) -> ", text, re.M)
+    mapped = re.findall(r"^" + branch[0] + r" = std::result::Result::<RecordEnvelope, norito::Error>::map_err::<safety::RecordError, \{closure@[^}]+\}>\(move (_\d+), const ZeroSized: \{closure@[^}]+\}\) -> ", text, re.M)
     require(len(mapped) == 1, f"envelope map_err {mapped}")
     canon = re.findall(r"^" + mapped[0] + r" = decode_canonical::<RecordEnvelope>\(copy (_\d+)\) -> ", text, re.M)
     require(len(canon) == 1, f"canonical decode {canon}")
@@ -756,7 +811,7 @@ def decode_program(lib):
     for pc in avoid:
         for row in g[pc]:
             if row.startswith("_0 = "):
-                require(re.fullmatch(r"_0 = std::result::Result::<SafetyRecord, RecordError>::Err\(move _\d+\);", row)
+                require(re.fullmatch(r"_0 = std::result::Result::<SafetyRecord, safety::RecordError>::Err\(move _\d+\);", row)
                         or "as FromResidual<" in row, f"decode prefix result {pc}: {row}")
                 require(pc not in tail, f"decode: shared block {pc} assigns the result")
             require(not re.match(re.escape(rec_local) + r" = ", row), f"decode prefix writes the record {pc}")
@@ -766,7 +821,7 @@ def decode_program(lib):
     errs = set()
     for pc in avoid - tail:
         for row in g[pc]:
-            if m := re.fullmatch(r"_\d+ = RecordError::(\w+);", row):
+            if m := re.fullmatch(r"_\d+ = safety::RecordError::(\w+);", row):
                 errs.add(m[1])
     require(errs <= {"TooLarge", "TooShort", "Checksum", "WrongProtocol"}, f"decode prefix errors {errs}")
     env = {rec_local: V("r", "Rec"), "_1": V("crypto", "Crypto"), flag[1]: V(F, "Bool")}
@@ -802,10 +857,11 @@ WRITERS = {
 
 
 def functions(mir):
-    for m in re.finditer(r"^fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{$", mir, re.M):
+    for m in re.finditer(r"^fn .*$", mir, re.M):
+        name, params, _ = reducer.function_header(m[0])
         end = mir.find("\n}", m.end())
-        require(end > 0, m[1][:60])
-        yield m[1], m[2], mir[m.start():end + 2]
+        require(end > 0, name[:60])
+        yield name, params, mir[m.start():end + 2]
 
 
 def short(name):
@@ -931,7 +987,7 @@ def pinned_sites(mir):
     none = re.findall(r"^        " + agg[0] + r" = (.+);$", keys, re.M)
     require(none == ["std::option::Option::<SafetyRecord>::None"], f"local_keys restore {none}")
     blank = item(mir, impl_header("crates/iroha_sumeragi/src/machine/restart.rs", "blank",
-                                  "(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core"))
+                                  "(_1: LocalParams, _2: Init, _3: std::vec::Vec<machine::LocalKey>, _4: (Box<dyn crypto::Crypto>, AllocationBudget), _5: u64, _6: BTreeMap<u64, ConfigSlot>, _7: HeightConfig) -> Core"))
     moved = re.findall(r"= Core \{ [^\n]*\bkeys: move (_\d+),", blank)
     require(len(moved) == 1, f"Core::blank keys {moved}")
     source = re.findall(r"^        " + moved[0] + r" = (.+);$", blank, re.M)
@@ -995,6 +1051,7 @@ structure SafetyRecord where
   timeout : Option RecordedTimeout
   lock : Option CompiledVerifierProgram.Qc
   highTc : Option CompiledTcVerifierProgram.TimeoutCert
+  firstPrepare : Option (RecordedVote × Nat)
   deriving DecidableEq
 
 /-- `RecordError`. -/

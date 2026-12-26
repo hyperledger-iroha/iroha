@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -29,8 +30,8 @@ SPEC.loader.exec_module(validator)
 WALLET_JNI_SYMBOLS = [
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_" + method
     for method in (
-        "revision", "openBegin", "openFinish", "openCancel", "close", "activity",
-        "beginExchange", "endExchange", "call", "setup", "enrollment",
+        "revision", "finalityBounds", "openBeginWithAccountKey__J_3B_3B_3B_3B_3B", "openFinishWithAccountKey__J_3B_3B", "openCancel", "close", "activity",
+        "beginExchange", "endExchange", "call", "setup", "enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B",
         "enrollmentRefusal", "execute", "snapshot", "suffixUnloadStatus",
         "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload",
         "suffixUnloadInstruction", "suffixUnloadAttemptOutcome",
@@ -52,9 +53,9 @@ LOAD_ORIGINAL_JNI_SYMBOLS = [
 SPARTAN_JNI_SYMBOLS = [
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_" + method
     for method in (
-        "install", "beginAccount", "authorizeAccount", "prepare", "creditStatus",
+        "install", "beginAccountWithAccountKey__J_3B_3B_3B_3B_3B", "authorizeAccountWithAccountKey__J_3B_3B", "prepare", "preparePq", "creditStatus",
         "epoch", "activationSettlement", "unloadSettlement", "issueOpenRequest",
-        "installBlacklist", "confirm", "time", "execute", "output", "verifyPayment",
+        "installBlacklist", "confirm", "time", "execute", "output", "verifyPayment", "verifyPqPayment",
         "discard",
     )
 ]
@@ -87,7 +88,18 @@ PRIVACY_JNI_SYMBOLS = [
         "nativeValidateExact12FixtureBundle",
     )
 ]
+PARLIAMENT_JNI_SYMBOLS = [
+    "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_" + method
+    for method in ("revision", "register", "registrationFrame", "disclosure", "vote", "finish", "cancel", "close")
+]
+KAIGI_JNI_SYMBOLS = [
+    "Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_" + method
+    for method in ("revision", "generateBlinding", "verifyingKeyHashes", "derive", "prove", "verify",
+                   "mediaKeyId", "voucherPublicKey", "voucherDigest", "signVoucher", "verifyVoucher")
+]
 REQUIRED_JNI_SYMBOLS = [
+    *PARLIAMENT_JNI_SYMBOLS,
+    *KAIGI_JNI_SYMBOLS,
     *KAGEMUSHA_JNI_SYMBOLS,
     *PRIVACY_JNI_SYMBOLS,
     "Java_org_hyperledger_iroha_sdk_tx_norito_NativeInstructionLayoutBridge_nativeBridgeAbiVersion",
@@ -185,7 +197,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         rust_commit = "b" * 40
         self.payload = {
             "version": "1.0.0",
-            "native_bridge_abi_version": 33,
+            "native_bridge_abi_version": 34,
             "privacy_production_enabled": True,
             "cargo_features": ["privacy-production-enabled"],
             "build_environment": {
@@ -298,6 +310,34 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             ],
         )
         self.assertIn('index(symbol, "connect_norito_kagemusha_") == 1', checker)
+
+    def test_parliament_wallet_symbols_match_swift_and_kotlin_consumers(self) -> None:
+        swift = (REPOSITORY_ROOT / "IrohaSwift/Sources/IrohaSwift/AnonymousBallotWalletV1.swift").read_text()
+        kotlin = (REPOSITORY_ROOT / "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AnonymousBallotWalletV1.kt").read_text()
+        names = re.findall(r'"(connect_norito_parliament_wallet_\w+_v1)"', swift)
+        self.assertEqual(len(names), 8)
+        self.assertCountEqual(names, [
+            symbol for symbol in validator.EXPECTED_REQUIRED_SYMBOLS
+            if symbol.startswith("connect_norito_parliament_wallet_")
+        ])
+        self.assertCountEqual(PARLIAMENT_JNI_SYMBOLS, [
+            "Java_org_hyperledger_iroha_sdk_client_AnonymousBallotWalletNative_" + method
+            for method in re.findall(r"external fun (\w+)\(", kotlin)
+        ])
+
+    def test_kaigi_proof_symbols_match_swift_and_kotlin_consumers(self) -> None:
+        swift = (REPOSITORY_ROOT / "IrohaSwift/Sources/IrohaSwift/KaigiProofNativeV1.swift").read_text()
+        kotlin = (REPOSITORY_ROOT / "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/kaigi/KaigiProofNativeV1.kt").read_text()
+        names = re.findall(r'"(connect_norito_kaigi_\w+_v1)"', swift)
+        self.assertEqual(len(names), 11)
+        self.assertCountEqual(names, [
+            symbol for symbol in validator.EXPECTED_REQUIRED_SYMBOLS
+            if symbol.startswith("connect_norito_kaigi_")
+        ])
+        self.assertCountEqual(KAIGI_JNI_SYMBOLS, [
+            "Java_org_hyperledger_iroha_sdk_kaigi_KaigiProofNativeV1_" + method
+            for method in re.findall(r"external fun (\w+)\(", kotlin)
+        ])
 
     def test_current_mobile_protocol_inventory_matches_required_bridge_exports(self) -> None:
         checker = (ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text(
@@ -418,7 +458,11 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "iroha_privacy_validate_exact12_submit_proof_construction_v1",
             *(
                 symbol for symbol in current
-                if symbol.startswith("connect_norito_kagemusha_")
+                if symbol.startswith((
+                    "connect_norito_kagemusha_wallet_",
+                    "connect_norito_parliament_wallet_",
+                    "connect_norito_kaigi_",
+                ))
             ),
         ):
             for mode in ("apple", "elf"):
@@ -437,13 +481,6 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
                 result = self.check_mobile_binary_symbols(exported, "elf")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"missing {missing}", result.stderr)
-
-    def test_apple_binary_guard_rejects_retired_decoder(self) -> None:
-        retired = "connect_norito_decode_signed_transaction_json"
-        exported = ["_" + name for name in validator.EXPECTED_REQUIRED_SYMBOLS]
-        result = self.check_mobile_binary_symbols([*exported, "_" + retired])
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"exports forbidden native symbols: {retired}", result.stderr)
 
     def test_mobile_binary_guard_rejects_retired_c_and_jni_exports(self) -> None:
         checker = (ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text(
@@ -464,7 +501,6 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "connect_norito_kagemusha_wallet_unlisted_v1",
             "connect_norito_kagemusha_wallet_commit_v2",
             "connect_norito_kagemusha_wallet_commit_v1",
-            "connect_norito_kagemusha_core_coordinator_open_v1",
             "connect_norito_offline_cash_unlisted_v1",
         ):
             for mode in ("apple", "elf"):
@@ -652,6 +688,8 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "connect_norito_validation_fee_current_policy_proof_request_v1",
             "connect_norito_validation_fee_current_policy_proof_verify_v1",
             "connect_norito_private_settlement_committee_proof_response_verify_v1",
+            "connect_norito_private_settlement_retained_proof_response_verify_v1",
+            "connect_norito_private_settlement_retained_capsule_response_verify_v1",
             "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
             "connect_norito_private_settlement_audit_approval_response_verify_v1",
             "soranet_mldsa_parameters",
@@ -669,7 +707,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
                     self.validate()
 
     def test_every_current_review_installation_enrollment_export_is_mandatory(self) -> None:
-        for suffix in ("review", "execute_reviewed", "discard_review", "installation_begin", "installation_register", "installation_close", "enrollment"):
+        for suffix in ("review", "execute_reviewed", "discard_review", "installation_begin", "installation_register", "installation_close", "enrollment_with_account_key"):
             symbol = "connect_norito_kagemusha_wallet_" + suffix + "_v1"
             for replacement in (None, symbol + "_optional"):
                 with self.subTest(symbol=symbol, replacement=replacement):
@@ -776,6 +814,58 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         with mock.patch.object(validator, "_validate_repository_provenance"):
             validator.validate(**arguments, allow_dirty_source=True)
 
+    def test_demo_source_drift_is_refused_for_release_validation_only(self) -> None:
+        log = Path(self.temporary.name).resolve() / "drift.jsonl"
+        arguments = {
+            "root": ROOT,
+            "lockfile_path": self.lockfile,
+            "xcframework": self.xcframework,
+            "manifest_path": self.manifest,
+            "manifest_link": self.manifest_link,
+            "expected_link_target": (
+                "NoritoBridge.xcframework/NoritoBridge.artifacts.json"
+            ),
+            "swift_loader": self.loader,
+            "verify_repository_provenance": True,
+        }
+        name = "MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG"
+        with mock.patch.object(validator, "_validate_repository_provenance") as provenance:
+            with mock.patch.dict(os.environ, {name: str(log)}):
+                with self.assertRaisesRegex(validator.ValidationError, "never release evidence"):
+                    validator.validate(**arguments)
+                provenance.assert_not_called()
+                validator.validate(**arguments, allow_dirty_source=True)
+            # The scripts forward an unset variable as an empty string.
+            with mock.patch.dict(os.environ, {name: ""}):
+                validator.validate(**arguments)
+        self.assertEqual(provenance.call_count, 2)
+        self.assertFalse(log.exists())
+
+    def test_demo_source_drift_is_still_recorded_for_a_demo_artifact(self) -> None:
+        log = Path(self.temporary.name).resolve() / "drift.jsonl"
+        owner = validator._load_swift_pin_owner(ROOT)
+        source_seal = types.SimpleNamespace(
+            snapshot=lambda _root, _platform, _lock: {
+                "source_commit": self.payload["source_commit"],
+                "source_fingerprint_sha256": "4" * 64, "source_tree_dirty": True,
+            },
+            record_demo_source_drift=owner.record_demo_source_drift,
+        )
+        pin_commit = types.SimpleNamespace(
+            validate_pin_relationship=lambda _root, _commit: "direct",
+            embedded_source_commit=lambda _root, commit: commit,
+        )
+        with (
+            mock.patch.object(validator, "_load_repository_module", side_effect=(source_seal, pin_commit)),
+            mock.patch.object(validator, "_validate_tool_provenance"),
+            mock.patch.dict(os.environ, MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG=str(log)),
+        ):
+            validator._validate_repository_provenance(ROOT, self.payload, ROOT / "Cargo.lock")
+        self.assertEqual(
+            [json.loads(row)["phase"] for row in log.read_text(encoding="utf-8").splitlines()],
+            ["Apple artifact selected dirty state", "Apple artifact selected fingerprint"],
+        )
+
     def test_dirty_allowance_requires_provenance_verification(self) -> None:
         with self.assertRaisesRegex(
             validator.ValidationError, "requires repository provenance"
@@ -846,10 +936,10 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
 
     def test_application_authority_is_exact_closed_build_data(self):
         environment = self.payload["build_environment"]
-        for authority in ["bpng-taira-v7", "boi-taira-v1", "cbsi-release-v1", "application-release-v1"]:
+        for authority in ["boi-taira-v1", "cbsi-release-v1", "application-release-v1"]:
             environment["wallet_runtime_authority"] = authority
             validator._validate_build_environment(ROOT, environment)
-        for authority in [None, "", "bpng", "bpng-taira-v6", "boi", "BOI-TAIRA-V1", "boi-taira-v1\n", " boi-taira-v1", "BPNG-TAIRA-V7", "bpng-taira-v7\n", "application", "ApplicationReleaseV1", "APPLICATION-RELEASE-V1", "application-release-v1\n", " application-release-v1", 1, True, {}, []]:
+        for authority in [None, "", "bpng", "bpng-taira-v6", "bpng-taira-v7", "boi", "BOI-TAIRA-V1", "boi-taira-v1\n", " boi-taira-v1", "BPNG-TAIRA-V7", "bpng-taira-v7\n", "application", "ApplicationReleaseV1", "APPLICATION-RELEASE-V1", "application-release-v1\n", " application-release-v1", 1, True, {}, []]:
             environment["wallet_runtime_authority"] = authority
             with self.assertRaises(validator.ValidationError):
                 validator._validate_build_environment(ROOT, environment)

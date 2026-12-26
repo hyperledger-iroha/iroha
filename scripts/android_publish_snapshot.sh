@@ -8,7 +8,8 @@ set -euo pipefail
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
   cat <<'USAGE'
 Usage: scripts/android_publish_snapshot.sh
-Required: ANDROID_PUBLISH_VERSION, MOBILE_SDK_ANDROID_ARTIFACT_DIR.
+Required: ANDROID_PUBLISH_VERSION, MOBILE_SDK_ANDROID_ARTIFACT_DIR, Python 3.12.
+MOBILE_SDK_PYTHON_BINARY may name an absolute canonical Python 3.12 executable.
 Optional new external outputs: ANDROID_PUBLISH_REPO_DIR,
 ANDROID_PUBLISH_REPORT_DIR, MOBILE_SDK_SBOM_OUTPUT_DIR.
 ANDROID_PUBLISH_DRY_RUN=1 prints canonical tasks without changes.
@@ -37,10 +38,13 @@ SIGN_ARTIFACTS="${ANDROID_PUBLISH_SIGN:-0}"
 [[ -z "${ANDROID_PUBLISH_SKIP_SAMPLE:-}" ]] || {
   echo 'error: retired quality publication waiver is not admitted' >&2; exit 64;
 }
+[[ -z "${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" ]] || {
+  echo 'error: canonical publication refuses MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG' >&2; exit 64;
+}
 REMOTE_URL="${ANDROID_PUBLISH_REPO_URL:-}"
 REMOTE_USERNAME="${ANDROID_PUBLISH_REPO_USERNAME:-}"
 REMOTE_PASSWORD="${ANDROID_PUBLISH_REPO_PASSWORD:-}"
-PYTHON="${MOBILE_SDK_PYTHON_BINARY:-python3}"
+PYTHON="${MOBILE_SDK_PYTHON_BINARY:-python3.12}"
 GRADLE="$ROOT_DIR/kotlin/gradlew"
 OWNER="$ROOT_DIR/scripts/mobile_sdk_android_artifacts.py"
 PUBLICATION_OWNER="$ROOT_DIR/scripts/mobile_sdk_android_publication.py"

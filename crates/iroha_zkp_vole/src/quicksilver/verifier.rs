@@ -3,10 +3,13 @@
 use zeroize::Zeroize;
 
 use super::{ConstraintSystem, DEGREE, Degree, MASKS, QuickSilverError, Stream};
-use crate::{field::LambdaField, universal_hash::ZkHasher};
+use crate::{
+    field::LambdaField,
+    universal_hash::{BLOCK, ZkHasher},
+};
 
 /// A verifier value: the prover's polynomial of the tracked degree evaluated at
-/// `Delta`. Public.
+/// `Delta`. Public. The key of a value that cannot be used is zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Key<F> {
     key: F,
@@ -45,6 +48,11 @@ pub(super) struct Verifier<'a, F: LambdaField> {
     /// `Delta^0 ..= Delta^d_zk`.
     powers: [F; DEGREE + 1],
     hasher: ZkHasher<F>,
+    /// The first `waiting` entries are the latest constraints, before their common
+    /// factor `Delta^lift`. They are hashed together.
+    pending: [F; BLOCK],
+    waiting: usize,
+    lift: usize,
     stream: Stream,
     #[cfg(test)]
     recorded: Option<Vec<F>>,
@@ -70,6 +78,9 @@ impl<'a, F: LambdaField> Verifier<'a, F> {
             plain: None,
             powers,
             hasher: ZkHasher::new(challenge_2)?,
+            pending: [F::ZERO; BLOCK],
+            waiting: 0,
+            lift: 0,
             stream: Stream::new(total),
             #[cfg(test)]
             recorded: None,
@@ -99,6 +110,7 @@ impl<'a, F: LambdaField> Verifier<'a, F> {
     }
 
     /// The key of coordinate `index`.
+    #[inline]
     fn coordinate(&self, index: usize) -> Option<F> {
         #[cfg(test)]
         if let Some(keys) = self.plain {
@@ -128,11 +140,12 @@ impl<'a, F: LambdaField> Verifier<'a, F> {
     /// `a~_0 = ZKHash(values, q*) + sum_{j >= 1} a~_j * Delta^j` with
     /// `q* = sum_{j < d_zk - 1} qbar_j * Delta^j`.
     pub(super) fn finish(
-        self,
+        mut self,
         mask_keys: &[u8],
         coefficients: &[u8],
     ) -> Result<F, QuickSilverError> {
         self.stream.finish()?;
+        self.flush();
         let mut mask = F::ZERO;
         for (bytes, power) in mask_keys
             .chunks_exact(F::BYTES)
@@ -149,6 +162,29 @@ impl<'a, F: LambdaField> Verifier<'a, F> {
             out += F::from_bytes(bytes)? * *power;
         }
         Ok(out)
+    }
+
+    /// Hash the waiting constraints.
+    fn flush(&mut self) {
+        self.hasher
+            .update_scaled(&self.pending[..self.waiting], self.powers[self.lift]);
+        self.waiting = 0;
+    }
+
+    /// The sum of two values of different degrees.
+    #[inline(never)]
+    fn add_aligned(&self, a: Key<F>, b: Key<F>) -> Key<F> {
+        let (degree, operands) = a.degree.sum(b.degree);
+        let Some((left, right)) = operands else {
+            return Key::marked(degree);
+        };
+        // The operand of lower degree is multiplied by the missing power of Delta.
+        let key = if left < right {
+            a.key * self.powers[right - left] + b.key
+        } else {
+            a.key + b.key * self.powers[left - right]
+        };
+        Key { key, degree }
     }
 
     /// Keep every lifted constraint value for inspection.
@@ -185,23 +221,56 @@ impl<F: LambdaField> ConstraintSystem for Verifier<'_, F> {
         }
     }
 
+    #[inline]
     fn add(&self, a: Key<F>, b: Key<F>) -> Key<F> {
-        let (degree, Some((left, right))) = a.degree.sum(b.degree) else {
-            return Key::marked(a.degree.sum(b.degree).0);
-        };
-        // The operand of lower degree is multiplied by the missing power of Delta.
-        let key = match left.cmp(&right) {
-            core::cmp::Ordering::Equal => a.key + b.key,
-            core::cmp::Ordering::Less => a.key * self.powers[right - left] + b.key,
-            core::cmp::Ordering::Greater => a.key + b.key * self.powers[left - right],
-        };
-        Key { key, degree }
+        if a.degree != b.degree {
+            return self.add_aligned(a, b);
+        }
+        // Two equal marks too: their keys are zero.
+        Key {
+            key: a.key + b.key,
+            degree: a.degree,
+        }
     }
 
-    fn mul(&self, a: Key<F>, b: Key<F>) -> Key<F> {
-        let (degree, Some(_)) = a.degree.product(b.degree) else {
-            return Key::marked(a.degree.product(b.degree).0);
+    /// The bit is a constant: it is lifted to the degree of `a`.
+    #[inline]
+    fn add_bit(&self, a: Key<F>, bit: bool) -> Key<F> {
+        let Degree::Of(degree) = a.degree else {
+            return a;
         };
+        Key {
+            key: a.key + self.powers[usize::from(degree)].mul_bit(u8::from(bit)),
+            degree: a.degree,
+        }
+    }
+
+    /// The product and the lift of `c` share one reduction.
+    #[inline]
+    fn mul_add(&self, a: Key<F>, b: Key<F>, c: Key<F>) -> Key<F> {
+        let (degree, product) = a.degree.product(b.degree);
+        let (Some((left, right)), Degree::Of(low)) = (product, c.degree) else {
+            return self.add(self.mul(a, b), c);
+        };
+        match (left + right).checked_sub(usize::from(low)) {
+            Some(0) => Key {
+                key: a.key * b.key + c.key,
+                degree,
+            },
+            Some(missing) => Key {
+                key: F::dot(&[a.key, c.key], &[b.key, self.powers[missing]]),
+                degree,
+            },
+            None => self.add(self.mul(a, b), c),
+        }
+    }
+
+    #[inline]
+    fn mul(&self, a: Key<F>, b: Key<F>) -> Key<F> {
+        let (degree, operands) = a.degree.product(b.degree);
+        if operands.is_none() {
+            return Key::marked(degree);
+        }
         Key {
             key: a.key * b.key,
             degree,
@@ -219,11 +288,15 @@ impl<F: LambdaField> ConstraintSystem for Verifier<'_, F> {
         let Some(lift) = self.stream.admit(value.degree) else {
             return;
         };
-        let lifted = value.key * self.powers[lift];
-        self.hasher.update(lifted);
+        if lift != self.lift || self.waiting == BLOCK {
+            self.flush();
+            self.lift = lift;
+        }
+        self.pending[self.waiting] = value.key;
+        self.waiting += 1;
         #[cfg(test)]
         if let Some(recorded) = &mut self.recorded {
-            recorded.push(lifted);
+            recorded.push(value.key * self.powers[lift]);
         }
     }
 }
@@ -320,6 +393,97 @@ mod tests {
             power = system.mul(power, w[0]);
         }
         assert_eq!(power.degree, Degree::Overflow);
+    }
+
+    #[test]
+    fn invalid_operands_preserve_error_priority_and_clear_the_key() {
+        let keys = [element(1)];
+        let system =
+            Verifier::<F>::with_keys(&keys, element(2), 1, &[1u8; 104]).expect("valid challenge");
+        let valid = system.witness(0);
+        let missing = system.witness(1);
+        let mut power = valid;
+        for _ in 1..DEGREE {
+            power = system.mul(power, valid);
+        }
+        let overflow = system.mul(power, valid);
+        assert_eq!(overflow, Key::marked(Degree::Overflow));
+        for (a, b, expected) in [
+            (overflow, valid, Degree::Overflow),
+            (missing, valid, Degree::BadIndex),
+            (missing, overflow, Degree::BadIndex),
+        ] {
+            for (left, right) in [(a, b), (b, a)] {
+                assert_eq!(system.add(left, right), Key::marked(expected));
+                assert_eq!(system.mul(left, right), Key::marked(expected));
+            }
+        }
+    }
+
+    /// The shortcuts of the evaluator are the operations they stand for, at every
+    /// combination of degrees and marks.
+    #[test]
+    fn combined_operations_are_their_definitions() {
+        let keys = [element(3), element(4)];
+        let delta = element(2);
+        let system =
+            Verifier::<F>::with_keys(&keys, delta, 1, &[1u8; 104]).expect("valid challenge");
+        let mut values = vec![Key::marked(Degree::BadIndex), Key::marked(Degree::Overflow)];
+        let mut power = system.constant(element(5));
+        for _ in 0..=DEGREE {
+            values.push(power);
+            power = system.mul(power, system.witness(1));
+        }
+        for &a in &values {
+            for bit in [false, true] {
+                assert_eq!(system.add_bit(a, bit), system.add(a, system.bit(bit)));
+            }
+            for &b in &values {
+                // Alignment is the definition: a missing degree is a factor Delta.
+                let sum = system.add(a, b);
+                assert_eq!(sum, system.add_aligned(a, b));
+                assert_eq!(sum, system.add(b, a));
+                if let (Some(left), Some(right)) = (a.degree.get(), b.degree.get()) {
+                    let top = left.max(right);
+                    assert_eq!(sum.degree.get(), Some(top));
+                    let expected =
+                        a.key * system.powers[top - left] + b.key * system.powers[top - right];
+                    assert_eq!(sum.key, expected);
+                }
+                for &c in &values {
+                    let expected = system.add_aligned(system.mul(a, b), c);
+                    assert_eq!(system.mul_add(a, b, c), expected);
+                }
+            }
+        }
+    }
+
+    /// Constraints are hashed in blocks of equal degree. The blocks never show: the
+    /// hash is that of the lifted values one by one, whatever the order of degrees.
+    #[test]
+    fn runs_of_equal_degree_hash_like_single_constraints() {
+        let keys: Vec<F> = (0..40).map(|seed| element(100 + seed)).collect();
+        let challenge = [0x35u8; 104];
+        for run in [1, 2, 7, 8, 9, 17, 40] {
+            for delta in [element(2), F::ZERO] {
+                let mut system =
+                    Verifier::<F>::with_keys(&keys, delta, 40, &challenge).expect("valid");
+                system.record();
+                for index in 0..40 {
+                    let key = system.witness(index);
+                    let value = match (index / run) % 3 {
+                        0 => key,
+                        1 => system.mul(key, key),
+                        _ => system.constant(key.key),
+                    };
+                    system.constrain(value);
+                }
+                let recorded = system.recorded().to_vec();
+                assert_eq!(recorded.len(), 40);
+                let expected = crate::universal_hash::zk_hash(&challenge, &recorded, F::ZERO);
+                assert_eq!(system.finish(&[], &[]), Ok(expected.expect("valid seed")));
+            }
+        }
     }
 
     #[test]

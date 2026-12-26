@@ -111,7 +111,7 @@ public struct TransactionInstructionFrame: Equatable, Sendable {
                   wireName == PrivacyExact12FixtureCodecV1.instructionWireId(for: privacyProtocolId) else {
                 throw ExecutableBatchInputError.privacyExact12CapabilityAdmissionRequired
             }
-            // Re-run the ABI33 catalog getter+validator and the exact manifest/
+            // Re-run the native catalog getter+validator and the exact manifest/
             // request/envelope tuple comparison at final encoding. A previously issued
             // token cannot turn a missing or stale native artifact into authority.
             try PrivacyExact12CapabilityAdmissionV1.requireForConstruction(
@@ -692,6 +692,17 @@ public struct SignedTransactionEnvelope: Codable, Sendable {
 
     public var hashHex: String {
         transactionHash.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Decoding a persisted envelope does not bind its polling key to the bytes sent to Torii.
+    func validateSubmissionHash() throws {
+        guard norito.first == 1, transactionHash.count == 32,
+              let projectedHash = try? ToriiClient.externalIntentHash(canonicalV1: norito),
+              projectedHash == hashHex else {
+            throw ToriiClientError.invalidPayload(
+                "transaction envelope hash must match the signed transaction submitted to Torii."
+            )
+        }
     }
 }
 
@@ -1508,9 +1519,7 @@ public final class IrohaSDK: @unchecked Sendable {
         let options = pollOptions ?? pipelinePollOptions
         return Task {
             do {
-                try await submit(envelope: envelope)
-                let status = try await awaitPipelineStatus(hashHex: envelope.hashHex,
-                                                           pollOptions: options)
+                let status = try await submitAndWait(envelope: envelope, pollOptions: options)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     completion(.success(status))
@@ -1527,9 +1536,13 @@ public final class IrohaSDK: @unchecked Sendable {
     @available(iOS 15.0, macOS 12.0, *)
     public func submitAndWait(envelope: SignedTransactionEnvelope,
                                pollOptions: PipelineStatusPollOptions? = nil) async throws -> ToriiPipelineTransactionStatus {
+        let options = pollOptions ?? pipelinePollOptions
+        try options.validate()
+        guard let toriiRestClient else { throw Self.restUnavailableError() }
+        try Task.checkCancellation()
         try await submit(envelope: envelope)
-        return try await awaitPipelineStatus(hashHex: envelope.hashHex,
-                                             pollOptions: pollOptions ?? pipelinePollOptions)
+        return try await toriiRestClient.waitForTransactionStatus(hashHex: envelope.hashHex,
+                                                                  pollOptions: options)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -1791,54 +1804,54 @@ public final class IrohaSDK: @unchecked Sendable {
         return try ConfidentialKeyset.derive(seedHex: trimmedHex, seedBase64: trimmedBase64)
     }
 
-    public func submitGovernanceDeployContractProposal(_ request: ToriiGovernanceDeployContractProposalRequest,
-                                                       canonicalAuth: ToriiCanonicalRequestAuth,
-                                                       completion: @escaping (Result<ToriiGovernanceProposalResponse, Error>) -> Void) {
+    public func draftGovernanceDeployContractProposal(_ request: ToriiGovernanceDeployContractProposalRequest,
+                                                      canonicalAuth: ToriiCanonicalRequestAuth,
+                                                      completion: @escaping (Result<ToriiGovernanceProposalResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.submitGovernanceDeployContractProposal(
+        toriiRestClient.draftGovernanceDeployContractProposal(
             request, canonicalAuth: canonicalAuth, completion: completion
         )
     }
 
-    public func submitGovernancePlainBallot(_ request: ToriiGovernancePlainBallotRequest,
-                                            canonicalAuth: ToriiCanonicalRequestAuth,
-                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
-        guard let toriiRestClient else {
-            completion(.failure(Self.restUnavailableError()))
-            return
-        }
-        toriiRestClient.submitGovernancePlainBallot(
-            request,
-            canonicalAuth: canonicalAuth,
-            completion: completion
-        )
-    }
-
-    public func submitGovernanceZkBallotV1(_ request: ToriiGovernanceZkBallotV1Request,
+    public func draftGovernancePlainBallot(_ request: ToriiGovernancePlainBallotRequest,
                                            canonicalAuth: ToriiCanonicalRequestAuth,
                                            completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.submitGovernanceZkBallotV1(
+        toriiRestClient.draftGovernancePlainBallot(
             request,
             canonicalAuth: canonicalAuth,
             completion: completion
         )
     }
 
-    public func submitGovernanceZkBallotProofV1(_ request: ToriiGovernanceZkBallotProofRequest,
-                                                canonicalAuth: ToriiCanonicalRequestAuth,
-                                                completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
+    public func draftGovernanceZkBallotV1(_ request: ToriiGovernanceZkBallotV1Request,
+                                          canonicalAuth: ToriiCanonicalRequestAuth,
+                                          completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
         guard let toriiRestClient else {
             completion(.failure(Self.restUnavailableError()))
             return
         }
-        toriiRestClient.submitGovernanceZkBallotProofV1(
+        toriiRestClient.draftGovernanceZkBallotV1(
+            request,
+            canonicalAuth: canonicalAuth,
+            completion: completion
+        )
+    }
+
+    public func draftGovernanceZkBallotProofV1(_ request: ToriiGovernanceZkBallotProofRequest,
+                                               canonicalAuth: ToriiCanonicalRequestAuth,
+                                               completion: @escaping (Result<ToriiGovernanceBallotResponse, Error>) -> Void) {
+        guard let toriiRestClient else {
+            completion(.failure(Self.restUnavailableError()))
+            return
+        }
+        toriiRestClient.draftGovernanceZkBallotProofV1(
             request,
             canonicalAuth: canonicalAuth,
             completion: completion
@@ -1909,55 +1922,55 @@ public final class IrohaSDK: @unchecked Sendable {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernanceDeployContractProposal(
+    public func draftGovernanceDeployContractProposal(
         _ request: ToriiGovernanceDeployContractProposalRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceProposalResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernanceDeployContractProposal(
+        return try await toriiRestClient.draftGovernanceDeployContractProposal(
             request, canonicalAuth: canonicalAuth
         )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernancePlainBallot(
+    public func draftGovernancePlainBallot(
         _ request: ToriiGovernancePlainBallotRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernancePlainBallot(
+        return try await toriiRestClient.draftGovernancePlainBallot(
             request,
             canonicalAuth: canonicalAuth
         )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernanceZkBallotV1(
+    public func draftGovernanceZkBallotV1(
         _ request: ToriiGovernanceZkBallotV1Request,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernanceZkBallotV1(
+        return try await toriiRestClient.draftGovernanceZkBallotV1(
             request,
             canonicalAuth: canonicalAuth
         )
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    public func submitGovernanceZkBallotProofV1(
+    public func draftGovernanceZkBallotProofV1(
         _ request: ToriiGovernanceZkBallotProofRequest,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> ToriiGovernanceBallotResponse {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await toriiRestClient.submitGovernanceZkBallotProofV1(
+        return try await toriiRestClient.draftGovernanceZkBallotProofV1(
             request,
             canonicalAuth: canonicalAuth
         )
@@ -2026,9 +2039,23 @@ public final class IrohaSDK: @unchecked Sendable {
 
     private func submitTransactionOnce(envelope: SignedTransactionEnvelope,
                                        options: PipelineSubmitOptions) async throws -> ToriiSubmitTransactionResponse? {
+        try Task.checkCancellation()
+        try envelope.validateSubmissionHash()
         let idempotencyKey = options.idempotencyKeyFactory?(envelope)
-        return try await toriiClient.submitTransaction(data: envelope.norito,
-                                                       idempotencyKey: idempotencyKey)
+        try Task.checkCancellation()
+        let receipt = try await toriiClient.submitTransaction(data: envelope.norito,
+                                                              idempotencyKey: idempotencyKey)
+        // Custom submitters can acknowledge with no body. A receipt must bind
+        // both identities to the one external transaction we dispatched.
+        if let receipt {
+            let hash = envelope.hashHex
+            guard receipt.hash == hash, receipt.payload.signedTransactionHash == hash else {
+                throw ToriiClientError.invalidPayload(
+                    "Submission outcome unknown. Both receipt hashes must match transaction \(hash)."
+                )
+            }
+        }
+        return receipt
     }
 
     public func submit(mint request: MintRequest, keypair: Keypair, completion: @Sendable @escaping (Error?) -> Void) throws {
@@ -2387,53 +2414,8 @@ public final class IrohaSDK: @unchecked Sendable {
         guard let toriiRestClient else {
             throw Self.restUnavailableError()
         }
-        return try await waitForPipelineStatus(hashHex: hashHex,
-                                               options: pollOptions,
-                                               statusClient: toriiRestClient)
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    private func waitForPipelineStatus(hashHex: String,
-                                       options: PipelineStatusPollOptions,
-                                       statusClient: ToriiClient) async throws -> ToriiPipelineTransactionStatus {
-        try options.validate()
-        let expectedHash = try ToriiRequestValidation.exactTransactionHashHex(
-            hashHex,
-            field: "hashHex"
-        )
-        var attempts = 0
-        let deadline = options.timeout > 0 ? Date().addingTimeInterval(options.timeout) : nil
-        while true {
-            try Task.checkCancellation()
-            attempts += 1
-            if let status = try await statusClient.getTransactionStatus(hashHex: expectedHash) {
-                switch try statusClient.classifyAuthoritativePipelineStatus(
-                    status,
-                    expectedHash: expectedHash
-                ) {
-                case .applied:
-                    return status
-                case .failed(let kind):
-                    throw PipelineStatusError.failure(hash: hashHex, status: kind, payload: status)
-                case .pending:
-                    break
-                }
-            }
-            if let maxAttempts = options.maxAttempts, attempts >= maxAttempts {
-                throw PipelineStatusError.timeout(hash: hashHex, attempts: attempts)
-            }
-            if let deadline, Date() >= deadline {
-                throw PipelineStatusError.timeout(hash: hashHex, attempts: attempts)
-            }
-            let interval = options.pollInterval
-            if interval > 0 {
-                try await Task.sleep(
-                    nanoseconds: StrictJSONNumber.saturatingNanoseconds(from: interval)
-                )
-            } else {
-                await Task.yield()
-            }
-        }
+        return try await toriiRestClient.waitForTransactionStatus(hashHex: hashHex,
+                                                                  pollOptions: pollOptions)
     }
 
 }

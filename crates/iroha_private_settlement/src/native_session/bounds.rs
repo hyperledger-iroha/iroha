@@ -3,10 +3,7 @@ use super::*;
 use iroha_data_model::{
     account::AccountId,
     asset::AssetDefinitionId,
-    nexus::{
-        PrivateSettlementCapsulePaddingV1, PrivateSettlementProofIntentV1,
-        PrivateSettlementProvisionalLegMaterialV1,
-    },
+    nexus::{PrivateSettlementProofIntentV1, PrivateSettlementProvisionalLegMaterialV1},
 };
 
 // Payload-only adapters borrow their original allocations. These accounting frames have no
@@ -43,7 +40,6 @@ struct OriginalAccounting<'a> {
     schema: iroha_crypto::Hash,
     minimum_context_time_ms: u64,
     endpoints: Vec<Vec<&'a str>>,
-    padding: PrivateSettlementCapsulePaddingV1,
     retention_height: u64,
     max_carrier_bytes: u64,
     max_artifact_bytes: u64,
@@ -123,7 +119,6 @@ pub(super) fn request_bytes(
         schema: request.0.schema,
         minimum_context_time_ms: request.0.minimum_context_time_ms,
         endpoints,
-        padding: request.0.padding,
         retention_height: request.0.retention_height,
         max_carrier_bytes: request.0.max_carrier_bytes,
         max_artifact_bytes: request.0.max_artifact_bytes as u64,

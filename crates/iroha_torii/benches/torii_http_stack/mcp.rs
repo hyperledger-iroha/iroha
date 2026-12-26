@@ -222,7 +222,9 @@ async fn measure<F: Future<Output = Bytes>>(
     let first_start = Instant::now();
     let expected = send().await;
     let first_wall = first_start.elapsed();
-    let first_cpu = process_cpu_time() - first_cpu_start;
+    let first_cpu = process_cpu_time()
+        .checked_sub(first_cpu_start)
+        .expect("process CPU time never decreases");
     probe.check(&expected);
     let body_digest = blake3::hash(&expected);
     eprintln!(
@@ -243,11 +245,12 @@ async fn measure<F: Future<Output = Bytes>>(
     COUNT_ALLOCATIONS.store(false, Ordering::Relaxed);
     let allocations = ALLOCATIONS.load(Ordering::Relaxed) - allocations_before;
     let bytes = ALLOCATED_BYTES.load(Ordering::Relaxed) - bytes_before;
-    for response in responses.drain(..) {
-        if response != expected {
-            probe.check(&response);
+    for response in &responses {
+        if *response != expected {
+            probe.check(response);
         }
     }
+    responses.clear();
     let mut cpu = Duration::ZERO;
     let mut wall = Duration::ZERO;
     let mut requests = 0u64;
@@ -260,15 +263,18 @@ async fn measure<F: Future<Output = Bytes>>(
             responses.push(send().await);
         }
         wall += start.elapsed();
-        cpu += process_cpu_time() - start_cpu;
-        for response in responses.drain(..) {
+        cpu += process_cpu_time()
+            .checked_sub(start_cpu)
+            .expect("process CPU time never decreases");
+        for response in &responses {
             // Routed targets can return per-request headers. Validate full replies
             // outside the timer so client JSON parsing does not enter the measurement.
-            if response != expected {
-                probe.check(&response);
+            if *response != expected {
+                probe.check(response);
             }
             requests += 1;
         }
+        responses.clear();
     }
     eprintln!(
         "torii_http_stack mode={mode} method={} requests={requests} bytes={} wall_us_per_request={:.3} cpu_us_per_request={:.3} allocations_per_request={:.1} allocated_bytes_per_request={:.0}",

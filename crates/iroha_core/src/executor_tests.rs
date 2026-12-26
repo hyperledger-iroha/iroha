@@ -3,6 +3,8 @@
 mod content_publish_permission;
 #[path = "executor_custody_tests.rs"]
 mod custody_upgrade;
+#[path = "executor_proved_refusal_tests.rs"]
+mod proved_refusal;
 #[path = "executor_restricted_dataspace_read_tests.rs"]
 mod restricted_dataspace_read;
 #[path = "executor_runtime_obligation_profile_tests.rs"]
@@ -413,22 +415,23 @@ mod zk_hydration_route_tests {
     #[inline(never)]
     fn assert_trigger_route_after_genesis(state: &State) {
         let trigger_id: TriggerId = "hydration_registry_callback".parse().unwrap();
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut program = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
+        }
+        .encode();
         // HALT itself costs zero gas; execute one real arithmetic instruction so
         // the unchanged fresh-retry gas assertion witnesses actual VM execution.
         program.extend_from_slice(
-            &ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            &ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 5,
                 0,
                 1,
             )
             .to_le_bytes(),
         );
-        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
         let trigger = Trigger::new(
             trigger_id.clone(),
             Action::new(
@@ -628,8 +631,11 @@ fn executor_byte_array_rejects_byte_overflow() {
         other => panic!("unexpected error: {other}"),
     }
 }
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("executor fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("executor fixture key generation should succeed")
 }
 fn executor_test_network_id(seed: &[u8]) -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
@@ -1112,6 +1118,37 @@ fn borrowed_execution_fee_meter_remains_bound_to_original_signed_fee_intent() {
 }
 
 #[test]
+fn direct_origin_checks_reject_unrelated_instructions_without_serializing() {
+    use iroha_data_model::isi::sorafs::{
+        AppendSorafsStreamTokenReputationJournalEntry, MutateSorafsFinalPromotionAuthority,
+    };
+
+    let original = InstructionBox::from(Log::new(Level::INFO, "original".into()));
+    let replacement = InstructionBox::from(Log::new(Level::INFO, "replacement".into()));
+    let items = core::slice::from_ref(&original);
+    let allocations = crate::test_allocations::allocations_during(|| {
+        assert!(
+            super::Executor::direct_instruction_of_type::<
+                AppendSorafsStreamTokenReputationJournalEntry,
+            >(items, &original,)
+            .is_none()
+        );
+        assert!(
+            super::Executor::direct_instruction_of_type::<MutateSorafsFinalPromotionAuthority>(
+                items, &original,
+            )
+            .is_none()
+        );
+    });
+    assert_eq!(allocations, 0);
+    assert!(super::Executor::direct_instruction_of_type::<Log>(items, &original).is_some());
+    assert!(super::Executor::direct_instruction_of_type::<Log>(items, &replacement).is_none());
+    assert!(super::Executor::direct_instruction_of_type::<Log>(&[], &original).is_none());
+    let pair = [original, replacement];
+    assert!(super::Executor::direct_instruction_of_type::<Log>(&pair, &pair[0]).is_none());
+}
+
+#[test]
 fn borrowed_execute_transaction_keeps_genuine_accepted_carrier_and_completes_work() {
     let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let state = state_after_genesis(World::with([], [account], []));
@@ -1211,7 +1248,12 @@ fn borrowed_transaction_body_keeps_original_signed_native_and_batch_sources() {
         tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
         let source_probe = signed_source_observation::Probe::new(&signed);
         super::Executor::Initial
-            .execute_transaction_body(&mut tx, &ALICE_ID, &signed, &mut IvmCache::new())
+            .execute_transaction_body(
+                &mut tx,
+                &ALICE_ID,
+                &crate::executor::ExecutionFeeInput::new(&signed),
+                &mut IvmCache::new(),
+            )
             .expect("actual borrowed authored execution");
         source_probe.assert_observed_once();
         assert_eq!(tx.last_tx_gas_used, expected_gas);
@@ -1298,7 +1340,12 @@ fn borrowed_transaction_body_keeps_original_attachment_and_unsupported_verdict()
     tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
     let source_probe = signed_source_observation::Probe::new(&signed);
     let error = super::Executor::Initial
-        .execute_transaction_body(&mut tx, &ALICE_ID, &signed, &mut IvmCache::new())
+        .execute_transaction_body(
+            &mut tx,
+            &ALICE_ID,
+            &crate::executor::ExecutionFeeInput::new(&signed),
+            &mut IvmCache::new(),
+        )
         .expect_err("unfinished native consuming route remains refused");
     source_probe.assert_observed_once();
     assert!(matches!(error, ValidationFail::NotPermitted(message) if message == expected));
@@ -1367,7 +1414,12 @@ fn borrowed_transaction_proof_rejects_without_authoritative_relation() {
     tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
     let source_probe = signed_source_observation::Probe::new(&signed);
     let error = super::Executor::Initial
-        .execute_transaction_body(&mut tx, &ALICE_ID, &signed, &mut IvmCache::new())
+        .execute_transaction_body(
+            &mut tx,
+            &ALICE_ID,
+            &crate::executor::ExecutionFeeInput::new(&signed),
+            &mut IvmCache::new(),
+        )
         .expect_err("advisory carrier cannot bypass the absent authoritative relation");
     source_probe.assert_observed_once();
     assert!(matches!(error, ValidationFail::NotPermitted(message) if message == expected));
@@ -1388,20 +1440,16 @@ fn borrowed_transaction_proof_rejects_without_authoritative_relation() {
 fn borrowed_raw_ivm_keeps_original_bytecode_and_completed_work() {
     let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let state = state_after_genesis(World::with([], [account], []));
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            1,
-            0,
-            1,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 1, 0, 1)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let signed = TransactionBuilder::new(
         *state.network_id_ref(),
         ALICE_ID.clone(),
@@ -1431,7 +1479,12 @@ fn borrowed_raw_ivm_keeps_original_bytecode_and_completed_work() {
     tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
     let source_probe = signed_source_observation::Probe::new(&signed);
     super::Executor::Initial
-        .execute_transaction_body(&mut tx, &ALICE_ID, &signed, &mut IvmCache::new())
+        .execute_transaction_body(
+            &mut tx,
+            &ALICE_ID,
+            &crate::executor::ExecutionFeeInput::new(&signed),
+            &mut IvmCache::new(),
+        )
         .expect("actual generic VM run from borrowed bytecode");
     source_probe.assert_observed_once();
     assert!(tx.last_tx_gas_used > 0);
@@ -1502,20 +1555,16 @@ fn successful_live_batch_settlement_retains_nested_execute_trigger_ivm_gas() {
     let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let state = state_after_genesis(World::with([], [account], []));
     let trigger_id: TriggerId = "live_batch_ivm_gas".parse().expect("trigger id");
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            1,
-            0,
-            1,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 1, 0, 1)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let trigger = Trigger::new(
         trigger_id.clone(),
         Action::new(
@@ -2383,7 +2432,6 @@ fn fee_sponsor_operations_preserve_every_mixed_batch_item() {
 #[test]
 fn fee_sponsor_multisig_operations_decode_variant_and_exact_target_account() {
     let target = checked_account_id();
-    let signatory = checked_account_id();
     let proposed_instructions = vec![InstructionBox::from(Log::new(
         Level::INFO,
         "multisig proposal".to_owned(),
@@ -2396,8 +2444,17 @@ fn fee_sponsor_multisig_operations_decode_variant_and_exact_target_account() {
         &nonce,
     );
     let spec = MultisigSpec::new(
-        BTreeMap::from([(signatory, 1)]),
-        nonzero!(1_u16),
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    checked_keypair().public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
         nonzero!(60_000_u64),
     );
     let instructions = [
@@ -2625,12 +2682,22 @@ fn initial_executor_genesis_rejects_unclassified_oracle_instruction() {
 #[test]
 fn initial_executor_admits_the_complete_kaigi_surface() {
     use iroha_data_model::{
-        isi::kaigi::{
-            CreateKaigi, EndKaigi, JoinKaigi, LeaveKaigi, RecordKaigiUsage, RegisterKaigiRelay,
-            ReportKaigiRelayHealth, SetKaigiRelayManifest, UnregisterKaigiRelay,
+        isi::{
+            kaigi::{
+                CreateKaigi, EndKaigi, JoinKaigi, LeaveKaigi, RecordKaigiUsage, RegisterKaigiRelay,
+                ReportKaigiRelayHealth, SetKaigiRelayManifest, UnregisterKaigiRelay,
+            },
+            kaigi_session::{
+                ClaimKaigiUsageV1, FundKaigiUsageV1, PruneKaigiV1, RefundKaigiUsageV1,
+                SetKaigiMediaKeyV1, SetKaigiTariffV1,
+            },
         },
-        kaigi::{KaigiId, KaigiRelayHealthStatus, KaigiRelayRegistration, NewKaigi},
+        kaigi::{
+            KaigiId, KaigiRelayHealthStatus, KaigiRelayRegistration, NewKaigi,
+            session::{KaigiTariffV1, KaigiUsageVoucherBodyV1, KaigiUsageVoucherV1},
+        },
     };
+    use iroha_primitives::numeric::Quantity;
 
     let host = checked_account_id();
     let participant = checked_account_id();
@@ -2640,6 +2707,27 @@ fn initial_executor_admits_the_complete_kaigi_surface() {
         domain_id.clone(),
         Name::from_str("initial-admission").expect("call name"),
     );
+    let media_key = KeyPair::try_random().expect("media key");
+    let tariff = KaigiTariffV1 {
+        asset: iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            domain_id,
+            Name::from_str("credit").expect("asset name"),
+        ),
+        price_per_minute: Quantity::one(),
+        claim_window_ms: 0,
+    };
+    let voucher = KaigiUsageVoucherV1 {
+        body: KaigiUsageVoucherBodyV1 {
+            network: iroha_data_model::NetworkId::from_genesis_hash(
+                HashOf::from_untyped_unchecked(Hash::prehashed([1; 32])),
+            ),
+            instance: Hash::prehashed([2; 32]),
+            payer: participant.clone(),
+            serial: 0,
+            cumulative_ms: nonzero!(1_u64),
+        },
+        signature: [0; 64],
+    };
     let instructions: Vec<InstructionBox> = vec![
         CreateKaigi {
             call: NewKaigi::with_defaults(call_id.clone(), host.clone()),
@@ -2702,13 +2790,38 @@ fn initial_executor_admits_the_complete_kaigi_surface() {
         }
         .into(),
         ReportKaigiRelayHealth {
-            call_id,
+            call_id: call_id.clone(),
             relay_id: relay,
             status: KaigiRelayHealthStatus::Healthy,
             reported_at_ms: 0,
             notes: None,
         }
         .into(),
+        SetKaigiMediaKeyV1::install(call_id.clone(), media_key.public_key()).into(),
+        SetKaigiTariffV1 {
+            call_id: call_id.clone(),
+            tariff: tariff.clone(),
+        }
+        .into(),
+        FundKaigiUsageV1 {
+            call_id: call_id.clone(),
+            instance: voucher.body.instance,
+            tariff,
+            voucher_key: [7; 32],
+            amount: Quantity::one(),
+        }
+        .into(),
+        ClaimKaigiUsageV1 {
+            call_id: call_id.clone(),
+            voucher,
+        }
+        .into(),
+        RefundKaigiUsageV1 {
+            call_id: call_id.clone(),
+            payer: host,
+        }
+        .into(),
+        PruneKaigiV1 { call_id }.into(),
     ];
 
     for instruction in instructions {
@@ -3387,7 +3500,7 @@ fn initial_executor_committee_publication_preserves_owner_proofs_and_parameter_a
             (
                 &owners[4],
                 bad_pop.into(),
-                Some("invalid BLS-normal proof of possession"),
+                Some("candidate has an invalid consensus proof of possession"),
             ),
         ],
     );
@@ -3538,22 +3651,37 @@ fn initial_executor_committee_publication_preserves_owner_proofs_and_parameter_a
         let mut foreign_context = context;
         foreign_context.authority_generation = number;
         foreign_context.authority_id = foreign_generation.generation_id().unwrap();
-        // This is a genuine adaptive share proof for a different complete challenge.
-        // It is not authority for the immutable generation selected on this chain.
-        let foreign_proof = prove_global_threshold_beacon_seat_readiness_v1(
-            &target.signers[0],
-            &target.session,
-            &foreign_generation,
-            &foreign_context,
-        )
-        .unwrap();
-        verify_global_threshold_beacon_seat_readiness_v1(
-            &target.session,
-            &foreign_generation,
-            &foreign_context,
-            &foreign_proof,
-        )
-        .unwrap();
+        assert!(
+            prove_global_threshold_beacon_seat_readiness_v1(
+                &target.signers[0],
+                &target.session,
+                &foreign_generation,
+                &foreign_context,
+            )
+            .is_err()
+        );
+        // The fixture operator still holds the raw share. Produce a genuine proof
+        // for the foreign generation independently of the refusing typed provider.
+        use crate::beacon::GlobalThresholdBeaconPartialSignerV1 as _;
+        let digest = foreign_context
+            .signing_digest(&foreign_generation.validators[0])
+            .unwrap();
+        let challenge = Hash::new_from_chunks(&[
+            b"iroha.global-threshold-beacon.prepared-seat-readiness.v1\0",
+            &digest,
+        ]);
+        let foreign_proof = target.signers[0]
+            .sign_partial(&target.session, challenge.as_ref())
+            .unwrap();
+        assert!(
+            verify_global_threshold_beacon_seat_readiness_v1(
+                &target.session,
+                &foreign_generation,
+                &foreign_context,
+                &foreign_proof,
+            )
+            .is_err()
+        );
         assert!(
             verify_global_threshold_beacon_seat_readiness_v1(
                 &target.session,
@@ -3788,8 +3916,8 @@ fn initial_executor_committee_publication_preserves_owner_proofs_and_parameter_a
 fn initial_executor_citizenship_preserves_owner_bond_and_release_checks() {
     use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
     use iroha_data_model::isi::governance::{RegisterCitizen, UnregisterCitizen};
-    let owner_key = checked_keypair();
-    let escrow_key = checked_keypair();
+    let owner_key = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let escrow_key = checked_keypair_with_algorithm(Algorithm::Ed25519);
     let owner = AccountId::new(owner_key.public_key().clone());
     let escrow = AccountId::new(escrow_key.public_key().clone());
     let domain = DomainId::try_new("citizens", "universal").unwrap();
@@ -4294,14 +4422,15 @@ fn initial_executor_validator_lifecycle_requires_owner_without_peer_management()
     use iroha_data_model::isi::staking::{
         ActivatePublicLaneValidator, ExitPublicLaneValidator, RegisterPublicLaneValidator,
     };
-    let authority = checked_account_id();
+    let authority_key = checked_keypair();
+    let authority = AccountId::new(authority_key.public_key().clone());
     let intruder = checked_account_id();
     let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
     let state = state_after_genesis(world);
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 1, 0));
     let stx = block.transaction();
     let lane = iroha_model_base::topology::LaneId::SINGLE;
-    let peer = iroha_model_base::peer::PeerId::new(authority.expect_single_signatory().clone());
+    let peer = iroha_model_base::peer::PeerId::new(authority_key.public_key().clone());
     let stake_asset = AssetDefinitionId::derive_from_components(
         DomainId::try_new("staking", "universal").unwrap(),
         "stake".parse().unwrap(),
@@ -4362,7 +4491,8 @@ fn initial_executor_routes_self_authorized_public_lane_user_actions_to_core() {
         PublicLaneMonetaryScopeV1, PublicLaneMonetaryUnbondV1, PublicLaneRewardClaimPlanV1,
         PublicLaneUnbonding, public_lane_unbonding_commitment,
     };
-    let validator = checked_account_id();
+    let validator_key = checked_keypair();
+    let validator = AccountId::new(validator_key.public_key().clone());
     let staker = checked_account_id();
     let rebind_key = checked_keypair();
     let peer = iroha_model_base::peer::PeerId::new(rebind_key.public_key().clone());
@@ -4372,7 +4502,7 @@ fn initial_executor_routes_self_authorized_public_lane_user_actions_to_core() {
         validator.clone(),
         peer.clone(),
         1,
-        iroha_model_base::peer::PeerId::new(validator.expect_single_signatory().clone()),
+        iroha_model_base::peer::PeerId::new(validator_key.public_key().clone()),
     );
     let request_id = Hash::prehashed([0xA5; Hash::LENGTH]);
     // This test checks dispatch and self-authority, while Core separately
@@ -4388,6 +4518,7 @@ fn initial_executor_routes_self_authorized_public_lane_user_actions_to_core() {
         PublicLaneMonetaryScopeV1::Network(executor_test_network_id(b"public lane user dispatch"));
     let request = PublicLaneUnbonding {
         request_id,
+        lots: [(1, Quantity::one())].into(),
         amount: Quantity::one(),
         release_at_ms: 1,
         slashable_through_height: 1,
@@ -4693,6 +4824,23 @@ fn initial_executor_keeps_low_level_submit_ballot_behind_the_ivm_latch() {
     assert!(
         !initial_native_instruction_is_explicitly_admitted(&instruction),
         "direct signed SubmitBallot would bypass the IVM host's one-shot verification latch"
+    );
+}
+#[test]
+fn initial_executor_admits_citizen_referendum_creation() {
+    let create = InstructionBox::from(
+        iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1 {
+            referendum_id: "park-hours".to_owned(),
+            title: "Park hours".to_owned(),
+            question: "Open the park at six?".to_owned(),
+            details_digest: None,
+            start_height: 10,
+            end_height: 20,
+        },
+    );
+    assert!(
+        initial_native_instruction_is_explicitly_admitted(&create),
+        "Core decides who can create a referendum"
     );
 }
 #[test]
@@ -6653,598 +6801,16 @@ fn contract_runtime_permission_boundary_precedes_user_executor_dispatch() {
         "sibling token reached the user executor: {error}",
     );
 }
-// These private-call fixtures supply post-verification replay metadata.
-// Their real signatures select the IvmProved root kind, but neither the Halt
-// envelope nor the supplied commitments claim cryptographic replay verification.
-fn supplied_replay_fixture_source(
-    state: &State,
-    authority: &AccountId,
-    keypair: &KeyPair,
-    overlay: Vec<InstructionBox>,
-) -> SignedTransaction {
-    let mut bytecode = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
-        ..ivm::ProgramMetadata::default()
-    });
-    bytecode.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
-    TransactionBuilder::new(
-        state.network_id,
-        authority.clone(),
-        FeePaymentIntent::authority(Vec::new(), core::num::NonZeroU64::new(50_000)),
-    )
-    .with_executable(Executable::IvmProved(
-        iroha_data_model::transaction::IvmProved {
-            bytecode: IvmBytecode::from_compiled(bytecode),
-            overlay: overlay.into(),
-            events_commitment: Hash::new(b"events"),
-            gas_policy_commitment: Hash::new(b"supplied replay gas-policy fixture"),
-        },
-    ))
-    .sign(keypair.private_key())
-}
-
-fn bind_supplied_replay_fixture_root(
-    transaction: &mut StateTransaction<'_, '_>,
-    signed: &SignedTransaction,
-    replay: &crate::pipeline::overlay::IvmProvedReplay,
-) {
-    assert!(matches!(signed.instructions(), Executable::IvmProved(_)));
-    assert_eq!(
-        transaction.current_dataspace_id,
-        transaction.world.current_dataspace_id
-    );
-    transaction.current_tx_hash = Some(signed.hash());
-    transaction.tx_call_hash = Some(Hash::from(signed.hash_as_entrypoint()));
-    transaction
-        .begin_execution_effect_budget(signed)
-        .expect("bind exact supplied-replay root");
-    // Explicit supplied post-verification handoff, not measured VM work.
-    transaction.last_tx_gas_used = replay.gas_used;
-    transaction
-        .record_execution_fee_instructions(
-            replay
-                .queued
-                .iter()
-                .filter(|effect| effect.instruction().is_some())
-                .count(),
-            replay.gas_used,
-        )
-        .expect("bind supplied replay fee work");
-}
-
-#[test]
-fn proved_empty_overlay_accounts_verified_replay_gas() {
-    let keypair = checked_keypair();
-    let authority = AccountId::new(keypair.public_key().clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::default(), kura, query_handle);
-    let tx = supplied_replay_fixture_source(&state, &authority, &keypair, Vec::new());
-    let replay_gas = 40_000;
-    let (axt_descriptor, axt_binding) = ivm_abi::axt::AxtDescriptor::builder()
-        .dataspace(DataSpaceId::UNIVERSAL)
-        .build_with_binding()
-        .expect("AXT descriptor");
-    let mut completed_axt = ivm_abi::axt::HostAxtState::new(axt_descriptor, axt_binding);
-    completed_axt
-        .record_proof(
-            DataSpaceId::UNIVERSAL,
-            Some(ivm_abi::axt::ProofBlob {
-                payload: vec![1],
-                expiry_slot: None,
-            }),
-            None,
-        )
-        .expect("record AXT proof");
-    completed_axt
-        .validate_commit()
-        .expect("completed AXT fixture");
-    let replay = crate::pipeline::overlay::IvmProvedReplay {
-        queued: Vec::new(),
-        completed_axt: vec![completed_axt],
-        durable_state_overlay: BTreeMap::new(),
-        durable_state_authorizations: BTreeMap::new(),
-        access_log: None,
-        gas_used: replay_gas,
-    };
-    let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut state_tx = block.transaction();
-    bind_supplied_replay_fixture_root(&mut state_tx, &tx, &replay);
-    super::Executor::Initial
-        .execute_metered_instructions(
-            &mut state_tx,
-            &authority,
-            &tx,
-            &[],
-            (Some(replay), None, None),
-            InstructionFeeContext {
-                tx_bytes_len: 0,
-                gas_limit_md: Some(50_000),
-                require_gas_limit: true,
-                gas_asset_opt: None,
-                fee_sponsor: None,
-                skip_nexus_fee: true,
-            },
-            None,
-        )
-        .expect("empty proved overlay should retain replay gas");
-    state_tx
-        .finish_execution_effect_budget()
-        .expect("close supplied-replay root");
-    assert_eq!(state_tx.last_tx_gas_used, replay_gas);
-    state_tx.apply();
-    assert_eq!(
-        block.axt_envelopes().len(),
-        1,
-        "direct proved replay must persist completed AXT envelopes"
-    );
-    assert_eq!(block.axt_envelopes()[0].binding.as_bytes(), &axt_binding);
-}
-#[test]
-fn proved_replay_applies_durable_state_with_exact_per_path_authorization() {
-    let keypair = checked_keypair();
-    let authority = AccountId::new(keypair.public_key().clone());
-    let domain =
-        Domain::new(DomainId::try_new("wonderland", "universal").expect("valid test domain"))
-            .build(&authority);
-    let account = Account::new(authority.clone()).build(&authority);
-    let state = state_after_genesis(World::with([domain], [account], []));
-    let contract_address =
-        ContractAddress::derive(&state.network_id, &authority, 405, DataSpaceId::UNIVERSAL)
-            .expect("contract address");
-    let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
-    let (program, manifest) = kotodama_lang::compiler::Compiler::new()
-        .compile_source_with_manifest(
-            "seiyaku ProvedDurable { kotoage fn write() authorize(anyone) {} }",
-        )
-        .expect("compile exact replay authorization");
-    let code_hash = ivm::contract_code_hash(&program);
-    bind_executor_test_contract_after_genesis(&state, &contract_address, &authority, code_hash);
-    {
-        let mut world = state.world.block();
-        world.contract_manifests.insert(
-            iroha_data_model::smart_contract::ContractArtifactId::for_address(
-                &contract_address,
-                code_hash,
-            )
-            .unwrap(),
-            manifest
-                .try_signed(
-                    manifest_signing.context(),
-                    manifest_signing.max_frame_bytes(),
-                    &keypair,
-                )
-                .expect("sign replay authorization manifest"),
-        );
-        world.commit();
-    }
-    let tx = supplied_replay_fixture_source(&state, &authority, &keypair, Vec::new());
-    let authorization = ContractEntrypointAuthorizationSnapshot::new(
-        authority.clone(),
-        "write".to_owned(),
-        iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
-        &code::BoundContractIdentity {
-            lifecycle_revision: 1,
-            contract_address: contract_address.clone(),
-            contract_alias: None,
-            contract_alias_binding: None,
-            code_hash,
-        },
-    );
-    let runtime_context = ContractRuntimeExecutionContext {
-        contract_subject: contract_address.subject_id(),
-        contract_address: contract_address.clone(),
-        contract_alias: None,
-        entrypoint: "write".to_owned(),
-    };
-    let digest = hex::encode(Hash::new(contract_address.to_string().as_bytes()).as_ref());
-    let marker: StatePath = format!("sc/{digest}/Values/fixture")
-        .parse()
-        .expect("scoped durable state marker");
-    let stored = vec![0xA5];
-    let replay = crate::pipeline::overlay::IvmProvedReplay {
-        queued: Vec::new(),
-        completed_axt: Vec::new(),
-        durable_state_overlay: BTreeMap::from([(marker.clone(), Some(stored.clone()))]),
-        durable_state_authorizations: BTreeMap::from([(
-            marker.clone(),
-            Some(authorization.clone()),
-        )]),
-        access_log: None,
-        gas_used: 0,
-    };
-    let header = BlockHeader::new(
-        nonzero!(2_u64),
-        Some(
-            state
-                .view()
-                .latest_block_hash()
-                .expect("genuine genesis parent"),
-        ),
-        None,
-        0,
-        0,
-    );
-    let mut block = state.block(header);
-    let mut state_tx = block.transaction();
-    bind_supplied_replay_fixture_root(&mut state_tx, &tx, &replay);
-    super::Executor::Initial
-        .execute_metered_instructions(
-            &mut state_tx,
-            &authority,
-            &tx,
-            &[],
-            (Some(replay), Some(&runtime_context), Some(&authorization)),
-            InstructionFeeContext {
-                tx_bytes_len: 0,
-                gas_limit_md: Some(50_000),
-                require_gas_limit: true,
-                gas_asset_opt: None,
-                fee_sponsor: None,
-                skip_nexus_fee: true,
-            },
-            None,
-        )
-        .expect("proved replay applies its authorized durable write");
-    state_tx
-        .finish_execution_effect_budget()
-        .expect("close supplied-replay root");
-    assert_eq!(
-        state_tx.world.smart_contract_state.get(&marker),
-        Some(&stored)
-    );
-    drop(state_tx);
-    drop(block);
-    let malformed_replay = crate::pipeline::overlay::IvmProvedReplay {
-        queued: Vec::new(),
-        completed_axt: Vec::new(),
-        durable_state_overlay: BTreeMap::from([(marker.clone(), Some(stored))]),
-        durable_state_authorizations: BTreeMap::new(),
-        access_log: None,
-        gas_used: 0,
-    };
-    let header = BlockHeader::new(
-        nonzero!(2_u64),
-        Some(
-            state
-                .view()
-                .latest_block_hash()
-                .expect("genuine genesis parent"),
-        ),
-        None,
-        0,
-        0,
-    );
-    let mut malformed_block = state.block(header);
-    let mut malformed_tx = malformed_block.transaction();
-    bind_supplied_replay_fixture_root(&mut malformed_tx, &tx, &malformed_replay);
-    let error = super::Executor::Initial
-        .execute_metered_instructions(
-            &mut malformed_tx,
-            &authority,
-            &tx,
-            &[],
-            (
-                Some(malformed_replay),
-                Some(&runtime_context),
-                Some(&authorization),
-            ),
-            InstructionFeeContext {
-                tx_bytes_len: 0,
-                gas_limit_md: Some(50_000),
-                require_gas_limit: true,
-                gas_asset_opt: None,
-                fee_sponsor: None,
-                skip_nexus_fee: true,
-            },
-            None,
-        )
-        .expect_err("post-verification replay metadata must retain an exact authorization map");
-    malformed_tx
-        .finish_execution_effect_budget()
-        .expect("close supplied-replay root");
-    assert!(matches!(
-        error,
-        ValidationFail::InternalError(message)
-            if message.contains("structurally inconsistent")
-    ));
-    assert!(
-        malformed_tx
-            .world
-            .smart_contract_state
-            .get(&marker)
-            .is_none(),
-        "malformed replay authorization metadata must apply zero durable writes"
-    );
-    drop(malformed_tx);
-    drop(malformed_block);
-    let foreign_digest = hex::encode(Hash::new(b"foreign contract namespace").as_ref());
-    let foreign_path: StatePath = format!("sc/{foreign_digest}/Values/fixture")
-        .parse()
-        .expect("foreign scoped durable state marker");
-    let foreign_replay = crate::pipeline::overlay::IvmProvedReplay {
-        queued: Vec::new(),
-        completed_axt: Vec::new(),
-        durable_state_overlay: BTreeMap::from([(foreign_path.clone(), Some(vec![0x5A]))]),
-        durable_state_authorizations: BTreeMap::from([(
-            foreign_path.clone(),
-            Some(authorization.clone()),
-        )]),
-        access_log: None,
-        gas_used: 0,
-    };
-    let header = BlockHeader::new(
-        nonzero!(2_u64),
-        Some(
-            state
-                .view()
-                .latest_block_hash()
-                .expect("genuine genesis parent"),
-        ),
-        None,
-        0,
-        0,
-    );
-    let mut foreign_block = state.block(header);
-    let mut foreign_tx = foreign_block.transaction();
-    bind_supplied_replay_fixture_root(&mut foreign_tx, &tx, &foreign_replay);
-    let error = super::Executor::Initial
-        .execute_metered_instructions(
-            &mut foreign_tx,
-            &authority,
-            &tx,
-            &[],
-            (
-                Some(foreign_replay),
-                Some(&runtime_context),
-                Some(&authorization),
-            ),
-            InstructionFeeContext {
-                tx_bytes_len: 0,
-                gas_limit_md: Some(50_000),
-                require_gas_limit: true,
-                gas_asset_opt: None,
-                fee_sponsor: None,
-                skip_nexus_fee: true,
-            },
-            None,
-        )
-        .expect_err("one contract's snapshot must not authorize another state namespace");
-    foreign_tx
-        .finish_execution_effect_budget()
-        .expect("close supplied-replay root");
-    assert!(matches!(
-        error,
-        ValidationFail::NotPermitted(message)
-            if message.contains("does not belong to its contract authorization snapshot")
-    ));
-    assert!(
-        foreign_tx
-            .world
-            .smart_contract_state
-            .get(&foreign_path)
-            .is_none(),
-        "a foreign per-path snapshot must apply zero durable writes"
-    );
-}
-#[test]
-fn proved_replay_rejects_durable_state_without_root_authorization_before_effects() {
-    let keypair = checked_keypair();
-    let authority = AccountId::new(keypair.public_key().clone());
-    let kura = Kura::blank_kura_for_testing();
-    let query_handle = query::store::LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::default(), kura, query_handle);
-    let tx = supplied_replay_fixture_source(&state, &authority, &keypair, Vec::new());
-    let marker: StatePath = "proved_replay_forbidden_marker"
-        .parse()
-        .expect("durable state marker");
-    let replay = crate::pipeline::overlay::IvmProvedReplay {
-        queued: Vec::new(),
-        completed_axt: Vec::new(),
-        durable_state_overlay: BTreeMap::from([(marker.clone(), Some(vec![0xA5]))]),
-        durable_state_authorizations: BTreeMap::from([(marker.clone(), None)]),
-        access_log: None,
-        gas_used: 0,
-    };
-    let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut state_tx = block.transaction();
-    bind_supplied_replay_fixture_root(&mut state_tx, &tx, &replay);
-    let error = super::Executor::Initial
-        .execute_metered_instructions(
-            &mut state_tx,
-            &authority,
-            &tx,
-            &[],
-            (Some(replay), None, None),
-            InstructionFeeContext {
-                tx_bytes_len: 0,
-                gas_limit_md: Some(50_000),
-                require_gas_limit: true,
-                gas_asset_opt: None,
-                fee_sponsor: None,
-                skip_nexus_fee: true,
-            },
-            None,
-        )
-        .expect_err("proved replay durable state writes require root authorization");
-    state_tx
-        .finish_execution_effect_budget()
-        .expect("close supplied-replay root");
-    assert!(matches!(
-        error,
-        ValidationFail::NotPermitted(message)
-            if message.contains("missing its root authorization snapshot")
-    ));
-    assert!(
-        state_tx.world.smart_contract_state.get(&marker).is_none(),
-        "rejected proved replay must apply no durable state"
-    );
-}
-#[test]
-fn supplied_replay_group_limits_preserve_work_and_refuse_before_effects() {
-    let instructions: Vec<InstructionBox> = ["replay_effect_first", "replay_effect_second"]
-        .into_iter()
-        .map(|key| {
-            SetKeyValue::account(ALICE_ID.clone(), key.parse().unwrap(), Json::new(true)).into()
-        })
-        .collect();
-    let exact_bytes: u64 = instructions
-        .iter()
-        .map(|instruction| u64::try_from(instruction.encode().len()).unwrap())
-        .sum();
-    let replay_gas = 40_000;
-    for (count_cap, byte_cap, expected_error) in [
-        (2, 0, None),
-        (
-            1,
-            0,
-            Some("overlay exceeds max instructions: 2 > 1".to_owned()),
-        ),
-        (0, exact_bytes, None),
-        (
-            0,
-            exact_bytes - 1,
-            Some(format!(
-                "overlay exceeds max bytes: more than {}",
-                exact_bytes - 1
-            )),
-        ),
-    ] {
-        let state = state_after_genesis(World::with(
-            [],
-            [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
-            [],
-        ));
-        let signed =
-            supplied_replay_fixture_source(&state, &ALICE_ID, &ALICE_KEYPAIR, instructions.clone());
-        let replay = crate::pipeline::overlay::IvmProvedReplay {
-            queued: instructions
-                .iter()
-                .cloned()
-                .map(
-                    |instruction| crate::smartcontracts::ivm::host::QueuedEffect {
-                        payload: crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(
-                            instruction,
-                        ),
-                        authority: ALICE_ID.clone(),
-                        contract_runtime_context: None,
-                        entrypoint_authorization: None,
-                    },
-                )
-                .collect(),
-            completed_axt: Vec::new(),
-            durable_state_overlay: BTreeMap::new(),
-            durable_state_authorizations: BTreeMap::new(),
-            access_log: None,
-            gas_used: replay_gas,
-        };
-        let mut block = state.block(BlockHeader::new(
-            nonzero!(2_u64),
-            Some(
-                state
-                    .view()
-                    .latest_block_hash()
-                    .expect("genuine genesis parent"),
-            ),
-            None,
-            0,
-            0,
-        ));
-        let fragments = block.committed_fragment_count();
-        let mut transaction = block.transaction();
-        transaction.pipeline.overlay_max_instructions = count_cap;
-        transaction.pipeline.overlay_max_bytes = byte_cap;
-        bind_supplied_replay_fixture_root(&mut transaction, &signed, &replay);
-        let result = super::Executor::Initial.execute_metered_instructions(
-            &mut transaction,
-            &ALICE_ID,
-            &signed,
-            &instructions,
-            (Some(replay), None, None),
-            InstructionFeeContext {
-                tx_bytes_len: 0,
-                gas_limit_md: Some(50_000),
-                require_gas_limit: true,
-                gas_asset_opt: None,
-                fee_sponsor: None,
-                skip_nexus_fee: true,
-            },
-            None,
-        );
-        let finished = transaction.finish_execution_effect_budget();
-        assert_eq!(
-            transaction.last_tx_gas_used, replay_gas,
-            "supplied completed replay work survives later group admission refusal"
-        );
-        let rejected = expected_error.is_some();
-        if let Some(expected) = expected_error {
-            for error in [
-                result.expect_err("one-below replay group refuses"),
-                finished.expect_err("refusal remains sticky at close"),
-            ] {
-                assert!(
-                    matches!(error, ValidationFail::NotPermitted(ref actual) if actual == &expected),
-                    "{error:?}"
-                );
-            }
-            assert!(transaction.execution_effect_limit_exceeded());
-            for key in ["replay_effect_first", "replay_effect_second"] {
-                assert!(
-                    transaction
-                        .world
-                        .account(&ALICE_ID)
-                        .unwrap()
-                        .metadata()
-                        .get(key)
-                        .is_none(),
-                    "refused replay group must execute no first instruction"
-                );
-            }
-            drop(transaction);
-        } else {
-            result.expect("exact replay group fits");
-            finished.expect("exact replay root closes");
-            assert!(!transaction.execution_effect_limit_exceeded());
-            for key in ["replay_effect_first", "replay_effect_second"] {
-                assert_eq!(
-                    transaction
-                        .world
-                        .account(&ALICE_ID)
-                        .unwrap()
-                        .metadata()
-                        .get(key),
-                    Some(&Json::new(true))
-                );
-            }
-            transaction.apply();
-        }
-        assert_eq!(
-            block.committed_fragment_count(),
-            fragments + usize::from(!rejected)
-        );
-        for key in ["replay_effect_first", "replay_effect_second"] {
-            assert_eq!(
-                block
-                    .world
-                    .account(&ALICE_ID)
-                    .unwrap()
-                    .metadata()
-                    .get(key)
-                    .is_some(),
-                !rejected
-            );
-        }
-    }
-}
 fn make_peer_id() -> iroha_model_base::peer::PeerId {
     let kp = checked_keypair_with_algorithm(Algorithm::BlsNormal);
     iroha_model_base::peer::PeerId::new(kp.public_key().clone())
 }
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    assert_eq!(
+        checked_keypair().algorithm(),
+        iroha_crypto::Algorithm::Ed25519
+    );
     assert_eq!(
         checked_keypair_with_algorithm(Algorithm::Ed25519).algorithm(),
         Algorithm::Ed25519
@@ -7872,20 +7438,16 @@ fn genesis_raw_ivm_carriers_reject_before_debit_or_supply_change() {
 fn transaction_execution_keeps_authenticated_genesis_generic_ivm_fee_free() {
     let (mut config, authority, fee_asset) = authenticated_genesis_fee_config();
     let trigger_id: TriggerId = "authenticated_genesis_generic_ivm".parse().unwrap();
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            5,
-            0,
-            1,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 5, 0, 1)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let trigger = Trigger::new(
         trigger_id.clone(),
         Action::new(
@@ -7965,20 +7527,16 @@ fn local_custody_invariant_abandons_transaction_without_gas_or_fee() {
 fn check_local_checkout_abandons_transaction(reason: ivm::error::ExecutionDeferral) {
     let (state, keypair, authority, _, _, fee_asset, _) =
         pipeline_fee_state_fixture(state_after_genesis);
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            5,
-            0,
-            1,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 5, 0, 1)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let transaction = TransactionBuilder::new(
         state.network_id,
         authority.clone(),
@@ -8204,8 +7762,11 @@ fn stateful_fee_admission_does_not_exempt_non_genesis_with_missing_limit() {
     let mut state_transaction = block.transaction();
     install_fee_fixture_network_currency(&mut state_transaction, &fee_asset);
     assert!(!is_initial_genesis_context(&state_transaction));
-    let error = validate_transaction_fee_admission(&mut state_transaction, &transaction)
-        .expect_err("non-genesis must validate its signed Nexus fee limit");
+    let error = validate_transaction_fee_admission(
+        &mut state_transaction,
+        &crate::executor::ExecutionFeeInput::new(&transaction),
+    )
+    .expect_err("non-genesis must validate its signed Nexus fee limit");
     assert!(matches!(
         error,
         ValidationFail::NotPermitted(reason)
@@ -8257,8 +7818,11 @@ fn stateful_fee_admission_rejects_understated_authority_limit_before_effects() {
     ));
     let mut state_transaction = block.transaction();
     configure_pipeline_fee_snapshot(&mut state_transaction, &tech_account, &gas_asset, 2);
-    let error = validate_transaction_fee_admission(&mut state_transaction, &transaction)
-        .expect_err("an understated signed limit must fail stateful admission");
+    let error = validate_transaction_fee_admission(
+        &mut state_transaction,
+        &crate::executor::ExecutionFeeInput::new(&transaction),
+    )
+    .expect_err("an understated signed limit must fail stateful admission");
     assert!(matches!(
         error,
         ValidationFail::NotPermitted(reason)
@@ -8741,9 +8305,46 @@ fn sponsor_resolution_predicts_scheduled_revision_only_after_old_leases_drain() 
     assert_eq!(drained.revision.revision, 2);
 }
 #[test]
+fn ivm_proved_cannot_settle_gas_from_an_unrelated_vm_overlay() {
+    let (state, keypair, authority, ..) = pipeline_fee_state_fixture(state_after_genesis);
+    let transaction = TransactionBuilder::new(
+        state.network_id,
+        authority,
+        FeePaymentIntent::authority(Vec::new(), Some(nonzero!(10_u64))),
+    )
+    .with_executable(Executable::IvmProved(
+        iroha_data_model::transaction::IvmProved {
+            bytecode: IvmBytecode::from_compiled(vec![1]),
+            overlay: Vec::<InstructionBox>::new().into(),
+            events_commitment: Hash::new(b"events"),
+            gas_policy_commitment: Hash::new(b"gas"),
+        },
+    ))
+    .sign(keypair.private_key());
+    // Even a populated gas observation below the signed limit is no evidence
+    // that the claimed invocation ran.
+    let unrelated = crate::pipeline::overlay::TxOverlay::from_ivm_execution(
+        Vec::new(),
+        1,
+        std::collections::BTreeMap::new(),
+    );
+    assert!(matches!(
+        applied_overlay_base_gas(&transaction, &unrelated, &state.view().zk.gas),
+        Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+            ValidationFail::InternalError(message)
+        )) if message == "IvmProved reached overlay fee settlement"
+    ));
+}
+
+#[test]
 fn overlay_fee_uses_pre_effect_gas_policy_snapshot() {
-    let (state, keypair, authority, initial_tech, updated_tech, gas_asset, alternate_asset) =
-        pipeline_fee_state_fixture(state_after_genesis);
+    let (mut world, keypair, authority, initial_tech, updated_tech, gas_asset, alternate_asset) =
+        pipeline_fee_world_fixture();
+    // The signed limit covers only the parameter updates at the original rate.
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
+    ]);
+    let state = state_after_genesis(world);
     let gas_asset_address = gas_asset.canonical_address();
     let alternate_asset_address = alternate_asset.canonical_address();
     let governed_rates = Json::from_str_norito(&format!(
@@ -8809,8 +8410,11 @@ fn overlay_fee_uses_pre_effect_gas_policy_snapshot() {
         block.transaction_for_fastpq_testing(Hash::from(transaction.hash_as_entrypoint()));
     configure_pipeline_fee_snapshot(&mut state_transaction, &initial_tech, &gas_asset, 1);
     state_transaction.current_tx_hash = Some(transaction.hash());
-    validate_transaction_fee_admission(&mut state_transaction, &transaction)
-        .expect("pre-effect policy accepts its exact signed limit");
+    validate_transaction_fee_admission(
+        &mut state_transaction,
+        &crate::executor::ExecutionFeeInput::new(&transaction),
+    )
+    .expect("pre-effect policy accepts its exact signed limit");
     let (gas_used, instruction_count) =
         applied_overlay_base_gas(&transaction, &overlay, &state_transaction.zk.gas)
             .expect("meter the owned overlay before applying its effects");
@@ -9121,6 +8725,7 @@ fn assert_direct_fee_exempt_draft(
         pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -9145,6 +8750,7 @@ fn assert_direct_fee_exempt_draft(
         pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -9158,7 +8764,12 @@ fn assert_direct_fee_exempt_draft(
 /// gas schedule, so a proof that fails verification is paid for.
 #[test]
 fn fee_sponsor_vault_allocation_is_charged_like_any_transaction() {
-    let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    let (mut world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    // Isolate the proof charge from a first-use controller write.
+    let key = iroha_test_samples::sample_account_key(&payload.authority).expect("fixture key");
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::single(key),
+    ]);
     let allocation = InstructionBox::from(
         iroha_data_model::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation {
             program_id: FeeSponsorProgramId::new(
@@ -9192,6 +8803,7 @@ fn fee_sponsor_vault_allocation_is_charged_like_any_transaction() {
             &pipeline,
             &crate::gas::DEFAULT_ZK_GAS,
             &payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             0,
             None, /* World-only pre-genesis fee fixture */
             1,
@@ -9234,8 +8846,8 @@ fn fee_sponsor_vault_allocation_is_charged_like_any_transaction() {
     let state = state_for_testing(world);
     let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
     let tx = block.transaction();
-    let (exemption, sccp_class) =
-        transaction_fee_exemption(&tx, &signed).expect("classified fee exemption");
+    let (exemption, sccp_class) = transaction_fee_exemption(&tx, &ExecutionFeeInput::new(&signed))
+        .expect("classified fee exemption");
     assert_eq!(exemption, ExecutionFeeExemption::Charged);
     assert!(sccp_class.is_none());
 }
@@ -9274,6 +8886,7 @@ fn missing_committed_policy_rejects_quotes_before_signing() {
         &pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -9458,6 +9071,7 @@ fn fee_quote_configuration_failure_has_stable_rejection_code() {
         &pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -12978,6 +12592,28 @@ fn bench_profile_runs_without_logger() {
         .expect("bench profile should execute without logger");
 }
 #[test]
+fn stream_token_reputation_exemption_reads_a_single_key_ed25519_authority() {
+    let ed25519 = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    assert!(super::Executor::is_single_ed25519_authority(
+        &AccountId::new(ed25519.public_key().clone())
+    ));
+    let secp256k1 = checked_keypair_with_algorithm(Algorithm::Secp256k1);
+    assert!(!super::Executor::is_single_ed25519_authority(
+        &AccountId::new(secp256k1.public_key().clone())
+    ));
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        1,
+        vec![
+            iroha_data_model::account::MultisigMember::new(ed25519.public_key().clone(), 1)
+                .expect("member"),
+        ],
+    )
+    .expect("1-of-1 policy");
+    assert!(!super::Executor::is_single_ed25519_authority(
+        &AccountId::new_multisig(policy)
+    ));
+}
+#[test]
 fn multisig_account_direct_signing_is_rejected() {
     assert_multisig_direct_signed_transaction_is_rejected(Vec::new());
 }
@@ -12993,10 +12629,14 @@ fn assert_multisig_direct_signed_transaction_is_rejected(instructions: Vec<Instr
     let member = iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
         .expect("valid member");
     let policy = iroha_data_model::account::MultisigPolicy::new(1, vec![member]).expect("policy");
-    let multisig_id = AccountId::new_multisig(policy);
+    let multisig_id = AccountId::new_multisig(policy.clone());
     let domain: Domain = Domain::new(domain_id.clone()).build(&multisig_id);
     let multisig_account = Account::new(multisig_id.clone()).build(&multisig_id);
-    let world = World::with([domain], [multisig_account], []);
+    let mut world = World::with([domain], [multisig_account], []);
+    // A missing policy fails admission before the direct-signing rule runs.
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::multisig(policy.clone()),
+    ]);
     let state = state_after_genesis(world);
     let block_header = BlockHeader::new(
         nonzero!(2_u64),
@@ -13017,7 +12657,7 @@ fn assert_multisig_direct_signed_transaction_is_rejected(instructions: Vec<Instr
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )
     .with_executable(Executable::Instructions(instructions.into()))
-    .sign_multisig([signer.private_key()]);
+    .sign_multisig_with_policy(&policy, [signer.private_key()]);
     tx.verify_signature()
         .expect("direct-signing rejection must use a valid multisig signature bundle");
     let executor = super::Executor::Initial;
@@ -13269,36 +12909,33 @@ fn loaded_executor_returning_past_heap_result() -> LoadedExecutor {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 100_000,
+        max_cycles: 0,
         abi_version: 1,
     };
-    let mut program = crate::ivm_test_support::baseline_header(metadata.clone());
+    let mut program = metadata.encode();
     let mut displacement = Memory::HEAP_MAX_SIZE - EXECUTOR_LENGTH_PREFIX_BYTES_U64;
+    let max_chunk = u64::try_from(ivm_abi::instruction::wide::IMM14_MAX)
+        .expect("ADDI accepts positive displacements");
     while displacement != 0 {
-        let chunk = displacement.min(127);
+        let chunk = displacement.min(max_chunk);
         program.extend_from_slice(
-            &ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            &ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 10,
                 10,
-                i8::try_from(chunk).expect("bounded ADDI chunk"),
+                i16::try_from(chunk).expect("bounded ADDI chunk"),
             )
             .to_le_bytes(),
         );
         displacement -= chunk;
     }
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            11,
-            0,
-            0,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 11, 0, 0)
+            .to_le_bytes(),
     );
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+        &ivm_abi::encoding::wide::encode_ri(
+            ivm_abi::instruction::wide::arithmetic::ADDI,
             11,
             11,
             16,
@@ -13306,15 +12943,15 @@ fn loaded_executor_returning_past_heap_result() -> LoadedExecutor {
         .to_le_bytes(),
     );
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_store(
-            ivm_abi::baseline::instruction::wide::memory::STORE64,
+        &ivm_abi::encoding::wide::encode_store(
+            ivm_abi::instruction::wide::memory::STORE64,
             10,
             11,
             0,
         )
         .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(program));
     LoadedExecutor::load(raw).expect("load past-heap executor test program")
 }
@@ -13631,12 +13268,12 @@ fn contract_program_with_entrypoint_kind(
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 1_000_000,
+        max_cycles: 0,
         abi_version: 1,
     };
-    let mut program = crate::ivm_test_support::baseline_header(metadata.clone());
+    let mut program = metadata.encode();
     program.extend_from_slice(&interface_section);
-    program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+    program.extend_from_slice(&crate::ivm_test_support::unit_return());
     (program, expected_entrypoint_pc)
 }
 fn contract_program_with_private_input_entrypoint(
@@ -13696,13 +13333,12 @@ fn contract_program_with_private_input_entrypoint(
         max_cycles: 1_000_000,
         abi_version: 1,
     };
-    let mut program = crate::ivm_test_support::baseline_header(metadata.clone());
+    let mut program = metadata.encode();
     program.extend_from_slice(&interface.encode_section());
     program.extend_from_slice(
-        &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT)
-            .to_le_bytes(),
+        &ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT).to_le_bytes(),
     );
-    program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+    program.extend_from_slice(&crate::ivm_test_support::unit_return());
     program
 }
 fn prepared_parameterized_trigger_contract() -> ivm::PreparedContract {
@@ -14934,6 +14570,15 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
         .and_then(|entrypoint| entrypoint.argument_schema.as_ref())
         .expect("reviewed argument schema");
     let reviewed_payload = Json::from(norito::json!({ "value": "7" }));
+    let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let refusal = norito::with_decode_limits_scope(budget, || {
+        super::encode_contract_argument_record(Some(schema), Some(&reviewed_payload))
+    });
+    assert!(
+        matches!(&refusal, Err(crate::execution_attempt::ExecutionAttemptError::Deferred(original))
+        if original.decode_refusal().is_some()),
+        "{refusal:?}"
+    );
     let reviewed_arguments =
         ivm_abi::arguments::encode_argument_record_from_json(schema, &reviewed_payload)
             .expect("encode reviewed arguments");
@@ -14979,6 +14624,20 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
         "reviewed_value::apps.universal"
             .parse()
             .expect("live contract alias");
+    let reviewed = invocation(reviewed_arguments.clone());
+    let refusal = norito::with_decode_limits_scope(budget, || {
+        super::ensure_contract_invocation_metadata_binding(
+            &reviewed,
+            &metadata,
+            &prepared,
+            Some(&live_alias),
+        )
+    });
+    assert!(
+        matches!(&refusal, Err(crate::execution_attempt::ExecutionAttemptError::Deferred(original))
+        if original.decode_refusal().is_some()),
+        "{refusal:?}"
+    );
     super::ensure_contract_invocation_metadata_binding(
         &invocation(reviewed_arguments.clone()),
         &metadata,
@@ -14992,6 +14651,7 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
         &prepared,
         Some(&live_alias),
     )
+    .map_err(crate::execution_attempt::expect_completed_rejection)
     .expect_err("swapped argument bytes must be rejected");
     assert!(
         matches!(error, ValidationFail::NotPermitted(ref message)
@@ -15023,6 +14683,7 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
             &prepared,
             live,
         )
+        .map_err(crate::execution_attempt::expect_completed_rejection)
         .expect_err("an alias claim must name the live alias");
         assert!(
             matches!(error, ValidationFail::NotPermitted(ref message)
@@ -15038,6 +14699,7 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
         &prepared,
         Some(&live_alias),
     )
+    .map_err(crate::execution_attempt::expect_completed_rejection)
     .expect_err("an alias claim requires the full identity binding");
     assert!(
         matches!(error, ValidationFail::NotPermitted(ref message)
@@ -15355,14 +15017,9 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         .build(&authority);
     let account = Account::new(authority.clone()).build(&authority);
     let state = state_after_genesis(World::with([domain], [account], []));
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
-        ..ivm::ProgramMetadata::default()
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    let program = crate::ivm_test_support::program(&[ivm::encoding::wide::encode_halt()]);
     let generic_code_hash = ivm::contract_code_hash(&program);
-    let executable = Executable::Ivm(IvmBytecode::from_compiled(program));
-    let transaction = |metadata: Metadata| {
+    let transaction = |metadata: Metadata, bytes: &[u8]| {
         TransactionBuilder::new(
             state.network_id,
             authority.clone(),
@@ -15372,7 +15029,7 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
             ),
         )
         .with_metadata(metadata)
-        .with_executable(executable.clone())
+        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(bytes.to_vec())))
         .sign(ALICE_KEYPAIR.private_key())
     };
     let generic_metadata = Metadata::default();
@@ -15388,7 +15045,7 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         0,
         0,
     ));
-    let signed = transaction(generic_metadata.clone());
+    let signed = transaction(generic_metadata.clone(), &program);
     let mut state_transaction =
         block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
     state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -15406,7 +15063,7 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
             .expect("contract-manifest metadata key"),
         Json::new("malformed-reserved-value"),
     );
-    let signed = transaction(reserved_metadata);
+    let signed = transaction(reserved_metadata, &program);
     let mut state_transaction =
         block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
     state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -15447,7 +15104,7 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         },
     );
     state_transaction.apply();
-    let signed = transaction(Metadata::default());
+    let signed = transaction(Metadata::default(), &program);
     let mut state_transaction =
         block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
     state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -15466,13 +15123,20 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         ),
     );
     state_transaction.apply();
-    let signed = transaction(Metadata::default());
+    block.zk.pipa_r.enabled = true;
+    let mut zk_program = ivm::ProgramMetadata {
+        mode: ivm::ivm_mode::ZK,
+        max_cycles: 51,
+        ..ivm::ProgramMetadata::default()
+    }
+    .encode();
+    zk_program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    let signed = transaction(Metadata::default(), &zk_program);
     let mut state_transaction =
         block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
     state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
     state_transaction.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
-    // The live ceiling bounds the declared cycle limit of every baseline program (the anchor's
-    // rule).
+    // Only ZK traces have a declared limit.
     state_transaction.pipeline.ivm_max_cycles_upper_bound = nonzero!(50_u64);
     let error = super::Executor::Initial
         .execute_transaction(&mut state_transaction, &authority, &signed, &mut ivm_cache)

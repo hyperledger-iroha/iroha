@@ -53,6 +53,51 @@ fn with_asset_snapshot<T>(
 }
 
 #[test]
+fn snapshot_visit_moves_the_response_once_and_releases_before_retry() {
+    let (chain, _) = asset_chain();
+    // Keep unrelated generation retirement out of the exact refund assertions.
+    let _epoch = crossbeam_epoch::pin();
+    let state = chain.state();
+    let tip = chain.committed(chain.height());
+    let execution = state.ivm_execution_budget();
+    let baseline = execution.reserved_bytes();
+    let request = AllocationBudget::new(32 << 20);
+    let called = Cell::new(0);
+    let response = Box::new(41_u64);
+    let address = std::ptr::from_ref(&*response);
+    for reject in [true, false] {
+        let result =
+            state.with_native_world_state_snapshot_cut_v1(&tip, None, &request, |snapshot, _| {
+                called.set(called.get() + 1);
+                assert_eq!(
+                    tip.commitment().execution.world_state_root,
+                    snapshot.root().unwrap()
+                );
+                assert!(execution.reserved_bytes() > baseline);
+                assert!(request.reserved_bytes() > 0);
+                if reject {
+                    return Err("consumer refused".into());
+                }
+                Ok(())
+            });
+        if reject {
+            assert!(matches!(result, Err(WorldStateSnapshotError::Invalid(_))));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(request.reserved_bytes(), 0);
+        assert_eq!(execution.reserved_bytes(), baseline);
+    }
+    assert_eq!(called.get(), 2);
+    let output = state
+        .with_native_world_state_snapshot_cut_v1(&tip, None, &request, |_, _| Ok(response))
+        .unwrap();
+    assert_eq!(std::ptr::from_ref(&*output), address);
+    assert_eq!(request.reserved_bytes(), 0);
+    assert_eq!(execution.reserved_bytes(), baseline);
+}
+
+#[test]
 fn snapshot_reader_refusal_preserves_original_source_and_does_not_call_consumer() {
     let (chain, asset) = asset_chain();
     let state = chain.state();
@@ -85,11 +130,12 @@ fn snapshot_reader_refusal_preserves_original_source_and_does_not_call_consumer(
 #[test]
 fn provider_snapshot_publishes_original_current_heads_and_refuses_an_obsolete_cut() {
     use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::{
-        NOW, ProviderAdmissionTestFixtureV1,
+        NOW, ProviderAdmissionTestFixtureV1, enact_for_test,
     };
     use iroha_data_model::{
         sorafs::provider_admission::{
             discovery::{ProviderDiscoveryProofRefV1, ProviderDiscoveryProofV1},
+            governance::ProviderAdmissionGovernanceActionV1 as Action,
             history::AdmissionHistoryRecordV1,
         },
         sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier},
@@ -97,7 +143,6 @@ fn provider_snapshot_publishes_original_current_heads_and_refuses_an_obsolete_cu
     let mut fixture = ProviderAdmissionTestFixtureV1::new();
     fixture.admit();
     let chain = fixture.chain();
-    let tip = chain.committed(chain.height());
     let validators = chain
         .validators()
         .iter()
@@ -114,9 +159,6 @@ fn provider_snapshot_publishes_original_current_heads_and_refuses_an_obsolete_cu
     .unwrap();
     let genesis_proof = crate::sumeragi::finality::build_proof(&chain.state().view(), 1).unwrap();
     verifier.verify(&genesis_proof).unwrap();
-    let proof =
-        crate::sumeragi::finality::build_proof(&chain.state().view(), chain.height()).unwrap();
-    let authenticated = verifier.verify(&proof).unwrap();
     let mut advert: sorafs_manifest::ProviderAdvertV1 =
         norito::decode_from_bytes(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -140,49 +182,86 @@ fn provider_snapshot_publishes_original_current_heads_and_refuses_an_obsolete_cu
     .to_vec();
     let advert = norito::encode_canonical(&advert).unwrap();
     let budget = AllocationBudget::new(32 * 1024 * 1024);
-    let selected = chain
-        .state()
-        .with_native_provider_admission_snapshot_v1(
-            &tip,
-            fixture.provider(),
-            &budget,
-            |originals| {
-                assert_eq!(
-                    tip.commitment().execution.world_state_root,
-                    originals.world.root().unwrap()
-                );
-                assert_eq!(
-                    originals.world.schema_hash,
-                    State::native_world_schema_hash_v1().unwrap()
-                );
-                let head = AdmissionHistoryRecordV1::decode_frame(originals.provider_head).unwrap();
-                assert_eq!(head.owner.as_ref(), Some(originals.owner));
-                assert!(!head.revoked);
-                assert!(originals.provider_predecessor.is_none());
-                assert!(originals.council_predecessor.is_none());
-                let response = ProviderDiscoveryProofRefV1::new(
-                    originals.world,
-                    (originals.council_head, originals.council_predecessor),
-                    (originals.provider_head, originals.provider_predecessor),
-                    originals.owner,
-                    &advert,
-                    originals.stream_token,
-                );
-                norito::encode_canonical(&response).map_err(|e| e.to_string())
-            },
-        )
-        .unwrap();
-    assert_eq!(budget.reserved_bytes(), 0);
-    let selected = ProviderDiscoveryProofV1::decode_frame(&selected).unwrap();
-    selected
-        .verify(
-            chain.network_id(),
-            fixture.provider(),
-            State::native_world_schema_hash_v1().unwrap(),
-            &authenticated,
-            NOW + 1,
-        )
-        .unwrap();
+    for revision in 1..=3 {
+        if revision > 1 {
+            let policy = &mut fixture.policy;
+            policy.predecessor_policy_digest = Some(policy.canonical_digest().unwrap());
+            policy.revision = revision;
+            policy.paused = revision == 2;
+            let action = Action::ConfigureCouncil(norito::encode_canonical(policy).unwrap());
+            fixture.commit(|tx| enact_for_test(&action, tx), true);
+        }
+        let chain = fixture.chain();
+        let tip = chain.committed(chain.height());
+        let proof =
+            crate::sumeragi::finality::build_proof(&chain.state().view(), chain.height()).unwrap();
+        let authenticated = verifier.verify(&proof).unwrap();
+        let encode = |originals: ProviderAdmissionSnapshotOriginalsV1<'_>| {
+            assert_eq!(
+                tip.commitment().execution.world_state_root,
+                originals.world.root().unwrap()
+            );
+            assert_eq!(
+                originals.world.schema_hash,
+                State::native_world_schema_hash_v1().unwrap()
+            );
+            let head = AdmissionHistoryRecordV1::decode_frame(originals.provider_head).unwrap();
+            assert_eq!(head.owner.as_ref(), Some(originals.owner));
+            assert!(!head.revoked);
+            assert!(originals.provider_predecessor.is_none());
+            assert_eq!(originals.council_predecessor.is_none(), revision == 1);
+            let history: Vec<_> = originals
+                .council_history
+                .iter()
+                .map(|bytes| {
+                    AdmissionHistoryRecordV1::decode_frame(bytes)
+                        .unwrap()
+                        .revision
+                })
+                .collect();
+            assert_eq!(
+                history,
+                (1..revision.saturating_sub(1)).rev().collect::<Vec<_>>()
+            );
+            let response = ProviderDiscoveryProofRefV1::new(
+                originals.world,
+                (originals.council_head, originals.council_predecessor),
+                originals.council_history,
+                (originals.provider_head, originals.provider_predecessor),
+                originals.owner,
+                &advert,
+                originals.stream_token,
+            );
+            norito::encode_canonical(&response).map_err(|e| e.to_string())
+        };
+        let state = chain.state();
+        let provider = fixture.provider();
+        let selected = state
+            .with_native_provider_admission_snapshot_v1(&tip, provider, &budget, encode)
+            .unwrap();
+        let retained = state
+            .capture_native_provider_snapshot_v1(tip.height(), provider, &budget)
+            .unwrap();
+        assert_eq!(
+            retained
+                .with_admission(&tip, fixture.envelope().retention_epoch, encode)
+                .unwrap(),
+            selected,
+        );
+        drop(retained);
+        assert_eq!(budget.reserved_bytes(), 0);
+        let selected = ProviderDiscoveryProofV1::decode_frame(&selected).unwrap();
+        selected
+            .verify(
+                chain.network_id(),
+                fixture.provider(),
+                State::native_world_schema_hash_v1().unwrap(),
+                &authenticated,
+                NOW + 1,
+            )
+            .unwrap();
+    }
+    let tip = fixture.chain().committed(fixture.chain().height());
     fixture.revoke();
     let called = Cell::new(false);
     assert!(
@@ -517,7 +596,16 @@ fn snapshot_collector_rejects_omission_duplicate_and_excess_elements() {
 }
 
 fn asset_chain() -> (CertifiedTestChain, AssetDefinitionId) {
+    asset_chain_founded_with(None)
+}
+
+fn asset_chain_founded_with(
+    foundation: Option<iroha_data_model::parameter::CustomParameter>,
+) -> (CertifiedTestChain, AssetDefinitionId) {
     let mut config = TestChainConfig::new(World::new(), 1_000);
+    config
+        .genesis_parameters
+        .extend(foundation.map(iroha_data_model::parameter::Parameter::Custom));
     let domain = DomainId::try_new("snapshot", "universal").unwrap();
     let asset = AssetDefinitionId::derive_from_components(domain.clone(), "coin".parse().unwrap());
     config.genesis_instructions = vec![
@@ -2007,12 +2095,22 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
         selection_schema(&catalog.ironwood.as_ref().unwrap().selection).unwrap(),
         iroha_data_model::sumeragi_finality::ironwood_world_schema_v1()
     );
+    let paths = [
+        "B", "B+A", "B+G", "B+G+A", "B+G+K", "B+G+K+A", "S", "S+G", "S+G+K", "Ironwood",
+    ];
     assert_eq!(
-        selections.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-        ["B", "B+A", "B+G", "B+G+A", "B+G+K", "B+G+K+A", "Ironwood"]
+        selections
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>(),
+        paths
+            .into_iter()
+            .map(str::to_owned)
+            .chain(paths.map(|path| format!("{path}+R")))
+            .collect::<Vec<_>>()
     );
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 7);
+    assert_eq!(family.len(), 20);
     assert!(family.windows(2).all(|pair| pair[0] < pair[1]));
     for (_, selection) in &selections {
         selection.check_closure(&catalog.definitions).unwrap();
@@ -2138,7 +2236,7 @@ fn native_schema_family_follows_exact_catalog_paths_and_keeps_foreign_anchors_ex
 #[ignore = "native generator for portable schema literals"]
 fn print_qualified_native_world_schema_family_v1() {
     let family = State::native_world_schema_hashes_v1().unwrap();
-    assert_eq!(family.len(), 7);
+    assert_eq!(family.len(), 20);
     println!("pub fn native_world_schema_family_v1() -> Vec<Hash> {{");
     println!("    vec![");
     for schema in family {
@@ -2150,9 +2248,10 @@ fn print_qualified_native_world_schema_family_v1() {
 }
 
 #[test]
-fn authority_schema_family_verifies_original_certified_cuts_for_each_supported_prefix() {
+fn native_schema_family_verifies_original_certified_cuts_for_each_supported_prefix() {
     use crate::runtime::catalog::additions::{
-        ACCOUNT_SIGNING_KEYS, ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, SORAFS_AUTHORITY,
+        ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, ENDORSED_RUNTIME_UPGRADE_PROPOSAL,
+        GAME_PARTITIONS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::sumeragi_finality::{
         FinalityValidator, SumeragiFinalityVerifier, WorldStateSchemaPolicyV1 as _,
@@ -2181,27 +2280,79 @@ fn authority_schema_family_verifies_original_certified_cuts_for_each_supported_p
         crate::runtime::ironwood::test_activation::schedule_change(chain, time_ms, change)
     };
     let selections = native_world_schema_selections_v1().unwrap();
-    for (prefix, plain, with_authority) in [
-        (Vec::<&str>::new(), 0, 1),
+    let schema_of = |path: &str| {
+        let (_, selection) = selections
+            .iter()
+            .find(|(name, _)| name == path)
+            .unwrap_or_else(|| panic!("no native schema path {path}"));
+        selection_schema(selection).unwrap()
+    };
+    let sccp = crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap();
+    let referenda = crate::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap();
+    let both = crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap();
+    for (foundation, prefix, module, before, after) in [
         (
+            None,
+            Vec::<&str>::new(),
+            SORAFS_AUTHORITY.module,
+            "B",
+            "B+A",
+        ),
+        (
+            None,
             vec![
                 ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
                 GAME_PARTITIONS.module,
             ],
-            2,
-            3,
+            SORAFS_AUTHORITY.module,
+            "B+G",
+            "B+G+A",
         ),
         (
+            None,
             vec![
                 ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
                 GAME_PARTITIONS.module,
                 ACCOUNT_SIGNING_KEYS.module,
             ],
-            4,
-            5,
+            SORAFS_AUTHORITY.module,
+            "B+G+K",
+            "B+G+K+A",
+        ),
+        (
+            Some(sccp.clone()),
+            vec![ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module],
+            GAME_PARTITIONS.module,
+            "S",
+            "S+G",
+        ),
+        // A running network adopts citizen referenda, on either founding selection.
+        (None, vec![], CITIZEN_REFERENDA.module, "B", "B+R"),
+        (
+            None,
+            vec![SORAFS_AUTHORITY.module],
+            CITIZEN_REFERENDA.module,
+            "B+A",
+            "B+A+R",
+        ),
+        (Some(sccp), vec![], CITIZEN_REFERENDA.module, "S", "S+R"),
+        // A network founded with them adopts another addition.
+        (
+            Some(referenda),
+            vec![ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module],
+            GAME_PARTITIONS.module,
+            "B+R",
+            "B+G+R",
+        ),
+        (
+            Some(both),
+            vec![ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module],
+            GAME_PARTITIONS.module,
+            "S+R",
+            "S+G+R",
         ),
     ] {
-        let (mut chain, asset) = asset_chain();
+        let (mut chain, asset) = asset_chain_founded_with(foundation);
         let mut time_ms = 3_000;
         for module in prefix {
             let activation = schedule(&chain, module, time_ms);
@@ -2231,7 +2382,7 @@ fn authority_schema_family_verifies_original_certified_cuts_for_each_supported_p
                 )
                 .unwrap();
         }
-        let activation = schedule(&chain, SORAFS_AUTHORITY.module, time_ms);
+        let activation = schedule(&chain, module, time_ms);
         let family = State::native_world_schema_hashes_v1().unwrap();
         let budget = AllocationBudget::new(64 * 1024 * 1024);
         let mut retained = Vec::new();
@@ -2283,14 +2434,8 @@ fn authority_schema_family_verifies_original_certified_cuts_for_each_supported_p
             );
             retained.push((snapshot, block));
         }
-        assert_eq!(
-            retained[0].0.schema_hash,
-            selection_schema(&selections[plain].1).unwrap()
-        );
-        assert_eq!(
-            retained[1].0.schema_hash,
-            selection_schema(&selections[with_authority].1).unwrap()
-        );
+        assert_eq!(retained[0].0.schema_hash, schema_of(before));
+        assert_eq!(retained[1].0.schema_hash, schema_of(after));
         assert_ne!(retained[0].0.schema_hash, retained[1].0.schema_hash);
         for (snapshot, block) in &retained {
             snapshot.authenticate(block).unwrap();

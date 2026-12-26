@@ -50,6 +50,55 @@ def change_item(mir, header, before, after):
     return mir[:start.end()] + body.replace(before, after) + mir[end:]
 
 
+def test_reducer_scan_caller_is_the_registry_function(gate, monkeypatch):
+    """The whole-crate scan pins the same caller on each supported Python."""
+    import sumeragi_reducer_refinement as registry
+
+    callers = []
+
+    def observe(_mir):
+        callers.append([name for name in gate._stack().split(" < ") if name.startswith("reducer_refinement.")])
+        return ""
+
+    translators = gate._translators(registry)
+    for _, translator in translators:
+        monkeypatch.setattr(translator, "generate", observe)
+    outputs = registry.programs("")
+    assert len(outputs) == len(translators) > 0
+    assert callers == [["reducer_refinement.programs"]] * len(translators)
+
+
+def test_every_translator_runs_in_a_gate(gate):
+    """A script that generates a Lean program is registered here or has its own `--check` step in CI."""
+    import sumeragi_reducer_refinement as registry
+
+    registered = {name for name, _ in gate._translators(registry)}
+    assert "sumeragi_verified_tc_mir" in registered
+    workflow = (ROOT / ".github/workflows/formal_lean.yml").read_text(encoding="utf-8")
+    for path in sorted((ROOT / "scripts/formal").glob("sumeragi_*.py")):
+        source = path.read_text(encoding="utf-8")
+        if not (re.search(r"^OUTPUT = ", source, re.M) and re.search(r"^def generate\(", source, re.M)):
+            continue
+        if path.stem not in registered:
+            assert f"scripts/formal/{path.name} --check" in workflow, f"no gate runs {path.name}"
+
+
+def test_pool_collection_scan_uses_the_reviewed_caller(gate, monkeypatch, sumeragi_reducer_mir):
+    """Each vote-pool closure lookup must originate directly in the collection translator."""
+    import sumeragi_pool_mir as pool
+
+    original = pool._collection_closure
+    callers = []
+
+    def observe(mir, name):
+        callers.append([frame for frame in gate._stack().split(" < ") if frame.startswith("pool_mir.")])
+        return original(mir, name)
+
+    monkeypatch.setattr(pool, "_collection_closure", observe)
+    pool._collection_programs(sumeragi_reducer_mir)
+    assert callers == [["pool_mir._collection_programs"]] * 5
+
+
 def test_discovery_finds_every_translator(gate, discovered):
     """Every registered program (namespace programs such as `verifier.tc` included) reads an item."""
     import sumeragi_reducer_refinement as registry
@@ -178,7 +227,7 @@ def item_of(gate, mir, header):
 
 
 DERIVED = r"^fn api::<impl at crates/iroha_sumeragi/src/api\.rs:18:61: 18:75>::deserialize\(_1: &Archived<ApplicationControlContext>\)"
-GENERATED = r"^fn message::<impl at crates/iroha_sumeragi/src/message\.rs:568:1: 568:17>::availability_frames\("
+GENERATED = r"^fn message::<impl at crates/iroha_sumeragi/src/message\.rs:631:1: 631:17>::availability_frames\("
 
 
 def test_sourceless_panic_must_be_decided_by_a_match(gate, sumeragi_reducer_mir):
@@ -281,6 +330,52 @@ def test_namespace_translator_is_labelled_and_counted(gate):
     registry = types.ModuleType("registry")
     registry.two = module
     assert [name for name, _ in gate._translators(registry)] == ["sumeragi_two_mir", "sumeragi_two_mir.tc"]
+
+
+def test_input_ir_includes_both_custody_interfaces(gate):
+    declarations = {row for row in gate.input_ir_declarations() if row[3] == "input_ir interface"}
+    (applied,) = [row for row in declarations if "fn applied(" in row[2]]
+    (admit,) = [row for row in declarations if "fn admit(" in row[2]]
+    assert applied[1] == "ExecSched" and applied[3] == "input_ir interface"
+    assert admit[0].endswith("/driver/custody.rs") and admit[1] is None
+    pattern = gate._fn_pattern(*admit[:3])
+    header = ("fn driver::custody::admit(_1: &mut BodyLedger, _2: &iroha_sumeragi::Core, "
+              "_3: &dyn iroha_sumeragi::crypto::Crypto, _4: u64, _5: iroha_sumeragi::api::Event) "
+              "-> std::option::Option<iroha_sumeragi::api::Event> {")
+    assert pattern.fullmatch(header)
+    assert not pattern.fullmatch(header.replace("custody::admit(", "retirement::admit("))
+    assert not pattern.fullmatch(header.replace("BodyLedger", "OtherLedger"))
+
+
+def test_input_ir_records_custody_readers_with_their_source_paths(gate):
+    path = "crates/iroha_core/src/sumeragi/driver/"
+    reads = {(file, owner, re.search(r"\bfn\s+(\w+)\s*\(", decl)[1], role)
+             for file, owner, decl, role in gate.input_ir_declarations()}
+    assert (path + "exec.rs", "ExecSched", "applied", "input_ir body") in reads
+    assert (path + "custody.rs", None, "admit", "input_ir body") in reads
+    assert (path + "custody.rs", None, "refuses", "input_ir interface") in reads
+
+
+@pytest.mark.parametrize("name", ["admit", "refuses"])
+def test_custody_free_functions_require_exact_path_and_event_ownership(gate, name):
+    path = "crates/iroha_core/src/sumeragi/driver/custody.rs"
+    decl = f"fn {name}(ledger: &mut BodyLedger,"
+    pattern = gate._fn_pattern(path, None, decl)
+    header = gate._CUSTODY_HEADERS[name]
+    assert pattern.match(header + " {")
+    other = "_5: &" if name == "admit" else "_5: "
+    wrong = header.replace("_5: " if name == "admit" else "_5: &", other)
+    assert not pattern.match(wrong + " {")
+    with pytest.raises(gate.Unsupported, match="unsupported input_ir free function declaration"):
+        gate._fn_pattern(path, None, decl.replace("BodyLedger", "OtherLedger"))
+    with pytest.raises(gate.Unsupported, match="unreviewed input_ir free function"):
+        gate._fn_pattern(path.replace("custody", "other"), None, decl)
+    with pytest.raises(gate.Unsupported, match="unreviewed input_ir free function"):
+        gate._fn_pattern(path, None, decl.replace(name, "new_admission"))
+    sources = gate.Sources()
+    file, start, end = sources.span(gate.Item("iroha_core", header, ""))
+    assert file == path
+    assert sources.load(file)[0][start:end].startswith(f"fn {name}(")
 
 
 @pytest.mark.skipif(not os.environ.get("SUMERAGI_CORE_MIR"), reason="needs a retained iroha_core MIR")
@@ -446,6 +541,25 @@ def test_default_sizes_premise_follows_the_mir(gate, sumeragi_reducer_mir):
         "MulWithOverflow(const 16_u32, const 1024_u32)", "MulWithOverflow(const 8192_u32, const 1024_u32)"))
     assert "not a step default_sizes_fit proves" in premise(changed, {"block": "bb0"})
     assert "not a step default_sizes_fit proves" in premise(changed, {"block": "bb2"})
+
+
+def test_replay_footprint_premise_pins_both_counts(gate, sumeragi_reducer_mir):
+    """The checked usize addition alone does not identify the two pools."""
+    header = r"^fn machine::<impl at crates/iroha_sumeragi/src/machine/mod\.rs:[^\n>]+>::footprint\("
+    item = item_of(gate, sumeragi_reducer_mir, header)
+    premise = gate.PREMISES["replay-footprint"]
+    assert premise(item, {"block": "bb2"}) is None
+    assert premise(item, {"block": "bb3"})
+    for before, after in (
+        ("Pools::len(move _4)", "Pools::capacity(move _4)"),
+        (".70: machine::prepare_replay", ".71: machine::prepare_replay"),
+        ("Vec::<Vote>::len(move _6)", "Vec::<Vote>::capacity(move _6)"),
+        ("AddWithOverflow(copy _3, copy _5)", "AddWithOverflow(copy _3, copy _3)"),
+        ("assert(!move (_7.1: bool)", "assert(move (_7.1: bool)"),
+    ):
+        assert item.text.count(before) == 1
+        changed = gate.Item(item.crate, item.header, item.text.replace(before, after))
+        assert "live pool length plus replay vector length" in premise(changed, {"block": "bb2"})
 
 
 def test_author_table_premise_pins_its_reader(gate, sumeragi_reducer_mir):

@@ -112,6 +112,9 @@ pub mod privacy_release_evidence;
 /// Atomic private-settlement runtime helpers.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod private_settlement;
+/// Priced private settlement: swap pools, priced bundles, certificates and recovery.
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod private_swap;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub(crate) mod publication_lock;
 /// Reader/writer publication locks with original release-driven retry custody.
@@ -153,6 +156,9 @@ pub mod sns;
 /// Shared Soracloud runtime snapshot types and traits.
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod soracloud_runtime;
+/// `Debug` text in committed rejections that does not depend on the compiler.
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod stable_debug;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 pub mod state;
 /// Process-local, non-consensus operator diagnostics (Nexus economics, settlement, lanes, queue).
@@ -259,6 +265,8 @@ const NETWORK_MESSAGE_TORII_PROXY_RESPONSE_TAG: u32 = 14;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 const NETWORK_MESSAGE_SUMERAGI_TAG: u32 = 18;
 const NETWORK_MESSAGE_DA_PROPOSAL_TAG: u32 = 20;
+const NETWORK_MESSAGE_PQ_BEACON_TAG: u32 = 21;
+const PQ_BEACON_MAX_FRAME: usize = sumeragi::pq_beacon::live::MAX_PACKET_BYTES + 1024;
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 fn inbound_enum_parts(payload: &[u8]) -> Result<(u32, &[u8]), norito::core::Error> {
     let tag: [u8; core::mem::size_of::<u32>()] = payload
@@ -291,6 +299,18 @@ fn inbound_owned_enum_field(remaining: &[u8], flags: u8) -> Result<&[u8], norito
     // inspect the value after both canonical boundaries.
     let owned = inbound_enum_field(remaining, flags)?;
     inbound_enum_field(owned, flags)
+}
+// Inspect the raw Vec<u8> count before allocating a packet or routing it. The
+// inner ceremony frame remains untrusted until the live worker authenticates it.
+fn check_beacon_packet(field: &[u8], flags: u8) -> Result<(), norito::core::Error> {
+    let _layout = norito::core::DecodeFlagsGuard::enter(flags);
+    let (count, prefix) = norito::core::inspect_seq_len_slice(field)?;
+    if !(1..=sumeragi::pq_beacon::live::MAX_PACKET_BYTES).contains(&count)
+        || prefix.checked_add(count) != Some(field.len())
+    {
+        return Err(norito::core::Error::LengthMismatch);
+    }
+    Ok(())
 }
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 fn inbound_transaction_gossip_topic(
@@ -380,6 +400,9 @@ pub enum NetworkMessage {
     /// Canonical frame of one producer-authorized DA candidate, relayed only to route validators.
     #[codec(index = 20)]
     DaProposal(Arc<Vec<u8>>),
+    /// One bounded public beacon packet, outside the native consensus wire protocol.
+    #[codec(index = 21)]
+    PqBeacon(Arc<Vec<u8>>),
 }
 #[cfg_attr(test, deny(clippy::large_stack_arrays))]
 impl NetworkMessage {
@@ -408,7 +431,7 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
                 gossiper::GossipPlane::Public => T::TxGossip,
                 gossiper::GossipPlane::Restricted => T::TxGossipRestricted,
             },
-            NetworkMessage::DaProposal(_) => T::TxGossipRestricted,
+            NetworkMessage::DaProposal(_) | NetworkMessage::PqBeacon(_) => T::TxGossipRestricted,
             NetworkMessage::PeersGossiper(_) => T::PeerGossip,
             NetworkMessage::PeerTrustGossip(_) => T::TrustGossip,
             NetworkMessage::Health | NetworkMessage::TimePing(_) | NetworkMessage::TimePong(_) => {
@@ -443,7 +466,10 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
         let (tag, remaining) = inbound_enum_parts(payload)?;
         if !matches!(
             tag,
-            6..=15 | NETWORK_MESSAGE_SUMERAGI_TAG | NETWORK_MESSAGE_DA_PROPOSAL_TAG
+            6..=15
+                | NETWORK_MESSAGE_SUMERAGI_TAG
+                | NETWORK_MESSAGE_DA_PROPOSAL_TAG
+                | NETWORK_MESSAGE_PQ_BEACON_TAG
         ) {
             return Err(norito::core::Error::Message(
                 "unknown core network-message discriminant".to_owned(),
@@ -457,7 +483,9 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
         }
         let field = if matches!(
             tag,
-            6 | NETWORK_MESSAGE_SUMERAGI_TAG | NETWORK_MESSAGE_DA_PROPOSAL_TAG
+            6 | NETWORK_MESSAGE_SUMERAGI_TAG
+                | NETWORK_MESSAGE_DA_PROPOSAL_TAG
+                | NETWORK_MESSAGE_PQ_BEACON_TAG
         ) {
             inbound_owned_enum_field(remaining, flags)?
         } else {
@@ -466,6 +494,10 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
         let topic = match tag {
             6 => inbound_transaction_gossip_topic(field, flags)?,
             NETWORK_MESSAGE_DA_PROPOSAL_TAG => Topic::TxGossipRestricted,
+            NETWORK_MESSAGE_PQ_BEACON_TAG => {
+                check_beacon_packet(field, flags)?;
+                Topic::TxGossipRestricted
+            }
             7 => Topic::PeerGossip,
             8 => Topic::TrustGossip,
             10..=11 => Topic::Health,
@@ -494,6 +526,23 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
             0..=5 | 16..=17 => Err(norito::core::Error::Message(
                 "unknown core network-message discriminant".to_owned(),
             )),
+            NETWORK_MESSAGE_PQ_BEACON_TAG => {
+                if framed_len > PQ_BEACON_MAX_FRAME {
+                    return Err(norito::core::Error::ArchiveLengthExceeded {
+                        length: u64::try_from(framed_len).unwrap_or(u64::MAX),
+                        limit: PQ_BEACON_MAX_FRAME as u64,
+                    });
+                }
+                let (_, remaining) = inbound_enum_parts(payload)?;
+                check_beacon_packet(inbound_owned_enum_field(remaining, flags)?, flags)?;
+                Ok(Some(norito::DecodeLimits::new(
+                    sumeragi::pq_beacon::live::MAX_PACKET_BYTES,
+                    PQ_BEACON_MAX_FRAME,
+                    PQ_BEACON_MAX_FRAME,
+                    2 * PQ_BEACON_MAX_FRAME,
+                    8,
+                )))
+            }
             NETWORK_MESSAGE_DA_PROPOSAL_TAG => {
                 let limit = da::proposal_queue::MAX_RELAY_FRAME;
                 if framed_len > limit {
@@ -567,6 +616,9 @@ impl iroha_p2p::network::message::ClassifyTopic for NetworkMessage {
             Self::Sumeragi(frame) => frame.class().is_some(),
             Self::DaProposal(bytes) => {
                 !bytes.is_empty() && bytes.len() <= da::proposal_queue::MAX_RELAY_BYTES
+            }
+            Self::PqBeacon(bytes) => {
+                (1..=sumeragi::pq_beacon::live::MAX_PACKET_BYTES).contains(&bytes.len())
             }
             _ => true,
         }
@@ -801,8 +853,10 @@ mod tests {
             label,
         )))
     }
+    /// A random Ed25519 key pair, as `network_topic_fixture_uses_checked_ed25519_keypair` pins.
     fn checked_topic_keypair() -> KeyPair {
-        KeyPair::try_random().expect("generate checked network topic keypair")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("generate checked network topic keypair")
     }
     fn assert_network_admission(
         message: &NetworkMessage,
@@ -946,6 +1000,12 @@ mod tests {
                 SubscriberRoute::General,
             ),
             (
+                NetworkMessage::PqBeacon(Arc::new(vec![1, 2, 3])),
+                21,
+                NetworkTopic::TxGossipRestricted,
+                SubscriberRoute::General,
+            ),
+            (
                 NetworkMessage::StreamingControl(Box::new(norito::streaming::ControlFrame::Error(
                     ControlErrorFrame {
                         code: ErrorCode::ProtocolViolation,
@@ -962,6 +1022,44 @@ mod tests {
             assert_eq!(message.topic(), expected_topic);
             assert_eq!(raw_network_topic(&message), expected_topic);
             assert_eq!(message.subscriber_route(), expected_route);
+        }
+    }
+    #[test]
+    fn pq_beacon_checks_inner_size_and_wire_budget_before_decoding() {
+        use crate::sumeragi::pq_beacon::live::MAX_PACKET_BYTES;
+        for size in [0, 1, MAX_PACKET_BYTES, MAX_PACKET_BYTES + 1] {
+            let message = NetworkMessage::PqBeacon(Arc::new(vec![3; size]));
+            let encoded = ncore::to_bytes(&message).unwrap();
+            let view = ncore::from_bytes_view(&encoded).unwrap();
+            let bytes = view.as_bytes();
+            let accepted = (1..=MAX_PACKET_BYTES).contains(&size);
+            assert_eq!(message.is_outbound_allowed(), accepted);
+            assert_eq!(
+                NetworkMessage::inbound_topic(bytes, view.flags()).is_ok(),
+                accepted
+            );
+            let limits = NetworkMessage::inbound_decode_limits(bytes, encoded.len(), view.flags());
+            if !accepted {
+                assert!(limits.is_err());
+                continue;
+            }
+            let decoded = ncore::decode_from_bytes_with_limits::<NetworkMessage>(
+                &encoded,
+                limits.unwrap().unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(decoded, NetworkMessage::PqBeacon(packet) if packet.len() == size));
+            assert!(
+                NetworkMessage::inbound_decode_limits(
+                    bytes,
+                    super::PQ_BEACON_MAX_FRAME + 1,
+                    view.flags(),
+                )
+                .is_err()
+            );
+            assert!(
+                NetworkMessage::inbound_topic(&bytes[..bytes.len() - 1], view.flags()).is_err()
+            );
         }
     }
     #[test]

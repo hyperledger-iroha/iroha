@@ -3,11 +3,9 @@ import test from "node:test";
 import { ToriiBrowserClient, ToriiHttpError } from "@iroha/iroha-js/torii-browser";
 import { NetworkId } from "../dist/networkId.js";
 
-const account = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
-const qr = {
-  canonical_id: account, literal: account, network_prefix: 753,
-  error_correction: "M", modules: 192, qr_version: 5, svg: "<svg />",
-};
+import { accountQrResponse as qr } from "./fixtures/explorerAccountQr.js";
+
+const account = qr.literal;
 const asset = {
   id: `62Fk4FPcMuLvW5QjDGNF2a4jAmjM#${account}`,
   definition_id: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM", account_id: account, value: "15.25",
@@ -20,7 +18,7 @@ test("browser QR binds the returned projection to the exact account and signs th
   const client = new ToriiBrowserClient("https://torii.example/proxy", {
     networkId: NetworkId.fromBytes(Buffer.alloc(32, 0xa5)), networkPrefix: 753,
     canonicalRequestAuth: {
-      accountId: "reader@public", sign: async (request) => {
+      accountId: "reader@public", publicKey: new Uint8Array(32).fill(0x32), sign: async (request) => {
         signed = request;
         return Buffer.alloc(64, 0x31);
       },
@@ -28,7 +26,7 @@ test("browser QR binds the returned projection to the exact account and signs th
     fetchImpl: async (url, init) => {
       assert.equal(new URL(url).pathname, `/proxy${route}`);
       assert.equal(init.method, "GET");
-      assert.equal(init.signal, signal);
+      assert.equal(init.signal.aborted, false);
       assert.equal(init.credentials, "omit");
       assert.equal(init.redirect, "error");
       assert.ok(init.headers["X-Iroha-Signature"]);
@@ -37,9 +35,35 @@ test("browser QR binds the returned projection to the exact account and signs th
   });
   assert.deepEqual(await client.getExplorerAccountQr(account, { signal }), {
     canonicalId: account, literal: account, networkPrefix: 753,
-    errorCorrection: "M", modules: 192, qrVersion: 5, svg: "<svg />",
+    errorCorrection: "M", modules: 192, qrVersion: qr.qr_version, svg: qr.svg,
   });
   assert.equal(signed.path, `/proxy${route}`);
+});
+
+test("browser QR propagates cancellation during a pending fetch", { timeout: 5000 }, async () => {
+  const controller = new AbortController();
+  const started = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const client = new ToriiBrowserClient("https://torii.example", {
+    fetchImpl: (_url, { signal }) => {
+      // A custom transport can block further listeners and ignore cancellation.
+      signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+      started.resolve(signal);
+      return pending.promise;
+    },
+  });
+  const request = client.getExplorerAccountQr(account, { signal: controller.signal });
+  const fetchSignal = await started.promise;
+  const reason = new Error("cancel account QR");
+  try {
+    assert.equal(fetchSignal.aborted, false);
+    controller.abort(reason);
+    await assert.rejects(request, (error) => error === reason);
+    assert.equal(fetchSignal.aborted, true);
+    assert.equal(fetchSignal.reason, reason);
+  } finally {
+    pending.resolve(Response.json(qr));
+  }
 });
 
 test("browser QR preserves HTTP errors and rejects invalid paths and inconsistent responses", async () => {
@@ -50,7 +74,7 @@ test("browser QR preserves HTTP errors and rejects invalid paths and inconsisten
       return new Response("missing", { status: 404 });
     },
   });
-  for (const selector of ["alice@public", "..", ".", "", ` ${account}`]) {
+  for (const selector of ["alice@public", "..", ".", "", ` ${account}`, `${account.slice(0, -1)}1`]) {
     assert.throws(() => client.getExplorerAccountQr(selector), /accountId/);
   }
   assert.throws(() => client.getExplorerAccountQr(account, { format: "i105" }), /unsupported option/);
@@ -58,9 +82,9 @@ test("browser QR preserves HTTP errors and rejects invalid paths and inconsisten
   await assert.rejects(() => client.getExplorerAccountQr(account), (error) =>
     error instanceof ToriiHttpError && error.status === 404 && error.bodyText === "missing");
   for (const change of [
-    { literal: "other" }, { canonical_id: "other" }, { qr_version: 41 },
+    { literal: "other" }, { canonical_id: "other" }, { qr_version: 41 }, { qr_version: qr.qr_version + 1 },
     { network_prefix: 65536 }, { network_prefix: 754 }, { modules: 193 },
-    { error_correction: "L" }, { svg: "no" }, { other: true },
+    { error_correction: "L" }, { svg: "no" }, { svg: qr.svg.replace("</svg>", "<rect/></svg>") }, { other: true },
   ]) {
     const bad = new ToriiBrowserClient("https://torii.example", {
       networkPrefix: 753, fetchImpl: async () => Response.json({ ...qr, ...change }),

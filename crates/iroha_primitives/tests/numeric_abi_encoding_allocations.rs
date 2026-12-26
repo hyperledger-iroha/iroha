@@ -419,6 +419,41 @@ fn quantity_payload(value: &Quantity) -> Vec<u8> {
 }
 
 #[test]
+fn ordinary_bigint_decode_stores_one_digit_inline_and_refuses_larger_allocations() {
+    let digit_bytes = BigInt::one().admission_clone_layout().unwrap().size();
+    let radix = 1_i128 << (digit_bytes * 8);
+    for value in [0, 1, -1, radix / 2, -radix / 2, radix - 1, 1 - radix] {
+        let expected = BigInt::from(value);
+        let bytes = literal_body(&expected.to_twos_bytes(), None);
+        let (decoded, requests) = measured(|| BigInt::decode_from_slice(&bytes));
+        assert_eq!(requests, Requests::default());
+        assert_eq!(decoded.unwrap(), (expected, bytes.len()));
+    }
+
+    // Two digits still require one exact, fallible allocation.
+    let expected = BigInt::from(radix);
+    let bytes = literal_body(&expected.to_twos_bytes(), None);
+    let size = 2 * digit_bytes;
+    let (decoded, requests) =
+        with_refused_size(size, || measured(|| BigInt::decode_from_slice(&bytes)));
+    assert_eq!(
+        requests,
+        Requests {
+            alloc: 1,
+            ..Requests::default()
+        }
+    );
+    assert!(matches!(
+        decoded,
+        Err(norito::core::Error::AllocationFailed { bytes }) if bytes == size as u64
+    ));
+    assert_eq!(
+        BigInt::decode_from_slice(&bytes).unwrap(),
+        (expected, bytes.len())
+    );
+}
+
+#[test]
 fn one_pass_quantity_allocates_only_final_digits_and_preserves_allocator_refusal_order() {
     let mut maximum = [0xff; MAX_MANTISSA_BYTES];
     maximum[MAX_MANTISSA_BYTES - 1] = 0x7f;

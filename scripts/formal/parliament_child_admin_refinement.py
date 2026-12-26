@@ -391,12 +391,20 @@ RULES = {
             }
             scheduled
                 .sort_unstable_by_key(|(id, record)| (record.change_set.effective_height, **id));
-            change_set::successor_from_ordered_records(
+            let projection = change_set::successor_from_ordered_records(
                 change_set,
                 id,
                 state.world.runtime_selection.canonical(),
                 &scheduled,
                 &PublishedDefinitions(&state.world.runtime_definitions),
+            )?;
+            let support_window_blocks = change_set::checked_support_window(
+                change_set,
+                if projection.spartan_cutover {
+                    NonZeroU64::MIN
+                } else {
+                    committed.policy.notice.support_window_blocks
+                },
             )?;
             let now = change_set::block_ms(state);
             Ok(PreparedAction::Schedule(
@@ -408,6 +416,7 @@ RULES = {
                     approved_height: height,
                     approved_ms: now,
                     notice,
+                    support_window_blocks,
                     attestations: Vec::new(),
                 },
             ))
@@ -759,7 +768,9 @@ def rustChildAction (c : Crypto) (k : Keys) (index : List Nat) (m : Admin) (s : 
     guard (rustProvenance k m.policy cs es)
     guard (index.all (fun i => (s.records i).all (fun r => r.status != .scheduled || ownRoot m r.changeSet)))
     guard (c.projects s.selection (rustDue s index cs.effective) cs)
-    let record : Record := ⟨cs, .scheduled, s.nowMs, s.height, s.nowMs, notice, []⟩
+    let width := if cs.spartan then 1 else m.policy.window
+    guard (validWindow cs.effective width)
+    let record : Record := ⟨cs, .scheduled, s.nowMs, s.height, s.nowMs, notice, width, []⟩
     return { s with admin := some spent, records := put s.records cs.id (some record), containments := reviewed s cs }
   | .cancel id =>
     let record ← s.records id

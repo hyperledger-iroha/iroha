@@ -4932,7 +4932,9 @@ pub fn validate_pdp_challenge_proof_bytes(
         generated_at,
     )
 }
-/// Validates Norito-encoded PoR challenge/proof payloads and their pair binding.
+/// Validates Norito-encoded PoR challenge/proof metadata and pair binding.
+/// A successful conformance result covers the signed envelopes only. Live
+/// admission also requires byte-bearing CAR witnesses and a finalized pin.
 #[must_use]
 pub fn validate_por_challenge_proof_bytes(
     challenge_bytes: &[u8],

@@ -73,6 +73,12 @@ pub enum WorldStateSnapshotError {
     /// The original prepaid decoder-counter owner refused its control allocation.
     #[error("World snapshot decoder control: {0}")]
     DecodeControl(#[from] iroha_allocation::PrepaidSharedError),
+    /// The stored multisig execution terminal failed its own format checks.
+    #[error("stored multisig terminal failed to decode")]
+    MultisigTerminalDecode,
+    /// A local refusal left the terminal or its cancellation target unread.
+    #[error("World snapshot multisig terminal read: {0}")]
+    MultisigTerminalRead(#[source] norito::core::DecodeLocalRefusal),
     /// Original immutable-root metadata read refused in the canonical routing reader.
     /// No missing or malformed root is converted into this local attempt outcome.
     #[error("World snapshot root metadata read: {0}")]
@@ -115,6 +121,44 @@ impl From<&str> for WorldStateSnapshotError {
     }
 }
 
+/// Decode the exact storage frame without exposing the original record on failure.
+fn multisig_terminal_record(
+    bytes: &[u8],
+) -> Result<
+    iroha_executor_data_model::isi::multisig::MultisigProposalTerminalExecutionStateV1,
+    WorldStateSnapshotError,
+> {
+    norito::core::classify_decode_attempt(|| {
+        let execution =
+            norito::with_decode_limits_scope(norito::canonical_decode_limits(bytes.len()), || {
+                norito::decode_from_bytes(bytes)
+            })?;
+        norito::verify_exact_frame(&execution, bytes)?;
+        Ok(execution)
+    })
+    .map_err(|error| match error.into_local_refusal() {
+        Ok(owner) => WorldStateSnapshotError::MultisigTerminalRead(owner),
+        Err(_) => WorldStateSnapshotError::MultisigTerminalDecode,
+    })
+}
+
+/// Recognize a cancellation in a finalized proposal. Other instructions are valid
+/// here, but a local decoder refusal cannot establish that the target is absent.
+fn multisig_cancellation(
+    inner: &iroha_data_model::isi::InstructionBox,
+) -> Result<Option<iroha_executor_data_model::isi::multisig::MultisigCancel>, WorldStateSnapshotError>
+{
+    use iroha_executor_data_model::isi::multisig::MultisigInstructionBox;
+    match norito::core::classify_decode_attempt(|| MultisigInstructionBox::try_from(inner)) {
+        Ok(MultisigInstructionBox::Cancel(cancel)) => Ok(Some(cancel)),
+        Ok(_) => Ok(None),
+        Err(error) => match error.into_local_refusal() {
+            Ok(owner) => Err(WorldStateSnapshotError::MultisigTerminalRead(owner)),
+            Err(_) => Ok(None),
+        },
+    }
+}
+
 /// Borrowed exact provider-admission originals from one certified pre-tail World.
 /// The consumer still authenticates the complete snapshot and typed preimages.
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +169,9 @@ pub struct ProviderAdmissionSnapshotOriginalsV1<'a> {
     pub council_head: &'a Vec<u8>,
     /// Original immediate council predecessor, absent only for revision one.
     pub council_predecessor: Option<&'a Vec<u8>>,
+    /// Older council revision frames after the immediate predecessor, newest first
+    /// through the admitted envelope's claimed policy revision.
+    pub council_history: &'a [&'a Vec<u8>],
     /// Original current provider head bytes.
     pub provider_head: &'a Vec<u8>,
     /// Original immediate provider predecessor, absent only for revision one.
@@ -361,6 +408,34 @@ fn capture(
         .take()
         .ok_or("World snapshot collector is absent")?
         .finish(selection_schema(world.runtime_selection.get())?)
+}
+
+#[cfg(feature = "dev-tools")]
+impl WorldBlock<'_> {
+    /// Inspect a complete uncommitted World for offline execution differentials.
+    /// Both the native accumulator root and snapshot come from this one overlay.
+    /// The borrowed rows retain their allocation charges throughout inspection.
+    /// # Errors
+    /// Canonical projection, bounded snapshot capture or the consumer refuses.
+    pub fn with_execution_snapshot_for_testing<T>(
+        &self,
+        budget: &AllocationBudget,
+        consume: impl FnOnce(&WorldStateSnapshotV1, Hash) -> T,
+    ) -> Result<T, WorldStateSnapshotError> {
+        let accumulator = WorldStateAccumulator::capture(self)?;
+        let root = accumulator.root(self.runtime_selection.get())?;
+        let captured = capture(self, &accumulator, budget)?;
+        Ok(consume(&captured.snapshot, root))
+    }
+}
+
+#[cfg(feature = "dev-tools")]
+impl crate::state::StateBlock<'_> {
+    /// Borrow the original ordered events retained by this execution before publication.
+    /// This read-only fixture accessor cannot change the sealed worker state.
+    pub fn execution_events_for_testing(&self) -> &[iroha_data_model::events::EventBox] {
+        &self.world.external_event_buf
+    }
 }
 
 // Complete reconstruction uses only private native journal preimages. The
@@ -696,19 +771,28 @@ fn require_cut(
 
 /// Derive only the explicitly qualified native storage paths through real catalog changes.
 ///
-/// B is the baseline, G game partitions, K account signing keys, and A SoraFS authority.
+/// B is the baseline, S the signed SCCP foundation (`runtime_sccp_foundation_v1`), G game
+/// partitions, K account signing keys, and A SoraFS authority. This release compiles no
+/// authority services for the accounting that S selects, so S+A is not a path either.
 /// The endorsed-proposal addition is a required interface predecessor but adds no storage.
 /// Repair changes only the kernel, so its corresponding paths have the same schema. Neither
 /// Ironwood+A nor lifecycle+A is inferred. No subset/powerset of compiled tables is accepted.
+///
+/// R is citizen referenda. A root can select it at any of the other paths, so each of them has
+/// a successor with R. The schema folds the installed storage and not the order in which it was
+/// installed: `B+R` is also the root that `runtime_citizen_referenda_foundation_v1` founds,
+/// `S+R` the one that `runtime_sccp_citizen_referenda_foundation_v1` founds, and `B+A+R` the one
+/// that selected R before A.
 fn native_world_schema_selections_v1() -> Result<
     Vec<(
-        &'static str,
+        String,
         iroha_data_model::runtime::definition::RootSelectionV1,
     )>,
     String,
 > {
     use crate::runtime::catalog::additions::{
-        ACCOUNT_SIGNING_KEYS, ENDORSED_RUNTIME_UPGRADE_PROPOSAL, GAME_PARTITIONS, SORAFS_AUTHORITY,
+        ACCOUNT_SIGNING_KEYS, CITIZEN_REFERENDA, ENDORSED_RUNTIME_UPGRADE_PROPOSAL,
+        GAME_PARTITIONS, SORAFS_AUTHORITY,
     };
     use iroha_data_model::runtime::definition::{
         DefinitionDescriptorV1, DefinitionId, RootSelectionV1,
@@ -755,27 +839,49 @@ fn native_world_schema_selections_v1() -> Result<
         }
         Ok((applied.selection, definitions))
     };
-    catalog
-        .baseline
-        .check_closure(&published)
+    let sccp = catalog
+        .sccp_foundation()
         .map_err(|error| error.to_string())?;
-    let mut selections = vec![("B", catalog.baseline.clone())];
-    let (authority, _) = advance(&catalog.baseline, &published, SORAFS_AUTHORITY.module)?;
-    selections.push(("B+A", authority));
-    let (mut prefix, mut definitions) = advance(
-        &catalog.baseline,
-        &published,
-        ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
-    )?;
+    let mut paths = Vec::new();
     // Exact dependency order, not arbitrary combinations of table identities.
-    for (module, plain, authority_name) in [
-        (GAME_PARTITIONS.module, "B+G", "B+G+A"),
-        (ACCOUNT_SIGNING_KEYS.module, "B+G+K", "B+G+K+A"),
+    for (founding, published, plain, authority) in [
+        (
+            &catalog.baseline,
+            &published,
+            ["B", "B+G", "B+G+K"],
+            Some(["B+A", "B+G+A", "B+G+K+A"]),
+        ),
+        (
+            &sccp.selection,
+            &sccp.definitions,
+            ["S", "S+G", "S+G+K"],
+            None,
+        ),
     ] {
-        (prefix, definitions) = advance(&prefix, &definitions, module)?;
-        selections.push((plain, prefix.clone()));
-        let (authority, _) = advance(&prefix, &definitions, SORAFS_AUTHORITY.module)?;
-        selections.push((authority_name, authority));
+        founding
+            .check_closure(published)
+            .map_err(|error| error.to_string())?;
+        let mut prefix = founding.clone();
+        let mut definitions = published.clone();
+        for (step, name) in plain.into_iter().enumerate() {
+            let additions: &[&str] = match step {
+                0 => &[],
+                1 => &[
+                    ENDORSED_RUNTIME_UPGRADE_PROPOSAL.module,
+                    GAME_PARTITIONS.module,
+                ],
+                _ => &[ACCOUNT_SIGNING_KEYS.module],
+            };
+            for module in additions {
+                (prefix, definitions) = advance(&prefix, &definitions, module)?;
+            }
+            paths.push((name, prefix.clone(), definitions.clone()));
+            if let Some(names) = authority {
+                let (with_authority, definitions) =
+                    advance(&prefix, &definitions, SORAFS_AUTHORITY.module)?;
+                paths.push((names[step], with_authority, definitions));
+            }
+        }
     }
     let ironwood = catalog
         .ironwood
@@ -790,7 +896,19 @@ fn native_world_schema_selections_v1() -> Result<
             "native Ironwood schema contains unsupported definition {id}"
         ));
     }
-    selections.push(("Ironwood", ironwood.selection.clone()));
+    paths.push((
+        "Ironwood",
+        ironwood.selection.clone(),
+        catalog.definitions.clone(),
+    ));
+    let mut selections = Vec::with_capacity(2 * paths.len());
+    let mut successors = Vec::with_capacity(paths.len());
+    for (name, selection, definitions) in paths {
+        let (with_referenda, _) = advance(&selection, &definitions, CITIZEN_REFERENDA.module)?;
+        selections.push((name.to_owned(), selection));
+        successors.push((format!("{name}+R"), with_referenda));
+    }
+    selections.append(&mut successors);
     Ok(selections)
 }
 
@@ -1012,10 +1130,9 @@ impl State {
         consume: impl FnOnce(ProviderAdmissionSnapshotOriginalsV1<'_>) -> Result<T, String>,
     ) -> Result<T, WorldStateSnapshotError> {
         self.with_native_world_state_snapshot_cut_v1(tip, None, budget, |snapshot, world| {
-            consume(retained_provider::admission_rows(
-                snapshot, world, provider, budget,
-            )?)
-            .map_err(WorldStateSnapshotError::from)
+            retained_provider::with_admission_rows(snapshot, world, provider, budget, |rows| {
+                consume(rows).map_err(WorldStateSnapshotError::from)
+            })
         })
     }
 
@@ -1184,17 +1301,12 @@ impl State {
         ) -> Result<T, String>,
     ) -> Result<T, WorldStateSnapshotError> {
         use crate::smartcontracts::isi::multisig::multisig_proposal_terminal_execution_state_key;
-        use iroha_executor_data_model::isi::multisig::{
-            MultisigInstructionBox, MultisigProposalTerminalExecutionStateV1,
-            MultisigProposalTerminalStatus,
-        };
+        use iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus;
         if keys[0] == keys[1] {
             return Err("World snapshot target keys must differ".into());
         }
         self.with_native_world_state_snapshot_cut_v1(tip, None, budget, |snapshot, world| {
-            let _decode_scratch = budget
-                .try_reserve_bytes(512 * 1024)
-                .map_err(|error| error.to_string())?;
+            let _decode_scratch = budget.try_reserve_bytes(512 * 1024)?;
             let original =
                 |key: &iroha_model_base::state_path::StatePath| -> Result<&Vec<u8>, String> {
                     let bytes = world
@@ -1219,33 +1331,20 @@ impl State {
                 .map(|_| original(&keys[0]))
                 .transpose()?;
             let terminal = original(&keys[1])?;
-            let execution: MultisigProposalTerminalExecutionStateV1 =
-                norito::with_decode_limits_scope(
-                    norito::canonical_decode_limits(terminal.len()),
-                    || norito::decode_from_bytes(terminal),
-                )
-                .map_err(|e| e.to_string())?;
-            if norito::to_bytes(&execution).map_err(|e| e.to_string())? != *terminal {
-                return Err("multisig terminal is not canonical".into());
-            }
-            let target = if execution.terminal.status == MultisigProposalTerminalStatus::Finalized {
-                match execution.terminal.proposal.instructions.as_slice() {
-                    [inner] => match MultisigInstructionBox::try_from(inner) {
-                        Ok(MultisigInstructionBox::Cancel(cancel)) => {
-                            let key = multisig_proposal_terminal_execution_state_key(
-                                execution.terminal_entrypoint_hash,
-                                &cancel.account,
-                                &cancel.proposal_id,
-                            );
-                            if keys.contains(&key) {
-                                return Err("cancellation target equals wrapper record".into());
-                            }
-                            Some(original(&key)?)
-                        }
-                        _ => None,
-                    },
-                    _ => None,
+            let execution = multisig_terminal_record(terminal)?;
+            let target = if execution.terminal.status == MultisigProposalTerminalStatus::Finalized
+                && let [inner] = execution.terminal.proposal.instructions.as_slice()
+                && let Some(cancel) = multisig_cancellation(inner)?
+            {
+                let key = multisig_proposal_terminal_execution_state_key(
+                    execution.terminal_entrypoint_hash,
+                    &cancel.account,
+                    &cancel.proposal_id,
+                );
+                if keys.contains(&key) {
+                    return Err("cancellation target equals wrapper record".into());
                 }
+                Some(original(&key)?)
             } else {
                 None
             };
@@ -1400,28 +1499,17 @@ impl State {
                 require_cut(&view, tip)
             }));
         }
-        let result = {
-            // Storage controls belong to the State's original execution pool. The
-            // caller's separate budget still funds snapshot and response material.
-            // State::block would also initialize height-bound execution state.
-            let execution_budget = self.ivm_execution_budget();
-            let world = self
-                .world
-                .try_block(&execution_budget)
-                .map_err(WorldStateSnapshotError::Acquisition)?;
-            let expected = world.state_accumulator.get();
-            if expected.root(world.runtime_selection.get())? != cut.applied_root
-                || expected.entries() != cut.applied_entries
-            {
-                return Err("World snapshot acquired another complete applied World".into());
-            }
-            if let Some(authority) = read_authority {
-                require_names_read_authority(&world, authority)?;
-            }
-            let captured = capture(&world, expected, budget)?;
-            let certified = reconstruct(&captured, &cut, budget)?;
-            consume(&certified.snapshot, &world)
-        };
+        // Keep acquisition, verification and destruction of the entire World
+        // in Core. A generic response writer here would otherwise instantiate
+        // every table's block cleanup in each downstream consumer.
+        let mut consume = Some(consume);
+        let mut result = None;
+        self.visit_world_snapshot(&cut, read_authority, budget, &mut |snapshot, world| {
+            let consume = consume.take().ok_or("repeated World snapshot visit")?;
+            result = Some(consume(snapshot, world));
+            Ok(())
+        })?;
+        let result = result.ok_or("missing World snapshot visit")?;
         finish_snapshot_result(result, || {
             let view = self.try_view_once()?;
             require_cut(&view, tip)?;
@@ -1430,6 +1518,38 @@ impl State {
             }
             Ok(())
         })
+    }
+
+    fn visit_world_snapshot(
+        &self,
+        cut: &CutCapsule,
+        read_authority: Option<&AccountId>,
+        budget: &AllocationBudget,
+        visit: &mut dyn FnMut(
+            &WorldStateSnapshotV1,
+            &WorldBlock<'_>,
+        ) -> Result<(), WorldStateSnapshotError>,
+    ) -> Result<(), WorldStateSnapshotError> {
+        // Storage controls belong to the State's original execution pool. The
+        // caller's separate budget still funds snapshot and response material.
+        // State::block would also initialize height-bound execution state.
+        let execution_budget = self.ivm_execution_budget();
+        let world = self
+            .world
+            .try_block(&execution_budget)
+            .map_err(WorldStateSnapshotError::Acquisition)?;
+        let expected = world.state_accumulator.get();
+        if expected.root(world.runtime_selection.get())? != cut.applied_root
+            || expected.entries() != cut.applied_entries
+        {
+            return Err("World snapshot acquired another complete applied World".into());
+        }
+        if let Some(authority) = read_authority {
+            require_names_read_authority(&world, authority)?;
+        }
+        let captured = capture(&world, expected, budget)?;
+        let certified = reconstruct(&captured, cut, budget)?;
+        visit(&certified.snapshot, &world)
     }
 }
 
@@ -1593,45 +1713,6 @@ mod cut_observation_tests {
         ));
         require_cut(&view, &chain.committed(3)).unwrap();
     }
-}
-
-fn admission_originals<'a>(
-    snapshot: &WorldStateSnapshotV1,
-    world: &'a impl WorldReadOnly,
-    subject: Option<iroha_data_model::sorafs::capacity::ProviderId>,
-    budget: &AllocationBudget,
-) -> Result<(&'a Vec<u8>, Option<&'a Vec<u8>>), String> {
-    use crate::query::provider_admission::{AdmissionHistoryPathV1, path, read_head};
-    // The canonical reader can retain two 8 MiB decoded heads and a 2 MiB
-    // predecessor digest frame. Fund this finite scratch before it allocates;
-    // only borrowed originals escape this helper, so the reservation ends here.
-    let _scratch = budget
-        .try_reserve_bytes(18 * 1024 * 1024)
-        .map_err(|error| error.to_string())?;
-    let head = read_head(world, subject)
-        .map_err(|e| e.to_string())?
-        .ok_or("World snapshot native provider admission head is absent")?;
-    let read_original = |suffix: AdmissionHistoryPathV1| -> Result<&'a Vec<u8>, String> {
-        let key = path(subject, suffix);
-        let bytes = world
-            .smart_contract_state()
-            .get(&key)
-            .ok_or("World snapshot native provider admission original is absent")?;
-        require_target(
-            snapshot,
-            "world.smart_contract_state",
-            WorldStateElementKindV1::Table,
-            Some(hash_value(&key)?),
-            hash_value(bytes)?,
-        )?;
-        Ok(bytes)
-    };
-    let bytes = read_original(AdmissionHistoryPathV1::Head)?;
-    read_original(AdmissionHistoryPathV1::Revision(head.revision))?;
-    let previous = (head.revision > 1)
-        .then(|| read_original(AdmissionHistoryPathV1::Revision(head.revision - 1)))
-        .transpose()?;
-    Ok((bytes, previous))
 }
 
 type StreamTokenOriginals<'a> = (&'a Vec<u8>, &'a Vec<u8>);

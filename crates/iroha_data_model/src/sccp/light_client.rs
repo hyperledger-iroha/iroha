@@ -19,14 +19,23 @@ use norito::codec::{Decode, Encode};
 
 /// Maximum byte length of one light-client bootstrap frame.
 pub const SCCP_LC_BOOTSTRAP_MAX_BYTES_V1: usize = 1_048_576;
-/// Default retention of a superseded validator set (180 d).
-pub const SCCP_LC_DEFAULT_SET_RETENTION_MS_V1: u64 = 15_552_000_000;
 /// Default age after which a non-permanent checkpoint is pruned (30 d).
 pub const SCCP_LC_DEFAULT_CHECKPOINT_PRUNE_AFTER_MS_V1: u64 = 2_592_000_000;
 /// Default weak-subjectivity bound for Ethereum (14 d).
 pub const SCCP_LC_ETHEREUM_WS_BOUND_MS_V1: u64 = 1_209_600_000;
 /// Default weak-subjectivity bound for BSC (5 d; BSC unbonding is 7 d).
 pub const SCCP_LC_BSC_WS_BOUND_MS_V1: u64 = 432_000_000;
+/// Default retention of a superseded Ethereum sync committee (28 d).
+///
+/// A superseded set verifies nothing once it is `ws_bound_ms` old, so retention only has to
+/// exceed that bound. It is kept short because every claim reads the retained sets.
+pub const SCCP_LC_ETHEREUM_SET_RETENTION_MS_V1: u64 = 2 * SCCP_LC_ETHEREUM_WS_BOUND_MS_V1;
+/// Default retention of a superseded BSC validator set (10 d). BSC draws a new set in almost
+/// every epoch, about 192 a day.
+pub const SCCP_LC_BSC_SET_RETENTION_MS_V1: u64 = 2 * SCCP_LC_BSC_WS_BOUND_MS_V1;
+/// Default retention of a superseded TON validator epoch (7 d). It stays fresh until its round
+/// ends and the validators' stake is released, about a day after it began.
+pub const SCCP_LC_TON_SET_RETENTION_MS_V1: u64 = 604_800_000;
 /// Permanent-checkpoint stride for Ethereum and BSC, in source blocks.
 pub const SCCP_LC_EVM_CHECKPOINT_STRIDE_V1: u64 = 8_192;
 /// Default bound on finality updates in one advance (Ethereum `LightClientUpdate`s, BSC set
@@ -82,7 +91,7 @@ pub struct SccpLightClientParamsV1 {
     /// Weak-subjectivity bound: a signing set superseded longer ago is stale. TON uses 0, the
     /// bound being derived from key-block data (`utime_until + stake_held_for − margin`).
     pub ws_bound_ms: u64,
-    /// Retention of a superseded validator set.
+    /// Retention of a superseded validator set, at least `ws_bound_ms`.
     pub set_retention_ms: u64,
     /// Permanent-checkpoint stride in source blocks; TON uses 0 and keeps none.
     pub checkpoint_stride: u64,
@@ -105,8 +114,8 @@ pub struct SccpLightClientParamsV1 {
 /// Invalid [`SccpLightClientParamsV1`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SccpLightClientParamsError {
-    /// The network is `sora-taira`, not an external source chain.
-    #[error("light-client network must be an external profile")]
+    /// The network does not name an external source chain.
+    #[error("light-client network must name an external source chain")]
     NotExternal,
     /// A `u64` field exceeds `2^53 − 1`.
     #[error("light-client parameter `{field}` exceeds the exact JSON integer maximum")]
@@ -126,38 +135,50 @@ pub enum SccpLightClientParamsError {
         /// Offending field.
         field: &'static str,
     },
+    /// Superseded sets would be pruned while they can still verify a proof.
+    #[error("light-client set_retention_ms must be at least ws_bound_ms")]
+    SetRetentionBelowFreshness,
 }
 
 impl SccpLightClientParamsV1 {
-    /// Return the default parameters for an external source chain, or `None` for `sora-taira`.
+    /// Return the default parameters for an external source chain, or `None` for a profile that
+    /// names no chain of its own ([`SccpNetworkV1::is_source_chain`]).
     #[must_use]
     pub const fn defaults_for(network: SccpNetworkV1) -> Option<Self> {
-        let (ws_bound_ms, checkpoint_stride, max_segment_headers, max_ancestry_headers) =
-            match network {
-                SccpNetworkV1::SoraTaira => return None,
-                SccpNetworkV1::EthereumMainnet => (
-                    SCCP_LC_ETHEREUM_WS_BOUND_MS_V1,
-                    SCCP_LC_EVM_CHECKPOINT_STRIDE_V1,
-                    SCCP_LC_EVM_MAX_SEGMENT_HEADERS_V1,
-                    SCCP_LC_EVM_MAX_ANCESTRY_HEADERS_V1,
-                ),
-                SccpNetworkV1::BscMainnet => (
-                    SCCP_LC_BSC_WS_BOUND_MS_V1,
-                    SCCP_LC_EVM_CHECKPOINT_STRIDE_V1,
-                    SCCP_LC_EVM_MAX_SEGMENT_HEADERS_V1,
-                    SCCP_LC_EVM_MAX_ANCESTRY_HEADERS_V1,
-                ),
-                SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => (
-                    0,
-                    0,
-                    SCCP_LC_TON_MAX_SEGMENT_HEADERS_V1,
-                    SCCP_LC_TON_MAX_ANCESTRY_HEADERS_V1,
-                ),
-            };
+        let (
+            ws_bound_ms,
+            set_retention_ms,
+            checkpoint_stride,
+            max_segment_headers,
+            max_ancestry_headers,
+        ) = match network {
+            SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => return None,
+            SccpNetworkV1::EthereumMainnet => (
+                SCCP_LC_ETHEREUM_WS_BOUND_MS_V1,
+                SCCP_LC_ETHEREUM_SET_RETENTION_MS_V1,
+                SCCP_LC_EVM_CHECKPOINT_STRIDE_V1,
+                SCCP_LC_EVM_MAX_SEGMENT_HEADERS_V1,
+                SCCP_LC_EVM_MAX_ANCESTRY_HEADERS_V1,
+            ),
+            SccpNetworkV1::BscMainnet => (
+                SCCP_LC_BSC_WS_BOUND_MS_V1,
+                SCCP_LC_BSC_SET_RETENTION_MS_V1,
+                SCCP_LC_EVM_CHECKPOINT_STRIDE_V1,
+                SCCP_LC_EVM_MAX_SEGMENT_HEADERS_V1,
+                SCCP_LC_EVM_MAX_ANCESTRY_HEADERS_V1,
+            ),
+            SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => (
+                0,
+                SCCP_LC_TON_SET_RETENTION_MS_V1,
+                0,
+                SCCP_LC_TON_MAX_SEGMENT_HEADERS_V1,
+                SCCP_LC_TON_MAX_ANCESTRY_HEADERS_V1,
+            ),
+        };
         Some(Self {
             network,
             ws_bound_ms,
-            set_retention_ms: SCCP_LC_DEFAULT_SET_RETENTION_MS_V1,
+            set_retention_ms,
             checkpoint_stride,
             checkpoint_prune_after_ms: SCCP_LC_DEFAULT_CHECKPOINT_PRUNE_AFTER_MS_V1,
             max_updates_per_advance: SCCP_LC_DEFAULT_MAX_UPDATES_PER_ADVANCE_V1,
@@ -171,15 +192,16 @@ impl SccpLightClientParamsV1 {
 
     /// Check the parameters independently of world state.
     ///
-    /// The network is external, every `u64` is at most `2^53 − 1`, and every bound is nonzero,
-    /// except that TON's `ws_bound_ms` and `checkpoint_stride` are exactly zero (derived bound,
-    /// no permanent checkpoints).
+    /// The network names an external source chain, every `u64` is at most `2^53 − 1`, and every
+    /// bound is nonzero, except that TON's `ws_bound_ms` and `checkpoint_stride` are exactly zero
+    /// (derived bound, no permanent checkpoints). `set_retention_ms` covers `ws_bound_ms`, so
+    /// that no set is pruned while it can still verify a proof.
     ///
     /// # Errors
     ///
     /// Returns the first violated rule.
     pub fn validate(&self) -> Result<(), SccpLightClientParamsError> {
-        if !self.network.is_external() {
+        if !self.network.is_source_chain() {
             return Err(SccpLightClientParamsError::NotExternal);
         }
         if let Some(field) = self.first_json_u64_field(SCCP_JSON_SAFE_U64_MAX_V1) {
@@ -214,6 +236,9 @@ impl SccpLightClientParamsV1 {
             if value == 0 {
                 return Err(SccpLightClientParamsError::ZeroBound { field });
             }
+        }
+        if self.set_retention_ms < self.ws_bound_ms {
+            return Err(SccpLightClientParamsError::SetRetentionBelowFreshness);
         }
         Ok(())
     }
@@ -787,12 +812,7 @@ mod tests {
 
     const JSON_MAX: u64 = (1_u64 << 53) - 1;
     const DAY_MS: u64 = 86_400_000;
-    const EXTERNAL: [SccpNetworkV1; 4] = [
-        SccpNetworkV1::EthereumMainnet,
-        SccpNetworkV1::BscMainnet,
-        SccpNetworkV1::TonMainnet,
-        SccpNetworkV1::TonTestnet,
-    ];
+    use crate::sccp::registry::SCCP_SOURCE_CHAINS_V1;
 
     fn params(network: SccpNetworkV1) -> SccpLightClientParamsV1 {
         SccpLightClientParamsV1::defaults_for(network).expect("external network")
@@ -826,10 +846,15 @@ mod tests {
             assert_eq!(defaults.ws_bound_ms, 0);
             assert_eq!(defaults.checkpoint_stride, 0);
         }
-        for network in EXTERNAL {
+        for network in SCCP_SOURCE_CHAINS_V1 {
             let defaults = params(network);
             assert_eq!(defaults.network, network);
-            assert_eq!(defaults.set_retention_ms, 180 * DAY_MS);
+            let retention = match network {
+                SccpNetworkV1::EthereumMainnet => 28,
+                SccpNetworkV1::BscMainnet => 10,
+                _ => 7,
+            };
+            assert_eq!(defaults.set_retention_ms, retention * DAY_MS);
             assert_eq!(defaults.checkpoint_prune_after_ms, 30 * DAY_MS);
             assert_eq!(defaults.max_backfill_headers, 256);
             assert!(defaults.max_advance_bytes >= 262_144);
@@ -838,13 +863,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_taira_and_zero_bounds() {
+    fn validate_rejects_routes_without_a_chain_and_zero_bounds() {
         let mut taira = params(SccpNetworkV1::EthereumMainnet);
-        taira.network = SccpNetworkV1::SoraTaira;
-        assert_eq!(
-            taira.validate(),
-            Err(SccpLightClientParamsError::NotExternal)
-        );
+        for routeless in [SccpNetworkV1::SoraTaira, SccpNetworkV1::TonTestnetKusd] {
+            assert_eq!(SccpLightClientParamsV1::defaults_for(routeless), None);
+            taira.network = routeless;
+            assert_eq!(
+                taira.validate(),
+                Err(SccpLightClientParamsError::NotExternal)
+            );
+        }
         let setters: [(&str, ZeroSetter); 10] = [
             ("ws_bound_ms", |p| p.ws_bound_ms = 0),
             ("checkpoint_stride", |p| p.checkpoint_stride = 0),
@@ -859,7 +887,7 @@ mod tests {
             ("max_advance_bytes", |p| p.max_advance_bytes = 0),
             ("max_proof_bytes", |p| p.max_proof_bytes = 0),
         ];
-        for network in EXTERNAL {
+        for network in SCCP_SOURCE_CHAINS_V1 {
             for (field, set) in setters {
                 let mut candidate = params(network);
                 set(&mut candidate);
@@ -898,6 +926,21 @@ mod tests {
     }
 
     #[test]
+    fn sets_are_retained_for_as_long_as_they_can_verify() {
+        for network in [SccpNetworkV1::EthereumMainnet, SccpNetworkV1::BscMainnet] {
+            let mut exact = params(network);
+            exact.set_retention_ms = exact.ws_bound_ms;
+            assert_eq!(exact.validate(), Ok(()), "{network:?}");
+            exact.set_retention_ms -= 1;
+            assert_eq!(
+                exact.validate(),
+                Err(SccpLightClientParamsError::SetRetentionBelowFreshness),
+                "{network:?}"
+            );
+        }
+    }
+
+    #[test]
     fn json_safe_bound_is_exact() {
         let setters: [(&str, ValueSetter); 4] = [
             ("ws_bound_ms", |p, v| p.ws_bound_ms = v),
@@ -909,6 +952,7 @@ mod tests {
         ];
         for (field, set) in setters {
             let mut at = params(SccpNetworkV1::EthereumMainnet);
+            at.set_retention_ms = JSON_MAX;
             set(&mut at, JSON_MAX);
             assert_eq!(at.validate(), Ok(()), "{field}");
             assert_eq!(at.first_json_u64_violation(JSON_MAX), None, "{field}");
@@ -949,7 +993,7 @@ mod tests {
 
     #[test]
     fn binary_and_json_roundtrip() {
-        for network in EXTERNAL {
+        for network in SCCP_SOURCE_CHAINS_V1 {
             roundtrip(&params(network));
             roundtrip(&SccpLcBootstrapV1 {
                 network,
@@ -1028,7 +1072,7 @@ mod tests {
                 proposal_id: [0x52; 32],
             }),
         ];
-        for network in EXTERNAL {
+        for network in SCCP_SOURCE_CHAINS_V1 {
             let mut client = SccpLightClientV1 {
                 params: params(network),
                 head: head(),

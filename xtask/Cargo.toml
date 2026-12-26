@@ -39,7 +39,7 @@ required-features = ["dev-tools"]
 
 [features]
 default = []
-dev-tools = ["iroha_torii/test-fixtures"]
+dev-tools = ["iroha_torii/test-fixtures", "soranet_pq/test-vectors"]
 dev-vote-fixture = ["dep:iroha_pasta", "dep:iroha_plonk", "dep:ff"]
 
 [dependencies]
@@ -55,7 +55,6 @@ iroha_torii = { workspace = true, features = [
     "node-api",
     "ws_integration_tests",
     "telemetry",
-    "profiling",
     "schema",
     "zk-verify-batch",
 ], default-features = false }
@@ -107,6 +106,11 @@ toml = { workspace = true }
 eyre = { workspace = true }
 soranet-relay = { path = "../tools/soranet-relay", default-features = false }
 soranet_pq = { path = "../crates/soranet_pq" }
+
+[target.'cfg(unix)'.dependencies]
+# Include the pprof route in the Unix OpenAPI projection. Its signal-based
+# sampler cannot be linked into Windows workspace tests through feature unification.
+iroha_torii = { workspace = true, default-features = false, features = ["profiling"] }
 
 [dev-dependencies]
 assert_cmd = "2.1.1"

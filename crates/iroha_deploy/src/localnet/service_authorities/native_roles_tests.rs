@@ -375,13 +375,37 @@ fn original_disabled_profile_refuses_valid_native_runtime_activation() {
         toml::Value::String(hex::encode(manifest.providers[0].provider_id.as_bytes())),
     );
     let mut bindings = toml::Table::new();
-    for (role, entry) in [
-        ("proof_outcome", &selected.proof_outcome.account),
-        ("repair", &selected.repair.account),
-        ("reserve", &selected.reserve.account),
-        ("orderbook", &selected.orderbook.account),
+    let provider = manifest.providers[0].provider_id;
+    let provider_key =
+        |role| provider_role_public_key(&prepared, &manifest, provider, role).unwrap();
+    for (role, entry, key) in [
+        (
+            "proof_outcome",
+            &selected.proof_outcome.account,
+            provider_key(StreamTokenAuthorityRole::ProofOutcome),
+        ),
+        (
+            "repair",
+            &selected.repair.account,
+            provider_key(StreamTokenAuthorityRole::Repair),
+        ),
+        (
+            "reserve",
+            &selected.reserve.account,
+            network_role_public_key(
+                &prepared,
+                &manifest,
+                NetworkServiceAuthorityRole::ReserveOperations,
+            )
+            .unwrap(),
+        ),
+        (
+            "orderbook",
+            &selected.orderbook.account,
+            provider_key(StreamTokenAuthorityRole::OrderbookMatcher),
+        ),
     ] {
-        let key = entry.try_signatory().unwrap();
+        // The role account carries no key: it is read from the role's credential file.
         let mut binding = toml::Table::new();
         binding.insert(
             "handle".into(),

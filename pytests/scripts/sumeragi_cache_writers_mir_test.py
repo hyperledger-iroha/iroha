@@ -36,7 +36,7 @@ def replace_in_item(mir, header, old, new):
 ON_QC = "::on_qc(_1: &mut Core, _2: Qc, _3: PqcVia)"
 ENTER = "::enter_height(_1: &mut Core, _2: u64, _3: bool)"
 VERIFIER = "::verifier(_1: &Core, _2: &HeightConfig)"
-CONFIG = "mod.rs:458:1: 458:10>::config(_1: &Core, _2: u64)"
+CONFIG = "::config(_1: &Core, _2: u64)"
 VERIFY_QC = "::verify_qc_cached(_1: &mut Core, _2: &Qc)"
 ON_QC_CALL = "_25 = Core::verify_qc_cached(copy _1, copy _26) -> [return: bb15, unwind: bb89];"
 

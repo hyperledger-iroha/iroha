@@ -581,29 +581,37 @@ fn native_validation_rejects_stale_geometry_da_proof_policy() {
 #[test]
 fn native_validation_rejects_da_cursor_regression() {
     let mut fixture = NativeValidationFixture::new();
-    let record = |sequence, byte| {
-        DaCommitmentRecord::new(
+    // A block carries a DA commitment only with its producer-authorized pin intent.
+    fixture.install_da_policy();
+    let paired = |fixture: &NativeValidationFixture, sequence, byte| {
+        let intent = fixture.pin_intent(
             LaneId::SINGLE,
-            2,
+            1,
             sequence,
-            BlobDigest::new([byte; 32]),
-            ManifestDigest::new([byte; 32]),
-            DaProofScheme::SorafsPorBlake3,
-            BlobDigest::new([byte; 32]),
-            None,
-            RetentionClass::default(),
             StorageTicketId::new([byte; 32]),
-            checked_da_ack_signature(byte),
+            ManifestDigest::new([byte; 32]),
+        );
+        let record = crate::da::test_pin_commitment(
+            &intent.authorization,
+            intent.storage_ticket,
+            intent.manifest_hash,
+        );
+        (
+            Some(DaCommitmentBundle::new(vec![record])),
+            Some(DaPinIntentBundle::new(vec![intent])),
         )
     };
     let mut predecessor =
         fixture.proposal(vec![fixture.transaction(2_001, None)], fixture.cadence());
-    predecessor.set_da_commitments(Some(DaCommitmentBundle::new(vec![record(3, 0xAB)])));
+    let (records, pins) = paired(&fixture, 3, 0xAB);
+    predecessor.set_da_commitments(records);
+    predecessor.set_da_pin_intents(pins);
     fixture.chain.commit_proposal(
         predecessor,
         crate::sumeragi::test_chain::Signers::Quorum,
         iroha_sumeragi::types::ControlWitness::default(),
     );
+    let committed = fixture.chain.height();
     {
         let cursors = fixture
             .chain
@@ -611,10 +619,12 @@ fn native_validation_rejects_da_cursor_regression() {
             .da_shard_cursor_index()
             .expect("original DA hydration");
         let cursor = cursors.get(0, LaneId::SINGLE).unwrap();
-        assert_eq!((cursor.epoch, cursor.sequence), (2, 3));
+        assert_eq!((cursor.epoch, cursor.sequence), (1, 3));
     }
     let mut proposal = fixture.proposal(vec![fixture.transaction(2_010, None)], fixture.cadence());
-    proposal.set_da_commitments(Some(DaCommitmentBundle::new(vec![record(2, 0xBC)])));
+    let (records, pins) = paired(&fixture, 2, 0xBC);
+    proposal.set_da_commitments(records);
+    proposal.set_da_pin_intents(pins);
     let generation = fixture.chain.state().state_view_generation();
     let receipts = fixture
         .chain
@@ -631,7 +641,7 @@ fn native_validation_rejects_da_cursor_regression() {
             BlockValidationError::DaReceiptCursor(
                 crate::da::receipts::DaReceiptCursorError::Regression {
                     lane: LaneId::SINGLE,
-                    epoch: 2,
+                    epoch: 1,
                     observed: 2,
                     recorded: 3,
                 }
@@ -647,7 +657,7 @@ fn native_validation_rejects_da_cursor_regression() {
     let cursor = cursors.get(0, LaneId::SINGLE).unwrap();
     assert_eq!(
         (cursor.epoch, cursor.sequence, cursor.last_block_height),
-        (2, 3, 3)
+        (1, 3, committed)
     );
     assert_eq!(
         fixture
@@ -659,7 +669,10 @@ fn native_validation_rejects_da_cursor_regression() {
         receipts
     );
     assert_eq!(fixture.chain.state().state_view_generation(), generation);
-    assert_eq!(fixture.chain.state().view().height(), 3);
+    assert_eq!(
+        fixture.chain.state().view().height(),
+        usize::try_from(committed).unwrap()
+    );
 }
 
 #[test]
@@ -765,6 +778,26 @@ fn native_da_proposal_queue_authors_verified_pairs_with_ordinary_work_and_retrie
         .enqueue_da_proposal_candidate(&record, &intent)
         .unwrap();
     assert!(crate::da::proposal_queue::pending_after_sweep(&state).is_empty());
+    // Another record for the settled slot is a completed refusal: no later State reopens the
+    // slot, so a submitter releases it instead of retrying (second review of B3, queue
+    // classification). The exact committed retry above still succeeds.
+    let other = fixture.pin_intent(
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0x74; 32]),
+        ManifestDigest::new([0x75; 32]),
+    );
+    let other_record = crate::da::test_pin_commitment(
+        &other.authorization,
+        other.storage_ticket,
+        other.manifest_hash,
+    );
+    let error = state
+        .enqueue_da_proposal_candidate(&other_record, &other)
+        .unwrap_err();
+    assert!(crate::da::is_refused_da_candidate(&error), "{error}");
+    assert!(crate::da::proposal_queue::pending_after_sweep(&state).is_empty());
     let next = fixture.proposal(vec![fixture.transaction(2_020, None)], fixture.cadence());
     assert!(next.da_commitments().is_none() && next.da_pin_intents().is_none());
 }
@@ -815,11 +848,10 @@ fn native_da_relay_rejects_stale_cursors_and_reclaims_retired_epochs() {
             &crate::da::proposal_queue::relay_bytes_for_test(record, intent),
         )
     };
+    // A sequence behind the committed cursor is settled: a completed refusal.
     let (stale, pin) = offer(&fixture, 1, 2);
-    assert_eq!(
-        relay(&stale, &pin).unwrap_err().kind(),
-        ErrorKind::AlreadyExists
-    );
+    let error = relay(&stale, &pin).unwrap_err();
+    assert!(crate::da::is_refused_da_candidate(&error), "{error}");
     let (six, six_pin) = offer(&fixture, 1, 6);
     assert_eq!(
         relay(&six, &six_pin).unwrap_err().kind(),
@@ -877,14 +909,241 @@ fn native_da_relay_rejects_stale_cursors_and_reclaims_retired_epochs() {
     );
     rotate(&mut fixture, 2_035, 3, Some(2));
     assert!(crate::da::proposal_queue::pending_after_sweep(&state).is_empty());
-    assert_eq!(
-        relay(&five, &five_pin).unwrap_err().kind(),
-        ErrorKind::AlreadyExists
-    );
+    // Even a change of producers must advance the epoch. The oldest possible
+    // grace epoch after this transition is 2. Epoch 1 cannot come back.
+    let error = relay(&five, &five_pin).unwrap_err();
+    assert!(crate::da::is_refused_da_candidate(&error), "{error}");
+    // An offer for the next epoch can become admissible.
+    let (future, future_pin) = offer(&fixture, 4, 1);
+    let error = relay(&future, &future_pin).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert!(!crate::da::is_refused_da_candidate(&error), "{error}");
     let (new, pin) = offer(&fixture, 3, 1);
+    let oversized = crate::da::signed_test_pin_intent(
+        pin.authorization.clone(),
+        &fixture.user,
+        pin.storage_ticket,
+        pin.manifest_hash,
+        Some("a".repeat(crate::da::proposal_queue::MAX_RELAY_BYTES)),
+    );
+    oversized
+        .pin_scope_authorization
+        .verify_canonical_signatures(&new.pin_scope_digest())
+        .unwrap();
+    let too_large = state
+        .enqueue_da_proposal_candidate(&new, &oversized)
+        .unwrap_err();
+    assert!(
+        crate::da::is_refused_da_candidate(&too_large),
+        "{too_large}"
+    );
+    assert_eq!(
+        too_large.to_string(),
+        "DA candidate alone exceeds the proposal queue's byte limit",
+        "the journal check must run before alias validation"
+    );
     relay(&new, &pin).unwrap();
     assert_eq!(
         crate::da::proposal_queue::pending_after_sweep(&state),
         vec![new]
     );
+}
+
+/// A pin witness the node cannot verify defers the proposal, unless a DA check refuses it, and
+/// a witness that cannot authorize the owner is refused before any signature work. With every
+/// verifier present, block validation hands each witness to verification once. The probe
+/// stands in for a node lacking the verifier.
+#[test]
+fn native_validation_defers_an_unverifiable_pin_witness_unless_a_da_check_refuses() {
+    use crate::da::witness_probe::Watch;
+    let missing = iroha_crypto::UnsupportedImplementation {
+        algorithm: iroha_crypto::Algorithm::Ed25519,
+        operation: iroha_crypto::CryptoOperation::VerifySignature,
+    };
+    let mut fixture = NativeValidationFixture::new();
+    fixture.install_da_policy();
+    let intent = fixture.pin_intent(
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0x81; 32]),
+        ManifestDigest::new([0x82; 32]),
+    );
+    let record = crate::da::test_pin_commitment(
+        &intent.authorization,
+        intent.storage_ticket,
+        intent.manifest_hash,
+    );
+    let mut proposal = fixture.proposal(vec![fixture.transaction(2_030, None)], fixture.cadence());
+    proposal.set_da_commitments(Some(DaCommitmentBundle::new(vec![record])));
+    proposal.set_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent.clone()])));
+    {
+        let watch = Watch::new(None);
+        let result = fixture.validate(proposal.clone()).unpack(|_| {});
+        assert!(result.is_ok(), "{:?}", result.err().map(|(_, error)| error));
+        assert_eq!(
+            watch.verified(),
+            2,
+            "one producer witness and one pin-scope witness, each verified once"
+        );
+    }
+    let watch = Watch::new(Some(missing));
+    let (_, error) = fixture
+        .validate(proposal.clone())
+        .unpack(|_| {})
+        .err()
+        .unwrap();
+    let BlockValidationError::ExecutionDeferred(original) = *error else {
+        panic!("a witness this node cannot verify is no verdict on the block: {error:?}");
+    };
+    assert_eq!(
+        original.reason(),
+        ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(missing)
+    );
+    let mut unpaired = proposal.clone();
+    unpaired.set_da_commitments(None);
+    let (_, error) = fixture.validate(unpaired).unpack(|_| {}).err().unwrap();
+    assert!(
+        matches!(
+            *error,
+            BlockValidationError::DaPinIntentBundle(
+                DaPinIntentValidationError::CommitmentScopeMismatch
+            )
+        ),
+        "{error:?}"
+    );
+    // A witness by another key, with an invalid signature, cannot authorize the owner.
+    let other =
+        iroha_crypto::KeyPair::try_from_seed(vec![0x83; 32], iroha_crypto::Algorithm::Ed25519)
+            .unwrap();
+    let mut unauthorized = intent;
+    unauthorized.authorization.signatures[0].signer = other.public_key().clone();
+    unauthorized.authorization.signatures[0].signature =
+        iroha_crypto::Signature::try_new(other.private_key(), b"another message").unwrap();
+    let mut refused = proposal;
+    refused.set_da_pin_intents(Some(DaPinIntentBundle::new(vec![unauthorized])));
+    let before = watch.verified();
+    let (_, error) = fixture.validate(refused).unpack(|_| {}).err().unwrap();
+    assert!(
+        matches!(
+            *error,
+            BlockValidationError::DaPinIntentBundle(
+                DaPinIntentValidationError::UnauthorizedOwner { .. }
+            )
+        ),
+        "{error:?}"
+    );
+    assert_eq!(watch.verified(), before);
+}
+
+/// A pin witness this node cannot verify does not hide a later static refusal: a proposal whose
+/// DA proof-policy bundle is self-consistent but not the active one is refused with
+/// `ProofPolicyHashMismatch` by a node with every verifier and by one without the pin's
+/// verifier alike (`specs/account_id_commitment.md` section 9.4). The probe stands in for the
+/// node without the verifier.
+#[test]
+fn native_validation_reports_an_inactive_proof_policy_even_beside_an_unverifiable_pin() {
+    use crate::da::witness_probe::Watch;
+    let mut fixture = NativeValidationFixture::new();
+    fixture.install_da_policy();
+    let parent_height = fixture.chain.state().view().height();
+    let intent = fixture.pin_intent(
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0x91; 32]),
+        ManifestDigest::new([0x92; 32]),
+    );
+    let record = crate::da::test_pin_commitment(
+        &intent.authorization,
+        intent.storage_ticket,
+        intent.manifest_hash,
+    );
+    let inactive_catalog = LaneCatalog::new(
+        nonzero!(2_u32),
+        vec![
+            LaneConfig::default(),
+            LaneConfig {
+                id: LaneId::new(1),
+                alias: "inactive-proof-policy".to_owned(),
+                ..LaneConfig::default()
+            },
+        ],
+    )
+    .unwrap();
+    let inactive = crate::da::proof_policy_bundle(
+        &iroha_config::parameters::actual::LaneConfig::from_catalog(&inactive_catalog),
+    );
+    let expected =
+        crate::da::active_proof_policy_bundle_hash(&fixture.chain.state().nexus_snapshot());
+    let actual = Some(HashOf::new(&inactive));
+    assert_ne!(actual, Some(expected));
+    let mut proposal = fixture.proposal(vec![fixture.transaction(2_040, None)], fixture.cadence());
+    proposal.set_da_commitments(Some(DaCommitmentBundle::new(vec![record])));
+    proposal.set_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent])));
+    proposal.set_da_proof_policies(Some(inactive));
+    for missing in [
+        None,
+        Some(iroha_crypto::UnsupportedImplementation {
+            algorithm: iroha_crypto::Algorithm::Ed25519,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        }),
+    ] {
+        let _watch = Watch::new(missing);
+        let (_, error) = fixture
+            .validate(proposal.clone())
+            .unpack(|_| {})
+            .err()
+            .unwrap();
+        assert!(
+            matches!(*error, BlockValidationError::ProofPolicyHashMismatch { expected: e, actual: a }
+                if e == expected && a == actual),
+            "{missing:?}: {error:?}"
+        );
+    }
+    assert_eq!(fixture.chain.state().view().height(), parent_height);
+}
+
+/// Section 9.4's order holds in block validation: a pin signed for another network by an owner
+/// this chain does not know is refused for its network, not for its owner.
+#[test]
+fn native_validation_refuses_a_foreign_network_pin_for_its_network_before_its_owner() {
+    let mut fixture = NativeValidationFixture::new();
+    fixture.install_da_policy();
+    let parent_height = fixture.chain.state().view().height();
+    let stranger =
+        iroha_crypto::KeyPair::try_from_seed(vec![0x93; 32], iroha_crypto::Algorithm::Ed25519)
+            .unwrap();
+    let foreign = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x94; 32])),
+    );
+    assert_ne!(foreign, fixture.chain.network_id());
+    let intent = crate::da::signed_test_pin_intent(
+        crate::da::signed_test_ingest_authorization(foreign, &stranger, LaneId::SINGLE, 1, 1, 1),
+        &stranger,
+        StorageTicketId::new([0x95; 32]),
+        ManifestDigest::new([0x96; 32]),
+        None,
+    );
+    let record = crate::da::test_pin_commitment(
+        &intent.authorization,
+        intent.storage_ticket,
+        intent.manifest_hash,
+    );
+    let mut proposal = fixture.proposal(vec![fixture.transaction(2_050, None)], fixture.cadence());
+    proposal.set_da_commitments(Some(DaCommitmentBundle::new(vec![record])));
+    proposal.set_da_pin_intents(Some(DaPinIntentBundle::new(vec![intent])));
+    let (_, error) = fixture.validate(proposal).unpack(|_| {}).err().unwrap();
+    assert!(
+        matches!(
+            *error,
+            BlockValidationError::DaPinIntentBundle(DaPinIntentValidationError::WrongNetwork {
+                expected,
+                actual,
+                ..
+            }) if expected == fixture.chain.network_id() && actual == foreign
+        ),
+        "{error:?}"
+    );
+    assert_eq!(fixture.chain.state().view().height(), parent_height);
 }

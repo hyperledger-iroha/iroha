@@ -38,6 +38,19 @@ SWIFT_PIPELINE_METADATA_FEED?=dashboards/data/mobile_pipeline_metadata.sample.js
 build:
 	@bash scripts/build_canonical_binaries.sh
 
+.PHONY: deploy-taira
+deploy-taira:
+	@case "$${TAIRA_PRESERVE_LEDGER-}" in \
+		'') set -- ;; \
+		1) set -- --preserve-ledger ;; \
+		*) echo "Use TAIRA_PRESERVE_LEDGER=1 for a same-ledger update" >&2; exit 1 ;; \
+	esac; \
+	for py in python3 python3.12 python3.11 python3.13 python3.14; do \
+		if "$$py" -c 'import sys; sys.exit(sys.version_info < (3,11))' 2>/dev/null; then \
+			exec "$$py" -B -E -s scripts/deploy_taira.py "$$@"; \
+		fi; \
+	done; echo "Taira deployment needs Python 3.11 or newer" >&2; exit 1
+
 # Check that this machine has what the build and the contributor checks need.
 doctor:
 	@python3 scripts/dev_doctor.py

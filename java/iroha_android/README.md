@@ -20,35 +20,30 @@ and RWA-aware metadata setters/removers.
 
 ## Gradle quickstart
 
-Point Gradle at the repository that hosts the SDK (the default
-`ci/publish_android_sdk.sh` output lives under `artifacts/android/maven`) and
-depend on the surface you need:
+Java and Kotlin applications consume the same Kotlin SDK publications.
+For a local [Maven staging generation](../../specs/sdk/android/maven_staging_plan.md),
+point Gradle at its external repository and choose the module for your platform.
 
 ```kotlin
 repositories {
     google()
     mavenCentral()
-    maven { url = uri("../../artifacts/android/maven") } // or your Nexus
+    maven { url = uri("${System.getenv("MOBILE_SDK_ANDROID_ARTIFACT_DIR")}/maven") }
 }
 
 dependencies {
-    implementation("org.hyperledger.iroha:iroha-android:<version>") // Android AAR
-    implementation("org.hyperledger.iroha:iroha-android-jvm:<version>")     // JVM tooling
+    implementation("org.hyperledger.iroha.sdk:client-android:<version>") // Android AAR
+    implementation("org.hyperledger.iroha.sdk:core-jvm:<version>") // JVM tooling
 }
 ```
 
-The sample app (`:samples-android`) can validate AAR consumption from a local
-repository with:
+The Java migration sample exercises this checkout's `:android` facade. Run
+the following command from the repository root to check local AAR linkage.
 
 ```bash
-./gradlew -p java/iroha_android :samples-android:assembleDebug \
-  -PirohaAndroidUsePublished=true \
-  -PirohaAndroidRepoDir=$PWD/../artifacts/android/maven
+java/iroha_android/gradlew -p java/iroha_android :samples-android:assembleDebug \
+  -PirohaAndroidUsePublished=false
 ```
-
-It uses the local snapshot repository when it exists and otherwise uses the
-in-repo project dependency. Set `irohaAndroidVersion` to match the
-published coordinates when consuming from Maven.
 
 The Java facades reuse the Kotlin SDK artifacts published as
 `org.hyperledger.iroha.sdk:core-jvm` and `client-android`. Their Maven version
@@ -105,7 +100,9 @@ FeePaymentIntent sponsored =
 
 An empty charge-limit list is only an initial quote draft. Freeze the complete
 unsigned payload, put `requested.toJsonMap()` in its required `fee_payment`
-field, and call `HttpClientTransport.quoteFees(unsignedPayload, canonicalAuth)`.
+field, and call `HttpClientTransport.quoteFees(unsignedPayload, authorityWitness, canonicalAuth)`.
+Pass the transaction controller as a Kotlin `AuthorityWitness` bound to `unsignedPayload.authority`.
+The HTTP signer can use a separate off-chain key.
 Verify that the quote retained the payer, exact sponsor program/revision, and
 gas bound; replace only `fee_payment` with the returned intent before signing
 and submitting the same payload. Use
@@ -249,98 +246,49 @@ whitespace normalization fail closed.
 
 ## Multisig specs and TTL preview
 
+Java and Kotlin callers use the policy types in Kotlin core-jvm. Pass the members' public
+keys and unsigned 16-bit weights. The policy determines the account independently of the TTL.
+
 ```java
-import org.hyperledger.iroha.android.multisig.MultisigProposalTtlPreview;
-import org.hyperledger.iroha.android.multisig.MultisigSpec;
-import org.hyperledger.iroha.android.address.AccountAddress;
+import java.util.Arrays;
+import org.hyperledger.iroha.sdk.address.MultisigMemberPayload;
+import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload;
+import org.hyperledger.iroha.sdk.core.model.instructions.MultisigRegisterInstruction;
+import org.hyperledger.iroha.sdk.multisig.MultisigProposalTtlPreview;
+import org.hyperledger.iroha.sdk.multisig.MultisigSpec;
 
-byte[] aliceKey = new byte[32];
-byte[] bobKey = new byte[32];
-String alice = AccountAddress.fromAccount(aliceKey, "ed25519").toI105(753);
-String bob = AccountAddress.fromAccount(bobKey, "ed25519").toI105(753);
-MultisigSpec spec =
-    MultisigSpec.builder()
-        .setQuorum(3)
-        .setTransactionTtlMs(86_400_000L)
-        .addSignatory(alice, 2)
-        .addSignatory(bob, 1)
-        .build();
-
+// aliceKey and bobKey are canonical Ed25519 public-key bytes (curve 1).
+MultisigPolicyPayload policy = MultisigPolicyPayload.of(1, 3, Arrays.asList(
+    new MultisigMemberPayload(1, 2, aliceKey),
+    new MultisigMemberPayload(1, 1, bobKey)));
+MultisigSpec spec = new MultisigSpec(policy, 86_400_000L);
+MultisigRegisterInstruction registration =
+    new MultisigRegisterInstruction(spec.accountAddress.toI105(753), spec);
 MultisigProposalTtlPreview preview = spec.enforceProposalTtl(90_000L, System.currentTimeMillis());
-System.out.println("effective ttl: " + preview.effectiveTtlMs());
-System.out.println("expires at: " + preview.expiresAtMs());
+System.out.println(preview.effectiveTtlMs);
+System.out.println(preview.expiresAtMs);
 ```
 
-`enforceProposalTtl` rejects TTL overrides above the policy cap (`transaction_ttl_ms`) before
-submission so apps can surface the same error Torii would return. Use
-`previewProposalExpiry` when you only need a preview (cap + expiry) without throwing.
-When registering a multisig controller, supply an explicit canonical I105 account id for a random
-controller key (the controller must never be used for direct signing). Nodes now quarantine
-deterministically derived controller ids and will reject registration and subsequent
-propose/approve attempts that use them.
-
-```java
-import java.util.Base64;
-import org.hyperledger.iroha.android.model.InstructionBox;
-
-InstructionBox registerMultisig =
-    InstructionBox.fromWirePayload(
-        "<WIRE_NAME_REGISTER_MULTISIG>",
-        Base64.getDecoder().decode("<WIRE_PAYLOAD_BASE64>")); // Replace with wire payload bytes.
-```
+`enforceProposalTtl` rejects a TTL above `transaction_ttl_ms`. Use `previewProposalExpiry` to
+preview the capped expiry. Registration arguments describe a local template. Transaction
+submission still requires a wire-framed instruction.
 
 ## Subscriptions
 
+`SubscriptionToriiClient.getSubscription(id)` reads one subscription. The methods
+that create a plan or a subscription, pause, resume, cancel, keep or charge one, or
+record usage send nothing: each returns a failed future with a
+`SubscriptionToriiException`. Build and sign such a transaction locally and submit it
+with `HttpClientTransport.submitTransaction(...)`. This SDK has no builder for the
+subscription instructions, and it never sends a private key to Torii.
+
+Subscription, subscription-plan and UAID-manifest lists are owned by the
+Kotlin/JVM SDK, which reads the node's shared list pages. Java callers use
+`org.hyperledger.iroha.sdk.client.HttpClientTransport`:
+
 ```java
-import java.net.URI;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import org.hyperledger.iroha.android.client.SubscriptionToriiClient;
-import org.hyperledger.iroha.android.numeric.NumericV1;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateRequest;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateRequest;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateResponse;
-import org.hyperledger.iroha.android.subscriptions.SubscriptionUsageRequest;
-
-SubscriptionToriiClient client =
-    SubscriptionToriiClient.builder()
-        .baseUri(URI.create("https://example.com"))
-        .build();
-
-Map<String, Object> plan = new LinkedHashMap<>();
-plan.put("kind", "fixed");
-plan.put("price", "120");
-plan.put("period", "month");
-
-SubscriptionPlanCreateResponse planResponse =
-    client.createSubscriptionPlan(
-            SubscriptionPlanCreateRequest.builder()
-                .authority("<provider_account_i105>")
-                .privateKey("<hex>")
-                .planId("aws_compute#commerce")
-                .plan(plan)
-                .build())
-        .join();
-
-SubscriptionCreateResponse subscriptionResponse =
-    client.createSubscription(
-            SubscriptionCreateRequest.builder()
-                .authority("<subscriber_account_i105>")
-                .privateKey("<hex>")
-                .subscriptionId("sub-001$subscriptions")
-                .planId("aws_compute#commerce")
-                .build())
-        .join();
-
-client.recordSubscriptionUsage(
-        "sub-001$subscriptions",
-        SubscriptionUsageRequest.builder()
-            .authority("<provider_account_i105>")
-            .privateKey("<hex>")
-            .unitKey("compute_ms")
-            .delta(NumericV1.QuantityValue.parseCanonical("3600000"))
-            .build())
+List<SubscriptionRow> active = transport.subscriptions()
+    .fetchAll(ListQuery.builder().filter(Filter.field("status").eq("active")).build())
     .join();
 ```
 
@@ -378,10 +326,10 @@ VerifyingKeyTransactionDraft registerDraft =
     .registerVerifyingKey(
         VerifyingKeyRegisterRequest.builder()
             .authority("<authority_i105>")
-            .backend("halo2/ipa")
+            .backend("pipa-r/pasta")
             .name("vk_main")
             .version(1L)
-            .circuitId("halo2/ipa::transfer_v1")
+            .circuitId("pipa-r/pasta::transfer_v1")
             .publicInputsSchemaHashHex("a".repeat(64))
             .gasScheduleId("halo2_default")
             .verifyingKeyBytes(vkBytes)
@@ -394,10 +342,10 @@ VerifyingKeyTransactionDraft updateDraft =
     .updateVerifyingKey(
         VerifyingKeyUpdateRequest.builder()
             .authority("<authority_i105>")
-            .backend("halo2/ipa")
+            .backend("pipa-r/pasta")
             .name("vk_main")
             .version(2L)
-            .circuitId("halo2/ipa::transfer_v1")
+            .circuitId("pipa-r/pasta::transfer_v1")
             .publicInputsSchemaHashHex("a".repeat(64))
             .status("Withdrawn")
             .build())
@@ -445,7 +393,6 @@ java/iroha_android
 │   │       ├── subscriptions
 │   │       │   ├── SubscriptionPlanCreateRequest.java
 │   │       │   ├── SubscriptionCreateRequest.java
-│   │       │   ├── SubscriptionListResponse.java
 │   │       │   └── SubscriptionToriiException.java
 │   │       └── tx
 │   │           ├── SignedTransaction.java
@@ -466,9 +413,8 @@ java/iroha_android
 ## Modules & dependencies
 
 - `:core` — shared Java sources used by both targets.
-- `:android` — Android AAR surface (OkHttp transport, keystore helpers) published as
-  `org.hyperledger.iroha:iroha-android`.
-- `:jvm` — JVM jar (java.net.http transport) published as `org.hyperledger.iroha:iroha-android-jvm`.
+- `:android` — Java Android AAR facade (OkHttp transport and keystore helpers).
+- `:jvm` — Java JVM facade (java.net.http transport).
 - `:samples-android` — launchable demo that exercises Norito encoding and address helpers against the
   AAR; build with `gradle -p java/iroha_android :samples-android:assembleDebug`.
 
@@ -481,21 +427,11 @@ dependencies {
 }
 ```
 
-Published artefacts can be pulled directly when the composite build is not in play:
-
-```kotlin
-dependencies {
-    implementation("org.hyperledger.iroha:iroha-android:${IROHA_ANDROID_VERSION}") // Android (AAR)
-    implementation("org.hyperledger.iroha:iroha-android-jvm:${IROHA_ANDROID_VERSION}") // JVM
-}
-```
-
-The `:samples-android` app defaults to the in-repo `:android` project but can
-consume a published Maven repo by setting `irohaAndroidUsePublished=true`
-(or `ANDROID_SAMPLE_USE_PUBLISHED=1`) and pointing `irohaAndroidRepoDir` at
-`artifacts/android/maven/<version>` from `ci/publish_android_sdk.sh`.
-`MainActivity` renders an IH58 address from the AAR, and `SampleAddressTest`
-keeps the wiring green for the published-vs-project toggle.
+The `:samples-android` published-mode migration check requires a separately
+prepared Java facade fixture at `org.hyperledger.iroha:iroha-android`. Set
+`irohaAndroidUsePublished=true`, `irohaAndroidRepoDir` and `irohaAndroidVersion`
+to match that fixture. The SDK publisher uses the Kotlin coordinates listed
+in the [Gradle quickstart](#gradle-quickstart).
 
 ## Build & Test
 
@@ -519,8 +455,9 @@ assertions enabled, enforces the pinned Norito schema manifest (`verifyNoritoSch
 in sync. Lint and JVM publishing are covered by the default CI task list above, and
 `:android:testDebugUnitTest` exercises the Android-only harness alongside the shared tests.
 
-Set `NORITO_JAVA_VERSION=<version>` to exercise a different Norito drop; the manifest guard fails if
-it diverges from `schemas/norito_schema_manifest.json`.
+Set the Gradle property `-PnoritoJavaVersion=<version>` to select the Norito
+artifact version. The composite build resolves the codec from `../norito_java`
+and checks its version against `schemas/norito_schema_manifest.json`.
 
 `PlatformHttpTransportExecutor` now prefers the Android OkHttp factory when present (substituted in
 core tests), falling back to the JDK client elsewhere. The Android module exposes
@@ -707,7 +644,7 @@ paths to keep the Java pathways aligned.
 (`org.hyperledger.iroha.sdk.*`). The Java `NativeSignerBridge`,
 `SorafsReferenceValidators` and `AtomicPrivateSettlementNativeResponseVerifierV1`
 declare no native methods: they keep their Java argument checks and delegate to the
-Kotlin owners, so native availability and the ABI-33 / signer-contract-7
+Kotlin owners, so native availability and the ABI-34 / signer-contract-7
 requirements come from the Kotlin SDK. `NativeBridgeDelegationTests` rejects any
 new Java `native` declaration. Native-dependent harness mains (ML-DSA, SoraFS
 reference validators, native ZK signing) need a host build of the bridge; run them
@@ -715,41 +652,12 @@ with `IROHA_NATIVE_LIBRARY_PATH=<dir containing the library> ./gradlew :core:tes
 
 ### Publishing snapshots (AND9)
 
-Run
-
-```bash
-make android-publish-snapshot \
-  ANDROID_PUBLISH_VERSION=0.2.0-dev.1 \
-  ANDROID_PUBLISH_REPO_DIR=$PWD/artifacts/android/maven
-```
-
-(or call `./gradlew -p java/iroha_android publish -PirohaAndroidVersion=... -PirohaAndroidRepoDir=...`)
-to build/publish both SDK targets (JVM jar and Android AAR), generate the
-CycloneDX SBOMs, and emit runtime evidence. The helper stages outputs under
-`artifacts/android/reports/<version>/{android,jvm}/` with optional Sigstore
-bundles (`ANDROID_PUBLISH_SIGN=1`) and assembles the sample app against the
-published AAR unless `ANDROID_PUBLISH_SKIP_SAMPLE=1` is set. Override the
-staging root via `ANDROID_PUBLISH_REPORT_DIR` and Maven destinations via
-`ANDROID_PUBLISH_REPO_URL`/`ANDROID_PUBLISH_REPO_DIR`.
-
-Key evidence paths (also mirrored under `artifacts/android/reports/<version>`):
-
-- JVM deps: `jvm/build/reports/publishing/iroha-android-jvm-<version>-runtimeClasspath.json`
-- JVM runtime manifest/checksum:
-  `jvm/build/reports/publishing/iroha-android-jvm-runtime-manifest.json` and
-  `jvm/build/reports/publishing/iroha-android-jvm-<version>-runtime.sha256`
-- Android deps:
-  `android/build/reports/publishing/iroha-android-android-<version>-releaseRuntimeClasspath.json`
-- Android runtime manifest/checksum:
-  `android/build/reports/publishing/iroha-android-android-runtime-manifest.json` and
-  `android/build/reports/publishing/iroha-android-android-<version>-runtime.sha256`
-- SBOMs: recorded under `build/reports/` (JSON and XML) with the chosen path
-  surfaced via the `sbom.path` field in each runtime manifest.
-
-Every publish invocation automatically runs the manifest/SBOM tasks so
-governance packets can attach the resulting JSON alongside the Maven repository
-snapshot. See `specs/sdk/android/publishing_plan.md` for the full release
-checklist.
+Use [`scripts/publish_android_sdk.sh`](../../scripts/publish_android_sdk.sh)
+for the same-version `core-jvm`, `client-android` and `kagemusha-wallet-android`
+publications. The [Maven staging plan](../../specs/sdk/android/maven_staging_plan.md)
+lists the external artifact directory, required checks, signed SBOMs and
+publication receipt. The [Java migration harness](../../ci/run_android_tests.sh)
+retains the separate Java tests and sample assembly.
 
 ### Observability Hooks
 
@@ -1048,19 +956,11 @@ transaction API; submission failures are reconciled by transaction hash.
 the exact lowercase BLAKE3-256 digest of the canonical UTF-8 JSON request
 payload. An omitted payload hashes the empty byte sequence; noncanonical hex or
 a digest mismatch fails closed before the draft is returned.
-Encrypted RAM-LFE is unavailable until its diagnostic exact-lift BFV profile is
-replaced. Execute responses contain ciphertext and a receipt; they do not provide
-a plaintext opening. Identifier requests require an independently authenticated
-opening. The retired execute `output_opening` field is rejected.
-Local plaintext encryption refuses with `ram_lfe_encryption_unavailable`; public
-seed overrides and the insecure production encryptor are removed. The canonical
-Kotlin/JVM API exposes `RamLfeEncryptionUnavailableException` to Java callers.
-Retired backend names and unknown modes are rejected on decode.
-
-Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify calls require
-`ToriiCanonicalRequestAuth` plus `ClientConfig.localSigningContext`. They sign the
-exact POST path and body once, reject precomputed canonical headers, and bind a
-claim-receipt path to the same exact canonical I105 signer account.
+Identifier policies, claims and receipts and RAM-LFE programs are owned by the
+Kotlin/JVM SDK. Java callers use `org.hyperledger.iroha.sdk.client`:
+`HttpClientTransport`, `IdentifierResolveRequest`, `RamLfeExecuteRequest` and
+`IdentifierReceiptVerifier`, which requires the caller's independently selected
+`NetworkId`. This library has no copy of those requests, parsers or verifier.
 
 ### Sora VPN native lease flow
 
@@ -1308,11 +1208,8 @@ provider capability or a request flag as proof of the selected key's security
 level.
 
 Call `IrohaKeyManager.providerMetadata()` to inspect the registered providers
-(name, hardware capability, attestation support) before deciding which
-alias/security preference to use, and use the new
-`IrohaKeyManager.verifyAttestation(...)` helper to validate the attestation
-chain exported by hardware providers without wiring keystore internals through
-application code.
+(name, hardware capability, attestation support) before choosing an alias and
+security preference.
 
 `IrohaKeyManager.hasStrongBoxProvider()` is a convenience check that reports
 whether a StrongBox-backed provider is registered, enabling applications to
@@ -1327,22 +1224,24 @@ for (KeyProviderMetadata meta : manager.providerMetadata()) {
 }
 ```
 
-Use `IrohaKeyManager.verifyAttestation(...)` (or the underlying
-`KeystoreKeyProvider.verifyAttestation(...)`) alongside `AttestationVerifier`
-when you need to validate the StrongBox/TEE attestation chain exported by the
-Android backend. The verifier checks the certificate path, decoded challenge,
-security level, explicit evaluation time, and a fresh governed offline
-revocation snapshot while surfacing parsed metadata. It also rejects an alias
-that resolves to different public keys across configured providers. A non-empty expected
-challenge is mandatory; the retained challenge-less overloads fail closed. For
-lab automation, pass the canonical `android-sdk-revocation-snapshot-v1.txt`,
+Pass a separately trusted, non-empty challenge to
+`IrohaKeyManager.verifyAttestation(alias, verifier, expectedChallenge)`.
+The manager rechecks the provider's evidence and rejects an alias that resolves
+to different public keys across configured providers. For a single provider,
+`KeystoreKeyProvider.verifyAttestation(alias, verifier, expectedChallenge)`
+checks the binding to that provider's key. Both use
+`AttestationVerifier.verify(attestation, expectedChallenge)` to validate the
+certificate path, challenge and security policy at an explicit evaluation time
+with a fresh governed offline revocation snapshot.
+
+For lab automation, pass the canonical `android-sdk-revocation-snapshot-v1.txt`,
 its SHA-256 commitment obtained from the separately authenticated governance
 record, and the evaluation time to `scripts/android_keystore_attestation.sh`
 together with separately trusted roots, alias, challenge, and expected leaf-SPKI
 digest. Never obtain those expectations from the untrusted evidence bundle. The snapshot commitment binds the
 payload digest, freshness metadata, and both deny lists as one object. The
-script compiles the same verifier and produces a JSON summary that should be
-archived with each attestation bundle.
+script runs the [Kotlin attestation tool](../../kotlin/tools/) and produces a
+JSON summary to archive with each attestation bundle.
 
 Android Keystore binds an attestation challenge only when it creates a key. To
 obtain evidence for a new challenge, set

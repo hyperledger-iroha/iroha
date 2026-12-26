@@ -15,7 +15,10 @@ import types
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = Path("scripts/check_parliament_ballot_resource_accounting.py")
-REVIEWED_SOURCE_SHA256 = "8bad6f2f1ff14a3ce1b797c5e4e14914c7038c56baca51c94ba84154f3461db5"
+PRODUCTS = Path("scripts/parliament_ballot_field_products.py")  # Imported by the model.
+# The batched VOLE hash uses the same challenge and byte lengths. Field
+# batching and inline encryption do not add sponge calls to this schedule.
+REVIEWED_SOURCE_SHA256 = "c7911d333d32a22986dba24b9af9c585fc6046b0e4a0409bd94c2974713c0b9b"
 ALLOWANCE = 65_536
 MAX_ATTEMPTS = 1 << 20
 ROWS = {"candidate": (33, 8, 704), "comparator": (22, 6, 696)}
@@ -24,7 +27,7 @@ WITNESS_BITS = {"registration": 35_840, "vote": 53_504}
 
 def source_inventory(root: Path) -> dict[str, str]:
     """Identify reviewed source formulas, including every prover/credential module."""
-    paths = {MODEL.as_posix()}
+    paths = {MODEL.as_posix(), PRODUCTS.as_posix()}
     for directory in ("crates/iroha_parliament_ballot_proof/src", "crates/iroha_zkp_vole/src",
                       "vendor/aes/src"):
         paths.update(path.relative_to(root).as_posix() for path in (root / directory).rglob("*.rs"))
@@ -43,6 +46,9 @@ def load_model(root: Path):
     module = types.ModuleType("prover_reviewed_resource_model")
     module.__file__ = str(path)
     exec(compile(source, str(path), "exec"), module.__dict__)
+    products = types.ModuleType("prover_reviewed_field_products")
+    exec(compile((root / PRODUCTS).read_bytes(), str(PRODUCTS), "exec"), products.__dict__)
+    module.field_products = lambda: products
     return module, hashlib.sha256(source).hexdigest()
 
 

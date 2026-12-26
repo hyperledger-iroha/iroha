@@ -95,6 +95,27 @@ fn reference_stream(archive: &BTreeMap<Hash, Vec<TransferTranscript>>) -> Vec<u8
 }
 
 #[test]
+fn repeated_balance_frames_match_independent_stream_across_changes_and_flushes() {
+    let mut original = archive();
+    let row = &mut original.values_mut().next().unwrap()[0];
+    row.deltas = (0..64).map(|i| delta(1, 100 + i / 8, i / 2)).collect();
+    // No arithmetic inference is valid here. Change each public fact
+    // independently, even when that would invalidate a real transfer.
+    row.deltas[5].from_balance_before = Quantity::zero();
+    row.deltas[12].from_balance_after = Quantity::from(27_u32);
+    row.deltas[32].to_balance_before = Quantity::from(800_u32);
+    row.deltas[33].to_balance_after = Quantity::from(42_u32);
+    let expected = reference_stream(&original);
+    let mut actual = Vec::new();
+    write_public_transcript_stream(&original, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        seal_public_transcripts(&original).unwrap().digest,
+        Hash::new(expected)
+    );
+}
+
+#[test]
 fn streamed_seal_matches_complete_canonical_frame_reference() {
     let original = archive();
     let seal = seal_public_transcripts(&original).unwrap();
@@ -348,7 +369,7 @@ fn buffered_field_frames_equal_the_streamed_fields_with_and_without_a_codec_mete
     })
     .unwrap();
     assert_eq!(metered, reference);
-    // One field at a time: the reused buffer never carries bytes of an earlier field.
+    // Several complete frames may share a write, in their original order.
     let mut frames = Vec::new();
     let mut streamed = Vec::new();
     {
@@ -368,9 +389,36 @@ fn buffered_field_frames_equal_the_streamed_fields_with_and_without_a_codec_mete
                 }
             }
         }
+        fields.flush().unwrap();
     }
     assert!(!frames.is_empty());
     assert_eq!(frames, streamed);
+}
+
+#[test]
+fn repeated_frames_keep_every_occurrence_across_chunks_and_scratch_misses() {
+    let first = vec![1_u8; 8];
+    let other = vec![2_u8; 8];
+    let medium = vec![3_u8; FIELD_BYTES];
+    let large = vec![4_u8; CHUNK_BYTES];
+    let mut bytes = Vec::new();
+    let mut reference = Vec::new();
+    let mut fields = FieldFrames::new(&mut bytes);
+    let mut cached = LastFrame::new();
+    for _ in 0..64 {
+        cached.write(&mut fields, &first).unwrap();
+        append_frame(&mut reference, &first);
+    }
+    assert!(cached.last.is_some());
+    // The medium payload fits the chunk but overflows the cache. The large
+    // one forces a direct stream after flushing the pending frames.
+    for value in [&other, &medium, &other, &large, &other] {
+        cached.write(&mut fields, value).unwrap();
+        append_frame(&mut reference, value);
+        assert_eq!(cached.last.is_some(), value == &other);
+    }
+    fields.flush().unwrap();
+    assert_eq!(bytes, reference);
 }
 
 #[test]
@@ -457,4 +505,50 @@ fn ordinary_bundle_adapter_is_canonical_under_ambient_flags() {
         assert_eq!(seal_public_transcript_bundles(&bundles).unwrap(), expected);
         assert_eq!(norito::core::effective_decode_flags(), Some(flags));
     }
+}
+
+#[test]
+fn scoped_census_keeps_the_exact_seal_and_joins_on_refusal_and_unwind() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let owner = std::thread::current().id();
+    let bundle = archive().into_values().next().unwrap();
+    let mut map = BTreeMap::new();
+    for index in 0..=128_u8 {
+        let key = Hash::new([index]);
+        let mut rows = bundle.clone();
+        for row in &mut rows {
+            row.batch_hash = key;
+        }
+        map.insert(key, rows);
+        if index >= 126 {
+            let expected = seal_public_transcripts(&map).unwrap();
+            for workers in [None, Some(&pool)] {
+                let (count, seal) = seal_during_census(&map, workers, || {
+                    assert_eq!(owner, std::thread::current().id());
+                    Ok(map.len())
+                })
+                .unwrap();
+                assert_eq!(count, map.len());
+                assert_eq!(seal, expected);
+            }
+        }
+    }
+    let refusal = seal_during_census(&map, Some(&pool), || {
+        Err::<(), _>("owner refused".to_owned())
+    });
+    assert_eq!(refusal.unwrap_err(), "owner refused");
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = seal_during_census::<()>(&map, Some(&pool), || panic!("owner unwind"));
+    }));
+    assert!(unwind.is_err());
+    let expected = seal_public_transcripts(&map).unwrap();
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    let (_, seal) = norito::core::with_decode_limits_scope(limits, || {
+        seal_during_census(&map, Some(&pool), || Ok(()))
+    })
+    .unwrap();
+    assert_eq!(seal, expected);
 }

@@ -54,10 +54,10 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
 
 @pytest.mark.parametrize(("header", "old", "new", "before", "after"), [
     # raise_stage would route the own Commit in the Prepare slot.
-    (RAISE, "_8 = copy (((*_1).40: machine::Mine).1: ", "_8 = copy (((*_1).40: machine::Mine).2: ",
+    (RAISE, "_9 = &(((*_1).40: machine::Mine).1: ", "_9 = &(((*_1).40: machine::Mine).2: ",
      "(Slot.prepare, prepare.filter", "(Slot.prepare, commit.filter"),
     # retransmit_tick would retransmit the own Prepare in the Commit slot.
-    (RETRANSMIT, "_19 = copy (((*_1).40: machine::Mine).2: ", "_19 = copy (((*_1).40: machine::Mine).1: ",
+    (RETRANSMIT, "_25 = &(((*_1).40: machine::Mine).2: ", "_25 = &(((*_1).40: machine::Mine).1: ",
      "| .commit => commit)", "| .commit => prepare)"),
     # rebroadcast would send another Mine field.
     (REBROADCAST, "_33 = &(((*_1).40: machine::Mine).3: ", "_33 = &(((*_1).40: machine::Mine).0: ",
@@ -73,15 +73,21 @@ def test_changed_source_reaches_lean(gate, reducer_mir, header, old, new, before
     # The Prepare would be re-sent although its phase QC is held.
     (RAISE_FILTER, "_0 = Not(move _3);", "_0 = copy _3;", "raise_stage::{closure#0} body"),
     # raise_stage routes the slot index's option instead of the present vote.
-    (RAISE, "_29 = &_26;", "_29 = &_25;", "raise_stage bb14"),
+    (RAISE, "_32 = &_29;", "_32 = &_28;", "raise_stage bb16"),
     # rebroadcast sends whatever the fence says.
     (REBROADCAST, "switchInt(move _36) -> [0: bb30, otherwise: bb25];",
      "switchInt(move _36) -> [0: bb25, otherwise: bb25];", "rebroadcast bb24"),
     # The re-sent timeout need not be of the current view.
     (SAME_VIEW, "_0 = Eq(move _3, move _4);", "_0 = Ne(move _3, move _4);", "rebroadcast::{closure#1} body"),
+    # A timeout continues to run, but the old Prepare recovery pulse disappears.
+    (REBROADCAST, "prepare_replay::<impl Core>::replay_prepare(copy _1)",
+     "timers::<impl Core>::repush_proposal(copy _1)", "signing trace MIR: release sites"),
+    # The same release site is still reachable, but now runs twice per tick.
+    (REBROADCAST, "timers::<impl Core>::repush_proposal(copy _1)",
+     "prepare_replay::<impl Core>::replay_prepare(copy _1)", "rebroadcast bb31"),
     # route starts signing.
-    (ROUTE, "    bb10: {\n        return;",
-     "    bb10: {\n        _30 = timeout::<impl Core>::sign_timeout(copy _1, const 0_u64) -> [return: bb11, unwind continue];",
+    (ROUTE, "    bb14: {\n        return;",
+     "    bb14: {\n        _30 = timeout::<impl Core>::sign_timeout(copy _1, const 0_u64) -> [return: bb11, unwind continue];",
      None),
     # A new normal block in retransmit_tick.
     (RETRANSMIT, "    bb0: {\n", "    bb900: {\n        return;\n    }\n\n    bb0: {\n", None),
@@ -102,3 +108,10 @@ def test_proposal_resend_reaching_a_signer_is_unsupported(gate, reducer_mir):
         "    bb0: {\n        _900 = proposal::<impl Core>::try_prepare(copy _1) -> [return: bb1, unwind continue];\n    }\n\n    bb901: {\n")
     with pytest.raises(gate.Unsupported):
         gate.generate(mutated)
+
+
+def test_cloned_vote_cannot_substitute_another_signature(gate, reducer_mir):
+    altered = replace_in_item(
+        reducer_mir, "::clone(_1: &Vote)", "sig: move _18", "sig: move _16")
+    with pytest.raises(gate.Unsupported, match="unreviewed vote clone"):
+        gate.generate(altered)

@@ -2,7 +2,8 @@ import Iroha.Isi.Registry.LifecycleNamespace
 
 /-! Persisted Kaigi rekey history consulted even for a new account with no label. A history
 mixes alias reassignments and account-ID replacements. Only replacements create graph edges,
-but all occurrences must be present in the reverse index. -/
+but all occurrences must be present in the reverse index. Malformed history is `.malformed`. Well-formed
+history that is too long, or that gives one ID two successors or predecessors, is `.policy`. -/
 
 namespace Iroha.Isi.Registry.LifecycleAccountHistory
 open Iroha.Isi.Registry.LifecycleNamespace (ensureE someE)
@@ -43,19 +44,20 @@ structure Scan where
 def inspect (history : History) (account : AccountId) (s : Scan) (label : Label) :
     Except Err Scan := do
   if s.expanded.contains label then return s
-  let recd ← someE (history.rows.lookup label) .policy
+  let recd ← someE (history.rows.lookup label) .malformed
   let people := recd.previous ++ [recd.active]
   let work := s.work + people.length
   ensureE (work ≤ 4096) .policy
-  ensureE (recd.label == label) .policy
-  ensureE (recd.isRekey.length == recd.previous.length) .policy
-  ensureE (people.contains account) .policy
-  ensureE (people.all fun p => ((history.reverse.lookup p).getD []).contains label) .policy
+  ensureE (recd.label == label) .malformed
+  ensureE (recd.isRekey.length == recd.previous.length) .malformed
+  ensureE (people.contains account) .malformed
+  ensureE (people.all fun p => ((history.reverse.lookup p).getD []).contains label) .malformed
   let links := edges recd
   let localGroup := connected links account
   let newEdges ← links.foldlM (fun acc (edge : Edge) => do
     if !localGroup.contains edge.1 then return acc
-    ensureE (edge.1 != edge.2 && acc.all (fun (l,r) =>
+    ensureE (edge.1 != edge.2) .malformed
+    ensureE (acc.all (fun (l,r) =>
       (l != edge.1 || r == edge.2) && (r != edge.2 || l == edge.1))) .policy
     return if acc.contains edge then acc else acc ++ [edge]) s.edges
   return {s with edges := newEdges, work, expanded := label :: s.expanded}
@@ -79,12 +81,27 @@ def acyclic (es : List Edge) : Bool :=
 
 def graph (history : History) (seed : AccountId) : Except Err (List Edge) := do
   let s ← explore history (1 + history.reverse.length) [seed] {}
-  ensureE (acyclic s.edges) .policy
+  ensureE (acyclic s.edges) .malformed
   return s.edges
 
 def precheck (history : History) (a : AccountId) : Except Err Unit := do
   let links ← graph history a
   ensureE (!(links.lookup a).isSome) .policy
+
+/-- `ensure_rekeyed_id_was_not_given_up`. Under a root that selects typed Kaigi calls, an ID that an
+earlier rekey gave up cannot be rekeyed again: it would have two successors. An account whose history
+cannot be followed can still replace its key. -/
+def rekeyable (typedCalls : Bool) (history : History) (a : AccountId) : Except Err Unit :=
+  if !typedCalls then .ok () else
+    match graph history a with
+    | .ok links => ensureE (!(links.lookup a).isSome) .policy
+    | .error .policy => .ok ()
+    | .error e => .error e
+
+theorem given_up_not_rekeyable {h : History} {a next : AccountId} {links : List Edge}
+    (followed : graph h a = .ok links) (gone : links.lookup a = some next) :
+    rekeyable true h a = .error .policy := by
+  simp [rekeyable, followed, gone, ensureE]
 
 theorem fresh_precheck (h : History) (a : AccountId) (absent : h.reverse.lookup a = none) :
     precheck h a = .ok () := by

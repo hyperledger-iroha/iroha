@@ -96,15 +96,23 @@ public final class SorafsGatewayClient {
   /**
    * Executes a SoraFS gateway fetch request.
    *
+   * <p>This direct HTTP client cannot establish a SoraNet circuit. Strict requests fail before the
+   * request is encoded, observed or dispatched.
+   *
    * @param request structured request built via {@link GatewayFetchRequest}.
    * @return future resolving to the HTTP response.
    * @throws SorafsStorageException when the gateway rejects the request or the transport fails.
    */
   public CompletableFuture<ClientResponse> fetch(final GatewayFetchRequest request) {
     Objects.requireNonNull(request, "request");
+    final CompletableFuture<ClientResponse> result = new CompletableFuture<>();
+    if (request.options().requiresEstablishedRoute()) {
+      result.completeExceptionally(
+          new SorafsStorageException("soranet-strict requires an established SoraNet route"));
+      return result;
+    }
     final TransportRequest httpRequest = buildRequest(request);
     notifyRequest(httpRequest);
-    final CompletableFuture<ClientResponse> result = new CompletableFuture<>();
     executeBounded(httpRequest)
         .whenComplete((response, throwable) -> {
           if (throwable != null) {

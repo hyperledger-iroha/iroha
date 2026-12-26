@@ -159,7 +159,7 @@ fn verify_manifest(
         peer_count: unique_peers.len(),
     })
 }
-fn enforce_public_xor_binding(
+pub(crate) fn enforce_public_xor_binding(
     manifest: &RawGenesisTransaction,
     profile: GenesisProfile,
 ) -> Result<()> {

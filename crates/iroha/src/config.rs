@@ -62,22 +62,10 @@ pub(crate) fn normalize_torii_api_url(mut url: Url) -> Url {
     url
 }
 
-/// Default time-to-live for transactions submitted via the client API.
-pub const DEFAULT_TRANSACTION_TIME_TO_LIVE: Duration = Duration::from_secs(100);
-/// Mandatory lifetime of one signed query request.
-///
-/// Query requests are one-shot and are never automatically re-signed on retry. The node rejects
-/// requests whose lifetime exceeds its configured replay-retention window.
-pub const DEFAULT_QUERY_TIME_TO_LIVE: Duration = Duration::from_secs(100);
-/// Default timeout for waiting on transaction status updates.
-pub const DEFAULT_TRANSACTION_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
-/// Default timeout for Torii HTTP requests issued by the client.
-///
-/// This must remain above the Nexus routed/fanout HTTP budget so clients do
-/// not abandon a request while Torii is still within its allowed route window.
-pub const DEFAULT_TORII_REQUEST_TIMEOUT: Duration = Duration::from_secs(70);
-/// Whether to add a random transaction nonce by default.
-pub const DEFAULT_TRANSACTION_NONCE: bool = false;
+pub use iroha_payment::{
+    DEFAULT_QUERY_TIME_TO_LIVE, DEFAULT_TORII_REQUEST_TIMEOUT, DEFAULT_TRANSACTION_NONCE,
+    DEFAULT_TRANSACTION_STATUS_TIMEOUT, DEFAULT_TRANSACTION_TIME_TO_LIVE,
+};
 /// Valid web auth login string. See [`WebLogin::from_str`]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebLogin(SmallStr);
@@ -888,6 +876,20 @@ mod tests {
             assert_contains!(format!("{error:?}"), section);
         }
     }
+    fn account_key_file(encoded: &str) -> (tempfile::TempDir, toml::Value) {
+        let temp = tempfile::tempdir().unwrap();
+        let directory =
+            iroha_fs::PrivateDirectory::open_or_create(temp.path().join("keys")).unwrap();
+        directory
+            .write_atomic(
+                "account.key",
+                format!("{encoded}\n").as_bytes(),
+                iroha_fs::PublishMode::CreateNew,
+            )
+            .unwrap();
+        let path = directory.path().join("account.key");
+        (temp, toml::Value::String(path.to_str().unwrap().to_owned()))
+    }
     #[test]
     fn account_private_key_file_populates_signer() {
         let mut table = config_sample();
@@ -899,13 +901,8 @@ mod tests {
             .remove("private_key")
             .and_then(|value| value.as_str().map(str::to_owned))
             .expect("inline client private key");
-        let mut key_file = tempfile::NamedTempFile::new().expect("client private-key file");
-        writeln!(key_file, "{private_key}").expect("write client private-key file");
-        key_file.flush().expect("flush client private-key file");
-        account.insert(
-            "private_key_file".into(),
-            toml::Value::String(key_file.path().to_string_lossy().into_owned()),
-        );
+        let (_temp, key_file) = account_key_file(&private_key);
+        account.insert("private_key_file".into(), key_file);
         let config = ConfigReader::new()
             .with_toml_source(TomlSource::inline(table))
             .read_and_complete::<user::Root>()
@@ -926,9 +923,7 @@ mod tests {
             let pair = KeyPair::try_from_seed(vec![42; 32], algorithm).unwrap();
             let encoded = ExposedPrivateKey(pair.private_key().clone()).to_string();
             assert!(encoded.len() > 4096);
-            let mut key_file = tempfile::NamedTempFile::new().unwrap();
-            writeln!(key_file, "{encoded}").unwrap();
-            key_file.flush().unwrap();
+            let (_temp, key_file) = account_key_file(&encoded);
 
             let mut table = config_sample();
             let account = table.get_mut("account").unwrap().as_table_mut().unwrap();
@@ -937,10 +932,7 @@ mod tests {
                 "public_key".into(),
                 toml::Value::String(pair.public_key().to_string()),
             );
-            account.insert(
-                "private_key_file".into(),
-                toml::Value::String(key_file.path().to_string_lossy().into_owned()),
-            );
+            account.insert("private_key_file".into(), key_file);
             let config = ConfigReader::new()
                 .with_toml_source(TomlSource::inline(table))
                 .read_and_complete::<user::Root>()
@@ -963,21 +955,15 @@ mod tests {
             .remove("private_key")
             .and_then(|value| value.as_str().map(str::to_owned))
             .expect("inline client private key");
-        let directory = tempfile::tempdir().expect("client configuration directory");
-        let key_path = directory.path().join("account.key");
-        std::fs::write(&key_path, format!("{private_key}\n"))
-            .expect("write relative client private-key file");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
-                .expect("restrict client private-key permissions");
-        }
+        let (_directory, key_file) = account_key_file(&private_key);
+        let directory = Path::new(key_file.as_str().expect("key path"))
+            .parent()
+            .expect("private key directory");
         account.insert(
             "private_key_file".into(),
             toml::Value::String("account.key".to_owned()),
         );
-        let config = Config::load_table(directory.path().join("client.toml"), table)
+        let config = Config::load_table(directory.join("client.toml"), table)
             .expect("relative key path should resolve from supplied source path");
         assert_eq!(
             ExposedPrivateKey(config.key_pair.private_key().clone()).to_string(),
@@ -1095,8 +1081,8 @@ mod tests {
         use std::io::Write;
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"not a valid toml").unwrap();
-        let err =
-            Config::load(LoadPath::Explicit(file.path())).expect_err("should fail on toml parsing");
+        let path = file.into_temp_path();
+        let err = Config::load(LoadPath::Explicit(&path)).expect_err("should fail on toml parsing");
         assert_contains!(
             format!("{err:#?}"),
             "Error while deserializing file contents as TOML"
@@ -1107,21 +1093,24 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(toml::to_string(&config_sample()).unwrap().as_bytes())
             .unwrap();
-        let config = Config::load(LoadPath::Default(file.path())).unwrap();
-        assert_eq!(
-            config.account.expect_single_signatory().to_string(),
+        let path = file.into_temp_path();
+        let config = Config::load(LoadPath::Default(&path)).unwrap();
+        let expected: iroha_crypto::PublicKey =
             "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-        );
+                .parse()
+                .unwrap();
+        assert_eq!(config.account, AccountId::new(expected));
     }
     #[test]
     fn load_file_requires_and_parses_the_selected_file() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(toml::to_string(&config_sample()).unwrap().as_bytes())
             .unwrap();
-        let config = Config::load_file(file.path()).expect("load explicit file without fallback");
+        let path = file.into_temp_path();
+        let config = Config::load_file(&path).expect("load explicit file without fallback");
         assert_eq!(config.torii_api_url.as_str(), "http://127.0.0.1:8080/");
         assert!(
-            Config::load_file(file.path().with_extension("missing")).is_err(),
+            Config::load_file(path.with_extension("missing")).is_err(),
             "the selected file is mandatory"
         );
     }

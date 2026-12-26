@@ -12,14 +12,18 @@
 //! active at the executing height ([`active_profiles_at`]). A release that does not compile an
 //! active version (or compiles other content under it) defers the attempt with
 //! `VerifierArtifactsUnavailable`, so the node refuses to apply the block instead of verifying
-//! under different rules; the same holds for enacting an activation of a version it does not
-//! compile.
+//! under different rules. A proposed version must first have its immutable verifier selected
+//! through the runtime change-set pipeline. An unselected proposal fails independently of
+//! whether this node compiles that version.
+
+mod recovery;
 
 use super::{
     Error,
     admission::{SccpAdmissionKeysV1, SccpAdmissionRejectV1},
     store,
 };
+use crate::runtime::catalog::sccp as verifier;
 use crate::state::{StateReadOnly, StateTransaction, WorldReadOnly};
 use iroha_data_model::{
     account::AccountId,
@@ -32,7 +36,8 @@ use iroha_data_model::{
         },
         governance::{
             SccpActivateLightClientProfileActionV1, SccpFreezeLightClientActionV1,
-            SccpInitializeLightClientActionV1, SccpInstallTrustedCheckpointActionV1,
+            SccpGovernanceSubjectV1, SccpInitializeLightClientActionV1,
+            SccpInstallTrustedCheckpointActionV1,
         },
         inbound::SccpSourceProofBytesV1,
         light_client::{
@@ -255,6 +260,55 @@ pub fn newest_profile_version(
         })
 }
 
+/// A profile is enacted a block before the new verifier can authenticate State.
+fn profile_pending(stx: &StateTransaction<'_, '_>, network: SccpNetworkV1) -> bool {
+    store::light_client_profiles::range(&*stx.world, (network, 0)..=(network, u32::MAX))
+        .next_back()
+        .is_some_and(|(_, activation)| activation.activation_height > stx.block_height())
+}
+
+/// Revision of the light client that `route`'s source chain owns, authorized to
+/// authenticate or consume a deployment progress proof.
+/// Profile enactment increments the subject immediately, but the new verifier
+/// starts next block. During that gap the old verifier cannot speak for it.
+pub(super) fn progress_revision(
+    stx: &StateTransaction<'_, '_>,
+    route: SccpNetworkV1,
+) -> Option<u64> {
+    let network = route.source_chain();
+    let world = &*stx.world;
+    if store::light_clients::get(world, &network)?.is_frozen() || profile_pending(stx, network) {
+        return None;
+    }
+    let revision =
+        store::governance_revision(world, &SccpGovernanceSubjectV1::LightClient(network));
+    (revision != 0).then_some(revision)
+}
+
+/// Check the exact policy and the associated selected runtime implementation together.
+/// The genesis profiles are part of the foundation. No post-genesis entry can authorize
+/// verification solely by appearing in the SCCP profile table.
+fn resolve_profiles(
+    world: &(impl WorldReadOnly + ?Sized),
+    height: u64,
+    catalog: &SccpLcProfileCatalogV1<'_>,
+) -> Result<SccpChainProfilesV1, SccpLcProfileUnavailableV1> {
+    let active = active_profiles_at(world, height, catalog);
+    let compiled = catalog.resolve(&active)?;
+    for network in SCCP_LC_PROFILE_NETWORKS_V1 {
+        if let Some(profile) = active.get(network)
+            && profile.version > SCCP_LC_GENESIS_PROFILE_VERSION_V1
+            && !verifier::selected(world.runtime_selection(), network, profile)
+        {
+            return Err(SccpLcProfileUnavailableV1::NotSelected {
+                network,
+                version: profile.version,
+            });
+        }
+    }
+    Ok(compiled)
+}
+
 /// Check that this release compiles the light-client profile version active for every network
 /// at `height`, with the recorded hash (snapshot restore, §4.13.2).
 ///
@@ -266,9 +320,7 @@ pub fn ensure_profiles_compiled(
     height: u64,
 ) -> Result<(), SccpLcProfileUnavailableV1> {
     let catalog = SccpLcProfileCatalogV1::compiled();
-    catalog
-        .resolve(&active_profiles_at(world, height, &catalog))
-        .map(drop)
+    resolve_profiles(world, height, &catalog).map(drop)
 }
 
 /// Fail closed on an active profile version this release cannot verify under: record the
@@ -292,9 +344,7 @@ fn executing_profiles_in(
     catalog: &SccpLcProfileCatalogV1<'_>,
 ) -> Result<SccpChainProfilesV1, Error> {
     let height = state_transaction.block_height();
-    let active = active_profiles_at(&*state_transaction.world, height, catalog);
-    catalog
-        .resolve(&active)
+    resolve_profiles(&*state_transaction.world, height, catalog)
         .map_err(|unavailable| defer_unavailable(state_transaction, unavailable))
 }
 
@@ -325,24 +375,67 @@ pub fn admission_profiles(
     height: u64,
 ) -> Result<SccpChainProfilesV1, SccpAdmissionRejectV1> {
     let catalog = SccpLcProfileCatalogV1::compiled();
-    catalog
-        .resolve(&active_profiles_at(world, height, &catalog))
+    resolve_profiles(world, height, &catalog)
         .map_err(|unavailable| SccpAdmissionRejectV1::new(unavailable.to_string()))
 }
 
-/// Return whether the light client of `network` is installed, not frozen and within its
-/// weak-subjectivity bound at Taira time `now_ms` under `profiles`, so burns on its chain are
-/// provable (§4.13.2). A network whose light client this release cannot verify is never usable.
+/// Return whether the light client of `route`'s source chain is installed, not frozen and within
+/// its weak-subjectivity bound and active support horizon at Taira time `now_ms` (§4.13.2). Older
+/// proofs against an authenticated checkpoint may still verify after this horizon.
 #[must_use]
 pub fn is_usable(
     world: &(impl WorldReadOnly + ?Sized),
     profiles: &SccpChainProfilesV1,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     now_ms: u64,
 ) -> bool {
-    store::light_clients::get(world, &network).is_some_and(|light_client| !light_client.is_frozen())
+    let network = route.source_chain();
+    supported_client(world, profiles, network, now_ms).is_some()
         && lc::is_aged_with_profiles(profiles, &WorldLightClientView(world), network, now_ms)
             == Ok(false)
+}
+
+fn supported_client(
+    world: &(impl WorldReadOnly + ?Sized),
+    profiles: &SccpChainProfilesV1,
+    network: SccpNetworkV1,
+    now_ms: u64,
+) -> Option<SccpLightClientV1> {
+    if now_ms >= profiles.supported_until_ms(network)? {
+        return None;
+    }
+    store::light_clients::get(world, &network)
+        .filter(|client| !client.is_frozen())
+        .copied()
+}
+
+/// Exposure and reconciliation require a live verifier of the route's source chain.
+/// Reopen the exact TON epoch under the executing pool so a local refusal cannot decide either
+/// gate.
+pub(super) fn usable_in_transaction(
+    state: &mut StateTransaction<'_, '_>,
+    profiles: &SccpChainProfilesV1,
+    route: SccpNetworkV1,
+) -> Result<bool, Error> {
+    let network = route.source_chain();
+    let now = state.block_unix_timestamp_ms();
+    let Some(client) = supported_client(&*state.world, profiles, network, now) else {
+        return Ok(false);
+    };
+    let maximum =
+        usize::try_from(state.zk().sccp.max_proof_bytes_per_proof.get()).unwrap_or(usize::MAX);
+    match lc::weak_subjectivity_deadline_ms_admitted(
+        profiles,
+        &WorldLightClientView(&*state.world),
+        network,
+        &client,
+        &state.execution_budget(),
+        maximum,
+    ) {
+        Ok(deadline) => Ok(now < deadline),
+        Err(SccpLcAttemptErrorV1::Protocol(_)) => Ok(false),
+        Err(error) => Err(native_attempt_error(state, error)),
+    }
 }
 
 /// Apply an enacted `ActivateLightClientProfile` (§4.13.2, §4.14.3): record `version` of
@@ -350,10 +443,9 @@ pub fn is_usable(
 ///
 /// # Errors
 ///
-/// Refuses (the enactment ends `ExecutionFailed`) a version that does not exceed the network's
-/// newest recorded version, and a version `catalog` compiles with another hash. Defers the
-/// attempt, refusing the block, when `catalog` does not compile the version: this release
-/// cannot tell an unknown version from a newer one, and must not record what it cannot verify.
+/// Refuses a non-increasing version or a proposal without the exact, unrestricted verifier
+/// selected through the governed runtime change set. Only a local inability to execute that
+/// already selected definition defers the block.
 fn activate_profile_in(
     state_transaction: &mut StateTransaction<'_, '_>,
     action: &SccpActivateLightClientProfileActionV1,
@@ -361,8 +453,13 @@ fn activate_profile_in(
     catalog: &SccpLcProfileCatalogV1<'_>,
 ) -> Result<(), Error> {
     let network = action.network;
-    if !network.is_external() {
-        return Err(refuse("light-client profiles belong to external networks"));
+    if !network.is_source_chain() {
+        return Err(refuse("light-client profiles belong to source chains"));
+    }
+    if recovery::deadline(&*state_transaction.world, network).is_some_and(|until| until != 0) {
+        return Err(refuse(
+            "a pending replacement must finish or be cancelled before changing its verifier",
+        ));
     }
     let newest = newest_profile_version(&*state_transaction.world, network);
     if action.version <= newest {
@@ -376,15 +473,18 @@ fn activate_profile_in(
         version: action.version,
         profile_hash: action.profile_hash,
     };
-    match catalog.check(network, profile) {
-        Ok(()) => {}
-        Err(mismatch @ SccpLcProfileUnavailableV1::HashMismatch { .. }) => {
-            return Err(refuse(format_args!("{mismatch}")));
-        }
-        Err(unknown @ SccpLcProfileUnavailableV1::NotCompiled { .. }) => {
-            return Err(defer_unavailable(state_transaction, unknown));
-        }
+    if !verifier::selected(
+        state_transaction.world.runtime_selection(),
+        network,
+        profile,
+    ) {
+        return Err(refuse(
+            "runtime selection lacks the exact unrestricted SCCP verifier",
+        ));
     }
+    catalog
+        .check(network, profile)
+        .map_err(|error| defer_unavailable(state_transaction, error))?;
     let activation_height = state_transaction
         .block_height()
         .checked_add(1)
@@ -406,8 +506,8 @@ fn activate_profile_in(
 ///
 /// # Errors
 ///
-/// Refuses a non-monotone version or a hash mismatch; defers on a version this release does not
-/// compile.
+/// Refuses a non-monotone or unselected version and defers if the local release lacks the
+/// selected implementation or its exact policy.
 pub fn activate_profile(
     state_transaction: &mut StateTransaction<'_, '_>,
     action: &SccpActivateLightClientProfileActionV1,
@@ -433,9 +533,29 @@ pub fn record_checkpoint(
     checkpoint: SccpLcCheckpointV1,
 ) -> Result<(), Error> {
     let height = checkpoint.data.source_height;
-    store::light_client_checkpoints::insert(state_transaction, (network, height), checkpoint)?;
+    if let Some(pin) =
+        store::light_client_checkpoints::get(&*state_transaction.world, &(network, height))
+        && pin.origin == SccpLcCheckpointOriginV1::Parliament
+    {
+        if pin.data != checkpoint.data {
+            return Err(refuse(
+                "checkpoint conflicts with a permanent Parliament pin",
+            ));
+        }
+    } else {
+        store::light_client_checkpoints::insert(state_transaction, (network, height), checkpoint)?;
+    }
     let stride = store::light_clients::get(&*state_transaction.world, &network)
         .map_or(0, |light_client| light_client.params.checkpoint_stride);
+    index_checkpoint(state_transaction, network, height, stride)
+}
+
+fn index_checkpoint(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+    height: u64,
+    stride: u64,
+) -> Result<(), Error> {
     if let Some(bucket) = height.checked_div(stride) {
         let lowest =
             store::light_client_stride_index::get(&*state_transaction.world, &(network, bucket))
@@ -447,95 +567,48 @@ pub fn record_checkpoint(
     Ok(())
 }
 
-/// Delete what `purge` names for `network` before a (re-)initialization (§4.13.2).
-fn purge(
+/// Charge both governance preflight and enactment to their own original verifier budgets.
+fn prepare_bootstrap(
     state_transaction: &mut StateTransaction<'_, '_>,
-    network: SccpNetworkV1,
-    purge: SccpLcPurgeV1,
-) -> Result<(), Error> {
-    if purge == SccpLcPurgeV1::KeepStored {
-        return Ok(());
+    action: &SccpInitializeLightClientActionV1,
+) -> Result<PreparedLcFrameV1<lc::SccpLcBootstrapDataV1>, Error> {
+    if action.bootstrap.network != action.network {
+        return Err(refuse("bootstrap network mismatch"));
     }
-    loop {
-        let first = store::light_client_sets::range(
-            &*state_transaction.world,
-            (network, 0)..=(network, u64::MAX),
-        )
-        .next()
-        .map(|((_, id), _)| *id);
-        let Some(set_id) = first else { break };
-        if store::light_client_sets::remove(state_transaction, (network, set_id)).is_none() {
-            return Err(refuse("original set removal did not complete"));
-        }
-    }
-    let mut cursor = 0;
-    loop {
-        let first = store::light_client_checkpoints::range(
-            &*state_transaction.world,
-            (network, cursor)..=(network, u64::MAX),
-        )
-        .next()
-        .map(|((_, id), value)| (*id, value.origin == SccpLcCheckpointOriginV1::Parliament));
-        let Some((height, parliament)) = first else {
-            break;
-        };
-        if !parliament
-            && store::light_client_checkpoints::remove(state_transaction, (network, height))
-                .is_none()
-        {
-            return Err(refuse("original checkpoint removal did not complete"));
-        }
-        let Some(next) = height.checked_add(1) else {
-            break;
-        };
-        cursor = next;
-    }
-    // The stride index is rebuilt below from the surviving Parliament checkpoints.
-    loop {
-        let first = store::light_client_stride_index::range(
-            &*state_transaction.world,
-            (network, 0)..=(network, u64::MAX),
-        )
-        .next()
-        .map(|((_, id), _)| *id);
-        let Some(bucket) = first else { break };
-        if store::light_client_stride_index::remove(state_transaction, (network, bucket)).is_none()
-        {
-            return Err(refuse("original stride removal did not complete"));
-        }
-    }
-    Ok(())
+    let budget = state_transaction.execution_budget();
+    let maximum = usize::try_from(state_transaction.zk().sccp.max_proof_bytes_per_proof.get())
+        .unwrap_or(usize::MAX);
+    let prepared = PreparedLcFrameV1::bootstrap(&action.bootstrap.bytes, maximum, &budget)
+        .map_err(|error| native_attempt_error(state_transaction, error))?;
+    reserve_work(state_transaction, Ok(prepared.work()))?;
+    Ok(prepared)
 }
 
-/// Rebuild the stride index of `network` from its stored checkpoints.
-fn reindex_strides(
+/// Reject an original TON key block that cannot survive the full qualified attempt.
+/// No client or signing set is installed until the action is actually enacted.
+pub(super) fn preflight_ton_bootstrap(
     state_transaction: &mut StateTransaction<'_, '_>,
-    network: SccpNetworkV1,
+    action: &SccpInitializeLightClientActionV1,
+    through_ms: u64,
 ) -> Result<(), Error> {
-    let mut cursor = 0;
-    loop {
-        let first = store::light_client_checkpoints::range(
-            &*state_transaction.world,
-            (network, cursor)..=(network, u64::MAX),
+    let profiles = executing_profiles(state_transaction)?;
+    let prepared = prepare_bootstrap(state_transaction, action)?;
+    prepared
+        .verify_ton_bootstrap_through(
+            &profiles,
+            action.network,
+            state_transaction.block_unix_timestamp_ms(),
+            through_ms,
         )
-        .next()
-        .map(|(_, value)| *value);
-        let Some(checkpoint) = first else { break };
-        record_checkpoint(state_transaction, network, checkpoint)?;
-        let Some(next) = checkpoint.data.source_height.checked_add(1) else {
-            break;
-        };
-        cursor = next;
-    }
-    Ok(())
+        .map_err(|error| native_attempt_error(state_transaction, error))
 }
 
 /// Apply an enacted `InitializeLightClient` (§4.14.3).
 ///
 /// The expectation, the freshness of the bootstrap at the enactment block time and conflicts
-/// with surviving stored data are checked by `iroha_sccp::light_client`; this applies its
-/// result in order (purge, supersessions, light client, sets, checkpoints) and emits
-/// `SccpLightClientInitialized`.
+/// with surviving stored data are checked by `iroha_sccp::light_client`. A frozen client's
+/// replacement stays frozen until the bounded worker completes the authorized purge.
+/// The initialized event is emitted only on actual activation.
 ///
 /// # Errors
 ///
@@ -548,16 +621,7 @@ pub fn initialize(
     let network = action.network;
     let now_ms = state_transaction.block_unix_timestamp_ms();
     let profiles = executing_profiles(state_transaction)?;
-    if action.bootstrap.network != network {
-        return Err(refuse("bootstrap network mismatch"));
-    }
-    let budget = state_transaction.execution_budget();
-    let maximum = usize::try_from(state_transaction.zk().sccp.max_proof_bytes_per_proof.get())
-        .unwrap_or(usize::MAX);
-    let prepared =
-        lc::prepared::PreparedLcFrameV1::bootstrap(&action.bootstrap.bytes, maximum, &budget)
-            .map_err(|error| native_attempt_error(state_transaction, error))?;
-    reserve_work(state_transaction, Ok(prepared.work()))?;
+    let prepared = prepare_bootstrap(state_transaction, action)?;
     let initial = prepared
         .verify_initialization(
             &profiles,
@@ -568,7 +632,17 @@ pub fn initialize(
             now_ms,
         )
         .map_err(|error| native_attempt_error(state_transaction, error))?;
-    purge(state_transaction, network, initial.purge)?;
+    if initial.purge == SccpLcPurgeV1::DiscardUnvetted
+        && store::light_clients::contains(&*state_transaction.world, &network)
+        && profiles
+            .supported_until_ms(network)
+            .is_none_or(|until| now_ms >= until)
+    {
+        return Err(refuse(
+            "replacement is outside the active profile's support window",
+        ));
+    }
+    let stage = recovery::prepare(state_transaction, &initial.light_client, initial.purge)?;
     for supersession in initial.delta.superseded() {
         let key = (network, supersession.set_id);
         if let Some(mut set) =
@@ -579,7 +653,13 @@ pub fn initialize(
         }
     }
     let light_client = initial.light_client;
-    store::light_clients::insert(state_transaction, network, light_client)?;
+    if initial.purge == SccpLcPurgeV1::DiscardUnvetted {
+        super::reconciliation::forget_unvetted_heights(
+            state_transaction,
+            network,
+            light_client.head.latest_finalized,
+        )?;
+    }
     for index in 0..initial.delta.set_count() {
         let set = initial
             .delta
@@ -587,23 +667,21 @@ pub fn initialize(
             .ok_or_else(|| refuse("missing admitted bootstrap set"))?;
         insert_consensus_set(state_transaction, network, set)?;
     }
-    if initial.purge == SccpLcPurgeV1::DiscardUnvetted {
-        reindex_strides(state_transaction, network)?;
+    if stage {
+        let until = prepared
+            .recovery_deadline_ms(
+                &profiles,
+                &WorldLightClientView(&*state_transaction.world),
+                &light_client,
+            )
+            .map_err(|error| native_attempt_error(state_transaction, error))?;
+        recovery::stage(state_transaction, light_client, proposal_id, until)?;
+    } else {
+        recovery::activate(state_transaction, light_client, proposal_id);
     }
     for checkpoint in initial.delta.checkpoints() {
         record_checkpoint(state_transaction, network, *checkpoint)?;
     }
-    state_transaction
-        .world
-        .emit_events(Some(SccpEvent::LightClientInitialized(
-            SccpLightClientInitializedV1 {
-                network,
-                latest_set_id: light_client.head.latest_set_id,
-                latest_finalized: light_client.head.latest_finalized,
-                state_hash: light_client.state_hash,
-                proposal_id,
-            },
-        )));
     Ok(())
 }
 
@@ -611,9 +689,8 @@ pub fn initialize(
 ///
 /// # Errors
 ///
-/// Fails for TON (its light client reads no checkpoints), when the light client is not
-/// installed, the checkpoint is malformed, or it conflicts with a stored checkpoint at the same
-/// height.
+/// Fails for TON, a frozen or missing client, or unless the action pins an exact, previously
+/// verified historical checkpoint (ordinary advances, proofs and backfill authenticate it).
 pub fn install_checkpoint(
     state_transaction: &mut StateTransaction<'_, '_>,
     action: &SccpInstallTrustedCheckpointActionV1,
@@ -649,7 +726,8 @@ pub fn install_checkpoint(
 /// Apply an enacted `FreezeLightClient` (§4.14.3).
 ///
 /// A light client that is already frozen keeps its original reason, so equivocation evidence
-/// is never overwritten.
+/// is never overwritten. Freezing a pending replacement explicitly cancels its
+/// activation and stops the destructive sweep.
 ///
 /// # Errors
 ///
@@ -664,7 +742,10 @@ pub fn freeze(
         .copied()
         .ok_or_else(|| refuse(format_args!("{} is not installed", network.profile_key())))?;
     if light_client.is_frozen() {
-        return Ok(());
+        if recovery::deadline(&*state_transaction.world, network).is_none_or(|until| until == 0) {
+            return Ok(());
+        }
+        recovery::cancel(state_transaction, network);
     }
     let reason = SccpLcFreezeReasonV1::Parliament(SccpLcParliamentFreezeV1 { proposal_id });
     light_client.frozen = Some(reason);
@@ -826,9 +907,9 @@ pub fn execute_report_equivocation(
     Ok(())
 }
 
-/// Verify an inbound or void `proof` against `network`'s light client at the executing block
-/// time, record the checkpoints it proved, and return the normalized source event (§4.12.1
-/// step 4).
+/// Verify an inbound or void `proof` of `route` against its source chain's light client at the
+/// executing block time, record the checkpoints it proved, and return the normalized source event
+/// (§4.12.1 step 4).
 ///
 /// The proof's verifier work is reserved under the `[zk.sccp]` limits first.
 ///
@@ -837,7 +918,7 @@ pub fn execute_report_equivocation(
 /// Fails when the light client is unusable or the proof does not verify.
 pub fn verify_source_proof(
     state_transaction: &mut StateTransaction<'_, '_>,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     proof: &SccpSourceProofBytesV1,
 ) -> Result<SccpAdmittedProofV1, Error> {
     let maximum = usize::try_from(state_transaction.zk().sccp.max_proof_bytes_per_proof.get())
@@ -854,12 +935,12 @@ pub fn verify_source_proof(
         .verify_proof(
             &profiles,
             &WorldLightClientView(&*state_transaction.world),
-            network,
+            route,
             state_transaction.block_unix_timestamp_ms(),
         )
         .map_err(|error| native_attempt_error(state_transaction, error))?;
     for checkpoint in verified.checkpoints.checkpoints() {
-        record_checkpoint(state_transaction, network, *checkpoint)?;
+        record_checkpoint(state_transaction, route.source_chain(), *checkpoint)?;
     }
     Ok(verified)
 }
@@ -948,77 +1029,112 @@ fn keeper_advance_keys(authority: &AccountId, network: SccpNetworkV1) -> SccpAdm
         .with_exclusive(&(norito::core::PayloadRef(authority), network))
 }
 
-/// Prune expired light-client sets and checkpoints, deleting at most `budget` records, and
-/// return the number deleted (§4.13.1).
+/// Visit at most `budget` authenticated sets and checkpoints across the source chains.
+/// Each table gets an independent share, including when another contains only permanent rows.
+/// Descending scans resume *below* the previous key even if that row was removed. New higher
+/// heights cannot keep moving the end of the current pass away. The next pass starts at the
+/// tip. The cursor and any removals commit and revert in the same World transaction.
 ///
-/// Sets go `set_retention_ms` after supersession; checkpoints go `checkpoint_prune_after_ms`
-/// after recording unless Parliament-installed or the lowest of their stride bucket.
-pub fn prune(state_transaction: &mut StateTransaction<'_, '_>, budget: usize) -> usize {
+/// Returns the number of deletions. The caller must propagate local State admission errors.
+pub fn prune(stx: &mut StateTransaction<'_, '_>, budget: usize) -> usize {
     use iroha_sccp::light_client::state::checkpoint_prune_due;
-    let now_ms = state_transaction.block_unix_timestamp_ms();
+    const STREAMS: usize = 2 * SCCP_LC_PROFILE_NETWORKS_V1.len();
+    let now_ms = stx.block_unix_timestamp_ms();
+    let start = (stx.block_height() % STREAMS as u64) as usize;
     let mut deleted = 0;
-    for network in SCCP_LC_PROFILE_NETWORKS_V1 {
-        let Some(params) = store::light_clients::get(&*state_transaction.world, &network)
-            .map(|client| client.params)
-        else {
+    for (index, network) in SCCP_LC_PROFILE_NETWORKS_V1.into_iter().enumerate() {
+        let Some(client) = store::light_clients::get(&*stx.world, &network).copied() else {
             continue;
         };
-        let mut cursor = 0;
-        while deleted < budget {
-            let next = store::light_client_sets::range(
-                &*state_transaction.world,
-                (network, cursor)..=(network, u64::MAX),
-            )
-            .next()
-            .map(|((_, id), set)| {
-                (
-                    *id,
-                    set.superseded_at_source_ms
-                        .is_some_and(|at| at.saturating_add(params.set_retention_ms) <= now_ms),
-                )
-            });
-            let Some((id, due)) = next else { break };
-            if due {
-                if store::light_client_sets::remove(state_transaction, (network, id)).is_none() {
-                    return deleted;
-                }
-                deleted += 1;
+        let share = |checkpoints: bool| {
+            let slot = 2 * index + usize::from(checkpoints);
+            let offset = (slot + STREAMS - start) % STREAMS;
+            budget / STREAMS + usize::from(offset < budget % STREAMS)
+        };
+        if client.is_frozen() {
+            // An ordinary freeze retains all evidence. Only an authorized replacement may
+            // spend the network's visits on destructive cleanup, one row per visit.
+            if let Some(until) =
+                recovery::deadline(&*stx.world, network).filter(|until| *until != 0)
+            {
+                deleted +=
+                    recovery::step(stx, network, client, until, share(true).max(share(false)));
             }
-            let Some(next) = id.checked_add(1) else { break };
-            cursor = next;
+            continue;
         }
-        let mut cursor = 0;
-        while deleted < budget {
-            let next = store::light_client_checkpoints::range(
-                &*state_transaction.world,
-                (network, cursor)..=(network, u64::MAX),
-            )
-            .next()
-            .map(|((_, height), checkpoint)| (*height, *checkpoint));
-            let Some((height, checkpoint)) = next else {
-                break;
-            };
-            let lowest = height
-                .checked_div(params.checkpoint_stride)
-                .and_then(|bucket| {
-                    store::light_client_stride_index::get(
-                        &*state_transaction.world,
-                        &(network, bucket),
-                    )
-                    .copied()
-                });
-            if checkpoint_prune_due(network, &checkpoint, &params, lowest, now_ms) {
-                if store::light_client_checkpoints::remove(state_transaction, (network, height))
-                    .is_none()
-                {
-                    return deleted;
-                }
-                deleted += 1;
+        let params = client.params;
+        for checkpoints in [false, true] {
+            let visits = share(checkpoints);
+            if visits == 0 {
+                continue;
             }
-            let Some(next) = height.checked_add(1) else {
-                break;
-            };
-            cursor = next;
+            let key = store::prune_cursor_key(network, checkpoints);
+            let previous = store::light_client_stride_index::get(&*stx.world, &key).copied();
+            let mut cursor = previous;
+            for _ in 0..visits {
+                use std::ops::Bound::{Excluded, Included};
+                let end =
+                    cursor.map_or(Included((network, u64::MAX)), |id| Excluded((network, id)));
+                let bounds = (Included((network, 0)), end);
+                let next = if checkpoints {
+                    store::light_client_checkpoints::range(&*stx.world, bounds)
+                        .next_back()
+                        .map(|((_, height), checkpoint)| {
+                            let lowest =
+                                height
+                                    .checked_div(params.checkpoint_stride)
+                                    .and_then(|bucket| {
+                                        store::light_client_stride_index::get(
+                                            &*stx.world,
+                                            &(network, bucket),
+                                        )
+                                        .copied()
+                                    });
+                            (
+                                *height,
+                                checkpoint_prune_due(network, checkpoint, &params, lowest, now_ms),
+                            )
+                        })
+                } else {
+                    store::light_client_sets::range(&*stx.world, bounds)
+                        .next_back()
+                        .map(|((_, id), set)| {
+                            (
+                                *id,
+                                set.superseded_at_source_ms.is_some_and(|at| {
+                                    at.saturating_add(params.set_retention_ms) <= now_ms
+                                }),
+                            )
+                        })
+                };
+                let Some((id, due)) = next else {
+                    cursor = None;
+                    break;
+                };
+                if due {
+                    let removed = if checkpoints {
+                        store::light_client_checkpoints::remove(stx, (network, id)).is_some()
+                    } else {
+                        store::light_client_sets::remove(stx, (network, id)).is_some()
+                    };
+                    if !removed {
+                        return deleted;
+                    }
+                    deleted += 1;
+                }
+                cursor = (id != 0).then_some(id);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            if cursor != previous {
+                if let Some(next) = cursor {
+                    store::light_client_stride_index::insert(stx, key, next)
+                        .expect("an external stream and a nonzero cursor are canonical");
+                } else {
+                    store::light_client_stride_index::remove(stx, key);
+                }
+            }
         }
     }
     deleted
@@ -1388,6 +1504,142 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn pruning_bounds_visits_even_when_all_rows_are_permanent_and_resumes_after_rollback() {
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let network = SccpNetworkV1::EthereumMainnet;
+        let checkpoint_key = store::prune_cursor_key(network, true);
+        let set_key = store::prune_cursor_key(network, false);
+        let budget = SCCP_LC_PROFILE_NETWORKS_V1.len() * 2;
+        {
+            let mut stx = block.transaction();
+            let mut client = installed(100);
+            client.params.checkpoint_prune_after_ms = 1;
+            client.params.set_retention_ms = 1;
+            store::light_clients::insert(&mut stx, network, client).unwrap();
+            for id in [0, 1, u64::MAX] {
+                record_checkpoint(
+                    &mut stx,
+                    network,
+                    checkpoint(id, SccpLcCheckpointOriginV1::Advance),
+                )
+                .unwrap();
+                insert_consensus_set(
+                    &mut stx,
+                    network,
+                    SccpLcConsensusSetRefV1 {
+                        set_id: id,
+                        valid_from_source_height: id,
+                        superseded_at_source_ms: (id == 1).then_some(0),
+                        set_bytes: &[1],
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(prune(&mut stx, 0), 0);
+            assert_eq!(prune(&mut stx, budget), 0);
+            for key in [checkpoint_key, set_key] {
+                assert_eq!(
+                    store::light_client_stride_index::get(&*stx.world, &key),
+                    Some(&u64::MAX)
+                );
+            }
+            stx.apply();
+        }
+        // First attempt is discarded. Both deletions and both cursor changes roll back.
+        for commit in [false, true] {
+            let mut stx = block.transaction();
+            assert_eq!(prune(&mut stx, budget), 2);
+            for key in [checkpoint_key, set_key] {
+                assert_eq!(
+                    store::light_client_stride_index::get(&*stx.world, &key),
+                    Some(&1)
+                );
+            }
+            if commit {
+                stx.apply();
+            }
+        }
+        let mut stx = block.transaction();
+        assert_eq!(prune(&mut stx, budget), 0);
+        for key in [checkpoint_key, set_key] {
+            assert!(!store::light_client_stride_index::contains(
+                &*stx.world,
+                &key
+            ));
+        }
+        assert_eq!(
+            store::light_client_stride_index::get(&*stx.world, &(network, 0)),
+            Some(&0)
+        );
+        assert_eq!(store::light_client_checkpoints::len(&*stx.world), 2);
+        assert_eq!(store::light_client_sets::len(&*stx.world), 2);
+    }
+
+    #[test]
+    fn growing_tips_cannot_starve_expired_checkpoints_on_any_source() {
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        let networks = [SccpNetworkV1::EthereumMainnet, SccpNetworkV1::BscMainnet];
+        let budget = SCCP_LC_PROFILE_NETWORKS_V1.len() * 2;
+        for network in networks {
+            let mut client = installed(100);
+            client.params.network = network;
+            client.params.checkpoint_prune_after_ms = 1;
+            store::light_clients::insert(&mut stx, network, client).unwrap();
+            for id in [0, 1, 100, 200] {
+                record_checkpoint(
+                    &mut stx,
+                    network,
+                    checkpoint(id, SccpLcCheckpointOriginV1::Advance),
+                )
+                .unwrap();
+            }
+        }
+        for (new_tip, scanned) in [(300, 200), (400, 100)] {
+            assert_eq!(prune(&mut stx, budget), 0);
+            for network in networks {
+                assert_eq!(
+                    store::light_client_stride_index::get(
+                        &*stx.world,
+                        &store::prune_cursor_key(network, true)
+                    ),
+                    Some(&scanned)
+                );
+                record_checkpoint(
+                    &mut stx,
+                    network,
+                    checkpoint(new_tip, SccpLcCheckpointOriginV1::Advance),
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(prune(&mut stx, budget), 2);
+        for network in networks {
+            assert!(!store::light_client_checkpoints::contains(
+                &*stx.world,
+                &(network, 1)
+            ));
+        }
+    }
+
+    #[test]
+    fn usable_client_must_still_be_inside_the_profile_horizon() {
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        let network = SccpNetworkV1::BscMainnet;
+        let mut client = installed(100);
+        client.params.network = network;
+        store::light_clients::insert(&mut stx, network, client).unwrap();
+        let profiles =
+            GENESIS_PROFILES.with_bsc(GENESIS_PROFILES.bsc.with_supported_until_ms(1_000));
+        assert!(is_usable(&*stx.world, &profiles, network, 1_000));
+        assert!(!is_usable(&*stx.world, &profiles, network, 1_001));
+    }
+
     fn installed(stride: u64) -> SccpLightClientV1 {
         let mut params =
             iroha_data_model::sccp::light_client::SccpLightClientParamsV1::defaults_for(
@@ -1427,6 +1679,205 @@ mod tests {
     }
 
     #[test]
+    fn frozen_recovery_refuses_orphans_pin_changes_and_scheduled_profile_changes() {
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        let network = SccpNetworkV1::EthereumMainnet;
+        let replacement = installed(8);
+        let pin = checkpoint(11, SccpLcCheckpointOriginV1::Parliament);
+        record_checkpoint(&mut stx, network, pin).unwrap();
+        assert!(recovery::prepare(&mut stx, &replacement, SccpLcPurgeV1::DiscardUnvetted).is_err());
+        store::light_clients::insert(&mut stx, network, replacement).unwrap();
+        let mut duplicate = pin;
+        duplicate.origin = SccpLcCheckpointOriginV1::Advance;
+        duplicate.recorded_at_taira_ms += 1;
+        record_checkpoint(&mut stx, network, duplicate).unwrap();
+        duplicate.data.state_root = Some([9; 32]);
+        assert!(record_checkpoint(&mut stx, network, duplicate).is_err());
+        assert_eq!(
+            store::light_client_checkpoints::get(&*stx.world, &(network, 11)),
+            Some(&pin)
+        );
+        freeze(
+            &mut stx,
+            &SccpFreezeLightClientActionV1 { network },
+            [2; 32],
+        )
+        .unwrap();
+        store::light_client_profiles::insert(
+            &mut stx,
+            (network, 2),
+            SccpLcProfileActivationV1 {
+                profile_hash: [3; 32],
+                activation_height: 3,
+                proposal_id: [4; 32],
+            },
+        )
+        .unwrap();
+        assert!(recovery::prepare(&mut stx, &replacement, SccpLcPurgeV1::DiscardUnvetted).is_err());
+        assert_eq!(recovery::deadline(&*stx.world, network), None);
+        assert_eq!(prune(&mut stx, 1_024), 0);
+    }
+
+    #[test]
+    fn verified_frozen_replacement_releases_only_after_cleanup_and_before_expiry() {
+        use iroha_data_model::{
+            block::BlockHeader,
+            sccp::light_client::{SccpLcInitExpectationV1, SccpLightClientParamsV1},
+        };
+        use iroha_sccp::test_support::bsc::SyntheticParliaChainV1;
+
+        let network = SccpNetworkV1::BscMainnet;
+        let chain = SyntheticParliaChainV1::new([17; 32], 5, 2);
+        let now = SyntheticParliaChainV1::time_ms(2_000) + 2_000;
+        let state = blank_state();
+        let mut block = state.block(BlockHeader::new(
+            std::num::NonZeroU64::new(2).unwrap(),
+            None,
+            None,
+            now,
+            0,
+        ));
+        let freeze_action = SccpFreezeLightClientActionV1 { network };
+        let mut action = SccpInitializeLightClientActionV1 {
+            network,
+            expected: SccpLcInitExpectationV1::Absent,
+            params: SccpLightClientParamsV1::defaults_for(network).unwrap(),
+            bootstrap: chain.bootstrap(1),
+        };
+        let profiles = SccpChainProfilesV1::latest();
+        {
+            let mut stx = block.transaction();
+            initialize(&mut stx, &action, [1; 32]).unwrap();
+            assert!(is_usable(&*stx.world, profiles, network, now));
+            record_checkpoint(
+                &mut stx,
+                network,
+                checkpoint(1_500, SccpLcCheckpointOriginV1::Advance),
+            )
+            .unwrap();
+            freeze(&mut stx, &freeze_action, [2; 32]).unwrap();
+            assert_eq!(prune(&mut stx, 1_024), 0);
+            assert_eq!(recovery::deadline(&*stx.world, network), None);
+            stx.apply();
+        }
+        action.expected = SccpLcInitExpectationV1::Unusable;
+        action.params.checkpoint_stride = 1_000;
+        let deadline = SyntheticParliaChainV1::time_ms(3_000) + 2_000;
+        action.params.ws_bound_ms = deadline - SyntheticParliaChainV1::time_ms(2_000);
+        action.bootstrap = chain.bootstrap(2);
+        {
+            let mut stx = block.transaction();
+            initialize(&mut stx, &action, [3; 32]).unwrap();
+            assert_eq!(recovery::deadline(&*stx.world, network), Some(deadline));
+            assert!(!is_usable(&*stx.world, profiles, network, now));
+            assert_eq!(prune(&mut stx, 0), 0);
+            assert_eq!(store::light_client_sets::len(&*stx.world), 2);
+            assert_eq!(store::light_client_checkpoints::len(&*stx.world), 3);
+            let pending = *store::light_clients::get(&*stx.world, &network).unwrap();
+            assert!(recovery::prepare(&mut stx, &pending, SccpLcPurgeV1::DiscardUnvetted).is_err());
+            stx.apply();
+        }
+        // Neither dropping a partial sweep nor an explicit cancellation may expose old rows.
+        {
+            let mut stx = block.transaction();
+            assert_eq!(prune(&mut stx, 8), 1);
+            freeze(&mut stx, &freeze_action, [4; 32]).unwrap();
+            assert_eq!(prune(&mut stx, 1_024), 0);
+            assert_eq!(recovery::deadline(&*stx.world, network), None);
+            assert!(!is_usable(&*stx.world, profiles, network, now));
+            assert!(store::light_client_checkpoints::contains(
+                &*stx.world,
+                &(network, 1_500)
+            ));
+        }
+        let mut stx = block.transaction();
+        assert_eq!(store::light_client_sets::len(&*stx.world), 2);
+        assert!(!is_usable(&*stx.world, profiles, network, now));
+        prune(&mut stx, 1_024);
+        assert!(is_usable(&*stx.world, profiles, network, now));
+        assert_eq!(store::light_client_sets::len(&*stx.world), 1);
+        assert!(store::light_client_sets::contains(
+            &*stx.world,
+            &(network, 2_000)
+        ));
+        assert_eq!(store::light_client_checkpoints::len(&*stx.world), 2);
+        for height in [1_000, 2_000] {
+            assert_eq!(
+                store::light_client_stride_index::get(&*stx.world, &(network, height / 1_000)),
+                Some(&height)
+            );
+            assert_eq!(
+                store::light_client_checkpoints::get(&*stx.world, &(network, height))
+                    .unwrap()
+                    .origin,
+                SccpLcCheckpointOriginV1::Parliament
+            );
+        }
+        assert_eq!(store::light_client_stride_index::len(&*stx.world), 2);
+        // Discard the fast completion. The next transaction-bearing block arrives exactly
+        // at the deadline with the previous block's staged replacement intact.
+        drop(stx);
+        block.commit_world_overlay_for_testing().unwrap();
+        let mut block = state.block(BlockHeader::new(
+            std::num::NonZeroU64::new(3).unwrap(),
+            None,
+            None,
+            deadline,
+            0,
+        ));
+        let mut stx = block.transaction();
+        assert_eq!(recovery::deadline(&*stx.world, network), Some(deadline));
+        prune(&mut stx, 1_024);
+        assert_eq!(recovery::deadline(&*stx.world, network), Some(0));
+        assert!(!is_usable(&*stx.world, profiles, network, deadline));
+        assert_eq!(prune(&mut stx, 1_024), 0);
+        action.bootstrap = chain.bootstrap(3);
+        stx.apply();
+        {
+            // Cleanup finished, but the replacement would still be checked by
+            // the outgoing verifier. Even the same-stride path must wait.
+            let mut pending = block.transaction();
+            store::light_client_profiles::insert(
+                &mut pending,
+                (network, 2),
+                SccpLcProfileActivationV1 {
+                    activation_height: 4,
+                    profile_hash: [3; 32],
+                    proposal_id: [4; 32],
+                },
+            )
+            .unwrap();
+            let error = initialize(&mut pending, &action, [5; 32]).unwrap_err();
+            assert!(
+                error.to_string().contains("pending light-client profile"),
+                "{error}"
+            );
+            assert_eq!(recovery::deadline(&*pending.world, network), Some(0));
+            assert!(store::light_client_sets::contains(
+                &*pending.world,
+                &(network, 2_000)
+            ));
+            assert!(!store::light_client_sets::contains(
+                &*pending.world,
+                &(network, 3_000)
+            ));
+            assert!(!is_usable(&*pending.world, profiles, network, deadline));
+        }
+        let mut stx = block.transaction();
+        initialize(&mut stx, &action, [5; 32]).unwrap();
+        assert!(is_usable(&*stx.world, profiles, network, deadline));
+        assert_eq!(recovery::deadline(&*stx.world, network), None);
+        assert_eq!(store::light_client_sets::len(&*stx.world), 1);
+        assert!(store::light_client_sets::contains(
+            &*stx.world,
+            &(network, 3_000)
+        ));
+        assert_eq!(store::light_client_checkpoints::len(&*stx.world), 3);
+    }
+
+    #[test]
     fn purge_and_reindex_preserve_parliament_and_other_chains_at_extreme_heights() {
         let state = blank_state();
         let mut block = state.block(header(2));
@@ -1437,6 +1888,14 @@ mod tests {
             let mut client = installed(8);
             client.params.network = chain;
             store::light_clients::insert(&mut stx, chain, client).unwrap();
+            for checkpoints in [false, true] {
+                store::light_client_stride_index::insert(
+                    &mut stx,
+                    store::prune_cursor_key(chain, checkpoints),
+                    7,
+                )
+                .unwrap();
+            }
             for id in [0, u64::MAX] {
                 insert_consensus_set(
                     &mut stx,
@@ -1459,7 +1918,12 @@ mod tests {
                 record_checkpoint(&mut stx, chain, checkpoint(height, origin)).unwrap();
             }
         }
-        purge(&mut stx, network, SccpLcPurgeV1::KeepStored).unwrap();
+        assert!(!recovery::prepare(&mut stx, &installed(8), SccpLcPurgeV1::KeepStored).unwrap());
+        assert!(recovery::prepare(&mut stx, &installed(16), SccpLcPurgeV1::KeepStored).is_err());
+        assert!(store::light_client_stride_index::contains(
+            &*stx.world,
+            &store::prune_cursor_key(network, true)
+        ));
         assert!(store::light_client_sets::contains(
             &*stx.world,
             &(network, u64::MAX)
@@ -1468,8 +1932,64 @@ mod tests {
             &*stx.world,
             &(network, 7)
         ));
-        purge(&mut stx, network, SccpLcPurgeV1::DiscardUnvetted).unwrap();
-        reindex_strides(&mut stx, network).unwrap();
+        for network in [network, other] {
+            freeze(
+                &mut stx,
+                &SccpFreezeLightClientActionV1 { network },
+                [1; 32],
+            )
+            .unwrap();
+        }
+        assert_eq!(prune(&mut stx, 1_024), 0, "freezing preserves evidence");
+        let mut replacement = installed(8);
+        let head = &mut replacement.head.latest_finalized;
+        head.source_height = u64::MAX;
+        head.block_hash = [2; 32];
+        head.source_time_ms = u64::MAX;
+        assert!(recovery::prepare(&mut stx, &replacement, SccpLcPurgeV1::DiscardUnvetted).unwrap());
+        insert_consensus_set(
+            &mut stx,
+            network,
+            SccpLcConsensusSetRefV1 {
+                set_id: replacement.head.latest_set_id,
+                valid_from_source_height: 0,
+                superseded_at_source_ms: None,
+                set_bytes: &[4],
+            },
+        )
+        .unwrap();
+        recovery::stage(&mut stx, replacement, [2; 32], 9_000).unwrap();
+        // One visit at a time, including both u64 boundaries. Every intermediate client
+        // must stay frozen, even after the old sets disappear.
+        for _ in 0..9 {
+            assert!(
+                store::light_clients::get(&*stx.world, &network)
+                    .unwrap()
+                    .is_frozen()
+            );
+            assert_eq!(recovery::deadline(&*stx.world, network), Some(9_000));
+            assert!(prune(&mut stx, 8) <= 1);
+        }
+        assert_eq!(recovery::deadline(&*stx.world, network), None);
+        assert!(
+            !store::light_clients::get(&*stx.world, &network)
+                .unwrap()
+                .is_frozen()
+        );
+        assert!(store::light_client_sets::contains(
+            &*stx.world,
+            &(network, 1)
+        ));
+        for checkpoints in [false, true] {
+            assert!(!store::light_client_stride_index::contains(
+                &*stx.world,
+                &store::prune_cursor_key(network, checkpoints)
+            ));
+            assert!(store::light_client_stride_index::contains(
+                &*stx.world,
+                &store::prune_cursor_key(other, checkpoints)
+            ));
+        }
         for id in [0, u64::MAX] {
             assert!(!store::light_client_sets::contains(
                 &*stx.world,
@@ -1566,6 +2086,25 @@ mod tests {
         }
     }
 
+    fn select_verifier(
+        stx: &mut StateTransaction<'_, '_>,
+        action: &SccpActivateLightClientProfileActionV1,
+    ) {
+        let descriptor = verifier::descriptor(
+            stx.world.runtime_selection().services_profile,
+            action.network,
+            SccpLcProfileRefV1 {
+                version: action.version,
+                profile_hash: action.profile_hash,
+            },
+        );
+        let id = descriptor.id().unwrap();
+        stx.world.runtime_definitions.insert(id, descriptor);
+        let active = &mut stx.world.runtime_selection.get_mut().active;
+        active.push(id);
+        active.sort_unstable();
+    }
+
     fn deferred(stx: &StateTransaction<'_, '_>) -> bool {
         stx.borrow_execution_deferral().is_some_and(|deferral| {
             deferral.reason() == ivm::error::ExecutionDeferral::VerifierArtifactsUnavailable
@@ -1581,7 +2120,20 @@ mod tests {
             let mut stx = block.transaction();
             let later = release_with(3);
             assert_eq!(newest_profile_version(&*stx.world, network), 1);
+            for release in [release_with(1), later] {
+                let error = activate_profile_in(&mut stx, &activation(2), [4; 32], &release)
+                    .expect_err("an unselected version is refused on both releases");
+                assert!(error.to_string().contains("runtime selection"));
+                assert!(!deferred(&stx));
+            }
+            let before = stx.world.runtime_selection().clone();
+            select_verifier(&mut stx, &activation(2));
             activate_profile_in(&mut stx, &activation(2), [4; 32], &later).expect("version 2");
+            assert!(!verifier::retains_profiles(&*stx.world, &before));
+            assert!(verifier::retains_profiles(
+                &*stx.world,
+                stx.world.runtime_selection()
+            ));
             assert_eq!(
                 store::light_client_profiles::get(&*stx.world, &(network, 2)),
                 Some(&SccpLcProfileActivationV1 {
@@ -1612,10 +2164,7 @@ mod tests {
             forged.profile_hash = [9; 32];
             let error =
                 activate_profile_in(&mut stx, &forged, [5; 32], &later).expect_err("another hash");
-            assert!(
-                error.to_string().contains("another profile hash"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("runtime selection"), "{error}");
             assert!(
                 !deferred(&stx),
                 "a hash mismatch is a deterministic refusal"
@@ -1624,6 +2173,7 @@ mod tests {
             taira.network = SccpNetworkV1::SoraTaira;
             activate_profile_in(&mut stx, &taira, [5; 32], &later).expect_err("Taira");
             // Versions may be skipped as long as they grow.
+            select_verifier(&mut stx, &activation(3));
             activate_profile_in(&mut stx, &activation(3), [6; 32], &later).expect("version 3");
             assert_eq!(newest_profile_version(&*stx.world, network), 3);
             stx.apply();
@@ -1633,6 +2183,7 @@ mod tests {
             let mut stx = block.transaction();
             let mut unknown = activation(3);
             unknown.version = 4;
+            select_verifier(&mut stx, &unknown);
             let error = activate_profile_in(&mut stx, &unknown, [7; 32], &release_with(3))
                 .expect_err("version 4 is not compiled");
             assert!(error.to_string().contains("not applied"), "{error}");
@@ -1647,6 +2198,7 @@ mod tests {
         let later = release_with(2);
         let mut block = state.block(header(5));
         let mut stx = block.transaction();
+        select_verifier(&mut stx, &activation(2));
         activate_profile_in(&mut stx, &activation(2), [4; 32], &later).expect("version 2");
         let genesis_hash = crate::state::sccp_genesis_policy_hash_v1();
         let world = &*stx.world;
@@ -1723,6 +2275,14 @@ mod tests {
         {
             let mut stx = block.transaction();
             record(&mut stx);
+            assert_eq!(
+                resolve_profiles(&*stx.world, 6, &release_with(2)),
+                Err(SccpLcProfileUnavailableV1::NotSelected {
+                    network,
+                    version: 2
+                })
+            );
+            select_verifier(&mut stx, &activation(2));
             let profiles = executing_profiles_in(&mut stx, &release_with(2)).expect("compiled");
             assert_eq!(profiles.ethereum, LATER_ETHEREUM[1]);
             assert!(!deferred(&stx));
@@ -1841,6 +2401,7 @@ mod tests {
         .expect("freeze");
         let frozen = *store::light_clients::get(&*stx.world, &network).expect("installed");
         assert!(frozen.is_frozen());
+        install_checkpoint(&mut stx, &action, [3; 32]).expect_err("cannot promote while frozen");
         assert_ne!(frozen.state_hash, installed(100).state_hash);
         freeze(
             &mut stx,

@@ -25,7 +25,6 @@ impl AnchorSender for MockAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -34,7 +33,7 @@ impl AnchorSender for MockAnchorSender {
             body.to_owned(),
             api_token.map(str::to_owned),
         ));
-        Ok(signed_anchor_receipt(base_id, body))
+        Ok(receipt_for_anchor_post(body))
     }
 }
 struct BlockingSentinelAnchorSender {
@@ -46,7 +45,6 @@ impl AnchorSender for BlockingSentinelAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -60,7 +58,7 @@ impl AnchorSender for BlockingSentinelAnchorSender {
         async_fs::create_dir(&self.sentinel_path)
             .await
             .expect("block sentinel path");
-        Ok(signed_anchor_receipt(base_id, body))
+        Ok(receipt_for_anchor_post(body))
     }
 }
 #[derive(Default)]
@@ -72,7 +70,6 @@ impl AnchorSender for FailingAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        _base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -96,7 +93,6 @@ impl AnchorSender for FirstFailingAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -115,7 +111,7 @@ impl AnchorSender for FirstFailingAnchorSender {
                 "anchor service unavailable for first upload",
             )));
         }
-        Ok(signed_anchor_receipt(base_id, body))
+        Ok(receipt_for_anchor_post(body))
     }
 }
 struct FirstBlockingSentinelAnchorSender {
@@ -127,7 +123,6 @@ impl AnchorSender for FirstBlockingSentinelAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -149,7 +144,7 @@ impl AnchorSender for FirstBlockingSentinelAnchorSender {
                 .await
                 .expect("block first sentinel path");
         }
-        Ok(signed_anchor_receipt(base_id, body))
+        Ok(receipt_for_anchor_post(body))
     }
 }
 
@@ -162,7 +157,6 @@ impl AnchorSender for StaticAnchorResponseSender {
     async fn send(
         &self,
         _endpoint: &Url,
-        _base_id: &str,
         _body: &str,
         _api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -170,13 +164,25 @@ impl AnchorSender for StaticAnchorResponseSender {
     }
 }
 
+fn anchor_signing_manifest(artifacts: &taikai_ingest::EnvelopeArtifacts) -> Vec<u8> {
+    let envelope = &artifacts.envelope;
+    build_ssm_bytes(
+        envelope.ingest.manifest_hash,
+        envelope.ingest.car.car_digest,
+        BlobDigest::from_hash(blake3_hash(&artifacts.envelope_bytes)),
+        envelope.segment_sequence,
+        1_750_000_000,
+    )
+}
+
 async fn write_minimal_taikai_anchor_artifacts(spool_dir: &Path, base_id: &str) {
     async_fs::create_dir_all(spool_dir)
         .await
         .expect("create spool");
+    let artifacts = taikai_envelope_fixture();
     async_fs::write(
         spool_dir.join(format!("taikai-envelope-{base_id}.norito")),
-        b"envelope-bytes",
+        &artifacts.envelope_bytes,
     )
     .await
     .expect("write envelope");
@@ -188,7 +194,7 @@ async fn write_minimal_taikai_anchor_artifacts(spool_dir: &Path, base_id: &str) 
     .expect("write indexes");
     async_fs::write(
         spool_dir.join(format!("taikai-ssm-{base_id}.norito")),
-        b"ssm-bytes",
+        anchor_signing_manifest(&artifacts),
     )
     .await
     .expect("write ssm");
@@ -196,7 +202,7 @@ async fn write_minimal_taikai_anchor_artifacts(spool_dir: &Path, base_id: &str) 
         spool_dir.join(format!(
             "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
         )),
-        b"ready-v1\n",
+        b"fragment-v1\n",
     )
     .await
     .expect("write readiness marker");
@@ -228,6 +234,14 @@ fn taikai_anchor_config(api_token: Option<&str>) -> DaTaikaiAnchor {
 }
 fn anchor_signer() -> KeyPair {
     checked_fixture_ed25519_keypair(0xA7)
+}
+fn receipt_for_anchor_post(request_body: &str) -> Vec<u8> {
+    let payload: Value = json::from_str(request_body).expect("anchor request JSON");
+    let base_id = payload
+        .get("base_id")
+        .and_then(Value::as_str)
+        .expect("the anchor must receive the replay identifier on the wire");
+    signed_anchor_receipt(base_id, request_body)
 }
 fn signed_anchor_receipt(base_id: &str, request_body: &str) -> Vec<u8> {
     signed_anchor_receipt_with_signer(base_id, request_body, &anchor_signer())
@@ -278,6 +292,348 @@ fn assert_path_remains_symlink(path: &Path, target: &Path) {
     assert!(target.exists(), "symlink target should not be removed");
 }
 #[tokio::test]
+async fn taikai_anchor_http_retry_recovers_exact_receipt_from_post_alone() {
+    let AnchorFixture {
+        _dir,
+        spool_dir,
+        base_id,
+    } = minimal_anchor_fixture(ANCHOR_BASE_ID).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let mut config = taikai_anchor_config(None);
+    config.endpoint =
+        Url::parse(&format!("http://{}/anchor", listener.local_addr().unwrap())).unwrap();
+    let calls = Arc::new(AsyncMutex::new(Vec::<String>::new()));
+    let http_calls = Arc::clone(&calls);
+    let app = axum::Router::new().route(
+        "/anchor",
+        axum::routing::post(move |body: String| {
+            let calls = Arc::clone(&http_calls);
+            async move {
+                let mut calls = calls.lock().await;
+                calls.push(body);
+                let receipt = receipt_for_anchor_post(&calls[0]);
+                if calls.len() == 1 {
+                    // Simulate losing the response after durable acceptance.
+                    (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+                } else if calls.len() == 2 {
+                    // A signed body on a redirect cannot complete delivery.
+                    (axum::http::StatusCode::TEMPORARY_REDIRECT, receipt)
+                } else {
+                    (axum::http::StatusCode::OK, receipt)
+                }
+            }
+        }),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .expect("serve anchor fixture");
+    });
+    let sentinel = spool_dir.join(format!("taikai-anchor-{base_id}.ok"));
+    let source = spool_dir.join(format!("taikai-envelope-{base_id}.norito"));
+    let sender = taikai_ingest::HttpAnchorSender::new(config.request_timeout).unwrap();
+    let err = process_batch(&spool_dir, &config, &sender)
+        .await
+        .expect_err("first reply is lost");
+    assert!(err.contains("503"), "{err}");
+    assert!(source.is_file() && !sentinel.exists());
+    let capture =
+        fs::read_to_string(spool_dir.join(format!("taikai-anchor-request-{base_id}.json")))
+            .unwrap();
+    let restarted = taikai_ingest::HttpAnchorSender::new(config.request_timeout).unwrap();
+    let err = process_batch(&spool_dir, &config, &restarted)
+        .await
+        .expect_err("redirect must fail closed");
+    assert!(err.contains("307"), "{err}");
+    assert!(source.is_file() && !sentinel.exists());
+    process_batch(&spool_dir, &config, &restarted)
+        .await
+        .expect("retry over HTTP");
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read(&sentinel).unwrap(),
+        signed_anchor_receipt(base_id, &capture)
+    );
+    process_batch(&spool_dir, &config, &restarted)
+        .await
+        .expect("receipt suppresses further POSTs");
+    assert_eq!(
+        calls.lock().await.as_slice(),
+        &[capture.clone(), capture.clone(), capture]
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn taikai_anchor_never_retires_a_capture_replaced_in_flight() {
+    struct ReplacingSender(PathBuf);
+    #[async_trait]
+    impl AnchorSender for ReplacingSender {
+        async fn send(
+            &self,
+            _endpoint: &Url,
+            body: &str,
+            _api_token: Option<&str>,
+        ) -> Result<Vec<u8>, AnchorSendError> {
+            let mut replacement = body.as_bytes().to_vec();
+            replacement[0] ^= 1;
+            fs::write(&self.0, replacement)?;
+            Ok(receipt_for_anchor_post(body))
+        }
+    }
+
+    let AnchorFixture {
+        _dir,
+        spool_dir,
+        base_id,
+    } = minimal_anchor_fixture(ANCHOR_BASE_ID).await;
+    let sender = ReplacingSender(spool_dir.join(format!("taikai-anchor-request-{base_id}.json")));
+    let err = process_batch(&spool_dir, &taikai_anchor_config(None), &sender)
+        .await
+        .unwrap_err();
+    assert!(err.contains("capture changed during delivery"), "{err}");
+    assert!(
+        spool_dir
+            .join(format!("taikai-envelope-{base_id}.norito"))
+            .is_file()
+    );
+    assert!(
+        !spool_dir
+            .join(format!("taikai-anchor-{base_id}.ok"))
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn taikai_anchor_independent_fragments_reach_the_receiver_concurrently() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RendezvousSender {
+        pairs: tokio::sync::Barrier,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    #[async_trait]
+    impl AnchorSender for RendezvousSender {
+        async fn send(
+            &self,
+            _endpoint: &Url,
+            body: &str,
+            _api_token: Option<&str>,
+        ) -> Result<Vec<u8>, AnchorSendError> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            self.pairs.wait().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(receipt_for_anchor_post(body))
+        }
+    }
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join(TAIKAI_SPOOL_SUBDIR);
+    for seq in 0..taikai::TAIKAI_ANCHOR_BATCH_MAX {
+        let id = format!("{seq:08x}{}", &ANCHOR_BASE_ID[8..]);
+        write_minimal_taikai_anchor_artifacts(&spool, &id).await;
+    }
+    let sender = RendezvousSender {
+        pairs: tokio::sync::Barrier::new(2),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    };
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        process_batch(&spool, &taikai_anchor_config(None), &sender),
+    )
+    .await
+    .expect("the first POST must not block the next independent fragment")
+    .expect("fragment processing");
+    assert!((2..=8).contains(&sender.peak.load(Ordering::SeqCst)));
+    assert_eq!(sender.active.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "900 signed HTTP uploads with durable captures and acknowledgements"]
+async fn taikai_anchor_900_arrival_burst_with_persistent_first_page_failures() {
+    // Thirty arrivals per second for a 30-second poll. This measures the
+    // worker only, excluding media production, admission and poll latency.
+    const ARRIVALS: usize = 900;
+    const FAILURES: usize = taikai::TAIKAI_ANCHOR_BATCH_MAX;
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join(TAIKAI_SPOOL_SUBDIR);
+    fs::create_dir(&spool).unwrap();
+    let fixture = taikai_envelope_fixture();
+    let suffix = ANCHOR_BASE_ID.splitn(4, '-').nth(3).unwrap();
+    let base_id = |sequence: usize| format!("00000001-0000000000000002-{sequence:016x}-{suffix}");
+    for sequence in (0..ARRIVALS).rev() {
+        let id = base_id(sequence);
+        let mut envelope = fixture.envelope.clone();
+        envelope.segment_sequence = sequence as u64;
+        let bytes = to_bytes(&envelope).unwrap();
+        let ssm = build_ssm_bytes(
+            envelope.ingest.manifest_hash,
+            envelope.ingest.car.car_digest,
+            BlobDigest::from_hash(blake3_hash(&bytes)),
+            envelope.segment_sequence,
+            1_750_000_000,
+        );
+        fs::write(spool.join(format!("taikai-envelope-{id}.norito")), bytes).unwrap();
+        fs::write(
+            spool.join(format!("taikai-indexes-{id}.json")),
+            &fixture.indexes_json,
+        )
+        .unwrap();
+        fs::write(spool.join(format!("taikai-ssm-{id}.norito")), ssm).unwrap();
+        fs::write(
+            spool.join(format!("taikai-ready-{id}.ok")),
+            b"fragment-v1\n",
+        )
+        .unwrap();
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = taikai_anchor_config(None);
+    config.endpoint =
+        Url::parse(&format!("http://{}/anchor", listener.local_addr().unwrap())).unwrap();
+    let calls = Arc::new(AsyncMutex::new(
+        BTreeMap::<String, (blake3::Hash, usize)>::new(),
+    ));
+    let received = Arc::clone(&calls);
+    let signer = Arc::new(anchor_signer());
+    let app = axum::Router::new().route(
+        "/anchor",
+        axum::routing::post(move |body: String| {
+            let calls = Arc::clone(&received);
+            let signer = Arc::clone(&signer);
+            async move {
+                let payload: Value = json::from_str(&body).unwrap();
+                let id = payload.get("base_id").and_then(Value::as_str).unwrap();
+                let sequence = usize::from_str_radix(id.split('-').nth(2).unwrap(), 16).unwrap();
+                let digest = blake3_hash(body.as_bytes());
+                let attempt = {
+                    let mut calls = calls.lock().await;
+                    let entry = calls.entry(id.to_owned()).or_insert((digest, 0));
+                    assert_eq!(entry.0, digest, "retry must be byte-identical");
+                    entry.1 += 1;
+                    entry.1
+                };
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if sequence < FAILURES && attempt <= 2 {
+                    (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        signed_anchor_receipt_with_signer(id, &body, &signer),
+                    )
+                }
+            }
+        }),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let sender = taikai_ingest::HttpAnchorSender::new(config.request_timeout).unwrap();
+    for pass in 1..=3 {
+        let started = std::time::Instant::now();
+        let result = process_batch(&spool, &config, &sender).await;
+        let elapsed = started.elapsed();
+        eprintln!(
+            "Taikai burst pass {pass} took {elapsed:?} for {} POSTs with a 10 ms loopback delay",
+            if pass == 1 { ARRIVALS } else { FAILURES }
+        );
+        if pass < 3 {
+            assert!(result.unwrap_err().contains("503"));
+        } else {
+            result.unwrap();
+        }
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), ARRIVALS);
+        for sequence in 0..ARRIVALS {
+            let id = base_id(sequence);
+            assert_eq!(calls[&id].1, if sequence < FAILURES { pass } else { 1 });
+            assert_eq!(
+                spool.join(format!("taikai-envelope-{id}.norito")).exists(),
+                sequence < FAILURES && pass < 3
+            );
+        }
+        let retained = fs::read_dir(&spool)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("taikai-anchor-") && name.ends_with(".ok")
+            })
+            .count();
+        assert_eq!(retained, taikai::TAIKAI_ANCHOR_ACK_RETENTION_MAX);
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn taikai_anchor_failed_page_cannot_starve_later_ready_envelopes() {
+    let dir = tempdir().expect("tempdir");
+    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
+    let base_ids = (0..taikai::TAIKAI_ANCHOR_BATCH_MAX + 2)
+        .map(|sequence| format!("{sequence:08x}{}", &ANCHOR_BASE_ID[8..]))
+        .collect::<Vec<_>>();
+    for id in base_ids.iter().rev() {
+        write_minimal_taikai_anchor_artifacts(&spool_dir, id).await;
+    }
+    let config = taikai_anchor_config(None);
+    let failing = FailingAnchorSender::default();
+    process_batch(&spool_dir, &config, &failing)
+        .await
+        .expect_err("all POSTs fail");
+    let calls = failing.calls.lock().await;
+    assert_eq!(calls.len(), base_ids.len(), "exactly one attempt per id");
+    for ((_, body, _), id) in calls.iter().zip(&base_ids) {
+        let payload: Value = json::from_str(body).unwrap();
+        assert_eq!(
+            payload.get("base_id").and_then(Value::as_str),
+            Some(id.as_str())
+        );
+    }
+    drop(calls);
+    for id in &base_ids[..taikai::TAIKAI_ANCHOR_BATCH_MAX] {
+        fs::write(
+            spool_dir.join(format!("taikai-indexes-{id}.json")),
+            b"invalid",
+        )
+        .unwrap();
+    }
+    let healthy = MockAnchorSender::default();
+    process_batch(&spool_dir, &config, &healthy)
+        .await
+        .expect_err("first page remains corrupt");
+    assert_eq!(healthy.calls.lock().await.len(), 2);
+    for (index, id) in base_ids.iter().enumerate() {
+        let delivered = index >= taikai::TAIKAI_ANCHOR_BATCH_MAX;
+        assert_eq!(
+            spool_dir.join(format!("taikai-anchor-{id}.ok")).is_file(),
+            delivered
+        );
+        assert_eq!(
+            spool_dir
+                .join(format!("taikai-envelope-{id}.norito"))
+                .is_file(),
+            !delivered
+        );
+    }
+}
+#[tokio::test]
 async fn taikai_collect_pending_uploads_sorts_by_base_id() {
     let dir = tempdir().expect("tempdir");
     let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
@@ -310,11 +666,27 @@ async fn taikai_anchor_collection_waits_for_durable_readiness_marker() {
             .await
             .expect("incomplete upload collection")
             .is_empty(),
-        "an envelope must remain invisible until its durable receipt publishes readiness"
+        "an envelope must remain invisible until its authorized pin publishes readiness"
     );
-    async_fs::write(&ready_path, b"ready-v1\n")
+    async_fs::write(&ready_path, b"fragment-v1\n")
         .await
         .expect("restore readiness marker");
+    let journal =
+        iroha_fs::PrivateDirectory::open_or_create(spool_dir.join("pending-pins")).unwrap();
+    let stream = hex::encode(Hash::new(b"stream").as_ref());
+    journal
+        .write_atomic(
+            &stream,
+            ANCHOR_BASE_ID.as_bytes(),
+            iroha_fs::PublishMode::CreateNew,
+        )
+        .unwrap();
+    let err = collect_pending_uploads(&spool_dir)
+        .await
+        .err()
+        .expect("journal must block delivery");
+    assert!(err.contains("publication is still pending"), "{err}");
+    journal.remove_private(&stream).unwrap();
     assert_eq!(
         collect_pending_uploads(&spool_dir)
             .await
@@ -366,6 +738,12 @@ async fn taikai_anchor_processing_continues_after_candidate_load_failure() {
 }
 #[tokio::test]
 async fn taikai_anchor_processing_generates_payload_and_sentinel() {
+    for committed in [false, true] {
+        check_checkpoint_anchor_retirement(committed).await;
+    }
+}
+
+async fn check_checkpoint_anchor_retirement(committed: bool) {
     let dir = tempdir().expect("tempdir");
     let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
     async_fs::create_dir_all(&spool_dir)
@@ -373,7 +751,10 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
         .expect("create spool");
     let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let envelope_path = spool_dir.join(format!("taikai-envelope-{base_id}.norito"));
-    async_fs::write(&envelope_path, b"envelope-bytes")
+    let artifacts = taikai_envelope_fixture();
+    let envelope: TaikaiSegmentEnvelopeV1 =
+        norito::decode_from_bytes(&artifacts.envelope_bytes).unwrap();
+    async_fs::write(&envelope_path, &artifacts.envelope_bytes)
         .await
         .expect("write envelope");
     let indexes = TaikaiEnvelopeIndexes {
@@ -396,32 +777,55 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
         .await
         .expect("write indexes");
     let ssm_path = spool_dir.join(format!("taikai-ssm-{base_id}.norito"));
-    async_fs::write(&ssm_path, b"ssm-bytes")
-        .await
-        .expect("write ssm");
+    let ssm = anchor_signing_manifest(&artifacts);
+    async_fs::write(&ssm_path, &ssm).await.expect("write ssm");
     async_fs::write(
         spool_dir.join(format!(
             "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
         )),
-        b"ready-v1\n",
+        b"window-v1\n",
     )
     .await
     .expect("write readiness marker");
-    let trm_bytes = sample_trm_bytes();
+    assert!(
+        collect_pending_uploads(&spool_dir)
+            .await
+            .err()
+            .expect("both checkpoint artifacts missing")
+            .contains("incomplete Taikai checkpoint")
+    );
+    let mut trm: TaikaiRoutingManifestV1 = norito::decode_from_bytes(&sample_trm_bytes()).unwrap();
+    trm.segment_window =
+        TaikaiSegmentWindow::new(envelope.segment_sequence, envelope.segment_sequence);
+    trm.renditions[0].ssm_range = trm.segment_window;
+    trm.renditions[0].latest_manifest_hash = envelope.ingest.manifest_hash;
+    trm.renditions[0].latest_car = envelope.ingest.car.clone();
+    let trm_bytes = to_bytes(&trm).unwrap();
     let trm_path = spool_dir.join(format!("taikai-trm-{base_id}.norito"));
     async_fs::write(&trm_path, &trm_bytes)
         .await
         .expect("write trm");
+    assert!(
+        collect_pending_uploads(&spool_dir)
+            .await
+            .err()
+            .expect("missing lineage hint")
+            .contains("incomplete Taikai checkpoint")
+    );
+    let previous_digest = hex::encode([0xab; 32]);
     let mut lineage_hint = Map::new();
     lineage_hint.insert("version".into(), Value::from(1));
     lineage_hint.insert("alias_namespace".into(), Value::from("sora"));
     lineage_hint.insert("alias_name".into(), Value::from("docs"));
     lineage_hint.insert(
         "previous_manifest_digest_hex".into(),
-        Value::from("cafebabe"),
+        Value::from(previous_digest.clone()),
     );
-    lineage_hint.insert("previous_window_start_sequence".into(), Value::from(1));
-    lineage_hint.insert("previous_window_end_sequence".into(), Value::from(120));
+    lineage_hint.insert("previous_window_start_sequence".into(), Value::from(0));
+    lineage_hint.insert(
+        "previous_window_end_sequence".into(),
+        Value::from(envelope.segment_sequence - 1),
+    );
     lineage_hint.insert("previous_updated_unix".into(), Value::from(1_234_567));
     let lineage_value = Value::Object(lineage_hint.clone());
     let lineage_path = spool_dir.join(format!("taikai-lineage-{base_id}.json"));
@@ -433,6 +837,31 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
     )
     .await
     .expect("write lineage hint");
+    assert!(
+        collect_pending_uploads(&spool_dir)
+            .await
+            .err()
+            .expect("missing slots")
+            .contains("failed to seal Taikai window")
+    );
+    taikai::window::store_segment(dir.path(), &trm.alias_binding, &envelope).unwrap();
+    if committed {
+        let mut guard = taikai_ingest::TrmLineageGuard::new(dir.path(), &trm.alias_binding)
+            .expect("open routing lineage")
+            .expect("lineage enabled");
+        guard
+            .commit(
+                TaikaiSegmentWindow::new(0, envelope.segment_sequence - 1),
+                &previous_digest,
+            )
+            .expect("commit preceding window");
+        guard
+            .commit(
+                trm.segment_window,
+                &hex::encode(blake3_hash(&trm_bytes).as_bytes()),
+            )
+            .expect("commit acknowledged checkpoint");
+    }
     let anchor_cfg = taikai_anchor_config(Some("secret-token"));
     let pending = collect_pending_uploads(&spool_dir)
         .await
@@ -441,17 +870,27 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
     assert_eq!(pending[0].base_id(), base_id);
     let payload: Value = norito::json::from_str(pending[0].body()).expect("payload json");
     assert_eq!(
+        payload.get("base_id").and_then(Value::as_str),
+        Some(base_id)
+    );
+    assert_eq!(
         payload.get("envelope_base64").and_then(Value::as_str),
-        Some(BASE64.encode(b"envelope-bytes")).as_deref()
+        Some(BASE64.encode(&artifacts.envelope_bytes)).as_deref()
     );
     assert_eq!(
         payload.get("ssm_base64").and_then(Value::as_str),
-        Some(BASE64.encode(b"ssm-bytes")).as_deref()
+        Some(BASE64.encode(&ssm)).as_deref()
     );
     assert_eq!(
         payload.get("trm_base64").and_then(Value::as_str),
         Some(BASE64.encode(&trm_bytes)).as_deref()
     );
+    let seal = payload.get("window_seal").expect("sealed window");
+    assert_eq!(
+        seal.get("records").and_then(Value::as_array).unwrap().len(),
+        1
+    );
+    assert!(seal.get("root").is_some());
     assert_eq!(payload.get("lineage_hint"), Some(&lineage_value));
     let request_capture = spool_dir.join(format!(
         "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
@@ -482,6 +921,22 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
     assert_eq!(calls[0].0, anchor_cfg.endpoint);
     assert_eq!(calls[0].2.as_deref(), anchor_cfg.api_token.as_deref());
     assert_eq!(calls[0].1, pending[0].body());
+    assert!(!trm_path.exists(), "checkpoint TRM should be retired");
+    assert!(!lineage_path.exists(), "checkpoint hint should be retired");
+    // A per-upload hint alone is not a durable lineage head. Retirement
+    // must preserve the occupied slot until the alias ledger is committed.
+    let mut conflicting = envelope.clone();
+    conflicting.wallclock_unix_ms += 1;
+    let slot = taikai::window::validate_segment(dir.path(), &trm.alias_binding, &conflicting);
+    if committed {
+        slot.expect("a signed checkpoint matching the committed lineage reclaims its slot");
+    } else {
+        assert_eq!(
+            slot.expect_err("the acknowledged media sequence must still be occupied")
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+    }
     let sentinel = spool_dir.join(format!(
         "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
     ));
@@ -1248,7 +1703,7 @@ async fn taikai_anchor_collection_rejects_missing_required_artifacts() {
         spool_dir.join(format!(
             "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
         )),
-        b"ready-v1\n",
+        b"fragment-v1\n",
     )
     .await
     .expect("write readiness marker");
@@ -1548,427 +2003,157 @@ fn taikai_trm_lineage_guard_requires_exact_contiguous_successor() {
         .commit(successor.segment_window, &successor_digest)
         .expect("the exact contiguous authoritative window must remain valid");
 }
-struct StagedTaikaiLineageFixture {
-    _dir: tempfile::TempDir,
-    spool_dir: PathBuf,
-    receipt_log: DaReceiptLog,
-    manifest: TaikaiRoutingManifestV1,
-    trm_bytes: Vec<u8>,
-    trm_path: PathBuf,
-    digest: String,
-    lane_id: LaneId,
-    epoch: u64,
-    sequence: u64,
-    receipt: DaIngestReceipt,
-    fingerprint: ReplayFingerprint,
-}
-impl StagedTaikaiLineageFixture {
-    fn append_receipt(&self) {
-        assert!(matches!(
-            self.receipt_log
-                .append(
-                    LaneEpoch::new(self.lane_id, self.epoch),
-                    self.sequence,
-                    &self.receipt.clone(),
-                    self.fingerprint,
-                )
-                .expect("append exact durable receipt"),
-            ReceiptInsertOutcome::Stored { .. }
-        ));
-    }
-}
-fn staged_taikai_lineage_fixture(seed: u8) -> StagedTaikaiLineageFixture {
+#[test]
+fn taikai_trm_lineage_guard_allows_exact_committed_ingest_retry() {
     let dir = tempdir().expect("tempdir");
-    let spool_dir = dir.path().join("spool");
-    let cursor_store =
-        Arc::new(ReplayCursorStore::empty(dir.path().join("cursors")).expect("cursor store"));
-    let signer = checked_fixture_ed25519_keypair(seed);
-    let receipt_log = open_receipt_log(&dir.path().join("receipts"), &cursor_store, &signer)
-        .expect("receipt log");
+    let root = dir.path();
     let mut manifest = sample_trm_manifest();
     manifest.segment_window = TaikaiSegmentWindow::new(0, 15);
-    let alias = manifest.alias_binding.clone();
-    let trm_bytes = to_bytes(&manifest).expect("encode routing manifest");
-    let digest = hex::encode(blake3_hash(&trm_bytes).as_bytes());
-    let lane_id = LaneId::new(7);
-    let epoch = 42;
-    let sequence = 0;
-    let receipt = test_receipt(&signer, lane_id, epoch, sequence, seed);
-    let fingerprint = receipt_fingerprint(&receipt);
-    let trm_path = {
-        let mut guard = taikai_ingest::TrmLineageGuard::new(&spool_dir, &alias)
-            .expect("guard")
-            .expect("enabled");
-        guard.validate(&manifest, &digest).expect("fresh lineage");
-        guard
-            .stage_ingest(
-                manifest.segment_window,
-                &digest,
-                lane_id,
-                epoch,
-                sequence,
-                &receipt.storage_ticket,
-                &fingerprint,
-            )
-            .expect("stage pending lineage");
-        let envelope = taikai_envelope_fixture();
-        taikai_ingest::persist_envelope(
-            &spool_dir,
-            lane_id,
-            epoch,
-            sequence,
-            &receipt.storage_ticket,
-            &fingerprint,
-            &envelope.envelope_bytes,
-        )
-        .expect("persist pending lineage envelope")
-        .expect("enabled pending lineage envelope path");
-        taikai_ingest::persist_trm(
-            &spool_dir,
-            lane_id,
-            epoch,
-            sequence,
-            &receipt.storage_ticket,
-            &fingerprint,
-            &trm_bytes,
-        )
+    manifest.renditions[0].ssm_range = manifest.segment_window;
+    manifest.validate().expect("valid routing manifest");
+    let bytes = to_bytes(&manifest).expect("encode routing manifest");
+    let digest = hex::encode(blake3_hash(&bytes).as_bytes());
+    let lane = LaneId::new(7);
+    let ticket = StorageTicketId::new([0x67; 32]);
+    let fingerprint = ReplayFingerprint::from(*ticket.as_bytes());
+    taikai_ingest::persist_envelope(
+        root,
+        lane,
+        42,
+        0,
+        &ticket,
+        &fingerprint,
+        &taikai_envelope_fixture().envelope_bytes,
+    )
+    .expect("persist envelope")
+    .expect("enabled envelope path");
+    let trm_path = taikai_ingest::persist_trm(root, lane, 42, 0, &ticket, &fingerprint, &bytes)
         .expect("persist routing manifest")
-        .expect("enabled routing manifest path")
+        .expect("enabled routing manifest path");
+    let open = || {
+        taikai_ingest::TrmLineageGuard::new(root, &manifest.alias_binding)
+            .expect("open lineage")
+            .expect("enabled")
     };
-    StagedTaikaiLineageFixture {
-        _dir: dir,
-        spool_dir,
-        receipt_log,
-        manifest,
-        trm_bytes,
-        trm_path,
-        digest,
-        lane_id,
-        epoch,
-        sequence,
-        receipt,
-        fingerprint,
-    }
-}
-#[test]
-fn taikai_pending_lineage_without_durable_receipt_is_discarded() {
-    let fixture = staged_taikai_lineage_fixture(0x66);
-    assert!(
-        taikai_lineage_artifact_path(
-            &fixture.spool_dir,
-            TAIKAI_TRM_PENDING_PREFIX,
-            TAIKAI_TRM_PENDING_SUFFIX,
+    let validate = |guard: &taikai_ingest::TrmLineageGuard| {
+        guard.validate_ingest_retry(
+            &manifest,
+            &digest,
+            lane,
+            42,
+            0,
+            &ticket,
+            &fingerprint,
+            &bytes,
         )
-        .is_some(),
-        "staging should create a pending lineage record"
-    );
-
-    taikai_ingest::recover_pending_lineages(&fixture.spool_dir, &fixture.receipt_log)
-        .expect("receipt-less pending lineage should be discarded");
-
-    assert!(
-        taikai_lineage_artifact_path(
-            &fixture.spool_dir,
-            TAIKAI_TRM_PENDING_PREFIX,
-            TAIKAI_TRM_PENDING_SUFFIX,
-        )
-        .is_none(),
-        "receipt-less recovery must remove the pending lineage record"
-    );
-    assert!(
-        taikai_lineage_artifact_path(
-            &fixture.spool_dir,
-            TAIKAI_TRM_LINEAGE_PREFIX,
-            TAIKAI_TRM_LINEAGE_SUFFIX,
-        )
-        .is_none(),
-        "receipt-less recovery must not advance authoritative lineage"
-    );
-    let guard =
-        taikai_ingest::TrmLineageGuard::new(&fixture.spool_dir, &fixture.manifest.alias_binding)
-            .expect("recovered guard")
-            .expect("enabled");
-    assert_eq!(
-        guard
-            .validate_ingest_retry(
-                &fixture.manifest,
-                &fixture.digest,
-                fixture.lane_id,
-                fixture.epoch,
-                fixture.sequence,
-                &fixture.receipt.storage_ticket,
-                &fixture.fingerprint,
-                &fixture.trm_bytes,
-            )
-            .expect("discarded pending lineage must remain fresh"),
-        taikai_ingest::TrmLineageValidation::Fresh
-    );
-}
-#[test]
-fn taikai_trm_lineage_guard_allows_exact_staged_ingest_retry() {
-    let fixture = staged_taikai_lineage_fixture(0x67);
-    fixture.append_receipt();
-
-    taikai_ingest::recover_pending_lineages(&fixture.spool_dir, &fixture.receipt_log)
-        .expect("promote receipt-backed pending lineage");
-
-    assert!(
-        taikai_lineage_artifact_path(
-            &fixture.spool_dir,
-            TAIKAI_TRM_PENDING_PREFIX,
-            TAIKAI_TRM_PENDING_SUFFIX,
-        )
-        .is_none(),
-        "successful recovery must remove the pending lineage record"
-    );
-    assert!(
-        taikai_lineage_artifact_path(
-            &fixture.spool_dir,
-            TAIKAI_TRM_LINEAGE_PREFIX,
-            TAIKAI_TRM_LINEAGE_SUFFIX,
-        )
-        .is_some(),
-        "exact receipt and TRM must promote authoritative lineage"
-    );
-    let guard =
-        taikai_ingest::TrmLineageGuard::new(&fixture.spool_dir, &fixture.manifest.alias_binding)
-            .expect("retry guard")
-            .expect("enabled");
-    let validation = guard
-        .validate_ingest_retry(
-            &fixture.manifest,
-            &fixture.digest,
-            fixture.lane_id,
-            fixture.epoch,
-            fixture.sequence,
-            &fixture.receipt.storage_ticket,
-            &fixture.fingerprint,
-            &fixture.trm_bytes,
-        )
-        .expect("exact staged retry must be admitted");
-    assert_eq!(
-        validation,
-        taikai_ingest::TrmLineageValidation::ExactArtifactRetry
-    );
-    assert!(
-        taikai_ingest::TrmLineageValidation::Fresh.records_alias_rotation(),
-        "fresh lineage must emit one alias-rotation event"
-    );
-    assert!(
-        !validation.records_alias_rotation(),
-        "an exact retry must not emit a duplicate alias-rotation event"
-    );
-    let err = guard
-        .validate_ingest_retry(
-            &fixture.manifest,
-            &fixture.digest,
-            fixture.lane_id,
-            fixture.epoch,
-            fixture.sequence + 1,
-            &fixture.receipt.storage_ticket,
-            &fixture.fingerprint,
-            &fixture.trm_bytes,
-        )
-        .expect_err("a receipt-backed lineage must admit only the exact retry coordinates");
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        err.1.contains("already accepted"),
-        "unexpected inexact retry error: {err:?}"
-    );
-}
-#[test]
-fn taikai_pending_lineage_with_tampered_trm_is_not_promoted() {
-    let fixture = staged_taikai_lineage_fixture(0x69);
-    fixture.append_receipt();
-    fs::write(&fixture.trm_path, b"tampered routing manifest")
-        .expect("tamper staged routing manifest");
-
-    let err = taikai_ingest::recover_pending_lineages(&fixture.spool_dir, &fixture.receipt_log)
-        .expect_err("tampered staged TRM must not promote receipt-backed lineage");
-    assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        err.1.contains("digest mismatch"),
-        "unexpected tampered-TRM recovery error: {err:?}"
-    );
-    assert!(
-        taikai_lineage_artifact_path(
-            &fixture.spool_dir,
-            TAIKAI_TRM_LINEAGE_PREFIX,
-            TAIKAI_TRM_LINEAGE_SUFFIX,
-        )
-        .is_none(),
-        "tampered staged TRM must not create authoritative lineage"
-    );
-    assert!(
-        taikai_lineage_artifact_path(
-            &fixture.spool_dir,
-            TAIKAI_TRM_PENDING_PREFIX,
-            TAIKAI_TRM_PENDING_SUFFIX,
-        )
-        .is_some(),
-        "failed recovery should retain pending state for operator inspection"
-    );
-}
-#[test]
-fn taikai_pending_lineage_recovery_rejects_nonzero_origin() {
-    let fixture = staged_taikai_lineage_fixture(0x6A);
-    let pending_path = taikai_lineage_artifact_path(
-        &fixture.spool_dir,
-        TAIKAI_TRM_PENDING_PREFIX,
-        TAIKAI_TRM_PENDING_SUFFIX,
-    )
-    .expect("pending lineage path");
-    let mut pending: Value =
-        json::from_slice(&fs::read(&pending_path).expect("read pending lineage record"))
-            .expect("decode pending lineage record");
-    pending
-        .as_object_mut()
-        .expect("pending lineage object")
-        .insert("window_start_sequence".into(), Value::from(1_u64));
-    fs::write(
-        &pending_path,
-        json::to_string(&pending)
-            .expect("encode malformed pending lineage")
-            .as_bytes(),
-    )
-    .expect("write malformed pending lineage");
-
-    let err = taikai_ingest::recover_pending_lineages(&fixture.spool_dir, &fixture.receipt_log)
-        .expect_err("a nonzero pending root must not become authoritative");
-    assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        err.1.contains("must start at sequence 0"),
-        "unexpected pending-root error: {err:?}"
-    );
-    assert!(
-        taikai_lineage_artifact_path(
-            &fixture.spool_dir,
-            TAIKAI_TRM_LINEAGE_PREFIX,
-            TAIKAI_TRM_LINEAGE_SUFFIX,
-        )
-        .is_none(),
-        "invalid pending root must not create authoritative lineage"
-    );
-}
-#[test]
-fn taikai_pending_lineage_recovery_rejects_window_gap() {
-    let fixture = staged_taikai_lineage_fixture(0x6B);
-    fixture.append_receipt();
-    taikai_ingest::recover_pending_lineages(&fixture.spool_dir, &fixture.receipt_log)
-        .expect("promote the root lineage");
-
-    let next_digest = trm_digest_hex(0xBC);
+    };
     {
-        let mut guard = taikai_ingest::TrmLineageGuard::new(
-            &fixture.spool_dir,
-            &fixture.manifest.alias_binding,
-        )
-        .expect("successor guard")
-        .expect("enabled");
-        guard
-            .stage_ingest(
-                TaikaiSegmentWindow::new(16, 23),
-                &next_digest,
-                fixture.lane_id,
-                fixture.epoch,
-                1,
-                &fixture.receipt.storage_ticket,
-                &fixture.fingerprint,
-            )
-            .expect("stage exact successor before tampering it into a gap");
-    }
-    let pending_path = taikai_lineage_artifact_path(
-        &fixture.spool_dir,
-        TAIKAI_TRM_PENDING_PREFIX,
-        TAIKAI_TRM_PENDING_SUFFIX,
-    )
-    .expect("pending lineage path");
-    let mut pending: Value =
-        json::from_slice(&fs::read(&pending_path).expect("read pending lineage record"))
-            .expect("decode pending lineage record");
-    pending
-        .as_object_mut()
-        .expect("pending lineage object")
-        .insert("window_start_sequence".into(), Value::from(17_u64));
-    fs::write(
-        &pending_path,
-        json::to_string(&pending)
-            .expect("encode gapped pending lineage")
-            .as_bytes(),
-    )
-    .expect("write gapped pending lineage");
-
-    let err = taikai_ingest::recover_pending_lineages(&fixture.spool_dir, &fixture.receipt_log)
-        .expect_err("a gapped pending successor must not become authoritative");
-    assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        err.1.contains("expected contiguous successor 16"),
-        "unexpected pending-gap error: {err:?}"
-    );
-    let lineage_path = taikai_lineage_artifact_path(
-        &fixture.spool_dir,
-        TAIKAI_TRM_LINEAGE_PREFIX,
-        TAIKAI_TRM_LINEAGE_SUFFIX,
-    )
-    .expect("root lineage must remain authoritative");
-    let lineage: Value =
-        json::from_slice(&fs::read(lineage_path).expect("read authoritative lineage"))
-            .expect("decode authoritative lineage");
-    assert_eq!(
-        lineage.get("window_end_sequence").and_then(Value::as_u64),
-        Some(15),
-        "failed gap recovery must not advance the authoritative head"
-    );
-}
-#[test]
-fn taikai_pending_lineage_recovery_rejects_terminal_and_oversized_windows() {
-    for (label, end_sequence) in [
-        ("terminal", u64::MAX),
-        (
-            "oversized",
-            iroha_data_model::taikai::TAIKAI_SEGMENT_WINDOW_MAX_SEQUENCES_V1,
-        ),
-    ] {
-        let fixture = staged_taikai_lineage_fixture(0x68);
-        fixture.append_receipt();
-        let pending_path = taikai_lineage_artifact_path(
-            &fixture.spool_dir,
-            TAIKAI_TRM_PENDING_PREFIX,
-            TAIKAI_TRM_PENDING_SUFFIX,
-        )
-        .expect("pending lineage path");
-        let mut pending: Value =
-            json::from_slice(&fs::read(&pending_path).expect("read pending lineage record"))
-                .expect("decode pending lineage record");
-        pending
-            .as_object_mut()
-            .expect("pending lineage object")
-            .insert("window_end_sequence".into(), Value::from(end_sequence));
-        fs::write(
-            &pending_path,
-            json::to_string(&pending)
-                .expect("encode malformed pending lineage")
-                .as_bytes(),
-        )
-        .expect("write malformed pending lineage");
-
-        let err = taikai_ingest::recover_pending_lineages(&fixture.spool_dir, &fixture.receipt_log)
-            .expect_err("invalid pending window must not be promoted");
-        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR, "case: {label}");
-        assert!(
-            err.1.contains("invalid segment window"),
-            "unexpected {label} pending-lineage error: {err:?}"
-        );
+        let mut guard = open();
+        let fresh = validate(&guard).expect("spooled proposal is still fresh");
+        assert_eq!(fresh, taikai_ingest::TrmLineageValidation::Fresh);
+        assert!(fresh.records_alias_rotation());
         assert!(
             taikai_lineage_artifact_path(
-                &fixture.spool_dir,
+                root,
                 TAIKAI_TRM_LINEAGE_PREFIX,
-                TAIKAI_TRM_LINEAGE_SUFFIX,
+                TAIKAI_TRM_LINEAGE_SUFFIX
             )
             .is_none(),
-            "{label} pending state must not advance authoritative lineage"
+            "preflight must leave the window open"
+        );
+        guard
+            .commit_ingest(
+                manifest.segment_window,
+                &digest,
+                lane,
+                42,
+                0,
+                &ticket,
+                &fingerprint,
+            )
+            .expect("atomically commit lineage with the pin coordinates");
+    }
+
+    let path = taikai_lineage_state_path(root);
+    let committed = fs::read(&path).expect("read committed lineage");
+    let retry = validate(&open()).expect("recover exact pin after restart");
+    assert_eq!(
+        retry,
+        taikai_ingest::TrmLineageValidation::ExactArtifactRetry
+    );
+    assert!(!retry.records_alias_rotation());
+
+    let mut altered = bytes.clone();
+    altered[0] ^= 1;
+    fs::write(&trm_path, altered).expect("replace with equal-length corrupt bytes");
+    let error = validate(&open()).expect_err("changed bytes cannot authorize an exact retry");
+    assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(error.1.contains("different bytes"), "{error:?}");
+    fs::remove_file(&trm_path).expect("remove invalid routing manifest");
+    let error = validate(&open()).expect_err("losing the TRM must never reopen the window");
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(error.1.contains("already accepted"), "{error:?}");
+    assert_eq!(fs::read(&path).unwrap(), committed);
+    fs::write(&trm_path, bytes.as_slice()).expect("restore original routing manifest");
+    assert_eq!(validate(&open()).expect("retry after repair"), retry);
+}
+
+#[test]
+fn taikai_trm_lineage_guard_rejects_invalid_ingest_without_advancing_the_head() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let alias = sample_trm_manifest().alias_binding;
+    let commit = |sequence, start, end, seed| {
+        let mut guard = taikai_ingest::TrmLineageGuard::new(root, &alias)
+            .expect("open lineage")
+            .expect("enabled");
+        guard.commit_ingest(
+            TaikaiSegmentWindow::new(start, end),
+            &trm_digest_hex(seed),
+            LaneId::new(7),
+            42,
+            sequence,
+            &StorageTicketId::new([seed; 32]),
+            &ReplayFingerprint::from([seed; 32]),
+        )
+    };
+    let error = commit(0, 1, 15, 0x6A).expect_err("nonzero origin");
+    assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(error.1.contains("must start at sequence 0"), "{error:?}");
+    for end in [
+        u64::MAX,
+        iroha_data_model::taikai::TAIKAI_SEGMENT_WINDOW_MAX_SEQUENCES_V1,
+    ] {
+        let error = commit(0, 0, end, 0x6A).expect_err("invalid inclusive window");
+        assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(error.1.contains("window"), "{error:?}");
+        assert_mutated_lineage_state_rejected(
+            |value| {
+                value
+                    .as_object_mut()
+                    .expect("lineage object")
+                    .insert("window_end_sequence".into(), Value::from(end));
+            },
+            "invalid segment window",
         );
     }
+    assert!(
+        taikai_lineage_artifact_path(root, TAIKAI_TRM_LINEAGE_PREFIX, TAIKAI_TRM_LINEAGE_SUFFIX)
+            .is_none()
+    );
+
+    commit(0, 0, 15, 0x6A).expect("valid root");
+    let path = taikai_lineage_state_path(root);
+    let original = fs::read(&path).expect("read authoritative head");
+    let error = commit(1, 17, 23, 0x6B).expect_err("gapped successor");
+    assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        error.1.contains("expected contiguous successor 16"),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    commit(1, 16, 23, 0x6B).expect("exact successor remains valid after rejection");
+    assert_ne!(fs::read(&path).unwrap(), original);
 }
 #[test]
 fn taikai_trm_lineage_guard_rejects_retry_from_legacy_lineage_without_provenance() {

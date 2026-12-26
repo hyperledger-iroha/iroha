@@ -267,7 +267,7 @@ bash ./stop.sh
   `KURA_STORE_DIR` override peer configuration, so keep them unset.
 - `iroha --help` and `kagami localnet --help` list the other commands. `kagami localnet up`, `status`, `logs` and `down`
   manage a network for you.
-- Do not use `scripts/run_local_swarm.sh`; it is out of date.
+- `scripts/deploy_localnet.sh --smoke-transfer` starts a disposable localnet and exercises an ordinary paid transfer.
 
 **Other ways in.**
 - The integration-test harness can drive the prebuilt binaries:

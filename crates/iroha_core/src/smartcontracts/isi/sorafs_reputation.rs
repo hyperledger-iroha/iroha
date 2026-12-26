@@ -4113,7 +4113,14 @@ iroha_data_model::sorafs::reputation::ReputationJournalPolicyOriginV1::Network(
     }
     #[test]
     fn journal_successor_rejects_gaps_reordering_and_bad_block_indexes() {
-        let account = AccountId::new(iroha_crypto::KeyPair::random().public_key().clone());
+        // The account is also the token recorder, which policy validation requires to be a
+        // single-key Ed25519 account whatever the default algorithm is.
+        let account = AccountId::new(
+            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+                .expect("Ed25519 recorder fixture key")
+                .public_key()
+                .clone(),
+        );
         let policy = iroha_data_model::sorafs::reputation::ReputationJournalAuthorityPolicyV1 {
             version: 1,
             revision: 1,

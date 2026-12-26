@@ -439,7 +439,8 @@ public final class ConfidentialAssetToriiClientTests {
         "alice@universal",
         message -> sign(message),
         Long.valueOf(1_700_000_000_000L),
-        nonce);
+        nonce,
+        org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
   }
 
   private static KeyPair generateKeyPair() {

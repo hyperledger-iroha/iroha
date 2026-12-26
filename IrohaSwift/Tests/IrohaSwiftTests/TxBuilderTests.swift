@@ -4,7 +4,7 @@ import XCTest
 private final class StubPipelineClient: ToriiTransactionSubmitting {
     var submitted: [Data] = []
     var observedIdempotencyKeys: [String?] = []
-    var result: Swift.Result<ToriiSubmitTransactionResponse?, Error> = .success(makeSubmitReceipt())
+    var result: Swift.Result<ToriiSubmitTransactionResponse?, Error> = .success(nil)
     var queuedResults: [Swift.Result<ToriiSubmitTransactionResponse?, Error>] = []
 
     func submitTransaction(data: Data,
@@ -12,23 +12,8 @@ private final class StubPipelineClient: ToriiTransactionSubmitting {
         submitted.append(data)
         observedIdempotencyKeys.append(idempotencyKey)
         let nextResult = queuedResults.isEmpty ? result : queuedResults.removeFirst()
-        switch nextResult {
-        case .success(let response):
-            return response
-        case .failure(let error):
-            throw error
-        }
+        return try nextResult.get()
     }
-}
-
-private func makeSubmitReceipt() -> ToriiSubmitTransactionResponse {
-    ToriiSubmitTransactionResponse(
-        payload: .init(entrypointHash: String(repeating: "d", count: 64),
-                       submittedAtMs: 1,
-                       submittedAtHeight: 2,
-                       signer: "signer"),
-        signature: "deadbeef"
-    )
 }
 
 private struct StubTransportError: Error {}
@@ -36,8 +21,6 @@ private struct StubTransportError: Error {}
 private final class PipelineURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var statuses: [(kind: String, resolvedFrom: String)] = []
-    private static var submitStatusCode: Int = 202
-    private static var submitBody: Data = PipelineURLProtocol.defaultSubmitBody
     private static var submitResponses: [(Int, Data)] = []
     private static var observedPaths: [String] = []
     private static var observedIdempotencyKeys: [String?] = []
@@ -67,11 +50,17 @@ private final class PipelineURLProtocol: URLProtocol {
     override func stopLoading() { }
 
     private func sendResponse(code: Int, body: Data) {
+        var headers = ["Content-Type": "application/json"]
+        // These SDK tests use the default idempotency key, the envelope's exact hash.
+        if code == 202, let hash = request.value(forHTTPHeaderField: "Idempotency-Key") {
+            headers["x-iroha-entrypoint-hash"] = hash
+            headers["x-iroha-signed-transaction-hash"] = hash
+        }
         guard let client = client, let url = request.url,
               let response = HTTPURLResponse(url: url,
                                               statusCode: code,
                                               httpVersion: "HTTP/1.1",
-                                              headerFields: ["Content-Type": "application/json"]) else {
+                                              headerFields: headers) else {
             return
         }
         client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -96,15 +85,13 @@ private final class PipelineURLProtocol: URLProtocol {
 
     static func configureSubmissions(responses: [(Int, Data?)] = []) {
         lock.lock()
-        submitResponses = responses.map { ($0.0, $0.1 ?? defaultSubmitBody) }
+        submitResponses = responses.map { ($0.0, $0.1 ?? Data()) }
         lock.unlock()
     }
 
     static func reset() {
         lock.lock()
         statuses = []
-        submitStatusCode = 202
-        submitBody = defaultSubmitBody
         submitResponses = []
         observedPaths = []
         observedIdempotencyKeys = []
@@ -147,7 +134,7 @@ private final class PipelineURLProtocol: URLProtocol {
         if !submitResponses.isEmpty {
             return submitResponses.removeFirst()
         }
-        return (submitStatusCode, submitBody)
+        return (202, Data())
     }
 
     private static func makeStatusBody(hash: String, kind: String, resolvedFrom: String) -> Data {
@@ -164,20 +151,6 @@ private final class PipelineURLProtocol: URLProtocol {
             "resolved_from": resolvedFrom
         ]
         return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
-    }
-
-    private static var defaultSubmitBody: Data {
-        let body: [String: Any] = [
-            "payload": [
-                "entrypoint_hash": String(repeating: "d", count: 64),
-                "signed_transaction_hash": NSNull(),
-                "submitted_at_ms": 1,
-                "submitted_at_height": 2,
-                "signer": "signer"
-            ],
-            "signature": "deadbeef"
-        ]
-        return (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
     }
 
     private static func recordRequest(_ request: URLRequest) {
@@ -302,6 +275,7 @@ final class TxBuilderTests: XCTestCase {
         _ = try signed.readCompactField()
         let payload = try signed.readCompactField()
         XCTAssertEqual(try signed.readCompactField(), Data([0]), file: file, line: line)
+        try XCTAssertBoundSingleKeyWitness(try signed.readCompactField(), payload: payload, file: file, line: line)
         XCTAssertEqual(signed.remaining(), 0, file: file, line: line)
 
         var transaction = CanonicalNoritoReader(data: payload)
@@ -504,6 +478,10 @@ final class TxBuilderTests: XCTestCase {
         let payload = try signedReader.readCompactField()
         XCTAssertTrue(keypair.privateKey.publicKey.isValidSignature(signature, for: IrohaHash.hash(payload)))
         XCTAssertEqual(try signedReader.readCompactField(), Data([0]))
+        XCTAssertEqual(
+            try signedReader.readCompactField(),
+            AuthorityWitness.single(algorithm: .ed25519, publicKey: keypair.publicKey).encode()
+        )
         XCTAssertEqual(signedReader.remaining(), 0)
         var payloadReader = CanonicalNoritoReader(data: payload)
         let domainPayload = try payloadReader.readCompactField()
@@ -1472,10 +1450,8 @@ final class TxBuilderTests: XCTestCase {
         waitForExpectations(timeout: 1)
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testSubmitEnvelopeAsync() async throws {
+    private func makeSubmitEnvelope(_ sdk: IrohaSDK) throws -> SignedTransactionEnvelope {
         try requireEd25519Encoder()
-        let stub = StubPipelineClient()
         let keypair = try Keypair.generate()
         let authority = try AccountId.make(publicKey: keypair.publicKey, algorithm: "ed25519")
         let transfer = TransferRequest(networkId: Self.fixtureNetworkId,
@@ -1485,10 +1461,67 @@ final class TxBuilderTests: XCTestCase {
                                        destination: authority,
                                        description: nil,
                                        feePayment: .authority(chargeLimits: [], gasLimit: nil),)
+        return try sdk.buildSignedTransfer(transfer: transfer, keypair: keypair)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitEnvelopeAsync() async throws {
+        let stub = StubPipelineClient()
         let sdk = IrohaSDK(toriiClient: stub, baseURL: URL(string: "https://example.test")!)
-        let envelope = try sdk.buildSignedTransfer(transfer: transfer, keypair: keypair)
+        let envelope = try makeSubmitEnvelope(sdk)
         try await sdk.submit(envelope: envelope)
         XCTAssertEqual(stub.submitted.count, 1)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitRequiresBothReceiptHashesFromDelegate() async throws {
+        let stub = StubPipelineClient()
+        let sdk = IrohaSDK(toriiClient: stub, baseURL: URL(string: "https://example.test")!)
+        let envelope = try makeSubmitEnvelope(sdk)
+        let hash = envelope.hashHex
+        let other = String(repeating: "b", count: 64)
+        let cases: [(String, String?)] = [(other, hash), (hash, nil), (hash, other), (hash, hash)]
+        for (entrypoint, signed) in cases {
+            stub.result = .success(ToriiSubmitTransactionResponse(
+                payload: .init(entrypointHash: entrypoint, submittedAtMs: 1, submittedAtHeight: 1,
+                               signer: Self.fixtureClaimAccountMultihash, signedTransactionHash: signed),
+                signature: Self.fixtureClaimSignatureHex
+            ))
+            let count = stub.submitted.count
+            do {
+                try await sdk.submit(envelope: envelope)
+                XCTAssertEqual(entrypoint, hash)
+                XCTAssertEqual(signed, hash)
+            } catch ToriiClientError.invalidPayload(let message) {
+                XCTAssertFalse(entrypoint == hash && signed == hash)
+                XCTAssertTrue(message.contains(hash))
+            }
+            XCTAssertEqual(stub.submitted.count, count + 1)
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitCancellationPreventsDispatchBeforeAndDuringKeyCreation() async throws {
+        for cancelBeforeFactory in [true, false] {
+            let stub = StubPipelineClient()
+            let options = PipelineSubmitOptions { envelope in
+                XCTAssertFalse(cancelBeforeFactory)
+                withUnsafeCurrentTask { $0?.cancel() }
+                return envelope.hashHex
+            }
+            let sdk = IrohaSDK(toriiClient: stub, baseURL: URL(string: "https://example.test")!,
+                               pipelineSubmitOptions: options)
+            let envelope = try makeSubmitEnvelope(sdk)
+            let submission = Task {
+                if cancelBeforeFactory { withUnsafeCurrentTask { $0?.cancel() } }
+                try await sdk.submit(envelope: envelope)
+            }
+            do {
+                try await submission.value
+                XCTFail("Cancelled submission must not be dispatched")
+            } catch is CancellationError {}
+            XCTAssertTrue(stub.submitted.isEmpty)
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -2066,6 +2099,28 @@ final class TxBuilderTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitAndWaitChecksPollPrerequisitesBeforeSubmitting() async throws {
+        let stub = StubPipelineClient()
+        let sdk = IrohaSDK(toriiClient: stub, baseURL: URL(string: "https://example.test")!)
+        let envelope = SignedTransactionEnvelope(
+            norito: Data([1]), signedTransaction: Data([1]), payload: nil,
+            transactionHash: Data(repeating: 0xdd, count: 32)
+        )
+        do {
+            _ = try await sdk.submitAndWait(envelope: envelope, pollOptions: .init(maxAttempts: 0))
+            XCTFail("Invalid poll options must prevent submission")
+        } catch ToriiClientError.invalidPayload {
+            XCTAssertTrue(stub.submitted.isEmpty)
+        }
+        do {
+            _ = try await sdk.submitAndWait(envelope: envelope)
+            XCTFail("Missing REST client must prevent submission")
+        } catch IrohaSDKError.restClientUnavailable {
+            XCTAssertTrue(stub.submitted.isEmpty)
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testSubmitAndWaitAsyncSucceeds() async throws {
         try requireEd25519Encoder()
         PipelineURLProtocol.reset()
@@ -2327,7 +2382,7 @@ final class TxBuilderTests: XCTestCase {
         let stub = StubPipelineClient()
         stub.queuedResults = [
             .failure(ToriiClientError.transport(StubTransportError())),
-            .success(makeSubmitReceipt()),
+            .success(nil),
         ]
         let sdk = IrohaSDK(toriiClient: stub,
                            baseURL: URL(string: "https://example.test")!)
@@ -2356,7 +2411,7 @@ final class TxBuilderTests: XCTestCase {
         let stub = StubPipelineClient()
         stub.queuedResults = [
             .failure(ToriiClientError.api(ToriiAPIError(status: 503, message: "unavailable"))),
-            .success(makeSubmitReceipt()),
+            .success(nil),
         ]
         let sdk = IrohaSDK(toriiClient: stub,
                            baseURL: URL(string: "https://example.test")!)
@@ -2399,7 +2454,7 @@ final class TxBuilderTests: XCTestCase {
             let stub = StubPipelineClient()
             stub.queuedResults = [
                 .failure(ToriiClientError.api(ToriiAPIError(status: code, message: "redirect rejected"))),
-                .success(makeSubmitReceipt()),
+                .success(nil),
             ]
             let sdk = IrohaSDK(toriiClient: stub,
                                baseURL: URL(string: "https://example.test")!)
@@ -2447,6 +2502,24 @@ final class TxBuilderTests: XCTestCase {
             )
             XCTAssertEqual(status.status.kind, "Applied", cachedKind)
             XCTAssertEqual(status.resolvedFrom, "state", cachedKind)
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testPollPipelineStatusDoesNotDispatchAfterDeadline() async throws {
+        PipelineURLProtocol.reset()
+        PipelineURLProtocol.configure(statuses: ["Queued", "Applied"])
+        let sdk = try makePipelineSDK()
+        do {
+            _ = try await sdk.pollPipelineStatus(
+                hashHex: Self.pipelineHash,
+                pollOptions: .init(pollInterval: 1, timeout: 0.25, maxAttempts: 2)
+            )
+            XCTFail("A second read would be past the deadline")
+        } catch PipelineStatusError.timeout(let hash, let attempts) {
+            XCTAssertEqual(hash, Self.pipelineHash)
+            XCTAssertEqual(attempts, 1)
+            XCTAssertEqual(PipelineURLProtocol.drainObservedPaths(), ["/v1/pipeline/transactions/status"])
         }
     }
 

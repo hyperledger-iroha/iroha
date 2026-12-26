@@ -4,21 +4,19 @@ from __future__ import annotations
 
 import base64
 import copy
-import importlib.util
 import json
-import struct
-import sys
 from pathlib import Path
 
 import pytest
 
-
-MODULE_PATH = Path(__file__).resolve().parents[1] / "check_swift_fixtures.py"
-SPEC = importlib.util.spec_from_file_location("check_swift_fixtures", MODULE_PATH)
-assert SPEC is not None and SPEC.loader is not None
-MODULE = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = MODULE
-SPEC.loader.exec_module(MODULE)
+import check_swift_fixtures as MODULE
+from norito_fixture_builders import canonical_frame, charge_limit, signed_transaction
+from norito_fixture_frame import (
+    SIGNED_TRANSACTION_SCHEMA,
+    TRANSACTION_PAYLOAD_SCHEMA,
+    iroha_hash_hex,
+    signed_transaction_entrypoint_hash_hex,
+)
 
 OTHER_CANONICAL_NETWORK_ID = (
     "hash:1111111111111111111111111111111111111111111111111111111111111111#4667"
@@ -36,40 +34,6 @@ def write(root: Path, relative: str, contents: str | bytes) -> None:
 
 def dump(root: Path, relative: str, value: object) -> None:
     write(root, relative, json.dumps(value, indent=2, sort_keys=True) + "\n")
-
-
-def signed_envelope(name: str, payload: bytes) -> bytes:
-    signature = name.encode("utf-8")
-    return (
-        MODULE.compact_length(len(signature))
-        + signature
-        + MODULE.compact_length(len(payload))
-        + payload
-        + b"\x00"
-    )
-
-
-def crc64_xz(data: bytes) -> int:
-    crc = 0xFFFF_FFFF_FFFF_FFFF
-    for value in data:
-        crc ^= value
-        for _ in range(8):
-            crc = (crc >> 1) ^ 0xC96C_5795_D787_0F42 if crc & 1 else crc >> 1
-    return crc ^ 0xFFFF_FFFF_FFFF_FFFF
-
-
-def canonical_frame(payload: bytes, schema: bytes) -> bytes:
-    return b"".join(
-        (
-            b"NRT0\x00\x00",
-            schema,
-            b"\x00",
-            struct.pack("<Q", len(payload)),
-            struct.pack("<Q", crc64_xz(payload)),
-            b"\x02",
-            payload,
-        )
-    )
 
 
 def payload_body(name: str, *, shared: bool) -> dict:
@@ -107,14 +71,14 @@ def payload_body(name: str, *, shared: bool) -> dict:
 
 
 def manifest_entry(name: str, body: dict, payload: bytes, *, shared: bool = False) -> dict:
-    signed_bare = signed_envelope(name, payload)
+    signed_bare = signed_transaction(payload, name.encode("utf-8"))
     payload_bytes = (
-        canonical_frame(payload, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
+        canonical_frame(payload, TRANSACTION_PAYLOAD_SCHEMA)
         if shared
         else payload
     )
     signed_bytes = (
-        canonical_frame(signed_bare, MODULE.SIGNED_TRANSACTION_SCHEMA)
+        canonical_frame(signed_bare, SIGNED_TRANSACTION_SCHEMA)
         if shared
         else signed_bare
     )
@@ -127,9 +91,9 @@ def manifest_entry(name: str, body: dict, payload: bytes, *, shared: bool = Fals
         "network_id": body["network_id"],
         "nonce": body["nonce"],
         "payload_base64": base64.b64encode(payload_bytes).decode("ascii"),
-        "payload_hash": MODULE.iroha_hash(payload_bytes),
+        "payload_hash": iroha_hash_hex(payload_bytes),
         "signed_base64": base64.b64encode(signed_bytes).decode("ascii"),
-        "signed_hash": MODULE.signed_transaction_entrypoint_hash(signed_bare),
+        "signed_hash": signed_transaction_entrypoint_hash_hex(signed_bare),
         "signed_len": len(signed_bytes),
         "time_to_live_ms": body["time_to_live_ms"],
     }
@@ -176,7 +140,7 @@ def populate_valid_corpus(tmp_path: Path) -> tuple[Path, Path, dict, dict]:
     write(
         source,
         shared_manifest_entry["encoded_file"],
-        canonical_frame(shared_bytes, MODULE.TRANSACTION_PAYLOAD_SCHEMA),
+        canonical_frame(shared_bytes, TRANSACTION_PAYLOAD_SCHEMA),
     )
 
     swift_payloads = []
@@ -615,118 +579,8 @@ def test_swift_fee_payer_is_exact_authority(tmp_path: Path, payer: object) -> No
         MODULE.compare(source, target)
 
 
-def _charge_limit(
-    kind: object = "nexus",
-    max_amount: object = "1",
-    *,
-    asset_definition_id: object = "asset",
-    value: object = None,
-) -> dict:
-    return {
-        "asset_definition_id": asset_definition_id,
-        "kind": {"kind": kind, "value": value},
-        "max_amount": max_amount,
-    }
-
-
-def _validate_shared_charge_limits(limits: object) -> None:
-    MODULE.validate_fee_payment(
-        {
-            "payer": "authority",
-            "value": {"charge_limits": limits, "gas_limit": None},
-        },
-        "fee payment",
-        shared=True,
-    )
-
-
-def test_shared_fee_payment_accepts_positive_canonical_quantity_limits_in_kind_order() -> None:
-    _validate_shared_charge_limits(
-        [
-            _charge_limit("nexus", "0." + "0" * 27 + "1"),
-            _charge_limit(
-                "pipeline_gas", MODULE.MAX_QUANTITY_MANTISSA_TEXT
-            ),
-        ]
-    )
-
-
 @pytest.mark.parametrize(
-    "max_amount",
-    [
-        None,
-        1,
-        "",
-        "0",
-        "-1",
-        "+1",
-        "01",
-        ".1",
-        "1.",
-        "1.0",
-        "0.10",
-        "1e1",
-        "0." + "0" * 28 + "1",
-        str(1 << 511),
-    ],
-)
-def test_shared_fee_payment_rejects_noncanonical_or_nonpositive_quantity_limits(
-    max_amount: object,
-) -> None:
-    with pytest.raises(ValueError, match="max_amount"):
-        _validate_shared_charge_limits([_charge_limit(max_amount=max_amount)])
-
-
-@pytest.mark.parametrize(
-    "kind",
-    [
-        {},
-        {"kind": "nexus"},
-        {"kind": "nexus", "value": None, "legacy": True},
-        {"kind": "Nexus", "value": None},
-        {"kind": "unknown", "value": None},
-        {"kind": {}, "value": None},
-        {"kind": "nexus", "value": {}},
-    ],
-)
-def test_shared_fee_payment_rejects_noncanonical_charge_kind(kind: object) -> None:
-    limit = _charge_limit()
-    limit["kind"] = kind
-    with pytest.raises(ValueError, match="kind"):
-        _validate_shared_charge_limits([limit])
-
-
-def test_shared_fee_payment_requires_distinct_canonically_ordered_charge_kinds() -> None:
-    with pytest.raises(ValueError, match="duplicate kind"):
-        _validate_shared_charge_limits(
-            [_charge_limit("nexus"), _charge_limit("nexus")]
-        )
-    with pytest.raises(ValueError, match="canonical fee-component order"):
-        _validate_shared_charge_limits(
-            [_charge_limit("pipeline_gas"), _charge_limit("nexus")]
-        )
-
-
-def test_shared_fee_payment_requires_exact_charge_limit_fields_and_nonempty_asset() -> None:
-    limit = _charge_limit()
-    limit["legacy"] = True
-    with pytest.raises(ValueError, match="unexpected=.*legacy"):
-        _validate_shared_charge_limits([limit])
-
-    limit = _charge_limit()
-    limit.pop("max_amount")
-    with pytest.raises(ValueError, match="missing=.*max_amount"):
-        _validate_shared_charge_limits([limit])
-
-    for asset_definition_id in (None, "", "   "):
-        with pytest.raises(ValueError, match="asset_definition_id"):
-            _validate_shared_charge_limits(
-                [_charge_limit(asset_definition_id=asset_definition_id)]
-            )
-
-
-@pytest.mark.parametrize(
-    "charge_limits", [{}, [{}], None, ["legacy"], [_charge_limit()]]
+    "charge_limits", [{}, [{}], None, ["legacy"], [charge_limit()]]
 )
 def test_swift_charge_limits_is_exact_empty_array(
     tmp_path: Path, charge_limits: object

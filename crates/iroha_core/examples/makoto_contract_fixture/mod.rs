@@ -2,7 +2,7 @@
 use ivm::IvmProfileId;
 
 pub(super) fn with_literals(template: &[u8], literals: &[&[u8]]) -> super::Result<Vec<u8>> {
-    let meta = ivm::ProgramMetadata::parse_for_profile(template, IvmProfileId::BASELINE_ABI_V1)?;
+    let meta = ivm::ProgramMetadata::parse_for_profile(template, IvmProfileId::C10_ABI_V1)?;
     let mut interface = meta
         .contract_interface
         .ok_or("expected a contract interface")?;

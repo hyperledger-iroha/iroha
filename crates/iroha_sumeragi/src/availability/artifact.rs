@@ -13,17 +13,19 @@ use crate::{
     bytes::{ByteDomain, ByteSequence, SharedBytes, SharedDomain},
     crypto::Crypto,
     message::BlockHeader,
-    types::{Hash32, HeightConfig, SIGNATURE_LEN, Signature},
+    types::{Hash32, HeightConfig, ML_DSA_SIGNATURE_LEN, SIGNATURE_LEN, Signature},
 };
+use custody::ManifestConfig;
 pub use custody::{
-    AvailabilitySource, AvailableBody, BodyRestoration, RestorationError, VerifiedMaterial,
+    AvailabilitySource, AvailableBody, BodyRestoration, RestorationError, SourceConfig,
+    VerifiedMaterial,
 };
 use iroha_allocation::AllocationBudget;
 use iroha_primitives::erasure::rs16::compact::CompactShape;
 
 /// Maximum exact inner frame; the canonical Norito envelope is additional.
 pub const MAX_AVAILABILITY_FRAME_BYTES: usize =
-    4 + SIGNATURE_LEN + MAX_DA_CHUNK_COUNT as usize * (32 + SIGNATURE_LEN);
+    4 + ML_DSA_SIGNATURE_LEN + MAX_DA_CHUNK_COUNT as usize * (32 + ML_DSA_SIGNATURE_LEN);
 /// Canonical immutable signed availability table domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvailabilityDomain {}
@@ -73,7 +75,9 @@ impl AvailabilityFrame {
         };
         let count = u32::from_be_bytes(count.try_into().expect("four bytes")) as usize;
         (2..=MAX_DA_CHUNK_COUNT as usize).contains(&count)
-            && bytes.len() == 4 + SIGNATURE_LEN + count * (32 + SIGNATURE_LEN)
+            && [SIGNATURE_LEN, ML_DSA_SIGNATURE_LEN]
+                .into_iter()
+                .any(|width| bytes.len() == 4 + width + count * (32 + width))
     }
 }
 
@@ -99,7 +103,7 @@ pub enum AvailabilityError {
 pub struct VerifiedManifest<'a> {
     table: VerifiedAvailability<'a>,
     frame: &'a AvailabilityFrame,
-    config: &'a HeightConfig,
+    config: ManifestConfig<'a>,
 }
 /// Borrowed cryptographic evidence for a portable proof reader. This carries no native pool,
 /// received-row count, durable-body claim or method that can construct `AvailableBody`.
@@ -116,13 +120,17 @@ fn content_end(chunks: usize) -> usize {
 }
 
 /// Exact unsigned table bytes, borrowed without decoded-list or payload concatenation.
-fn unsigned_content(bytes: &[u8], shape: CompactShape) -> Result<&[u8], AvailabilityError> {
+fn unsigned_content(
+    bytes: &[u8],
+    shape: CompactShape,
+    signature_len: usize,
+) -> Result<&[u8], AvailabilityError> {
     let chunks = shape.chunk_count();
     let count = bytes.get(..4).ok_or(AvailabilityError::Frame)?;
     if chunks == 0
         || chunks > MAX_DA_CHUNK_COUNT as usize
         || u32::from_be_bytes(count.try_into().expect("four bytes")) as usize != chunks
-        || bytes.len() != 4 + SIGNATURE_LEN + chunks * (32 + SIGNATURE_LEN)
+        || bytes.len() != 4 + signature_len + chunks * (32 + signature_len)
     {
         return Err(AvailabilityError::Frame);
     }
@@ -136,6 +144,51 @@ pub fn content_digest(crypto: &dyn Crypto, content: &[u8]) -> Hash32 {
 /// Domain hash of exact actual row bytes; no full-row concatenation allocation.
 pub fn row_digest(crypto: &dyn Crypto, row: &[u8]) -> Hash32 {
     crypto.hash_chunks(&[b"sumeragi/availability/row", row])
+}
+
+// Parallel work receives only row coordinates and an immutable view of this same verifier.
+// A worker cannot report a bulk success or supply an output. Every slot is produced here,
+// and an omitted slot is computed on the caller before it can be consumed. Signatures,
+// original backing, refusal state and the order of observable errors stay on the caller.
+fn ordered_rows<T: Send + Sync, E>(
+    crypto: &dyn Crypto,
+    count: usize,
+    parallel: bool,
+    compute: impl Fn(usize, &dyn Crypto) -> T + Sync,
+    mut consume: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
+    use std::sync::OnceLock;
+
+    // Fixed stack scratch, independent of the signed maximum. One window is enough
+    // for a full-width stripe or several stripes of the recommended geometry.
+    const WINDOW: usize = 32;
+    if parallel
+        && count >= 6
+        && let Some(workers) = crypto.availability_workers()
+        && std::ptr::addr_eq(crypto, workers)
+    {
+        for base in (0..count).step_by(WINDOW) {
+            let len = WINDOW.min(count - base);
+            let mut slots = [const { OnceLock::<T>::new() }; WINDOW];
+            let rows = &mut slots[..len];
+            workers.for_each_row(len, &|offset| {
+                if let Some(slot) = rows.get(offset) {
+                    slot.get_or_init(|| compute(base + offset, workers));
+                }
+            });
+            for (offset, slot) in rows.iter_mut().enumerate() {
+                consume(
+                    slot.take()
+                        .unwrap_or_else(|| compute(base + offset, crypto)),
+                )?;
+            }
+        }
+    } else {
+        for index in 0..count {
+            consume(compute(index, crypto))?;
+        }
+    }
+    Ok(())
 }
 
 // All fields have fixed widths; no heap allocation or codec-dependent signature preimage.
@@ -189,7 +242,7 @@ pub fn verify_manifest<'a>(
     Ok(VerifiedManifest {
         table: verify_availability(instance, config, header, frame.as_slice(), crypto)?,
         frame,
-        config,
+        config: ManifestConfig::Borrowed(config),
     })
 }
 
@@ -224,7 +277,8 @@ pub fn verify_availability<'a>(
         .da_layout
         .shape(u64::from(header.payload_len))
         .map_err(|_| AvailabilityError::Shape)?;
-    let content = unsigned_content(bytes, shape)?;
+    let signature_len = author.signature_len();
+    let content = unsigned_content(bytes, shape, signature_len)?;
     if content_digest(crypto, content) != header.availability_digest {
         return Err(AvailabilityError::Digest);
     }
@@ -235,68 +289,63 @@ pub fn verify_availability<'a>(
         shape,
         block_hash,
     };
-    let signature = Signature(
-        bytes[content.len()..content.len() + SIGNATURE_LEN]
-            .try_into()
-            .expect("exact frame"),
-    );
+    let signature = Signature::from_bytes(&bytes[content.len()..content.len() + signature_len])
+        .ok_or(AvailabilityError::Frame)?;
     let (bytes, used) = statement(header, block_hash, None);
     if !crypto.verify(author, &bytes[..used], &signature) {
         return Err(AvailabilityError::Signature);
     }
-    for index in 0..shape.chunk_count() {
-        let (hash, signature) = value.authorization(index).expect("bounded index");
-        let length = shape.chunk_range(index).expect("bounded index").len();
-        let (bytes, used) = statement(
-            header,
-            block_hash,
-            Some((
-                u32::try_from(index).expect("protocol-bounded row index"),
-                u32::try_from(length).expect("protocol-bounded row length"),
-                hash,
-            )),
-        );
-        if !crypto.verify(author, &bytes[..used], &signature) {
-            return Err(AvailabilityError::Signature);
-        }
-    }
+    // The manifest signature gates all row work. Verify every fixed-width statement
+    // individually. ML-DSA decoding owns a temporary allocation and remains serial.
+    ordered_rows(
+        crypto,
+        shape.chunk_count(),
+        signature_len == SIGNATURE_LEN,
+        |index, crypto| {
+            let hash = value.row_commitment(index).expect("bounded index");
+            let at = content.len() + signature_len * (index + 1);
+            let signature = Signature::from_bytes(&value.bytes[at..at + signature_len])
+                .ok_or(AvailabilityError::Frame)?;
+            let length = shape.chunk_range(index).expect("bounded index").len();
+            let (bytes, used) = statement(
+                header,
+                block_hash,
+                Some((
+                    u32::try_from(index).expect("protocol-bounded row index"),
+                    u32::try_from(length).expect("protocol-bounded row length"),
+                    hash,
+                )),
+            );
+            if !crypto.verify(author, &bytes[..used], &signature) {
+                return Err(AvailabilityError::Signature);
+            }
+            Ok(())
+        },
+        std::convert::identity,
+    )?;
     Ok(value)
 }
 
 impl VerifiedAvailability<'_> {
-    fn authorization(&self, index: usize) -> Option<(Hash32, Signature)> {
-        if index >= self.shape.chunk_count() {
-            return None;
-        }
-        let hash_at = 4 + index * 32;
-        let signature_at = content_end(self.shape.chunk_count()) + SIGNATURE_LEN * (index + 1);
-        let bytes = self.bytes;
-        Some((
-            Hash32(
-                bytes[hash_at..hash_at + 32]
-                    .try_into()
-                    .expect("exact frame"),
-            ),
-            Signature(
-                bytes[signature_at..signature_at + SIGNATURE_LEN]
-                    .try_into()
-                    .expect("exact frame"),
-            ),
-        ))
-    }
     /// Check an actual received row against its original authorization, before counting custody.
     pub fn accepts_row(&self, index: usize, row: &[u8], crypto: &dyn Crypto) -> bool {
         self.shape
             .chunk_range(index)
             .is_some_and(|range| range.len() == row.len())
-            && self.authorization(index).is_some_and(|(hash, _)| {
+            && self.row_commitment(index).is_some_and(|hash| {
                 cfg!(sumeragi_mutation = "MS20") || row_digest(crypto, row) == hash
             })
     }
     /// Exact signed row commitment for a bounded portable reader retaining verified metadata.
     /// A commitment alone proves no received bytes, padding or native available-body custody.
     pub fn row_commitment(&self, index: usize) -> Option<Hash32> {
-        self.authorization(index).map(|(hash, _)| hash)
+        if index >= self.shape.chunk_count() {
+            return None;
+        }
+        let at = 4 + index * 32;
+        Some(Hash32(
+            self.bytes[at..at + 32].try_into().expect("exact frame"),
+        ))
     }
     /// Exact public geometry, after signed layout and protocol-cap validation. The caller owns
     /// `shape.encoded_bytes()` bytes and `shape.workspace_words()` u16 scratch elements.
@@ -341,26 +390,53 @@ impl VerifiedAvailability<'_> {
         if codeword.len() != self.shape.encoded_bytes() {
             return Err(AvailabilityError::Shape);
         }
-        for index in 0..self.shape.chunk_count() {
-            let range = self.shape.chunk_range(index).expect("bounded index");
-            if !cfg!(sumeragi_mutation = "MS20e")
-                && !self.accepts_row(index, &codeword[range], crypto)
-            {
-                return Err(AvailabilityError::Digest);
-            }
-        }
-        Ok(())
+        ordered_rows(
+            crypto,
+            self.shape.chunk_count(),
+            codeword.len() >= super::MAX_DA_CHUNK_SIZE_BYTES as usize,
+            |index, crypto| {
+                let range = self.shape.chunk_range(index).expect("bounded index");
+                if !cfg!(sumeragi_mutation = "MS20e")
+                    && !self.accepts_row(index, &codeword[range], crypto)
+                {
+                    return Err(AvailabilityError::Digest);
+                }
+                Ok(())
+            },
+            std::convert::identity,
+        )
     }
     /// Exact block identity bound by every original signature.
     pub fn block_hash(&self) -> Hash32 {
         self.block_hash
     }
 }
+
+/// Reuse the exact authenticated manifest statement for paired evidence.
+/// Row statements are never exposed by this accessor.
+pub(crate) fn verified_manifest_statement(manifest: &VerifiedManifest<'_>) -> ([u8; 224], usize) {
+    statement(manifest.table.header, manifest.block_hash(), None)
+}
+
 impl VerifiedManifest<'_> {
     /// Check one actual received row before native custody accounting.
     pub fn accepts_row(&self, index: usize, row: &[u8], crypto: &dyn Crypto) -> bool {
         self.table.accepts_row(index, row, crypto)
     }
+    /// Compare every outgoing row with its signed commitment in index order.
+    /// This checks bytes only. It grants no custody, reconstruction or signing authority.
+    ///
+    /// # Errors
+    /// Returns a shape error for a different total size or a digest error for
+    /// a mismatching row, including parity or padding.
+    pub fn check_dissemination_rows(
+        &self,
+        codeword: &[u8],
+        crypto: &dyn Crypto,
+    ) -> Result<(), AvailabilityError> {
+        self.table.check_codeword(codeword, crypto)
+    }
+
     /// Exact original authenticated header identity.
     pub fn block_hash(&self) -> Hash32 {
         self.table.block_hash()
@@ -512,6 +588,30 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[test]
+    fn outgoing_manifest_checks_every_signed_row_and_exact_extent() {
+        let f = Fixture::new();
+        let manifest = f.verify().unwrap();
+        let shape = f.encoded.shape();
+        let original = f.encoded.codeword();
+        let check = |word: &[u8]| manifest.check_dissemination_rows(word, &f.keys.crypto);
+        assert_eq!(check(original), Ok(()));
+        assert_eq!(check(&original[1..]), Err(AvailabilityError::Shape));
+        let mut changed = original.to_vec();
+        changed.push(0);
+        assert_eq!(check(&changed), Err(AvailabilityError::Shape));
+        changed.pop();
+        for i in 0..shape.chunk_count() {
+            let range = shape.chunk_range(i).unwrap();
+            let last = range.end - 1;
+            changed[last] ^= 1;
+            assert!(!manifest.accepts_row(i, &changed[range], &f.keys.crypto));
+            assert_eq!(check(&changed), Err(AvailabilityError::Digest));
+            changed[last] ^= 1;
+        }
+        assert_eq!(check(&changed), Ok(()));
     }
 
     #[test]
@@ -1140,15 +1240,21 @@ mod tests {
         let payload = original_payload(&f);
         let pointer = payload.as_slice().as_ptr();
         let request = PayloadAuthoring::new(f.header.clone(), payload);
-        let (request, error) =
-            match request.complete(INSTANCE, &f.config, &f.budget, &f.keys.crypto, &signer) {
-                Ok(_) => panic!("a refused signature cannot publish a completed body"),
-                Err(retained) => retained,
-            };
-        assert!(
-            matches!(error, AuthoringError::SigningFailed { kind: actual, height, view, error: crate::crypto::SigningError::Refused }
-            if actual == kind && height == f.header.height && view == f.header.origin_view)
-        );
+        let Err((
+            request,
+            AuthoringError::SigningFailed {
+                kind: actual,
+                height,
+                view,
+                error: crate::crypto::SigningError::Refused,
+            },
+        )) = request.complete(INSTANCE, &f.config, &f.budget, &f.keys.crypto, &signer)
+        else {
+            panic!("RS16 must retain the original signing refusal")
+        };
+        assert_eq!(actual, kind);
+        assert_eq!(height, f.header.height);
+        assert_eq!(view, f.header.origin_view);
         assert_eq!(signer.attempts.lock().unwrap().len(), refuse_at + 1);
         let output = request
             .complete(INSTANCE, &f.config, &f.budget, &f.keys.crypto, &signer)
@@ -1347,6 +1453,81 @@ mod tests {
             f.config.clone(),
         )
         .unwrap()
+    }
+    /// One configuration charged to a pool that holds exactly its shared owner.
+    fn funded_config(f: &Fixture) -> (AllocationBudget, SourceConfig) {
+        use iroha_allocation::ChargedShared;
+        let bytes = ChargedShared::<HeightConfig>::allocation_layout().size();
+        let pool = AllocationBudget::new(bytes);
+        let mut reservation = pool.try_reserve_bytes(bytes).unwrap();
+        let owner = ChargedShared::from_reservation(f.config.clone(), &mut reservation).unwrap();
+        drop(reservation);
+        let config = SourceConfig::from(owner.project(|config| config));
+        (pool, config)
+    }
+    #[test]
+    fn rebuilt_body_shares_the_funded_configuration_of_its_request() {
+        use crate::message::{PayloadChunk, PayloadManifest};
+        let f = Fixture::new();
+        let (pool, config) = funded_config(&f);
+        let block_hash = f.header.hash(&f.keys.crypto);
+        let expected =
+            AvailabilitySource::new(INSTANCE, f.header.height, block_hash, config).unwrap();
+        let mut acquisition = PayloadAcquisition::new(
+            expected.clone(),
+            PayloadManifest {
+                header: f.header.clone(),
+                availability: f.frame.clone(),
+            },
+        );
+        let shape = f.encoded.shape();
+        for index in 0..shape.chunk_count() {
+            let row = &f.encoded.codeword()[shape.chunk_range(index).unwrap()];
+            let chunk = PayloadChunk {
+                instance: INSTANCE,
+                height: f.header.height,
+                block_hash,
+                index: u32::try_from(index).unwrap(),
+                bytes: RowBytes::from_untrusted(row.to_vec()).unwrap(),
+            };
+            let accepted = acquisition.push(chunk, &f.budget, &f.keys.crypto);
+            assert!(accepted.unwrap_or_else(|_| panic!("actual signed row")));
+        }
+        let body = acquisition
+            .complete(&f.budget, &f.keys.crypto)
+            .unwrap_or_else(|_| panic!("every actual row is present"));
+        assert_eq!(body.payload().as_slice(), f.payload);
+        assert_eq!(body.source(), &expected);
+        assert!(
+            std::ptr::eq(body.source().config(), expected.config()),
+            "MS20f a rebuilt body must share its request's funded configuration"
+        );
+        drop(expected);
+        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+        drop(body);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+    #[test]
+    fn shared_source_configuration_keeps_its_one_funded_owner_until_the_last_clone() {
+        let f = Fixture::new();
+        let (pool, config) = funded_config(&f);
+        let shared = AvailabilitySource::new(
+            INSTANCE,
+            f.header.height,
+            f.header.hash(&f.keys.crypto),
+            config.clone(),
+        )
+        .unwrap();
+        let last = shared.clone();
+        // Sharing changes neither the authority nor its identity in comparisons.
+        assert_eq!(shared, source(&f));
+        assert_eq!(format!("{shared:?}"), format!("{:?}", source(&f)));
+        assert!(std::ptr::eq(shared.config(), &*config));
+        assert!(std::ptr::eq(last.config(), &*config));
+        drop((config, shared));
+        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+        drop(last);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
     #[test]
     fn source_bound_storage_job_never_confuses_refusal_with_absence_or_rebinds_source() {

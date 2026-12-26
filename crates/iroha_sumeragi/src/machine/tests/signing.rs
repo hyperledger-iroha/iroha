@@ -160,19 +160,22 @@ fn det_prepare_context_restart_reservation_alone_is_uncertified() {
     let mut h = H::new(4, pick::set_a(0));
     let block = h.block(0, b"durable reservation without any PrepareQC");
     let proposal = h.proposal(0, &block, None);
-    h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
-    let signer = refuse(&mut h);
-    h.exec_all();
-    let original = signer.prepares.lock().unwrap()[0].clone();
-    assert!(
-        !original.certified,
-        "a restarted durable Prepare reservation must not grant certified clock exemption"
+    h.deliver(
+        h.leader(0),
+        WireMessage::Proposal(Box::new(proposal.clone())),
     );
+    let signer = refuse(&mut h);
+    let hash = h.bh(&block);
+    let wall = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let out = h.exec(hash, due_outcome(&h, &block, wall.clone()));
+    assert_refused(&out, SigningKind::Prepare);
+    let original = signer.prepares.lock().unwrap()[0].clone();
     let durable = h.durable().unwrap();
     assert!(durable.prepare.is_some());
     assert!(durable.prepare_signature.is_none());
     assert!(durable.lock.is_none());
     signer.prepares.lock().unwrap().clear();
+    h.nonce = h.nonce.wrapping_add(1);
     let init = h.init(vec![(
         durable.key.clone(),
         RecordState::Present(durable.encode(&h.v.crypto).unwrap()),
@@ -185,11 +188,40 @@ fn det_prepare_context_restart_reservation_alone_is_uncertified() {
         Box::new(h.v.crypto.clone()),
         h.budget.clone(),
         h.now,
+        &[],
     )
     .unwrap();
     assert!(signer.prepares.lock().unwrap().is_empty());
     assert!(core.mine.prepare.is_none());
     assert!(votes(&actions).is_empty());
+    h.core = core;
+    h.absorb(actions);
+
+    // Re-execute the original proposal after restart. The backend is available
+    // now, but the unsigned reservation cannot exempt the stale execution.
+    allow_identical_retry(&signer);
+    wall.store(101, Ordering::Relaxed);
+    h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
+    let out = h.exec(hash, due_outcome(&h, &block, wall));
+    let observed = signer.prepares.lock().unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].preimage, original.preimage);
+    assert!(
+        !observed[0].certified,
+        "a restarted durable Prepare reservation must not grant certified clock exemption"
+    );
+    assert!(out.iter().any(|action| matches!(
+        action,
+        Action::LocalFault(LocalFault::SigningFailed {
+            kind: SigningKind::Prepare,
+            error: SigningError::StaleExecution { .. },
+            ..
+        })
+    )));
+    assert_eq!(signer.attempts.lock().unwrap().len(), 1);
+    assert!(votes(&out).is_empty());
+    assert!(h.core.mine.prepare.is_none());
+    assert_eq!(h.durable().unwrap().prepare, durable.prepare);
 }
 
 fn assert_refused(actions: &[Action], kind: SigningKind) {
@@ -485,7 +517,7 @@ fn det_aggregation_refusal_retains_verified_votes_without_certificates() {
         let cache_before = h.core.status().footprint.cert_cache;
         let mut actions = Vec::new();
         for vote in &inputs {
-            actions.extend(h.deliver(vote.signer, WireMessage::Vote(*vote)));
+            actions.extend(h.deliver(vote.signer, WireMessage::Vote(vote.clone())));
         }
         assert!(actions.iter().any(|a| matches!(a, Action::LocalFault(LocalFault::AggregationFailed { kind: actual, error: AggregationError::Refused, .. }) if *actual == match kind { VoteKind::Prepare => CertificateKind::Prepare, VoteKind::Commit => CertificateKind::Commit })));
         for vote in &inputs {
@@ -500,9 +532,26 @@ fn det_aggregation_refusal_retains_verified_votes_without_certificates() {
             Action::CommitBlock { .. } | Action::ReportEvidence(_) | Action::Halt(_)
         )));
         // A fourth valid vote may arrive while the backend is still unavailable. Retain it,
-        // then retry an exact quorum without another network event after recovery.
-        let fourth = h.vote(kind, h.me, 0, &block);
-        h.deliver(fourth.signer, WireMessage::Vote(fourth));
+        // then retry an exact quorum without another network event after recovery. The fourth
+        // member is this node: it casts that vote itself (a vote with its key that it never
+        // cast would be an uncovered own signature, SR46), and a relayed copy changes nothing.
+        match kind {
+            VoteKind::Prepare => {
+                let proposal = h.proposal(0, &block, None);
+                h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
+                h.exec_all();
+            }
+            VoteKind::Commit => {
+                let pqc = h.qc_q(VoteKind::Prepare, 0, &block);
+                h.deliver(h.others(1, &[])[0], WireMessage::Qc(pqc));
+            }
+        }
+        let fourth = match kind {
+            VoteKind::Prepare => h.core.mine.prepare.clone(),
+            VoteKind::Commit => h.core.mine.commit.clone(),
+        }
+        .expect("this node casts its own vote");
+        h.deliver(fourth.signer, WireMessage::Vote(fourth.clone()));
         for vote in inputs.iter().chain(std::iter::once(&fourth)) {
             assert_eq!(h.core.votes.get(kind, 0, vote.signer), Some(vote));
         }
@@ -751,16 +800,16 @@ fn det_ct5_successful_prepare_signature_is_exact_durable_and_authenticated_on_re
     let proposal = h.proposal(0, &block, None);
     h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
     let out = h.exec_all();
-    let original = h.core.mine.prepare.unwrap();
+    let original = h.core.mine.prepare.clone().unwrap();
     let durable = h.durable().unwrap();
-    assert_eq!(durable.prepare_signature, Some(original.sig));
-    assert!(out.iter().any(|action| matches!(action, Action::PersistSafety(record) if record.prepare_signature == Some(original.sig))));
+    assert_eq!(durable.prepare_signature, Some(original.sig.clone()));
+    assert!(out.iter().any(|action| matches!(action, Action::PersistSafety(record) if record.prepare_signature == Some(original.sig.clone()))));
     h.auto_fetch = false;
     h.auto_exec = false;
     h.now += 600_000;
     h.restart();
     assert_eq!(
-        h.core.mine.prepare.unwrap(),
+        h.core.mine.prepare.clone().unwrap(),
         original,
         "restart reuses the exact successful signature without fresh execution"
     );
@@ -774,6 +823,139 @@ fn det_ct5_successful_prepare_signature_is_exact_durable_and_authenticated_on_re
         "a checksummed fabricated successful signature is not restart authority"
     );
     assert!(h.core.mine.prepare.is_none());
+}
+
+#[test]
+fn superseded_authoring_rebuilds_before_reserving_the_view() {
+    // A deferred reservation is work, even when the driver has already
+    // consumed the last readiness notification. Both timeout orders matter.
+    for (build_timeout, payload_retry_interval, retry_after) in
+        [(200, 5_000, 200), (1_200, 1_000, 1_000)]
+    {
+        check_deferred_reservation(build_timeout, payload_retry_interval, retry_after);
+    }
+}
+
+fn check_deferred_reservation(build_timeout: u64, payload_retry_interval: u64, retry_after: u64) {
+    use crate::proposal_admission::{
+        ProposalAdmission, ProposalAdmissionOwner, ProposalSigningRequest,
+    };
+
+    #[derive(Debug)]
+    struct Superseded;
+    impl ProposalAdmissionOwner for Superseded {
+        fn defer_reservation(&self) -> bool {
+            true
+        }
+
+        fn check(&self, _: &ProposalSigningRequest) -> Result<(), SigningError> {
+            Err(SigningError::Refused)
+        }
+    }
+
+    let mut h = H::with(
+        4,
+        LocalParams {
+            build_timeout,
+            ..LocalParams::default()
+        },
+        ChainParams {
+            payload_retry_interval,
+            ..ChainParams::default()
+        },
+        pick::leader(0),
+    );
+    h.run_until(1_000);
+    let req = h.last_build.unwrap();
+    let mut built = h.payload(b"overtaken by global publication").unwrap();
+    let owner = iroha_allocation::shared::Shared::new(Superseded, ());
+    built.admission =
+        ProposalAdmission::from_owner(owner.project::<dyn ProposalAdmissionOwner>(|value| value));
+    let out = h.fire(Event::PayloadBuilt {
+        req,
+        payload: Some(built),
+    });
+    assert!(
+        h.core.safety.as_ref().unwrap().proposal.is_none(),
+        "superseded authoring must leave the view unreserved"
+    );
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::AuthorPayload { .. }))
+    );
+    assert!(!out.iter().any(|a| matches!(
+        a,
+        Action::LocalFault(_)
+            | Action::PersistSafety(_)
+            | Action::DisseminatePayload { .. }
+            | Action::BuildPayload { .. }
+    )));
+    assert!(h.core.fresh_build.is_none() && h.core.proposal_admission.is_none());
+    let early = h.tick(retry_after - 1);
+    assert!(
+        !early
+            .iter()
+            .any(|a| matches!(a, Action::BuildPayload { .. }))
+    );
+    assert!(h.core.safety.as_ref().unwrap().proposal.is_none());
+    let retry = h.tick(1);
+    assert!(
+        retry
+            .iter()
+            .any(|a| matches!(a, Action::BuildPayload { req: next, view: 0, .. } if *next != req)),
+        "deferred nonempty authoring must retry by the shorter build or payload interval"
+    );
+    assert_eq!(proposals(&h.built(b"current selection")).len(), 1);
+}
+
+#[test]
+fn publication_after_reservation_never_replaces_the_original_proposal() {
+    use crate::proposal_admission::{
+        ProposalAdmission, ProposalAdmissionOwner, ProposalSigningRequest,
+    };
+
+    #[derive(Debug)]
+    struct PublicationRace(Arc<Mutex<Vec<Hash32>>>);
+    impl ProposalAdmissionOwner for PublicationRace {
+        fn defer_reservation(&self) -> bool {
+            !self.0.lock().unwrap().is_empty()
+        }
+
+        fn check(&self, request: &ProposalSigningRequest) -> Result<(), SigningError> {
+            // Publication begins between the earlier observation and actual signing.
+            self.0.lock().unwrap().push(request.block_hash());
+            Err(SigningError::Refused)
+        }
+    }
+
+    let mut h = H::new(4, pick::leader(0));
+    h.run_until(1_000);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let mut built = h.payload(b"publication at signing").unwrap();
+    let owner = iroha_allocation::shared::Shared::new(PublicationRace(attempts.clone()), ());
+    built.admission =
+        ProposalAdmission::from_owner(owner.project::<dyn ProposalAdmissionOwner>(|value| value));
+    let first = h.fire(Event::PayloadBuilt {
+        req: h.last_build.unwrap(),
+        payload: Some(built),
+    });
+    assert_refused(&first, SigningKind::Proposal);
+    let reserved = h.core.safety.as_ref().unwrap().proposal.clone().unwrap();
+    let retry = h.tick(h.local.rebroadcast_interval);
+    assert_refused(&retry, SigningKind::Proposal);
+    assert_eq!(
+        attempts.lock().unwrap().as_slice(),
+        &[reserved.block_hash; 2]
+    );
+    assert_eq!(
+        h.core.safety.as_ref().unwrap().proposal.as_ref(),
+        Some(&reserved)
+    );
+    assert!(first.iter().chain(&retry).all(|action| !matches!(
+        action,
+        Action::BuildPayload { .. } | Action::DisseminatePayload { .. }
+    )));
+    assert!(proposals(&retry).is_empty());
 }
 
 #[derive(Debug)]
@@ -886,7 +1068,7 @@ fn det_ct3_successful_proposal_signature_is_durable_before_publication() {
     let proposal = proposals(&out)[0].clone();
     let durable = out.iter().position(|action| {
         matches!(action,
-            Action::PersistSafety(record) if record.proposal_signature == Some(proposal.sig)
+            Action::PersistSafety(record) if record.proposal_signature == Some(proposal.sig.clone())
         )
     });
     let published = out
@@ -897,7 +1079,10 @@ fn det_ct3_successful_proposal_signature_is_durable_before_publication() {
         durable.is_some_and(|index| index < published),
         "a successful proposal signature must be durable before any proposal publication"
     );
-    assert_eq!(h.durable().unwrap().proposal_signature, Some(proposal.sig));
+    assert_eq!(
+        h.durable().unwrap().proposal_signature,
+        Some(proposal.sig.clone())
+    );
     let restored = h.restart();
     assert_eq!(proposals(&restored), vec![proposal]);
     assert!(
@@ -1020,4 +1205,37 @@ fn det_ct3_genuine_matching_pqc_reproposes_without_fresh_clock_owner() {
         action,
         Action::BuildPayload { .. } | Action::RecoverProposalAdmission { .. }
     )));
+}
+
+#[test]
+fn delayed_prepare_replay_retries_aggregation_refusal() {
+    let mut h = H::new(4, pick::set_a(0));
+    let block = h.block(0, b"held");
+    let proposal = h.proposal(0, &block, None);
+    h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
+    let own = votes_of(&h.exec_all(), VoteKind::Prepare)[0].clone();
+    h.core.acknowledge_prepare(own.clone());
+    h.enter_view(2);
+    for peer in h.others(2, &[]) {
+        h.deliver(
+            peer,
+            WireMessage::Vote(h.vote(VoteKind::Prepare, peer, 0, &block)),
+        );
+    }
+    assert_eq!(h.core.prepare_replay.votes.len(), 3);
+    h.core.crypto = Box::new(RefusingAggregation(h.v.crypto.clone()));
+    let actions = h.tick(500);
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::LocalFault(LocalFault::AggregationFailed { view: 0, .. })
+    )));
+    assert!(
+        !sent(&actions)
+            .iter()
+            .any(|(_, m)| matches!(m, WireMessage::Qc(_)))
+    );
+    assert_eq!(h.core.prepare_replay.votes.len(), 3);
+    h.core.crypto = Box::new(h.v.crypto.clone());
+    assert!(sent(&h.tick(500)).iter().any(|(_, m)| matches!(m,
+        WireMessage::Qc(qc) if qc.view == 0 && qc.value() == own.value())));
 }

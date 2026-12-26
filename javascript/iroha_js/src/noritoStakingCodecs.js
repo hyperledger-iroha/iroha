@@ -1,5 +1,8 @@
 import { Buffer } from "buffer";
 import { NetworkId } from "./networkId.js";
+import { AccountAddress } from "./address.js";
+import { normalizeAccountId } from "./normalizers.js";
+import { parseStrictLosslessJson, stringifyStrictLosslessJson } from "./strictLosslessJson.js";
 
 // These are canonical bare values, not authorization proofs or signed instructions.
 const fields = (text) => text.split(" ").map((field) => field.split(":"));
@@ -28,12 +31,53 @@ const variants = Object.freeze({
   PreparationOperation: [["registration", "PrepareRegistration"], ["bond", "PrepareBond"], ["finalize_unbond", "PrepareUnbond"], ["claim_rewards", "PrepareClaim"]],
   PreparedPlan: [["monetary", "MonetaryPlan"], ["claim", "RewardClaimPlan"]],
   MonetaryScope: [["genesis", null], ["network", "network"]],
-  AssetScope: [["global", null], ["dataspace", "u64"]],
+  AssetScope: [["global", null], ["dataspace", "DataSpaceId"]],
   MonetaryPrecondition: [["registration", "MonetaryRegistration"], ["bond", "MonetaryBond"], ["unbond", "MonetaryUnbond"], ["slash", "MonetarySlash"]],
-  BeaconBinding: [["bootstrap", null], ["installed", "InstalledBeacon"]],
+  BeaconBinding: [["bootstrap", null], ["installed", "InstalledBeacon"], ["pq_v1", null]],
   EpochDecision: [["genesis", null], ["activate", null], ["retain", null], ["retain_and_cancel", null]],
 });
 const vectors = Object.freeze({ PreparationBalances: ["PreparationBalance", 2], Validators: ["PeerId", 31] });
+// Every staking instruction, with the subtree that holds arbitrary signed metadata.
+const instructionMetadataPaths = Object.freeze({
+  RegisterPublicLaneCandidate: ["registration", "metadata"],
+  RegisterPublicLaneValidator: ["metadata"],
+  RebindPublicLaneValidatorPeer: null,
+  ActivatePublicLaneValidator: null,
+  ExitPublicLaneValidator: null,
+  BondPublicLaneStake: ["metadata"],
+  SchedulePublicLaneUnbond: null,
+  FinalizePublicLaneUnbond: null,
+  SlashPublicLaneValidator: ["metadata"],
+  ClaimPublicLaneRewards: null,
+});
+const floatingPointPaths = Object.entries(instructionMetadataPaths)
+  .filter(([, path]) => path !== null)
+  .map(([name, path]) => [name, ...path]);
+
+/** Whether an instruction object names a staking variant, before any field is checked. */
+export function isStakingInstruction(instruction) {
+  return Boolean(instruction) && typeof instruction === "object"
+    && Object.keys(instruction).some((key) => Object.hasOwn(instructionMetadataPaths, key));
+}
+
+/**
+ * Serialize a staking instruction object with exact u64 tokens, or return null for any
+ * other instruction. Heights, revisions and integer metadata above 2^53 - 1 must be
+ * bigint; native validates every field, range and signed term.
+ */
+export function exactStakingInstructionJson(instruction) {
+  if (!isStakingInstruction(instruction)) return null;
+  if (Reflect.ownKeys(instruction).length !== 1) throw new TypeError("a staking instruction must contain exactly one variant");
+  return stringifyStrictLosslessJson(instruction, "staking instruction", { floatingPointPaths });
+}
+
+/** Parse native staking instruction JSON without rounding, or return null for any other instruction. */
+export function parseStakingInstructionJson(json, context) {
+  const name = /^\{"([A-Za-z]+)":/u.exec(json)?.[1];
+  if (name === undefined || !Object.hasOwn(instructionMetadataPaths, name)) return null;
+  return parseStrictLosslessJson(json, context, { floatingPointPaths });
+}
+
 function exact(value, names, label) {
   if (!value || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new TypeError(`${label} requires exact native fields`);
   const keys = Reflect.ownKeys(value);
@@ -58,19 +102,12 @@ function compareParts(left, right) {
 }
 /** Compose staking values using the single existing Norito primitive owner. */
 export function createNoritoStakingCodecs(h) {
+  const nonzero = (value) => h.encodeFixedBytesValue(value, 32, "staking identity").some((byte) => byte !== 0);
+  // Rust `AccountId` orders by its 50 ID bytes (specs/account_id_commitment.md
+  // section 2.3).
   function accountOrder(account) {
-    const payload = h.encodeAccountIdValue(account, "staking account order");
-    const tag = payload.readUInt32LE();
-    const part = h.decodeStructFields(payload.subarray(4), "controller", ["value"]).value;
-    if (tag === 0) return [Buffer.of(0), h.decodeConstVecU8Value(part, "controller key")];
-    const policy = h.decodeStructFields(part, "policy", ["version", "threshold", "members"]);
-    const threshold = Buffer.alloc(2); threshold.writeUInt16BE(h.decodeU16Value(policy.threshold, "threshold"));
-    const members = h.decodeNoritoVec(policy.members, (bytes) => {
-      const member = h.decodeStructFields(bytes, "member", ["key", "weight"]);
-      const weight = Buffer.alloc(2); weight.writeUInt16BE(h.decodeU16Value(member.weight, "weight"));
-      return [h.decodeConstVecU8Value(member.key, "member key"), weight];
-    }, "members");
-    return [Buffer.of(1), policy.version, threshold, ...members.flat()];
+    const literal = normalizeAccountId(account, "staking account order");
+    return [Buffer.from(AccountAddress.fromI105(literal).canonicalBytes())];
   }
   function assetOrder(left, right) {
     const account = compareParts(accountOrder(left.account), accountOrder(right.account));
@@ -82,15 +119,37 @@ export function createNoritoStakingCodecs(h) {
     const a = unsigned(left.scope.value, 64, "scope"), b = unsigned(right.scope.value, 64, "scope");
     return a < b ? -1 : a > b ? 1 : 0;
   }
-  function sameAsset(left, right) {
-    return encode("definition", left.definition).equals(encode("definition", right.definition)) && encode("AssetScope", left.scope).equals(encode("AssetScope", right.scope));
+  function sameGlobalAsset(left, right) {
+    return left.scope.kind === "global" && right.scope.kind === "global"
+      && encode("definition", left.definition).equals(encode("definition", right.definition));
   }
-  const positive = (value) => BigInt(h.decodeQuantityValue(h.encodeQuantityValue(value, "quantity"), "quantity").replace(".", "")) > 0n;
+  function positiveXorAmount(value) {
+    const { mantissa, scale } = h.parseNumericLiteral(value, "quantity");
+    return mantissa > 0n && scale <= 9;
+  }
   function validate(name, value) {
     if (name === "PreparationRequest" && BigInt(value.valid_for_blocks) === 0n) throw new TypeError("preparation expiry offset must be positive");
-    if (["PrepareRegistration", "PrepareBond"].includes(name) && !positive(value.amount)) throw new TypeError("preparation amount must be positive");
-    if (name === "MonetaryPlan" && (BigInt(value.valid_until_height) === 0n || !positive(value.amount) || !sameAsset(value.source_asset, value.destination_asset))) throw new TypeError("invalid staking monetary plan");
-    if (name === "FeeRewardClaim" && (!Buffer.from(value.lifecycle_seal).some((byte) => byte !== 0) || !positive(value.amount) || value.source_asset.scope.kind !== "global" || value.destination_asset.scope.kind !== "global" || !sameAsset(value.source_asset, value.destination_asset))) throw new TypeError("invalid fee reward custody or amount");
+    if (["PrepareRegistration", "PrepareBond"].includes(name) && !positiveXorAmount(value.amount)) {
+      throw new TypeError("preparation amount must be positive XOR with at most nine decimal places");
+    }
+    if (name === "MonetaryPlan") {
+      const binding = value.precondition.value;
+      if (BigInt(value.valid_until_height) === 0n || BigInt(binding.activation_height) === 0n
+          || !positiveXorAmount(value.amount) || !sameGlobalAsset(value.source_asset, value.destination_asset)) {
+        throw new TypeError("invalid staking monetary plan");
+      }
+      if (value.precondition.kind === "slash") {
+        const exposure = h.parseNumericLiteral(binding.slashable_exposure, "slashable_exposure");
+        const amount = h.parseNumericLiteral(value.amount, "amount");
+        if (exposure.mantissa * 10n ** BigInt(amount.scale) < amount.mantissa * 10n ** BigInt(exposure.scale)) {
+          throw new TypeError("slash exceeds retained exposure");
+        }
+      }
+    }
+    if (name === "FeeRewardClaim" && (!nonzero(value.lifecycle_seal)
+        || !positiveXorAmount(value.amount) || !sameGlobalAsset(value.source_asset, value.destination_asset))) {
+      throw new TypeError("invalid fee reward custody or amount");
+    }
     if (name === "RewardClaimPlan") {
       if (BigInt(value.valid_until_height) === 0n) throw new TypeError("reward expiry must be positive");
     }
@@ -99,12 +158,35 @@ export function createNoritoStakingCodecs(h) {
       let previous = null;
       for (const validator of value.validators) {
         const { curve, publicKey } = h.parsePublicKeyLiteral(validator.public_key, "validator generation key");
-        if (curve !== h.curveIdFromAlgorithm("bls_normal") || publicKey.length !== 48) throw new TypeError("validator generation requires BLS-normal public keys");
+        const width = curve === h.curveIdFromAlgorithm("bls_normal") ? 48 : curve === h.curveIdFromAlgorithm("ml-dsa") ? 1952 : 0;
+        if (publicKey.length !== width) throw new TypeError("validator generation requires BLS-normal or ML-DSA-65 public keys");
+        if (previous && previous.length !== width) throw new TypeError("validator generation requires one signing suite");
         if (previous && Buffer.compare(previous, publicKey) >= 0) throw new TypeError("validator generation requires strictly ordered unique keys");
         previous = publicKey;
       }
     }
-    if (name === "EpochAuthorization" && (Number(value.version) !== 1 || BigInt(value.first_height) === 0n || BigInt(value.last_height) < BigInt(value.first_height))) throw new TypeError("invalid epoch authorization");
+    if (name === "EpochAuthorization") validateEpochAuthorization(value);
+  }
+  // Mirrors `ValidatorEpochAuthorizationV1::validate`.
+  function validateEpochAuthorization(value) {
+    const fail = (field) => { throw new TypeError(`invalid epoch authorization: ${field}`); };
+    const version = Number(value.version), epoch = BigInt(value.epoch);
+    const first = BigInt(value.first_height), last = BigInt(value.last_height);
+    const beacon = value.beacon.kind, decision = value.decision.kind;
+    // Version 2 is the one BLS-normal to ML-DSA-65 voting handoff.
+    if (version !== 1 && !(version === 2 && decision === "activate" && beacon !== "pq_v1" && epoch >= 3n)) fail("version");
+    if (!nonzero(value.authority_id)) fail("authority_id");
+    if (first === 0n || last < first) fail("height interval");
+    if (beacon === "installed" && (!nonzero(value.beacon.value.session_id) || !nonzero(value.beacon.value.transcript_hash))) fail("beacon");
+    if (decision === "genesis") {
+      if (beacon === "installed") fail("beacon");
+      if (epoch !== 0n || BigInt(value.authority_generation) !== 0n || first !== 1n
+          || nonzero(value.previous_authorization_id) || nonzero(value.transition_id)) fail("genesis");
+      return;
+    }
+    if (beacon === "bootstrap") fail("beacon");
+    if (epoch === 0n || first === 1n || !nonzero(value.previous_authorization_id)) fail("predecessor");
+    if ((decision === "retain") === nonzero(value.transition_id)) fail("transition_id");
   }
   function encode(name, value, context = name) {
     if (schemas[name]) {
@@ -131,6 +213,7 @@ export function createNoritoStakingCodecs(h) {
     }
     switch (name) {
       case "lane": return h.encodeStructValue([[h.encodeU32Value(unsigned(value, 32, context), context)]]);
+      case "DataSpaceId": return h.encodeStructValue([[encode("u64", value, context)]]);
       case "bool": return h.encodeBoolValue(value, context);
       case "u16": return h.encodeU16Value(unsigned(value, 16, context), context);
       case "u64": return h.encodeU64Value(unsigned(value, 64, context), context);
@@ -163,6 +246,7 @@ export function createNoritoStakingCodecs(h) {
     if (name.startsWith("?")) return h.decodeOptionValue(payload, (item) => decode(name.slice(1), item, context), context);
     switch (name) {
       case "lane": return h.decodeU32Value(h.decodeStructFields(payload, context, ["value"]).value, context);
+      case "DataSpaceId": return decode("u64", h.decodeStructFields(payload, context, ["value"]).value, context);
       case "bool": return h.decodeBoolValue(payload, context);
       case "u16": return h.decodeU16Value(payload, context);
       case "u64": return BigInt(h.decodeU64Value(payload, context));
@@ -194,7 +278,7 @@ export function createNoritoStakingCodecs(h) {
       const matches = request.operation.kind === "registration" && plan.precondition.kind === "registration" && equal("account", plan.source_asset.account, intent.validator) && equal("quantity", plan.amount, intent.amount)
         || request.operation.kind === "bond" && plan.precondition.kind === "bond" && equal("account", plan.source_asset.account, intent.staker) && equal("quantity", plan.amount, intent.amount)
         || request.operation.kind === "finalize_unbond" && plan.precondition.kind === "unbond" && equal("account", plan.destination_asset.account, intent.staker);
-      if (!matches || BigInt(plan.precondition.value.activation_height) === 0n) fail("monetary_intent");
+      if (!matches) fail("monetary_intent");
       assets.push(plan.source_asset, plan.destination_asset);
     } else {
       if (request.operation.kind !== "claim_rewards") fail("reward_intent");

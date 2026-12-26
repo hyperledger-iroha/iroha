@@ -151,13 +151,15 @@ fn checked_configuration_outsider_fixture() -> iroha_crypto::KeyPair {
 }
 #[cfg(feature = "telemetry")]
 #[test]
-fn configuration_outsider_fixture_uses_checked_ed25519_key_generation() {
+fn configuration_outsider_fixture_uses_checked_default_key_generation() {
+    // Any non-operator key must be refused; the outsider shares the node key's default
+    // algorithm, so only key membership distinguishes them.
     let key_pair = checked_configuration_outsider_fixture();
     let algorithm = key_pair
         .public_key()
         .try_algorithm()
         .expect("fixture outsider public key has a valid algorithm");
-    assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
+    assert_eq!(algorithm, iroha_crypto::Algorithm::default());
 }
 #[cfg(feature = "telemetry")]
 fn configuration_update_body(gas: ConfidentialGas) -> Vec<u8> {

@@ -1,4 +1,4 @@
-import Iroha.Isi.Soracloud.ModelBase
+import Iroha.Isi.Soracloud.UploadedModel
 
 /-!
 # Model weight versions
@@ -128,6 +128,17 @@ theorem no_replay {a a' x y} {w w' w'' : W} (h : (exec a x).run w = .ok ((), w')
   cases hr.2.1.2
 end RegisterWeight
 
+/-- Selection checks the active revision. Only uploaded weights are available
+to an inference-only service, and their pin must still be approved. -/
+def selectionAllowed (s : State) (d : Deployment) (v : Weight) : Bool :=
+  match s.activeBundle d with
+  | none => false
+  | some b =>
+    match v.source with
+    | .training _ => b.training
+    | .upload id => (b.training || b.inference) &&
+        (s.models.uploads (v.service, id, v.weight)).any (Uploaded.pinOk s)
+
 namespace Promote
 structure Args where
   service : Nat
@@ -154,18 +165,19 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require x.gate .policy
   let w ← view
   let n ← expect w.fam.next .policy
-  let d ← expect (Training.trainingBundle w.fam x.service) .policy
+  let d ← expect (w.fam.deployment x.service) .policy
   let g ← expect (w.fam.models.registries (x.service, x.model)) .notFound
   require (g.current != some x.weight) .policy
   let v ← expect (getWeight w.fam.models.weights (x.service, x.model, x.weight)) .notFound
+  require (selectionAllowed w.fam d v) .policy
   setFam (after w.fam x d g v n)
 
 theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔
     w.authz.holds a manage = true ∧ x.fmtOk = true ∧ x.signed a = true ∧ x.gate = true ∧
-    ∃ n, w.fam.next = some n ∧ ∃ d, Training.trainingBundle w.fam x.service = some d ∧
+    ∃ n, w.fam.next = some n ∧ ∃ d, w.fam.deployment x.service = some d ∧
     ∃ g, w.fam.models.registries (x.service, x.model) = some g ∧ (g.current != some x.weight) = true ∧
     ∃ v, getWeight w.fam.models.weights (x.service, x.model, x.weight) = some v ∧
-    w' = { w with fam := after w.fam x d g v n } := by
+    selectionAllowed w.fam d v = true ∧ w' = { w with fam := after w.fam x d g v n } := by
   isi_ok [exec]
 theorem within (a x) : (exec a x).Within Effects.tables := by unfold exec; effects
 theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
@@ -179,7 +191,7 @@ theorem promotes {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
     (∃ g, w'.fam.models.registries (x.service, x.model) = some g ∧ g.current = some x.weight) ∧
     ∃ v, getWeight w'.fam.models.weights (x.service, x.model, x.weight) = some v ∧
       v.promoted = some w'.fam.seq := by
-  obtain ⟨_, _, _, _, n, hn, d, _, g, hg, _, v, hv, rfl⟩ := (ok ..).1 h
+  obtain ⟨_, _, _, _, n, hn, d, _, g, hg, _, v, hv, _, rfl⟩ := (ok ..).1 h
   have hk := getWeight_key hv
   have hput : getWeight (putWeight w.fam.models.weights
       { v with version := d.version, promoted := some n }) (x.service, x.model, x.weight) =
@@ -220,17 +232,20 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   require (x.signed a) .verification
   let w ← view
   let n ← expect w.fam.next .policy
-  let d ← expect (Training.trainingBundle w.fam x.service) .policy
+  let d ← expect (w.fam.deployment x.service) .policy
   let g ← expect (w.fam.models.registries (x.service, x.model)) .notFound
   require (g.current != some x.target) .policy
-  let _ ← expect (getWeight w.fam.models.weights (x.service, x.model, x.target)) .notFound
+  let v ← expect (getWeight w.fam.models.weights (x.service, x.model, x.target)) .notFound
+  require v.promoted.isSome .policy
+  require (selectionAllowed w.fam d v) .policy
   setFam (after w.fam x d g n)
 
 theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔
     w.authz.holds a manage = true ∧ x.fmtOk = true ∧ x.reasonBytes ≤ 512 ∧ x.signed a = true ∧
-    ∃ n, w.fam.next = some n ∧ ∃ d, Training.trainingBundle w.fam x.service = some d ∧
+    ∃ n, w.fam.next = some n ∧ ∃ d, w.fam.deployment x.service = some d ∧
     ∃ g, w.fam.models.registries (x.service, x.model) = some g ∧ (g.current != some x.target) = true ∧
-    (∃ v, getWeight w.fam.models.weights (x.service, x.model, x.target) = some v) ∧
+    ∃ v, getWeight w.fam.models.weights (x.service, x.model, x.target) = some v ∧
+    v.promoted.isSome = true ∧ selectionAllowed w.fam d v = true ∧
     w' = { w with fam := after w.fam x d g n } := by
   isi_ok [exec]
 theorem within (a x) : (exec a x).Within Effects.tables := by unfold exec; effects
@@ -243,7 +258,7 @@ theorem rolls_back {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
     CurrentExists w'.fam.models ∧ w'.fam.seq = w.fam.seq + 1 ∧
     w'.fam.models.weights = w.fam.models.weights ∧
     ∃ g, w'.fam.models.registries (x.service, x.model) = some g ∧ g.current = some x.target := by
-  obtain ⟨_, _, _, _, n, hn, d, _, g, hg, _, ⟨v, hv⟩, rfl⟩ := (ok ..).1 h
+  obtain ⟨_, _, _, _, n, hn, d, _, g, hg, _, v, hv, _, _, rfl⟩ := (ok ..).1 h
   refine ⟨fun k q u hq hu => ?_, (State.next_eq hn).2, rfl, _, upd_same _ _ _, rfl⟩
   by_cases e : k = (x.service, x.model)
   · subst e
@@ -254,39 +269,26 @@ theorem rolls_back {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
     exact Option.isSome_of_eq_some hv
   · exact hc k q u ((upd_other _ _ e).symm.trans hq) hu
 
-/-- FINDING. The promotion gate is not needed to become current: a rollback to any registered weight
-succeeds, including one that was never promoted. -/
-theorem ungated_counterexample {a x} {w w' : W} {v : Weight}
-    (h : (exec a x).run w = .ok ((), w'))
-    (hv : getWeight w.fam.models.weights (x.service, x.model, x.target) = some v)
-    (hp : v.promoted = none) : ∃ g, w'.fam.models.registries (x.service, x.model) = some g ∧
-      g.current = some x.target ∧
-      getWeight w'.fam.models.weights (x.service, x.model, x.target) = some v ∧ v.promoted = none := by
-  obtain ⟨_, _, _, _, n, _, d, _, g, _, _, _, rfl⟩ := (ok ..).1 h
-  exact ⟨_, upd_same _ _ _, rfl, hv, hp⟩
+/-- Rollback restores a previously approved target. The promotion stamp is
+preserved, including on a later rollback after a fresh promotion. -/
+theorem prior_promotion {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    ∃ v n, getWeight w.fam.models.weights (x.service, x.model, x.target) = some v ∧
+      v.promoted = some n ∧
+      getWeight w'.fam.models.weights (x.service, x.model, x.target) = some v := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, v, hv, hp, _, rfl⟩ := (ok ..).1 h
+  obtain ⟨n, hn⟩ := Option.isSome_iff_exists.mp hp
+  exact ⟨v, n, hv, hn, hv⟩
 
-/-- Nothing but authority, format, sequence and existence is required, so the unpromoted case is
-reachable: the exact success condition does not mention `promoted`. -/
-theorem promoted_irrelevant (a x) (w : W) (f : Weight → Option Nat) :
-    (∃ w', (exec a x).run w = .ok ((), w')) ↔
-    ∃ w', (exec a x).run { w with fam := { w.fam with models := { w.fam.models with
-      weights := w.fam.models.weights.map fun v => { v with promoted := f v } } } } = .ok ((), w') := by
-  have hget : ∀ k, (getWeight (w.fam.models.weights.map fun v => { v with promoted := f v }) k).isSome =
-      (getWeight w.fam.models.weights k).isSome := by
-    intro k
-    unfold getWeight
-    rw [List.find?_map, Option.isSome_map]
-    rfl
-  have hex : ∀ k, (∃ v, getWeight (w.fam.models.weights.map fun v =>
-      { v with promoted := f v }) k = some v) ↔ ∃ v, getWeight w.fam.models.weights k = some v := by
-    intro k
-    rw [← Option.isSome_iff_exists, ← Option.isSome_iff_exists, hget]
-  simp only [ok]
-  constructor
-  · rintro ⟨_, h1, h2, h3, h4, n, hn, d, hd, g, hg, hne, hv, _⟩
-    exact ⟨_, h1, h2, h3, h4, n, hn, d, hd, g, hg, hne, (hex _).2 hv, rfl⟩
-  · rintro ⟨_, h1, h2, h3, h4, n, hn, d, hd, g, hg, hne, hv, _⟩
-    exact ⟨_, h1, h2, h3, h4, n, hn, d, hd, g, hg, hne, (hex _).1 hv, rfl⟩
+/-- Registration cannot serve as an implicit promotion. -/
+theorem rejects_unpromoted {a x} {w w' : W} {v : Weight}
+    (hv : getWeight w.fam.models.weights (x.service, x.model, x.target) = some v)
+    (hp : v.promoted = none) : (exec a x).run w ≠ .ok ((), w') := by
+  intro h
+  obtain ⟨u, n, hu, promoted, _⟩ := prior_promotion h
+  have := Option.some.inj (hu.symm.trans hv)
+  subst u
+  rw [hp] at promoted
+  cases promoted
 end Rollback
 
 end Iroha.Isi.Soracloud.Model

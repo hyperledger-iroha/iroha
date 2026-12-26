@@ -63,7 +63,7 @@ def outbound (ms : UInt64) (q : Nat) (r : Option Controls.Record) :
 
 def holding (s : Maintenance.State) (l : Ledger) (k : AssetKey) (next : Nat) : Except Err Unit := do
   let r ← activeRecord s l k
-  check ((r.bind Controls.Record.holding).all (next ≤ ·))
+  check (Maintenance.creditFits s k next (r.bind Controls.Record.holding))
 
 structure Bond where
   servicing : Bool

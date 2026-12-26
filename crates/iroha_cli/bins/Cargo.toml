@@ -23,10 +23,16 @@ workspace = true
 [features]
 default = ["cli", "bridge", "offline-visual-codecs"]
 cli = []
+stock-operator-bin = ["cli"]
 bridge = ["iroha_cli_lib/bridge"]
 offline-visual-codecs = ["iroha_cli_lib/offline-visual-codecs"]
 dev-tools = ["cli"]
 cli_integration_harness = ["iroha_cli_lib/cli_integration_harness"]
+
+[[bin]]
+name = "iroha-stock"
+path = "src/bin/iroha-stock.rs"
+required-features = ["stock-operator-bin"]
 
 [[bin]]
 name = "iroha"

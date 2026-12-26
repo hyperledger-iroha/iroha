@@ -16,7 +16,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 public sealed class FeeQuoteResponseValidationTests
 {
     private const string AuthorityAccountId =
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string AssetDefinitionIdA = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
     private const string AssetDefinitionIdB = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
     private const string AssetDefinitionIdC = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv";
@@ -24,6 +24,7 @@ public sealed class FeeQuoteResponseValidationTests
         "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private static readonly byte[] AuthorityPrivateKeySeed = Convert.FromHexString(
         "616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032");
+    private static readonly byte[] AuthorityPublicKey = Ed25519Signer.GetPublicKey(AuthorityPrivateKeySeed);
     private static readonly NetworkId QuoteNetworkId = NetworkId.Parse(QuoteNetworkIdLiteral);
 
     private static readonly FeeSponsorProgramId SponsorProgram =
@@ -98,12 +99,14 @@ public sealed class FeeQuoteResponseValidationTests
             .SetCreationTimeMilliseconds(1_735_000_000_123)
             .SetTimeToLiveMilliseconds(60_000);
 
+        var seed = AuthorityPrivateKeySeed.ToArray();
         var pending = client.Ledger.QuoteAndSignAsync(
             transaction,
-            AuthorityPrivateKeySeed,
+            seed,
             TestContext.Current.CancellationToken);
         await requestObserved.Task.WaitAsync(TestContext.Current.CancellationToken);
 
+        Array.Clear(seed);
         transaction
             .TransferDomain("mutated.universal", AuthorityAccountId)
             .SetNonce(42)
@@ -285,6 +288,58 @@ public sealed class FeeQuoteResponseValidationTests
     }
 
     [Fact]
+    public async Task QuoteFeesBindsTheTransactionWitnessIndependentlyOfHttpAuthentication()
+    {
+        var httpSeed = Enumerable.Repeat((byte)0x24, 32).ToArray();
+        var quote = AuthorityQuote("4", null);
+        using var handler = new AsyncStubHandler(async (request, cancellationToken) =>
+        {
+            Assert.Equal(
+                Convert.ToBase64String(Ed25519Signer.GetPublicKey(httpSeed)),
+                Assert.Single(request.Headers.GetValues("X-Iroha-Public-Key")));
+            using var document = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(cancellationToken));
+            var root = document.RootElement;
+            Assert.Equal(2, root.EnumerateObject().Count());
+            var payload = root.GetProperty("payload");
+            Assert.Equal(AuthorityAccountId, payload.GetProperty("authority").GetString());
+            Assert.Equal(JsonValueKind.Null, payload.GetProperty("attachments").ValueKind);
+            var witness = root.GetProperty("authority_witness");
+            Assert.Equal(2, witness.EnumerateObject().Count());
+            Assert.Equal("Single", witness.GetProperty("kind").GetString());
+            Assert.Equal("ed0120" + Convert.ToHexString(AuthorityPublicKey), witness.GetProperty("payload").GetString());
+            return JsonResponse(QuoteBody(quote));
+        });
+        using var credentials = new CanonicalRequestCredentials("wallet@universal", httpSeed);
+        using var client = new ToriiClient(
+            new Uri("https://torii.example"),
+            new HttpClient(handler),
+            new ToriiClientOptions { NetworkId = QuoteNetworkId, CanonicalRequestCredentials = credentials },
+            TransactionSubmissionTransportAssurance.OneShotWithoutRedirectsOrRetries);
+
+        var response = await client.QuoteFeesAsync(
+            Payload(quote.Intent), AuthorityPublicKey, TestContext.Current.CancellationToken);
+
+        Assert.Equal(quote.Intent, response.Intent);
+    }
+
+    [Fact]
+    public async Task QuoteFeesRejectsAMissingMalformedOrForeignTransactionWitnessBeforeDispatch()
+    {
+        var draft = Payload(AuthorityQuote("4", null).Intent);
+        using var handler = new StubHandler(_ => throw new InvalidOperationException("unexpected HTTP dispatch"));
+        using var client = CreateQuoteClient(handler, "wallet@universal");
+
+        await Assert.ThrowsAsync<ArgumentNullException>(() =>
+            client.QuoteFeesAsync(draft, null!, TestContext.Current.CancellationToken));
+        foreach (var key in new[] { AuthorityPublicKey[..31], Ed25519Signer.GetPublicKey(new byte[32]) })
+        {
+            var error = await Assert.ThrowsAsync<ArgumentException>(() =>
+                client.QuoteFeesAsync(draft, key, TestContext.Current.CancellationToken));
+            Assert.Equal("authorityPublicKey", error.ParamName);
+        }
+    }
+
+    [Fact]
     public async Task QuoteFeesAcceptsEquivalentI105DiscriminantsForAuthAndAuthorityDebit()
     {
         var alternateAuthority = AccountAddress.Parse(AuthorityAccountId)
@@ -302,6 +357,7 @@ public sealed class FeeQuoteResponseValidationTests
 
         var response = await client.QuoteFeesAsync(
             Payload(quote.Intent, alternateAuthority),
+            AuthorityPublicKey,
             TestContext.Current.CancellationToken);
 
         Assert.Equal(quote.Intent, response.Intent);
@@ -321,6 +377,7 @@ public sealed class FeeQuoteResponseValidationTests
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => client.QuoteFeesAsync(
             Payload(quote.Intent, differentAuthority),
+            AuthorityPublicKey,
             TestContext.Current.CancellationToken));
 
         Assert.Contains("must identify", error.Message, StringComparison.Ordinal);
@@ -340,6 +397,7 @@ public sealed class FeeQuoteResponseValidationTests
 
         var response = await client.QuoteFeesAsync(
             Payload(quote.Intent),
+            AuthorityPublicKey,
             TestContext.Current.CancellationToken);
 
         Assert.Equal(quote.Intent, response.Intent);
@@ -355,6 +413,7 @@ public sealed class FeeQuoteResponseValidationTests
 
         var response = await client.QuoteFeesAsync(
             Payload(quote.Intent),
+            AuthorityPublicKey,
             TestContext.Current.CancellationToken);
 
         Assert.Equal(maximumBytes, body.Length);
@@ -375,6 +434,7 @@ public sealed class FeeQuoteResponseValidationTests
 
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => client.QuoteFeesAsync(
             Payload(quote.Intent),
+            AuthorityPublicKey,
             TestContext.Current.CancellationToken));
 
         Assert.Equal(excessiveBytes, body.Length);
@@ -396,6 +456,7 @@ public sealed class FeeQuoteResponseValidationTests
 
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => client.QuoteFeesAsync(
             Payload(quote.Intent),
+            AuthorityPublicKey,
             TestContext.Current.CancellationToken));
 
         Assert.Contains("Content-Type must be application/json", error.Message);
@@ -415,6 +476,7 @@ public sealed class FeeQuoteResponseValidationTests
 
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => client.QuoteFeesAsync(
             Payload(quote.Intent),
+            AuthorityPublicKey,
             TestContext.Current.CancellationToken));
 
         Assert.Contains("Content-Type must be application/json", error.Message);
@@ -435,6 +497,7 @@ public sealed class FeeQuoteResponseValidationTests
 
         var error = await Assert.ThrowsAsync<JsonException>(() => client.QuoteFeesAsync(
             Payload(quote.Intent),
+            AuthorityPublicKey,
             TestContext.Current.CancellationToken));
 
         Assert.Contains("program_revision must not appear more than once", error.Message);

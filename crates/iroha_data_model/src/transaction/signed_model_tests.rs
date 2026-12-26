@@ -65,10 +65,19 @@ fn fallible_external_hash_is_exact_original_intent_under_inherited_scope() {
         norito::with_decode_limits_scope(limits, || signed.try_hash_as_entrypoint()).unwrap();
     assert_eq!(actual, expected);
     let prehash = HashOf::try_new(signed.payload()).unwrap();
-    let signatory = signed.authority().try_signatory().unwrap();
+    let signatory = signed
+        .bound_authority_witness()
+        .unwrap()
+        .view()
+        .single_public_key()
+        .unwrap();
     assert!(
-        iroha_crypto::verify_signature_borrowed(&signed.signature().0, signatory, prehash.as_ref())
-            .is_ok()
+        iroha_crypto::verify_signature_borrowed(
+            &signed.signature().0,
+            &signatory,
+            prehash.as_ref()
+        )
+        .is_ok()
     );
     signed.verify_signature().unwrap();
 }
@@ -108,9 +117,15 @@ fn encode_default_norito_fields(fields: &[Vec<u8>]) -> Vec<u8> {
     }
     encoded
 }
+/// The signed transaction V1 wire `canonical` with its one `Log` instruction's wire ID
+/// replaced by the Rust type name.
+///
+/// A signed transaction has four fields: signature, payload, multisig bundle and the
+/// authority witness (`specs/account_id_commitment.md` section 5.2). Only the payload is
+/// rewritten; the other three are carried through byte for byte.
 fn signed_transaction_with_log_type_name_alias(canonical: &[u8]) -> Vec<u8> {
     assert_eq!(canonical.first(), Some(&1), "signed transaction V1 prefix");
-    let mut signed = split_default_norito_fields(&canonical[1..], 3);
+    let mut signed = split_default_norito_fields(&canonical[1..], 4);
     let mut payload = split_default_norito_fields(&signed[1], 9);
 
     assert_eq!(&payload[3][..4], &0_u32.to_le_bytes());
@@ -1006,14 +1021,14 @@ fn assert_canonical_privacy_intent_kat(
     );
     assert_eq!(
         normalized_bytes.len(),
-        50_243,
+        50_222,
         "the canonical fixture wire length is part of the cross-SDK KAT"
     );
     // Final V1 includes the eight-byte wire marker and 32-byte catalog
     // commitment, each with its canonical field-length prefix.
     assert_eq!(
         hex::encode(expected.as_bytes()),
-        "8480a579367008e32894867a69298cedc257f6c2916f40b41e451cf96c3a6613",
+        "b26c84d32973c701a0cab8e21965541d302b23de81450e57a3c503e5efcfc373",
         "canonical privacy transaction-intent V1 digest"
     );
 }
@@ -1382,7 +1397,7 @@ fn vega_intent_projection_zeroes_only_the_derived_hdev_and_breaks_its_cycle() {
         .expect("derive Vega draft intent");
     assert_eq!(
         hex::encode(expected.as_bytes()),
-        "97dc9b73836af8ad5714979f1772a62f147ef8226770f1457164d07a03c62087",
+        "6a0d2b01eb76b3456e6ebf5d4d8e87d39852855c93043a87423a69e66d723203",
         "canonical Vega two-phase transaction-intent projection KAT"
     );
     let mut changed_hdev = payload.clone();
@@ -2124,8 +2139,8 @@ fn with_instructions_accepts_instruction_box() {
     .with_metadata(Metadata::default())
     .sign(key_pair.private_key());
     assert_eq!(
-        tx.authority().expect_single_signatory(),
-        key_pair.public_key()
+        tx.authority(),
+        &AccountId::new(key_pair.public_key().clone())
     );
     if let Executable::Instructions(v) = tx.instructions() {
         assert_eq!(v.len(), 1);
@@ -2204,7 +2219,9 @@ fn transaction_builder_exports_signable_payload_and_accepts_external_signature()
     signature
         .verify(key_pair.public_key(), &payload_hash_bytes)
         .expect("checked external transaction fixture signature verifies prehash");
-    let signed = builder.build_with_signature(signature);
+    let signed = builder
+        .try_build_with_signature(signature, key_pair.public_key())
+        .expect("the authority's own key");
     assert!(signed.verify_signature().is_ok());
 }
 #[test]
@@ -2411,6 +2428,65 @@ fn transaction_signature_decode_rejects_all_zero_signature_material() {
     );
 }
 #[test]
+fn signed_fields_keep_declared_layout_and_nested_decode_charges() {
+    use norito::core::{
+        WireLayout, WireLayoutGuard, effective_layout, with_decode_limits_measured,
+    };
+    let signed = sample_signed_transaction();
+    let limits =
+        |capacity| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, capacity, 128);
+    for layout in [WireLayout::Compact, WireLayout::Fixed, WireLayout::Dense] {
+        let _guard = WireLayoutGuard::enter(layout);
+        let bytes = norito::codec::encode_bare_with_layout(&signed, layout).unwrap();
+        let read = || SignedTransaction::decode_from_slice(&bytes);
+        let (decoded, usage) = with_decode_limits_measured(limits(usize::MAX), read);
+        let (value, used) = decoded.unwrap();
+        assert_eq!(value, signed);
+        assert_eq!(used, bytes.len());
+        assert_eq!(effective_layout(), layout);
+        let capacity = usage.total_allocated_bytes();
+        assert!(capacity > 0);
+        let ((decoded, nested), outer) = with_decode_limits_measured(limits(capacity), || {
+            with_decode_limits_measured(limits(capacity), read)
+        });
+        assert_eq!(decoded.unwrap().0, signed);
+        assert_eq!(nested, usage);
+        assert_eq!(outer, usage);
+        let (refused, _) = with_decode_limits_measured(limits(capacity - 1), read);
+        assert!(refused.is_err());
+        assert_eq!(effective_layout(), layout);
+    }
+}
+
+#[test]
+fn transaction_payload_preserves_prefix_refusal_and_rejects_partial_field_consumption() {
+    use norito::core::{Error, WireLayout, WireLayoutGuard, effective_layout};
+    let signed = sample_signed_transaction();
+    let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+    let bytes =
+        norito::codec::encode_bare_with_layout(signed.payload(), WireLayout::Compact).unwrap();
+    let mut fields = split_default_norito_fields(&bytes, 9);
+    // The u64 decoder reads eight bytes; a ninth byte in its field must fail.
+    fields[2].push(0);
+    assert!(matches!(
+        TransactionPayload::decode_from_slice(&encode_default_norito_fields(&fields)),
+        Err(Error::LengthMismatch)
+    ));
+    // A charged length is refused before inspecting its truncated body.
+    let limit = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 128);
+    let result =
+        norito::with_decode_limits_scope(limit, || TransactionPayload::decode_from_slice(&[1]));
+    assert!(matches!(
+        result,
+        Err(Error::TotalAllocationExceeded {
+            attempted: 1,
+            limit: 0
+        })
+    ));
+    assert_eq!(effective_layout(), WireLayout::Compact);
+}
+
+#[test]
 fn signed_transaction_decode_from_slice_rejects_trailing_bytes() {
     let signed_tx = sample_signed_transaction();
     let mut bytes = norito::codec::encode_adaptive(&signed_tx);
@@ -2479,6 +2555,11 @@ fn signed_transaction_versioned_decode_keeps_instruction_type_name_alias_opaque(
         .expect("an unknown wire ID keeps the transaction decodable");
     assert_ne!(decoded, signed_tx);
     assert_ne!(decoded.hash(), signed_tx.hash());
+    assert_eq!(
+        decoded.carried_authority_witness(),
+        signed_tx.carried_authority_witness(),
+        "the rewrite carries the witness field through"
+    );
     let Executable::Instructions(instructions) = decoded.instructions() else {
         panic!("an instruction executable");
     };
@@ -2511,12 +2592,14 @@ fn signed_transaction_fixed_v1_wire_binds_full_authorization_proof() {
     .expect("one-of-two multisig policy");
     let builder = TransactionBuilder::new(
         test_network_id(0x32),
-        AccountId::new_multisig(policy),
+        AccountId::new_multisig(policy.clone()),
         FeePaymentIntent::authority(Vec::new(), None),
     )
     .with_instructions([Log::new(Level::INFO, "authorization-sensitive wire".into())]);
-    let first_proof = builder.clone().sign_multisig([signer_a.private_key()]);
-    let second_proof = builder.sign_multisig([signer_b.private_key()]);
+    let first_proof = builder
+        .clone()
+        .sign_multisig_with_policy(&policy, [signer_a.private_key()]);
+    let second_proof = builder.sign_multisig_with_policy(&policy, [signer_b.private_key()]);
     first_proof
         .verify_signature()
         .expect("first proof is valid");
@@ -2737,6 +2820,7 @@ fn transaction_entrypoint_versioned_roundtrip_matches_fixed_v1_wire() {
 fn transaction_entrypoint_versioned_decode_keeps_nested_instruction_type_name_alias_opaque() {
     let signed_tx = sample_signed_transaction();
     let canonical_signed = signed_tx.encode_versioned();
+    let witness = signed_tx.carried_authority_witness().encode();
     let canonical = TransactionEntrypoint::from(signed_tx);
     let canonical_entrypoint = canonical.encode_versioned();
     assert_eq!(
@@ -2756,6 +2840,11 @@ fn transaction_entrypoint_versioned_decode_keeps_nested_instruction_type_name_al
     let TransactionEntrypoint::External(transaction) = &decoded else {
         panic!("an external entrypoint");
     };
+    assert_eq!(
+        transaction.carried_authority_witness().encode(),
+        witness,
+        "the rewrite carries the witness field through"
+    );
     let Executable::Instructions(instructions) = transaction.instructions() else {
         panic!("an instruction executable");
     };
@@ -2838,7 +2927,7 @@ fn sign_rejects_mismatched_signatory_without_rewriting_payload() {
             .unwrap();
     let key_pair = iroha_crypto::KeyPair::from_private_key(private_key).unwrap();
     let authority = AccountId::new(stored_public_key.clone());
-    assert_ne!(authority.expect_single_signatory(), key_pair.public_key());
+    assert_ne!(authority, AccountId::new(key_pair.public_key().clone()));
     let error = TransactionBuilder::new(
         chain,
         authority.clone(),
@@ -2847,7 +2936,7 @@ fn sign_rejects_mismatched_signatory_without_rewriting_payload() {
     .try_sign(key_pair.private_key())
     .expect_err("signing must preserve and reject a mismatched authority");
     assert_eq!(error, TransactionSignatureError::AuthorityKeyMismatch);
-    assert_eq!(authority.expect_single_signatory(), &stored_public_key);
+    assert_eq!(authority, AccountId::new(stored_public_key.clone()));
 }
 #[test]
 fn entrypoint_hashes_match_direct_encoding() {
@@ -2953,10 +3042,7 @@ fn canonical_identities_equal_their_independent_derivations() {
             .parse()
             .unwrap();
     let mut bundled = base.clone();
-    let member = MultisigSignature::new(
-        base.authority().try_signatory().unwrap().clone(),
-        base.signature().0.clone(),
-    );
+    let member = MultisigSignature::new(0, base.signature().0.clone());
     bundled.set_multisig_signatures(MultisigSignatures::new(vec![member]));
     let mut metadata = Metadata::default();
     metadata.insert(
@@ -2987,6 +3073,9 @@ fn canonical_identities_equal_their_independent_derivations() {
         let envelope_len =
             norito::codec::encode_adaptive_into(&signed, &mut envelope).expect("envelope encodes");
         assert_eq!(envelope.len(), envelope_len);
+        // Bare transaction identities always use compact V1, even when the
+        // surrounding operation is encoding an explicitly dense value.
+        let _layout = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Dense);
         let cold = signed.clone();
         let identities = cold.canonical_identities().expect("derive identities");
         assert_eq!(identities.payload_hash, HashOf::new(signed.payload()));
@@ -3009,6 +3098,10 @@ fn canonical_identities_equal_their_independent_derivations() {
         assert_eq!(warm.entrypoint.hash(), signed.hash_as_entrypoint());
         assert_eq!(warm.envelope_hash, identities.envelope_hash);
         assert_eq!(warm.payload_hash, identities.payload_hash);
+        assert_eq!(
+            norito::core::effective_layout(),
+            norito::core::WireLayout::Dense
+        );
     }
 }
 

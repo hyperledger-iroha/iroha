@@ -108,7 +108,7 @@ telemetry = []
 # Support Prometheus metrics. See https://prometheus.io/.
 expensive-telemetry = ["telemetry", "iroha_telemetry/metric-instrumentation"]
 # Enable stable fixed-width Core kernels and primitives SIMD backends.
-simd = ["iroha_primitives/simd-accel", "iroha_core_privacy/simd"]
+simd = ["iroha_primitives/simd-accel", "iroha_core_privacy/simd", "iroha_parliament_ballot/accel"]
 profiling = []
 # Enable FASTPQ GPU helper paths used by the daemon feature of the same name.
 fastpq-gpu = ["fastpq_prover/fastpq-gpu"]
@@ -169,13 +169,16 @@ is-it-maintained-open-issues = { repository = "https://github.com/hyperledger-ir
 maintenance = { status = "actively-developed" }
 
 [dependencies]
+crypto-bigint = { version = "0.7.10", default-features = false }
 arrayvec = "0.7.6"
 iroha_core_privacy = { workspace = true, default-features = false }
+iroha_private_swap_math = { path = "../iroha_private_swap_math" }
 iroha_core_timed_ovn = { workspace = true }
 # Private E2 registration preparation; no executable ballot selection is enabled.
 iroha_parliament_ballot = { workspace = true }
 iroha_allocation = { workspace = true }
 iroha_model_base = { workspace = true }
+iroha_world_tables = { workspace = true }
 norito = { workspace = true, default-features = false, features = ["node-codec"] }
 iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "http"] }
 iroha_macro = { workspace = true }
@@ -221,7 +224,6 @@ dashmap = { workspace = true }
 eyre = { workspace = true }
 rand = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "io-util", "rt-multi-thread", "macros", "fs"] }
-crossbeam-queue = { workspace = true }
 thiserror = { workspace = true }
 displaydoc = { workspace = true }
 parking_lot = { workspace = true, features = ["deadlock_detection"] }
@@ -236,11 +238,15 @@ zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "s
 indexmap = "2.12.0"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.4", features = ["fs", "process"] }
+# `time`: the balance-publication clock sample in `state/publication.rs`, benchmark
+# instrumentation with no consensus effect.
+rustix = { version = "1.1.4", features = ["fs", "process", "time"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # APFS can allocate zero-filled extensions. F_PUNCHHOLE releases their full pages.
-libc = "0.2.177"
+# Match the trait implementations required by nix in the Unix test harness.
+# Otherwise Cargo rebuilds the libc dependency chain after the daemon build.
+libc = { version = "0.2.177", features = ["extra_traits"] }
 
 [dev-dependencies]
 # Actual native verification cancellation and scratch-budget ownership controls.
@@ -254,7 +260,7 @@ iroha_parliament_ballot = { workspace = true, features = ["test-fixtures"] }
 kotodama_lang = { workspace = true }
 iroha_core_zk = { workspace = true, default-features = false, features = ["test-utils"] }
 iroha_crypto = { workspace = true, default-features = false, features = ["bfv-test-fixtures"] }
-iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "test-fixtures", "privacy-exact12-conformance"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "test-fixtures", "privacy-exact12-conformance", "identity-probe"] }
 crossbeam-epoch = "=0.9.21"
 futures = { workspace = true, features = ["std", "async-await"] }
 tokio = { workspace = true, features = ["test-util"] }
@@ -328,6 +334,21 @@ harness = false
 name = "read_path_hotpaths"
 harness = false
 required-features = ["bench", "iroha-core-tests"]
+
+[[example]]
+name = "makoto_world_execution"
+path = "examples/makoto_world_execution.rs"
+required-features = ["dev-tools", "iroha-core-tests"]
+
+[[example]]
+name = "makoto_certified_world_execution"
+path = "examples/makoto_certified_world_execution.rs"
+required-features = ["dev-tools", "iroha-core-tests"]
+
+[[example]]
+name = "makoto_epoch_execution"
+path = "examples/makoto_epoch_execution.rs"
+required-features = ["dev-tools", "iroha-core-tests"]
 
 [[example]]
 name = "apply_blocks"

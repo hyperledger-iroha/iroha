@@ -50,47 +50,34 @@ and reads the stored TTL before and after the update.
 
 ## Initial executor denies issuer-only retail enrollment
 
-**Reproduced** by `isi_findings::initial_executor_denies_issuer_only_retail_enrollment` on 2026-12-02 in the shared checkout at `46bf38daa8`. The issuer predicate succeeded for the wallet's primary alias. The Initial executor then refused the metadata write and left the wallet unenrolled.
+**Reproduced** on 2026-12-02 in the shared checkout at `46bf38daa8`. The issuer predicate succeeded for the wallet's primary alias. The Initial executor then refused the metadata write and left the wallet unenrolled.
 
-The Initial executor applies two admission checks to a boxed account metadata write.
-The first check admits the `retail_fee_enrollment` key for native issuer validation.
-The second requires account ownership or an exact `CanModifyAccountMetadata` token
+**Corrected on 2026-12-22.** The second admission check now also leaves the enrollment key to the native handler. The issuer capability alone reaches the native issuer, retirement, treasury and policy checks. It grants no other metadata write and no removal of an enrollment. The regression is `isi_findings::initial_executor_leaves_retail_enrollment_to_the_native_issuer_checks`, and `issuer_enrollment_admitted` and `issuer_removal_refused` in `Iroha/Isi/Registry/MetadataAccount.lean` state both sides of the model.
+
+Before the correction, the Initial executor applied two admission checks to a boxed account metadata write.
+The first check admitted the `retail_fee_enrollment` key for native issuer validation.
+The second required account ownership or an exact `CanModifyAccountMetadata` token
 on every account metadata write. The native enrollment handler specifically requires
-the issuer and wallet to be distinct accounts. See
-`crates/iroha_core/src/executor_initial_permission_authority.rs:2477`,
-`crates/iroha_core/src/executor.rs:9426` and `crates/iroha_core/src/retail_fee.rs:885`.
-
-For example, take block height 2 with committed genesis history. Account 1 is an issuer
-with exactly `CanRegisterAccount` for domain 7 and no assigned roles. Existing account 2
-has its primary alias in domain 7. On a boxed write of `retail_fee_enrollment = true`
-for account 2, the second check refuses account 1 before the native handler can read
-the enrollment record or fee policy. The theorem `issuer_enrollment_counterexample` in
-`Iroha/Isi/Registry/MetadataAccount.lean` proves this refusal of the model's admission
-checks for every ledger satisfying the stated permission conditions.
-
-Apply the same key-specific set exception in the second check, or route the boxed write
-through one shared admission decision. Keep the native issuer, retirement, treasury and
-policy checks. Keep removals of the enrollment key prohibited. A regression test should
-exercise the full Initial executor with the issuer capability alone.
+the issuer and wallet to be distinct accounts, so an issuer without a wallet-specific
+metadata token could never enroll a customer.
 
 ## First direct permission insertion reports pre-existing membership
 
 **Helper evidence** on 2026-12-02 from `isi_findings::first_direct_permission_insertion_reports_pre_existing_membership` in the shared checkout at `46bf38daa8`. The helper reported prior membership on an absent row. The boxed grant succeeded once, refused a duplicate and left one token. The grant handler discards the Boolean, so these instruction results cannot expose the helper defect. [Grant handler](../../../crates/iroha_core/src/smartcontracts/isi/account.rs#L940)
 
-The return contract on `WorldTransaction::add_account_permission` says that the Boolean
-records whether the account already had the token. With no permission row for an account,
-adding its first token returns `true`. With an existing empty row, adding the same token
-returns `false`. Both calls store the same singleton set. See
-`crates/iroha_core/src/state.rs:26934` through line 26948 and the theorem
-`Permissions.first_grant_return_counterexample` in `Iroha/Isi/Registry/PermissionTables.lean`.
+**Corrected on 2026-12-09.** The first grant now reports an absent prior membership. Revoking the final direct grant removes the empty row, restoring the original permission commitment. A storage-level regression exercises a first grant, a duplicate, partial revocation, last revocation and a missing revocation. Certified signed transactions separately check the instruction outcomes and charged fees. [Storage regression](../../../crates/iroha_core/tests/isi_findings.rs)
 
-Return `false` when creating the first row. Test the absent row, existing empty row, and
-existing row containing the requested token. The direct grant handler discards this flag,
-so this discrepancy concerns the helper’s API contract.
+The Lean model proves that the return bit equals membership before insertion for every
+prior set, and that revoking the only token leaves no direct row. The state transition
+uses the resulting membership to determine physical presence. [Permission table model](../Iroha/Isi/Registry/PermissionTables.lean)
 
 ## Domain retirement retains asset-definition aliases
 
-**Reproduced** on 2026-12-02 by `isi_findings::domain_retirement_retains_asset_definition_aliases` in the shared checkout at `46bf38daa8`. After the domain owner retired the domain, the applied transaction had removed the domain and definition. Resolving the alias still returned the old definition ID, and looking up the binding by that ID returned the same alias. [Run](../../../artifacts/isi-findings-20261201/current-test.log)
+**Reproduced** on 2026-12-02 by `isi_findings::domain_retirement_retains_asset_definition_aliases` in the shared checkout at `46bf38daa8`. After the domain owner retired the domain, the applied transaction had removed the domain and definition. Resolving the alias still returned the old definition ID, and looking up the binding by that ID returned the same alias.
+
+The historical log `../../../artifacts/isi-findings-20261201/current-test.log` is outside the tracked checkout.
+The [domain retirement test](../../../crates/iroha_core/tests/isi_findings.rs#L130)
+checks both directions of the alias binding after retirement.
 
 Take one definition in the domain with an alias recorded in both indexes. The domain's
 per-definition loop removes the definition and leaves both alias entries. The resolver checks the

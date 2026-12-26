@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 import pytest
+from client_test_support import CANONICAL_OWNER, CANONICAL_OWNER_HEADER
 from sumeragi_exact_json_test_support import RecordingSession, StubResponse
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -18,12 +19,6 @@ from iroha_torii_client import (  # noqa: E402
     ToriiCanonicalRequestAuth,
     ToriiClient,
     canonical_network_request_signature_message,
-)
-
-CANONICAL_OWNER = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
-CANONICAL_OWNER_HEADER = (
-    "0x02000120"
-    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 )
 
 
@@ -55,6 +50,7 @@ def _governance_auth(captured: Optional[List[bytes]] = None) -> ToriiCanonicalRe
         signer=signer,
         timestamp_ms=4_102_444_801_000,
         nonce="low-python-governance-test",
+        public_key=bytes(32),
     )
 
 
@@ -72,7 +68,7 @@ def test_governance_plain_ballot_uses_exact_network_auth_and_one_shot_transport(
     auth = _governance_auth(captured)
     client = ToriiClient("https://node.test", session=session)
 
-    result = client.submit_plain_ballot(
+    result = client.draft_plain_ballot(
         authority=CANONICAL_OWNER,
         network_id=GOVERNANCE_NETWORK_ID,
         referendum_id="referendum-1",
@@ -121,7 +117,7 @@ def test_governance_ballot_rejects_non_draft_response_contract(payload: Any) -> 
     client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="draft|fields|instruction"):
-        client.submit_plain_ballot(
+        client.draft_plain_ballot(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             referendum_id="referendum-1",
@@ -140,7 +136,7 @@ def test_governance_plain_ballot_rejects_noncanonical_duration_before_transport(
     session = RecordingSession()
     client = ToriiClient("https://node.test", session=session)
     with pytest.raises((TypeError, ValueError), match="duration_blocks"):
-        client.submit_plain_ballot(
+        client.draft_plain_ballot(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             referendum_id="referendum-1",
@@ -177,7 +173,7 @@ def test_governance_ballot_rejects_retired_key_and_principal_mismatch_before_tra
     session = RecordingSession()
     client = ToriiClient("https://node.test", session=session)
     with pytest.raises(TypeError, match="chain_id"):
-        client.submit_plain_ballot(
+        client.draft_plain_ballot(
             authority=CANONICAL_OWNER,
             chain_id="chain",  # type: ignore[call-arg]
             referendum_id="referendum-1",
@@ -189,11 +185,12 @@ def test_governance_ballot_rejects_retired_key_and_principal_mismatch_before_tra
         )
     mismatched = ToriiCanonicalRequestAuth(
         network_id=GOVERNANCE_NETWORK_ID,
-        account_id="sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        account_id="soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         signer=lambda _message: b"\x55" * 64,
+        public_key=bytes(32),
     )
     with pytest.raises(ValueError, match="must equal payload authority"):
-        client.submit_plain_ballot(
+        client.draft_plain_ballot(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             referendum_id="invalid selector with spaces",
@@ -211,7 +208,7 @@ def test_governance_ballot_307_response_is_not_followed_or_retried() -> None:
     session.queue(StubResponse(status_code=307, payload={"redirect": True}))
     client = ToriiClient("https://node.test", session=session)
     with pytest.raises(RuntimeError, match="unexpected status 307"):
-        client.submit_plain_ballot(
+        client.draft_plain_ballot(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             referendum_id="referendum-1",

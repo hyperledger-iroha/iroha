@@ -54,6 +54,15 @@ pub struct HttpFinalitySource {
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
 }
 
+/// Endpoint hints use the same identity suites as native finality attestations.
+/// Only the authenticated committee can confer voting authority.
+pub(crate) fn is_validator_endpoint_key(peer: &PeerId) -> bool {
+    matches!(
+        peer.public_key().try_algorithm(),
+        Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+    )
+}
+
 impl HttpFinalitySource {
     /// Bind already configured SDK clients to one independently selected network.
     /// HTTPS is required except for numeric loopback development endpoints. Each client's
@@ -64,7 +73,7 @@ impl HttpFinalitySource {
     ///
     /// # Errors
     /// Rejects mixed networks, insecure remote endpoints, duplicate peers, unbounded endpoint
-    /// collections, non-BLS identities or an elapsed observation deadline before any HTTP read.
+    /// collections, unsupported validator identities or an elapsed deadline before any HTTP read.
     pub fn new(
         network_id: NetworkId,
         initial_height: NonZeroU64,
@@ -94,9 +103,7 @@ impl HttpFinalitySource {
         }
         let mut peers = BTreeMap::new();
         for (peer, client) in peer_clients {
-            if peer.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-                || peers.insert(peer, client).is_some()
-            {
+            if !is_validator_endpoint_key(&peer) || peers.insert(peer, client).is_some() {
                 return Err(HttpFinalityError::Invalid("committee endpoint identity"));
             }
         }

@@ -10,8 +10,8 @@ final class KagemushaWalletEpochSyncV1Tests: XCTestCase {
 
   func testEpochInputAndOutputAreBoundedData() throws {
     _ = try KagemushaWalletSetupInputV1(selector: 52)
-    _ = try KagemushaWalletSetupInputV1(selector: 53, amount: .init(low: .max, high: 0), first: Data(repeating: 1, count: 262_144))
-    for bytes in [Data(), Data(repeating: 1, count: 262_145)] {
+    _ = try KagemushaWalletSetupInputV1(selector: 53, amount: .init(low: .max, high: 0), first: Data(repeating: 1, count: 1_048_576))
+    for bytes in [Data(), Data(repeating: 1, count: 1_048_577)] {
       XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 53, first: bytes))
     }
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 53, amount: .init(low: 0, high: 1), first: Data([1])))

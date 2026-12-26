@@ -479,6 +479,8 @@ inputs = [
   "Cargo.lock",
   "Cargo.toml",
   "javascript/iroha_js/test/fixtures/current_rust_contract_artifact.ko",
+  "javascript/iroha_js/src/accountId.js",
+  "javascript/iroha_js/src/accountIdCommitment.js",
   "javascript/iroha_js/src/address.js",
   "javascript/iroha_js/src/addressErrors.js",
   "javascript/iroha_js/src/addressPrimitives.js",
@@ -556,6 +558,36 @@ inputs = [
   "xtask/Cargo.toml",
 ]
 check = "cargo run --locked --offline --jobs 1 -Z unstable-options --lockfile-path Cargo.lock -p xtask --features dev-tools --bin xtask -- nexus-connect-fixture --check --output-root \"$PWD\""
+
+[[generated]]
+name = "connect-session-and-relay-v1-fixtures"
+kind = "file"
+outputs = [
+  "fixtures/connect/session_vectors.json",
+  "fixtures/connect/relay_frames_v1.json",
+]
+generator = 'cargo run --locked --offline -p xtask --features dev-tools --bin xtask -- nexus-connect-fixture --session-vectors --write --output-root "${IROHA_CONNECT_VECTOR_STAGE:?set an existing absolute external staging root}"'
+generator_sources = [
+  "xtask/src/main.rs",
+  "xtask/src/nexus.rs",
+  "xtask/src/nexus/connect_vectors.rs",
+]
+inputs = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_model_base/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/iroha_torii_shared/src/connect.rs",
+  "crates/iroha_torii_shared/src/connect_sdk.rs",
+  "crates/norito/src/**/*.rs",
+  "crates/soranet_pq/Cargo.toml",
+  "crates/soranet_pq/src/**/*.rs",
+  "rust-toolchain.toml",
+  "xtask/Cargo.toml",
+]
+check = 'cargo run --locked --offline -p xtask --features dev-tools --bin xtask -- nexus-connect-fixture --session-vectors --check --output-root "$PWD"'
 
 [[generated]]
 name = "privacy-exact12-v1-fixtures"
@@ -1033,3 +1065,34 @@ generator = "node \"${BOI_POC_ENV:?set the BOI repository checkout}/tools/tenant
 generator_sources = []
 inputs = []
 check = "node \"${BOI_POC_ENV:?set the BOI repository checkout}/tools/tenant-registry/generate.mjs\" --check --iroha \"$PWD\""
+
+# The iroha-makoto repository owns this list: its corpus example needs one public
+# type path per built-in instruction, rendered from the wire-identifier registry.
+[[generated]]
+name = "makoto-typed-payload-instructions"
+kind = "file"
+outputs = ["crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs"]
+external = true
+provenance = "iroha-makoto repository tools/typed_payload/instruction_list.py from crates/iroha_data_model/src/isi/registry/wire_ids.rs"
+generator = "python3 \"${IROHA_MAKOTO:?set the iroha-makoto repository checkout}/tools/typed_payload/instruction_list.py\" \"$PWD\" crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs"
+generator_sources = []
+inputs = ["crates/iroha_data_model/src/isi/registry/wire_ids.rs"]
+check = "out=\"$(mktemp)\" && python3 \"${IROHA_MAKOTO:?set the iroha-makoto repository checkout}/tools/typed_payload/instruction_list.py\" \"$PWD\" \"$out\" && cmp \"$out\" crates/iroha_data_model/examples/makoto_typed_payload_corpus/instructions.rs"
+
+# One script renders the six Petal readers' fixed-point tables. The Rust table is
+# canonical and is also the default input, so it is listed as an input and an output.
+[[generated]]
+name = "petal-kana-weights"
+kind = "file"
+outputs = [
+  "IrohaSwift/Sources/IrohaSwift/Petal/PetalKanaWeights.swift",
+  "crates/iroha_petal/src/kana/weights.rs",
+  "csharp/src/Hyperledger.Iroha.Sdk/Petal/PetalKanaWeights.cs",
+  "javascript/iroha_js/src/petal/kanaWeights.js",
+  "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/petal/PetalKanaWeights.kt",
+  "python/iroha_petal/src/iroha_petal/_kana_weights.py",
+]
+generator = "python3 scripts/petal_weights.py"
+generator_sources = ["scripts/petal_weights.py"]
+inputs = ["crates/iroha_petal/src/kana/weights.rs"]
+check = "python3 scripts/petal_weights.py --check"

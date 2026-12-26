@@ -58,6 +58,7 @@ impl MainDeepPointPowersV1 {
         Ok(Self { points, powers })
     }
 
+    #[cfg(test)]
     pub(super) fn evaluate_v1(&self, coefficients: &[F]) -> Result<[E; 2], ZkX509StarkErrorV1> {
         if coefficients.is_empty()
             || coefficients.len() > self.powers[0].len()
@@ -67,12 +68,18 @@ impl MainDeepPointPowersV1 {
         {
             return Err(ZkX509StarkErrorV1::ProfileMismatch);
         }
-        Ok(core::array::from_fn(|side| {
+        Ok(self.evaluate_validated_v1(coefficients))
+    }
+
+    // The mixed path checks the exact retained length. The independent
+    // coefficient oracle additionally admits nonempty prefixes.
+    fn evaluate_validated_v1(&self, coefficients: &[F]) -> [E; 2] {
+        core::array::from_fn(|side| {
             main_composition_mix::mix_residues_v1(
                 coefficients,
                 &self.powers[side][..coefficients.len()],
             )
-        }))
+        })
     }
 }
 

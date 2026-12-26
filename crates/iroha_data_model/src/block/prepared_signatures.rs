@@ -2,8 +2,8 @@
 //!
 //! This prepared owner funds signatures, four certificate byte leaves, DA proof-policy
 //! arrays/UTF-8 aliases, DA commitment arrays/tags/signatures, opaque parent-QC bytes,
-//! native penalty actions and reusable decode controls. Evidence and Core construction
-//! remain unowned; byte custody does not fund the independently decoded semantic QC.
+//! native evidence arrays and frames, penalty actions and reusable decode controls.
+//! The independently decoded proof and QC graphs still require their own custody.
 //! The actual header/confidential digest and beacon pulse use the same model-private
 //! inline destination through their generated Copy-field walks without heap scratch.
 //! Other block/result children still use their canonical owning leaves and remain
@@ -15,7 +15,8 @@ use super::{
     OutputFieldRef, PreparedBlockSignatures, SignedBlock, borrow_framed_signed_block_payload,
 };
 use crate::consensus::{
-    NposConsensusEffects, NposParentServiceCommitQc, NposPenaltyActions,
+    EvidenceAdmissionsDestination, NposConsensusEffects, NposEvidenceAdmissions,
+    NposEvidenceAdmissionsCustodyError, NposParentServiceCommitQc, NposPenaltyActions,
     NposPenaltyActionsCustodyError, ParentServiceCustodyError, PreparedNposPenaltyActions,
     PreparedParentServiceCommitQc,
 };
@@ -40,6 +41,10 @@ use norito::{
         PreparedRecordDestination, SequenceSpan,
     },
 };
+
+pub(crate) mod parent_result;
+pub(super) mod payload_comparison;
+use parent_result::{ResultOverlap, context};
 
 /// Original prepared scope, complete-frame, source or signature-custody failure.
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +79,9 @@ pub enum PreparedSignatureBlockError {
     /// Original opaque parent-service byte custody refusal.
     #[error(transparent)]
     ParentService(#[from] ParentServiceCustodyError),
+    /// Original native evidence array, frame or control refusal.
+    #[error(transparent)]
+    EvidenceAdmissions(#[from] NposEvidenceAdmissionsCustodyError),
     /// Original native action graph refusal; the same partial source owner remains live.
     #[error(transparent)]
     PenaltyActions(#[from] NposPenaltyActionsCustodyError),
@@ -118,6 +126,7 @@ pub struct PreparedSignedBlockSignaturesDecode {
     parent_absent: bool,
     parent_pending: Option<PreparedParentServiceCommitQc>,
     parent_completed: Option<NposParentServiceCommitQc>,
+    evidence: EvidenceAdmissionsDestination,
     penalty_absent: bool,
     penalty_pending: Option<PreparedNposPenaltyActions>,
     penalty_completed: Option<NposPenaltyActions>,
@@ -157,6 +166,7 @@ impl PreparedSignedBlockSignaturesDecode {
             parent_absent: false,
             parent_pending: None,
             parent_completed: None,
+            evidence: EvidenceAdmissionsDestination::new(budget),
             penalty_absent: false,
             penalty_pending: None,
             penalty_completed: None,
@@ -178,6 +188,7 @@ impl PreparedSignedBlockSignaturesDecode {
     /// Whether every retained control/collection/leaf keeps this same original pool.
     pub fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         self.budget.same_pool(budget)
+            && self.evidence.belongs_to(budget)
             && self
                 .parent_pending
                 .as_ref()
@@ -245,6 +256,7 @@ impl PreparedSignedBlockSignaturesDecode {
         self.parent_absent = false;
         self.parent_pending = None;
         self.parent_completed = None;
+        self.evidence = EvidenceAdmissionsDestination::new(&self.budget);
         self.penalty_absent = false;
         self.penalty_pending = None;
         self.penalty_completed = None;
@@ -388,6 +400,24 @@ impl PreparedSignedBlockSignaturesDecode {
             .as_ref()
             .and_then(PreparedDaPinIntentBundle::published))
     }
+    /// Verify that the block retains the original admitted evidence array and
+    /// all nested native frames. An empty selection requires no shared control.
+    ///
+    /// # Errors
+    /// Rejects a changed or substituted complete source or foreign original pool.
+    pub fn retains_npos_evidence_custody(
+        &self,
+        input: &ChargedBuffer<u8>,
+        block: &SignedBlock,
+    ) -> Result<bool, PreparedSignatureBlockError> {
+        // Both sequences belong to the same optional field of the same block.
+        self.retained_npos_penalty_actions(input)?;
+        Ok(match block.npos_consensus_effects() {
+            Some(effects) => self.evidence.retains(&effects.evidence_admissions),
+            None => self.penalty_absent,
+        })
+    }
+
     /// Borrow the same original admitted penalty actions for this unchanged complete source.
     /// This proves only action allocation custody, never parent-QC/evidence or protocol authority.
     ///
@@ -495,11 +525,38 @@ impl PreparedSignedBlockSignaturesDecode {
         span: SequenceSpan,
         limits: norito::DecodeLimits,
     ) -> Result<SignedBlock, PreparedSignatureBlockError> {
+        self.decode_with_parent_result(input, span, limits, ResultOverlap::Serial)
+    }
+
+    /// Overlap an independently checked result with the payload only on
+    /// the first attempt. Funding and the complete canonical comparison
+    /// stay on the original prepared record walk.
+    pub(crate) fn decode_with_parent_result(
+        &mut self,
+        input: &ChargedBuffer<u8>,
+        span: SequenceSpan,
+        limits: norito::DecodeLimits,
+        overlap_result: ResultOverlap<'_>,
+    ) -> Result<SignedBlock, PreparedSignatureBlockError> {
         if !input.belongs_to(&self.budget) {
             return Err(PreparedSignatureBlockError::Source);
         }
-        crate::block::prepared_source::with_borrow(input.as_slice(), || {
-            self.decode_borrowed(input, span, limits)
+        let overlap = if self.source.is_none()
+            && !matches!(overlap_result, ResultOverlap::Compare(body) if !body.belongs_to(&self.budget))
+            && !matches!(overlap_result, ResultOverlap::Checked(bytes, _) if !std::ptr::eq(bytes, input.as_slice()))
+            && norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+        {
+            overlap_result
+        } else {
+            ResultOverlap::Serial
+        };
+        let digest = match overlap {
+            ResultOverlap::Checked(_, digest) => digest,
+            _ => None,
+        };
+        crate::block::prepared_source::with_source_digest(input.as_slice(), digest, || {
+            self.decode_borrowed(input, span, limits, overlap)
         })
     }
 
@@ -517,7 +574,9 @@ impl PreparedSignedBlockSignaturesDecode {
         input: &ChargedBuffer<u8>,
         span: SequenceSpan,
         limits: norito::DecodeLimits,
+        overlap_result: ResultOverlap<'_>,
     ) -> Result<SignedBlock, PreparedSignatureBlockError> {
+        let first_attempt = self.source.is_none();
         if let Some(source) = &self.source {
             if !source.matches(input.as_slice(), span) {
                 return Err(PreparedSignatureBlockError::SourceChanged);
@@ -549,11 +608,22 @@ impl PreparedSignedBlockSignaturesDecode {
             self.parent_pending = None;
             self.parent_completed = None;
         }
+        // Only private prepared workspace counters can receive speculative
+        // charges. Never share an enclosing budget or metered writer.
+        let private = norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none();
         let mut destination = Fields {
+            overlap_result,
+            early_result: None,
+            result_input: None,
+            compare_entries: private,
+            overlap_context: private && first_attempt,
+            entrypoint_input: None,
             parent_absent: &mut self.parent_absent,
             parent_pending: &mut self.parent_pending,
             parent_completed: &mut self.parent_completed,
             input,
+            evidence: &mut self.evidence,
             penalty_absent: &mut self.penalty_absent,
             penalty_pending: &mut self.penalty_pending,
             penalty_completed: &mut self.penalty_completed,
@@ -603,9 +673,16 @@ impl PreparedSignedBlockSignaturesDecode {
     }
 }
 struct Fields<'a> {
+    overlap_result: ResultOverlap<'a>,
+    early_result: Option<parent_result::Candidate<'a>>,
+    result_input: Option<&'a [u8]>,
+    compare_entries: bool,
+    overlap_context: bool,
+    entrypoint_input: Option<SequenceSpan>,
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
     parent_completed: &'a mut Option<NposParentServiceCommitQc>,
+    evidence: &'a mut EvidenceAdmissionsDestination,
     penalty_absent: &'a mut bool,
     penalty_pending: &'a mut Option<PreparedNposPenaltyActions>,
     penalty_completed: &'a mut Option<NposPenaltyActions>,
@@ -683,31 +760,40 @@ impl DecodeField<0, BlockSignatures> for Fields<'_> {
         })
     }
 }
-macro_rules! owned_field {
-    ($index:literal,$ty:ty,$field:ident) => {
-        impl DecodeField<$index, $ty> for Fields<'_> {
-            type Value = ();
-            fn decode_field(
-                &mut self,
-                field: CanonicalField<'_, $ty>,
-            ) -> Result<(), DecodeIntoError<Self::Error>> {
-                self.$field = DecodedField::Decoded(field.decode_owned()?);
-                Ok(())
-            }
-        }
-    };
-}
 impl DecodeField<1, BlockPayload> for Fields<'_> {
     type Value = ();
     fn decode_field(
         &mut self,
         field: CanonicalField<'_, BlockPayload>,
     ) -> Result<(), DecodeIntoError<Self::Error>> {
+        if !matches!(self.overlap_result, ResultOverlap::Serial)
+            && let Some(tail) = parent_result::after_payload(self.input.as_slice(), field.bytes())
+        {
+            let (payload, result) =
+                parent_result::alongside_payload(tail, self.overlap_result, || {
+                    self.decode_payload(field)
+                });
+            payload?;
+            self.early_result = result;
+            return Ok(());
+        }
+        self.decode_payload(field)
+    }
+}
+
+impl Fields<'_> {
+    fn decode_payload(
+        &mut self,
+        field: CanonicalField<'_, BlockPayload>,
+    ) -> Result<(), DecodeIntoError<FieldFailure>> {
         field.with_payload(|bytes| {
             let mut payload = PayloadFields {
+                context_input: self.overlap_context.then_some(bytes),
+                early_context: None,
                 parent_absent: self.parent_absent,
                 parent_pending: self.parent_pending,
                 parent_completed: self.parent_completed,
+                evidence: self.evidence,
                 penalty_absent: self.penalty_absent,
                 penalty_pending: self.penalty_pending,
                 penalty_completed: self.penalty_completed,
@@ -720,6 +806,7 @@ impl DecodeField<1, BlockPayload> for Fields<'_> {
                 completed: self.policy_completed,
                 header: DecodedField::Missing,
                 external_entrypoints: DecodedField::Missing,
+                entrypoint_input: None,
                 da_commitments: DecodedField::Missing,
                 da_proof_policies: DecodedField::Missing,
                 da_pin_intents: DecodedField::Missing,
@@ -731,6 +818,7 @@ impl DecodeField<1, BlockPayload> for Fields<'_> {
             if used != bytes.len() {
                 return Err(norito::Error::LengthMismatch.into());
             }
+            self.entrypoint_input = payload.entrypoint_input.filter(|_| self.compare_entries);
             self.payload = DecodedField::Decoded(payload.finish()?);
             Ok(())
         })
@@ -738,9 +826,12 @@ impl DecodeField<1, BlockPayload> for Fields<'_> {
 }
 // TODO: fund the remaining transaction, NPoS evidence and execution-context children.
 struct PayloadFields<'a> {
+    context_input: Option<&'a [u8]>,
+    early_context: Option<context::Candidate<'a>>,
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
     parent_completed: &'a mut Option<NposParentServiceCommitQc>,
+    evidence: &'a mut EvidenceAdmissionsDestination,
     penalty_absent: &'a mut bool,
     penalty_pending: &'a mut Option<PreparedNposPenaltyActions>,
     penalty_completed: &'a mut Option<NposPenaltyActions>,
@@ -753,6 +844,7 @@ struct PayloadFields<'a> {
     completed: &'a mut Option<DaProofPolicyBundle>,
     header: DecodedField<super::BlockHeader>,
     external_entrypoints: DecodedField<Vec<crate::transaction::signed::TransactionEntrypoint>>,
+    entrypoint_input: Option<SequenceSpan>,
     da_commitments: DecodedField<Option<crate::da::commitment::DaCommitmentBundle>>,
     da_proof_policies: DecodedField<Option<DaProofPolicyBundle>>,
     da_pin_intents: DecodedField<Option<crate::da::pin_intent::DaPinIntentBundle>>,
@@ -763,20 +855,6 @@ struct PayloadFields<'a> {
 }
 impl FieldDestination for PayloadFields<'_> {
     type Error = FieldFailure;
-}
-macro_rules! payload_owned_field {
-    ($index:literal,$ty:ty,$field:ident) => {
-        impl DecodeField<$index, $ty> for PayloadFields<'_> {
-            type Value = ();
-            fn decode_field(
-                &mut self,
-                field: CanonicalField<'_, $ty>,
-            ) -> Result<(), DecodeIntoError<Self::Error>> {
-                self.$field = DecodedField::Decoded(field.decode_owned()?);
-                Ok(())
-            }
-        }
-    };
 }
 impl DecodeField<0, super::BlockHeader> for PayloadFields<'_> {
     type Value = ();
@@ -790,11 +868,33 @@ impl DecodeField<0, super::BlockHeader> for PayloadFields<'_> {
         Ok(())
     }
 }
-payload_owned_field!(
-    1,
-    Vec<crate::transaction::signed::TransactionEntrypoint>,
-    external_entrypoints
-);
+impl DecodeField<1, Vec<crate::transaction::signed::TransactionEntrypoint>> for PayloadFields<'_> {
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Vec<crate::transaction::signed::TransactionEntrypoint>>,
+    ) -> Result<(), DecodeIntoError<Self::Error>> {
+        // Keep only the range of the real field. Its normal owning decoder
+        // still makes every admission, including on partial retries.
+        let bytes = field.bytes();
+        let span = bytes
+            .as_ptr()
+            .addr()
+            .checked_sub(self.input.as_slice().as_ptr().addr())
+            .and_then(|start| {
+                Some(SequenceSpan {
+                    start,
+                    end: start.checked_add(bytes.len())?,
+                })
+            });
+        let tail = context::after_entries(self.context_input, bytes);
+        let (entries, context) = context::alongside_entries(tail, || field.decode_owned());
+        self.external_entrypoints = DecodedField::Decoded(entries?);
+        self.early_context = context;
+        self.entrypoint_input = span;
+        Ok(())
+    }
+}
 
 impl DecodeField<5, Option<NposConsensusEffects>> for PayloadFields<'_> {
     type Value = ();
@@ -810,6 +910,7 @@ impl DecodeField<5, Option<NposConsensusEffects>> for PayloadFields<'_> {
                     parent_completed: self.parent_completed,
                     input: self.input,
                     budget: self.budget,
+                    evidence: self.evidence,
                     pending: self.penalty_pending,
                     completed: self.penalty_completed,
                 };
@@ -833,15 +934,15 @@ impl DecodeField<5, Option<NposConsensusEffects>> for PayloadFields<'_> {
         Ok(())
     }
 }
-// TODO: retain the actual evidence graph under its model owner; parent-QC bytes
-// do not fund its independently decoded semantic QC graph.
-// The canonical owning leaves below do not gain funding from the action child.
+// Each field owns its actual transport allocations. Independently decoded
+// semantic QC and proof graphs still require separate custody.
 struct PenaltyEffectsFields<'a> {
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
     parent_completed: &'a mut Option<NposParentServiceCommitQc>,
     input: &'a ChargedBuffer<u8>,
     budget: &'a AllocationBudget,
+    evidence: &'a mut EvidenceAdmissionsDestination,
     pending: &'a mut Option<PreparedNposPenaltyActions>,
     completed: &'a mut Option<NposPenaltyActions>,
 }
@@ -911,13 +1012,24 @@ impl DecodeField<0, Option<NposParentServiceCommitQc>> for PenaltyEffectsFields<
         Ok(value)
     }
 }
-impl DecodeField<1, Vec<crate::block::consensus::Evidence>> for PenaltyEffectsFields<'_> {
-    type Value = Vec<crate::block::consensus::Evidence>;
+impl DecodeField<1, NposEvidenceAdmissions> for PenaltyEffectsFields<'_> {
+    type Value = NposEvidenceAdmissions;
     fn decode_field(
         &mut self,
         field: CanonicalField<'_, Self::Value>,
     ) -> Result<Self::Value, DecodeIntoError<Self::Error>> {
-        Ok(field.decode_owned()?)
+        field.with_payload(|bytes| {
+            self.evidence
+                .decode(bytes, self.budget)
+                .map_err(|error| match error {
+                    NposEvidenceAdmissionsCustodyError::Decode(original) => {
+                        DecodeIntoError::Codec(original.into_error())
+                    }
+                    original => {
+                        DecodeIntoError::Destination(FieldFailure::EvidenceAdmissions(original))
+                    }
+                })
+        })
     }
 }
 fn penalty_failure(error: NposPenaltyActionsCustodyError) -> DecodeIntoError<FieldFailure> {
@@ -1002,11 +1114,26 @@ impl DecodeField<6, Option<crate::consensus::FinalizedGlobalThresholdBeaconPulse
         Ok(())
     }
 }
-payload_owned_field!(
-    7,
-    Option<super::execution_context::BlockExecutionContextBundle>,
-    execution_context
-);
+impl DecodeField<7, Option<super::execution_context::BlockExecutionContextBundle>>
+    for PayloadFields<'_>
+{
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Option<super::execution_context::BlockExecutionContextBundle>>,
+    ) -> Result<(), DecodeIntoError<Self::Error>> {
+        let value = match self
+            .early_context
+            .take()
+            .and_then(|c| c.admit(field.bytes()))
+        {
+            Some(bundle) => Some(bundle),
+            None => field.decode_owned()?,
+        };
+        self.execution_context = DecodedField::Decoded(value);
+        Ok(())
+    }
+}
 fn policy_failure(error: DaProofPolicyCustodyError) -> DecodeIntoError<FieldFailure> {
     match error {
         DaProofPolicyCustodyError::Decode(original) => {
@@ -1227,11 +1354,33 @@ impl PayloadFields<'_> {
         })
     }
 }
-owned_field!(2, Option<BlockResult>, result);
+impl DecodeField<2, Option<BlockResult>> for Fields<'_> {
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Option<BlockResult>>,
+    ) -> Result<(), DecodeIntoError<Self::Error>> {
+        let value = match self
+            .early_result
+            .take()
+            .and_then(|early| early.admit_with_input(field.bytes()))
+        {
+            Some((result, bytes)) => {
+                self.result_input = Some(bytes);
+                Some(result)
+            }
+            None => field.decode_owned()?,
+        };
+        self.result = DecodedField::Decoded(value);
+        Ok(())
+    }
+}
 #[derive(Debug, thiserror::Error)]
 enum FieldFailure {
     #[error(transparent)]
     ParentService(ParentServiceCustodyError),
+    #[error(transparent)]
+    EvidenceAdmissions(NposEvidenceAdmissionsCustodyError),
     #[error(transparent)]
     PenaltyActions(NposPenaltyActionsCustodyError),
     #[error(transparent)]
@@ -1249,6 +1398,9 @@ fn retain_field_failure(error: PreparedDecodeError<FieldFailure>) -> PreparedSig
     match error {
         PreparedDecodeError::Destination(FieldFailure::ParentService(original)) => {
             PreparedSignatureBlockError::ParentService(original)
+        }
+        PreparedDecodeError::Destination(FieldFailure::EvidenceAdmissions(original)) => {
+            PreparedSignatureBlockError::EvidenceAdmissions(original)
         }
         PreparedDecodeError::Destination(FieldFailure::PenaltyActions(original)) => {
             PreparedSignatureBlockError::PenaltyActions(original)
@@ -1344,8 +1496,8 @@ impl DecodeField<3, Option<CommitCertificate>> for Fields<'_> {
 #[derive(norito::codec::Encode)]
 struct Wire<'a> {
     signatures: OutputFieldRef<'a, BlockSignatures>,
-    payload: OutputFieldRef<'a, BlockPayload>,
-    result: OutputFieldRef<'a, Option<BlockResult>>,
+    payload: OutputFieldRef<'a, dyn SerializePayload + 'a>,
+    result: OutputFieldRef<'a, dyn SerializePayload + 'a>,
     commit_certificate: OutputFieldRef<'a, Option<CommitCertificate>>,
 }
 impl SerializePayload for Fields<'_> {
@@ -1355,26 +1507,38 @@ impl SerializePayload for Fields<'_> {
                 context: "unfinished original signature fields",
             });
         }
-        Wire {
-            signatures: OutputFieldRef(
-                self.completed
-                    .as_ref()
-                    .ok_or(norito::Error::LengthMismatch)?,
-            ),
-            payload: OutputFieldRef(self.payload.as_ref().ok_or(norito::Error::LengthMismatch)?),
-            result: OutputFieldRef(self.result.as_ref().ok_or(norito::Error::LengthMismatch)?),
-            commit_certificate: OutputFieldRef(
-                self.certificate
-                    .as_ref()
-                    .ok_or(norito::Error::LengthMismatch)?,
-            ),
-        }
-        .serialize(writer)
+        let signatures = self
+            .completed
+            .as_ref()
+            .ok_or(norito::Error::LengthMismatch)?;
+        let payload = self.payload.as_ref().ok_or(norito::Error::LengthMismatch)?;
+        let result = self.result.as_ref().ok_or(norito::Error::LengthMismatch)?;
+        let certificate = self
+            .certificate
+            .as_ref()
+            .ok_or(norito::Error::LengthMismatch)?;
+        let entries = self
+            .entrypoint_input
+            .and_then(|span| span.get(self.input.as_slice()).ok());
+        payload_comparison::with_entries(payload, entries, |payload| {
+            parent_result::compare_with_payload(self.result_input, result, |result| {
+                Wire {
+                    signatures: OutputFieldRef(signatures),
+                    payload: OutputFieldRef(payload),
+                    result: OutputFieldRef(result),
+                    commit_certificate: OutputFieldRef(certificate),
+                }
+                .serialize(writer)
+            })
+        })
     }
 }
 impl PreparedRecordDestination<SignedBlock> for Fields<'_> {
     fn reset(&mut self) {
         self.signature_ready = false;
+        self.early_result = None;
+        self.result_input = None;
+        self.entrypoint_input = None;
         self.payload = DecodedField::Missing;
         self.result = DecodedField::Missing;
         self.certificate = DecodedField::Missing;

@@ -1,3 +1,4 @@
+using System.Runtime.Intrinsics;
 using Hyperledger.Iroha.Petal;
 
 namespace Hyperledger.Iroha.Sdk.Tests;
@@ -30,6 +31,240 @@ public sealed class PetalKanaTests
     /// <summary>The header the lanes of a decoded capture name.</summary>
     private static PetalLaneHeader HeaderOf(PetalDecodedFrame frame) =>
         frame.AtomPackets().FirstOrDefault()?.Header ?? frame.Beacon()!.Value.Header;
+
+    [Fact]
+    public void ExtraPolarityAttemptStillRequiresACheckedHeaderAtFrameWrap()
+    {
+        var header = new PetalLaneHeader(33, 0);
+        const PetalKanaLane lane = PetalKanaLane.P0;
+        var data = PetalKana.KanaData(header, lane, Enumerable.Repeat((byte)11, 16).ToArray());
+        var word = PetalKana.EncodeKanaLane(lane, data);
+        var confidence = Enumerable.Repeat(1.0, word.Length).ToArray();
+        for (var i = 0; i < 13; i++)
+        {
+            word[i] ^= 0x53;
+            confidence[i] = 0;
+        }
+
+        var previous = header with { Frame = ushort.MaxValue };
+        var recovered = PetalKana.DecodeKanaWord(lane, previous, word, confidence);
+        Assert.NotNull(recovered);
+        Assert.Equal(header, recovered.Header);
+        Assert.Equal(data, recovered.Result.Data);
+        Assert.Equal(13, recovered.Result.Erasures);
+        Assert.Null(PetalKana.DecodeKanaWord(lane, previous with { Tag = 34 }, word, confidence));
+    }
+
+    [Fact]
+    public void PolarityRecoveryUsesVisibleTilesAndExcludesFixedLightPair()
+    {
+        var header = new PetalLaneHeader(44, ushort.MaxValue);
+        var band = 1;
+        const PetalKanaLane lane = PetalKanaLane.P1;
+        var data = PetalKana.KanaData(header, lane, PetalTestSupport.Payload(16, 5));
+        var signs = PetalKana.EncodeKanaLane(lane, data);
+        var read = Enumerable.Repeat(true, PetalKana.KanaDataTiles).ToArray();
+        var levels = Enumerable.Repeat(double.NaN, read.Length).ToArray();
+        for (var i = 0; i < signs.Length * 8; i++)
+        {
+            read[i] = i >= 13 * 8;
+            if (read[i])
+                levels[i] = (signs[i / 8] & (128 >> (i % 8))) != 0 ? 170.0 : 45.0;
+        }
+
+        var result = PetalKana.RecoverPolarity(band, header with { Frame = 0 }, read, levels);
+        Assert.NotNull(result);
+        Assert.Equal(header, result.Header);
+        Assert.Equal(data, result.Result.Data);
+        Assert.Equal(13, result.Result.Erasures);
+        Assert.Null(PetalKana.RecoverPolarity(band, header with { Tag = 45 }, read, levels));
+        Array.Clear(read);
+        Assert.Null(PetalKana.RecoverPolarity(band, header, read, levels));
+    }
+
+    [Fact]
+    public void SoftGlyphUsesAllScoresAndKeepsFirstTie()
+    {
+        var scores = Enumerable.Repeat(0.5, 16).ToArray();
+        Assert.Equal(((byte)0, 1.0 / 16), PetalKana.SoftGlyph(scores));
+        scores[7] = scores[11] = 0.9;
+        var (glyph, probability) = PetalKana.SoftGlyph(scores);
+        Assert.Equal(7, glyph);
+        Assert.InRange(probability, 0.49, 0.5);
+        scores[11] = 0.1;
+        Assert.True(PetalKana.SoftGlyph(scores).Probability > 0.99);
+    }
+
+    [Fact]
+    public void SoftGlyphRecoveryUsesCheckedPolarityAndOnlyItsExactFrame()
+    {
+        var header = new PetalLaneHeader(44, 2);
+        const PetalKanaLane p = PetalKanaLane.P0;
+        const PetalKanaLane k = PetalKanaLane.K0;
+        var signs = PetalKana.EncodeKanaLane(p, PetalKana.KanaData(header, p, Enumerable.Repeat((byte)42, 16).ToArray()));
+        var polarity = PetalKana.DecodeKanaWord(p, header, signs, []);
+        Assert.NotNull(polarity);
+        var data = PetalKana.KanaData(header, k, Enumerable.Repeat((byte)7, 112).ToArray());
+        var word = PetalKana.EncodeKanaLane(k, data);
+        var symbols = PetalKana.PilotSymbols();
+        PetalKana.SetKanaSymbols(symbols, 0, signs, word);
+        var light = new double[PetalKana.KanaDataTiles * 16];
+        var dark = new double[light.Length];
+        var read = Enumerable.Repeat(true, PetalKana.KanaDataTiles).ToArray();
+        var tiles = PetalLayout.KanaDataTiles(0);
+        for (var i = 0; i < tiles.Count; i++)
+        {
+            var symbol = symbols[tiles[i]];
+            var scores = symbol.Light ? light : dark;
+            scores[i * 16 + symbol.Glyph] = 0.9;
+            if (i < 60 && i % 2 == 0)
+            {
+                scores[i * 16 + (symbol.Glyph ^ 1)] = 0.9001;
+                word[i / 2] ^= 0x10;
+            }
+        }
+
+        read[0] = false;
+        Assert.Null(PetalKana.DecodeKanaWord(k, header, word, new double[word.Length]));
+        var recovered = PetalKana.RecoverGlyphs(0, polarity, read, light, dark);
+        Assert.NotNull(recovered);
+        Assert.Equal(data, recovered.Result.Data);
+        Assert.Equal(29, recovered.Result.Erasures);
+        var other = new PetalKanaResult(polarity.Result, header with { Frame = 3 });
+        Assert.Null(PetalKana.RecoverGlyphs(0, other, read, light, dark));
+        Array.Clear(read);
+        Assert.Null(PetalKana.RecoverGlyphs(0, polarity, read, light, dark));
+    }
+
+    [Fact]
+    public void ResamplingCountsMissingBytesAndIgnoresStaleLeads()
+    {
+        const int edge = 2 * PetalKana.KanaGlyphParityLength;
+        var read = Enumerable.Range(0, PetalKana.KanaDataTiles).Select(i => i >= edge).ToArray();
+        (bool Standard, bool Neighbours) Plan(double lead, int blur) =>
+            PetalKana.RetryPlan(read, read.Select(seen => seen ? lead : double.NaN).ToArray(), blur);
+        for (var blur = 0; blur < PetalKana.KanaBlurs.Count; blur++)
+        {
+            Assert.Equal((true, false), Plan(1.0 / 16, blur));
+            Assert.Equal((blur == 4, blur == 4), Plan(0.059, blur));
+            Assert.Equal((blur == 4, blur == 4), Plan(3.0 / 64, blur));
+            Assert.Equal((false, blur == 4), Plan(0.046, blur));
+            Assert.Equal((false, blur == 4), Plan(11.0 / 256, blur));
+            Assert.Equal((false, false), Plan(0.042, blur));
+        }
+
+        read[edge + 1] = false;
+        for (var blur = 0; blur < PetalKana.KanaBlurs.Count; blur++)
+        {
+            Assert.Equal((false, false), Plan(1.0 / 16, blur));
+            Assert.Equal((false, false), Plan(3.0 / 64, blur));
+        }
+    }
+
+    [Fact]
+    public void BlurredGlyphConfidenceUsesEnergyAndFirstTie()
+    {
+        var scores = Enumerable.Repeat(-5.0, PetalGlyphs.GlyphCount).ToArray();
+        scores[7] = -3;
+        scores[9] = -4;
+        Assert.Equal(((byte)7, 0.5), PetalKana.BlurredGlyph(scores, 4096));
+        Assert.Equal(((byte)7, 0.8), PetalKana.BlurredGlyph(scores, 4096, corrected: true));
+        Assert.Equal(((byte)0, 0.0), PetalKana.BlurredGlyph(scores, 1e-9));
+        scores[9] = -3;
+        Assert.Equal(((byte)7, 0.0), PetalKana.BlurredGlyph(scores, 1));
+        Assert.Equal(((byte)7, 0.0), PetalKana.BlurredGlyph(scores, 1, corrected: true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BlurredTemplatesSuppressOppositeEdgesOnBothAxes(bool corrected)
+    {
+        const int side = PetalKana.KanaCoarseGrid;
+        var points = Enumerable.Range(0, side * side).ToArray();
+        var edge = Enumerable.Range(0, side).Select(i => Math.Pow(corrected ? 3.0 : 4.0, -i)).ToArray();
+        foreach (var light in new[] { false, true })
+        {
+            var table = corrected
+                ? (light ? PetalKana.ReaderTables.Blurred.Neighbours.Light : PetalKana.ReaderTables.Blurred.Neighbours.Dark)
+                : (light ? PetalKana.ReaderTables.Blurred.Light : PetalKana.ReaderTables.Blurred.Dark);
+            for (var glyph = 0; glyph < PetalGlyphs.GlyphCount; glyph++)
+            {
+                var tile = new double[points.Length];
+                for (var y = 0; y < PetalKana.KanaGrid; y++)
+                    for (var x = 0; x < PetalKana.KanaGrid; x++)
+                        tile[y / 2 * side + x / 2] += PetalKana.TemplateProbe(4, glyph, light, x, y) * 0.25;
+
+                if (corrected)
+                {
+                    // Independent 3×3 convolution with clamped coordinates.
+                    var input = tile.ToArray();
+                    foreach (var p in points)
+                    {
+                        var sum = 0.0;
+                        for (var dy = -1; dy <= 1; dy++)
+                        {
+                            for (var dx = -1; dx <= 1; dx++)
+                            {
+                                var x = Math.Clamp(p % side + dx, 0, side - 1);
+                                var y = Math.Clamp(p / side + dy, 0, side - 1);
+                                sum += input[y * side + x] * (dx == 0 ? 3 : 1) * (dy == 0 ? 3 : 1);
+                            }
+                        }
+
+                        tile[p] = sum / 25.0;
+                    }
+                }
+
+                var weights = points.Select(p => table[p * PetalGlyphs.GlyphCount + glyph]).ToArray();
+                var response = points.Sum(p => weights[p] * tile[p]);
+                Assert.True(response > 0);
+                Assert.Equal(0.0, weights.Sum(), 12);
+                var mean = tile.Average();
+                var projected = tile.Select(v => v - mean).ToArray();
+                foreach (var vertical in new[] { false, true })
+                {
+                    foreach (var sign in new[] { -1.0, 1.0 })
+                    {
+                        var axis = points.Select(p =>
+                        {
+                            var d = vertical ? p / side : p % side;
+                            return edge[d] + sign * edge[side - 1 - d];
+                        }).ToArray();
+                        var level = axis.Average();
+                        var direction = axis.Select(v => v - level).ToArray();
+                        var norm = direction.Sum(v => v * v);
+                        var component = points.Sum(p => tile[p] * direction[p]) / norm;
+                        foreach (var p in points)
+                            projected[p] -= (corrected ? 0.75 : 0.9375) * component * direction[p];
+                    }
+                }
+
+                foreach (var p in points)
+                    Assert.True(Math.Abs(weights[p] * response - projected[p]) < 1e-12);
+                if (corrected)
+                {
+                    var bias = light ? PetalKana.ReaderTables.Blurred.Neighbours.LightBias
+                        : PetalKana.ReaderTables.Blurred.Neighbours.DarkBias;
+                    for (var mask = 0; mask < 16; mask++)
+                    {
+                        var expected = 0.0;
+                        foreach (var p in points)
+                        {
+                            var x = p % side;
+                            var y = p / side;
+                            ReadOnlySpan<int> distances = [x, side - 1 - x, y, side - 1 - y];
+                            for (var d = 0; d < 4; d++)
+                                if ((mask & (1 << d)) != 0)
+                                    expected += weights[p] * edge[distances[d]];
+                        }
+
+                        Assert.Equal(expected * (light ? 12 : 18), bias[mask * PetalGlyphs.GlyphCount + glyph], 1e-12);
+                    }
+                }
+            }
+        }
+    }
 
     [Fact]
     public void LaneSizesAndIdsAreConsistent()
@@ -132,6 +367,19 @@ public sealed class PetalKanaTests
         {
             var data = PetalLayout.KanaDataTiles(band);
             Assert.True(symbols[data[296]].Light && symbols[data[297]].Light, $"band {band}");
+            var masks = new byte[PetalKana.KanaDataTiles];
+            PetalKana.NeighbourMasks(band, words[band].P, masks);
+            const double pitch = PetalLayout.KanaPitch;
+            (double Dx, double Dy, int Bit)[] offsets = [(-pitch, 0, 1), (pitch, 0, 2), (0, -pitch, 4), (0, pitch, 8)];
+            for (var i = 0; i < data.Count; i++)
+            {
+                var centre = PetalLayout.KanaTiles[data[i]].Center;
+                var expected = 0;
+                foreach (var (dx, dy, bit) in offsets)
+                    if (PetalLayout.KanaTileAt(centre.X + dx, centre.Y + dy) is { } hit && symbols[hit.Tile].Light)
+                        expected |= bit;
+                Assert.Equal(expected, masks[i]);
+            }
         }
 
         // frame cells show the same codewords
@@ -164,6 +412,11 @@ public sealed class PetalKanaTests
 
                     Assert.True(Math.Abs(norm - 1.0) < 1e-9, $"blur {blur} glyph {glyph} light {light}: {norm}");
                     Assert.True(Math.Abs(sum) < 1e-9, $"blur {blur} glyph {glyph} light {light} is mean-centred: {sum}");
+                    var cropped = light ? PetalKana.ReaderTables.Interior.Light : PetalKana.ReaderTables.Interior.Dark;
+                    var start = (blur * PetalGlyphs.GlyphCount + glyph) * 64;
+                    var tile = cropped[start..(start + 64)];
+                    Assert.Equal(0.0, tile.Sum(), 1e-12);
+                    Assert.Equal(1.0, tile.Sum(v => v * v), 1e-12);
                 }
             }
         }
@@ -373,6 +626,9 @@ public sealed class PetalKanaTests
         {
             var tile = PetalLayout.KanaTiles[index];
             var symbol = frame.Kana[index];
+            var step = tile.Band == 0 ? 9 - tile.Row : tile.Row;
+            var darkGlyph = new PetalColor(
+                (byte)Math.Round(255 - step * 119.0 / 9), (byte)(168 + step * 6), (byte)Math.Round(216 + step * 39.0 / 9));
             // the pixel centres of the tile's square, against the definition
             var (x0, y0) = ((int)Math.Ceiling(tile.X), (int)Math.Ceiling(tile.Y + PetalLayout.SquareTop));
             foreach (var (dx, dy) in new[] { (3, 3), (12, 12), (8, 17), (20, 6) })
@@ -383,7 +639,7 @@ public sealed class PetalKanaTests
                 {
                     (true, true) => palette.Ink,
                     (false, true) => palette.Light,
-                    (true, false) => palette.Pink,
+                    (true, false) => darkGlyph,
                     _ => palette.Background,
                 };
                 var at = (py * 1024 + px) * 3;
@@ -410,9 +666,15 @@ public sealed class PetalKanaTests
         var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(700, 2), 2);
         foreach (var (frame, size, supersample, crc) in new[]
         {
-            ((ushort)0, 512, 2, 0xFBDF_7940u),
-            ((ushort)1, 300, 3, 0xB52F_B2C1u),
-            ((ushort)6, 777, 4, 0xCA8B_70B1u),
+            ((ushort)0, 512, 2, 0xA5FC_B896u),
+            ((ushort)1, 256, 1, 0x9147_6180u),
+            ((ushort)1, 300, 3, 0xA222_ACF2u),
+            ((ushort)1, 320, 2, 0x9842_C877u),
+            ((ushort)0, 320, 2, 0x9725_81F8u),
+            ((ushort)6, 320, 3, 0x315A_B5E0u),
+            ((ushort)0, 438, 2, 0xBB2F_3584u),
+            ((ushort)0, 439, 2, 0x38D7_E7DAu),
+            ((ushort)6, 777, 4, 0xB717_F523u),
         })
         {
             var rgb = PetalRenderer.Render(encoder.Cells(frame), new PetalRenderOptions { Size = size, Supersample = supersample });
@@ -426,11 +688,501 @@ public sealed class PetalKanaTests
         var plain = new PetalFrameCells();
         turns.Cells(3).Dots.CopyTo(plain.Dots, 0);
         turns.Cells(3).Petals.CopyTo(plain.Petals, 0);
-        foreach (var (cells, crc) in new[] { (turns.Cells(6), 0x913B_4A27u), (turns.Cells(9), 0x4AE3_1996u), (plain, 0xB234_98B5u) })
+        foreach (var (cells, crc) in new[] { (turns.Cells(6), 0x1481_A48Fu), (turns.Cells(9), 0xA036_4FA1u), (plain, 0x86A1_5DF2u) })
         {
             var rgb = PetalRenderer.Render(cells, new PetalRenderOptions { Size = 768, Supersample = 2 });
             Assert.True(crc == PetalCrc32C.Compute(rgb.Data), $"turn test frame: {PetalCrc32C.Compute(rgb.Data):X8}, expected {crc:X8}");
         }
+    }
+
+    [Fact]
+    public void CompactReadUsesDistortedGlyphSizeAndKeepsBothEndpoints()
+    {
+        static bool Eligible(double pixels, double distortion = 0)
+        {
+            var shift = pixels * PetalLayout.Center;
+            var transform = new PetalHomography(0, -pixels, shift, pixels, 0, -shift, 0, 0, PetalLayout.KanaGlyphBox);
+            return PetalKana.CanReadCompact(new PetalPose(transform, distortion, new PetalPoint(0, 0), 9));
+        }
+        Assert.False(Eligible(4.99));
+        Assert.True(Eligible(5));
+        Assert.True(Eligible(7.5));
+        Assert.False(Eligible(7.51));
+        Assert.False(Eligible(6, 0.3));
+    }
+
+    [Fact]
+    public void CompactScoresUseTheNeighbourMaskEvenAtZeroContrast()
+    {
+        var taps = Enumerable.Repeat((byte)127, 36).ToArray();
+        var dark = PetalKana.CompactGlyph(taps, 127, light: false, mask: 10);
+        Assert.Equal((byte)8, dark.Glyph);
+        Assert.Equal(114.0 * 114 / (114 * 114 + 65536), dark.Probability);
+        var light = PetalKana.CompactGlyph(taps, 127, light: true, mask: 15);
+        Assert.Equal((byte)6, light.Glyph);
+        Assert.Equal(81.0 / (81 + 65536), light.Probability);
+    }
+
+    [Theory]
+    // 60% fill at 259°, sigma 1.6 px. The pilot search alone reads only the polarity lanes.
+    [InlineData("narrow_320_480p.y", (ushort)41_881, 10, 0, 8, 7, 7)]
+    // The Android ARGB render under simulated blur needs the final spill ranking for K1.
+    [InlineData("narrow_320_android.y", (ushort)15_447, 20, 2, 41, 0, 0)]
+    // K0 needs the spatial pair window while K1 recovers with seven erasures.
+    [InlineData("narrow_320_spatial.y", (ushort)44_150, 34, 0, 16, 0, 7)]
+    public void CompactReadRecoversBothBandsFromBlurred320PixelCardAt480p(
+        string fixture, ushort frameNumber, int k0, int p1, int k1, int k0Erasures, int k1Erasures)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "petal", fixture);
+        var image = new PetalLuma(640, 480, File.ReadAllBytes(path));
+        var decoded = PetalDecoder.Decode(image);
+        Assert.True(decoded.Success);
+        var payload = Enumerable.Range(0, 900).Select(i => unchecked((byte)((uint)i * 2_654_435_761u >> 11))).ToArray();
+        var stream = new PetalStreamEncoder(payload, 2);
+        var header = new PetalLaneHeader(stream.Meta.Tag, frameNumber);
+        var truth = stream.LaneData(header.Frame);
+        var next = header with { Frame = (ushort)(header.Frame + 1) };
+        var lanes = PetalKana.ReadKana(image, decoded.Frame, next);
+        ReadOnlySpan<int> corrected = [0, k0, p1, k1];
+        ReadOnlySpan<int> erasures = [0, k0Erasures, 0, k1Erasures];
+        foreach (var lane in PetalKana.Lanes)
+        {
+            var result = lanes[(int)lane];
+            Assert.NotNull(result);
+            Assert.Equal(header, result.Header);
+            Assert.Equal(truth.Lane(lane), result.Result.Data);
+            Assert.Equal(corrected[(int)lane], result.Result.Corrected);
+            Assert.Equal(erasures[(int)lane], result.Result.Erasures);
+        }
+        var skipped = PetalKana.ReadKana(image, decoded.Frame, header, [true, false]);
+        Assert.Null(skipped[0]);
+        Assert.Null(skipped[1]);
+        Assert.Equal(truth.Lane(PetalKanaLane.K1), skipped[3]?.Result.Data);
+        var wrong = header with { Tag = (byte)(header.Tag ^ 1) };
+        Assert.All(PetalKana.ReadKana(image, decoded.Frame, wrong), static result => Assert.Null(result));
+    }
+
+    [Fact]
+    public void CompactRetryRecoversBothLegacyBandsWithoutReusingPredictions()
+    {
+        // At 60% fill the uncorrected guesses recover only P0 and P1 on this 480p capture.
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "petal", "narrow_320_legacy.y");
+        var image = new PetalLuma(640, 480, File.ReadAllBytes(path));
+        var decoded = PetalDecoder.Decode(image);
+        Assert.True(decoded.Success);
+        var stream = new PetalStreamEncoder(PetalTestSupport.Payload(15_411, 20_261_215), 2);
+        var header = new PetalLaneHeader(stream.Meta.Tag, 36_937);
+        var truth = stream.LaneData(header.Frame);
+        var adjacent = header with { Frame = (ushort)(header.Frame - 1) };
+        var lanes = PetalKana.ReadKana(image, decoded.Frame, adjacent);
+        ReadOnlySpan<int> corrected = [0, 19, 0, 18];
+        foreach (var lane in PetalKana.Lanes)
+        {
+            var result = lanes[(int)lane];
+            Assert.NotNull(result);
+            Assert.Equal(header, result.Header);
+            Assert.Equal(truth.Lane(lane), result.Result.Data);
+            Assert.Equal(corrected[(int)lane], result.Result.Corrected);
+            Assert.Equal(PetalKana.IsGlyph(lane) ? 7 : 0, result.Result.Erasures);
+        }
+        var wrong = header with { Frame = (ushort)(header.Frame + 2) };
+        Assert.All(PetalKana.ReadKana(image, decoded.Frame, wrong), static result => Assert.Null(result));
+        var first = PetalKana.ReadKana(image, decoded.Frame, header, [false, true]);
+        Assert.Equal(truth.Lane(PetalKanaLane.K0), first[1]?.Result.Data);
+        Assert.Null(first[2]);
+        Assert.Null(first[3]);
+
+        // Dimming the same plane makes K0 require the optical correction.
+        var pixels = Array.ConvertAll(image.Data, v => (byte)(9 * v / 10));
+        var dim = new PetalLuma(640, 480, pixels);
+        var dimFrame = PetalDecoder.Decode(dim);
+        Assert.True(dimFrame.Success);
+        var recovered = PetalKana.ReadKana(dim, dimFrame.Frame, adjacent);
+        ReadOnlySpan<int> dimCorrected = [0, 24, 0, 19];
+        ReadOnlySpan<int> dimErasures = [0, 15, 0, 7];
+        foreach (var lane in PetalKana.Lanes)
+        {
+            var result = recovered[(int)lane];
+            Assert.NotNull(result);
+            Assert.Equal(header, result.Header);
+            Assert.Equal(truth.Lane(lane), result.Result.Data);
+            Assert.Equal(dimCorrected[(int)lane], result.Result.Corrected);
+            Assert.Equal(dimErasures[(int)lane], result.Result.Erasures);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, 80, 23, 19)]
+    [InlineData(14, 100, 19, 23)]
+    [InlineData(16, 100, 20, 25)]
+    [InlineData(18, 100, 19, 27)]
+    [InlineData(18, 95, 22, 30)]
+    [InlineData(13, 91, 34, 31)]
+    [InlineData(9, 81, 23, 30)]
+    [InlineData(10, 79, 26, 27)]
+    [InlineData(19, 100, 43, 34)]
+    [InlineData(15, 79, 38, 39)]
+    [InlineData(19, 95, 41, 32)]
+    [InlineData(18, 90, 23, 26)]
+    [InlineData(19, 98, 44, 32)]
+    [InlineData(19, 91, 44, 30)]
+    [InlineData(17, 78, 30, 33)]
+    [InlineData(15, 77, 28, 39)]
+    [InlineData(19, 86, null, 38)]
+    // Coarse rounding should preserve K0 while leaving K1 absent.
+    [InlineData(25, 82, 35, null, true)]
+    public void OpticalChoicesRecoverDimAndQuantizedGlyphsForTheVerifiedFrame(
+        int quantum, int percent, int? k0, int? k1, bool rounded = false)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Fixtures", "petal", "narrow_320_legacy.y");
+        var bias = rounded ? quantum / 2 : 0;
+        var pixels = Array.ConvertAll(File.ReadAllBytes(path),
+            v => (byte)(((v + bias) / quantum * quantum * percent + (rounded ? 50 : 0)) / 100));
+        var image = new PetalLuma(640, 480, pixels);
+        var decoded = PetalDecoder.Decode(image);
+        Assert.True(decoded.Success);
+        var stream = new PetalStreamEncoder(PetalTestSupport.Payload(15_411, 20_261_215), 2);
+        var header = new PetalLaneHeader(stream.Meta.Tag, 36_937);
+        var truth = stream.LaneData(header.Frame);
+        var adjacent = header with { Frame = (ushort)(header.Frame - 1) };
+        var lanes = PetalKana.ReadKana(image, decoded.Frame, adjacent);
+        ReadOnlySpan<int?> corrected = [0, k0, 0, k1];
+        foreach (var lane in PetalKana.Lanes)
+        {
+            var result = lanes[(int)lane];
+            if (corrected[(int)lane] is not int count)
+            {
+                Assert.Null(result);
+                continue;
+            }
+            Assert.NotNull(result);
+            Assert.Equal(header, result.Header);
+            Assert.Equal(truth.Lane(lane), result.Result.Data);
+            Assert.Equal(count, result.Result.Corrected);
+            Assert.Equal(0, result.Result.Erasures);
+        }
+        var wrong = header with { Frame = (ushort)(header.Frame + 2) };
+        Assert.All(PetalKana.ReadKana(image, decoded.Frame, wrong), static result => Assert.Null(result));
+    }
+
+    [Fact]
+    public void OpticalCalibrationRoundsSignedTiesTowardPositiveInfinity()
+    {
+        var row = Vector512<int>.Zero.WithElement(0, -128);
+        var dark = PetalKana.Recalibrate(row, light: false);
+        var light = PetalKana.Recalibrate(row, light: true);
+        Assert.Equal(3068, dark[0]);
+        Assert.Equal(-3713, dark[1]);
+        Assert.Equal(1770, light[0]);
+        Assert.Equal(2496, light[1]);
+    }
+
+    [Fact]
+    public void NeighbourCorrectionClipsBothPolaritiesAndSkipsMissingTiles()
+    {
+        // Glyph 0 wins the first tie. The residuals for glyph 1 after
+        // clipping are 3072, -3072, -1, 77, -5. The last row is absent.
+        int[] values = [8192, -18242, -8535, -14092, -8539, 7777];
+        var rows = Array.ConvertAll(values, v => Vector512<int>.Zero.WithElement(0, 8192).WithElement(1, v));
+        var absent = rows[5];
+        PetalKana.AdjustNeighbours(rows, [true, true, true, true, true, false], [0x50], [0, 3, 0, 1, 4, 15]);
+        Assert.Equal(new[] { 3084, -10985, -13643, -9846, -9826, 7777 }, Array.ConvertAll(rows, row => row[1]));
+        Assert.Equal(absent, rows[5]);
+    }
+
+    [Fact]
+    public void GlyphScaleUsesTheOpticalMarginAndVerifiedNeighbourhood()
+    {
+        var row = Vector512<int>.Zero.WithElement(3, 4095).WithElement(8, 3072);
+        int Scale(int pass, bool light, byte mask) => PetalKana.GlyphPeak(row, pass, light, mask).Scale;
+        Assert.Equal(61, Scale(0, true, 0));
+        Assert.Equal(67, Scale(0, false, 15));
+        Assert.Equal(64, Scale(1, true, 15));
+        row = row.WithElement(8, 3071);
+        Assert.Equal(64, Scale(0, true, 0));
+        row = row.WithElement(8, 4095);
+        Assert.Equal(64, Scale(0, false, 0));
+        Assert.Equal(3, PetalKana.GlyphPeak(row, 0, false, 0).Best);
+        for (var i = 0; i < 11; i++)
+            if (row[i] == 0)
+                row = row.WithElement(i, 1);
+        Assert.Equal(64, Scale(3, true, 15));
+        row = row.WithElement(11, 1);
+        Assert.Equal(40, Scale(3, true, 15));
+        Assert.Equal(40, Scale(3, false, 0));
+        Assert.Equal(64, Scale(3, false, 1));
+        Assert.Equal(64, Scale(3, true, 14));
+        Assert.Equal(64, Scale(2, true, 15));
+        row = row.WithElement(3, 4096);
+        Assert.Equal(64, Scale(3, true, 15));
+    }
+
+    [Fact]
+    public void SpillScaleChecksBothHorizontalNeighboursAndTheThirdScore()
+    {
+        var row = Vector512<int>.Zero.WithElement(3, 5119).WithElement(6, 5088).WithElement(13, 6143);
+        int Scale(int pass, bool light, byte mask) => PetalKana.GlyphPeak(row, pass, light, mask).Scale;
+        Assert.Equal(48, Scale(3, false, 3)); // Lead 1024, third place trails by 31.
+        Assert.Equal(48, Scale(3, true, 15));
+        Assert.Equal(64, Scale(3, true, 14));
+        Assert.Equal(64, Scale(3, false, 13));
+        for (var pass = 0; pass < 3; pass++)
+            Assert.Equal(64, Scale(pass, false, 3));
+        row = row.WithElement(6, 5087);
+        Assert.Equal(64, Scale(3, false, 3));
+        row = row.WithElement(6, 5119);
+        Assert.Equal(48, Scale(3, false, 3));
+        row = row.WithElement(13, 6142);
+        Assert.Equal(64, Scale(3, false, 3));
+        row = row.WithElement(13, 6144);
+        Assert.Equal(64, Scale(3, false, 3));
+        row = Vector512.Create(1).WithElement(3, 2560).WithElement(6, 2560).WithElement(13, 4095);
+        Assert.Equal(40, Scale(3, true, 15)); // Uniform light takes precedence.
+        Assert.Equal(48, Scale(3, false, 15)); // Lead 1535.
+        row = row.WithElement(13, 4096);
+        Assert.Equal(64, Scale(3, false, 15));
+    }
+
+    [Fact]
+    public void SpatialGapRanksXorPairsWithoutMovingTiesOrCrossingTheCutoff()
+    {
+        // The change from 5 to 12 maps 7 to 14 and 6 to 15.
+        var row = Vector512.Create(-9000).WithElement(5, 1000).WithElement(12, 700);
+        int Rank() => PetalKana.SpatialGap(row, 5, 12, row[5] - row[12]);
+        row = row.WithElement(7, 955).WithElement(14, 600);
+        Assert.Equal(313, Rank()); // A gain of -55 truncates toward zero.
+        row = row.WithElement(7, 900).WithElement(14, 725);
+        Assert.Equal(300, Rank()); // Both members beat the candidate.
+        row = row.WithElement(14, 655);
+        Assert.Equal(287, Rank());
+        row = row.WithElement(6, 910).WithElement(15, 600);
+        Assert.Equal(287, Rank()); // The second pair has stronger support.
+        row = row.WithElement(6, 955);
+        Assert.Equal(313, Rank()); // Equal magnitudes favor the lower index.
+        row = row.WithElement(7, 1000).WithElement(14, -9000);
+        Assert.Equal(380, Rank()); // The maximum adjustment is 80.
+        row = row.WithElement(12, -5143);
+        Assert.Equal(6143, Rank());
+        row = row.WithElement(12, 1000);
+        Assert.Equal(0, Rank());
+        row = row.WithElement(7, 999).WithElement(14, 999).WithElement(12, 999);
+        Assert.Equal(1, Rank());
+    }
+
+    [Theory]
+    [InlineData(0, 4095, 16)]
+    [InlineData(0, 4096, 0)]
+    [InlineData(1, 4096, 16)]
+    public void RankingCostReservesTheFirstExpensiveMatch(int parity, int firstGap, int corrected)
+    {
+        const PetalKanaLane lane = PetalKanaLane.K0;
+        var header = new PetalLaneHeader(4, 0);
+        var data = PetalKana.KanaData(header, lane, new byte[PetalKana.DataLength(lane) - 4]);
+        var word = PetalKana.EncodeKanaLane(lane, data);
+        var read = Enumerable.Repeat(true, PetalKana.KanaDataTiles).ToArray();
+        var signs = Enumerable.Repeat((byte)255, PetalKana.KanaPolarityWordLength).ToArray();
+        var masks = new byte[PetalKana.KanaDataTiles];
+        PetalKana.NeighbourMasks(0, signs, masks);
+        var rows = new Vector512<int>[read.Length];
+        var count = 0;
+        for (var i = 0; i < word.Length; i++)
+        {
+            var high = word[i] >> 4;
+            rows[2 * i] = rows[2 * i].WithElement(high, 262144);
+            rows[2 * i + 1] = rows[2 * i + 1].WithElement(word[i] & 15, 262144);
+            if (count < 16 && high >= 2 && high % 2 == parity)
+            {
+                var gap = count == 0 ? firstGap : 4096;
+                rows[2 * i] = rows[2 * i].WithElement(high ^ 1, 262144 + gap);
+                count++;
+            }
+        }
+        // At 65536 the recalibrated ranking fixes all sixteen even
+        // guesses. With odd glyphs only the reserved match succeeds.
+        Assert.Equal(16, count);
+        var result = PetalKana.ResolveGlyphs(lane, header, rows, read, signs, masks);
+        Assert.NotNull(result);
+        Assert.Equal(data, result.Result.Data);
+        Assert.Equal(corrected, result.Result.Corrected);
+    }
+
+    [Fact]
+    public void QuadWindowsPackOnlyEligiblePairsInEachRanking()
+    {
+        for (var pass = 0; pass < 4; pass++)
+        {
+            for (var j = 1; j < 383; j++)
+            {
+                var (start, end, offset) = PetalKana.QuadWindow(pass, j);
+                var expected = Enumerable.Range(0, j).Where(i => pass switch
+                {
+                    0 => i < 96 && j < 192,
+                    2 => (i < 104 && j < 160) || (i < 16 && j < 192) || (i >= 192 && j < 256),
+                    3 => (i < 128 && j < 152) || (i < 80 && j < 176) || (i < 40 && j < 192),
+                    _ => (i < 128 && j < 160) || (i < 48 && j < 192)
+                });
+                Assert.Equal(expected, Enumerable.Range(start, end - start));
+                // The smallest possible list has k = j + 1 and l = j + 2.
+                var capacity = 128 * Math.Min(j + 3, 192);
+                for (var i = start; i < end; i++)
+                {
+                    var pair = offset + i;
+                    Assert.InRange(pair, 1, capacity - 1);
+                    Assert.Equal((i, j), PetalKana.QuadIndices(pair));
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void AmbiguousResidualChecksOnlyTheFirstPlausibleMatch()
+    {
+        const PetalKanaLane lane = PetalKanaLane.K0;
+        var header = new PetalLaneHeader(4, 0);
+        var data = PetalKana.KanaData(header, lane, new byte[PetalKana.DataLength(lane) - 4]);
+        var word = PetalKana.EncodeKanaLane(lane, data);
+        // Synthetic ranks have no optical context. Preserve their exact order.
+        var read = new bool[PetalKana.KanaDataTiles];
+        var signs = new byte[PetalKana.KanaPolarityWordLength];
+        var masks = new byte[PetalKana.KanaDataTiles];
+        PetalKana.NeighbourMasks(0, signs, masks);
+        PetalKanaResult? Attempt(int stride, int[] extras, int scale = 1)
+        {
+            // Independent bit changes ranked by a permutation of the 298 nibbles.
+            int Bit(int rank) => rank * stride % (4 * read.Length);
+            var hard = word.SelectMany(b => new[] { b >> 4, b & 15 }).ToArray();
+            foreach (var index in extras)
+            {
+                var p = Bit(230 + index);
+                hard[p / 4] ^= 1 << (p % 4);
+            }
+            var rows = new Vector512<int>[read.Length];
+            for (var i = 0; i < hard.Length; i++)
+                rows[i] = Vector512.Create(8192 - 743 * scale).WithElement(hard[i], 8192);
+            for (var rank = 0; rank < 742; rank++)
+            {
+                var p = Bit(rank);
+                var other = hard[p / 4] ^ (1 << (p % 4));
+                rows[p / 4] = rows[p / 4].WithElement(other, 8192 - (rank + 1) * scale);
+            }
+            return PetalKana.ResolveGlyphs(lane, header, rows, read, signs, masks);
+        }
+        // Equal residuals for two triples, two quads, and a triple and quad.
+        // A cheap first match spends the only verification. With expensive
+        // combined changes the second word can win on optical cost instead.
+        (int Stride, int[] First, int[] Second)[] collisions =
+        [
+            (37, [3, 9, 418], [1, 10, 290]),
+            (3, [27, 100, 102, 511], [30, 34, 102, 511]),
+            (37, [0, 319, 511], [1, 72, 78, 376])
+        ];
+        foreach (var (stride, first, second) in collisions)
+        {
+            var early = Attempt(stride, first);
+            Assert.NotNull(early);
+            Assert.Equal(data, early.Result.Data);
+            Assert.Equal(first.Length, early.Result.Corrected);
+            Assert.Null(Attempt(stride, second));
+            var late = Attempt(stride, second, scale: 8);
+            Assert.NotNull(late);
+            Assert.Equal(data, late.Result.Data);
+            Assert.Equal(second.Length, late.Result.Corrected);
+        }
+        // These changes share a residual. Counting triples, optical match
+        // 33 becomes match 32 after recalibration. The next pair is outside
+        // both other windows and never fits the 32-match budget.
+        Assert.Equal(data, Attempt(3, [40, 116, 251, 435], scale: 8)?.Result.Data);
+        Assert.Equal(data, Attempt(3, [64, 114, 263, 490], scale: 8)?.Result.Data);
+        Assert.Null(Attempt(3, [126, 127, 268, 333], scale: 8));
+    }
+
+    [Fact]
+    public void OpticalSolutionRequiresTheLastParityByteAndExactHeader()
+    {
+        var stream = new PetalStreamEncoder(PetalTestSupport.Payload(15_411, 20_261_215), 2);
+        var header = new PetalLaneHeader(stream.Meta.Tag, 36_937);
+        const PetalKanaLane lane = PetalKanaLane.K0;
+        var data = stream.LaneData(header.Frame).Lane(lane);
+        var mask = PetalKana.Whitening(lane);
+        Vector512<int>[] Scores(byte[] word)
+        {
+            var scores = new Vector512<int>[PetalKana.KanaDataTiles];
+            for (var i = 0; i < word.Length; i++)
+            {
+                var glyphs = word[i] ^ mask[i];
+                scores[2 * i] = Vector512<int>.Zero.WithElement(glyphs >> 4, 6144);
+                scores[2 * i + 1] = Vector512<int>.Zero.WithElement(glyphs & 15, 6144);
+            }
+            return scores;
+        }
+        var signs = PetalKana.EncodeKanaLane(PetalKanaLane.P0, stream.LaneData(header.Frame).Lane(PetalKanaLane.P0));
+        var masks = new byte[PetalKana.KanaDataTiles];
+        PetalKana.NeighbourMasks(0, signs, masks);
+        var read = Enumerable.Repeat(true, PetalKana.KanaDataTiles).ToArray();
+        var word = new PetalReedSolomon(PetalKana.KanaGlyphParityLength).Encode(data);
+        var rows = Scores(word);
+        // Two unread nibbles of one nonzero byte count as one change.
+        var at = Enumerable.Range(0, word.Length).First(i => word[i] != mask[i]);
+        rows[2 * at] = rows[2 * at + 1] = Vector512<int>.Zero;
+        read[2 * at] = read[2 * at + 1] = false;
+        var recovered = PetalKana.ResolveGlyphs(lane, header, rows, read, signs, masks);
+        Assert.NotNull(recovered);
+        Assert.Equal(data, recovered.Result.Data);
+        Assert.Equal(1, recovered.Result.Corrected);
+        var wrong = header with { Frame = (ushort)(header.Frame + 1) };
+        Assert.Null(PetalKana.ResolveGlyphs(lane, wrong, rows, read, signs, masks));
+
+        // Construct a valid CRC and 32 zero syndromes, with a nonzero 33rd.
+        read[2 * at] = read[2 * at + 1] = true;
+        var partial = new PetalReedSolomon(32).Encode([.. data, (byte)(word[data.Length] ^ 1)]);
+        Assert.Null(PetalKana.ResolveGlyphs(lane, header, Scores(partial), read, signs, masks));
+
+        // Offering just the differences between the two words makes the
+        // pivots dependent, even though the hard word itself is valid.
+        rows = Scores(word);
+        var alternatives = Scores(partial);
+        for (var tile = 0; tile < rows.Length; tile++)
+            for (var g = 0; g < 16; g++)
+                if (alternatives[tile][g] > 0 && rows[tile][g] == 0)
+                    rows[tile] = rows[tile].WithElement(g, 1);
+        Assert.Null(PetalKana.ResolveGlyphs(lane, header, rows, read, signs, masks));
+
+        // The only valid alternative must be strictly inside the score gap.
+        rows = Scores(word);
+        var other = ((word[0] ^ mask[0]) >> 4) ^ 1;
+        rows[0] = rows[0].WithElement(other, 12288);
+        Assert.Null(PetalKana.ResolveGlyphs(lane, header, rows, read, signs, masks));
+        rows = Scores(word);
+        rows[0] = rows[0].WithElement(other, 12287);
+        Assert.Equal(data, PetalKana.ResolveGlyphs(lane, header, rows, read, signs, masks)?.Result.Data);
+    }
+
+    [Fact]
+    public void StrongBlurRetryReadsBothSmallGlyphBandsUnderPolarityFrame()
+    {
+        var capture = PetalTestSupport.Captures.GetProperty("captures").EnumerateArray()
+            .Single(entry => PetalTestSupport.Text(entry, "name") == "small-480p");
+        var image = PetalTestSupport.LumaOf(capture);
+        var decoded = PetalDecoder.Decode(image);
+        Assert.True(decoded.Success);
+        var header = HeaderOf(decoded.Frame);
+        var expected = PetalTestSupport.HexList(capture, "kana_data");
+        // Both full-tile attempts fail here. Let the polarity word identify the previous card.
+        var next = header with { Frame = (ushort)(header.Frame + 1) };
+        var lanes = PetalKana.ReadKana(image, decoded.Frame, next);
+        foreach (var lane in new[] { PetalKanaLane.K0, PetalKanaLane.K1 })
+        {
+            Assert.Equal(4.8, PetalKana.ObserveBand(image, decoded.Frame, PetalKana.Band(lane))?.Blur);
+            var result = lanes[(int)lane];
+            Assert.NotNull(result);
+            Assert.Equal(header, result.Header);
+            Assert.Equal(expected[(int)lane], result.Result.Data);
+            Assert.Equal(lane == PetalKanaLane.K0 ? 7 : 9, result.Result.Corrected);
+            Assert.Equal(7, result.Result.Erasures);
+        }
+
+        var wrong = header with { Tag = (byte)(header.Tag ^ 1) };
+        Assert.All(PetalKana.ReadKana(image, decoded.Frame, wrong), static result => Assert.Null(result));
     }
 
     [Fact]
@@ -556,8 +1308,88 @@ public sealed class PetalKanaTests
         var stats = session.Stats;
         Assert.Equal((2u, 4u, 4u, 4u), (stats.KanaTries, stats.KanaLanes, stats.TurnTries, stats.TurnLanes));
         Assert.Equal(0u, stats.SpareTurns);
-        // the kana and turn atoms reached the assembler alongside the field lanes' (frame 6 has no beacon, so they wait)
-        Assert.Equal(0u, session.Progress.AtomsReceived);
+        // Both 20-atom base reads plus 16 kana and 16 turn atoms follow the field beacon.
+        Assert.Equal(72u, session.Progress.AtomsReceived);
+        Assert.Equal(SessionStream.Meta, session.Progress.Meta);
+    }
+
+    [Fact]
+    public void CadenceRewardsSteadyCapturesAndResetsAfterPauses()
+    {
+        const double baseline = PetalScanSession.CaptureBudgetMilliseconds;
+        var session = Costed(A55);
+        Assert.Equal(baseline, session.ObserveCadence(0, false));
+        Assert.Equal(baseline, session.ObserveCadence(100, true));
+        Assert.Equal(90, session.ObserveCadence(200, true));
+        Assert.Equal(95, session.ObserveCadence(300, true));
+        Assert.Equal(93, session.ObserveCadence(402, true));
+        Assert.Equal(93, session.ObserveCadence(502, true));
+        Assert.Equal(90, session.ObserveCadence(632, true));
+        Assert.Equal(baseline, session.ObserveCadence(732, false));
+        Assert.Equal(90, session.ObserveCadence(832, true));
+        Assert.Equal(95, session.ObserveCadence(932, true));
+        session.Reset();
+        Assert.Equal(baseline, session.ObserveCadence(1032, true));
+        Assert.Equal(baseline, session.ObserveCadence(1132, true));
+        Assert.Equal(90, session.ObserveCadence(1232, true));
+        Assert.Equal(baseline, session.ObserveCadence(1733, true));
+        Assert.Equal(baseline, session.ObserveCadence(2033, true));
+        Assert.Equal(180, session.ObserveCadence(2333, true));
+        Assert.Equal(180, session.ObserveCadence(2633, true));
+        Assert.Equal(baseline, session.ObserveCadence(2633, true));
+        Assert.Equal(baseline, session.ObserveCadence(2632, true));
+    }
+
+    [Fact]
+    public void SteadyTenFpsCapturesCanShareHeavierTurnReads()
+    {
+        var session = Costed(static work => work.Kind switch
+        {
+            PetalWorkKind.Bands => 16.5 * work.Count,
+            PetalWorkKind.Turns => 90,
+            _ => A55(work),
+        });
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_182, 3), 2);
+        for (ushort frame = 0; frame < 6; frame++)
+        {
+            var outcome = session.Push(PetalTestSupport.RenderLuma(encoder, frame, 768, 2), 100L * frame);
+            Assert.Equal("P0K0P1K1", outcome.Kana);
+            Assert.Equal(frame is 3 or 5 ? "0123" : string.Empty, outcome.Turned);
+        }
+
+        Assert.Equal(2u, session.Stats.SpareTurns);
+    }
+
+    [Fact]
+    public void SlowCapturesCanShareTheCostOfTurns()
+    {
+        var session = Costed(A55);
+        var encoder = new PetalStreamEncoder(PetalTestSupport.Payload(12_182, 3), 2);
+        int[] times = [0, 100, 200, 300, 400, 433, 633, 833, 1033];
+        for (ushort i = 0; i < times.Length; i++)
+        {
+            var image = PetalTestSupport.RenderLuma(encoder, i, 768, 2);
+            var outcome = session.Push(image, times[i]);
+            Assert.Equal("P0K0P1K1", outcome.Kana);
+            Assert.Equal(i is 2 or 4 or 7 or 8 ? "0123" : string.Empty, outcome.Turned);
+        }
+        Assert.Equal(4u, session.Stats.SpareTurns);
+        session.Reset();
+        Assert.Empty(session.Push(CleanCard.Value, 1233).Turned);
+    }
+
+    [Theory]
+    [InlineData(200, 0)]
+    [InlineData(432, 2)]
+    public void VerifiedPayloadSkipsRemainingRepairReads(int size, int expectedBands)
+    {
+        var data = PetalTestSupport.Payload(size, 3);
+        var encoder = new PetalStreamEncoder(data, 2);
+        var session = Costed(static _ => 0);
+        var outcome = session.Push(PetalTestSupport.RenderLuma(encoder, 0, 768, 2), 0);
+        Assert.Equal(data, outcome.Completed!.ToArray());
+        Assert.Equal((uint)expectedBands, session.Stats.KanaTries);
+        Assert.Equal(0u, session.Stats.TurnTries);
     }
 
     [Fact]
@@ -588,6 +1420,8 @@ public sealed class PetalKanaTests
     [Fact]
     public void BandTriesThatReadNothingBackOff()
     {
+        // Keep the stream active through all frames of the back-off test.
+        var stream = new PetalStreamEncoder(PetalTestSupport.Payload(24_000, 3), 2);
         // bare squares: every field lane reads, no band is in view
         var config = PetalCaptureSimulator.FitToFrame(PetalCaptureConfig.Modern() with { Width = 640, Height = 480, RotationDeg = 12.0 }, 4.0);
         var session = new PetalScanSession();
@@ -595,7 +1429,7 @@ public sealed class PetalKanaTests
         for (ushort frame = 1; frame <= 30; frame++)
         {
             var before = session.Stats.KanaTries;
-            var image = PetalCaptureSimulator.Capture(PetalTestSupport.Square(SessionStream.Cells(frame), 512, 2), config with { Seed = frame });
+            var image = PetalCaptureSimulator.Capture(PetalTestSupport.Square(stream.Cells(frame), 512, 2), config with { Seed = frame });
             var outcome = session.Push(image, frame * 83L);
             Assert.True(outcome.Lanes.EndsWith("0123", StringComparison.Ordinal), $"frame {frame}: {outcome.Lanes}");
             Assert.Equal(string.Empty, outcome.Kana);
@@ -613,7 +1447,7 @@ public sealed class PetalKanaTests
         // a try that reads a lane ends the back-off
         session.KanaWait = 0;
         var upright = PetalCaptureSimulator.FitToFrame(PetalCaptureConfig.Modern() with { RotationDeg = 92.0 }, 4.0);
-        var card = PetalRenderer.Render(SessionStream.Cells(31), new PetalRenderOptions { Size = 768, Supersample = 2 });
+        var card = PetalRenderer.Render(stream.Cells(31), new PetalRenderOptions { Size = 768, Supersample = 2 });
         Assert.Equal("P0K0P1K1", session.Push(PetalCaptureSimulator.Capture(card, upright), 31 * 83L).Kana);
         Assert.Equal(0, session.KanaMisses);
     }

@@ -10,9 +10,11 @@ use iroha_data_model::musubi::{
     MUSUBI_MAX_PROVIDER_BUNDLE_ATTESTATION_CANONICAL_BYTES_V1,
     MusubiProviderBundleVerificationApprovalV1,
 };
+use sorafs_node::ProviderIngestCompletedMusubiAttestationDriveErrorV1;
 use sorafs_node::provider_attestation_native::{
     NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1, NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1,
     NATIVE_PROVIDER_ATTESTATION_INVENTORY_HANDLE_V1, NativeMusubiProviderAttestationCustodyV1,
+    native_provider_attestation_approval_policy_digest_v1,
 };
 use std::path::Path;
 
@@ -47,8 +49,8 @@ impl NativeAttestationV1 {
     ) -> Result<Self> {
         let policy = provider_attestation_journal_policy(config)?;
         let policy_digest = policy.digest()?;
-        let controller_digest =
-            musubi_provider_attestation_controller_policy_digest_v1(&resolver.completion_signer)?;
+        let approval_policy_digest =
+            native_provider_attestation_approval_policy_digest_v1(&resolver.completion_signer)?;
         for (actual, handle, digest) in [
             (
                 &config.clock,
@@ -63,7 +65,7 @@ impl NativeAttestationV1 {
             (
                 &config.approval_signer,
                 NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1,
-                controller_digest,
+                approval_policy_digest,
             ),
         ] {
             if actual.handle != handle || actual.revision != 1 || actual.policy_digest != digest {
@@ -83,7 +85,7 @@ impl NativeAttestationV1 {
             signer: Arc::new(NativeApprovalV1 {
                 resolver,
                 network_id,
-                controller_digest,
+                approval_policy_digest,
                 jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
         })
@@ -121,7 +123,7 @@ impl NativeAttestationV1 {
 struct NativeApprovalV1 {
     resolver: Arc<NativeResolverV1>,
     network_id: NetworkId,
-    controller_digest: [u8; 32],
+    approval_policy_digest: [u8; 32],
     jobs: Arc<tokio::sync::Semaphore>,
 }
 impl NativeApprovalV1 {
@@ -180,9 +182,8 @@ impl NativeApprovalV1 {
             self.resolver.provider,
             now,
         )
-        // This existing query facade intentionally hides source diagnostics. Refusal does not
-        // establish that the provider was rejected; only an authenticated None does.
-        .map_err(|_| MusubiProviderAttestationSignerErrorV1::Unavailable)?
+        .map_err(super::native_software::admission_signer_error)
+        .map_err(map_signer_error)?
         .is_none()
         {
             return Err(rejected);
@@ -230,10 +231,9 @@ impl MusubiProviderAttestationSignerV1 for NativeApprovalV1 {
         Ok(MusubiProviderAttestationSignerQualificationV1 {
             version: 1,
             adapter_revision: 1,
-            adapter_policy_digest: self.controller_digest,
+            adapter_policy_digest: self.approval_policy_digest,
             signer_policy: self.resolver.config.completion_signer_policy,
             authority: self.resolver.completion_signer.clone(),
-            controller_policy_digest: self.controller_digest,
         })
     }
     fn signer_policy(&self) -> ProviderIngestCompletionSignerPolicyV1 {
@@ -314,8 +314,10 @@ impl MusubiProviderAttestationSignerV1 for NativeApprovalV1 {
                             public_key: signer.resolver.key.public_key().clone(),
                             signature,
                         });
-                        let attestation =
-                            MusubiProviderBundleVerificationAttestationV1 { payload, approvals };
+                        // One dedicated single key: the attestation carries no multisig policy.
+                        let attestation = MusubiProviderBundleVerificationAttestationV1::new(
+                            payload, approvals, None,
+                        );
                         signer.check_request(
                             &attestation.payload,
                             observed,
@@ -336,36 +338,70 @@ impl MusubiProviderAttestationSignerV1 for NativeApprovalV1 {
     }
 }
 
+/// The supervised part of the driver: one bounded step at a time.
+trait AttestationStep: Send + 'static {
+    fn step(
+        &mut self,
+    ) -> impl Future<Output = Result<(), ProviderIngestCompletedMusubiAttestationDriveErrorV1>> + Send;
+}
+impl AttestationStep for ProviderIngestCompletedMusubiAttestationDriverV1 {
+    async fn step(&mut self) -> Result<(), ProviderIngestCompletedMusubiAttestationDriveErrorV1> {
+        self.drive_one_bounded_page().await.map(|_| ())
+    }
+}
+
+/// Repeat bounded steps until shutdown.
+///
+/// A full journal or a refused binding only stops attestation. The driver then runs no further
+/// step before an operator has repaired the cause and restarted the node.
+async fn supervise(
+    mut driver: impl AttestationStep,
+    scan_interval: Duration,
+    shutdown_signal: ShutdownSignal,
+) {
+    let mut interval = tokio::time::interval(scan_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let refusal = loop {
+        tokio::select! {
+            biased;
+            () = shutdown_signal.receive() => return,
+            _ = interval.tick() => {}
+        }
+        let result = tokio::select! {
+            biased;
+            () = shutdown_signal.receive() => return,
+            result = driver.step() => result,
+        };
+        match result {
+            Ok(()) => {}
+            Err(error) if error.is_retryable() => {
+                iroha_logger::warn!(%error, "native provider-attestation step deferred");
+            }
+            Err(error) => break error,
+        }
+    };
+    crate::sorafs_service_supervision::stopped_until_shutdown(
+        "native provider attestation",
+        refusal,
+        &shutdown_signal,
+    )
+    .await;
+}
+
 /// Supervise the existing bounded driver. Cancellation leaves exact retained journal recovery.
 pub fn start(
-    mut driver: ProviderIngestCompletedMusubiAttestationDriverV1,
+    driver: ProviderIngestCompletedMusubiAttestationDriverV1,
     scan_interval_ms: u64,
     shutdown_signal: ShutdownSignal,
 ) -> Result<Child> {
     if scan_interval_ms == 0 {
         bail!("provider-attestation scan interval must be finite and positive");
     }
-    let task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(scan_interval_ms));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown_signal.receive() => break,
-                _ = interval.tick() => {
-                    let result = tokio::select! {
-                        biased;
-                        () = shutdown_signal.receive() => break,
-                        result = driver.drive_one_bounded_page() => result,
-                    };
-                    if let Err(error) = result {
-                        assert!(error.is_retryable(), "native provider-attestation driver stopped: {error}");
-                        iroha_logger::warn!(%error, "native provider-attestation step deferred");
-                    }
-                }
-            }
-        }
-    });
+    let task = tokio::spawn(supervise(
+        driver,
+        Duration::from_millis(scan_interval_ms),
+        shutdown_signal,
+    ));
     Ok(Child::new(task, OnShutdown::Wait(SHUTDOWN_WAIT_FLOOR)))
 }
 

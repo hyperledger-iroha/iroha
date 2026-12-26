@@ -37,14 +37,7 @@ fn pdp_operator_key(directory: &Path, algorithm: Algorithm) -> (PathBuf, String)
     )
     .expect("derive PDP operator test key");
     let path = directory.join(format!("pdp-operator-{algorithm:?}.key"));
-    let exposed = ExposedPrivateKey(key_pair.private_key().clone()).to_string();
-    fs::write(&path, format!("{exposed}\n")).expect("write PDP operator test key");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .expect("secure PDP operator test key");
-    }
+    write_private_key_fixture(&path, &key_pair);
     (path, key_pair.public_key().to_string())
 }
 fn pdp_common_args(server: &MockServer, key_path: &Path) -> Vec<String> {
@@ -807,7 +800,9 @@ fn pdp_submit_rejects_mismatched_response_proof_digest() {
     let (key_path, public_key) = pdp_operator_key(directory.path(), Algorithm::Ed25519);
     let common = pdp_common_args(&server, &key_path);
     let challenge_bytes = fs::read(pdp_fixture("challenge_v1.to")).expect("read challenge");
+    let proof_path = directory.path().join("proof_v1.to");
     let proof_bytes = fs::read(pdp_fixture("proof_v1.to")).expect("read proof");
+    fs::write(&proof_path, &proof_bytes).expect("stage local proof");
     let challenge: PdpChallengeV1 = decode_from_bytes(&challenge_bytes).expect("decode challenge");
     let proof: PdpProofV1 = decode_from_bytes(&proof_bytes).expect("decode proof");
     let challenge_id_hex = hex_encode(challenge.challenge_id);
@@ -833,7 +828,7 @@ fn pdp_submit_rejects_mismatched_response_proof_digest() {
     );
     let args = vec![
         format!("--challenge-id-hex={challenge_id_hex}"),
-        format!("--proof={}", pdp_fixture("proof_v1.to").display()),
+        format!("--proof={}", proof_path.display()),
     ];
     let assert = pdp_assert("submit", &common, &args).failure();
     assert!(
@@ -847,7 +842,9 @@ fn pdp_submit_rejects_accepted_response_with_mismatched_proof_scope() {
     let directory = pdp_tempdir().expect("create PDP proof-scope tempdir");
     let (key_path, public_key) = pdp_operator_key(directory.path(), Algorithm::Ed25519);
     let challenge_bytes = fs::read(pdp_fixture("challenge_v1.to")).expect("read challenge");
+    let proof_path = directory.path().join("proof_v1.to");
     let proof_bytes = fs::read(pdp_fixture("proof_v1.to")).expect("read proof");
+    fs::write(&proof_path, &proof_bytes).expect("stage local proof");
     let challenge: PdpChallengeV1 = decode_from_bytes(&challenge_bytes).expect("decode challenge");
     let proof: PdpProofV1 = decode_from_bytes(&proof_bytes).expect("decode proof");
     let challenge_id_hex = hex_encode(challenge.challenge_id);
@@ -880,7 +877,7 @@ fn pdp_submit_rejects_accepted_response_with_mismatched_proof_scope() {
         );
         let args = vec![
             format!("--challenge-id-hex={challenge_id_hex}"),
-            format!("--proof={}", pdp_fixture("proof_v1.to").display()),
+            format!("--proof={}", proof_path.display()),
         ];
         let assert = pdp_assert("submit", &common, &args).failure();
         assert!(
@@ -895,7 +892,9 @@ fn pdp_submit_rejects_terminal_reasons_that_cannot_result_from_proof_submission(
     let directory = pdp_tempdir().expect("create PDP submit-matrix tempdir");
     let (key_path, public_key) = pdp_operator_key(directory.path(), Algorithm::Ed25519);
     let challenge_bytes = fs::read(pdp_fixture("challenge_v1.to")).expect("read challenge");
+    let proof_path = directory.path().join("proof_v1.to");
     let proof_bytes = fs::read(pdp_fixture("proof_v1.to")).expect("read proof");
+    fs::write(&proof_path, &proof_bytes).expect("stage local proof");
     let challenge: PdpChallengeV1 = decode_from_bytes(&challenge_bytes).expect("decode challenge");
     let proof: PdpProofV1 = decode_from_bytes(&proof_bytes).expect("decode proof");
     let challenge_id_hex = hex_encode(challenge.challenge_id);
@@ -929,7 +928,7 @@ fn pdp_submit_rejects_terminal_reasons_that_cannot_result_from_proof_submission(
         );
         let args = vec![
             format!("--challenge-id-hex={challenge_id_hex}"),
-            format!("--proof={}", pdp_fixture("proof_v1.to").display()),
+            format!("--proof={}", proof_path.display()),
         ];
         let assert = pdp_assert("submit", &common, &args).failure();
         assert!(

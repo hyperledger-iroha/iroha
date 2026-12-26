@@ -800,7 +800,7 @@ mod tests {
         let temp = TempDir::new()?;
         let config_path = temp.path().join("gar_controller.json");
         let output_dir = temp.path().join("out");
-        let operator = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
+        let operator = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8";
         let config_json = format!(
             r#"{{
   "base_subject": "soranet.gar",
@@ -902,7 +902,7 @@ mod tests {
         let temp = TempDir::new()?;
         let config_path = temp.path().join("gar_controller.json");
         let output_dir = temp.path().join("out");
-        let operator = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
+        let operator = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8";
         let config_json = format!(
             r#"{{
   "base_subject": "soranet.gar",

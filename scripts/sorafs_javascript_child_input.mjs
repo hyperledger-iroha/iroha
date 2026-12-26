@@ -11,7 +11,7 @@ export const CHILD_TOOL_FILES = Object.freeze([
   "sorafs_javascript_child_loads.mjs", "sorafs_javascript_child_session.mjs",
   "sorafs_javascript_native_cache.mjs", "sorafs_javascript_test_events.mjs",
 ]);
-const CATALOG_SHA256 = "212d18e5dde3e0066c1907037a0c7ab197a8b9d74cb9790b6e3a780113bb0ccc";
+const CATALOG_SHA256 = "ad192e2399b5d81062285732aa45b5ca329b6f04bb7e1e88b936975a75057328";
 const MAX_INPUT = 8 * 1024 * 1024;
 const FULL = ["dev", "ino", "mode", "uid", "gid", "nlink", "size", "mtimeNs", "ctimeNs"];
 const CONTRACT = "javascript/iroha_js/test/fixtures/sorafs_native_suite_contract_v1.json";

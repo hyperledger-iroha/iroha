@@ -16,9 +16,6 @@ PROTOCOL: Final = "AtomicPrivateSettlementV1"
 REPORT_VERSION: Final = 1
 SUCCESS_MARKER: Final = "Model checking completed. No error has been found."
 SAFETY_VIOLATION_MARKER: Final = "Error: Invariant Safety is violated."
-ACTION_PROPERTY_VIOLATION_MARKER: Final = (
-    "Error: Action property APSDurabilityTemporal is violated."
-)
 VIOLATION_BEHAVIOR_MARKER: Final = "Error: The behavior up to this point is:"
 SANY_VERSION_MARKER: Final = "****** SANY2 Version 2.1 created 24 February 2014"
 
@@ -54,6 +51,11 @@ CONFIGURATIONS: Final[tuple[tuple[str, str, str], ...]] = (
         "pass",
         INDEXED_MODEL,
     ),
+    (
+        "AtomicPrivateSettlementV1CommitteeFaults_terminal_recovery.cfg",
+        "pass",
+        INDEXED_MODEL,
+    ),
     ("AtomicPrivateSettlementV1_partial_apply_bug.cfg", "safety_violation", COUNT_MODEL),
     (
         "AtomicPrivateSettlementV1_commit_before_prepare_bug.cfg",
@@ -66,16 +68,60 @@ CONFIGURATIONS: Final[tuple[tuple[str, str, str], ...]] = (
         COUNT_MODEL,
     ),
     (
+        "AtomicPrivateSettlementV1_apply_after_abort_bug.cfg",
+        "safety_violation",
+        COUNT_MODEL,
+    ),
+    (
+        "AtomicPrivateSettlementV1_release_wallet_before_terminal_bug.cfg",
+        "safety_violation",
+        COUNT_MODEL,
+    ),
+    (
         "AtomicPrivateSettlementV1CommitteeFaults_commit_without_registration_bug.cfg",
         "safety_violation",
         INDEXED_MODEL,
+    ),
+    (
+        "AtomicPrivateSettlementV1CommitteeFaults_apply_after_abort_bug.cfg",
+        "safety_violation",
+        INDEXED_MODEL,
+    ),
+    (
+        "AtomicPrivateSettlementV1CommitteeFaults_release_wallet_without_terminal_bug.cfg",
+        "safety_violation",
+        INDEXED_MODEL,
+    ),
+    (
+        "AtomicPrivateSettlementV1_release_stage_before_terminal_bug.cfg",
+        "action_property_violation",
+        COUNT_MODEL,
     ),
     (
         "AtomicPrivateSettlementV1CommitteeFaults_drop_stage_bug.cfg",
         "action_property_violation",
         INDEXED_MODEL,
     ),
+    (
+        "AtomicPrivateSettlementV1CommitteeFaults_release_stage_without_terminal_bug.cfg",
+        "action_property_violation",
+        INDEXED_MODEL,
+    ),
 )
+
+# The one temporal action property each action-property negative control must
+# violate. Every `action_property_violation` row above has exactly one entry.
+ACTION_PROPERTY_BY_CONFIGURATION: Final[dict[str, str]] = {
+    "AtomicPrivateSettlementV1_release_stage_before_terminal_bug.cfg": (
+        "APSStagedReleaseOnlyAfterTerminal"
+    ),
+    "AtomicPrivateSettlementV1CommitteeFaults_drop_stage_bug.cfg": (
+        "APSDurabilityTemporal"
+    ),
+    "AtomicPrivateSettlementV1CommitteeFaults_release_stage_without_terminal_bug.cfg": (
+        "APSStagedReleaseOnlyAfterTerminal"
+    ),
+}
 
 _STATE_SUMMARY = re.compile(
     r"^(?P<generated>[0-9][0-9,]*) states generated, "
@@ -121,9 +167,8 @@ _UNEXPECTED_SAFETY_DIAGNOSTIC = re.compile(
     r"|The behavior up to this point is:$).+$",
     re.MULTILINE,
 )
-_UNEXPECTED_ACTION_PROPERTY_DIAGNOSTIC = re.compile(
-    r"^[ \t]*Error: (?!Action property APSDurabilityTemporal is violated\.$"
-    r"|The behavior up to this point is:$).+$",
+_ACTION_PROPERTY_VIOLATION = re.compile(
+    r"^Error: Action property [A-Za-z_][A-Za-z0-9_]* is violated\.$",
     re.MULTILINE,
 )
 _SANY_FAILURE_DIAGNOSTIC = re.compile(
@@ -134,6 +179,27 @@ _SANY_FAILURE_DIAGNOSTIC = re.compile(
 
 class ReportError(RuntimeError):
     """Raised when TLC output cannot support release evidence."""
+
+
+def action_property_violation_marker(name: str) -> str:
+    """Return the exact TLC error line a named action-property control must print."""
+
+    try:
+        action_property = ACTION_PROPERTY_BY_CONFIGURATION[name]
+    except KeyError:
+        raise ReportError(f"{name}: no declared action property for this configuration") from None
+    return f"Error: Action property {action_property} is violated."
+
+
+def _unexpected_action_property_diagnostic(marker: str) -> re.Pattern[str]:
+    """Match any TLC error line other than `marker` and the behavior header."""
+
+    return re.compile(
+        r"^[ \t]*Error: (?!"
+        + re.escape(marker[len("Error: "):])
+        + r"$|The behavior up to this point is:$).+$",
+        re.MULTILINE,
+    )
 
 
 @dataclass(frozen=True)
@@ -233,11 +299,10 @@ def parse_run(
 
     success_count = stdout.splitlines().count(SUCCESS_MARKER)
     safety_count = stdout.splitlines().count(SAFETY_VIOLATION_MARKER)
-    action_property_count = stdout.splitlines().count(ACTION_PROPERTY_VIOLATION_MARKER)
+    action_property_count = len(_ACTION_PROPERTY_VIOLATION.findall(stdout))
     violation_behavior_count = stdout.splitlines().count(VIOLATION_BEHAVIOR_MARKER)
     success_offset = stdout.find(SUCCESS_MARKER)
     safety_offset = stdout.find(SAFETY_VIOLATION_MARKER)
-    action_property_offset = stdout.find(ACTION_PROPERTY_VIOLATION_MARKER)
     violation_behavior_offset = stdout.find(VIOLATION_BEHAVIOR_MARKER)
     if not (
         version_matches[0].start()
@@ -282,9 +347,12 @@ def parse_run(
             raise ReportError(f"{name}: negative TLC result markers are out of order")
         observed_outcome = "safety_violation"
     elif expected_outcome == "action_property_violation":
+        marker = action_property_violation_marker(name)
+        action_property_offset = stdout.find(marker)
         if (
             status != 13
             or action_property_count != 1
+            or stdout.splitlines().count(marker) != 1
             or violation_behavior_count != 1
             or safety_count != 0
             or success_count != 0
@@ -298,7 +366,7 @@ def parse_run(
         failure_diagnostics = _FAILURE_DIAGNOSTIC.findall(stdout)
         if len(failure_diagnostics) != 2:
             raise ReportError(f"{name}: negative control emitted unexpected diagnostics")
-        if _UNEXPECTED_ACTION_PROPERTY_DIAGNOSTIC.search(stdout):
+        if _unexpected_action_property_diagnostic(marker).search(stdout):
             raise ReportError(f"{name}: negative control emitted unexpected diagnostics")
         if not (
             run_header.end()

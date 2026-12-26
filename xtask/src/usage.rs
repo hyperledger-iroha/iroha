@@ -1,7 +1,11 @@
 fn print_usage() {
     eprintln!("xtask usage:");
-    eprintln!("  cargo xtask soracloud-inrou-smoke portable");
-    eprintln!("    Run the first-release hosted-HTTP Inrou PortableVm smoke harness.");
+    eprintln!(
+        "  cargo xtask inrou-guest-qualification --guest-assets-dir <dir>|--inrou-canary-dir <dir> --evidence <path>"
+    );
+    eprintln!(
+        "    Boot, inspect, crash and stop real Inrou guests under stock validators. Requires a root Linux/KVM x86_64 host; --help lists every option."
+    );
     eprintln!(
         "  cargo xtask openapi [--output <path>|--output-root <dir>] [--signature-envelope <path>|--unsigned-manifest] [--signing-payload <path>]"
     );
@@ -39,14 +43,10 @@ fn print_usage() {
         "    Measure PoR verification time against the Halo2 verifier budget using the provided manifest/payload (defaults to fixtures/da/reconstruct/rs_parity_v1). Fails if verification exceeds the budget."
     );
     eprintln!(
-        "  cargo xtask kagami-profiles --xor-allocations-dir <DIR> [--profile <iroha3-dev|iroha3-nexus>] [--out <dir>] [--kagami <path>] [--nexus-xor-asset-definition-id <BASE58>]"
+        "  cargo xtask kagami-profiles --xor-allocations-dir <DIR> --genesis-creation-time-ms <MILLISECONDS> [--profile <iroha3-dev|iroha3-nexus|all>] [--out <dir>] [--kagami <path>] [--nexus-xor-asset-definition-id <BASE58>]"
     );
     eprintln!(
-        "    Rebuild the canned Kagami profile bundles (genesis + PoPs + snippets) under defaults/kagami for Iroha 3 smoke tests; Nexus regeneration requires an explicit canonical XOR asset id."
-    );
-    eprintln!("  cargo xtask address-vectors [--out <path>] [--stdout] [--verify]");
-    eprintln!(
-        "    Emit or verify the ADDR-2 I105/multisig fixture. Defaults to fixtures/account/address_vectors.json"
+        "    Supply <profile>.json allocations and a nonzero creation time. The default selection (all) and iroha3-nexus require the canonical Nexus XOR asset ID. Set --out to a private directory to avoid replacing defaults/kagami profiles."
     );
     eprintln!(
         "  cargo xtask zk-dev-vote-fixture [--out <path>] [--verify] [--print-hashes] [--summary-json <path|->] [--attestation <path|->]"
@@ -288,7 +288,7 @@ fn print_usage() {
         "    Rebuild the pin registry snapshot fixture (manifests, aliases, replication orders). Defaults to crates/iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json"
     );
     eprintln!(
-        "  cargo xtask nexus-connect-fixture --print | (--write|--check) --output-root <absolute-directory>"
+        "  cargo xtask nexus-connect-fixture --print | [--session-vectors] (--write|--check) --output-root <absolute-directory>"
     );
     eprintln!(
         "    Emit the exact native JSON with --print; file write mode still refuses Git checkouts and requires an external staging root."

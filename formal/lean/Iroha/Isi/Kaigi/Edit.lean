@@ -9,18 +9,19 @@ namespace Iroha.Isi.Kaigi
 structure Edit where
   /-- `none` is `NoRecordUpdate`. -/
   record : Option Record
-  /-- `PrivacyAuthorized`: the verified proof replaces the account association. -/
+  /-- A verified private action or permissionless expiry replaces the account association. -/
   privacy : Bool
   /-- Writes outside the call record (proof charge, relay feedback). -/
   effect : State → State
 
 abbrev Body := State → Ledger → Record → Option Edit
 
-/-- Association of the signer with the call before the action. -/
+/-- Association of the signer with the call before the action. The handler reads only the signer's own
+rekey graph here. -/
 def association (f : State) (l : Ledger) (r : Record) (who : AccountId) (open_ : Bool) : Option Bool :=
   if open_ then some false
-  else (shares f.lineage l who r.host).bind fun h =>
-    if h then some true else associated f.lineage l r who
+  else (shares (f.lineage.seeded who) l who r.host).bind fun h =>
+    if h then some true else associated (f.lineage.seeded who) l r who
 
 def finish (ctx : Ctx) (old : Record) : Option Record → Prog State Unit
   | none => pure ()
@@ -34,7 +35,10 @@ def edit (ctx : Ctx) (id : CallId) (who : AccountId) (open_ : Bool) (body : Body
   require (w.fam.lineage.graphOk [who]) .policy
   let a ← expect (association w.fam w.ledger r who open_) .policy
   let e ← expect (body w.fam w.ledger r) .policy
-  require (open_ || a || e.privacy) .unauthorized
+  -- Only End can return an ended record. This is the same acceptance
+  -- boundary as Core's pre-action expiry check on every other edit.
+  require ((open_ || a || e.privacy) &&
+    (decide (ctx.now < callExpiry r) || e.record.any (·.ended))) .unauthorized
   setFam (e.effect w.fam)
   finish ctx r e.record
 
@@ -80,7 +84,8 @@ structure Edited (ctx : Ctx) (id : CallId) (who : AccountId) (open_ : Bool) (bod
   graph : w.fam.lineage.graphOk [who] = true
   assoc : association w.fam w.ledger r who open_ = some a
   action : body w.fam w.ledger r = some e
-  allowed : open_ = true ∨ a = true ∨ e.privacy = true
+  allowed : (open_ = true ∨ a = true ∨ e.privacy = true) ∧
+    (ctx.now < callExpiry r ∨ e.record.any (·.ended) = true)
   result : Finished ctx r e.record { w with fam := e.effect w.fam } w'
 
 theorem edit_ok {ctx : Ctx} {id : CallId} {who : AccountId} {open_ : Bool} {body : Body}

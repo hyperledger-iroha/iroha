@@ -45,8 +45,8 @@ pub fn account_id(parameter: &CustomParameter) -> Result<AccountId, json::Error>
         ));
     }
     let literal: String = json::from_str(parameter.payload().get())?;
-    reserve_account_literal_json_decode(literal.len())?;
-    AccountAddress::parse_encoded(&literal, None)
+    reserve_account_literal_json_decode(&literal)?;
+    AccountAddress::parse_precharged_i105(&literal, None)
         .and_then(|address| address.to_account_id())
         .map_err(map_account_address_json_error)
 }

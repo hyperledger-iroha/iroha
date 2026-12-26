@@ -3,14 +3,17 @@
 //! The guard selection engine keeps entry relays sticky for a configurable retention window,
 //! updates metadata from the latest directory consensus, and persists selections using Norito so
 //! CLI tooling and SDKs can reuse guard caches across sessions. This underpins SNNet-5 by providing
-//! deterministic guard pinning ahead of the circuit manager and transport integration.
+//! sticky guard pinning. A route plan grants no authority to send requests.
 #![allow(unexpected_cfgs)]
 use crate::{AnonymityPolicy, SORANET_BANDWIDTH_UNIT_BYTES};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use blake3::Hasher as Blake3Hasher;
 use ed25519_dalek::VerifyingKey as Ed25519VerifyingKey;
 use iroha_crypto::soranet::{
-    certificate::{CertificateError, RelayCertificateBundleV2, SRC_V2_MAX_BUNDLE_BYTES},
+    certificate::{
+        CertificateError, PRIVATE_READ_ENDPOINT_TAG, RelayCertificateBundleV2,
+        SRC_V2_MAX_BUNDLE_BYTES,
+    },
     directory::{GuardDirectoryIssuerV1, GuardDirectorySnapshotV2, compute_issuer_fingerprint},
     handshake::HandshakeSuite,
 };
@@ -18,9 +21,12 @@ use iroha_data_model::soranet::prelude::{RelayBondLedgerEntryV1, RelayBondPolicy
 use norito::{
     DecodeLimits, NoritoDeserialize, NoritoSerialize, decode_from_bytes_with_limits, to_bytes,
 };
-use rand::{rand_core::TryCryptoRng, rngs::SysRng};
+use rand::{
+    RngExt, SeedableRng,
+    rand_core::TryCryptoRng,
+    rngs::{StdRng, SysRng},
+};
 use std::{
-    cmp::{Ordering, Reverse},
     collections::{BTreeMap, HashMap, HashSet},
     convert::TryFrom,
     fmt,
@@ -28,15 +34,21 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
-use tracing::info;
-const GUARD_SET_VERSION: u8 = 8;
+pub mod circuit;
+mod governance;
+pub use governance::{
+    ArchiveVersion, DirectoryArchive, DirectoryChain, DirectoryError, DirectoryEvidence,
+    DirectoryHead, DirectoryPolicy, DirectoryProof, DirectoryStore, MAX_DIRECTORY_EVIDENCE_BYTES,
+    RelayTopology,
+};
+mod reader;
+pub use reader::PrivateReader;
+const GUARD_SET_VERSION: u8 = 9;
 /// Maximum encoded size of one first-release authenticated guard cache.
 pub const GUARD_CACHE_MAX_BYTES_V1: usize = 2 * 1024 * 1024;
 /// Maximum number of sticky guards retained by a first-release cache.
 pub const GUARD_CACHE_MAX_GUARDS_V1: usize = 16;
 const GUARD_CACHE_MAX_ENDPOINT_BYTES_V1: usize = 4 * 1024;
-const GUARD_CACHE_MAX_ENDPOINT_TAGS_V1: usize = 16;
-const GUARD_CACHE_MAX_ENDPOINT_TAG_BYTES_V1: usize = 64;
 const GUARD_CACHE_MAX_REGION_BYTES_V1: usize = 256;
 const GUARD_CACHE_OUTER_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
     GUARD_CACHE_MAX_BYTES_V1,
@@ -48,7 +60,7 @@ const GUARD_CACHE_OUTER_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
 const GUARD_CACHE_INNER_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
     GUARD_CACHE_MAX_GUARDS_V1,
     GUARD_CACHE_MAX_BYTES_V1,
-    GUARD_CACHE_MAX_GUARDS_V1 * (GUARD_CACHE_MAX_ENDPOINT_TAGS_V1 + 1),
+    2 * GUARD_CACHE_MAX_GUARDS_V1,
     2 * GUARD_CACHE_MAX_BYTES_V1,
     16,
 );
@@ -56,10 +68,9 @@ const DEFAULT_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 const CACHE_TAG_LABEL: &[u8] = b"soranet.guard_cache.tag.v1";
 const CACHE_NONCE_LEN: usize = 16;
 const CACHE_TAG_LEN: usize = 32;
-const GUARD_CAPABILITY_PQ_SHIFT: u32 = 96;
-const GUARD_CAPABILITY_GUARD_SHIFT: u32 = 64;
-const GUARD_CAPABILITY_BANDWIDTH_SHIFT: u32 = 32;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Field order is selection priority. Greater means stronger, and callers sort
+// descending exactly once before applying the provider limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct GuardCapabilityComponents {
     pq_rank: u8,
     pq_flag: bool,
@@ -68,19 +79,6 @@ pub(crate) struct GuardCapabilityComponents {
     reputation_weight: u32,
 }
 impl GuardCapabilityComponents {
-    pub(crate) fn from_descriptor(
-        descriptor: &RelayDescriptor,
-        policy: AnonymityPolicy,
-        pq_capable: bool,
-    ) -> Self {
-        Self::from_inputs(
-            guard_pq_rank(policy, pq_capable),
-            pq_capable,
-            descriptor.guard_weight,
-            descriptor.bandwidth_bytes_per_sec,
-            descriptor.reputation_weight,
-        )
-    }
     pub(crate) fn from_inputs(
         pq_rank: u8,
         pq_flag: bool,
@@ -102,23 +100,6 @@ impl GuardCapabilityComponents {
             bandwidth_units,
             reputation_weight,
         }
-    }
-    pub(crate) fn score(&self) -> u128 {
-        let pq_bits = ((u128::from(self.pq_rank) << 1) | u128::from(self.pq_flag as u8))
-            << GUARD_CAPABILITY_PQ_SHIFT;
-        let guard_bits = u128::from(self.guard_weight) << GUARD_CAPABILITY_GUARD_SHIFT;
-        let bandwidth_bits = u128::from(self.bandwidth_units) << GUARD_CAPABILITY_BANDWIDTH_SHIFT;
-        let reputation_bits = u128::from(self.reputation_weight);
-        pq_bits | guard_bits | bandwidth_bits | reputation_bits
-    }
-    pub(crate) fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .pq_rank
-            .cmp(&self.pq_rank)
-            .then_with(|| (other.pq_flag as u8).cmp(&(self.pq_flag as u8)))
-            .then_with(|| other.guard_weight.cmp(&self.guard_weight))
-            .then_with(|| other.bandwidth_units.cmp(&self.bandwidth_units))
-            .then_with(|| other.reputation_weight.cmp(&self.reputation_weight))
     }
     pub(crate) fn pq_rank(&self) -> u8 {
         self.pq_rank
@@ -143,8 +124,6 @@ pub struct Endpoint {
     pub url: String,
     /// Lower values indicate higher priority. Ties fall back to lexical URL order.
     pub priority: u8,
-    /// Stream tags advertised by this endpoint.
-    pub tags: Vec<EndpointTag>,
 }
 impl Endpoint {
     /// Creates a new endpoint descriptor.
@@ -153,70 +132,11 @@ impl Endpoint {
         Self {
             url: url.into(),
             priority,
-            tags: Vec::new(),
-        }
-    }
-    /// Creates a new endpoint descriptor with explicit tags.
-    #[must_use]
-    pub fn with_tags(
-        url: impl Into<String>,
-        priority: u8,
-        tags: impl Into<Vec<EndpointTag>>,
-    ) -> Self {
-        Self {
-            url: url.into(),
-            priority,
-            tags: tags.into(),
         }
     }
     fn ordering_key(&self) -> (u8, &str) {
         (self.priority, self.url.as_str())
     }
-    /// Returns the stream tags attached to this endpoint.
-    #[must_use]
-    pub fn tags(&self) -> &[EndpointTag] {
-        &self.tags
-    }
-    /// Returns `true` when the endpoint advertises the provided tag.
-    #[must_use]
-    pub fn has_tag(&self, tag: EndpointTag) -> bool {
-        self.tags.contains(&tag)
-    }
-}
-/// Tags advertised by relay endpoints describing supported streaming overlays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EndpointTag {
-    /// Endpoint accepts Norito streaming over SoraNet.
-    NoritoStream,
-}
-impl EndpointTag {
-    const NORITO_STREAM_LABEL: &'static str = "norito-stream";
-    /// Convert a textual label into an endpoint tag.
-    pub fn from_label(label: &str) -> Result<Self, EndpointTagError> {
-        match label.trim().to_ascii_lowercase().as_str() {
-            Self::NORITO_STREAM_LABEL => Ok(Self::NoritoStream),
-            other => Err(EndpointTagError::UnknownTag(other.to_string())),
-        }
-    }
-    /// Returns the canonical label for this tag.
-    #[must_use]
-    pub const fn as_label(&self) -> &'static str {
-        match self {
-            Self::NoritoStream => Self::NORITO_STREAM_LABEL,
-        }
-    }
-}
-impl fmt::Display for EndpointTag {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_label())
-    }
-}
-/// Errors produced while parsing endpoint tags.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum EndpointTagError {
-    /// Tag label was not recognised.
-    #[error("unknown endpoint tag `{0}`")]
-    UnknownTag(String),
 }
 /// Relay roles advertised in the SoraNet directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,7 +181,7 @@ pub struct RelayDescriptor {
     pub reputation_weight: u32,
     /// Roles advertised by the relay.
     pub roles: RelayRoles,
-    /// Transport endpoints suitable for establishing circuits.
+    /// Private-read endpoints. Endpoints of other services are ignored.
     pub endpoints: Vec<Endpoint>,
     /// Relay certificate bundle (SRCv2) if supplied by the directory.
     pub certificate: Option<RelayCertificateBundleV2>,
@@ -366,15 +286,6 @@ impl RelayDescriptor {
             .iter()
             .min_by(|left, right| left.ordering_key().cmp(&right.ordering_key()))
     }
-    /// Returns the endpoint matching the provided tag, falling back to primary if unavailable.
-    pub fn preferred_endpoint(&self, preferred_tag: Option<EndpointTag>) -> Option<&Endpoint> {
-        let Some(tag) = preferred_tag else {
-            return self.primary_endpoint();
-        };
-        self.endpoints
-            .iter()
-            .min_by_key(|&endpoint| (!endpoint.has_tag(tag), endpoint.ordering_key()))
-    }
     /// Returns true when the descriptor advertises PQ-capable handshakes.
     ///
     /// This method does not validate certificate lifetimes; use
@@ -392,12 +303,6 @@ impl RelayDescriptor {
         self.certificate.as_ref().is_some_and(|bundle| {
             is_certificate_valid_at(bundle, now_unix) && bundle.certificate.supports_pq_handshake()
         })
-    }
-    /// Iterate over endpoints that advertise the provided tag.
-    pub fn endpoints_with_tag(&self, tag: EndpointTag) -> impl Iterator<Item = &Endpoint> {
-        self.endpoints
-            .iter()
-            .filter(move |endpoint| endpoint.has_tag(tag))
     }
     /// Returns the relay certificate bundle, if supplied.
     #[must_use]
@@ -426,7 +331,9 @@ impl RelayDescriptor {
 #[derive(Debug, Clone)]
 pub struct RelayDirectory {
     entries: Vec<RelayDescriptor>,
+    issuers: HashSet<[u8; 32]>,
     authenticated_snapshot: bool,
+    governed: Option<governance::Publication>,
     directory_hash: Option<[u8; 32]>,
     published_at_unix: Option<i64>,
     valid_after_unix: Option<i64>,
@@ -435,6 +342,9 @@ pub struct RelayDirectory {
 /// Errors raised when a relay directory is used outside its advertised validity window.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum RelayDirectoryValidityError {
+    /// OS entropy was unavailable for client-private path selection.
+    #[error("relay selection entropy unavailable")]
+    EntropyUnavailable,
     /// The directory was decoded for diagnostics without an independent trust anchor.
     #[error("relay directory was not authenticated against an independently trusted digest")]
     Unauthenticated,
@@ -588,16 +498,6 @@ pub enum GuardDirectoryError {
         /// Validation failure reason.
         reason: &'static str,
     },
-    /// Certificate endpoint tags contained an unknown label.
-    #[error("relay {relay} referenced unknown endpoint tag `{label}` ({reason})")]
-    InvalidEndpointTag {
-        /// Relay identifier (hex encoded).
-        relay: String,
-        /// Tag label that failed validation.
-        label: String,
-        /// Validation failure description.
-        reason: String,
-    },
 }
 struct VerifiedGuardDirectoryIssuer {
     issuer: GuardDirectoryIssuerV1,
@@ -641,7 +541,9 @@ impl RelayDirectory {
     pub(crate) fn new(entries: Vec<RelayDescriptor>) -> Self {
         Self {
             entries,
+            issuers: HashSet::new(),
             authenticated_snapshot: true,
+            governed: None,
             directory_hash: None,
             published_at_unix: None,
             valid_after_unix: None,
@@ -652,6 +554,10 @@ impl RelayDirectory {
     #[must_use]
     pub fn entries(&self) -> &[RelayDescriptor] {
         &self.entries
+    }
+    /// Whether the snapshot still lists this certificate issuer.
+    pub(crate) fn lists_issuer(&self, fingerprint: &[u8; 32]) -> bool {
+        self.issuers.contains(fingerprint)
     }
     /// Returns the directory hash advertised by the snapshot.
     #[must_use]
@@ -734,7 +640,11 @@ impl RelayDirectory {
             hints.iter().map(|hint| (hint.relay_id, hint)).collect();
         for descriptor in &mut self.entries {
             if let Some(hint) = by_id.remove(&descriptor.relay_id) {
+                let committed_asn = descriptor.path_metadata.asn;
                 descriptor.path_metadata.apply_hint(hint);
+                if self.governed.is_some() {
+                    descriptor.path_metadata.asn = committed_asn;
+                }
                 applied += 1;
             }
         }
@@ -849,33 +759,25 @@ impl RelayDirectory {
                     fingerprint: hex::encode(issuer_fingerprint),
                 }
             })?;
-            let verified = if let Some(at_unix) = at_unix {
-                bundle.verify_at(&issuer.ed25519_key, &issuer.issuer.mldsa65_public, at_unix)
-            } else {
-                bundle.verify_signatures(&issuer.ed25519_key, &issuer.issuer.mldsa65_public)
-            };
-            verified.map_err(|source| GuardDirectoryError::CertificateDecode { source })?;
-            let mut endpoints = Vec::with_capacity(bundle.certificate.endpoints.len());
-            for endpoint in &bundle.certificate.endpoints {
-                let mut tags = Vec::with_capacity(endpoint.tags.len());
-                for label in &endpoint.tags {
-                    match EndpointTag::from_label(label) {
-                        Ok(tag) => tags.push(tag),
-                        Err(err) => {
-                            return Err(GuardDirectoryError::InvalidEndpointTag {
-                                relay: hex::encode(bundle.certificate.relay_id),
-                                label: label.clone(),
-                                reason: err.to_string(),
-                            });
-                        }
-                    }
-                }
-                endpoints.push(Endpoint {
-                    url: endpoint.quic_multiaddr.clone(),
-                    priority: endpoint.priority,
-                    tags,
-                });
-            }
+            // Path selection and every use check the certificate's own window.
+            // One inactive relay must not withhold the rest of the directory.
+            bundle
+                .verify_signatures(&issuer.ed25519_key, &issuer.issuer.mldsa65_public)
+                .map_err(|source| GuardDirectoryError::CertificateDecode { source })?;
+            // The decoder has checked every endpoint. Tags name the service behind
+            // each one, so the VPN, streaming or future services are not ours to use.
+            let endpoints = bundle
+                .certificate
+                .endpoints
+                .iter()
+                .filter(|endpoint| {
+                    endpoint
+                        .tags
+                        .iter()
+                        .any(|tag| tag == PRIVATE_READ_ENDPOINT_TAG)
+                })
+                .map(|endpoint| Endpoint::new(&endpoint.quic_multiaddr, endpoint.priority))
+                .collect();
             entries.push(RelayDescriptor {
                 relay_id: bundle.certificate.relay_id,
                 guard_weight: bundle.certificate.guard_weight,
@@ -893,16 +795,14 @@ impl RelayDirectory {
         }
         Ok(Self {
             entries,
+            issuers: issuers.into_keys().collect(),
             authenticated_snapshot: at_unix.is_some(),
+            governed: None,
             directory_hash: Some(snapshot.directory_hash),
             published_at_unix: Some(snapshot.published_at_unix),
             valid_after_unix: Some(snapshot.valid_after_unix),
             valid_until_unix: Some(snapshot.valid_until_unix),
         })
-    }
-    #[cfg(test)]
-    fn push(&mut self, descriptor: RelayDescriptor) {
-        self.entries.push(descriptor);
     }
     /// Apply the relay bond policy to the directory, revoking exit roles that no longer satisfy it.
     ///
@@ -960,7 +860,7 @@ impl RelayDirectory {
     }
 }
 /// Guard assignment with the pinned timestamp and endpoint metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GuardRecord {
     /// Relay identifier selected as a guard.
     pub relay_id: [u8; 32],
@@ -1003,11 +903,10 @@ impl GuardCertificateMetadata {
             supports_pq_handshake: bundle.certificate.supports_pq_handshake(),
         }
     }
-    fn handshake_labels(&self) -> Vec<&'static str> {
-        self.handshake_suites
-            .iter()
-            .map(|suite| suite.label())
-            .collect()
+}
+impl fmt::Debug for GuardRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GuardRecord([redacted])")
     }
 }
 impl GuardRecord {
@@ -1111,7 +1010,7 @@ pub enum GuardCacheKeyError {
     AllZero,
 }
 /// Authentication tag persisted alongside guard caches.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct GuardCacheTag {
     nonce: [u8; CACHE_NONCE_LEN],
     mac: [u8; CACHE_TAG_LEN],
@@ -1183,9 +1082,16 @@ impl GuardCacheTag {
     }
 }
 /// Guard set persisted across client sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GuardSet {
     guards: Vec<GuardRecord>,
+}
+impl fmt::Debug for GuardSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardSet")
+            .field("count", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 impl GuardSet {
     /// Creates a new guard set with the supplied records.
@@ -1233,12 +1139,10 @@ impl GuardSet {
         for record in records.iter().cloned() {
             let guard = GuardRecord::try_from(record)?;
             if !relay_ids.insert(guard.relay_id) {
-                return Err(GuardSetPersistenceError::DuplicateRelay {
-                    relay_id_hex: hex::encode(guard.relay_id),
-                });
+                return Err(GuardSetPersistenceError::DuplicateRelay);
             }
         }
-        let payload = GuardSetPayloadV8 { guards: records };
+        let payload = GuardSetPayloadV9 { guards: records };
         let payload_bytes = to_bytes(&payload).map_err(GuardSetPersistenceError::Encode)?;
         if payload_bytes.len() > GUARD_CACHE_MAX_BYTES_V1 {
             return Err(GuardSetPersistenceError::Oversized {
@@ -1247,7 +1151,7 @@ impl GuardSet {
             });
         }
         let tag = GuardCacheTag::generate(key, &payload_bytes)?;
-        let envelope = GuardSetEnvelopeV8 {
+        let envelope = GuardSetEnvelopeV9 {
             version: GUARD_SET_VERSION,
             payload: payload_bytes,
             cache_tag_hex: tag.to_hex(),
@@ -1281,7 +1185,7 @@ impl GuardSet {
                 maximum: GUARD_CACHE_MAX_BYTES_V1,
             });
         }
-        let envelope: GuardSetEnvelopeV8 =
+        let envelope: GuardSetEnvelopeV9 =
             decode_from_bytes_with_limits(bytes, GUARD_CACHE_OUTER_DECODE_LIMITS_V1)
                 .map_err(GuardSetPersistenceError::Decode)?;
         if envelope.version != GUARD_SET_VERSION {
@@ -1303,7 +1207,7 @@ impl GuardSet {
         if !tag.verify(key, &envelope.payload) {
             return Err(GuardSetPersistenceError::InvalidCacheTag);
         }
-        let payload: GuardSetPayloadV8 =
+        let payload: GuardSetPayloadV9 =
             decode_from_bytes_with_limits(&envelope.payload, GUARD_CACHE_INNER_DECODE_LIMITS_V1)
                 .map_err(GuardSetPersistenceError::Decode)?;
         let canonical_payload = to_bytes(&payload).map_err(GuardSetPersistenceError::Encode)?;
@@ -1316,9 +1220,7 @@ impl GuardSet {
         for record in payload.guards {
             let guard = GuardRecord::try_from(record)?;
             if !relay_ids.insert(guard.relay_id) {
-                return Err(GuardSetPersistenceError::DuplicateRelay {
-                    relay_id_hex: hex::encode(guard.relay_id),
-                });
+                return Err(GuardSetPersistenceError::DuplicateRelay);
             }
             guards.push(guard);
         }
@@ -1350,24 +1252,7 @@ impl Default for GuardRetention {
         }
     }
 }
-fn guard_capability_score(
-    descriptor: &RelayDescriptor,
-    policy: AnonymityPolicy,
-    pq_capable: bool,
-) -> u128 {
-    GuardCapabilityComponents::from_descriptor(descriptor, policy, pq_capable).score()
-}
-fn guard_pq_rank(policy: AnonymityPolicy, pq_capable: bool) -> u8 {
-    if !pq_capable {
-        return 0;
-    }
-    match policy {
-        AnonymityPolicy::StrictPq => 3,
-        AnonymityPolicy::MajorityPq => 2,
-        AnonymityPolicy::GuardPq => 1,
-    }
-}
-/// Deterministic guard selector that honours existing pins and retention policy.
+/// Client-local weighted sampling without replacement. Preserve eligible pins.
 #[derive(Debug, Clone)]
 pub struct GuardSelector {
     desired_count: NonZeroUsize,
@@ -1415,7 +1300,7 @@ impl GuardSelector {
         let mut selected = Vec::new();
         let mut selected_ids = Vec::<[u8; 32]>::new();
         let retention_secs = self.retention.as_secs();
-        let max_count = self.desired_count.get();
+        let max_count = self.desired_count.get().min(GUARD_CACHE_MAX_GUARDS_V1);
         let pq_available = directory
             .entries()
             .iter()
@@ -1437,18 +1322,19 @@ impl GuardSelector {
                 if selected.len() >= max_count {
                     break;
                 }
-                if record.pinned_at_unix > now_unix {
-                    continue;
-                }
-                let age = now_unix.saturating_sub(record.pinned_at_unix);
-                if age > retention_secs {
+                // After the clock was set back a pin can lie in the future. It counts as
+                // new, because another guard would learn this client's address.
+                let pinned_at_unix = record.pinned_at_unix.min(now_unix);
+                if now_unix - pinned_at_unix > retention_secs {
                     continue;
                 }
                 let descriptor = match directory_map.get(&record.relay_id) {
                     Some(descriptor) => *descriptor,
                     None => continue,
                 };
-                if !descriptor.is_entry_guard() {
+                if !descriptor.is_entry_guard()
+                    || !directory.has_path_for(&descriptor.relay_id, now_unix)
+                {
                     continue;
                 }
                 if !descriptor_certificate_is_active(descriptor, now_unix) {
@@ -1458,7 +1344,9 @@ impl GuardSelector {
                     Some(endpoint) => endpoint,
                     None => continue,
                 };
-                if selected_ids.contains(&record.relay_id) {
+                if selected_ids.contains(&record.relay_id)
+                    || !directory.independent(&record.relay_id, &selected_ids)
+                {
                     continue;
                 }
                 let is_pq = descriptor.is_pq_capable_at(now_unix);
@@ -1473,7 +1361,7 @@ impl GuardSelector {
                 record_path_usage(&path_metadata, &mut used_asn, &mut used_regions);
                 selected.push(GuardRecord {
                     relay_id: record.relay_id,
-                    pinned_at_unix: record.pinned_at_unix,
+                    pinned_at_unix,
                     endpoint: endpoint.clone(),
                     guard_weight: descriptor.guard_weight,
                     bandwidth_bytes_per_sec: descriptor.bandwidth_bytes_per_sec,
@@ -1487,65 +1375,32 @@ impl GuardSelector {
             }
         }
         if selected.len() >= max_count {
-            emit_guard_selection_telemetry(&selected);
             return Ok(GuardSet::new(selected));
         }
-        let mut candidates: Vec<_> = directory
-            .entries()
-            .iter()
-            .filter(|descriptor| descriptor.is_entry_guard())
-            .filter(|descriptor| !descriptor.endpoints.is_empty())
-            .filter(|descriptor| descriptor_certificate_is_active(descriptor, now_unix))
-            .map(|descriptor| {
-                let pq_capable = descriptor.is_pq_capable_at(now_unix);
-                GuardCandidate {
-                    descriptor,
-                    score: guard_capability_score(descriptor, policy, pq_capable),
-                    pq_capable,
-                }
-            })
-            .collect();
-        candidates.sort_by(|left, right| {
-            let left_path = &left.descriptor.path_metadata;
-            let right_path = &right.descriptor.path_metadata;
-            right_path
-                .validator_lane
-                .cmp(&left_path.validator_lane)
-                .then_with(|| compare_rtt(left_path.avg_rtt_ms, right_path.avg_rtt_ms))
-                .then_with(|| right.score.cmp(&left.score))
-                .then_with(|| left.descriptor.relay_id.cmp(&right.descriptor.relay_id))
-        });
-        let mut diversity_end = candidates.len();
-        for (idx, candidate) in candidates.iter().enumerate() {
-            if selected.len() >= max_count {
-                break;
-            }
-            let descriptor = candidate.descriptor;
-            if selected_ids.contains(&descriptor.relay_id) {
-                continue;
-            }
-            let allow_classical = selected_classical < max_classical;
-            if !candidate.pq_capable && !allow_classical {
-                continue;
-            }
-            let path_metadata = reconcile_path_metadata(descriptor, None);
-            let asn_collision = path_metadata.asn.is_some_and(|asn| used_asn.contains(&asn));
-            let region_collision = path_metadata
-                .region
-                .as_ref()
-                .is_some_and(|region| used_regions.contains(region));
-            if (asn_collision || region_collision)
-                && has_diverse_future(
-                    &candidates,
-                    idx,
-                    &mut diversity_end,
-                    allow_classical,
-                    &used_asn,
-                    &used_regions,
+        let mut rng = selection_rng()?;
+        while selected.len() < max_count {
+            let candidates = directory.entries().iter().filter(|relay| {
+                relay.is_entry_guard()
+                    && !relay.endpoints.is_empty()
+                    && descriptor_certificate_is_active(relay, now_unix)
+                    && (relay.is_pq_capable() || selected_classical < max_classical)
+                    && !selected_ids.contains(&relay.relay_id)
+                    && directory.independent(&relay.relay_id, &selected_ids)
+                    && directory.has_path_for(&relay.relay_id, now_unix)
+            });
+            let Some(descriptor) = sample_relay(candidates, &mut rng, |relay| {
+                let path = &relay.path_metadata;
+                (
+                    relay.is_pq_capable(),
+                    avoids_asn(relay, &used_asn),
+                    path.region
+                        .as_ref()
+                        .is_some_and(|region| !used_regions.contains(region)),
                 )
-            {
-                continue;
-            }
+            }) else {
+                break;
+            };
+            let path_metadata = reconcile_path_metadata(descriptor, None);
             selected_ids.push(descriptor.relay_id);
             record_path_usage(&path_metadata, &mut used_asn, &mut used_regions);
             selected.push(GuardRecord {
@@ -1561,11 +1416,10 @@ impl GuardSelector {
                 certificate: descriptor.certificate().cloned(),
                 path_metadata,
             });
-            if !candidate.pq_capable {
+            if !descriptor.is_pq_capable() {
                 selected_classical += 1;
             }
         }
-        emit_guard_selection_telemetry(&selected);
         Ok(GuardSet::new(selected))
     }
 }
@@ -1576,72 +1430,42 @@ fn is_certificate_valid_at(bundle: &RelayCertificateBundleV2, now_unix: u64) -> 
         && bundle.certificate.valid_after <= now_i64
         && now_i64 < bundle.certificate.valid_until
 }
-fn emit_guard_selection_telemetry(guards: &[GuardRecord]) {
-    for guard in guards {
-        let relay_id_hex = hex::encode(guard.relay_id);
-        let path = &guard.path_metadata;
-        if let Some(metadata) = guard.certificate_metadata() {
-            let handshake_joined = metadata.handshake_labels().join(",");
-            info!(
-                target: "telemetry::sorafs.guard",
-                event = "guard_selected",
-                relay_id = relay_id_hex.as_str(),
-                certificate = true,
-                published_at = metadata.published_at,
-                valid_after = metadata.valid_after,
-                valid_until = metadata.valid_until,
-                supports_pq_handshake = metadata.supports_pq_handshake,
-                handshake_suites = handshake_joined.as_str(),
-                path_avg_rtt_ms = ?path.avg_rtt_ms,
-                path_region = ?path.region,
-                path_asn = ?path.asn,
-                path_validator_lane = path.validator_lane,
-            );
-        } else {
-            info!(
-                target: "telemetry::sorafs.guard",
-                event = "guard_selected",
-                relay_id = relay_id_hex.as_str(),
-                certificate = false,
-                path_avg_rtt_ms = ?path.avg_rtt_ms,
-                path_region = ?path.region,
-                path_asn = ?path.asn,
-                path_validator_lane = path.validator_lane,
-            );
+fn selection_rng() -> Result<StdRng, RelayDirectoryValidityError> {
+    StdRng::try_from_rng(&mut SysRng).map_err(|_| RelayDirectoryValidityError::EntropyUnavailable)
+}
+
+// Bound the influence of extreme weights. A directory with a single very large
+// operator must not turn all clients into deterministic subscribers to that relay.
+fn selection_weight(relay: &RelayDescriptor) -> u64 {
+    u64::from(relay.guard_weight.clamp(1, 1024))
+}
+
+// Weighted reservoir over the best eligible class, with a single linear pass.
+// Client randomness is isolated from consensus, directory construction and validation.
+fn sample_relay<'a, K: Ord>(
+    candidates: impl Iterator<Item = &'a RelayDescriptor>,
+    rng: &mut StdRng,
+    priority: impl Fn(&RelayDescriptor) -> K,
+) -> Option<&'a RelayDescriptor> {
+    let mut best = None;
+    let mut selected = None;
+    let mut total = 0u64;
+    for relay in candidates {
+        let rank = priority(relay);
+        if best.as_ref().is_some_and(|old| *old > rank) {
+            continue;
+        }
+        if best.as_ref() != Some(&rank) {
+            best = Some(rank);
+            total = 0;
+        }
+        let weight = selection_weight(relay);
+        total = total.checked_add(weight)?;
+        if rng.random_range(0..total) < weight {
+            selected = Some(relay);
         }
     }
-}
-fn emit_circuit_build_telemetry(guard: &GuardRecord) {
-    let relay_id_hex = hex::encode(guard.relay_id);
-    if let Some(metadata) = guard.certificate_metadata() {
-        let handshake_joined = metadata.handshake_labels().join(",");
-        info!(
-            target: "telemetry::sorafs.circuit",
-            event = "circuit_build",
-            relay_id = relay_id_hex.as_str(),
-            certificate = true,
-            published_at = metadata.published_at,
-            valid_after = metadata.valid_after,
-            valid_until = metadata.valid_until,
-            supports_pq_handshake = metadata.supports_pq_handshake,
-            handshake_suites = handshake_joined.as_str(),
-            path_avg_rtt_ms = ?guard.path_metadata.avg_rtt_ms,
-            path_region = ?guard.path_metadata.region,
-            path_asn = ?guard.path_metadata.asn,
-            path_validator_lane = guard.path_metadata.validator_lane,
-        );
-    } else {
-        info!(
-            target: "telemetry::sorafs.circuit",
-            event = "circuit_build",
-            relay_id = relay_id_hex.as_str(),
-            certificate = false,
-            path_avg_rtt_ms = ?guard.path_metadata.avg_rtt_ms,
-            path_region = ?guard.path_metadata.region,
-            path_asn = ?guard.path_metadata.asn,
-            path_validator_lane = guard.path_metadata.validator_lane,
-        );
-    }
+    selected
 }
 fn allowed_classical(policy: AnonymityPolicy, target: usize, pq_available: usize) -> usize {
     match policy {
@@ -1656,25 +1480,11 @@ fn allowed_classical(policy: AnonymityPolicy, target: usize, pq_available: usize
         AnonymityPolicy::StrictPq => 0,
     }
 }
-struct GuardCandidate<'a> {
-    descriptor: &'a RelayDescriptor,
-    score: u128,
-    pq_capable: bool,
-}
-fn compare_rtt(left: Option<u32>, right: Option<u32>) -> Ordering {
-    match (left, right) {
-        (Some(lhs), Some(rhs)) => lhs.cmp(&rhs),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
 fn avoids_asn(descriptor: &RelayDescriptor, avoid_asn: &HashSet<u32>) -> bool {
     descriptor
         .path_metadata
         .asn
-        .map(|asn| !avoid_asn.contains(&asn))
-        .unwrap_or(true)
+        .is_some_and(|asn| asn != 0 && !avoid_asn.contains(&asn))
 }
 fn record_path_usage(
     metadata: &PathMetadata,
@@ -1689,33 +1499,6 @@ fn record_path_usage(
     {
         used_regions.insert(region.clone());
     }
-}
-fn has_diverse_future(
-    candidates: &[GuardCandidate<'_>],
-    current_index: usize,
-    end: &mut usize,
-    allow_classical: bool,
-    used_asn: &HashSet<u32>,
-    used_regions: &HashSet<String>,
-) -> bool {
-    // Used ASNs and regions only grow, and the classical budget only shrinks.
-    // Once a tail candidate fails, no later query can use it. Keep the last
-    // success for rechecking and discard each failed candidate at most once.
-    while *end > current_index + 1 {
-        let candidate = &candidates[*end - 1];
-        let path = &candidate.descriptor.path_metadata;
-        if (candidate.pq_capable || allow_classical)
-            && (path.asn.is_some_and(|asn| !used_asn.contains(&asn))
-                || path
-                    .region
-                    .as_ref()
-                    .is_some_and(|region| !used_regions.contains(region)))
-        {
-            return true;
-        }
-        *end -= 1;
-    }
-    false
 }
 fn reconcile_path_metadata(
     descriptor: &RelayDescriptor,
@@ -1775,16 +1558,11 @@ pub enum GuardSetPersistenceError {
         maximum: usize,
     },
     /// Cache contained the same relay more than once.
-    #[error("guard cache contains duplicate relay {relay_id_hex}")]
-    DuplicateRelay {
-        /// Duplicate relay identifier.
-        relay_id_hex: String,
-    },
+    #[error("guard cache contains a duplicate relay")]
+    DuplicateRelay,
     /// One persisted guard field failed strict admission.
-    #[error("guard cache relay {relay_id_hex} has invalid {field}: {reason}")]
+    #[error("guard cache has invalid {field}: {reason}")]
     InvalidRecord {
-        /// Relay identifier for the malformed record.
-        relay_id_hex: String,
         /// Field that failed validation.
         field: &'static str,
         /// Stable validation reason.
@@ -1816,19 +1594,19 @@ pub enum GuardSetPersistenceError {
         message: String,
     },
 }
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
-#[norito_schema(name = "sorafs_orchestrator::soranet::GuardSetEnvelopeV8")]
-struct GuardSetEnvelopeV8 {
+#[derive(Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_orchestrator::soranet::GuardSetEnvelopeV9")]
+struct GuardSetEnvelopeV9 {
     version: u8,
     payload: Vec<u8>,
     cache_tag_hex: String,
 }
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
-#[norito_schema(name = "sorafs_orchestrator::soranet::GuardSetPayloadV8")]
-struct GuardSetPayloadV8 {
+#[derive(Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_orchestrator::soranet::GuardSetPayloadV9")]
+struct GuardSetPayloadV9 {
     guards: Vec<GuardRecordPersist>,
 }
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, NoritoSerialize, NoritoDeserialize)]
 struct GuardRecordPersist {
     relay_id: [u8; 32],
     pinned_at_unix: u64,
@@ -1850,12 +1628,10 @@ struct GuardRecordPersist {
     #[norito(default)]
     path_validator_lane: bool,
 }
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, NoritoSerialize, NoritoDeserialize)]
 struct GuardEndpointPersistV1 {
     url: String,
     priority: u8,
-    #[norito(default)]
-    tags: Vec<String>,
 }
 impl TryFrom<&GuardRecord> for GuardRecordPersist {
     type Error = GuardSetPersistenceError;
@@ -1867,10 +1643,9 @@ impl TryFrom<&GuardRecord> for GuardRecordPersist {
                 bundle
                     .try_to_cbor()
                     .map(|bytes| BASE64_STANDARD.encode(bytes))
-                    .map_err(|error| GuardSetPersistenceError::InvalidRecord {
-                        relay_id_hex: hex::encode(record.relay_id),
+                    .map_err(|_| GuardSetPersistenceError::InvalidRecord {
                         field: "certificate_base64",
-                        reason: error.to_string(),
+                        reason: "certificate cannot be encoded".into(),
                     })
             })
             .transpose()?;
@@ -1880,13 +1655,6 @@ impl TryFrom<&GuardRecord> for GuardRecordPersist {
             endpoint: GuardEndpointPersistV1 {
                 url: record.endpoint.url.clone(),
                 priority: record.endpoint.priority,
-                tags: record
-                    .endpoint
-                    .tags
-                    .iter()
-                    .map(EndpointTag::as_label)
-                    .map(str::to_owned)
-                    .collect(),
             },
             guard_weight: record.guard_weight,
             bandwidth_bytes_per_sec: record.bandwidth_bytes_per_sec,
@@ -1916,13 +1684,9 @@ impl TryFrom<GuardRecordPersist> for GuardRecord {
             path_asn,
             path_validator_lane,
         } = persist;
-        let relay_id_hex = hex::encode(relay_id);
-        let invalid =
-            |field: &'static str, reason: String| GuardSetPersistenceError::InvalidRecord {
-                relay_id_hex: relay_id_hex.clone(),
-                field,
-                reason,
-            };
+        let invalid = |field: &'static str, reason: String| {
+            GuardSetPersistenceError::InvalidRecord { field, reason }
+        };
         if relay_id.iter().all(|byte| *byte == 0) {
             return Err(invalid("relay_id", "must not be all zero".to_string()));
         }
@@ -1938,37 +1702,6 @@ impl TryFrom<GuardRecordPersist> for GuardRecord {
                 ),
             ));
         }
-        if endpoint.tags.len() > GUARD_CACHE_MAX_ENDPOINT_TAGS_V1 {
-            return Err(invalid(
-                "endpoint.tags",
-                format!("must contain at most {GUARD_CACHE_MAX_ENDPOINT_TAGS_V1} entries"),
-            ));
-        }
-        let mut tags = Vec::with_capacity(endpoint.tags.len());
-        for label in endpoint.tags {
-            if label.is_empty()
-                || label.len() > GUARD_CACHE_MAX_ENDPOINT_TAG_BYTES_V1
-                || label.trim() != label
-            {
-                return Err(invalid(
-                    "endpoint.tags",
-                    "labels must be non-empty, canonical, and within the first-release bound"
-                        .to_string(),
-                ));
-            }
-            let tag = EndpointTag::from_label(&label)
-                .map_err(|error| invalid("endpoint.tags", error.to_string()))?;
-            if tag.as_label() != label {
-                return Err(invalid(
-                    "endpoint.tags",
-                    format!("tag `{label}` is not canonically encoded"),
-                ));
-            }
-            if tags.contains(&tag) {
-                return Err(invalid("endpoint.tags", format!("duplicate tag `{label}`")));
-            }
-            tags.push(tag);
-        }
         let certificate = match certificate_base64 {
             Some(encoded) => {
                 let maximum_encoded_len = SRC_V2_MAX_BUNDLE_BYTES.div_ceil(3) * 4;
@@ -1982,7 +1715,7 @@ impl TryFrom<GuardRecordPersist> for GuardRecord {
                 }
                 let bytes = BASE64_STANDARD
                     .decode(encoded.as_bytes())
-                    .map_err(|error| invalid("certificate_base64", error.to_string()))?;
+                    .map_err(|_| invalid("certificate_base64", "invalid base64".into()))?;
                 if bytes.len() > SRC_V2_MAX_BUNDLE_BYTES
                     || BASE64_STANDARD.encode(&bytes) != encoded
                 {
@@ -1991,8 +1724,9 @@ impl TryFrom<GuardRecordPersist> for GuardRecord {
                         "must be a canonical bounded base64 bundle".to_string(),
                     ));
                 }
-                let bundle = RelayCertificateBundleV2::from_cbor(&bytes)
-                    .map_err(|error| invalid("certificate_base64", error.to_string()))?;
+                let bundle = RelayCertificateBundleV2::from_cbor(&bytes).map_err(|_| {
+                    invalid("certificate_base64", "invalid certificate bundle".into())
+                })?;
                 if bundle.certificate.relay_id != relay_id {
                     return Err(invalid(
                         "certificate_base64",
@@ -2045,7 +1779,6 @@ impl TryFrom<GuardRecordPersist> for GuardRecord {
             endpoint: Endpoint {
                 url: endpoint.url,
                 priority: endpoint.priority,
-                tags,
             },
             guard_weight,
             bandwidth_bytes_per_sec,
@@ -2085,7 +1818,7 @@ impl CircuitId {
     }
 }
 /// Relay descriptor retained within a circuit path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CircuitRelay {
     /// Relay identifier (descriptor hash).
     pub relay_id: [u8; 32],
@@ -2094,9 +1827,15 @@ pub struct CircuitRelay {
     /// Whether the relay advertises PQ-capable transport.
     pub pq_capable: bool,
 }
-#[derive(Debug, Clone)]
+impl fmt::Debug for CircuitRelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CircuitRelay([redacted])")
+    }
+}
+#[derive(Clone)]
 struct Circuit {
     id: CircuitId,
+    publication: Option<[u8; 32]>,
     guard: GuardRecord,
     entry_descriptor: RelayDescriptor,
     middle_descriptor: RelayDescriptor,
@@ -2105,15 +1844,15 @@ struct Circuit {
     middle: CircuitRelay,
     exit: CircuitRelay,
     policy: AnonymityPolicy,
-    built_at_unix: u64,
+    selected_at_unix: u64,
     expires_at_unix: u64,
     latency: LatencyWindow,
 }
 impl Circuit {
-    fn info(&self) -> CircuitInfo {
-        CircuitInfo {
+    fn info(&self) -> RoutePlan {
+        RoutePlan {
             id: self.id,
-            built_at_unix: self.built_at_unix,
+            selected_at_unix: self.selected_at_unix,
             expires_at_unix: self.expires_at_unix,
             entry_pinned_at_unix: self.guard.pinned_at_unix,
             entry: self.entry.clone(),
@@ -2122,13 +1861,13 @@ impl Circuit {
         }
     }
 }
-/// Snapshot of an active circuit exposed to callers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CircuitInfo {
+/// Selected path metadata. This cannot send traffic or attest to a handshake.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RoutePlan {
     /// Circuit identifier.
     pub id: CircuitId,
-    /// Unix timestamp when the circuit was established.
-    pub built_at_unix: u64,
+    /// Unix timestamp when this path was selected.
+    pub selected_at_unix: u64,
     /// Unix timestamp when the circuit should be renewed.
     pub expires_at_unix: u64,
     /// Unix timestamp when the entry guard was pinned.
@@ -2139,6 +1878,11 @@ pub struct CircuitInfo {
     pub middle: CircuitRelay,
     /// Exit relay metadata.
     pub exit: CircuitRelay,
+}
+impl fmt::Debug for RoutePlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RoutePlan([redacted])")
+    }
 }
 /// Reason why a circuit left the active set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2157,6 +1901,8 @@ pub enum CircuitRetirementReason {
     DirectoryInvalid,
     /// The caller changed the anonymity policy applied to the circuit.
     PolicyChanged,
+    /// The manager could not construct the complete requested set of routes.
+    RefreshFailed,
 }
 /// Reason why a circuit was renewed while the guard remained selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2178,11 +1924,12 @@ pub struct CircuitLatencySnapshot {
     /// Maximum latency observed in milliseconds.
     pub max_ms: u64,
 }
-/// Historical entry describing a retired circuit.
-#[derive(Debug, Clone, PartialEq)]
+/// Detailed retirement event for the caller. The manager discards the path
+/// after delivering the event.
+#[derive(Clone, PartialEq)]
 pub struct CircuitRotationRecord {
     /// Circuit metadata captured immediately before retirement.
-    pub info: CircuitInfo,
+    pub info: RoutePlan,
     /// Unix timestamp when the circuit was retired.
     pub retired_at_unix: u64,
     /// Retirement reason.
@@ -2190,6 +1937,29 @@ pub struct CircuitRotationRecord {
     /// Latency snapshot gathered while the circuit was active.
     pub latency: Option<CircuitLatencySnapshot>,
 }
+impl fmt::Debug for CircuitRotationRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CircuitRotationRecord")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+/// Retained diagnostics omit route IDs, pins, endpoints and timestamps.
+#[derive(Clone, PartialEq)]
+pub struct CircuitRotationSummary {
+    /// Why the route was retired.
+    pub reason: CircuitRetirementReason,
+    /// Aggregated latency measurements, when supplied by the caller.
+    pub latency: Option<CircuitLatencySnapshot>,
+}
+impl fmt::Debug for CircuitRotationSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CircuitRotationSummary")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+const MAX_ROTATION_SUMMARIES: usize = 64;
 /// Configuration applied to the circuit lifecycle manager.
 #[derive(Debug, Clone)]
 pub struct CircuitManagerConfig {
@@ -2250,7 +2020,7 @@ impl LatencyWindow {
     }
 }
 /// Errors raised by [`CircuitManager::refresh`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Error, PartialEq, Eq)]
 pub enum CircuitManagerError {
     /// The relay directory is outside its advertised validity window.
     #[error(transparent)]
@@ -2258,14 +2028,17 @@ pub enum CircuitManagerError {
     /// Guard set was empty when attempting to refresh circuits.
     #[error("guard set is empty")]
     EmptyGuardSet,
+    /// In-memory guard sets must satisfy the same count and uniqueness bounds as caches.
+    #[error("guard set contains repeated identities or exceeds the guard limit")]
+    InvalidGuardSet,
     /// Guard entry did not contain a usable endpoint.
-    #[error("guard {guard_id:?} missing endpoint")]
+    #[error("selected guard missing endpoint")]
     MissingGuardEndpoint { guard_id: [u8; 32] },
     /// The selected guard is absent from, or inconsistent with, the current directory.
-    #[error("guard {guard_id:?} is not authorised by the current relay directory")]
+    #[error("selected guard is not authorised by the current relay directory")]
     GuardDirectoryMismatch { guard_id: [u8; 32] },
     /// The selected guard cannot satisfy the current anonymity policy.
-    #[error("guard {guard_id:?} cannot satisfy anonymity policy {policy:?}")]
+    #[error("selected guard cannot satisfy PQ policy {policy:?}")]
     AnonymityPolicyUnsatisfied {
         /// Guard identifier.
         guard_id: [u8; 32],
@@ -2273,30 +2046,42 @@ pub enum CircuitManagerError {
         policy: AnonymityPolicy,
     },
     /// No viable middle relay was found for the provided guard.
-    #[error("no viable middle relay found for guard {guard_id:?}")]
+    #[error("no viable middle relay found for selected guard")]
     NoMiddleRelay { guard_id: [u8; 32] },
     /// No viable exit relay was found for the provided guard.
-    #[error("no viable exit relay found for guard {guard_id:?}")]
+    #[error("no viable exit relay found for selected guard")]
     NoExitRelay { guard_id: [u8; 32] },
     /// No unused circuit identifier remains.
     #[error("circuit identifier space exhausted")]
     CircuitIdExhausted,
 }
+impl fmt::Debug for CircuitManagerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
 /// Event emitted while refreshing circuits.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CircuitEvent {
-    /// New circuit became active.
-    Built { info: CircuitInfo },
+    /// A candidate path was selected. No connection has been made.
+    Planned { info: RoutePlan },
     /// Circuit was retired.
     Retired { record: CircuitRotationRecord },
 }
 /// Lifecycle manager that keeps SoraNet circuits aligned with the guard set.
-#[derive(Debug)]
 pub struct CircuitManager {
     config: CircuitManagerConfig,
     circuits: Vec<Circuit>,
-    rotation_history: Vec<CircuitRotationRecord>,
+    rotation_history: Vec<CircuitRotationSummary>,
     next_circuit_id: u64,
+}
+impl fmt::Debug for CircuitManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CircuitManager")
+            .field("planned", &self.circuits.len())
+            .field("retained", &self.rotation_history.len())
+            .finish_non_exhaustive()
+    }
 }
 impl CircuitManager {
     /// Creates a new circuit manager.
@@ -2314,16 +2099,14 @@ impl CircuitManager {
     pub const fn config(&self) -> &CircuitManagerConfig {
         &self.config
     }
-    /// Returns the active circuits.
+    /// Returns the current candidate paths.
     #[must_use]
-    pub fn active_circuits(&self) -> Vec<CircuitInfo> {
-        let mut infos: Vec<_> = self.circuits.iter().map(Circuit::info).collect();
-        infos.sort_by_key(|left| left.entry.relay_id);
-        infos
+    pub fn planned_routes(&self) -> Vec<RoutePlan> {
+        self.circuits.iter().map(Circuit::info).collect()
     }
-    /// Returns the recorded rotation history.
+    /// Returns at most the last 64 path-free retirement summaries, oldest first.
     #[must_use]
-    pub fn rotation_history(&self) -> &[CircuitRotationRecord] {
+    pub fn rotation_history(&self) -> &[CircuitRotationSummary] {
         &self.rotation_history
     }
     /// Records a latency sample for the specified circuit.
@@ -2336,10 +2119,10 @@ impl CircuitManager {
         }
         false
     }
-    /// Refreshes the active circuit set so it matches the guard set.
+    /// Refreshes the set of candidate paths so it matches the guard set.
     ///
     /// Expired circuits are rotated out, new guards trigger fresh circuits, and telemetry snapshots
-    /// are captured for retired paths. Returns lifecycle events describing the performed actions.
+    /// are captured for retired paths. A failed refresh leaves no usable plans.
     pub fn refresh(
         &mut self,
         directory: &RelayDirectory,
@@ -2347,28 +2130,43 @@ impl CircuitManager {
         now_unix: u64,
         policy: AnonymityPolicy,
     ) -> Result<Vec<CircuitEvent>, CircuitManagerError> {
-        let directory_valid_until = match directory.active_valid_until_at(now_unix) {
-            Ok(valid_until) => valid_until,
-            Err(error) => {
-                let drained: Vec<_> = std::mem::take(&mut self.circuits);
-                for circuit in drained {
-                    self.record_retirement(
-                        circuit,
-                        now_unix,
-                        CircuitRetirementReason::DirectoryInvalid,
-                    );
+        let result = self.try_refresh(directory, guard_set, now_unix, policy);
+        if let Err(error) = &result {
+            let reason = match error {
+                CircuitManagerError::DirectoryValidity(_) => {
+                    CircuitRetirementReason::DirectoryInvalid
                 }
-                return Err(error.into());
+                CircuitManagerError::EmptyGuardSet => CircuitRetirementReason::EntryRemoved,
+                _ => CircuitRetirementReason::RefreshFailed,
+            };
+            for circuit in std::mem::take(&mut self.circuits) {
+                self.record_retirement(circuit, now_unix, reason);
             }
-        };
+        }
+        result
+    }
+    fn try_refresh(
+        &mut self,
+        directory: &RelayDirectory,
+        guard_set: &GuardSet,
+        now_unix: u64,
+        policy: AnonymityPolicy,
+    ) -> Result<Vec<CircuitEvent>, CircuitManagerError> {
+        let directory_valid_until = directory.active_valid_until_at(now_unix)?;
         if guard_set.is_empty() {
             return Err(CircuitManagerError::EmptyGuardSet);
+        }
+        if guard_set.len() > GUARD_CACHE_MAX_GUARDS_V1 {
+            return Err(CircuitManagerError::InvalidGuardSet);
         }
         let mut events = Vec::new();
         let guard_map: HashMap<[u8; 32], &GuardRecord> = guard_set
             .iter()
             .map(|record| (record.relay_id, record))
             .collect();
+        if guard_map.len() != guard_set.len() {
+            return Err(CircuitManagerError::InvalidGuardSet);
+        }
         let drained: Vec<_> = std::mem::take(&mut self.circuits);
         let mut retained = Vec::with_capacity(drained.len());
         for mut circuit in drained {
@@ -2439,6 +2237,8 @@ impl CircuitManager {
             retained.push(circuit);
         }
         self.circuits = retained;
+        // Only publish new paths once every requested guard has a valid route.
+        let mut planned = Vec::new();
         for guard in guard_set.iter() {
             if self
                 .circuits
@@ -2447,15 +2247,16 @@ impl CircuitManager {
             {
                 continue;
             }
-            let circuit = self.build_circuit(directory, guard, now_unix, policy)?;
-            let info = circuit.info();
-            events.push(CircuitEvent::Built { info: info.clone() });
-            self.circuits.push(circuit);
+            let circuit = self.plan_route(directory, guard, now_unix, policy)?;
+            events.push(CircuitEvent::Planned {
+                info: circuit.info(),
+            });
+            planned.push(circuit);
         }
-        self.circuits.sort_by_key(|left| left.entry.relay_id);
+        self.circuits.extend(planned);
         Ok(events)
     }
-    /// Tears down every active circuit, returning the recorded rotation results.
+    /// Retires every planned route, returning the recorded rotation results.
     pub fn teardown_all(&mut self, now_unix: u64) -> Vec<CircuitRotationRecord> {
         let drained: Vec<_> = std::mem::take(&mut self.circuits);
         let mut records = Vec::with_capacity(drained.len());
@@ -2466,7 +2267,7 @@ impl CircuitManager {
         }
         records
     }
-    fn build_circuit(
+    fn plan_route(
         &mut self,
         directory: &RelayDirectory,
         guard: &GuardRecord,
@@ -2509,11 +2310,16 @@ impl CircuitManager {
         }
         let middle_descriptor = select_relay(
             directory,
-            |descriptor| descriptor.roles.middle && descriptor.relay_id != guard.relay_id,
+            |descriptor| {
+                descriptor.roles.middle
+                    && descriptor.relay_id != guard.relay_id
+                    && directory.independent(&descriptor.relay_id, &[guard.relay_id])
+                    && directory.has_exit_for(&guard.relay_id, &descriptor.relay_id, now_unix)
+            },
             now_unix,
             policy,
             &avoid_asn,
-        )
+        )?
         .ok_or(CircuitManagerError::NoMiddleRelay {
             guard_id: guard.relay_id,
         })?;
@@ -2526,11 +2332,15 @@ impl CircuitManager {
                 descriptor.roles.exit()
                     && descriptor.relay_id != guard.relay_id
                     && descriptor.relay_id != middle_descriptor.relay_id
+                    && directory.independent(
+                        &descriptor.relay_id,
+                        &[guard.relay_id, middle_descriptor.relay_id],
+                    )
             },
             now_unix,
             policy,
             &avoid_asn,
-        )
+        )?
         .ok_or(CircuitManagerError::NoExitRelay {
             guard_id: guard.relay_id,
         })?;
@@ -2539,9 +2349,8 @@ impl CircuitManager {
             endpoint,
             pq_capable: guard.is_pq_capable(),
         };
-        let middle = descriptor_to_circuit_relay(middle_descriptor, None, now_unix);
-        let exit =
-            descriptor_to_circuit_relay(exit_descriptor, Some(EndpointTag::NoritoStream), now_unix);
+        let middle = descriptor_to_circuit_relay(middle_descriptor, now_unix);
+        let exit = descriptor_to_circuit_relay(exit_descriptor, now_unix);
         let next_circuit_id = self
             .next_circuit_id
             .checked_add(1)
@@ -2550,11 +2359,17 @@ impl CircuitManager {
         self.next_circuit_id = next_circuit_id;
         let ttl_secs = self.config.circuit_ttl.as_secs();
         let mut expires_at_unix = now_unix.saturating_add(ttl_secs);
+        for hop in [entry_descriptor, middle_descriptor, exit_descriptor] {
+            if let Some((_, end)) = hop.certificate_validity() {
+                expires_at_unix = expires_at_unix.min(end as u64);
+            }
+        }
         if let Some(valid_until) = directory_valid_until {
             expires_at_unix = expires_at_unix.min(valid_until);
         }
         let circuit = Circuit {
             id,
+            publication: directory.governed.as_ref().map(|p| p.digest),
             guard: guard.clone(),
             entry_descriptor: entry_descriptor.clone(),
             middle_descriptor: middle_descriptor.clone(),
@@ -2563,11 +2378,10 @@ impl CircuitManager {
             middle,
             exit,
             policy,
-            built_at_unix: now_unix,
+            selected_at_unix: now_unix,
             expires_at_unix,
             latency: LatencyWindow::default(),
         };
-        emit_circuit_build_telemetry(&circuit.guard);
         Ok(circuit)
     }
     fn record_retirement(
@@ -2584,7 +2398,13 @@ impl CircuitManager {
             reason,
             latency,
         };
-        self.rotation_history.push(record.clone());
+        if self.rotation_history.len() == MAX_ROTATION_SUMMARIES {
+            self.rotation_history.remove(0);
+        }
+        self.rotation_history.push(CircuitRotationSummary {
+            reason,
+            latency: record.latency.clone(),
+        });
         record
     }
 }
@@ -2609,6 +2429,9 @@ fn circuit_is_authorised_by_directory(
     directory: &RelayDirectory,
     now_unix: u64,
 ) -> bool {
+    if circuit.publication != directory.governed.as_ref().map(|p| p.digest) {
+        return false;
+    }
     let descriptor = |relay_id| {
         directory
             .entries()
@@ -2624,7 +2447,9 @@ fn circuit_is_authorised_by_directory(
     let Some(exit) = descriptor(circuit.exit.relay_id) else {
         return false;
     };
-    if entry != &circuit.entry_descriptor
+    if !directory.independent(&middle.relay_id, &[entry.relay_id])
+        || !directory.independent(&exit.relay_id, &[entry.relay_id, middle.relay_id])
+        || entry != &circuit.entry_descriptor
         || middle != &circuit.middle_descriptor
         || exit != &circuit.exit_descriptor
         || !entry.is_entry_guard()
@@ -2639,10 +2464,10 @@ fn circuit_is_authorised_by_directory(
     let Some(entry_endpoint) = entry.primary_endpoint() else {
         return false;
     };
-    let Some(middle_endpoint) = middle.preferred_endpoint(None) else {
+    let Some(middle_endpoint) = middle.primary_endpoint() else {
         return false;
     };
-    let Some(exit_endpoint) = exit.preferred_endpoint(Some(EndpointTag::NoritoStream)) else {
+    let Some(exit_endpoint) = exit.primary_endpoint() else {
         return false;
     };
     if entry_endpoint != &circuit.entry.endpoint
@@ -2657,15 +2482,11 @@ fn circuit_is_authorised_by_directory(
     !matches!(circuit.policy, AnonymityPolicy::StrictPq)
         || (circuit.entry.pq_capable && circuit.middle.pq_capable && circuit.exit.pq_capable)
 }
-fn descriptor_to_circuit_relay(
-    descriptor: &RelayDescriptor,
-    preferred_tag: Option<EndpointTag>,
-    now_unix: u64,
-) -> CircuitRelay {
+fn descriptor_to_circuit_relay(descriptor: &RelayDescriptor, now_unix: u64) -> CircuitRelay {
     CircuitRelay {
         relay_id: descriptor.relay_id,
         endpoint: descriptor
-            .preferred_endpoint(preferred_tag)
+            .primary_endpoint()
             .cloned()
             .expect("descriptor should expose primary endpoint"),
         pq_capable: descriptor.is_pq_capable_at(now_unix),
@@ -2677,36 +2498,22 @@ fn select_relay<'a>(
     now_unix: u64,
     policy: AnonymityPolicy,
     avoid_asn: &HashSet<u32>,
-) -> Option<&'a RelayDescriptor> {
-    directory.active_valid_until_at(now_unix).ok()?;
-    directory
+) -> Result<Option<&'a RelayDescriptor>, RelayDirectoryValidityError> {
+    directory.active_valid_until_at(now_unix)?;
+    let candidates = directory
         .entries()
         .iter()
-        .filter(|descriptor| predicate(descriptor))
-        .filter(|descriptor| !descriptor.endpoints.is_empty())
-        .filter(|descriptor| descriptor_certificate_is_active(descriptor, now_unix))
-        .filter_map(|descriptor| {
-            let pq_capable = descriptor.is_pq_capable();
-            if matches!(policy, AnonymityPolicy::StrictPq) && !pq_capable {
-                return None;
-            }
-            let path = &descriptor.path_metadata;
-            let rank = (
-                !path.validator_lane,
-                !avoids_asn(descriptor, avoid_asn),
-                // An unknown RTT ranks after every advertised u32 value.
-                path.avg_rtt_ms.map_or(u64::MAX, u64::from),
-                !pq_capable,
-                Reverse(descriptor.guard_weight),
-                &descriptor.relay_id,
-            );
-            Some((rank, descriptor))
-        })
-        .min_by(|(left, _), (right, _)| left.cmp(right))
-        .map(|(_, descriptor)| descriptor)
+        .filter(|relay| predicate(relay))
+        .filter(|relay| !relay.endpoints.is_empty())
+        .filter(|relay| descriptor_certificate_is_active(relay, now_unix))
+        .filter(|relay| policy != AnonymityPolicy::StrictPq || relay.is_pq_capable());
+    Ok(sample_relay(candidates, &mut selection_rng()?, |relay| {
+        (relay.is_pq_capable(), avoids_asn(relay, avoid_asn))
+    }))
 }
 #[cfg(test)]
 mod tests {
+    mod private_fetch;
     mod selection_benchmark;
 
     use super::*;
@@ -2795,7 +2602,7 @@ mod tests {
                 tls_server_name: "relay.v2.example".to_string(),
                 tls_spki_sha256: [0xA5; 32],
                 priority: 0,
-                tags: vec![EndpointTag::NoritoStream.as_label().to_string()],
+                tags: vec![PRIVATE_READ_ENDPOINT_TAG.to_owned()],
             }],
             capability_flags: RelayCapabilityFlagsV1::new(
                 CapabilityToggle::Enabled,
@@ -3059,8 +2866,6 @@ mod tests {
             minimum_exit_bond: Quantity::from_str(minimum).expect("quantity"),
             bond_asset_id: asset.clone(),
             uptime_floor_per_mille: 900,
-            slash_penalty_basis_points: 250,
-            activation_grace_epochs: 0,
         }
     }
     fn bond_entry(
@@ -3114,6 +2919,38 @@ mod tests {
         }
     }
     #[test]
+    fn guard_cache_diagnostics_hide_pins_and_rejected_values() {
+        let guard = guard_record(0xab, 1777, "soranet://private-pin");
+        let key = GuardCacheKey::from_bytes([0x33; 32]).unwrap();
+        let set = GuardSet::new(vec![guard.clone(), guard.clone()]);
+        assert_eq!(format!("{guard:?}"), "GuardRecord([redacted])");
+        assert_eq!(format!("{set:?}"), "GuardSet { count: 2, .. }");
+        let duplicate = set.encode_authenticated(&key).unwrap_err();
+        assert!(matches!(
+            duplicate,
+            GuardSetPersistenceError::DuplicateRelay
+        ));
+        let mut record = GuardRecordPersist::try_from(&guard).unwrap();
+        record.endpoint.url = " private-cache-label".into();
+        let invalid = GuardRecord::try_from(record).unwrap_err();
+        assert!(matches!(
+            invalid,
+            GuardSetPersistenceError::InvalidRecord {
+                field: "endpoint.url",
+                ..
+            }
+        ));
+        let unavailable = CircuitManagerError::NoMiddleRelay {
+            guard_id: guard.relay_id,
+        };
+        let diagnostics = format!(
+            "{duplicate:?} {duplicate} {invalid:?} {invalid} {unavailable:?} {unavailable}"
+        );
+        for sensitive in ["private-cache-label", "private-pin", "abababab", "171, 171"] {
+            assert!(!diagnostics.contains(sensitive));
+        }
+    }
+    #[test]
     fn guard_cache_key_roundtrip() {
         let expected = [
             0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB,
@@ -3145,24 +2982,24 @@ mod tests {
         assert_eq!(decoded.guards()[0].bandwidth_bytes_per_sec, 4 * 1024 * 1024);
         assert_eq!(decoded.guards()[0].reputation_weight, 77);
         assert_eq!(
-            <GuardSetEnvelopeV8 as norito::NoritoSchema>::nominal_name(),
-            "sorafs_orchestrator::soranet::GuardSetEnvelopeV8"
+            <GuardSetEnvelopeV9 as norito::NoritoSchema>::nominal_name(),
+            "sorafs_orchestrator::soranet::GuardSetEnvelopeV9"
         );
         assert_eq!(
-            <GuardSetPayloadV8 as norito::NoritoSchema>::nominal_name(),
-            "sorafs_orchestrator::soranet::GuardSetPayloadV8"
+            <GuardSetPayloadV9 as norito::NoritoSchema>::nominal_name(),
+            "sorafs_orchestrator::soranet::GuardSetPayloadV9"
         );
-        let mut envelope: GuardSetEnvelopeV8 =
+        let mut envelope: GuardSetEnvelopeV9 =
             norito::decode_from_bytes(&encoded).expect("outer owner");
         assert_eq!(
             encoded[6..22],
-            norito::schema::identity::frame_hash::<GuardSetEnvelopeV8>()
+            norito::schema::identity::frame_hash::<GuardSetEnvelopeV9>()
         );
         assert_eq!(
             envelope.payload[6..22],
-            norito::schema::identity::frame_hash::<GuardSetPayloadV8>()
+            norito::schema::identity::frame_hash::<GuardSetPayloadV9>()
         );
-        let payload: GuardSetPayloadV8 =
+        let payload: GuardSetPayloadV9 =
             norito::decode_from_bytes(&envelope.payload).expect("inner owner");
         assert_eq!(
             to_bytes(&payload).expect("inner roundtrip"),
@@ -3170,7 +3007,7 @@ mod tests {
         );
         let mut wrong_outer = encoded.clone();
         wrong_outer[6..22]
-            .copy_from_slice(&norito::schema::identity::frame_hash::<GuardSetPayloadV8>());
+            .copy_from_slice(&norito::schema::identity::frame_hash::<GuardSetPayloadV9>());
         assert!(matches!(
             GuardSet::decode_authenticated(&wrong_outer, &key),
             Err(GuardSetPersistenceError::Decode(
@@ -3180,7 +3017,7 @@ mod tests {
         assert!(GuardSet::decode_authenticated(&encoded[..encoded.len() - 1], &key).is_err());
         // A valid MAC must not authorize an inner frame belonging to the outer owner.
         envelope.payload[6..22]
-            .copy_from_slice(&norito::schema::identity::frame_hash::<GuardSetEnvelopeV8>());
+            .copy_from_slice(&norito::schema::identity::frame_hash::<GuardSetEnvelopeV9>());
         envelope.cache_tag_hex = GuardCacheTag::generate(&key, &envelope.payload)
             .expect("authenticate wrong inner owner")
             .to_hex();
@@ -3211,7 +3048,7 @@ mod tests {
             Err(GuardSetPersistenceError::TooManyGuards { .. })
         ));
 
-        let too_many_payload = to_bytes(&GuardSetPayloadV8 {
+        let too_many_payload = to_bytes(&GuardSetPayloadV9 {
             guards: (0..=GUARD_CACHE_MAX_GUARDS_V1)
                 .map(|index| {
                     GuardRecordPersist::try_from(&guard_record(
@@ -3226,7 +3063,7 @@ mod tests {
         .expect("encode oversized guard vector without decode limits");
         let too_many_tag =
             GuardCacheTag::generate(&key, &too_many_payload).expect("authenticate guard vector");
-        let too_many_envelope = to_bytes(&GuardSetEnvelopeV8 {
+        let too_many_envelope = to_bytes(&GuardSetEnvelopeV9 {
             version: GUARD_SET_VERSION,
             payload: too_many_payload,
             cache_tag_hex: too_many_tag.to_hex(),
@@ -3241,12 +3078,12 @@ mod tests {
             GuardRecordPersist::try_from(&guard_record(0x44, 0, "soranet://malformed-guard"))
                 .expect("test guard record should persist");
         malformed.endpoint.url.clear();
-        let payload = to_bytes(&GuardSetPayloadV8 {
+        let payload = to_bytes(&GuardSetPayloadV9 {
             guards: vec![malformed],
         })
         .expect("encode malformed inner payload");
         let tag = GuardCacheTag::generate(&key, &payload).expect("authenticate malformed payload");
-        let envelope = to_bytes(&GuardSetEnvelopeV8 {
+        let envelope = to_bytes(&GuardSetEnvelopeV9 {
             version: GUARD_SET_VERSION,
             payload,
             cache_tag_hex: tag.to_hex(),
@@ -3333,7 +3170,7 @@ mod tests {
         ));
     }
     #[test]
-    fn guard_selector_prefers_validator_lane_with_path_hints() {
+    fn guard_selector_preserves_selected_path_hints() {
         let mut directory = RelayDirectory::new(vec![
             entry_descriptor(0x01, 100, vec![Endpoint::new("soranet://relay-1", 0)]),
             entry_descriptor(0x02, 120, vec![Endpoint::new("soranet://relay-2", 0)]),
@@ -3362,9 +3199,12 @@ mod tests {
             .select(&directory, None, 0, AnonymityPolicy::GuardPq)
             .expect("active directory");
         let guard = guards.guards().first().expect("selected guard");
-        assert_eq!(guard.relay_id, relay_id(0x01));
-        assert_eq!(guard.path_metadata.avg_rtt_ms, Some(20));
-        assert!(guard.path_metadata.validator_lane);
+        let hint = hints
+            .iter()
+            .find(|item| item.relay_id == guard.relay_id)
+            .unwrap();
+        assert_eq!(guard.path_metadata.avg_rtt_ms, hint.avg_rtt_ms);
+        assert_eq!(guard.path_metadata.validator_lane, hint.validator_lane);
     }
     #[test]
     fn guard_set_rejects_oversized_cache_before_decode() {
@@ -3522,6 +3362,41 @@ mod tests {
         ])
     }
     #[test]
+    fn route_history_is_bounded_and_diagnostics_hide_each_path() {
+        let directory = sample_directory();
+        let set = GuardSet::new(vec![guard_record(0x01, 0, "soranet://relay-1")]);
+        let mut manager = CircuitManager::new(CircuitManagerConfig::default());
+        for index in 0..=MAX_ROTATION_SUMMARIES as u64 {
+            let events = manager
+                .refresh(&directory, &set, index, AnonymityPolicy::GuardPq)
+                .unwrap();
+            let plan = &manager.planned_routes()[0];
+            assert_eq!(format!("{plan:?}"), "RoutePlan([redacted])");
+            assert_eq!(format!("{:?}", plan.entry), "CircuitRelay([redacted])");
+            assert!(manager.record_latency(plan.id, Duration::from_millis(index)));
+            let active = format!("{manager:?} {events:?}");
+            let retired = manager.teardown_all(index);
+            assert_eq!(&retired[0].info, plan);
+            let diagnostics = format!("{active} {retired:?} {:?}", manager.rotation_history());
+            for sensitive in [
+                "relay_id",
+                "soranet://",
+                "pinned_at",
+                "retired_at",
+                "average_ms",
+                "CircuitId",
+            ] {
+                assert!(!diagnostics.contains(sensitive));
+            }
+        }
+        let history = manager.rotation_history();
+        assert_eq!(history.len(), MAX_ROTATION_SUMMARIES);
+        for (offset, summary) in history.iter().enumerate() {
+            assert_eq!(summary.reason, CircuitRetirementReason::ManualTeardown);
+            assert_eq!(summary.latency.as_ref().unwrap().min_ms, offset as u64 + 1);
+        }
+    }
+    #[test]
     fn circuit_manager_builds_initial_circuits() {
         let directory = sample_directory();
         let guard_set = GuardSet::new(vec![guard_record(0x01, 0, "soranet://relay-1")]);
@@ -3530,8 +3405,8 @@ mod tests {
             .refresh(&directory, &guard_set, 0, AnonymityPolicy::GuardPq)
             .expect("refresh");
         assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], CircuitEvent::Built { .. }));
-        assert_eq!(manager.active_circuits().len(), 1);
+        assert!(matches!(events[0], CircuitEvent::Planned { .. }));
+        assert_eq!(manager.planned_routes().len(), 1);
     }
     #[test]
     fn guard_and_circuit_selection_reject_inactive_directories() {
@@ -3553,6 +3428,79 @@ mod tests {
         ));
     }
     #[test]
+    fn failed_refresh_discards_retained_and_partially_planned_paths() {
+        let directory = sample_directory();
+        let first = guard_record(1, 0, "soranet://relay-1");
+        let second = guard_record(2, 0, "soranet://relay-2");
+        let missing = guard_record(5, 0, "soranet://missing");
+        let oversized = (1..=GUARD_CACHE_MAX_GUARDS_V1 + 1)
+            .map(|n| guard_record(n as u8, 0, "soranet://extra"))
+            .collect();
+        for (bad, expected) in [
+            (
+                vec![first.clone(), first.clone()],
+                CircuitManagerError::InvalidGuardSet,
+            ),
+            (oversized, CircuitManagerError::InvalidGuardSet),
+            (
+                vec![first.clone(), second, missing.clone()],
+                CircuitManagerError::GuardDirectoryMismatch {
+                    guard_id: missing.relay_id,
+                },
+            ),
+        ] {
+            let mut manager = CircuitManager::new(CircuitManagerConfig::default());
+            manager
+                .refresh(
+                    &directory,
+                    &GuardSet::new(vec![first.clone()]),
+                    0,
+                    AnonymityPolicy::GuardPq,
+                )
+                .unwrap();
+            let id = manager.planned_routes()[0].id;
+            assert_eq!(
+                manager.refresh(&directory, &GuardSet::new(bad), 1, AnonymityPolicy::GuardPq),
+                Err(expected)
+            );
+            assert!(manager.planned_routes().is_empty());
+            assert!(!manager.record_latency(id, Duration::from_millis(5)));
+            assert_eq!(manager.rotation_history().len(), 1);
+            assert_eq!(
+                manager.rotation_history()[0].reason,
+                CircuitRetirementReason::RefreshFailed
+            );
+        }
+    }
+    #[test]
+    fn orchestrator_directory_expiry_retires_plans_before_returning_the_error() {
+        let mut directory = sample_directory();
+        directory.valid_after_unix = Some(0);
+        directory.valid_until_unix = Some(20);
+        let orchestrator = crate::Orchestrator::new(crate::OrchestratorConfig {
+            guard_set: Some(GuardSet::new(vec![guard_record(1, 0, "soranet://relay-1")])),
+            relay_directory: Some(directory),
+            circuit_manager: Some(CircuitManagerConfig::default()),
+            anonymity_policy: AnonymityPolicy::GuardPq,
+            ..Default::default()
+        });
+        let at = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let report = orchestrator.reconcile_circuits_at(at(10)).unwrap().unwrap();
+        let id = report.planned[0].id;
+        assert!(matches!(
+            orchestrator.reconcile_circuits_at(at(20)),
+            Err(crate::OrchestratorError::RelayDirectoryValidity(
+                RelayDirectoryValidityError::Expired { .. }
+            ))
+        ));
+        assert!(orchestrator.planned_routes().is_empty());
+        assert!(!orchestrator.record_circuit_latency(id, Duration::from_millis(1)));
+        assert_eq!(
+            orchestrator.circuit_rotation_history()[0].reason,
+            CircuitRetirementReason::DirectoryInvalid
+        );
+    }
+    #[test]
     fn circuit_expiry_is_capped_for_new_and_continuing_paths() {
         let guard_set = GuardSet::new(vec![guard_record(0x01, 10, "soranet://relay-1")]);
         let mut directory = sample_directory();
@@ -3560,28 +3508,28 @@ mod tests {
         manager
             .refresh(&directory, &guard_set, 10, AnonymityPolicy::GuardPq)
             .expect("build unbounded direct-directory circuit");
-        assert_eq!(manager.active_circuits()[0].expires_at_unix, 70);
+        assert_eq!(manager.planned_routes()[0].expires_at_unix, 70);
 
         directory.valid_after_unix = Some(0);
         directory.valid_until_unix = Some(20);
         manager
             .refresh(&directory, &guard_set, 11, AnonymityPolicy::GuardPq)
             .expect("retain circuit under a newly bounded directory");
-        assert_eq!(manager.active_circuits()[0].expires_at_unix, 20);
+        assert_eq!(manager.planned_routes()[0].expires_at_unix, 20);
 
         let mut fresh_manager =
             CircuitManager::new(CircuitManagerConfig::new(Duration::from_secs(60)));
         fresh_manager
             .refresh(&directory, &guard_set, 12, AnonymityPolicy::GuardPq)
             .expect("build bounded circuit");
-        assert_eq!(fresh_manager.active_circuits()[0].expires_at_unix, 20);
+        assert_eq!(fresh_manager.planned_routes()[0].expires_at_unix, 20);
         assert!(matches!(
             fresh_manager.refresh(&directory, &guard_set, 20, AnonymityPolicy::GuardPq),
             Err(CircuitManagerError::DirectoryValidity(
                 RelayDirectoryValidityError::Expired { .. }
             ))
         ));
-        assert!(fresh_manager.active_circuits().is_empty());
+        assert!(fresh_manager.planned_routes().is_empty());
         assert_eq!(
             fresh_manager.rotation_history()[0].reason,
             CircuitRetirementReason::DirectoryInvalid
@@ -3609,7 +3557,7 @@ mod tests {
             manager
                 .refresh(&directory, &guard_set, 0, AnonymityPolicy::GuardPq)
                 .expect("build initial circuit");
-            let middle_id = manager.active_circuits()[0].middle.relay_id;
+            let middle_id = manager.planned_routes()[0].middle.relay_id;
             match drift {
                 Drift::Removal => directory
                     .entries
@@ -3669,7 +3617,7 @@ mod tests {
             CircuitEvent::Retired { record }
                 if record.reason == CircuitRetirementReason::PolicyChanged
         )));
-        assert!(manager.active_circuits().iter().all(|circuit| {
+        assert!(manager.planned_routes().iter().all(|circuit| {
             circuit.entry.pq_capable && circuit.middle.pq_capable && circuit.exit.pq_capable
         }));
     }
@@ -3683,7 +3631,7 @@ mod tests {
             manager.refresh(&directory, &guard_set, 0, AnonymityPolicy::GuardPq),
             Err(CircuitManagerError::CircuitIdExhausted)
         );
-        assert!(manager.active_circuits().is_empty());
+        assert!(manager.planned_routes().is_empty());
     }
     #[test]
     fn circuit_manager_builds_validator_mesh_without_bypass() {
@@ -3711,11 +3659,11 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, CircuitEvent::Built { .. })),
-            "expected a circuit build event"
+                .any(|event| matches!(event, CircuitEvent::Planned { .. })),
+            "expected a route plan"
         );
-        let circuits = manager.active_circuits();
-        assert!(!circuits.is_empty(), "expected an active circuit");
+        let circuits = manager.planned_routes();
+        assert!(!circuits.is_empty(), "expected a selected route");
     }
     #[test]
     fn circuit_manager_rotates_when_guard_pinned_updates() {
@@ -3730,7 +3678,7 @@ mod tests {
                 AnonymityPolicy::GuardPq,
             )
             .expect("initial refresh");
-        for circuit in manager.active_circuits() {
+        for circuit in manager.planned_routes() {
             assert!(manager.record_latency(circuit.id, Duration::from_millis(50)));
         }
         let rotated_guard = guard_record(0x01, 200, "soranet://relay-1");
@@ -3752,7 +3700,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, CircuitEvent::Built { .. }))
+                .any(|event| matches!(event, CircuitEvent::Planned { .. }))
         );
     }
     #[test]
@@ -3861,7 +3809,7 @@ mod tests {
                 let avg = rotation_latencies.iter().sum::<f64>() / rotation_latencies.len() as f64;
                 averages.push(avg);
             }
-            for circuit in manager.active_circuits() {
+            for circuit in manager.planned_routes() {
                 assert!(
                     manager.record_latency(circuit.id, Duration::from_millis(latency_samples[idx]))
                 );
@@ -3888,74 +3836,21 @@ mod tests {
         );
     }
     #[test]
-    fn selector_prefers_highest_weight_entry_guards() {
-        let mut directory = RelayDirectory::new(Vec::new());
-        directory.push(entry_descriptor(
-            0x01,
-            100,
-            vec![Endpoint::new("soranet://relay-1", 1)],
-        ));
-        directory.push(entry_descriptor(
-            0x02,
-            300,
-            vec![Endpoint::new("soranet://relay-2", 0)],
-        ));
-        directory.push(entry_descriptor(
-            0x03,
-            200,
-            vec![Endpoint::new("soranet://relay-3", 0)],
-        ));
-        let selector = GuardSelector::new(NonZeroUsize::new(2).expect("non-zero"));
-        let guards = selector
-            .select(&directory, None, 5, AnonymityPolicy::GuardPq)
-            .expect("active directory");
-        assert_eq!(guards.len(), 2);
-        assert_eq!(guards.guards()[0].relay_id, relay_id(0x02));
-        assert_eq!(guards.guards()[1].relay_id, relay_id(0x03));
-        assert_eq!(guards.guards()[0].endpoint.url, "soranet://relay-2");
-        assert_eq!(guards.guards()[1].endpoint.url, "soranet://relay-3");
-        assert_eq!(guards.guards()[0].pinned_at_unix, 5);
-        assert_eq!(guards.guards()[1].pinned_at_unix, 5);
+    fn weighted_sampling_distributes_clients_and_caps_concentration() {
+        let mut entries = sample_directory().entries;
+        entries[0].guard_weight = 100;
+        entries[1].guard_weight = 300;
+        entries[2].guard_weight = u32::MAX;
+        assert_eq!(selection_weight(&entries[2]), 1024);
+        let mut rng = StdRng::seed_from_u64(2026);
+        let mut count = 0;
+        for _ in 0..4096 {
+            let winner = sample_relay(entries[..2].iter(), &mut rng, |_| ()).unwrap();
+            count += usize::from(winner.relay_id == entries[1].relay_id);
+        }
+        assert!((2900..3250).contains(&count), "weighted count {count}");
     }
-    #[test]
-    fn selector_prefers_higher_bandwidth_on_weight_tie() {
-        let mut high_bw =
-            pq_entry_descriptor(0x10, 150, vec![Endpoint::new("soranet://high-bw", 0)]);
-        high_bw.bandwidth_bytes_per_sec = 9 * 1024 * 1024;
-        high_bw.reputation_weight = 50;
-        let mut low_bw = pq_entry_descriptor(0x11, 150, vec![Endpoint::new("soranet://low-bw", 0)]);
-        low_bw.bandwidth_bytes_per_sec = 5 * 1024 * 1024;
-        low_bw.reputation_weight = 90;
-        let directory = RelayDirectory::new(vec![high_bw.clone(), low_bw.clone()]);
-        let selector = GuardSelector::new(NonZeroUsize::new(2).expect("non-zero"));
-        let guards = selector
-            .select(&directory, None, 5, AnonymityPolicy::GuardPq)
-            .expect("active directory");
-        assert_eq!(guards.len(), 2);
-        assert_eq!(guards.guards()[0].relay_id, high_bw.relay_id);
-        assert_eq!(guards.guards()[1].relay_id, low_bw.relay_id);
-        assert_eq!(guards.guards()[0].bandwidth_bytes_per_sec, 9 * 1024 * 1024);
-        assert_eq!(guards.guards()[1].bandwidth_bytes_per_sec, 5 * 1024 * 1024);
-    }
-    #[test]
-    fn selector_prefers_higher_reputation_after_bandwidth() {
-        let mut first = pq_entry_descriptor(0x20, 180, vec![Endpoint::new("soranet://first", 0)]);
-        first.bandwidth_bytes_per_sec = 7 * 1024 * 1024;
-        first.reputation_weight = 60;
-        let mut second = pq_entry_descriptor(0x21, 180, vec![Endpoint::new("soranet://second", 0)]);
-        second.bandwidth_bytes_per_sec = first.bandwidth_bytes_per_sec;
-        second.reputation_weight = 90;
-        let directory = RelayDirectory::new(vec![first.clone(), second.clone()]);
-        let selector = GuardSelector::new(NonZeroUsize::new(2).expect("non-zero"));
-        let guards = selector
-            .select(&directory, None, 42, AnonymityPolicy::GuardPq)
-            .expect("active directory");
-        assert_eq!(guards.len(), 2);
-        assert_eq!(guards.guards()[0].relay_id, second.relay_id);
-        assert_eq!(guards.guards()[1].relay_id, first.relay_id);
-        assert_eq!(guards.guards()[0].reputation_weight, 90);
-        assert_eq!(guards.guards()[1].reputation_weight, 60);
-    }
+
     #[test]
     fn selector_prefers_pq_guard_over_heavier_classical_in_compatible_policy() {
         let mut pq_guard =
@@ -3979,7 +3874,7 @@ mod tests {
         assert!(guards.guards()[0].is_pq_capable());
     }
     #[test]
-    fn selector_is_deterministic_for_equivalent_descriptors() {
+    fn selector_samples_without_replacement_for_equivalent_descriptors() {
         let directory = RelayDirectory::new(vec![
             entry_descriptor(0x30, 120, vec![Endpoint::new("soranet://relay-30", 0)]),
             entry_descriptor(0x10, 120, vec![Endpoint::new("soranet://relay-10", 0)]),
@@ -3989,7 +3884,8 @@ mod tests {
         let guards = selector
             .select(&directory, None, 7, AnonymityPolicy::GuardPq)
             .expect("active directory");
-        let ordered: Vec<[u8; 32]> = guards.iter().map(|record| record.relay_id).collect();
+        let mut ordered: Vec<[u8; 32]> = guards.iter().map(|record| record.relay_id).collect();
+        ordered.sort();
         assert_eq!(
             ordered,
             vec![relay_id(0x10), relay_id(0x20), relay_id(0x30)]
@@ -4023,6 +3919,37 @@ mod tests {
         assert_eq!(guards.guards()[0].endpoint.url, "soranet://guard-1");
         assert_eq!(guards.guards()[1].relay_id, relay_id(0x02));
         assert_eq!(guards.guards()[1].pinned_at_unix, 50);
+    }
+    #[test]
+    fn a_clock_that_was_set_back_keeps_the_guards() {
+        let relays: Vec<_> = (1..=20)
+            .map(|id| entry_descriptor(id, 10, vec![Endpoint::new(format!("soranet://{id}"), 0)]))
+            .collect();
+        let directory = RelayDirectory::new(relays);
+        let selector = GuardSelector::new(NonZeroUsize::new(2).unwrap())
+            .with_retention(GuardRetention::new(NonZeroU64::new(100).unwrap()));
+        let select = |existing: Option<&GuardSet>, now| {
+            selector
+                .select(&directory, existing, now, AnonymityPolicy::GuardPq)
+                .unwrap()
+        };
+        let pins = |guards: &GuardSet| -> Vec<_> {
+            guards
+                .iter()
+                .map(|guard| (guard.relay_id, guard.pinned_at_unix))
+                .collect()
+        };
+        let ahead = select(None, 5_000);
+        let corrected = select(Some(&ahead), 1_000);
+        let expected: Vec<_> = pins(&ahead).iter().map(|(id, _)| (*id, 1_000)).collect();
+        assert_eq!(pins(&corrected), expected);
+        // The retention counts from the correction.
+        assert_eq!(pins(&select(Some(&corrected), 1_100)), expected);
+        assert!(
+            select(Some(&corrected), 1_101)
+                .iter()
+                .all(|guard| guard.pinned_at_unix == 1_101)
+        );
     }
     #[test]
     fn selector_drops_expired_or_missing_guards() {
@@ -4059,8 +3986,13 @@ mod tests {
             .select(&directory, Some(&existing), 20, AnonymityPolicy::GuardPq)
             .expect("active directory");
         assert_eq!(guards.len(), 2);
-        assert_eq!(guards.guards()[0].relay_id, relay_id(0x10));
-        assert_eq!(guards.guards()[1].relay_id, relay_id(0x11));
+        assert_eq!(
+            guards
+                .iter()
+                .map(|guard| guard.relay_id)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([relay_id(0x10), relay_id(0x11)])
+        );
         assert_eq!(guards.guards()[0].pinned_at_unix, 20);
         assert_eq!(guards.guards()[1].pinned_at_unix, 20);
     }
@@ -4164,27 +4096,27 @@ mod tests {
         let bytes = guards.encode_authenticated(&key).expect("encode guard set");
         let decoded = GuardSet::decode_authenticated(&bytes, &key).expect("decode guard set");
         assert_eq!(decoded, guards);
-        let envelope: GuardSetEnvelopeV8 =
+        let envelope: GuardSetEnvelopeV9 =
             decode_from_bytes_with_limits(&bytes, GUARD_CACHE_OUTER_DECODE_LIMITS_V1)
                 .expect("bounded outer frame");
         let outer_header = norito::core::Header::read(bytes.as_slice()).unwrap();
         let inner_header = norito::core::Header::read(envelope.payload.as_slice()).unwrap();
         assert_eq!(
             outer_header.schema,
-            norito::core::schema_hash_for_name("sorafs_orchestrator::soranet::GuardSetEnvelopeV8")
+            norito::core::schema_hash_for_name("sorafs_orchestrator::soranet::GuardSetEnvelopeV9")
         );
         assert_eq!(
             inner_header.schema,
-            norito::core::schema_hash_for_name("sorafs_orchestrator::soranet::GuardSetPayloadV8")
+            norito::core::schema_hash_for_name("sorafs_orchestrator::soranet::GuardSetPayloadV9")
         );
         assert_ne!(outer_header.schema, inner_header.schema);
-        let payload: GuardSetPayloadV8 =
+        let payload: GuardSetPayloadV9 =
             decode_from_bytes_with_limits(&envelope.payload, GUARD_CACHE_INNER_DECODE_LIMITS_V1)
                 .expect("bounded inner frame");
         assert_eq!(to_bytes(&payload).unwrap(), envelope.payload);
         assert_eq!(to_bytes(&envelope).unwrap(), bytes);
         assert!(matches!(
-            decode_from_bytes_with_limits::<GuardSetPayloadV8>(
+            decode_from_bytes_with_limits::<GuardSetPayloadV9>(
                 &bytes,
                 GUARD_CACHE_INNER_DECODE_LIMITS_V1
             ),
@@ -4239,7 +4171,7 @@ mod tests {
             .refresh(&directory, &guard_set, 1_000, AnonymityPolicy::GuardPq)
             .expect("build circuits");
         assert_eq!(events.len(), 2);
-        let circuits = manager.active_circuits();
+        let circuits = manager.planned_routes();
         assert_eq!(circuits.len(), 2);
         let entry_ids: BTreeSet<[u8; 32]> =
             circuits.iter().map(|info| info.entry.relay_id).collect();
@@ -4271,7 +4203,7 @@ mod tests {
             .expect("initial build");
         assert_eq!(first_events.len(), 1);
         let initial_circuit = manager
-            .active_circuits()
+            .planned_routes()
             .into_iter()
             .next()
             .expect("active circuit");
@@ -4288,7 +4220,7 @@ mod tests {
             .count();
         let built = events
             .iter()
-            .filter(|event| matches!(event, CircuitEvent::Built { .. }))
+            .filter(|event| matches!(event, CircuitEvent::Planned { .. }))
             .count();
         assert_eq!(retired, 1);
         assert_eq!(built, 1);
@@ -4339,7 +4271,7 @@ mod tests {
         manager
             .refresh(&directory, &guard_set, 1_000, AnonymityPolicy::GuardPq)
             .expect("build initial circuits");
-        let active = manager.active_circuits();
+        let active = manager.planned_routes();
         assert_eq!(active.len(), 2);
         let mut expected_latencies = BTreeMap::new();
         for (idx, circuit) in active.iter().enumerate() {
@@ -4350,7 +4282,7 @@ mod tests {
         let retired_at = 2_000;
         let records = manager.teardown_all(retired_at);
         assert_eq!(records.len(), expected_latencies.len());
-        assert!(manager.active_circuits().is_empty());
+        assert!(manager.planned_routes().is_empty());
         for record in &records {
             assert_eq!(record.reason, CircuitRetirementReason::ManualTeardown);
             assert_eq!(record.retired_at_unix, retired_at);
@@ -4402,18 +4334,18 @@ mod tests {
         let mut now = 0u64;
         let mut averages = Vec::new();
         for rotation in 0..3 {
-            if manager.active_circuits().is_empty() {
+            if manager.planned_routes().is_empty() {
                 let events = manager
                     .refresh(&directory, &guard_set, now, AnonymityPolicy::GuardPq)
                     .expect("build circuit");
                 assert!(
                     events
                         .iter()
-                        .any(|event| matches!(event, CircuitEvent::Built { .. }))
+                        .any(|event| matches!(event, CircuitEvent::Planned { .. }))
                 );
             }
             let circuit = manager
-                .active_circuits()
+                .planned_routes()
                 .into_iter()
                 .next()
                 .expect("circuit available");
@@ -4479,16 +4411,9 @@ mod tests {
         assert!(!crate::provider_supports_pq(&classical_provider));
     }
     #[test]
-    fn endpoint_tag_roundtrip() {
-        let tag = EndpointTag::from_label("norito-stream").expect("parse norito-stream tag");
-        assert_eq!(tag, EndpointTag::NoritoStream);
-        assert_eq!(tag.as_label(), "norito-stream");
-        assert!(EndpointTag::from_label("unknown-tag").is_err());
-    }
-    #[test]
-    fn circuit_hop_selection_preserves_rank_and_eligibility() {
+    fn circuit_hop_selection_preserves_eligibility() {
         let avoided_asn = 64512;
-        // IDs are scrambled so input order cannot supply the expected ranking.
+
         let cases = [
             (8, false, None, Some(10), true, 1),
             (5, false, None, Some(10), false, 100),
@@ -4537,59 +4462,61 @@ mod tests {
                     5,
                     policy,
                     &avoid,
-                )?;
+                )
+                .unwrap()?;
                 selected.push(relay.relay_id);
                 Some(relay.relay_id)
             };
-            for &id in expected {
-                assert_eq!(next(), Some(relay_id(id)));
-            }
+            let actual = std::iter::from_fn(&mut next).collect::<BTreeSet<_>>();
+            assert_eq!(actual, expected.iter().copied().map(relay_id).collect());
             assert_eq!(next(), None);
         }
     }
     #[test]
-    fn descriptor_prefers_tagged_endpoint_for_exit() {
-        let descriptor = RelayDescriptor {
-            relay_id: relay_id(0xA1),
-            guard_weight: 5,
-            bandwidth_bytes_per_sec: 0,
-            reputation_weight: 0,
-            roles: RelayRoles::new(false, false, true),
-            endpoints: vec![
-                Endpoint::new("soranet://exit-default", 0),
-                Endpoint::with_tags("soranet://exit-norito", 1, vec![EndpointTag::NoritoStream]),
-            ],
-            certificate: None,
-            path_metadata: PathMetadata::default(),
-        };
-        let relay = descriptor_to_circuit_relay(&descriptor, Some(EndpointTag::NoritoStream), 0);
-        assert_eq!(relay.endpoint.url, "soranet://exit-norito");
-        let fallback = descriptor_to_circuit_relay(&descriptor, None, 0);
-        assert_eq!(fallback.endpoint.url, "soranet://exit-default");
+    fn primary_endpoint_uses_the_lowest_priority_then_the_address() {
+        let mut relay = entry_descriptor(1, 0, Vec::new());
+        assert_eq!(relay.primary_endpoint(), None);
+        relay.endpoints = vec![
+            Endpoint::new("soranet://a", 1),
+            Endpoint::new("soranet://z", 0),
+            Endpoint::new("soranet://b", 0),
+        ];
+        assert_eq!(relay.primary_endpoint(), Some(&relay.endpoints[2]));
     }
     #[test]
-    fn preferred_endpoint_uses_first_minimum_and_primary_fallback() {
-        let mut relay = entry_descriptor(1, 0, Vec::new());
-        let tag = EndpointTag::NoritoStream;
-        assert_eq!(relay.preferred_endpoint(Some(tag)), None);
-        relay.endpoints = vec![
-            Endpoint::new("soranet://z", 0),
-            Endpoint::new("soranet://a", 0),
-        ];
+    fn endpoints_of_other_services_are_ignored_but_must_be_well_formed() {
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let ed25519_public = Ed25519VerifyingKey::from(&issuer).to_bytes();
+        let pq = generate_mldsa_keypair(MlDsaSuite::MlDsa65).unwrap();
+        let fingerprint = compute_issuer_fingerprint(&ed25519_public, pq.public_key()).unwrap();
+        let (mut snapshot, template) = build_directory_snapshot([0x44; 32]);
+        snapshot.issuers = vec![GuardDirectoryIssuerV1 {
+            fingerprint,
+            ed25519_public,
+            mldsa65_public: pq.public_key().to_vec(),
+        }];
+        let mut load = |tags: [&str; 2], address: &str| {
+            let mut certificate = template.certificate.clone();
+            certificate.issuer_fingerprint = fingerprint;
+            let mut other = certificate.endpoints[0].clone();
+            certificate.endpoints[0].priority = 1;
+            certificate.endpoints[0].tags = vec![tags[0].to_owned()];
+            other.quic_multiaddr = address.to_owned();
+            other.tags = vec![tags[1].to_owned()];
+            certificate.endpoints.push(other);
+            let bundle = certificate.issue(&issuer, pq.secret_key())?;
+            snapshot.relays[0].certificate = bundle.try_to_cbor()?;
+            let bytes = snapshot.to_bytes().unwrap();
+            let directory = RelayDirectory::inspect_guard_directory_bytes(&bytes).unwrap();
+            Ok::<_, CertificateError>(directory.entries[0].endpoints.clone())
+        };
+        let vpn = "/dns/vpn.example.test/udp/8443/quic";
         assert_eq!(
-            relay.preferred_endpoint(Some(tag)),
-            Some(&relay.endpoints[1])
+            load([PRIVATE_READ_ENDPOINT_TAG, "vpn"], vpn).unwrap(),
+            [Endpoint::new("/dns/relay.v2.example/udp/443/quic", 1)]
         );
-        relay.endpoints.extend([
-            Endpoint::with_tags("soranet://a", 2, vec![tag]),
-            Endpoint::with_tags("soranet://z", 1, vec![tag]),
-            Endpoint::with_tags("soranet://b", 1, vec![tag]),
-            Endpoint::with_tags("soranet://b", 1, vec![tag, tag]),
-        ]);
-        assert_eq!(
-            relay.preferred_endpoint(Some(tag)),
-            Some(&relay.endpoints[4])
-        );
+        assert_eq!(load(["norito-stream", "vpn"], vpn).unwrap(), []);
+        assert!(load([PRIVATE_READ_ENDPOINT_TAG, "vpn"], "/dns/vpn.example.test").is_err());
     }
     #[test]
     fn path_hints_enrich_directory_metadata() {
@@ -4621,98 +4548,7 @@ mod tests {
         assert!(metadata.validator_lane);
     }
     #[test]
-    fn selector_rechecks_the_diverse_tail_when_classical_slots_fill() {
-        // RTT fixes the rank, independently of PQ capability. Relay 5 can
-        // initially supply diversity, then relays 0 and 3 use both classical slots.
-        let relays = [
-            (false, 1),
-            (false, 1),
-            (true, 2),
-            (false, 3),
-            (true, 1),
-            (false, 4),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(rank, (pq, asn))| {
-            let id = rank as u8;
-            let endpoints = vec![Endpoint::new("soranet://entry", 0)];
-            let mut relay = if pq {
-                pq_entry_descriptor(id, 1, endpoints)
-            } else {
-                entry_descriptor(id, 1, endpoints)
-            };
-            relay.path_metadata.asn = Some(asn);
-            relay.path_metadata.avg_rtt_ms = Some(u32::from(id));
-            relay
-        })
-        .collect();
-        let directory = RelayDirectory::new(relays);
-        let guards = GuardSelector::new(NonZeroUsize::new(4).unwrap())
-            .select(&directory, None, 5, AnonymityPolicy::GuardPq)
-            .unwrap();
-        let ids: Vec<_> = guards.iter().map(|guard| guard.relay_id[0]).collect();
-        assert_eq!(ids, [0, 2, 3, 4]);
-    }
-
-    #[test]
-    fn diversity_cursor_matches_forward_suffix_search() {
-        let relays: Vec<_> = (0..16u8)
-            .map(|id| {
-                let mut relay = entry_descriptor(id, 1, Vec::new());
-                relay.path_metadata.asn = (id % 3 != 0).then_some(u32::from(id % 4));
-                relay.path_metadata.region = (id % 4 != 0).then(|| (id % 3).to_string());
-                relay
-            })
-            .collect();
-        let candidates: Vec<_> = relays
-            .iter()
-            .enumerate()
-            .map(|(index, descriptor)| GuardCandidate {
-                descriptor,
-                score: 0,
-                pq_capable: index % 3 == 0,
-            })
-            .collect();
-
-        for last_classical_slot in 0..=candidates.len() {
-            let mut end = candidates.len();
-            let mut used_asn = HashSet::new();
-            let mut used_regions = HashSet::new();
-            for (idx, current) in candidates.iter().enumerate() {
-                let allow_classical = idx < last_classical_slot;
-                let expected = candidates[idx + 1..].iter().any(|future| {
-                    let path = &future.descriptor.path_metadata;
-                    (allow_classical || future.pq_capable)
-                        && (path.asn.iter().any(|asn| !used_asn.contains(asn))
-                            || path
-                                .region
-                                .iter()
-                                .any(|region| !used_regions.contains(region)))
-                });
-                assert_eq!(
-                    has_diverse_future(
-                        &candidates,
-                        idx,
-                        &mut end,
-                        allow_classical,
-                        &used_asn,
-                        &used_regions
-                    ),
-                    expected,
-                    "rank {idx}, classical cutoff {last_classical_slot}"
-                );
-                record_path_usage(
-                    &current.descriptor.path_metadata,
-                    &mut used_asn,
-                    &mut used_regions,
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn selector_prioritises_validator_and_asn_diversity() {
+    fn selector_prioritises_asn_diversity_over_validator_status() {
         let validator = RelayDescriptor {
             relay_id: relay_id(0x01),
             guard_weight: 160,
@@ -4764,9 +4600,12 @@ mod tests {
             .select(&directory, None, 5, AnonymityPolicy::GuardPq)
             .expect("active directory");
         assert_eq!(guards.len(), 2);
-        assert_eq!(guards.guards()[0].relay_id, relay_id(0x01));
-        assert!(guards.guards()[0].path_metadata.validator_lane);
-        assert_eq!(guards.guards()[1].relay_id, relay_id(0x03));
-        assert_eq!(guards.guards()[1].path_metadata.asn, Some(64_570));
+        assert_eq!(
+            guards
+                .iter()
+                .filter_map(|g| g.path_metadata.asn)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([64_512, 64_570])
+        );
     }
 }

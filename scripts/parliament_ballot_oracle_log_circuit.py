@@ -13,12 +13,12 @@ import hashlib
 import json
 from pathlib import Path
 
-RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261118/ideal_sampler_accounting/receipt.json"
-REPORT = "docs/validation/parliament_ballot_resource_bindings_20261118/ideal_sampler_accounting/report.json"
+RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope/ideal_sampler_accounting/receipt.json"
+REPORT = "docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope/ideal_sampler_accounting/report.json"
 PINS = {
-    RECEIPT: "af443c706963b480801d1277f89c1e46c4e8bb7014d3d4414b15268651e711f2",
-    REPORT: "1822617ab4f5b10f60abbec6a862a05658bb349b690811b235e39b6cf82a71e0",
-    "scripts/parliament_ballot_ideal_sampler_accounting.py": "f5c1315be7d0021ae760e77be538383b30b10f064cf742e333373cb31a1e3f5e",
+    RECEIPT: "dc89e61fd83cf15b5e0dcc85c037da46760e5edacc134d3bed7a97b8bf7cad98",
+    REPORT: "727290cdb519e7c7de9bebbffba5ad9435f802955c0c96ff17d92a9ba2bf2b7f",
+    "scripts/parliament_ballot_ideal_sampler_accounting.py": "3d8d824cd5bf4a4513a44819f7d9afd73d8acd962a4d4ad21c114f8bd231a88b",
     "specs/parliament_ballot_b6_ideal_sampler_accounting.md": "c022d1f76360dfe4bdd6934fe352d5d87e7b9f63df3828608230f759cb1e22c5",
     "specs/parliament_ballot_b6_ideal_public_sampler.md": "eeea377a3686fcd31c1c77b8ea576d6f72895789389ed4c2d99d9107a5f0ab74",
 }
@@ -44,7 +44,7 @@ def sources(root: Path) -> tuple[dict, dict]:
         raise ValueError("frozen sampler/accounting inputs changed; do not repin automatically")
     receipt = json.loads(blobs[RECEIPT])
     pinned = receipt["source_sha256_at_freeze"]
-    if (len(pinned) != 61 or pinned != receipt["source_sha256_before"]
+    if (len(pinned) != 62 or pinned != receipt["source_sha256_before"]
             or pinned != receipt["source_sha256_after"]):
         raise ValueError("inconsistent prior source custody")
     for prefix in ("crates/iroha_zkp_vole/src/", "crates/iroha_parliament_ballot_proof/src/"):

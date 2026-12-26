@@ -25,7 +25,7 @@ import org.hyperledger.iroha.android.testing.TestNetworkIds;
 
 /** Strict VPN response-schema and successful-status contract coverage. */
 final class HttpClientTransportVpnParserTests {
-  private static final String VPN_HELPER_TICKET_HEX = "5356504e48543100" + "00".repeat(780);
+  private static final String VPN_HELPER_TICKET_HEX = "5356504e48543100" + "00".repeat(781);
   private static final String VALID_ED25519_PUBLIC_KEY_HEX = TestEd25519Keys.publicKeyHex(0x22);
   private static final String VALID_MLDSA65_PUBLIC_KEY_HEX = "ab".repeat(1_952);
 
@@ -56,7 +56,7 @@ final class HttpClientTransportVpnParserTests {
             + "\"tunnel_addresses\":[\"10.208.0.2/32\"],"
             + "\"mtu_bytes\":1280,"
             + "\"display_billing_label\":\"standard XOR\","
-            + "\"operator_account_id\":\"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\","
+            + "\"operator_account_id\":\"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\","
             + "\"lease_fee\":\"1000000.25\","
             + "\"settlement_grace_secs\":120,"
             + "\"flow_label_bits\":24,"
@@ -91,7 +91,7 @@ final class HttpClientTransportVpnParserTests {
     final VpnProfile profile = transport.getVpnProfile().join();
 
     assert profile.available() : "VPN profile should be available";
-    assert "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT".equals(profile.operatorAccountId()) : "VPN operator account mismatch";
+    assert "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK".equals(profile.operatorAccountId()) : "VPN operator account mismatch";
     assert "1000000.25".equals(profile.leaseFee()) : "VPN lease fee mismatch";
     assert profile.dnsPushIntervalSecs() == 60L : "VPN DNS push interval mismatch";
     assert profile.settlementGraceSecs() == 120L : "VPN settlement grace mismatch";
@@ -513,7 +513,8 @@ final class HttpClientTransportVpnParserTests {
         accountId,
         message -> signEd25519(keyPair, message),
         timestampMs,
-        nonce);
+        nonce,
+        java.util.Arrays.copyOfRange(keyPair.getPublic().getEncoded(), 12, 44));
   }
 
   private static byte[] signEd25519(final KeyPair keyPair, final byte[] message) {

@@ -213,7 +213,11 @@ fn fixture_with_torii_authority(authority: &str) -> Fixture {
     let pins = ProviderIngestHttpsTransportPinsV1 {
         network_id: config.network_id,
         provider_id: provider,
-        admission_envelope_digest: *registry.entry(&provider).unwrap().envelope_digest(),
+        admission_envelope_digest: *registry
+            .entry(&provider)
+            .unwrap()
+            .unwrap()
+            .envelope_digest(),
         advert_digest: *cache.record_by_provider(&provider).unwrap().fingerprint(),
         origin: origin.clone(),
         stream_token_public_key: [0x27; 32],

@@ -1,7 +1,7 @@
 //! Original exported bytes cross the bounded transport, then pass the unchanged native startup.
 
 use super::*;
-use std::{io::ErrorKind, sync::Arc};
+use std::{cell::Cell, io::ErrorKind, sync::Arc, time::Duration};
 
 fn limits() -> TransferLimits {
     TransferLimits {
@@ -130,16 +130,218 @@ fn portable_transfer_transport_restores_complete_state_and_replays_real_successo
     });
 }
 
+#[test]
+fn portable_transfer_replays_a_fresh_stopped_received_store_on_a_strict_copy() {
+    use crate::{
+        kura::{BlockCount, Kura},
+        snapshot::{TryReadError, canonical_state_snapshot_hash, try_read_snapshot_with_limits},
+        state::{State, StateReadOnly as _},
+        sumeragi::{
+            certified_chain::CertifiedChain,
+            node::{NodeError, replay_check},
+        },
+    };
+    run(|| {
+        let fixture = crate::snapshot::tests::transferred_checkpoint_fixture();
+        let state = fixture.source.state();
+        let chain = state.chain_id_ref().clone();
+        let network = fixture.source.network_id();
+        let genesis_account = fixture.source.genesis_account().clone();
+        let genesis_key = fixture.source.validated_genesis().public_key().clone();
+        let snapshot_key = fixture.key.public_key().clone();
+        let consensus_mode = fixture
+            .source
+            .validated_genesis()
+            .consensus_metadata()
+            .mode
+            .into();
+        let nexus = state.nexus_snapshot();
+        let manifests = state.lane_manifests.read().clone();
+        let gov = state.gov.clone();
+        let pipeline = state.installed_pipeline().clone();
+        let zk = state.installed_zk().clone();
+        let snapshot = fixture.snapshot_config.clone();
+        let mut config = fixture.kura_config.clone();
+        let expected_tip = state.view().native_execution_tip().unwrap();
+        let expected_result = fixture.source.committed(3).certified_result().clone();
+        let expected_state = canonical_state_snapshot_hash(state).unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("received");
+        let budget = AllocationBudget::new(32 * 1024 * 1024);
+        let mut provider = provider(&fixture, &budget);
+        let descriptor = provider.descriptor().unwrap();
+        let received = receive_checkpoint(
+            &mut provider,
+            &descriptor,
+            &chain,
+            network,
+            limits(),
+            &budget,
+            &output,
+        )
+        .unwrap();
+        drop(provider);
+        assert_eq!(received.snapshot_verification_key, snapshot_key);
+        drop(fixture); // No executing node, source State or earlier bodies remain.
+        let mut inventory =
+            ExportedCheckpoint::open(&output, &chain, network, limits(), &budget).unwrap();
+        assert_eq!(inventory.descriptor().unwrap(), descriptor);
+
+        // Follow the daemon's first open. A Strict open here would create a missing
+        // lock and conceal a package that --check-replay cannot copy read-only.
+        config.store_dir = iroha_config_base::WithOrigin::inline(output.join("kura"));
+        config.init_mode = iroha_config::kura::InitMode::Fast;
+        let (stopped, _) = Kura::new_with_configured_lane_catalog(
+            &config,
+            &nexus.lane_config,
+            &nexus.configured_lane_catalog,
+        )
+        .unwrap();
+        assert!(stopped.is_locked_read_only_source());
+        let execution = AllocationBudget::new(pipeline.ivm_execution_max_bytes);
+        let substitute =
+            iroha_crypto::KeyPair::from_seed(vec![0x42; 32], iroha_crypto::Algorithm::Ed25519);
+        {
+            // The delivered file signer cannot choose the root's genesis authority.
+            let stored = stopped
+                .get_block(NonZeroUsize::MIN, &execution)
+                .unwrap()
+                .unwrap();
+            let genesis: &iroha_data_model::block::SignedBlock = stored.as_ref();
+            assert_eq!(NetworkId::from_genesis_hash(genesis.hash()), network);
+            let authority = genesis.external_transactions().next().unwrap().authority();
+            assert_eq!(authority, &genesis_account);
+            authority.bind_signer_key(&genesis_key).unwrap();
+            assert!(authority.bind_signer_key(substitute.public_key()).is_err());
+        }
+        let copy = replay_check::copy_store(
+            &stopped,
+            &config,
+            &nexus.lane_config,
+            &nexus.configured_lane_catalog,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_ne!(copy.store_root(), stopped.store_root());
+        drop(stopped);
+        assert_eq!(copy.checkpoint_prefix_height(), Some(2));
+        assert!(
+            copy.native_frame_read(2, received.block_hash)
+                .unwrap()
+                .is_none()
+        );
+        let count = copy.exact_durable_blocks_count().unwrap();
+        assert_eq!(count, 3);
+        let buffers = AllocationBudget::new(snapshot.max_read_buffer_bytes.get());
+        let restore = |key: &iroha_crypto::PublicKey| {
+            try_read_snapshot_with_limits(
+                &execution,
+                output.join("snapshots"),
+                &copy,
+                &manifests,
+                &nexus,
+                crate::query::store::LiveQueryStore::start_test,
+                BlockCount(count),
+                snapshot.merkle_chunk_size_bytes,
+                snapshot.max_payload_bytes,
+                snapshot.resources,
+                key,
+                &chain,
+                &network,
+                &zk,
+                #[cfg(feature = "telemetry")]
+                crate::telemetry::StateTelemetry::default(),
+                &buffers,
+            )
+        };
+        assert!(matches!(
+            restore(substitute.public_key()),
+            Err(TryReadError::NotFound)
+        ));
+        let read_claim = || -> Arc<State> {
+            let mut restored = restore(&snapshot_key).unwrap();
+            restored.set_gov(gov.clone());
+            restored.set_pipeline(pipeline.clone());
+            assert_eq!(restored.latest_block_hash_fast(), Some(received.block_hash));
+            Arc::from(restored)
+        };
+        let inputs = |state| replay_check::ReplayCheckInputs {
+            state,
+            source_lanes: copy.store_root().join("lanes"),
+            genesis_account: genesis_account.clone(),
+            consensus_mode,
+        };
+        // A separate inspection can authenticate this checkpoint, but its
+        // published State cannot stand in for a fresh snapshot on another run.
+        let inspected = read_claim();
+        assert!(inspected.authenticate_restored_keyed_state().unwrap());
+        assert!(matches!(
+            replay_check::check_replay(inputs(inspected), &mut |_, _| {
+                panic!("a consumed claim must not start successor replay")
+            }),
+            Err(replay_check::ReplayCheckError::Start(error))
+                if matches!(error.as_ref(), NodeError::Input(reason)
+                    if reason.contains("fresh authenticated snapshot claim"))
+        ));
+        // As in the stopped daemon, let preparation authenticate the claim itself.
+        let restored = read_claim();
+        let mut progress = Vec::new();
+        let report =
+            replay_check::check_replay(inputs(Arc::clone(&restored)), &mut |height, tip| {
+                progress.push((height, tip))
+            })
+            .unwrap();
+        assert_eq!(report.start, replay_check::ReplayCheckStart::Snapshot(2));
+        assert_eq!(report.outcome, replay_check::ReplayCheckOutcome::Matched);
+        assert_eq!(report.replayed_to, 3);
+        assert_eq!(progress, [(3, 3)]);
+        assert_eq!(
+            canonical_state_snapshot_hash(&restored).unwrap(),
+            expected_state
+        );
+        let view = restored.view();
+        assert_eq!(view.native_execution_tip(), Some(expected_tip));
+        let history = CertifiedChain::new(&view).unwrap();
+        let successor = history.certified(3).unwrap();
+        assert_eq!(successor.committed().certified_result(), &expected_result);
+        assert_eq!(
+            successor
+                .committed()
+                .commitment()
+                .execution
+                .parent_world_state_root,
+            received.published_state_root
+        );
+        inventory
+            .finish(&descriptor)
+            .expect("received files unchanged by replay");
+        eprintln!(
+            "N14_RECOVERY network={network} checkpoint={} replayed_to={} tip={expected_tip:?} state={expected_state:?} parent={:?}",
+            received.height, report.replayed_to, received.published_state_root
+        );
+    });
+}
+
 #[derive(Clone, Copy)]
-enum Fault {
+enum Fault<'a> {
     CorruptChunk,
     WrongIndex,
     Truncated,
     Finish,
+    ReplaceSealedArtifact,
+    Expired,
+    LateDescriptor(&'a Cell<Instant>),
+    LateArtifact(&'a Cell<Instant>),
+    LateRange(&'a Cell<Instant>),
+    LateFinish(&'a Cell<Instant>),
+    #[cfg(unix)]
+    ReplaceLocalLock,
 }
 struct Changed<'a> {
     source: &'a mut ExportedCheckpoint,
-    fault: Fault,
+    destination: &'a Path,
+    fault: Fault<'a>,
 }
 
 struct ChangedDestination<'a> {
@@ -147,39 +349,71 @@ struct ChangedDestination<'a> {
     destination: PathBuf,
     first_length: u64,
     append: bool,
+    #[cfg(windows)]
+    writer_excluded: bool,
     mutated: bool,
 }
 
+impl ChangedDestination<'_> {
+    fn open_writer(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.destination)
+    }
+
+    // Only alter the destination. The transport's original digest must still match.
+    fn mutate(&mut self) -> Attempt<()> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = self.open_writer().map_err(io)?;
+        if self.append {
+            file.seek(SeekFrom::Start(self.first_length)).map_err(io)?;
+            file.write_all(b"unexpected appended bytes").map_err(io)?;
+        } else {
+            let mut byte = [0];
+            file.read_exact(&mut byte).map_err(io)?;
+            byte[0] ^= 1;
+            file.seek(SeekFrom::Start(0)).map_err(io)?;
+            file.write_all(&byte).map_err(io)?;
+        }
+        file.sync_all().map_err(io)?;
+        self.mutated = true;
+        Ok(())
+    }
+}
+
 impl CheckpointTransport for ChangedDestination<'_> {
+    fn deadline(&self) -> Option<Instant> {
+        self.source.deadline()
+    }
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1> {
         self.source.descriptor()
     }
     fn artifact(&mut self, index: u64) -> Attempt<ArtifactV1> {
+        #[cfg(windows)]
+        if index == 1 {
+            // The first file is now sealed and closed. Exercise real modification
+            // at the first possible point, before verification of the package.
+            assert!(self.writer_excluded);
+            self.mutate()?;
+        }
         self.source.artifact(index)
     }
     fn read_range(&mut self, index: u64, offset: u64, output: &mut [u8]) -> Attempt<()> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
         self.source.read_range(index, offset, output)?;
         if index == 0 && offset > 0 && offset + output.len() as u64 == self.first_length {
             // The receiver has written earlier chunks but has not sealed this file yet.
-            // Do not alter transport bytes: their hash must still match the original artifact.
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.destination)
-                .map_err(io)?;
-            if self.append {
-                file.seek(SeekFrom::Start(self.first_length)).map_err(io)?;
-                file.write_all(b"unexpected appended bytes").map_err(io)?;
-            } else {
-                let mut byte = [0];
-                file.read_exact(&mut byte).map_err(io)?;
-                byte[0] ^= 1;
-                file.seek(SeekFrom::Start(0)).map_err(io)?;
-                file.write_all(&byte).map_err(io)?;
+            #[cfg(windows)]
+            {
+                let error = self
+                    .open_writer()
+                    .expect_err("partial artifact excludes writers");
+                assert_eq!(error.raw_os_error(), Some(32), "expected sharing violation");
+                assert_eq!(std::fs::metadata(&self.destination).unwrap().len(), offset);
+                self.writer_excluded = true;
             }
-            file.sync_all().map_err(io)?;
-            self.mutated = true;
+            #[cfg(not(windows))]
+            self.mutate()?;
         }
         Ok(())
     }
@@ -209,6 +443,8 @@ fn portable_transfer_transport_rejects_destination_changes_before_first_sealed_s
                 destination: output.join(relative(&descriptor, 0).unwrap()),
                 first_length,
                 append,
+                #[cfg(windows)]
+                writer_excluded: false,
                 mutated: false,
             };
             let result = receive_checkpoint(
@@ -222,7 +458,7 @@ fn portable_transfer_transport_rejects_destination_changes_before_first_sealed_s
             );
             assert!(
                 changed.mutated,
-                "fixture must alter a partially received file"
+                "fixture must alter the destination before package verification"
             );
             assert!(matches!(
                 result,
@@ -233,11 +469,31 @@ fn portable_transfer_transport_rejects_destination_changes_before_first_sealed_s
     });
 }
 impl CheckpointTransport for Changed<'_> {
+    fn deadline(&self) -> Option<Instant> {
+        match self.fault {
+            Fault::Expired => Some(Instant::now()),
+            // Sampling again after the response would incorrectly extend the deadline.
+            Fault::LateDescriptor(clock)
+            | Fault::LateArtifact(clock)
+            | Fault::LateRange(clock)
+            | Fault::LateFinish(clock) => Some(clock.get() + Duration::from_secs(1)),
+            _ => None,
+        }
+    }
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1> {
-        self.source.descriptor()
+        assert!(!matches!(self.fault, Fault::Expired));
+        let descriptor = self.source.descriptor()?;
+        if let Fault::LateDescriptor(clock) = self.fault {
+            clock.set(clock.get() + Duration::from_secs(1));
+        }
+        Ok(descriptor)
     }
     fn artifact(&mut self, index: u64) -> Attempt<ArtifactV1> {
         let mut value = self.source.artifact(index)?;
+        if let Fault::LateArtifact(clock) = self.fault {
+            assert_eq!(index, 0);
+            clock.set(clock.get() + Duration::from_secs(1));
+        }
         if matches!(self.fault, Fault::WrongIndex) {
             value.index += 1;
         }
@@ -246,6 +502,10 @@ impl CheckpointTransport for Changed<'_> {
     fn read_range(&mut self, index: u64, offset: u64, output: &mut [u8]) -> Attempt<()> {
         self.source.read_range(index, offset, output)?;
         match self.fault {
+            Fault::LateRange(clock) => {
+                assert_eq!((index, offset), (0, 0));
+                clock.set(clock.get() + Duration::from_secs(1));
+            }
             Fault::CorruptChunk => output[0] ^= 1,
             Fault::Truncated => {
                 return Err(io(std::io::Error::new(
@@ -259,6 +519,30 @@ impl CheckpointTransport for Changed<'_> {
     }
     fn finish(&mut self, expected: &PackageDescriptorV1) -> Attempt<()> {
         self.source.finish(expected)?;
+        if let Fault::LateFinish(clock) = self.fault {
+            clock.set(clock.get() + Duration::from_secs(1));
+        }
+        let root = self.destination.join("kura");
+        assert!(
+            crate::kura::Kura::acquire_store_root_lock(&root, false).is_err(),
+            "a concurrent Kura open must not succeed during delivery"
+        );
+        if matches!(self.fault, Fault::ReplaceSealedArtifact) {
+            // Keep the bytes identical. The original signed artifact must still be present.
+            let path = self.destination.join(relative(expected, 2)?);
+            let original = self.destination.join("original-signature");
+            std::fs::rename(&path, &original).unwrap();
+            std::fs::copy(&original, &path).unwrap();
+        }
+        #[cfg(unix)]
+        if matches!(self.fault, Fault::ReplaceLocalLock) {
+            let path = root.join(crate::kura::STORE_ROOT_LOCK_FILE_NAME);
+            std::fs::rename(&path, root.join("original-lock")).unwrap();
+            RetainedFile::create_new_private(path)
+                .unwrap()
+                .seal()
+                .unwrap();
+        }
         if matches!(self.fault, Fault::Finish) {
             return Err(io(std::io::Error::new(
                 ErrorKind::WouldBlock,
@@ -267,6 +551,59 @@ impl CheckpointTransport for Changed<'_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn portable_transfer_rejects_late_responses_before_writing_or_publishing() {
+    run(|| {
+        let fixture = crate::snapshot::tests::transferred_checkpoint_fixture();
+        let budget = AllocationBudget::new(32 * 1024 * 1024);
+        let mut source = provider(&fixture, &budget);
+        let descriptor = source.descriptor().unwrap();
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        for (index, fault) in [
+            Fault::LateDescriptor(&clock),
+            Fault::LateArtifact(&clock),
+            Fault::LateRange(&clock),
+            Fault::LateFinish(&clock),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            clock.set(start);
+            let output = fixture.directory.path().join(format!("late-{index}"));
+            let result = receive_checkpoint_with_clock(
+                &mut Changed {
+                    source: &mut source,
+                    destination: &output,
+                    fault,
+                },
+                &descriptor,
+                fixture.source.state().chain_id_ref(),
+                *fixture.source.state().network_id_ref(),
+                limits(),
+                &budget,
+                &output,
+                || clock.get(),
+            );
+            assert!(matches!(
+                result,
+                Err(ExecutionAttemptError::Rejected(Error::Io(ref original)))
+                    if original.kind() == ErrorKind::TimedOut
+            ));
+            assert_eq!(clock.get(), start + Duration::from_secs(1));
+            assert!(!output.join(TRANSFER_MARKER).exists());
+            let first = output.join(relative(&descriptor, 0).unwrap());
+            match fault {
+                Fault::LateDescriptor(_) => assert!(!output.exists()),
+                Fault::LateArtifact(_) => assert!(!first.exists()),
+                Fault::LateRange(_) => assert_eq!(std::fs::metadata(first).unwrap().len(), 0),
+                Fault::LateFinish(_) => assert!(first.exists()),
+                _ => unreachable!(),
+            }
+        }
+    });
 }
 
 #[test]
@@ -283,6 +620,10 @@ fn portable_transfer_transport_rejects_partial_corrupt_foreign_and_changed_sourc
             Fault::WrongIndex,
             Fault::Truncated,
             Fault::Finish,
+            Fault::ReplaceSealedArtifact,
+            Fault::Expired,
+            #[cfg(unix)]
+            Fault::ReplaceLocalLock,
         ]
         .into_iter()
         .enumerate()
@@ -291,6 +632,7 @@ fn portable_transfer_transport_rejects_partial_corrupt_foreign_and_changed_sourc
             let result = receive_checkpoint(
                 &mut Changed {
                     source: &mut source,
+                    destination: &output,
                     fault,
                 },
                 &descriptor,
@@ -301,6 +643,31 @@ fn portable_transfer_transport_rejects_partial_corrupt_foreign_and_changed_sourc
                 &output,
             );
             assert!(result.is_err());
+            if matches!(fault, Fault::ReplaceSealedArtifact) {
+                assert!(output.join("original-signature").exists());
+                assert!(matches!(
+                    result,
+                    Err(ExecutionAttemptError::Rejected(Error::Invalid(
+                        "original package artifact changed"
+                    )))
+                ));
+            }
+            if matches!(fault, Fault::Expired) {
+                assert!(!output.exists());
+                assert!(matches!(
+                    result,
+                    Err(ExecutionAttemptError::Rejected(Error::Io(ref original)))
+                        if original.kind() == ErrorKind::TimedOut
+                ));
+            }
+            #[cfg(unix)]
+            if matches!(fault, Fault::ReplaceLocalLock) {
+                assert!(output.join("kura/original-lock").exists());
+                assert!(matches!(
+                    result,
+                    Err(ExecutionAttemptError::Rejected(Error::Io(_)))
+                ));
+            }
             if matches!(fault, Fault::Truncated | Fault::Finish) {
                 assert!(
                     matches!(result, Err(ExecutionAttemptError::Rejected(Error::Io(ref original)))

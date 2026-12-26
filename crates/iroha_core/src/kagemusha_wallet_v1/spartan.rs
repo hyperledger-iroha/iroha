@@ -136,10 +136,23 @@ pub(crate) fn validate_cutover(
     }
     let predecessor = predecessor.ok_or(Error::Binding)?;
     let successor = successor.ok_or(Error::Binding)?;
-    let compiled = catalog
-        .spartan_for_selection(current)
-        .map_err(|_| Error::Binding)?;
-    if compiled.implementation != successor || !selects(next, Install::WIRE_ID)? {
+    let expected = if catalog.native_module(&predecessor) == Some(module) {
+        // An existing Spartan owner can change its game storage dependency only
+        // at the exact migration cutover. The installation veto in check_transition
+        // still applies to every program, including those with an empty reserve.
+        if !selects(current, Install::WIRE_ID)? {
+            return Err(Error::Binding);
+        }
+        catalog
+            .stock_spartan_successor(predecessor, current, next)
+            .ok_or(Error::Binding)?
+    } else {
+        catalog
+            .spartan_for_selection(current)
+            .map_err(|_| Error::Binding)?
+            .implementation
+    };
+    if expected != successor || !selects(next, Install::WIRE_ID)? {
         return Err(Error::Binding);
     }
     if let Some(old) = current

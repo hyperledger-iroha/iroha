@@ -57,17 +57,15 @@ import org.hyperledger.iroha.android.alias.AliasTransactionPlanV1;
 import org.hyperledger.iroha.android.address.AccountAddress;
 import org.hyperledger.iroha.android.address.AccountIdLiteral;
 import org.hyperledger.iroha.android.crypto.Blake3;
+import org.hyperledger.iroha.sdk.core.model.zk.VerifyingKeyBackendTag;
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission;
 import org.hyperledger.iroha.android.crypto.IrohaHash;
 import org.hyperledger.iroha.android.nexus.UaidBindingsQuery;
 import org.hyperledger.iroha.android.nexus.UaidBindingsResponse;
 import org.hyperledger.iroha.android.nexus.UaidJsonParser;
 import org.hyperledger.iroha.android.nexus.UaidLiteral;
-import org.hyperledger.iroha.android.nexus.UaidManifestQuery;
-import org.hyperledger.iroha.android.nexus.UaidManifestsResponse;
 import org.hyperledger.iroha.android.nexus.UaidPortfolioQuery;
 import org.hyperledger.iroha.android.nexus.UaidPortfolioResponse;
-import org.hyperledger.iroha.android.model.zk.VerifyingKeyBackendTag;
 import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.FeeSponsorProgramId;
 import org.hyperledger.iroha.android.model.Executable;
@@ -90,8 +88,9 @@ import org.hyperledger.iroha.sdk.privacy.PrivacyExact12CapabilityAdmissionV1;
 import org.hyperledger.iroha.sdk.privacy.PrivacyExact12CapabilityManifestV1;
 import org.hyperledger.iroha.sdk.privacy.PrivacyExact12CapabilityTupleAdmissionV1;
 import org.hyperledger.iroha.android.client.stream.ToriiEventStreamClient;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.hyperledger.iroha.android.client.HttpTransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
@@ -393,32 +392,6 @@ public final class HttpClientTransport implements IrohaClient {
     return fetchJson(request, UaidJsonParser::parseBindings, "UAID bindings");
   }
 
-  /** Fetches `/v1/space-directory/uaids/{uaid}/manifests`. */
-  public CompletableFuture<UaidManifestsResponse> getUaidManifests(
-      final String uaid, final UaidManifestQuery query) {
-    final String canonical = UaidLiteral.canonicalize(uaid, "uaid manifests");
-    final Map<String, String> params =
-        query == null ? Collections.emptyMap() : query.toQueryParameters();
-    final TransportRequest request =
-        buildJsonGetRequest(
-            "/v1/space-directory/uaids/" + encodePathSegment(canonical) + "/manifests", params);
-    return fetchJson(request, UaidJsonParser::parseManifests, "UAID manifests");
-  }
-
-  /** Fetches globally registered identifier policies from `/v1/identifier-policies`. */
-  public CompletableFuture<IdentifierPolicyListResponse> listIdentifierPolicies() {
-    final TransportRequest request =
-        buildJsonGetRequest("/v1/identifier-policies", Collections.emptyMap());
-    return fetchJson(request, IdentifierJsonParser::parsePolicyList, "identifier policy list");
-  }
-
-  /** Fetches globally registered RAM-LFE program policies from `/v1/ram-lfe/program-policies`. */
-  public CompletableFuture<RamLfeProgramPolicyListResponse> listRamLfeProgramPolicies() {
-    final TransportRequest request =
-        buildJsonGetRequest("/v1/ram-lfe/program-policies", Collections.emptyMap());
-    return fetchJson(request, RamLfeJsonParser::parsePolicyList, "ram-lfe program policy list");
-  }
-
   /** Fetch the exact result-bearing {@code SignedBlockWire} committed at {@code height}. */
   public CompletableFuture<byte[]> getLedgerExecutedBlockWire(final BigInteger height) {
     if (height == null || height.signum() <= 0 || height.bitLength() > 64) {
@@ -461,144 +434,6 @@ public final class HttpClientTransport implements IrohaClient {
                 PrivacyExact12CapabilityAdmissionV1.requireExact12CapabilityTupleV1(
                     manifest,
                     protocolId));
-  }
-
-  /** Fetches a persisted identifier claim by its deterministic receipt hash. */
-  public CompletableFuture<Optional<IdentifierClaimRecord>> getIdentifierClaimByReceiptHash(
-      final String receiptHash) {
-    final String normalizedReceiptHash = normalizeHex32(receiptHash, "receiptHash");
-    final TransportRequest request =
-        buildJsonGetRequest(
-            "/v1/identifiers/receipts/" + encodePathSegment(normalizedReceiptHash),
-            Collections.emptyMap());
-    return fetchJsonAllowingNotFound(
-        request, IdentifierJsonParser::parseClaimRecord, "identifier claim lookup");
-  }
-
-  /** Resolves an identifier using a typed request wrapper. */
-  public CompletableFuture<Optional<IdentifierResolutionReceipt>> resolveIdentifier(
-      final IdentifierResolveRequest requestBody,
-      final ToriiCanonicalRequestAuth canonicalAuth) {
-    Objects.requireNonNull(requestBody, "requestBody");
-    final byte[] body =
-        encodeJsonBody(
-            buildIdentifierResolvePayload(
-                requestBody.policyId(),
-                requestBody.encryptedInputHex(),
-                requestBody.outputOpening()));
-    final TransportRequest request =
-        buildVpnRequest("POST", "/v1/identifiers/resolve", body, canonicalAuth);
-    return fetchJsonAllowingNotFound(
-        request, IdentifierJsonParser::parseResolutionReceipt, "identifier resolve");
-  }
-
-  /** Resolves a hidden identifier by posting encrypted input and a verified output opening. */
-  public CompletableFuture<Optional<IdentifierResolutionReceipt>> resolveIdentifier(
-      final String policyId,
-      final String encryptedInputHex,
-      final RamLfeOutputOpening outputOpening,
-      final ToriiCanonicalRequestAuth canonicalAuth) {
-    return resolveIdentifier(
-        IdentifierResolveRequest.encrypted(policyId, encryptedInputHex, outputOpening),
-        canonicalAuth);
-  }
-
-  /** Issues a claim receipt using a typed request wrapper. */
-  public CompletableFuture<Optional<IdentifierResolutionReceipt>> issueIdentifierClaimReceipt(
-      final String accountId,
-      final IdentifierResolveRequest requestBody,
-      final ToriiCanonicalRequestAuth canonicalAuth) {
-    Objects.requireNonNull(requestBody, "requestBody");
-    final String normalizedAccountId =
-        org.hyperledger.iroha.android.address.AccountIdLiteral.requireCanonicalI105Address(
-            accountId, "accountId");
-    if (!normalizedAccountId.equals(canonicalAuth.accountId())) {
-      throw new IllegalArgumentException(
-          "canonicalAuth.accountId must equal the claim-receipt path accountId");
-    }
-    final byte[] body =
-        encodeJsonBody(
-            buildIdentifierResolvePayload(
-                requestBody.policyId(),
-                requestBody.encryptedInputHex(),
-                requestBody.outputOpening()));
-    final TransportRequest request =
-        buildVpnRequest(
-            "POST",
-            "/v1/accounts/"
-                + encodePathSegment(normalizedAccountId)
-                + "/identifiers/claim-receipt",
-            body,
-            canonicalAuth);
-    return fetchJsonAllowingNotFound(
-        request, IdentifierJsonParser::parseResolutionReceipt, "identifier claim receipt");
-  }
-
-  /** Issues a claim receipt by posting encrypted input and a verified output opening. */
-  public CompletableFuture<Optional<IdentifierResolutionReceipt>> issueIdentifierClaimReceipt(
-      final String accountId,
-      final String policyId,
-      final String encryptedInputHex,
-      final RamLfeOutputOpening outputOpening,
-      final ToriiCanonicalRequestAuth canonicalAuth) {
-    return issueIdentifierClaimReceipt(
-        accountId,
-        IdentifierResolveRequest.encrypted(policyId, encryptedInputHex, outputOpening),
-        canonicalAuth);
-  }
-
-  /** Executes a RAM-LFE program using a typed request wrapper. */
-  public CompletableFuture<Optional<RamLfeExecuteResponse>> executeRamLfeProgram(
-      final String programId,
-      final RamLfeExecuteRequest requestBody,
-      final ToriiCanonicalRequestAuth canonicalAuth) {
-    Objects.requireNonNull(requestBody, "requestBody");
-    final String normalizedProgramId = normalizeNonBlank(programId, "programId");
-    final byte[] body =
-        encodeJsonBody(buildRamLfeExecutePayload(requestBody.encryptedInputHex()));
-    final TransportRequest request =
-        buildVpnRequest(
-            "POST",
-            "/v1/ram-lfe/programs/" + encodePathSegment(normalizedProgramId) + "/execute",
-            body,
-            canonicalAuth);
-    return fetchJsonAllowingNotFound(
-        request, RamLfeJsonParser::parseExecuteResponse, "ram-lfe execute");
-  }
-
-  /**
-   * Executes a RAM-LFE program by posting BFV ciphertext hex to
-   * `/v1/ram-lfe/programs/{program_id}/execute`.
-   */
-  public CompletableFuture<Optional<RamLfeExecuteResponse>> executeRamLfeProgram(
-      final String programId,
-      final String encryptedInputHex,
-      final ToriiCanonicalRequestAuth canonicalAuth) {
-    return executeRamLfeProgram(
-        programId, buildRamLfeExecuteRequest(encryptedInputHex), canonicalAuth);
-  }
-
-  /** Verifies a RAM-LFE execution receipt against the node's registered program policy. */
-  public CompletableFuture<RamLfeReceiptVerifyResponse> verifyRamLfeReceipt(
-      final RamLfeReceiptVerifyRequest requestBody,
-      final ToriiCanonicalRequestAuth canonicalAuth) {
-    Objects.requireNonNull(requestBody, "requestBody");
-    final byte[] body =
-        encodeJsonBody(
-            buildRamLfeReceiptVerifyPayload(requestBody.receipt(), requestBody.outputHex()));
-    final TransportRequest request =
-        buildVpnRequest("POST", "/v1/ram-lfe/receipts/verify", body, canonicalAuth);
-    return fetchJson(
-        request, RamLfeJsonParser::parseReceiptVerifyResponse, "ram-lfe receipt verify");
-  }
-
-  /** Verifies a RAM-LFE execution receipt against the node's registered program policy. */
-  public CompletableFuture<RamLfeReceiptVerifyResponse> verifyRamLfeReceipt(
-      final Map<String, Object> receipt,
-      final String outputHex,
-      final ToriiCanonicalRequestAuth canonicalAuth) {
-    return verifyRamLfeReceipt(
-        new RamLfeReceiptVerifyRequest(receipt, outputHex), canonicalAuth);
   }
 
   /** Fetches the public Sora VPN profile. */
@@ -718,9 +553,10 @@ public final class HttpClientTransport implements IrohaClient {
         200);
   }
 
-  /** Quotes the exact unsigned transaction payload before signing. */
+  /** Quotes the exact unsigned payload and its transaction witness before signing. */
   public CompletableFuture<FeeQuoteResponse> quoteFees(
       final Map<String, Object> unsignedPayload,
+      final AuthorityWitness authorityWitness,
       final ToriiCanonicalRequestAuth canonicalAuth) {
     Objects.requireNonNull(unsignedPayload, "unsignedPayload");
     Objects.requireNonNull(canonicalAuth, "canonicalAuth");
@@ -742,6 +578,7 @@ public final class HttpClientTransport implements IrohaClient {
         FeePaymentJson.parse(unsignedPayload.get("fee_payment"), "unsignedPayload.fee_payment");
     final Map<String, Object> requestBody = new LinkedHashMap<>();
     requestBody.put("payload", unsignedPayload);
+    requestBody.put("authority_witness", authorityWitness.boundJson(canonicalAuthority));
     final byte[] body = encodeJsonBody(requestBody);
     return fetchJson(
             buildExactCanonicalJsonPostRequest(
@@ -1930,7 +1767,9 @@ public final class HttpClientTransport implements IrohaClient {
       if (candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_ACCOUNT)
           || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_SIGNATURE)
           || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_TIMESTAMP_MS)
-          || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_NONCE)) {
+          || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_NONCE)
+          || candidate.equalsIgnoreCase(
+              org.hyperledger.iroha.sdk.client.CanonicalRequestSigner.HEADER_PUBLIC_KEY)) {
         throw new IllegalArgumentException(
             "canonical request headers must be supplied only through canonicalAuth");
       }
@@ -2995,55 +2834,6 @@ public final class HttpClientTransport implements IrohaClient {
     return Collections.unmodifiableMap(map);
   }
 
-  static IdentifierResolveRequest buildIdentifierResolveRequest(
-      final String policyId,
-      final String encryptedInputHex,
-      final RamLfeOutputOpening outputOpening) {
-    final String normalizedPolicyId = normalizeNonBlank(policyId, "policyId");
-    final String normalizedEncryptedInput =
-        normalizeEvenLengthHex(encryptedInputHex, "encryptedInputHex");
-    return IdentifierResolveRequest.encrypted(
-        normalizedPolicyId, normalizedEncryptedInput, outputOpening);
-  }
-
-  static RamLfeExecuteRequest buildRamLfeExecuteRequest(final String encryptedInputHex) {
-    final String normalizedEncryptedInput =
-        normalizeEvenLengthHex(encryptedInputHex, "encryptedInputHex");
-    return RamLfeExecuteRequest.encrypted(normalizedEncryptedInput);
-  }
-
-  static Map<String, Object> buildIdentifierResolvePayload(
-      final String policyId,
-      final String encryptedInputHex,
-      final RamLfeOutputOpening outputOpening) {
-    final String normalizedPolicyId = normalizeNonBlank(policyId, "policyId");
-    final String normalizedEncryptedInput =
-        normalizeEvenLengthHex(encryptedInputHex, "encryptedInputHex");
-    final Map<String, Object> payload = new LinkedHashMap<>();
-    payload.put("policy_id", normalizedPolicyId);
-    payload.put("encrypted_input", normalizedEncryptedInput);
-    payload.put("output_opening", Objects.requireNonNull(outputOpening, "outputOpening").toJsonMap());
-    return payload;
-  }
-
-  static Map<String, Object> buildRamLfeExecutePayload(final String encryptedInputHex) {
-    final String normalizedEncryptedInput =
-        normalizeEvenLengthHex(encryptedInputHex, "encryptedInputHex");
-    final Map<String, Object> payload = new LinkedHashMap<>();
-    payload.put("encrypted_input", normalizedEncryptedInput);
-    return payload;
-  }
-
-  static Map<String, Object> buildRamLfeReceiptVerifyPayload(
-      final Map<String, Object> receipt, final String outputHex) {
-    final Map<String, Object> payload = new LinkedHashMap<>();
-    payload.put("receipt", new LinkedHashMap<>(Objects.requireNonNull(receipt, "receipt")));
-    if (outputHex != null) {
-      payload.put("output_hex", normalizeEvenLengthHex(outputHex, "outputHex"));
-    }
-    return payload;
-  }
-
   static Map<String, Object> buildVpnQuoteCreatePayload(
       final String exitClass,
       final String meteringPublicKeyHex) {
@@ -3306,21 +3096,27 @@ public final class HttpClientTransport implements IrohaClient {
 
   private static boolean sameCanonicalAccountId(final String left, final String right) {
     try {
-      return AccountAddress.parseEncodedIgnoringCurveSupport(left, null)
+      return AccountAddress.parseEncoded(left, null)
           .canonicalHex()
           .equals(
-              AccountAddress.parseEncodedIgnoringCurveSupport(right, null).canonicalHex());
+              AccountAddress.parseEncoded(right, null).canonicalHex());
     } catch (final AccountAddress.AccountAddressException exception) {
       return false;
     }
   }
 
 
+  private static String requireVerifierBackendRegistryLabel(final String backend) {
+    if (backend == null) {
+      throw new IllegalArgumentException("backend must not be null");
+    }
+    return VerifyingKeyBackendTag.requireVerifierBackendRegistryLabelV1(backend, "backend");
+  }
+
   static Map<String, Object> buildVerifyingKeyRegisterPayload(
       final VerifyingKeyRegisterRequest request) {
     Objects.requireNonNull(request, "request");
-    final String backend =
-        VerifyingKeyBackendTag.requireVerifierBackendRegistryLabelV1(request.backend(), "backend");
+    final String backend = requireVerifierBackendRegistryLabel(request.backend());
     final VerifyingKeyPayload vkPayload =
         normalizeVerifierBytes(request.verifyingKeyBytes(), request.verifyingKeyLength());
     final String commitmentHex = normalizeOptionalHex32(request.commitmentHex(), "commitmentHex");
@@ -3356,8 +3152,7 @@ public final class HttpClientTransport implements IrohaClient {
   static Map<String, Object> buildVerifyingKeyUpdatePayload(
       final VerifyingKeyUpdateRequest request) {
     Objects.requireNonNull(request, "request");
-    final String backend =
-        VerifyingKeyBackendTag.requireVerifierBackendRegistryLabelV1(request.backend(), "backend");
+    final String backend = requireVerifierBackendRegistryLabel(request.backend());
     final VerifyingKeyPayload vkPayload =
         normalizeVerifierBytes(request.verifyingKeyBytes(), request.verifyingKeyLength());
     final String commitmentHex = normalizeOptionalHex32(request.commitmentHex(), "commitmentHex");

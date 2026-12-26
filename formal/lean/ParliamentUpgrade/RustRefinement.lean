@@ -219,16 +219,17 @@ theorem activated_certificate {h : G3Rust.Host} {ctx : Context} {d : BindingRust
     (certificate : CheckedCertificate p ctx.network calls)
     (ok : G3Rust.rustApply h (custodyContext ctx e xs payload) p.certificate before = ⟨true, after, some receipt⟩)
     (enacted : after.terminal = some .enacted)
-    (signed : AttestationRust.Trace (scheduled ctx.atPass cs proposed notice) votes)
+    (signed : AttestationRust.Trace (scheduled ctx.atPass cs proposed notice (ctx.supportWindow cs)) votes)
     (activate : ActivationRust.runRow b cs.id
-      { scheduled ctx.atPass cs proposed notice with attestations := votes } s x = some row)
+      { scheduled ctx.atPass cs proposed notice (ctx.supportWindow cs) with attestations := votes } s x = some row)
     (activated : row.outcome = .activated) :
     Parliament.ApprovalRule .policy p.emergency p.evidence.policy.tally ∧
     after.receipt = some ⟨p.attempt, ctx.atPass, .enacted⟩ ∧
     ReceiptRefinement.admit e (raw payload receipt) xs = (none, xs ++ [raw payload receipt]) ∧
-    s.selection = cs.predecessor ∧ row.store.selection = cs.successor ∧ cs.effective = b.height ∧
-    ∃ digest, b.digest = some digest ∧ ∀ v ∈ b.committee, ∃ a ∈ votes,
-      Upgrade.Counted b.verify v cs.id b.height digest a ∧ BoundTo a cs := by
+    s.selection = cs.predecessor ∧ row.store.selection = cs.successor ∧ cs.effective ≤ b.height ∧
+    b.height < Upgrade.windowEnd (Enactment.scheduled ctx.atPass cs proposed notice (ctx.supportWindow cs)) ∧
+    ∀ v ∈ b.committee, ∃ a ∈ votes,
+      Upgrade.Counted b.verify v cs.id b.height a ∧ BoundTo a cs := by
   let actual := custodyContext ctx e xs payload
   have appended := (published_custody (c := ctx) ok).2.2
   have run := certified_step (p := p) (ctx := actual) origin certificate ok
@@ -238,21 +239,23 @@ theorem activated_certificate {h : G3Rust.Host} {ctx : Context} {d : BindingRust
   have blockStep : activateScheduled after votes b s (ActivationRust.checks x) =
       some (.activated, row.store) := by
     simpa [activateScheduled, exactRow, scheduled] using settled
-  obtain ⟨approval, _, _, _, _, _, custody, _, _, pred, succ, height, _, _, counted⟩ :=
+  obtain ⟨approval, _, _, _, _, _, custody, _, _, pred, succ, started, inWindow, _, _, counted⟩ :=
     certified_activation (p := p) (c := ⟨actual, d.model⟩) action run enacted (AttestationRust.trace_recorded signed) blockStep
-  exact ⟨approval, custody, appended, pred, succ, height, counted⟩
+  exact ⟨approval, custody, appended, pred, succ, started, inWindow, counted⟩
 
 theorem runRows_append (b : Upgrade.Block) (start : Upgrade.Store)
-    (xs ys : List ActivationRust.Work) :
+    (xs ys : List ActivationRust.Work) (clear : ActivationRust.Clear b start xs) :
     ActivationRust.runRows b start (xs ++ ys) =
       (ActivationRust.runRows b start xs).bind (fun s => ActivationRust.runRows b s ys) := by
   induction xs generalizing start with
   | nil => rfl
   | cons w xs ih =>
-    simp only [List.cons_append, ActivationRust.runRows]
-    cases ActivationRust.runRow b w.id w.record start (w.observations start) with
+    simp only [List.cons_append, ActivationRust.runRows, ActivationRust.runRowsFrom]
+    cases h : ActivationRust.stepRow b false start w with
     | none => rfl
-    | some row => exact ih row.store
+    | some row =>
+      obtain ⟨noWait, rest⟩ := clear row h
+      simpa [noWait, ActivationRust.runRows] using ih row.store rest
 
 /-- If the certified activation is the final processed row, a successfully finished
 block publishes exactly its successor. Every old descriptor keeps its contents. -/
@@ -260,6 +263,7 @@ theorem last_activation_published {b : Upgrade.Block} {start before final : Upgr
     {prefixRows : List ActivationRust.Work} {w : ActivationRust.Work} {row : ActivationRust.RowResult}
     {finish : Upgrade.Store → ActivationRust.FinalChecks} {catalog : Bool}
     (earlier : ActivationRust.runRows b start prefixRows = some before)
+    (clear : ActivationRust.Clear b start prefixRows)
     (step : ActivationRust.runRow b w.id w.record before (w.observations before) = some row)
     (activated : row.outcome = .activated)
     (finished : ActivationRust.runBlock catalog b start (prefixRows ++ [w]) finish = some final) :
@@ -272,7 +276,9 @@ theorem last_activation_published {b : Upgrade.Block} {start before final : Upgr
   rw [activated] at settled
   obtain ⟨checks, store⟩ := Upgrade.activated_iff.mp settled
   have exactStore : row.store = final := by
-    cases catalog <;> simp [ActivationRust.runBlock, runRows_append, earlier, ActivationRust.runRows,
+    unfold ActivationRust.runBlock at finished
+    rw [runRows_append _ _ _ _ clear, earlier] at finished
+    cases catalog <;> simp [ActivationRust.runRows, ActivationRust.runRowsFrom, ActivationRust.stepRow,
       step] at finished
     exact finished.2
   subst final
@@ -291,7 +297,50 @@ private def hostContext (allocate : Bool) : Context :=
   custodyContext context.toContext (environment allocate) [] fun _ => ()
 
 private def checks : ActivationRust.Observations :=
-  ⟨true, [(some 19, 42)], some 31, true, true, true, none, .supported, fun _ => true, true⟩
+  { predecessorEncodes := true, descriptors := [(some 19, 42)], resolved := some 31
+    capacity := true, transitions := true, migration := true, sccpVerifiers := true
+    stranded := none, support := .supported, native := fun _ => true
+    installs := true }
+
+/-- Even unanimous support cannot drop the verifier or strand outstanding accounting. -/
+theorem sccp_lapse :
+    let run := fun obs => (ActivationRust.runRow block change.id
+      { Examples.scheduled with attestations := votes } store obs).map fun row =>
+        (row.outcome, row.store.selection, row.store.definitions 19)
+    run { checks with sccpVerifiers := false } = some (.lapsed, 30, none) ∧
+    run { checks with native := fun check => check != .sccpAccounting } =
+      some (.lapsed, 30, none) := ⟨rfl, rfl⟩
+
+private def outcome (x : ActivationRust.Observations) :=
+  (ActivationRust.runRow block change.id { Examples.scheduled with attestations := votes }
+    store x).map fun row => (row.outcome, row.store.selection, row.store.definitions 19)
+
+/-- Unanimous support cannot install an infeasible ballot policy. A local refusal to
+measure capacity stops the block before publishing even a lapse. -/
+theorem ballot_capacity_lapse_or_refusal :
+    outcome { checks with native := fun check => check != .ballotCapacity } =
+      some (.lapsed, 30, none) ∧
+    outcome { checks with support := .refusal } = none :=
+  ⟨rfl, rfl⟩
+
+/-- The shared verifier check can lapse a change before release support is needed.
+An otherwise applicable successor missing a definition stops the node before
+the accounting check or any row writes, even if the final check would pass. -/
+theorem sccp_missing_release_stops :
+    let unsupported := { checks with
+      support := .missing
+      native := fun check => check != .sccpAccounting }
+    outcome { checks with support := .missing, sccpVerifiers := false } = some (.lapsed, 30, none) ∧
+    outcome unsupported = none ∧
+    ActivationRust.runBlock true block store
+      [⟨change.id, { Examples.scheduled with attestations := votes }, fun _ => unsupported⟩]
+      (fun _ => ⟨.supported, true, true⟩) = none :=
+  ⟨rfl, rfl, rfl⟩
+
+theorem service_checks_can_lapse :
+    outcome { checks with native := fun check => check != .soracloud } = some (.lapsed, 30, none) ∧
+    outcome { checks with native := fun check => check != .replication } = some (.lapsed, 30, none) :=
+  ⟨rfl, rfl⟩
 
 /-- These source-derived functions can really publish. The same fixture also exercises
 the receipt allocator's refusal and the missing-validator lapse. -/

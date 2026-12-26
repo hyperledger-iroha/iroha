@@ -68,7 +68,7 @@ fn sccp_exempt_cap_is_judged_against_the_committed_parent_world() {
 }
 
 #[test]
-fn sccp_exempt_cap_counts_eligible_entry_points_of_the_block() {
+fn sccp_exempt_quotas_count_eligible_entry_points_of_the_block() {
     use crate::smartcontracts::isi::sccp::test_support::SampleInstructions;
     use iroha_data_model::{bridge::SccpNetworkV1, isi::sccp::AdvanceSccpLightClientV1};
     use iroha_sccp::light_client::{
@@ -101,14 +101,15 @@ fn sccp_exempt_cap_counts_eligible_entry_points_of_the_block() {
             .into(),
         )
     };
-    let block = SignedBlock::genesis(
-        vec![
-            advance(
-                SccpNetworkV1::EthereumMainnet,
-                SccpLcAdvanceV1::Ethereum(EthereumLcAdvanceV1 {
-                    updates: Vec::new(),
-                }),
-            ),
+    let ethereum = advance(
+        SccpNetworkV1::EthereumMainnet,
+        SccpLcAdvanceV1::Ethereum(EthereumLcAdvanceV1 {
+            updates: Vec::new(),
+        }),
+    );
+    let block = |extra: Option<SignedTransaction>| {
+        let transactions = [
+            ethereum.clone(),
             advance(
                 SccpNetworkV1::BscMainnet,
                 SccpLcAdvanceV1::Bsc(BscLcAdvanceV1 { steps: Vec::new() }),
@@ -125,28 +126,31 @@ fn sccp_exempt_cap_counts_eligible_entry_points_of_the_block() {
             ),
             signed(SampleInstructions::advance().into()),
             crate::smartcontracts::isi::sccp::test_support::sample_signed_transaction(),
-        ],
-        key_pair.private_key(),
-        None,
-        None,
-    );
-    assert_eq!(block.network_entrypoints().count(), 5);
-    let with_cap = |cap| {
+        ];
+        SignedBlock::genesis(
+            transactions.into_iter().chain(extra).collect(),
+            key_pair.private_key(),
+            None,
+            None,
+        )
+    };
+    assert_eq!(block(None).network_entrypoints().count(), 5);
+    let check = |block: &SignedBlock| {
         let state = crate::smartcontracts::isi::sccp::test_support::blank_state();
-        let mut parameters = iroha_data_model::sccp::params::SccpParametersV1::taira_default();
-        parameters.max_exempt_transactions_per_block = cap;
         let mut world = state.world.block();
-        *world.sccp_parameters.get_mut() = Some(parameters);
+        *world.sccp_parameters.get_mut() =
+            Some(iroha_data_model::sccp::params::SccpParametersV1::taira_default());
         world.commit();
         ValidBlock::validate_sccp_exempt_cap_against(
-            &block,
+            block,
             &crate::smartcontracts::isi::sccp::eligibility::Current(&state.world.view()),
             None,
             false,
         )
     };
-    with_cap(2).expect("two eligible transactions fit a cap of two");
-    let error = with_cap(1).expect_err("the second eligible transaction exceeds the cap");
+    check(&block(None)).expect("one keeper advance of each network");
+    let error = check(&block(Some(ethereum.clone())))
+        .expect_err("the second advance of one network exceeds its quota");
     assert!(error.to_string().contains("fee-exempt"), "{error}");
 }
 

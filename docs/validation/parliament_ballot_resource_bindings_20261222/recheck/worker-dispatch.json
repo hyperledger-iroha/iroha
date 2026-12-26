@@ -1,0 +1,210 @@
+{
+  "actual_dispatch_verified": false,
+  "assumptions": [
+    "Ordinary successful 32-byte construction and the specified provider path on the named images.",
+    "ABI-conforming calls, disjoint stack locals and outputs, stable mapping and correct relocation.",
+    "Execution follows the reviewed graph, without indirect or exceptional entry into a handoff."
+  ],
+  "complete_native_cost_certificate": false,
+  "complete_workspace_certificate": false,
+  "exclusions": [
+    "Seed provenance, runtime branch selection, dynamic reachability, frequency and exceptional execution.",
+    "Other indirect calls, native bodies, stack and wall-clock limits."
+  ],
+  "independent_review": false,
+  "inputs_unchanged": true,
+  "production_qualified": false,
+  "schema": "parliament-arm64-provider-handoff-v1",
+  "timing_sha256": "e544d0e6dceb5cd1ce986e45af5754d6c3cb8e57cffe75fd504a6ab2aad3d6fd",
+  "tool_sha256": {
+    "check_parliament_ballot_canonical_resources.py": "0f136757bad68bad5b902aa5a88591aabb7827eabeec94bb418da42b8c64d0e3",
+    "parliament_ballot_allocator_activation.py": "83d59d7c3bd2f05121d0674bf24a9cea92df45f39c67a68e308de0f41c31dfe0",
+    "parliament_ballot_current_correspondence.py": "3c90c6805dbba9da5b9b1d9beb8fcf612557c815f6f5bbdb8b58602bfc413953",
+    "parliament_ballot_exception_coverage.py": "3693abdecf793fc2d1aac32679cf394c9843c5c3dcbc0befb74510a61db94c4d",
+    "parliament_ballot_worker_dispatch.py": "de6b8d0d7deddc4903532a295e0d708342910d8104512e1a9d5e748a090226e0",
+    "parliament_ballot_worker_exceptions.py": "2dd3af850cf9034e6d18990ad596c01232d4ff169e559051c2f689d13b4d3ef9",
+    "parliament_ballot_worker_expansion.py": "067519ec734320f4f1e7bd2674ee97d17f24ad02f74c78bbdbc655b46c24b1df",
+    "parliament_ballot_worker_provider.py": "e9028daacfe7f99cf84e228e563576a3bcd2ad948e9d311760bb3c2ae1255503",
+    "parliament_ballot_worker_routing.py": "463246316176245b0506c22353bdf9d0d47d2306ed26e5f3272c70a7922db65c",
+    "parliament_ballot_worker_tls.py": "0b7a24e8146cb2d15b657095dcffa0f1fd2cb89c20cd0a0a96b2ad166e480f4e"
+  },
+  "worker_executed": false,
+  "workers": {
+    "canonical/accel": {
+      "binary_sha256": "82c3a38c62dd95a2adfb1c848f5e62ad12d42151e63db21054cb134b2b9340e4",
+      "callers": {
+        "fold": {
+          "caller_instructions_through_fill_call": {
+            "0x10001764c": 26
+          },
+          "constructor_call": "0x1000175f8",
+          "normalized_sha256": "b9b06f7a089f18f5b3259a9aabd3d778d6f5b1f0ba8c3e6b217e9bbaac44db7c"
+        },
+        "leaf": {
+          "caller_instructions_through_fill_call": {
+            "0x100018b54": 27,
+            "0x100018ba0": 30,
+            "0x100018bec": 33
+          },
+          "constructor_call": "0x100018a84",
+          "normalized_sha256": "316a717553f02126bdef6c49e63b4c764bfc39f56cdf8319aef2fcc208c6cb29"
+        },
+        "node": {
+          "caller_instructions_through_fill_call": {
+            "0x10001ac00": 26
+          },
+          "constructor_call": "0x10001ab78",
+          "normalized_sha256": "da189f79281116be1507298fc72a28fb0c12a833ff22b85b4eecf445fae5d2cd"
+        }
+      },
+      "encrypt_target": "0x100021560",
+      "graph_sha256": {
+        "verifier": "6518e1f750b735a48ff9af3249b7e98172cd27a55ebacb278df356bb6a027da8",
+        "worker": "c4ec33044fc7c223b034fbd56c0e79444760fdac6fb6d5d566b7e22c15e9a4e5"
+      },
+      "indirect_fill_sites": [
+        "0x10001ff38",
+        "0x10001ffac"
+      ],
+      "provider_table": {
+        "alignment": 16,
+        "drop_offset": 0,
+        "encrypt_offset": 24,
+        "size": 960,
+        "unslid_address": "0x10013d000"
+      }
+    },
+    "canonical/portable": {
+      "binary_sha256": "cc9ed472024fee376b2a6d356e3eca31c0f045c379c15088e12b7f57722ff028",
+      "callers": {
+        "fold": {
+          "caller_instructions_through_fill_call": {
+            "0x1000184d0": 26
+          },
+          "constructor_call": "0x10001847c",
+          "normalized_sha256": "4dd18c6077ebeb624f1cd9fe94624d3ba9602571e5392bd8557a17d7554d383a"
+        },
+        "leaf": {
+          "caller_instructions_through_fill_call": {
+            "0x100018ed0": 27,
+            "0x100018f1c": 30,
+            "0x100018f68": 33
+          },
+          "constructor_call": "0x100018e00",
+          "normalized_sha256": "316a717553f02126bdef6c49e63b4c764bfc39f56cdf8319aef2fcc208c6cb29"
+        },
+        "node": {
+          "caller_instructions_through_fill_call": {
+            "0x100019ffc": 23
+          },
+          "constructor_call": "0x100019f84",
+          "normalized_sha256": "0b49c77a8fc4e3a8f12236c75955f2b45cfcd1cfc524d12cc45cb779cd760401"
+        }
+      },
+      "encrypt_target": "0x10001ef98",
+      "graph_sha256": {
+        "verifier": "3ee2163767c4b66729520e22e82c8d4e7222f2ada6b3480a3ae556f252d575fe",
+        "worker": "fe32085b5a57f11730cbe2f0588505884671375d5d5d41aaecc0efb2e1b278a7"
+      },
+      "indirect_fill_sites": [
+        "0x100024de4",
+        "0x100024e58"
+      ],
+      "provider_table": {
+        "alignment": 8,
+        "drop_offset": 0,
+        "encrypt_offset": 24,
+        "size": 960,
+        "unslid_address": "0x100141c18"
+      }
+    },
+    "charged/accel": {
+      "binary_sha256": "77626b7160a1d6e01e0509679f5222ce4eeb15e9a04dc7a28285daf51abe479b",
+      "callers": {
+        "fold": {
+          "caller_instructions_through_fill_call": {
+            "0x100014490": 26
+          },
+          "constructor_call": "0x10001443c",
+          "normalized_sha256": "b9b06f7a089f18f5b3259a9aabd3d778d6f5b1f0ba8c3e6b217e9bbaac44db7c"
+        },
+        "leaf": {
+          "caller_instructions_through_fill_call": {
+            "0x100015994": 27,
+            "0x1000159e0": 30,
+            "0x100015a2c": 33
+          },
+          "constructor_call": "0x1000158c4",
+          "normalized_sha256": "316a717553f02126bdef6c49e63b4c764bfc39f56cdf8319aef2fcc208c6cb29"
+        },
+        "node": {
+          "caller_instructions_through_fill_call": {
+            "0x100017a40": 26
+          },
+          "constructor_call": "0x1000179b8",
+          "normalized_sha256": "da189f79281116be1507298fc72a28fb0c12a833ff22b85b4eecf445fae5d2cd"
+        }
+      },
+      "encrypt_target": "0x10001e3e0",
+      "graph_sha256": {
+        "verifier": "1fb12a76be20ebe4ceae640c47ced8cbacb0e3ca0e92843cc51eabcd5b85fdc1",
+        "worker": "1c8542597c164cd78690e1addd2cd3f1c86ffc29bfbf57ffd54347670e3fbc4f"
+      },
+      "indirect_fill_sites": [
+        "0x10001cdb8",
+        "0x10001ce2c"
+      ],
+      "provider_table": {
+        "alignment": 16,
+        "drop_offset": 0,
+        "encrypt_offset": 24,
+        "size": 960,
+        "unslid_address": "0x1000d0e80"
+      }
+    },
+    "charged/portable": {
+      "binary_sha256": "01e669049dab66ae1cb1426ddff30abefd08ae0be66c00d043e2127c0b0c7e0e",
+      "callers": {
+        "fold": {
+          "caller_instructions_through_fill_call": {
+            "0x100015290": 26
+          },
+          "constructor_call": "0x10001523c",
+          "normalized_sha256": "4dd18c6077ebeb624f1cd9fe94624d3ba9602571e5392bd8557a17d7554d383a"
+        },
+        "leaf": {
+          "caller_instructions_through_fill_call": {
+            "0x100015c90": 27,
+            "0x100015cdc": 30,
+            "0x100015d28": 33
+          },
+          "constructor_call": "0x100015bc0",
+          "normalized_sha256": "316a717553f02126bdef6c49e63b4c764bfc39f56cdf8319aef2fcc208c6cb29"
+        },
+        "node": {
+          "caller_instructions_through_fill_call": {
+            "0x100016dbc": 23
+          },
+          "constructor_call": "0x100016d44",
+          "normalized_sha256": "0b49c77a8fc4e3a8f12236c75955f2b45cfcd1cfc524d12cc45cb779cd760401"
+        }
+      },
+      "encrypt_target": "0x10001bd58",
+      "graph_sha256": {
+        "verifier": "8ee9b39c4012856b00631fc0d9cef215c7570eec3d3c3102a669bb7db11907c5",
+        "worker": "7e2fdf08cadf5babe2f17ff7229988985f071bfa32b55d65f3df192ab2f2cea5"
+      },
+      "indirect_fill_sites": [
+        "0x100021ba4",
+        "0x100021c18"
+      ],
+      "provider_table": {
+        "alignment": 8,
+        "drop_offset": 0,
+        "encrypt_offset": 24,
+        "size": 960,
+        "unslid_address": "0x1000d1a98"
+      }
+    }
+  }
+}

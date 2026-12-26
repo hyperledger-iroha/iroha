@@ -135,8 +135,8 @@ pub enum ParameterDefect {
 /// | [`Self::BoundedF257`] | 197.9 | 161.5 | 146.8 |
 /// | [`Self::RefreshF257`] | 135.3 | 99.0 | 89.8 |
 ///
-/// The C.3 screen requires at least 128 bits on every classical attack under
-/// both BDGL16 and ADPS16, over the recorded Q and QP exposures. ADPS16
+/// The C.3 screen requires at least 128 bits under classical BDGL16 and ADPS16
+/// and quantum ADPS16, over all Q and QP exposures. ADPS16
 /// rejects the affine and refresh candidates. Bounded is inconclusive because
 /// some required attacks returned no cost. The summary records each reason.
 ///
@@ -255,6 +255,10 @@ const F257_N16_SPECIAL_ROOTS: [u64; 2] = [295_068_110_847_664_049, 531_503_295_1
 const BOUNDED_MAIN_PRIMES: usize = 22;
 
 impl BgvCandidate {
+    /// Minimum classical and quantum log2 work required by the parameter screen.
+    /// Passing that screen alone cannot authorize production use.
+    pub const SECURITY_FLOOR_BITS: u32 = 128;
+
     /// Every candidate, smallest first.
     pub const ALL: [Self; 3] = [Self::AffineF257, Self::BoundedF257, Self::RefreshF257];
 
@@ -266,6 +270,25 @@ impl BgvCandidate {
             Self::BoundedF257 => "bgv.f257.n16.q22x50.p2x60",
             Self::RefreshF257 => "bgv.f257.n16.q32x50.p2x60",
         }
+    }
+
+    /// Parameters for full-size arithmetic and independent security review.
+    ///
+    /// Retain the measured main-chain lengths. Raise the degree of both
+    /// rejected shapes, so the measured level capacity need not be traded for
+    /// a shorter public key. The bounded candidate retains its original degree.
+    /// These are distinct identities from the smaller affine and refresh
+    /// measurements. None has complete estimator coverage or application proofs.
+    ///
+    /// # Errors
+    /// Returns a derivation error if the fixed prime/root rule cannot be satisfied.
+    pub fn review_parameters(self) -> Result<BgvParameters, ParameterDefect> {
+        let (log_degree, main_count) = match self {
+            Self::AffineF257 => (15, 6),
+            Self::BoundedF257 => (16, BOUNDED_MAIN_PRIMES),
+            Self::RefreshF257 => (17, 32),
+        };
+        BgvParameters::derive(log_degree, 257, 1, (50, main_count), (60, 2), 2)
     }
 
     /// The pinned parameter set.
@@ -1037,6 +1060,24 @@ mod tests {
 
     fn toy_parameters() -> BgvParameters {
         BgvParameters::derive(4, 257, 1, (30, 3), (31, 2), 2).expect("toy parameters")
+    }
+
+    #[test]
+    fn review_parameters_preserve_levels_and_bind_the_stronger_degrees() {
+        for (candidate, log_degree) in BgvCandidate::ALL.into_iter().zip([15, 16, 17]) {
+            let review = candidate.review_parameters().expect("review geometry");
+            let measured = candidate.parameters();
+            review.validate().unwrap();
+            assert_eq!(review.log_degree, log_degree);
+            assert_eq!(review.main_primes.len(), measured.main_primes.len());
+            assert_eq!(review.special_primes.len(), measured.special_primes.len());
+            assert_eq!(review.error_eta, 21);
+            assert_eq!(review == measured, candidate == BgvCandidate::BoundedF257);
+            assert_eq!(
+                BgvParameters::from_canonical_bytes(&review.canonical_bytes()).unwrap(),
+                review
+            );
+        }
     }
 
     #[test]

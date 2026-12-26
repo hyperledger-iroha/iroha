@@ -49,6 +49,11 @@ pub enum PrivateSettlementValidationError {
     /// Exact public fee intent is structurally invalid.
     #[error("private settlement public fee intent is invalid")]
     InvalidFeeIntent,
+    /// The carried sponsor policy does not bind the sponsor: present for a single-key sponsor,
+    /// absent for a multisig one, or another account's (`specs/account_id_commitment.md`
+    /// sections 5.1 and 6.2).
+    #[error("private settlement sponsor policy does not bind the sponsor")]
+    SponsorWitness,
     /// Canonical encoding unexpectedly failed.
     #[error("private settlement canonical encoding failed")]
     CanonicalEncoding,
@@ -140,6 +145,9 @@ pub enum PrivateSettlementValidationError {
     /// Capsule authenticated data does not match its policy.
     #[error("private settlement audit capsule binding mismatch")]
     AuditCapsuleBindingMismatch,
+    /// Capsule padding class differs from the class its policy revision fixes.
+    #[error("private settlement audit capsule padding class differs from its policy")]
+    AuditCapsulePaddingPolicyMismatch,
     /// Capsule ciphertext does not match its fixed padding class.
     #[error("private settlement audit capsule ciphertext is invalid")]
     InvalidAuditCapsuleCiphertext,

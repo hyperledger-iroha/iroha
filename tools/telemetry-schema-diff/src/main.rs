@@ -154,7 +154,7 @@ struct FieldMismatch {
     field: String,
     difference: String,
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct DiffOutcome {
     summary: Summary,
     intentional_differences: Vec<IntentionalDifference>,
@@ -335,185 +335,136 @@ fn normalize_git_path(path: &Path) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
+impl From<&Signal> for SignalOnlyEntry {
+    fn from(signal: &Signal) -> Self {
+        Self {
+            signal: signal.name.clone(),
+            canonical_name: signal.canonical_name.clone(),
+            channel: signal.channel.clone(),
+            parity: signal.parity.clone(),
+            status: signal.status.clone(),
+            notes: signal.notes.clone(),
+        }
+    }
+}
+
 fn diff_schemas(android: &TelemetrySchema, rust: &TelemetrySchema) -> DiffOutcome {
-    let mut summary = Summary::default();
-    let mut intentional = Vec::new();
-    let mut android_only = Vec::new();
-    let mut rust_only = Vec::new();
-    let mut mismatches = Vec::new();
+    let mut outcome = DiffOutcome::default();
+    // Keep the last Rust definition per canonical name and report unmatched keys in order.
     let mut rust_signals = BTreeMap::new();
     for signal in &rust.signals {
         rust_signals.insert(canonical_signal_name(signal), signal);
     }
-    for a_signal in &android.signals {
-        if let Some(r_signal) = rust_signals.remove(canonical_signal_name(a_signal)) {
-            summary.signals_compared += 1;
-            let (mut signal_intentional, mut signal_mismatches) = diff_signal(a_signal, r_signal);
-            if signal_intentional.is_empty() && signal_mismatches.is_empty() {
-                summary.parity_matches += 1;
-            } else {
-                summary.intentional_differences += signal_intentional.len();
-            }
-            intentional.append(&mut signal_intentional);
-            mismatches.append(&mut signal_mismatches);
+    for signal in &android.signals {
+        if let Some(other) = rust_signals.remove(canonical_signal_name(signal)) {
+            outcome.diff_signal(signal, other);
         } else {
-            summary.android_only_signals += 1;
-            android_only.push(SignalOnlyEntry {
-                signal: a_signal.name.clone(),
-                canonical_name: a_signal.canonical_name.clone(),
-                channel: a_signal.channel.clone(),
-                parity: a_signal.parity.clone(),
-                status: a_signal.status.clone(),
-                notes: a_signal.notes.clone(),
-            });
+            outcome.android_only_signals.push(signal.into());
         }
     }
-    for (_, r_signal) in rust_signals {
-        summary.rust_only_signals += 1;
-        rust_only.push(SignalOnlyEntry {
-            signal: r_signal.name.clone(),
-            canonical_name: r_signal.canonical_name.clone(),
-            channel: r_signal.channel.clone(),
-            parity: r_signal.parity.clone(),
-            status: r_signal.status.clone(),
-            notes: r_signal.notes.clone(),
-        });
-    }
-    let mut policy_violations = Vec::new();
-    policy_violations.extend(policy::check_android_only_signals(&android_only));
-    policy_violations.extend(policy::check_rust_only_signals(&rust_only));
-    policy_violations.extend(check_intentional_statuses(&intentional));
-    DiffOutcome {
-        summary,
-        intentional_differences: intentional,
-        android_only_signals: android_only,
-        rust_only_signals: rust_only,
-        field_mismatches: mismatches,
-        policy_violations,
-    }
+    outcome.rust_only_signals = rust_signals
+        .into_values()
+        .map(SignalOnlyEntry::from)
+        .collect();
+    outcome.summary.android_only_signals = outcome.android_only_signals.len();
+    outcome.summary.rust_only_signals = outcome.rust_only_signals.len();
+    outcome.summary.intentional_differences = outcome.intentional_differences.len();
+
+    let mut violations = policy::check_android_only_signals(&outcome.android_only_signals);
+    violations.extend(policy::check_rust_only_signals(&outcome.rust_only_signals));
+    violations.extend(check_intentional_statuses(&outcome.intentional_differences));
+    outcome.policy_violations = violations;
+    outcome
 }
-fn diff_signal<'a>(
-    android: &'a Signal,
-    rust: &'a Signal,
-) -> (Vec<IntentionalDifference>, Vec<FieldMismatch>) {
-    let mut intentional = Vec::new();
-    let mut mismatches = Vec::new();
-    let mut rust_fields = BTreeMap::new();
-    for field in &rust.fields {
-        rust_fields.insert(canonical_field_name(field), field);
-    }
-    let canonical_signal = canonical_signal_name(android);
-    for a_field in &android.fields {
-        match rust_fields.remove(canonical_field_name(a_field)) {
-            Some(r_field) => {
-                if !field_matches(a_field, r_field) {
-                    if let Some(reason) =
-                        policy::allow_representation_difference(canonical_signal, a_field, r_field)
-                    {
-                        intentional.push(IntentionalDifference {
-                            signal: android.name.clone(),
-                            field: field_display_name(a_field),
-                            difference: describe_difference(Some(a_field), Some(r_field)),
-                            status: Some("policy_allowlisted".into()),
-                            notes: Some(reason.into()),
-                        });
-                    } else if is_intentional(a_field) {
-                        intentional.push(IntentionalDifference {
-                            signal: android.name.clone(),
-                            field: field_display_name(a_field),
-                            difference: describe_difference(Some(a_field), Some(r_field)),
-                            status: a_field.status.clone(),
-                            notes: a_field.notes.clone(),
-                        });
-                    } else {
-                        mismatches.push(FieldMismatch {
-                            signal: android.name.clone(),
-                            field: field_display_name(a_field),
-                            difference: describe_difference(Some(a_field), Some(r_field)),
-                        });
-                    }
-                }
-            }
-            None => {
-                if is_intentional(a_field) {
-                    intentional.push(IntentionalDifference {
-                        signal: android.name.clone(),
-                        field: field_display_name(a_field),
-                        difference: "field missing from Rust schema".to_string(),
-                        status: a_field.status.clone(),
-                        notes: a_field.notes.clone(),
-                    });
+
+impl DiffOutcome {
+    fn diff_signal(&mut self, android: &Signal, rust: &Signal) {
+        let canonical = canonical_signal_name(android);
+        let mut rust_fields = BTreeMap::new();
+        for field in &rust.fields {
+            rust_fields.insert(canonical_field_name(field), field);
+        }
+        let mut identical = true;
+        let mut record =
+            |source: &Field, difference: String, allowance: Option<&str>, declared: bool| {
+                identical = false;
+                let signal = android.name.clone();
+                let field = canonical_field_name(source).to_owned();
+                let (status, notes) = if let Some(reason) = allowance {
+                    (Some("policy_allowlisted".into()), Some(reason.into()))
+                } else if declared {
+                    (source.status.clone(), source.notes.clone())
                 } else {
-                    mismatches.push(FieldMismatch {
-                        signal: android.name.clone(),
-                        field: field_display_name(a_field),
-                        difference: "field missing from Rust schema".to_string(),
+                    self.field_mismatches.push(FieldMismatch {
+                        signal,
+                        field,
+                        difference,
                     });
+                    return;
+                };
+                self.intentional_differences.push(IntentionalDifference {
+                    signal,
+                    field,
+                    difference,
+                    status,
+                    notes,
+                });
+            };
+
+        for field in &android.fields {
+            let (difference, allowance) = match rust_fields.remove(canonical_field_name(field)) {
+                Some(other) => {
+                    let Some(difference) = describe_difference(field, other) else {
+                        continue;
+                    };
+                    (
+                        difference,
+                        policy::allow_representation_difference(canonical, field, other),
+                    )
                 }
-            }
+                None => ("field missing from Rust schema".into(), None),
+            };
+            let declared = matches!(
+                field.parity.as_deref(),
+                Some("intentional_difference" | "android_only")
+            );
+            record(field, difference, allowance, declared);
+        }
+        // Only Android may declare an intentional difference. A Rust-only field needs a policy allowance.
+        for field in rust_fields.into_values() {
+            record(
+                field,
+                "field missing from Android schema".into(),
+                policy::allow_rust_only_field(canonical, field),
+                false,
+            );
+        }
+        self.summary.signals_compared += 1;
+        if identical {
+            self.summary.parity_matches += 1;
         }
     }
-    for (_, r_field) in rust_fields {
-        if let Some(reason) = policy::allow_rust_only_field(canonical_signal, r_field) {
-            intentional.push(IntentionalDifference {
-                signal: android.name.clone(),
-                field: field_display_name(r_field),
-                difference: "field missing from Android schema".to_string(),
-                status: Some("policy_allowlisted".into()),
-                notes: Some(reason.into()),
-            });
-        } else {
-            mismatches.push(FieldMismatch {
-                signal: android.name.clone(),
-                field: field_display_name(r_field),
-                difference: "field missing from Android schema".to_string(),
-            });
-        }
-    }
-    (intentional, mismatches)
 }
-fn field_matches(android: &Field, rust: &Field) -> bool {
-    android.data_type == rust.data_type && android.representation == rust.representation
-}
-fn is_intentional(field: &Field) -> bool {
-    matches!(
-        field.parity.as_deref(),
-        Some("intentional_difference" | "android_only")
-    )
-}
-fn field_display_name(field: &Field) -> String {
-    field
-        .canonical_name
-        .clone()
-        .unwrap_or_else(|| field.name.clone())
-}
-fn describe_difference(android: Option<&Field>, rust: Option<&Field>) -> String {
+
+fn describe_difference(android: &Field, rust: &Field) -> Option<String> {
     let mut parts = Vec::new();
-    if let (Some(a), Some(r)) = (android, rust) {
-        if a.data_type != r.data_type {
-            parts.push(format!(
-                "data_type {:?} vs {:?}",
-                a.data_type.as_deref().unwrap_or("unknown"),
-                r.data_type.as_deref().unwrap_or("unknown")
-            ));
-        }
-        if a.representation != r.representation {
-            parts.push(format!(
-                "representation {:?} vs {:?}",
-                a.representation.as_deref().unwrap_or("n/a"),
-                r.representation.as_deref().unwrap_or("n/a")
-            ));
-        }
-        if parts.is_empty() {
-            parts.push("field definitions differ".to_string());
-        }
-    } else if android.is_some() {
-        parts.push("field missing from Rust schema".to_string());
-    } else if rust.is_some() {
-        parts.push("field missing from Android schema".to_string());
+    if android.data_type != rust.data_type {
+        parts.push(format!(
+            "data_type {:?} vs {:?}",
+            android.data_type.as_deref().unwrap_or("unknown"),
+            rust.data_type.as_deref().unwrap_or("unknown")
+        ));
     }
-    parts.join(", ")
+    if android.representation != rust.representation {
+        parts.push(format!(
+            "representation {:?} vs {:?}",
+            android.representation.as_deref().unwrap_or("n/a"),
+            rust.representation.as_deref().unwrap_or("n/a")
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
+
 fn build_recommendations(
     intentional: &[IntentionalDifference],
     mismatches: &[FieldMismatch],
@@ -579,28 +530,43 @@ fn origin_string(config: Option<&str>, commit: Option<&str>) -> Option<String> {
         .map(str::to_string)
         .or_else(|| commit.map(str::to_string))
 }
-fn write_table_section(
+fn write_table_section<'a, const N: usize>(
     buf: &mut String,
     title: &str,
-    headers: &[&str],
-    rows: impl IntoIterator<Item = Vec<String>>,
+    headers: [&str; N],
+    rows: impl IntoIterator<Item = [&'a str; N]>,
 ) -> Result<()> {
+    let mut rows = rows.into_iter().peekable();
+    if rows.peek().is_none() {
+        return Ok(());
+    }
     writeln!(buf, "\n## {title}\n")?;
     writeln!(buf, "| {} |", headers.join(" | "))?;
-    writeln!(
-        buf,
-        "|{}|",
-        headers
-            .iter()
-            .map(|_| "--------")
-            .collect::<Vec<_>>()
-            .join("|")
-    )?;
+    for _ in headers {
+        buf.push_str("|--------");
+    }
+    buf.push_str("|\n");
     for row in rows {
-        writeln!(buf, "| {} |", row.join(" | "))?;
+        for cell in row {
+            buf.push_str("| ");
+            append_markdown_cell(buf, cell);
+            buf.push(' ');
+        }
+        buf.push_str("|\n");
     }
     Ok(())
 }
+
+fn append_markdown_cell(buf: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '\n' | '\r' => buf.push_str("<br>"),
+            '|' => buf.push_str(r"\|"),
+            _ => buf.push(ch),
+        }
+    }
+}
+
 fn write_markdown_header(report: &DiffReport, buf: &mut String) -> Result<()> {
     let android_origin = origin_string(
         report.android_config.as_deref(),
@@ -619,108 +585,83 @@ fn write_markdown_header(report: &DiffReport, buf: &mut String) -> Result<()> {
     writeln!(buf, "- Rust origin: `{rust_origin}`")?;
     Ok(())
 }
-fn write_summary_section(report: &DiffReport, buf: &mut String) -> Result<()> {
-    let summary_rows = [
-        (
-            "Signals compared",
-            report.summary.signals_compared.to_string(),
-        ),
-        ("Parity matches", report.summary.parity_matches.to_string()),
+fn write_markdown_tables(report: &DiffReport, buf: &mut String) -> Result<()> {
+    let summary = [
+        ("Signals compared", report.summary.signals_compared),
+        ("Parity matches", report.summary.parity_matches),
         (
             "Intentional differences",
-            report.summary.intentional_differences.to_string(),
+            report.summary.intentional_differences,
         ),
-        (
-            "Android-only signals",
-            report.summary.android_only_signals.to_string(),
-        ),
-        (
-            "Rust-only signals",
-            report.summary.rust_only_signals.to_string(),
-        ),
-        (
-            "Field mismatches",
-            report.field_mismatches.len().to_string(),
-        ),
-        (
-            "Policy violations",
-            report.policy_violations.len().to_string(),
-        ),
-    ];
+        ("Android-only signals", report.summary.android_only_signals),
+        ("Rust-only signals", report.summary.rust_only_signals),
+        ("Field mismatches", report.field_mismatches.len()),
+        ("Policy violations", report.policy_violations.len()),
+    ]
+    .map(|(label, count)| (label, count.to_string()));
     write_table_section(
         buf,
         "Summary",
-        &["Metric", "Count"],
-        summary_rows
-            .into_iter()
-            .map(|(label, value)| vec![label.to_string(), value]),
-    )
-}
-fn write_intentional_differences_section(report: &DiffReport, buf: &mut String) -> Result<()> {
-    if report.intentional_differences.is_empty() {
-        return Ok(());
-    }
+        ["Metric", "Count"],
+        summary
+            .iter()
+            .map(|(label, value)| [*label, value.as_str()]),
+    )?;
     write_table_section(
         buf,
         "Intentional differences",
-        &["Signal", "Field", "Difference", "Status", "Notes"],
+        ["Signal", "Field", "Difference", "Status", "Notes"],
         report.intentional_differences.iter().map(|entry| {
-            vec![
-                escape_markdown_cell(&entry.signal),
-                escape_markdown_cell(&entry.field),
-                escape_markdown_cell(&entry.difference),
-                escape_markdown_cell(entry.status.as_deref().unwrap_or("—")),
-                escape_markdown_cell(entry.notes.as_deref().unwrap_or("—")),
+            [
+                entry.signal.as_str(),
+                entry.field.as_str(),
+                entry.difference.as_str(),
+                entry.status.as_deref().unwrap_or("—"),
+                entry.notes.as_deref().unwrap_or("—"),
             ]
         }),
-    )
-}
-fn write_signal_only_section(
-    buf: &mut String,
-    title: &str,
-    entries: &[SignalOnlyEntry],
-) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    write_table_section(
-        buf,
-        title,
-        &["Signal", "Channel", "Status", "Notes"],
-        entries.iter().map(|entry| {
-            vec![
-                escape_markdown_cell(&entry.signal),
-                escape_markdown_cell(entry.channel.as_deref().unwrap_or("—")),
-                escape_markdown_cell(entry.status.as_deref().unwrap_or("—")),
-                escape_markdown_cell(entry.notes.as_deref().unwrap_or("—")),
-            ]
-        }),
-    )
-}
-fn write_field_mismatch_section(report: &DiffReport, buf: &mut String) -> Result<()> {
-    if report.field_mismatches.is_empty() {
-        return Ok(());
+    )?;
+    for (title, entries) in [
+        ("Android-only signals", &report.android_only_signals),
+        ("Rust-only signals", &report.rust_only_signals),
+    ] {
+        write_table_section(
+            buf,
+            title,
+            ["Signal", "Channel", "Status", "Notes"],
+            entries.iter().map(|entry| {
+                [
+                    entry.signal.as_str(),
+                    entry.channel.as_deref().unwrap_or("—"),
+                    entry.status.as_deref().unwrap_or("—"),
+                    entry.notes.as_deref().unwrap_or("—"),
+                ]
+            }),
+        )?;
     }
     write_table_section(
         buf,
         "Unexpected field mismatches",
-        &["Signal", "Field", "Difference"],
-        report.field_mismatches.iter().map(|mismatch| {
-            vec![
-                escape_markdown_cell(&mismatch.signal),
-                escape_markdown_cell(&mismatch.field),
-                escape_markdown_cell(&mismatch.difference),
+        ["Signal", "Field", "Difference"],
+        report.field_mismatches.iter().map(|entry| {
+            [
+                entry.signal.as_str(),
+                entry.field.as_str(),
+                entry.difference.as_str(),
             ]
         }),
     )
 }
+
 fn write_policy_violations_section(report: &DiffReport, buf: &mut String) -> Result<()> {
     if report.policy_violations.is_empty() {
         return Ok(());
     }
     writeln!(buf, "\n## Policy violations\n")?;
     for violation in &report.policy_violations {
-        writeln!(buf, "- {}", escape_markdown_cell(violation))?;
+        buf.push_str("- ");
+        append_markdown_cell(buf, violation);
+        buf.push('\n');
     }
     Ok(())
 }
@@ -740,20 +681,9 @@ fn write_markdown_summary(report: &DiffReport, path: &Path) -> Result<()> {
     }
     let mut buf = String::new();
     write_markdown_header(report, &mut buf)?;
-    write_summary_section(report, &mut buf)?;
-    write_intentional_differences_section(report, &mut buf)?;
-    write_signal_only_section(
-        &mut buf,
-        "Android-only signals",
-        &report.android_only_signals,
-    )?;
-    write_signal_only_section(&mut buf, "Rust-only signals", &report.rust_only_signals)?;
-    write_field_mismatch_section(report, &mut buf)?;
+    write_markdown_tables(report, &mut buf)?;
     write_policy_violations_section(report, &mut buf)?;
     persist_markdown(&buf, path)
-}
-fn escape_markdown_cell(value: &str) -> String {
-    value.replace(['\n', '\r'], "<br>").replace('|', r"\|")
 }
 fn write_policy_summary(report: &DiffReport, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -1531,6 +1461,60 @@ mod tests {
         assert_eq!(mismatched, ["a", "z"]);
     }
     #[test]
+    fn mixed_differences_keep_policy_precedence_and_signal_counts() {
+        let mut tier = field("tier", "string");
+        tier.canonical_name = Some("device_tier".into());
+        tier.representation = Some("bucketed".into());
+        tier.parity = Some("intentional_difference".into());
+        tier.status = Some("pending".into());
+
+        let mut local = field("local", "u64");
+        local.parity = Some("android_only".into());
+        local.status = Some("accepted".into());
+        local.notes = Some("local data".into());
+        let mut device = signal("device", vec![tier, local, field("changed", "string")]);
+        device.canonical_name = Some("attestation.result".into());
+        let android = schema_from_signals(vec![device, signal("same", vec![])]);
+
+        let mut changed = field("changed", "bytes");
+        changed.representation = Some("raw".into());
+        let mut extra = field("extra", "u64");
+        extra.parity = Some("intentional_difference".into());
+        let fields = vec![field("device_tier", "string"), changed, extra];
+        let rust = schema_from_signals(vec![
+            signal("same", vec![]),
+            signal("attestation.result", fields),
+        ]);
+        let outcome = diff_schemas(&android, &rust);
+        assert_eq!(
+            outcome.summary,
+            Summary {
+                signals_compared: 2,
+                parity_matches: 1,
+                intentional_differences: 2,
+                ..Summary::default()
+            }
+        );
+        assert!(outcome.policy_violations.is_empty());
+        let [tier, local] = &outcome.intentional_differences[..] else {
+            panic!("expected two intentional differences")
+        };
+        assert_eq!(tier.signal, "device");
+        assert_eq!(tier.field, "device_tier");
+        assert_eq!(tier.status.as_deref(), Some("policy_allowlisted"));
+        assert_eq!(local.notes.as_deref(), Some("local data"));
+        assert_eq!(local.difference, "field missing from Rust schema");
+        let [changed, extra] = &outcome.field_mismatches[..] else {
+            panic!("expected two unexpected differences")
+        };
+        assert_eq!(
+            changed.difference,
+            r#"data_type "string" vs "bytes", representation "n/a" vs "raw""#
+        );
+        assert_eq!(extra.difference, "field missing from Android schema");
+    }
+
+    #[test]
     fn intentional_difference_reported() {
         let android_field = Field {
             parity: Some("intentional_difference".into()),
@@ -1992,17 +1976,22 @@ mod tests {
         write_table_section(
             &mut buf,
             "Example",
-            &["Column A", "Column B"],
-            [vec!["foo".into(), "bar".into()]],
+            ["Column A", "Column B"],
+            [["foo", "bar"], ["line\r\nbreak", "a|b"]],
         )
         .expect("table renders");
         assert!(buf.contains("## Example"), "title section present");
         assert!(buf.contains("| Column A | Column B |"), "header rendered");
         assert!(buf.contains("| foo | bar |"), "row rendered");
+        assert!(buf.ends_with("| line<br><br>break | a\\|b |\n"));
+        let previous = buf.len();
+        write_table_section(&mut buf, "Empty", ["Column"], []).unwrap();
+        assert_eq!(buf.len(), previous);
     }
     #[test]
     fn markdown_cell_escapes_pipes_and_newlines() {
-        let escaped = escape_markdown_cell("a|b\nc\rd");
+        let mut escaped = String::new();
+        append_markdown_cell(&mut escaped, "a|b\nc\rd");
         assert_eq!(escaped, r"a\|b<br>c<br>d");
     }
     #[test]

@@ -49,7 +49,7 @@ fn lifecycle_selected_frame_ceiling_preserves_smaller_output_bounds() {
 }
 
 fn insert(
-    tx: &mut SetTransaction<'_>,
+    tx: &mut SetTransaction<'_, '_>,
     name: &str,
     kind: TriggerLifecycleStateKindV1,
     repeats: u32,

@@ -11,7 +11,8 @@ use std::alloc::Layout;
 
 use iroha_allocation::{
     AllocationBudget, AllocationCharge, AllocationRefusal, AllocationReservation, ChargedBuffer,
-    RetainedPayload,
+    ChargedBufferError, ChargedShared, PrepaidBufferError, PrepaidSharedError,
+    ReservedChargedShared, RetainedPayload, shared::ErasedShared,
 };
 use iroha_data_model::sumeragi_lanes::SumeragiLaneFrontier;
 use iroha_model_base::topology::LaneId;
@@ -36,7 +37,8 @@ impl LaneAuthorityRead {
         source: &LanePayload,
         incarnation: &[u8; 32],
         budget: &AllocationBudget,
-    ) -> Result<AuthorityConfig, LanePayloadError> {
+        shared: bool,
+    ) -> Result<PreparedConfig, LanePayloadError> {
         if !source.belongs_to(budget) {
             return Err(LanePayloadError::Source);
         }
@@ -62,13 +64,17 @@ impl LaneAuthorityRead {
         if raw.frontier()? != genesis {
             return Err(LanePayloadError::Source);
         }
-        let demand = raw.demand()?;
+        let mut demand = raw.demand()?;
+        if shared {
+            demand = demand.with_shell()?;
+        }
         // Construction is declared before every detached value, so its ledger outlives all
         // payload destruction on ordinary failure. An unwind conservatively retains credit.
         let mut construction = Construction::new(demand, budget)?;
+        let shell = shared.then(|| construction.shell()).transpose()?;
         let mut members =
             ChargedBuffer::from_reservation(raw.count, &mut construction.reservation)?;
-        raw.visit(|key, _pop| {
+        raw.visit(|_, key, _pop| {
             let mut bytes =
                 ChargedBuffer::from_reservation(key.len(), &mut construction.reservation)?;
             bytes.append(key).map_err(|_| LanePayloadError::Source)?;
@@ -95,8 +101,9 @@ impl LaneAuthorityRead {
             params: raw.params.to_core(),
         };
         let config = construction.finish(config, budget)?;
-        Ok(AuthorityConfig {
+        Ok(PreparedConfig {
             config,
+            shell,
             lane: raw.lane,
             genesis,
             demotion_window: raw.demotion_window,
@@ -104,7 +111,14 @@ impl LaneAuthorityRead {
     }
 
     fn prepare(&self, budget: &AllocationBudget) -> Result<AuthorityConfig, LanePayloadError> {
-        Self::prepare_source(&self.source, &self.incarnation, budget)
+        let prepared = Self::prepare_source(&self.source, &self.incarnation, budget, true)?;
+        let shell = prepared.shell.ok_or(LanePayloadError::Source)?;
+        Ok(AuthorityConfig {
+            config: shell.initialize(prepared.config),
+            lane: prepared.lane,
+            genesis: prepared.genesis,
+            demotion_window: prepared.demotion_window,
+        })
     }
 
     /// Retain the same source and selection on every error; no graph is allocated before its
@@ -128,8 +142,17 @@ impl LaneAuthorityRead {
     }
 }
 
-struct AuthorityConfig {
+/// One funded configuration, with the prepaid control block that may share it.
+struct PreparedConfig {
     config: RetainedPayload<HeightConfig>,
+    shell: Option<ReservedChargedShared<RetainedPayload<HeightConfig>>>,
+    lane: LaneId,
+    genesis: SumeragiLaneFrontier,
+    demotion_window: u64,
+}
+
+struct AuthorityConfig {
+    config: ChargedShared<RetainedPayload<HeightConfig>>,
     lane: LaneId,
     genesis: SumeragiLaneFrontier,
     demotion_window: u64,
@@ -166,7 +189,14 @@ impl LaneAuthority {
         self.authority.lane
     }
     pub(crate) fn belongs_to(&self, budget: &AllocationBudget) -> bool {
-        self.source.belongs_to(budget) && self.authority.config.belongs_to(budget)
+        self.source.belongs_to(budget)
+            && self.authority.config.belongs_to(budget)
+            && RetainedPayload::belongs_to(&self.authority.config, budget)
+    }
+    /// Share the original funded configuration. No allocation or copy occurs. Its charges stay
+    /// in the original pool until the last clone drops, also after this authority retires.
+    pub(crate) fn shared_config(&self) -> ErasedShared<HeightConfig> {
+        self.authority.config.clone().project(RetainedPayload::get)
     }
     /// Acquire a second exact configuration from these same original creation bytes. No
     /// generic clone occurs; every key/vector/epoch and ledger allocation is prepaid in the
@@ -178,8 +208,8 @@ impl LaneAuthority {
         if !self.belongs_to(budget) {
             return Err(LanePayloadError::Source);
         }
-        LaneAuthorityRead::prepare_source(&self.source, &self.incarnation, budget)
-            .map(|authority| authority.config)
+        LaneAuthorityRead::prepare_source(&self.source, &self.incarnation, budget, false)
+            .map(|prepared| prepared.config)
     }
 
     /// Verify the latest retained custody against this exact original creation. Historical
@@ -242,13 +272,13 @@ impl LaneAuthority {
     /// into bounded stack storage. `PoPs` borrow the original retained creation record.
     pub(crate) fn visit_members<'a>(
         &'a self,
-        mut visit: impl FnMut(&[u8], &'a [u8]) -> Result<(), LanePayloadError>,
+        visit: impl FnMut(iroha_crypto::Algorithm, &[u8], &'a [u8]) -> Result<(), LanePayloadError>,
     ) -> Result<(), LanePayloadError> {
         let encoded = self
             .source
             .lane_record(&self.incarnation)?
             .ok_or(LanePayloadError::Source)?;
-        RawAuthority::parse(encoded)?.visit(|key, pop| visit(key, pop))
+        RawAuthority::parse(encoded)?.visit(visit)
     }
 }
 
@@ -259,6 +289,16 @@ fn array<T>(length: usize) -> Result<Layout, AllocationRefusal> {
 struct Demand {
     bytes: usize,
     charges: usize,
+}
+impl Demand {
+    /// Include the control block through which an installed authority shares its configuration.
+    fn with_shell(mut self) -> Result<Self, AllocationRefusal> {
+        self.bytes = self
+            .bytes
+            .checked_add(ChargedShared::<RetainedPayload<HeightConfig>>::allocation_layout().size())
+            .ok_or(AllocationRefusal::DemandOverflow)?;
+        Ok(self)
+    }
 }
 struct Construction {
     reservation: AllocationReservation,
@@ -280,6 +320,17 @@ impl Construction {
         Ok(Self {
             reservation,
             charges: Some(charges),
+        })
+    }
+    /// Allocate the prepaid control block before any configuration field exists.
+    fn shell(
+        &mut self,
+    ) -> Result<ReservedChargedShared<RetainedPayload<HeightConfig>>, LanePayloadError> {
+        ChargedShared::reserve_from(&mut self.reservation).map_err(|error| match error {
+            PrepaidSharedError::Reservation(_) => LanePayloadError::Source,
+            PrepaidSharedError::Allocator { requested_bytes } => LanePayloadError::Materialization(
+                PrepaidBufferError::Allocation(ChargedBufferError::Allocator { requested_bytes }),
+            ),
         })
     }
     #[allow(

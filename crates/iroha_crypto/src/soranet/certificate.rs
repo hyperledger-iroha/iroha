@@ -39,6 +39,8 @@ pub const SRC_V2_MAX_ENDPOINT_TAGS: usize = 8;
 pub const SRC_V2_MAX_ENDPOINT_TAG_BYTES: usize = 64;
 /// Number of handshake suites defined by the v2 certificate schema.
 pub const SRC_V2_MAX_HANDSHAKE_SUITES: usize = 2;
+/// Tag of a relay endpoint that serves only SoraNet private reads.
+pub const PRIVATE_READ_ENDPOINT_TAG: &str = "private-read";
 const SRC_V2_CERTIFICATE_FIELDS: u64 = 17;
 const SRC_V2_BUNDLE_FIELDS: u64 = 2;
 const SRC_V2_SIGNATURE_FIELDS: u64 = 2;
@@ -403,45 +405,13 @@ pub fn validate_quic_multiaddr(addr: &str) -> Result<(), CertificateError> {
 }
 /// Return whether an IP literal is suitable for a public `SoraNet` relay endpoint.
 ///
-/// Loopback, private, link-local, shared, documentation, benchmarking,
-/// transition, multicast, unspecified, and otherwise reserved ranges are
-/// rejected. DNS consumers must apply this predicate to every answer before
-/// pinning one exact address for the connection.
+/// This is [`crate::is_public_ip`], except that a relay may be named by the
+/// IPv4-mapped form of its public address. DNS consumers must apply this
+/// predicate to every answer before pinning one exact address for the
+/// connection.
 #[must_use]
 pub fn is_public_relay_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [first, second, third, _] = ip.octets();
-            !matches!(
-                (first, second, third),
-                (0 | 10 | 127 | 224..=255, _, _)
-                    | (169, 254, _)
-                    | (192, 0, 0 | 2)
-                    | (192, 88, 99)
-                    | (192, 168, _)
-                    | (198, 18 | 19, _)
-                    | (198, 51, 100)
-                    | (203, 0, 113)
-                    | (100, 64..=127, _)
-                    | (172, 16..=31, _)
-            )
-        }
-        IpAddr::V6(ip) => {
-            if let Some(mapped) = ip.to_ipv4_mapped() {
-                return is_public_relay_ip(IpAddr::V4(mapped));
-            }
-            let segments = ip.segments();
-            segments[0] & 0xe000 == 0x2000
-                && !ip.is_unspecified()
-                && !ip.is_loopback()
-                && !ip.is_multicast()
-                && segments[0] & 0xfe00 != 0xfc00
-                && segments[0] & 0xffc0 != 0xfe80
-                && segments[0] != 0x2002
-                && !(segments[0] == 0x2001 && (segments[1] <= 0x01ff || segments[1] == 0x0db8))
-                && !(segments[0] == 0x3fff && segments[1] & 0xf000 == 0)
-        }
-    }
+    crate::is_public_ip(ip.to_canonical())
 }
 /// Validate the canonical DNS name used for relay TLS authentication.
 ///
@@ -480,6 +450,30 @@ pub fn select_vpn_endpoint(
         .ok_or_else(|| CertificateError::InvalidFieldValue {
             field: "certificate.endpoints",
             reason: "must advertise at least one endpoint tagged for VPN".to_owned(),
+        })
+}
+/// Select the endpoint of a relay's general circuit listener.
+///
+/// The private-read service has a listener, a protocol name and a TLS key of its own, so its
+/// endpoints do not count. The relay and its clients use this one rule: the lowest numeric
+/// priority wins, followed by canonical multiaddr, TLS name, and SPKI bytes.
+#[must_use]
+pub fn select_circuit_endpoint(endpoints: &[RelayEndpointV2]) -> Option<&RelayEndpointV2> {
+    endpoints
+        .iter()
+        .filter(|endpoint| {
+            endpoint
+                .tags
+                .iter()
+                .all(|tag| tag != PRIVATE_READ_ENDPOINT_TAG)
+        })
+        .min_by_key(|endpoint| {
+            (
+                endpoint.priority,
+                endpoint.quic_multiaddr.as_str(),
+                endpoint.tls_server_name.as_str(),
+                endpoint.tls_spki_sha256,
+            )
         })
 }
 fn validate_tls_spki_sha256(digest: &[u8; 32]) -> Result<(), CertificateError> {
@@ -3028,6 +3022,24 @@ mod tests {
             select_vpn_endpoint(&certificate.endpoints).expect("order-independent VPN endpoint"),
             &preferred
         );
+    }
+    #[test]
+    fn circuit_endpoint_selection_ignores_private_reads_and_order() {
+        let mut endpoints = sample_certificate().endpoints;
+        endpoints.truncate(1);
+        endpoints[0].tags = vec!["public".to_owned()];
+        endpoints[0].priority = 1;
+        let general = endpoints[0].clone();
+        let mut reads = general.clone();
+        reads.priority = 0;
+        reads.tags.push(PRIVATE_READ_ENDPOINT_TAG.to_owned());
+        assert_eq!(select_circuit_endpoint(core::slice::from_ref(&reads)), None);
+        let mut later = general.clone();
+        later.tls_spki_sha256 = [0xff; 32];
+        endpoints.splice(0..0, [reads, later]);
+        assert_eq!(select_circuit_endpoint(&endpoints), Some(&general));
+        endpoints.reverse();
+        assert_eq!(select_circuit_endpoint(&endpoints), Some(&general));
     }
     #[test]
     fn leaf_certificate_spki_hashes_exact_der_element() {

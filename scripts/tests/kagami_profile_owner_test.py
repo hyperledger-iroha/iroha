@@ -100,6 +100,24 @@ def test_profile_allowlist_describes_external_complete_bundles() -> None:
     assert "genesis.signed.nrt" not in present
 
 
+def test_profile_regeneration_examples_include_the_required_inputs() -> None:
+    required = "--xor-allocations-dir <DIR> --genesis-creation-time-ms <MILLISECONDS>"
+    usage = (REPO_ROOT / "xtask/src/usage.rs").read_text()
+    assert f"cargo xtask kagami-profiles {required}" in usage
+    for profile in ("iroha3-dev", "iroha3-nexus"):
+        directory = REPO_ROOT / "defaults/kagami" / profile
+        command = f"cargo xtask kagami-profiles --profile {profile}"
+        if profile == "iroha3-nexus":
+            command += " --nexus-xor-asset-definition-id <BASE58>"
+        command += f" {required} --out <PRIVATE_OUTPUT_DIR>"
+        assert command in (directory / "README.md").read_text()
+        if profile == "iroha3-nexus":
+            compose = (directory / "docker-compose.yml").read_text()
+            assert command in compose.replace("\\\n#   ", "")
+        else:
+            assert command in (REPO_ROOT / "crates/iroha_kagami/README.md").read_text()
+
+
 def test_profile_command_always_pins_one_profile_output_and_kagami() -> None:
     tools = MODULE.BuiltTools(Path("/external/target/debug/xtask"), Path("/external/target/debug/kagami"))
     command = MODULE._profile_command(

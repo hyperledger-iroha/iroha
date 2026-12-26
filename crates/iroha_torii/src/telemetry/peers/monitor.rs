@@ -13,7 +13,7 @@ use reqwest::{Client, redirect::Policy};
 use std::{
     collections::{BTreeSet, VecDeque},
     future::Future,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     str::FromStr,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -700,66 +700,14 @@ fn is_public_geo_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return false;
     }
-    host.parse::<IpAddr>().map_or(true, is_public_ip)
-}
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(addr) => is_public_ipv4(addr),
-        IpAddr::V6(addr) => is_public_ipv6(addr),
-    }
-}
-fn is_public_ipv4(addr: Ipv4Addr) -> bool {
-    if addr.is_private()
-        || addr.is_loopback()
-        || addr.is_link_local()
-        || addr.is_multicast()
-        || addr.is_broadcast()
-        || addr.is_unspecified()
-    {
-        return false;
-    }
-    let octets = addr.octets();
-    if octets[0] == 100 && (64..=127).contains(&octets[1]) {
-        return false;
-    }
-    if octets[0] == 198 && (18..=19).contains(&octets[1]) {
-        return false;
-    }
-    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
-        return false;
-    }
-    if (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-    {
-        return false;
-    }
-    if octets[0] >= 240 {
-        return false;
-    }
-    true
-}
-fn is_public_ipv6(addr: Ipv6Addr) -> bool {
-    if addr.is_loopback()
-        || addr.is_unspecified()
-        || addr.is_multicast()
-        || addr.is_unique_local()
-        || addr.is_unicast_link_local()
-    {
-        return false;
-    }
-    if let Some(v4) = addr.to_ipv4() {
-        return is_public_ipv4(v4);
-    }
-    let seg0 = addr.segments()[0];
-    if (seg0 & 0xffc0) == 0xfec0 {
-        return false;
-    }
-    let segments = addr.segments();
-    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
-        return false;
-    }
-    true
+    // `Url::host_str` keeps the brackets of an IPv6 literal.
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    literal
+        .parse::<IpAddr>()
+        .map_or(true, |ip| iroha_crypto::is_public_ip(ip.to_canonical()))
 }
 fn construct_geo_query(
     torii_url: &ToriiUrl,
@@ -1391,6 +1339,10 @@ mod tests {
         assert!(!is_public_geo_host("localhost"));
         assert!(!is_public_geo_host("192.0.2.1"));
         assert!(!is_public_geo_host("2001:db8::1"));
+        assert!(!is_public_geo_host("[::1]"));
+        assert!(!is_public_geo_host("[64:ff9b::a00:1]"));
+        assert!(!is_public_geo_host("2002:a00:1::"));
+        assert!(is_public_geo_host("[2606:4700:4700::1111]"));
         assert!(is_public_geo_host("8.8.8.8"));
         assert!(is_public_geo_host("::ffff:8.8.8.8"));
         assert!(is_public_geo_host("example.com"));

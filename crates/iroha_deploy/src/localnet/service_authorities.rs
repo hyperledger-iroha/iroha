@@ -230,16 +230,17 @@ enum ReserveAccountRole {
 
 // These identities belong to the one network reserve policy. No signing scalar is generated.
 fn reserve_accounts(operations: &AccountId) -> Result<StreamTokenReserveAccounts> {
+    use iroha_data_model::account::protocol_domains;
     let selection = norito::encode_canonical(operations)?;
     Ok(StreamTokenReserveAccounts {
-        custody: AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha:localnet:stream-token-reserve-custody:v1",
+        custody: AccountId::protocol(
+            protocol_domains::LOCALNET_STREAM_TOKEN_RESERVE_CUSTODY,
             &[&selection],
-        )),
-        treasury: AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha:localnet:stream-token-reserve-treasury:v1",
+        ),
+        treasury: AccountId::protocol(
+            protocol_domains::LOCALNET_STREAM_TOKEN_RESERVE_TREASURY,
             &[&selection],
-        )),
+        ),
     })
 }
 
@@ -686,18 +687,8 @@ pub(super) fn generate(
         )?;
         authorities.push((role, identity));
     }
-    let reserves = reserve_accounts(&authorities[0].1.account_id)?;
-    for account in [&reserves.custody, &reserves.treasury] {
-        ensure!(
-            unique.insert(
-                account
-                    .try_signatory()
-                    .expect("derived single-key account")
-                    .clone()
-            ),
-            "reserve accounts must be distinct from every signer"
-        );
-    }
+    // Reserve accounts are protocol commitments. They have no signing
+    // key and their class distinguishes them from all generated signers.
     let network = network_material::NetworkServicePlanV1::generate(
         &network_directory,
         seed,
@@ -1189,14 +1180,14 @@ pub(crate) fn validate_signed_profile(
     {
         return Err(invalid());
     }
-    // The retained literal owns its address rendering. A parent SDK operation may have
-    // installed a different ambient prefix; it cannot reinterpret this domainless identity.
-    let discriminant = iroha_data_model::account::address::AccountAddress::i105_discriminant(
+    // The retained literal supplies its own chain prefix. Decode it once under
+    // the active allocation budget, independently of any parent SDK profile.
+    let manager = iroha_data_model::account::address::AccountAddress::parse_encoded(
         &prepared.context.account_id,
+        None,
     )
+    .and_then(|address| address.to_account_id())
     .map_err(|_| invalid())?;
-    let _address_profile = ChainDiscriminantGuard::enter(discriminant);
-    let manager = AccountId::parse_encoded(&prepared.context.account_id).map_err(|_| invalid())?;
     let expected_profile = Json::try_new(prepared.service_profile).map_err(|_| invalid())?;
     let mut found_profile = false;
     let mut registered_roles = std::collections::BTreeMap::new();
@@ -1329,6 +1320,26 @@ fn read_selected_role_key(
     let directory = open_provider_directory(&runtime, selected.slot)?;
     read_role_key(&directory, selected.authority(role)?)
 }
+/// The public key of a generated provider role, read from its credential file in the original
+/// generation. A role account is a commitment and carries no key
+/// (`specs/account_id_commitment.md` section 6.2); the reader binds the key to the role account.
+pub(crate) fn provider_role_public_key(
+    prepared: &PreparedLocalnet,
+    manifest: &StreamTokenAuthorityManifest,
+    provider: ProviderId,
+    role: StreamTokenAuthorityRole,
+) -> crate::managed::Result<iroha_crypto::PublicKey> {
+    read_selected_role_key(prepared, manifest, provider, role).map(|key| key.public_key().clone())
+}
+/// The public key of a generated network role, read from its credential file in the original
+/// generation; the reader binds the key to the role account.
+pub(crate) fn network_role_public_key(
+    prepared: &PreparedLocalnet,
+    manifest: &StreamTokenAuthorityManifest,
+    role: NetworkServiceAuthorityRole,
+) -> crate::managed::Result<iroha_crypto::PublicKey> {
+    read_selected_network_role_key(prepared, manifest, role).map(|key| key.public_key().clone())
+}
 pub(crate) fn issuer_operator_key(
     prepared: &PreparedLocalnet,
     manifest: &StreamTokenAuthorityManifest,
@@ -1371,6 +1382,17 @@ pub(crate) fn reserve_operations_key(
     prepared: &PreparedLocalnet,
     manifest: &StreamTokenAuthorityManifest,
 ) -> crate::managed::Result<KeyPair> {
+    read_selected_network_role_key(
+        prepared,
+        manifest,
+        NetworkServiceAuthorityRole::ReserveOperations,
+    )
+}
+fn read_selected_network_role_key(
+    prepared: &PreparedLocalnet,
+    manifest: &StreamTokenAuthorityManifest,
+    role: NetworkServiceAuthorityRole,
+) -> crate::managed::Result<KeyPair> {
     let root = prepared
         .context
         .client_config
@@ -1381,12 +1403,7 @@ pub(crate) fn reserve_operations_key(
         .open_child(RUNTIME_DIRECTORY)?
         .open_child(DIRECTORY)?
         .open_child(NETWORK_DIRECTORY)?;
-    read_network_role_key(
-        &directory,
-        manifest
-            .network
-            .authority(NetworkServiceAuthorityRole::ReserveOperations)?,
-    )
+    read_network_role_key(&directory, manifest.network.authority(role)?)
 }
 fn require_entries(
     directory: &iroha_fs::PrivateDirectory,
@@ -1626,11 +1643,15 @@ pub(crate) fn capture_retained(
     }
     let mut unique_accounts = BTreeSet::from([manifest.manager.clone()]);
     let mut tls_keys = BTreeSet::new();
+    // The manifest's accounts carry no keys (`specs/account_id_commitment.md` section 6.2):
+    // the manager's key is the validated client key pair's, bound to the manager, and each
+    // role key is read from its credential file, which binds it to the role account.
     let mut keys = BTreeSet::from([manifest
         .manager
-        .try_signatory()
-        .ok_or_else(invalid)?
+        .bind_signer_key(client.key_pair.public_key())
+        .map_err(|_| invalid())?
         .clone()]);
+    // The protocol IDs were checked against their derivation above.
     for (account, role) in [
         (
             &manifest.network.reserve_accounts.custody,
@@ -1642,7 +1663,6 @@ pub(crate) fn capture_retained(
         ),
     ] {
         if !unique_accounts.insert(account.clone())
-            || !keys.insert(account.try_signatory().ok_or_else(invalid)?.clone())
             || registered_roles.get(account) != Some(&Json::new(role))
         {
             return Err(invalid());
@@ -1651,19 +1671,15 @@ pub(crate) fn capture_retained(
     let mut expected_funding = std::collections::BTreeMap::new();
     for role in NETWORK_ROLES {
         let authority = manifest.network.authority(role)?;
-        if !unique_accounts.insert(authority.account.clone())
-            || !keys.insert(
-                authority
-                    .account
-                    .try_signatory()
-                    .ok_or_else(invalid)?
-                    .clone(),
-            )
+        if !unique_accounts.insert(authority.account.clone()) {
+            return Err(invalid());
+        }
+        let key = read_network_role_key(network_directory, authority)?;
+        if !keys.insert(key.public_key().clone())
             || registered_roles.get(&authority.account) != Some(&Json::new(role))
         {
             return Err(invalid());
         }
-        read_network_role_key(network_directory, authority)?;
         expected_funding.insert(
             authority.account.clone(),
             Quantity::from(SERVICE_FEE_BALANCE),
@@ -1678,21 +1694,21 @@ pub(crate) fn capture_retained(
             return Err(invalid());
         }
         let directory = image.provider(provider.slot)?;
+        let mut issuer_operator_key = None;
         for role in ROLES {
             let authority = provider.authority(role)?;
-            if !unique_accounts.insert(authority.account.clone())
-                || !keys.insert(
-                    authority
-                        .account
-                        .try_signatory()
-                        .ok_or_else(invalid)?
-                        .clone(),
-                )
+            if !unique_accounts.insert(authority.account.clone()) {
+                return Err(invalid());
+            }
+            let key = read_role_key(directory, authority)?;
+            if !keys.insert(key.public_key().clone())
                 || registered_roles.get(&authority.account) != Some(&Json::new(role))
             {
                 return Err(invalid());
             }
-            read_role_key(directory, authority)?;
+            if role == StreamTokenAuthorityRole::IssuerOperator {
+                issuer_operator_key = Some(key.public_key().clone());
+            }
             if role.transacts() {
                 expected_funding.insert(
                     authority.account.clone(),
@@ -1700,14 +1716,8 @@ pub(crate) fn capture_retained(
                 );
             }
         }
-        if provider_scope(
-            provider
-                .authority(StreamTokenAuthorityRole::IssuerOperator)?
-                .account
-                .try_signatory()
-                .ok_or_else(invalid)?,
-        )
-        .map_err(|_| invalid())?
+        if provider_scope(issuer_operator_key.as_ref().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?
             != provider.provider_id
         {
             return Err(invalid());
@@ -1987,6 +1997,7 @@ pub(crate) fn configured_execution_policy(
     )
     .map_err(|_| eyre!("service authority Nexus policy is invalid"))?;
     Ok(Hash::prehashed(actual::execution_policy_digest_v1(
+        &config.common.chain,
         &config.pipeline,
         &config.oracle,
         &config.fraud_monitoring,
@@ -2023,10 +2034,10 @@ mod manifest_codec_tests {
 
     // Codec inputs only; these generated public accounts do not constitute an admitted profile.
     fn account(seed: u8) -> AccountId {
-        AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha:localnet:service-manifest-codec-test:v1",
+        AccountId::protocol(
+            iroha_data_model::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
             &[&[seed]],
-        ))
+        )
     }
 
     fn manifest() -> StreamTokenAuthorityManifest {

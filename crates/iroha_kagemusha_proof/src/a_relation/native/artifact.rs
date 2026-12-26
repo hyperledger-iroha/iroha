@@ -176,7 +176,7 @@ mod tests {
             expected
         );
         assert_eq!(
-            source_descriptor::<super::super::send::StageCircuit>(()).unwrap(),
+            source_descriptor::<super::super::send::StageCircuit>(3).unwrap(),
             expected
         );
         assert_eq!(
@@ -192,7 +192,7 @@ mod tests {
             finalize(configured(true, 4, 69)).unwrap()
         );
         assert_eq!(
-            source_descriptor::<super::super::refresh::StageCircuit>(()).unwrap(),
+            source_descriptor::<super::super::refresh::StageCircuit>(3).unwrap(),
             expected
         );
         assert_eq!(

@@ -2,13 +2,13 @@
 
 use super::*;
 use iroha_allocation::AllocationReservation;
-use iroha_data_model::{account::AccountController, sumeragi_amx::AmxTransferLegV1};
+use iroha_data_model::{account::AccountIdBytes, sumeragi_amx::AmxTransferLegV1};
 use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub(crate) source: (usize, usize),
-    pub(crate) keys: (usize, usize),
+    accounts: (AccountIdBytes, AccountIdBytes),
     pub(crate) retained_bytes: usize,
 }
 #[derive(Default)]
@@ -16,8 +16,10 @@ struct State {
     active: bool,
     completions: usize,
     first: Option<Sample>,
+    dispatched: Option<usize>,
     borrowed: usize,
     occupy: bool,
+    before_candidate: bool,
     blocker: Option<AllocationReservation>,
     candidate: Option<iroha_allocation::AllocationRefusal>,
     partial_replay: bool,
@@ -27,16 +29,12 @@ struct State {
 }
 thread_local! { static PROBE: RefCell<State> = RefCell::new(State::default()); }
 
-fn keys(leg: &AmxTransferLegV1) -> (usize, usize) {
-    fn first(account: &AccountId) -> usize {
-        match account.controller() {
-            AccountController::Single(key) => key.to_bytes().1.as_ptr() as usize,
-            AccountController::Multisig(policy) => {
-                policy.members()[0].public_key().to_bytes().1.as_ptr() as usize
-            }
-        }
-    }
-    (first(leg.source.account()), first(&leg.destination))
+/// Inline account IDs move with the leg from decoder to staged and completed slots.
+fn accounts(leg: &AmxTransferLegV1) -> (AccountIdBytes, AccountIdBytes) {
+    (
+        *leg.source.account().id_bytes(),
+        *leg.destination.id_bytes(),
+    )
 }
 pub(super) fn decoded(
     bytes: &[u8],
@@ -53,25 +51,55 @@ pub(super) fn decoded(
         if probe.first.is_none() {
             probe.first = Some(Sample {
                 source: (bytes.as_ptr() as usize, bytes.len()),
-                keys: keys(leg),
+                accounts: accounts(leg),
                 retained_bytes: retained,
             });
         }
         if probe.occupy {
             probe.occupy = false;
-            probe.blocker = Some(
-                budget
-                    .try_reserve_bytes(
-                        budget
-                            .limit_bytes()
-                            .checked_sub(budget.reserved_bytes())
-                            .unwrap(),
-                    )
-                    .unwrap(),
-            );
+            occupy_pool(&mut probe, budget);
         }
     });
 }
+
+/// Occupy the real pool after the recipient precheck, only for the candidate refusal control.
+pub(super) fn before_candidate(budget: &AllocationBudget) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.before_candidate {
+            assert_eq!(probe.completions, 1);
+            probe.before_candidate = false;
+            occupy_pool(&mut probe, budget);
+        }
+    });
+}
+
+fn occupy_pool(probe: &mut State, budget: &AllocationBudget) {
+    assert!(probe.blocker.is_none());
+    probe.blocker = Some(
+        budget
+            .try_reserve_bytes(
+                budget
+                    .limit_bytes()
+                    .checked_sub(budget.reserved_bytes())
+                    .unwrap(),
+            )
+            .unwrap(),
+    );
+}
+
+/// Capture the live slot only for the synchronous execution borrow. The signed
+/// frame, unlike the inline leg, must keep its physical identity across retries.
+pub(super) fn dispatch(source: (usize, usize), leg: &AmxTransferLegV1) {
+    PROBE.with(|probe| {
+        let mut probe = probe.borrow_mut();
+        if probe.active && probe.completions == 1 {
+            assert_eq!(source, probe.first.unwrap().source, "original signed frame");
+            probe.dispatched = Some(std::ptr::from_ref(leg).addr());
+        }
+    });
+}
+
 pub(super) fn borrowed(leg: &AmxTransferLegV1) {
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
@@ -79,9 +107,14 @@ pub(super) fn borrowed(leg: &AmxTransferLegV1) {
             probe.borrowed += 1;
             if probe.completions == 1 {
                 assert_eq!(
-                    keys(leg),
-                    probe.first.unwrap().keys,
-                    "retry borrows the exact original physical compact-key backing"
+                    Some(std::ptr::from_ref(leg).addr()),
+                    probe.dispatched.take(),
+                    "execution borrows the retained slot directly"
+                );
+                assert_eq!(
+                    accounts(leg),
+                    probe.first.unwrap().accounts,
+                    "retry preserves both decoded account IDs"
                 );
             }
         }
@@ -140,6 +173,17 @@ impl Observation {
             *probe.borrow_mut() = State {
                 active: true,
                 occupy: true,
+                ..State::default()
+            };
+        });
+        Self
+    }
+    pub(crate) fn occupy_before_candidate() -> Self {
+        PROBE.with(|probe| {
+            assert!(!probe.borrow().active);
+            *probe.borrow_mut() = State {
+                active: true,
+                before_candidate: true,
                 ..State::default()
             };
         });

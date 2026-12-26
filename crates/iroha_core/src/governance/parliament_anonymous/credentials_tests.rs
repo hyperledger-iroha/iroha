@@ -11,7 +11,8 @@ use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     governance::{
         anonymous_ballot::{
-            BallotBodyContextV1, BallotScopeV1, CredentialRegistrationV1,
+            AnonymousBallotCodecErrorV1, BallotBodyContextV1, BallotContextErrorV1, BallotScopeV1,
+            CredentialRegistrationV1, ParliamentBallotBoardRecordErrorV1,
             ParliamentCredentialSourceV1, RegisterParliamentCredentialV1,
             SealedCredentialListPublishedV1,
         },
@@ -21,18 +22,19 @@ use iroha_data_model::{
 };
 use iroha_parliament_ballot::{
     board::{
-        BallotBoardV1, RegisteredCredentialV1, RegistrationLedgerErrorV1, RegistrationLedgerV1,
-        SealErrorV1,
+        BallotBoardV1, BoardErrorV1, RegisteredCredentialV1, RegistrationLedgerErrorV1,
+        RegistrationLedgerV1, SealErrorV1,
     },
     context::ContextErrorV1,
+    corpus::CorpusErrorV1,
     inputs::ProofInputErrorV1,
     wallet::{CredentialHandleV1, prepare_registration_v1},
 };
 
 use super::{
     test_driver::{
-        Answer, CREATED_HEIGHT, Driver, anchor, attempt, candidate, citizens, content,
-        lifecycle_parameters, network, pipeline, policy_with, proposal_digest,
+        Answer, CREATED_HEIGHT, Driver, anchor, candidate, citizens, content, lifecycle_parameters,
+        network, pipeline, policy_with, proposal, proposal_digest,
     },
     *,
 };
@@ -43,6 +45,11 @@ pub(super) const JURY: ParliamentBody = ParliamentBody::PolicyJury;
 
 /// A driver whose binding juries seat three and keep one alternate, drawn at its slot.
 pub(super) fn drawn_small_jury() -> Driver {
+    drawn_small_jury_about(proposal(), 0)
+}
+
+/// [`drawn_small_jury`] of an attempt about `proposal`, with every block `delay_ms` later.
+pub(super) fn drawn_small_jury_about(proposal: ProposalKind, delay_ms: u64) -> Driver {
     let mut parameters = lifecycle_parameters();
     for sizing in &mut parameters.body_sizes {
         if BodyDecisionModeV1::of(sizing.body) == BodyDecisionModeV1::AnonymousBallot {
@@ -50,13 +57,13 @@ pub(super) fn drawn_small_jury() -> Driver {
             sizing.alternate_cap = 1;
         }
     }
-    let mut driver = Driver::with(
+    let mut driver = Driver::for_policy_and_proposal(
         candidate(),
-        attempt(0, RiskTierV1::Standard),
         policy_with(&parameters),
-        0,
-        40,
+        proposal,
+        RiskTierV1::Standard,
     );
+    driver.now_ms += delay_ms;
     driver.qualify();
     driver.register_initial();
     driver.advance_to_slot();
@@ -663,6 +670,107 @@ fn credential_seal_codec_refusal_cannot_become_a_planned_or_committed_outcome() 
         jury_effect(&outcomes).close,
         Some(AnonymousInvitationCloseV1::Sealed)
     );
+}
+
+/// Restoring intact tables under any allocation budget either succeeds or keeps the
+/// original refusal. It never reports the credentials or the board as corrupt.
+#[test]
+fn a_restore_without_budget_defers_and_never_calls_an_intact_board_corrupt() {
+    let mut driver = drawn_small_jury();
+    let (election, _) = jury_invitations(&driver);
+    let mut records = Vec::new();
+    register(&mut driver, &mut records, 0..3);
+    answer_public_bodies(&mut driver);
+    let outcomes = close_invitations(&mut driver, &records);
+    let board = &jury_effect(&outcomes)
+        .board
+        .as_ref()
+        .expect("the jury's board")
+        .board;
+    let scope = *BallotBoardV1::restore(board.clone())
+        .expect("a stored board restores")
+        .scope();
+    let restore_within = |limit| {
+        norito::core::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, limit, 64),
+            || {
+                driver.state.validate_credentials(
+                    &network(),
+                    driver.height,
+                    |id, _| {
+                        if id == election {
+                            records.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    },
+                    [(&scope, board)],
+                )
+            },
+        )
+    };
+    // Each refusal names the total its allocation needed, so the next budget admits it and
+    // the sweep visits every allocation of the restore once.
+    let mut limit = 0_usize;
+    let mut board_refusals = 0;
+    while let Err(error) = restore_within(limit) {
+        assert!(error.is_local(), "{limit} bytes: {error}");
+        let refusal = error
+            .original_codec_refusal()
+            .unwrap_or_else(|| panic!("{limit} bytes lost the original refusal: {error}"));
+        let norito::core::DecodeResourceError::TotalAllocationExceeded { attempted, .. } =
+            refusal.resource_error()
+        else {
+            panic!("{limit} bytes: {error}")
+        };
+        board_refusals += usize::from(matches!(error, Error::Board(_)));
+        let next = usize::try_from(attempted).expect("a small budget");
+        assert!(next > limit);
+        limit = next;
+    }
+    assert!(
+        limit > 0 && board_refusals > 0,
+        "the sweep reached the board"
+    );
+}
+
+#[test]
+fn a_stored_board_is_corrupt_only_when_the_error_decides_it() {
+    let refusal = norito::core::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64),
+        || norito::core::classify_decode_attempt(|| norito::core::reserve_decode_allocation(1)),
+    )
+    .unwrap_err();
+    let codec = AnonymousBallotCodecErrorV1::from_attempt(refusal);
+    let structure = BallotContextErrorV1::Codec(codec.clone());
+    for error in [
+        BoardErrorV1::Record(ParliamentBallotBoardRecordErrorV1::Codec(codec.clone())),
+        BoardErrorV1::Record(ParliamentBallotBoardRecordErrorV1::Context(
+            structure.clone(),
+        )),
+        BoardErrorV1::Context(ContextErrorV1::Structure(structure)),
+        BoardErrorV1::Context(ContextErrorV1::Inputs(ProofInputErrorV1::Codec(
+            codec.clone(),
+        ))),
+        BoardErrorV1::Corpus(CorpusErrorV1::Codec(codec)),
+    ] {
+        let kept = super::credentials::restored_board_refusal(error.clone());
+        assert_eq!(kept, Error::Board(Box::new(error)));
+        assert!(kept.original_codec_refusal().is_some());
+    }
+    for error in [
+        BoardErrorV1::Closed,
+        BoardErrorV1::Record(ParliamentBallotBoardRecordErrorV1::Codec(
+            AnonymousBallotCodecErrorV1::Codec("invalid record".into()),
+        )),
+        BoardErrorV1::Context(ContextErrorV1::Mismatch { field: "list" }),
+        BoardErrorV1::Corpus(CorpusErrorV1::ForeignScope),
+    ] {
+        assert_eq!(
+            super::credentials::restored_board_refusal(error),
+            Error::Restore { field: "boards" }
+        );
+    }
 }
 
 #[test]

@@ -56,7 +56,7 @@ fn curve_registry_aligns_with_runtime() {
         }
         let curve_id =
             CurveId::try_from(entry.id).expect("every registered identity is unconditional");
-        let algorithm = curve_id.algorithm();
+        let algorithm = curve_id.try_algorithm().expect("registered curve");
         assert_eq!(
             algorithm_name(algorithm),
             entry.algorithm,

@@ -360,7 +360,10 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
     };
     use iroha_data_model::block::commit_certificate::CertificateCustodyError;
     use iroha_data_model::block::{BlockSignatureCustodyError, PreparedSignatureBlockError};
-    use iroha_data_model::consensus::{NposPenaltyActionsCustodyError, ParentServiceCustodyError};
+    use iroha_data_model::consensus::{
+        NposEvidenceAdmissionsCustodyError, NposPenaltyActionsCustodyError,
+        ParentServiceCustodyError,
+    };
     use iroha_data_model::da::commitment::{DaCommitmentCustodyError, DaProofPolicyCustodyError};
     use iroha_data_model::da::pin_intent::DaPinIntentCustodyError;
     use norito::core::{PreparedDecodeError, PreparedDecodeScopeError};
@@ -385,6 +388,11 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
             PrepaidSharedError::Reservation(_) => ExecutionDeferral::ActiveMemoryCapacity.into(),
         }
     }
+    if cfg!(all(test, sumeragi_core_mutation = "HC920"))
+        && matches!(&error, PreparedSignatureBlockError::EvidenceAdmissions(_))
+    {
+        return ExecutionAttemptError::Deferred(ExecutionDeferral::ActiveMemoryCapacity.into());
+    }
     if cfg!(all(test, sumeragi_core_mutation = "HC459"))
         && matches!(&error, PreparedSignatureBlockError::PenaltyActions(_))
     {
@@ -399,13 +407,19 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
         PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Buffer(original)) => {
             ExecutionAttemptError::Deferred(buffer(original))
         }
-        PreparedSignatureBlockError::PenaltyActions(NposPenaltyActionsCustodyError::Buffer(
+        PreparedSignatureBlockError::EvidenceAdmissions(
+            NposEvidenceAdmissionsCustodyError::Buffer(original),
+        )
+        | PreparedSignatureBlockError::PenaltyActions(NposPenaltyActionsCustodyError::Buffer(
             original,
         ))
         | PreparedSignatureBlockError::Storage(original) => {
             ExecutionAttemptError::Deferred(buffer(original))
         }
         PreparedSignatureBlockError::ParentService(ParentServiceCustodyError::Decode(original))
+        | PreparedSignatureBlockError::EvidenceAdmissions(
+            NposEvidenceAdmissionsCustodyError::Decode(original),
+        )
         | PreparedSignatureBlockError::Frame(original)
         | PreparedSignatureBlockError::Certificate(CertificateCustodyError::Decode(original))
         | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Decode(original))
@@ -418,7 +432,10 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
             PreparedDecodeError::Codec(original)
             | PreparedDecodeError::Destination(BlockSignatureCustodyError::Decode(original)),
         ) => canonical_decode_attempt_error(original, |error| rejected(error.to_string())),
-        PreparedSignatureBlockError::PenaltyActions(
+        PreparedSignatureBlockError::EvidenceAdmissions(
+            NposEvidenceAdmissionsCustodyError::ControlAdmission(original),
+        )
+        | PreparedSignatureBlockError::PenaltyActions(
             NposPenaltyActionsCustodyError::ControlAdmission(original),
         )
         | PreparedSignatureBlockError::ParentService(ParentServiceCustodyError::Admission(
@@ -480,6 +497,11 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
             ))
             | PreparedDecodeError::Scope(PreparedDecodeScopeError::Allocation(original)),
         )
+        | PreparedSignatureBlockError::EvidenceAdmissions(
+            NposEvidenceAdmissionsCustodyError::ControlAllocation(
+                original @ PrepaidSharedError::Allocator { .. },
+            ),
+        )
         | PreparedSignatureBlockError::PenaltyActions(
             NposPenaltyActionsCustodyError::ControlAllocation(
                 original @ PrepaidSharedError::Allocator { .. },
@@ -498,11 +520,36 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
     }
 }
 
+/// Read one transaction metadata field before a policy assigns meaning to malformed input.
+/// Only a completed read error reaches the caller's rejection mapping.
+pub(crate) fn metadata_field<T: norito::json::JsonDeserializeOwned, E>(
+    value: &iroha_primitives::json::Json,
+    invalid: impl FnOnce(norito::Error) -> E,
+) -> Result<T, ExecutionAttemptError<E>> {
+    norito::core::classify_decode_attempt(|| value.try_into_any_norito()).map_err(|error| {
+        canonical_decode_attempt_error(error, |completed| invalid(completed.into_error()))
+    })
+}
+
+/// Some hints deliberately ignore values of the wrong type. An unfinished read
+/// cannot establish that the hint was missing or of the wrong type.
+pub(crate) fn metadata_hint<T: norito::json::JsonDeserializeOwned>(
+    value: Option<&iroha_primitives::json::Json>,
+) -> Result<Option<T>, ExecutionDeferred> {
+    let Some(value) = value else { return Ok(None) };
+    match metadata_field(value, |_| ()) {
+        Ok(decoded) => Ok(Some(decoded)),
+        Err(ExecutionAttemptError::Rejected(())) => Ok(None),
+        Err(ExecutionAttemptError::Deferred(original)) => Err(original),
+    }
+}
+
 /// Preserve a local Norito refusal before a caller constructs a deterministic rejection.
 ///
 /// Matching surviving field, element and allocation ceilings belong to the current attempt. An
-/// allocator failure is local even without an enclosing scope. Global archive and inner format limits,
-/// malformed input and canonical-depth rejection remain deterministic. A matching surviving
+/// allocator failure and an authenticated archive-cap refusal are local even without an enclosing
+/// scope. Unverified stream declarations, explicit bounds, malformed input and canonical-depth
+/// rejection remain deterministic. A matching surviving
 /// narrower caller depth is local, like its field and allocation ceilings. Norito's cumulative
 /// scope has no allocation-pool release owner, so this must not invent one.
 pub(crate) fn norito_decode_attempt_error<E>(
@@ -535,7 +582,7 @@ pub(crate) fn norito_decode_attempt_error<E>(
     ExecutionAttemptError::Rejected(rejected(error))
 }
 
-/// Preserve a known unavailable public-key parser at a transaction decode boundary.
+/// Preserve a known unavailable public-key parser at a canonical decode boundary.
 ///
 /// Public-key codecs retain the canonical algorithm name in `UnsupportedFeature`.
 /// Only that exact identity, coupled with an actually absent parser in this build,
@@ -548,9 +595,46 @@ pub fn crypto_public_key_decode_deferred(error: &norito::Error) -> Option<Execut
         .map(|original| ExecutionDeferral::CryptoImplementationUnavailable(original).into())
 }
 
+/// Classify an account-address parser refusal with the one Norito rule.
+///
+/// A missing key parser, allocator refusal or limit of a live enclosing scope defers.
+/// Every other failure returns `None` and is the caller's completed outcome,
+/// including `DecodeResourceLimit` (the I105 symbol bound or checked arithmetic overflow) and a
+/// limit no live scope sets, which every node reaches from the same literal.
+pub(crate) fn account_address_refusal(
+    error: iroha_data_model::account::address::AccountAddressError,
+) -> Option<ExecutionDeferred> {
+    use iroha_data_model::account::address::AccountAddressError;
+    let original = match error {
+        AccountAddressError::UnsupportedImplementation(original) => {
+            return Some(ExecutionDeferral::CryptoImplementationUnavailable(original).into());
+        }
+        AccountAddressError::DecodeResource(resource) => norito::Error::from(resource),
+        AccountAddressError::ScopedDecodeResource(origin) => {
+            norito::Error::ScopedDecodeResource(origin)
+        }
+        _ => return None,
+    };
+    match norito_decode_attempt_error(original, |_| ()) {
+        ExecutionAttemptError::Deferred(reason) => Some(reason),
+        ExecutionAttemptError::Rejected(()) => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "execution_attempt/crypto_decode_tests.rs"]
 mod crypto_decode_tests;
+
+/// The same World allocation owner funds both shared policy controls and admitted graphs.
+pub(crate) fn policy_decode_pool(
+    owner: &crate::state::WorldTransaction<'_, '_>,
+) -> iroha_allocation::AllocationBudget {
+    let budget = owner.sccp_committee_generations.allocation_budget();
+    // SPEC: §13.4 HC974 substitutes the policy decoder's original pool.
+    #[cfg(all(test, sumeragi_core_mutation = "HC974"))]
+    let budget = iroha_allocation::AllocationBudget::new(budget.limit_bytes());
+    budget.clone()
+}
 
 /// Decode a native policy with counter controls owned by its executing transaction.
 /// Read-only callers use the same canonical kernel without inventing a transaction owner.
@@ -565,12 +649,7 @@ where
     for<'de> T: norito::NoritoDeserialize<'de>,
 {
     if let Some(owner) = owner {
-        let budget = owner.sccp_committee_generations.allocation_budget();
-        // SPEC: §13.4 HC974 substitutes the policy decoder's original pool.
-        #[cfg(all(test, sumeragi_core_mutation = "HC974"))]
-        let substituted = iroha_allocation::AllocationBudget::new(budget.limit_bytes());
-        #[cfg(all(test, sumeragi_core_mutation = "HC974"))]
-        let budget = &substituted;
+        let budget = &policy_decode_pool(owner);
         if let Some(original) = owner.policy_decode_controls.as_ref() {
             return original.decode(budget, bytes, limits);
         }
@@ -623,17 +702,15 @@ pub(crate) fn canonical_decode_control_attempt_error<E>(
 }
 
 /// Consume the canonical decoder's captured origin after its caller scopes retire.
-/// Invalid source bytes remain completed rejection; numeric error fields are not reclassified.
+/// A missing public-key parser is local even though the codec has no resource reason
+/// for it. Never format a rejection or poison a stored block on that path.
 pub(crate) fn canonical_decode_attempt_error<E>(
     error: norito::core::DecodeAttemptError,
     rejected: impl FnOnce(norito::core::DecodeAttemptError) -> E,
 ) -> ExecutionAttemptError<E> {
-    if cfg!(all(test, sumeragi_core_mutation = "HC32")) {
-        return ExecutionAttemptError::Rejected(rejected(error));
-    }
-    match error.into_local_refusal() {
-        Ok(original) => ExecutionAttemptError::Deferred(original.into()),
-        Err(error) => ExecutionAttemptError::Rejected(rejected(error)),
+    match canonical_decode_deferral(&error) {
+        Some(original) => ExecutionAttemptError::Deferred(original),
+        None => ExecutionAttemptError::Rejected(rejected(error)),
     }
 }
 
@@ -642,10 +719,22 @@ pub(crate) fn canonical_decode_attempt_error<E>(
 pub(crate) fn canonical_decode_deferral(
     error: &norito::core::DecodeAttemptError,
 ) -> Option<ExecutionDeferred> {
+    classify_canonical_decode_deferral(error, crypto_public_key_decode_deferred)
+}
+
+/// The decoder records allocator and enclosing-scope provenance. Only the
+/// crypto owner knows which public-key parsers this build has.
+fn classify_canonical_decode_deferral(
+    error: &norito::core::DecodeAttemptError,
+    key_parser_unavailable: impl FnOnce(&norito::Error) -> Option<ExecutionDeferred>,
+) -> Option<ExecutionDeferred> {
     if cfg!(all(test, sumeragi_core_mutation = "HC32")) {
         return None;
     }
-    error.local_refusal().map(Into::into)
+    error
+        .local_refusal()
+        .map(Into::into)
+        .or_else(|| key_parser_unavailable(error.error()))
 }
 
 /// Preserve an original native storage/decode refusal before its caller formats a rejection.
@@ -696,45 +785,61 @@ pub(crate) fn kura_read_attempt_error<E>(
 
 /// Classify original JSON decoding before a diagnostic can discard local retry identity.
 ///
-/// Scoped JSON errors delegate to the existing exact active-observer classifier. Rejected
-/// scope tags remain unchanged; a saved sibling error cannot gain retry authority from a fresh
-/// refusal. Malformed input, intrinsic parser bounds and recursive depth remain completed errors.
+/// JSON resource refusals follow the one Norito rule, `norito_decode_attempt_error`: an
+/// allocator refusal is local, and a limit is local only while the scope that set it is still
+/// live here (a scoped refusal must belong to the current observer; an unscoped one must name a
+/// live layer's exact ceiling). A limit that a nested decoder derived from its own input and
+/// retired before returning, such as the canonical frame inside `InstructionBox`'s base64 form,
+/// is reached by every node from the same bytes, so it is a verdict. A deferral the input could
+/// force would stall every block carrying it. `DecodeResourceLimit` (checked-arithmetic overflow
+/// without recorded fields), malformed input, intrinsic parser bounds and recursive depth remain
+/// completed errors. Rejected scope tags remain unchanged; a saved sibling error cannot gain
+/// retry authority from a fresh refusal. Classify inside the scope that produced the refusal.
+/// A public key in JSON, including the SCCP genesis operator, may name a parser this
+/// node lacks. Preserve its exact algorithm before reporting a malformed literal.
 /// The node's runtime-checkpoint receiver classifies its transport JSON with the same rule.
+/// A configured archive ceiling is local only after the nested frame's envelope, expansion
+/// allowance and checksum pass. An unverified stream declaration cannot carry this evidence.
 pub fn json_decode_attempt_error<E>(
     error: norito::json::Error,
     rejected: impl FnOnce(norito::json::Error) -> E,
 ) -> ExecutionAttemptError<E> {
-    match error {
-        norito::json::Error::ScopedDecodeResource(original) => {
-            match norito_decode_attempt_error(
-                norito::Error::ScopedDecodeResource(original),
-                std::convert::identity,
-            ) {
-                ExecutionAttemptError::Deferred(original) => {
-                    ExecutionAttemptError::Deferred(original)
-                }
-                ExecutionAttemptError::Rejected(original) => ExecutionAttemptError::Rejected(
-                    rejected(norito::json::Error::from_decode_resource(original)),
-                ),
-            }
+    classify_json_decode_attempt_error(error, rejected, crypto_public_key_decode_deferred)
+}
+
+/// Recognize only a canonical key-parser refusal. An unrelated unsupported
+/// feature retains its JSON identity in the caller's completed diagnostic.
+fn classify_json_decode_attempt_error<E>(
+    error: norito::json::Error,
+    rejected: impl FnOnce(norito::json::Error) -> E,
+    key_parser_unavailable: impl FnOnce(&norito::Error) -> Option<ExecutionDeferred>,
+) -> ExecutionAttemptError<E> {
+    let original = match error {
+        norito::json::Error::UnsupportedFeature(name) => {
+            return match key_parser_unavailable(&norito::Error::UnsupportedFeature(name)) {
+                Some(original) => ExecutionAttemptError::Deferred(original),
+                None => ExecutionAttemptError::Rejected(rejected(error)),
+            };
         }
-        norito::json::Error::DecodeResourceLimit
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
-        ) => ExecutionAttemptError::Deferred(ExecutionDeferral::ActiveMemoryCapacity.into()),
-        norito::json::Error::AllocationFailed
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::AllocationFailed { .. },
-        ) => ExecutionAttemptError::Deferred(ExecutionDeferral::AllocationUnavailable.into()),
-        error => ExecutionAttemptError::Rejected(rejected(error)),
+        norito::json::Error::ScopedDecodeResource(_)
+        | norito::json::Error::DecodeResource(_)
+        | norito::json::Error::AllocationFailed => error.into_core_error(),
+        error => return ExecutionAttemptError::Rejected(rejected(error)),
+    };
+    match norito_decode_attempt_error(original, norito::json::Error::from_decode_resource) {
+        ExecutionAttemptError::Deferred(original) => ExecutionAttemptError::Deferred(original),
+        ExecutionAttemptError::Rejected(original) => {
+            ExecutionAttemptError::Rejected(rejected(original))
+        }
     }
 }
 
 /// Preserve the original signed-genesis decoder before projecting completed authentication errors.
+///
+/// A key or signature this build has no implementation for, or a signed message this node
+/// could not encode (a local allocation or encode-work refusal), is not a verdict on the
+/// genesis: a node with the implementation or the memory authenticates the same bytes, so it
+/// defers.
 pub(crate) fn genesis_read_attempt_error<E>(
     error: iroha_data_model::sumeragi_finality::GenesisReadError,
     rejected: impl FnOnce(iroha_data_model::sumeragi_finality::GenesisReadError) -> E,
@@ -744,7 +849,22 @@ pub(crate) fn genesis_read_attempt_error<E>(
         GenesisReadError::Json(error) => {
             json_decode_attempt_error(error, |error| rejected(GenesisReadError::Json(error)))
         }
-        error => ExecutionAttemptError::Rejected(rejected(error)),
+        GenesisReadError::CryptoImplementationUnavailable(original) => {
+            ExecutionAttemptError::Deferred(
+                ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+            )
+        }
+        // The reader builds this variant only for a local refusal; a message with no
+        // canonical encoding arrives as `Invalid`.
+        GenesisReadError::MessageUnencoded(refusal) => {
+            match crate::tx::encode_refusal_deferral(refusal) {
+                Some(deferral) => ExecutionAttemptError::Deferred(deferral.into()),
+                None => ExecutionAttemptError::Rejected(rejected(
+                    GenesisReadError::MessageUnencoded(refusal),
+                )),
+            }
+        }
+        error @ GenesisReadError::Invalid(_) => ExecutionAttemptError::Rejected(rejected(error)),
     }
 }
 
@@ -767,6 +887,177 @@ pub(crate) fn vm_attempt_error_with_rejection<E>(
     }
 }
 
+/// Reserve room for `additional` more elements of an execution buffer.
+///
+/// The caller bounds `additional` by committed state or validated input first, so
+/// the request size is the same on every node. Whether the allocator grants it is
+/// this node's capacity: a refusal is [`ExecutionDeferral::AllocationUnavailable`],
+/// never a completed rejection.
+pub(crate) fn reserve_for_execution<T, E>(
+    buffer: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), ExecutionAttemptError<E>> {
+    if execution_reservation_refused() || buffer.try_reserve_exact(additional).is_err() {
+        return Err(ExecutionAttemptError::Deferred(
+            ExecutionDeferral::AllocationUnavailable.into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_EXECUTION_RESERVATIONS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test on this thread stands in for an exhausted allocator.
+#[cfg(test)]
+fn execution_reservation_refused() -> bool {
+    REFUSE_EXECUTION_RESERVATIONS.with(std::cell::Cell::get)
+}
+
+/// Production builds ask only the allocator.
+#[cfg(not(test))]
+const fn execution_reservation_refused() -> bool {
+    false
+}
+
+/// Wire query errors cannot own a local decoder scope. Retain the first
+/// refusal only during a synchronous execution, never during Torii paging.
+#[derive(Default)]
+enum QueryAttempt {
+    #[default]
+    Inactive,
+    Active,
+    Refused(ExecutionDeferred),
+}
+
+thread_local! {
+    static QUERY_ATTEMPT: std::cell::Cell<QueryAttempt> = const { std::cell::Cell::new(QueryAttempt::Inactive) };
+}
+
+/// Save the original execution owner before projecting into the query API.
+pub(crate) fn query_deferral(
+    owner: ExecutionDeferred,
+) -> iroha_data_model::query::error::QueryExecutionFail {
+    QUERY_ATTEMPT.with(|slot| {
+        slot.set(match slot.take() {
+            QueryAttempt::Active => QueryAttempt::Refused(owner),
+            previous => previous,
+        });
+    });
+    iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+}
+
+/// Classify a query buffer reservation whose size the caller bounded first.
+///
+/// Query helpers return `QueryExecutionFail`, which has no local variant, so a
+/// refusal is recorded for the enclosing [`QueryAllocationScope`]: that
+/// scope turns the resulting rejection into
+/// [`ExecutionDeferral::AllocationUnavailable`]. Outside a scope (Torii paging)
+/// the caller still sees `CapacityLimit`.
+pub(crate) fn query_reservation(
+    reserved: Result<(), std::collections::TryReserveError>,
+) -> Result<(), iroha_data_model::query::error::QueryExecutionFail> {
+    query_allocation(|| reserved.ok())
+}
+
+/// Perform a bounded query allocation and retain physical refusal for its execution owner.
+pub(crate) fn query_allocation<T>(
+    allocate: impl FnOnce() -> Option<T>,
+) -> Result<T, iroha_data_model::query::error::QueryExecutionFail> {
+    if !execution_reservation_refused()
+        && let Some(value) = allocate()
+    {
+        return Ok(value);
+    }
+    Err(query_deferral(
+        ExecutionDeferral::AllocationUnavailable.into(),
+    ))
+}
+
+/// Track physical and decoder refusals in one synchronous query on this thread.
+///
+/// Guest queries can run deep in contract execution. Keep the validated
+/// request and the response in the caller's frame, without passing either
+/// through a closure or an extra layer of result storage.
+#[must_use = "finish the scope before interpreting the query result"]
+pub(crate) struct QueryAllocationScope {
+    previous: QueryAttempt,
+    // Restoration must happen on the thread that entered the scope.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl QueryAllocationScope {
+    /// Start an independent observation, saving the enclosing scope.
+    pub(crate) fn enter() -> Self {
+        Self {
+            previous: QUERY_ATTEMPT.with(|slot| slot.replace(QueryAttempt::Active)),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    /// Prevent publishing a fallback or rejection after a local refusal.
+    /// Keep any existing typed deferral and its original owner.
+    pub(crate) fn finish<T, E>(self, result: &mut Result<T, ExecutionAttemptError<E>>) {
+        let observed = QUERY_ATTEMPT.with(std::cell::Cell::take);
+        drop(self);
+        if let QueryAttempt::Refused(owner) = observed
+            && !matches!(result, Err(ExecutionAttemptError::Deferred(_)))
+        {
+            *result = Err(ExecutionAttemptError::Deferred(owner));
+        }
+    }
+}
+
+impl Drop for QueryAllocationScope {
+    fn drop(&mut self) {
+        QUERY_ATTEMPT.with(|slot| slot.set(std::mem::take(&mut self.previous)));
+    }
+}
+
+/// Apply the same refusal rule to scratch shared by queries and instructions.
+pub(crate) fn with_query_allocation_scope<T, E>(
+    run: impl FnOnce() -> Result<T, ExecutionAttemptError<E>>,
+) -> Result<T, ExecutionAttemptError<E>> {
+    let scope = QueryAllocationScope::enter();
+    let mut result = run();
+    scope.finish(&mut result);
+    result
+}
+
+/// Run `body` while every [`reserve_for_execution`] on this thread is refused.
+#[cfg(test)]
+pub(crate) fn with_refused_execution_reservations<R>(body: impl FnOnce() -> R) -> R {
+    /// Restores the previous seam state even if `body` panics.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REFUSE_EXECUTION_RESERVATIONS.with(|refused| refused.set(self.0));
+        }
+    }
+    let _restore = Restore(REFUSE_EXECUTION_RESERVATIONS.with(|refused| refused.replace(true)));
+    body()
+}
+
+/// Run `attempt` under growing encode-work allowances until one lets it finish, so that this
+/// node gives out at successive points. `attempt` reports whether it exhausted the allowance.
+#[cfg(test)]
+pub(crate) fn sweep_encode_work(mut attempt: impl FnMut(norito::core::EncodeWorkLimits) -> bool) {
+    let (mut max_operations, mut refusals) = (0, 0);
+    while attempt(norito::core::EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations,
+        max_depth: usize::MAX,
+    }) {
+        refusals += 1;
+        max_operations += 1 + max_operations / 8;
+    }
+    assert!(refusals > 1, "one allowance cannot reach every encoding");
+}
+
 impl crate::state::WorldTransaction<'_, '_> {
     /// Retain the first original local retry owner at the common mutation boundary.
     /// This journal field has no serialization or monetary authority.
@@ -778,6 +1069,20 @@ impl crate::state::WorldTransaction<'_, '_> {
     /// Keep the first retry owner without constructing a diagnostic that a caller discards.
     pub(crate) fn record_execution_deferral(&self, reason: impl Into<ExecutionDeferred>) {
         self.execution_deferral.borrow_mut().record(reason);
+    }
+
+    /// Reserve a committed-bounded instruction buffer, deferring on allocator refusal.
+    ///
+    /// See [`reserve_for_execution`]. A refusal records this transaction's retry
+    /// owner, so the instruction error returned here cannot be published as a
+    /// rejection.
+    pub(crate) fn reserve_for_execution<T>(
+        &self,
+        buffer: &mut Vec<T>,
+        additional: usize,
+    ) -> Result<(), iroha_data_model::isi::error::InstructionExecutionError> {
+        reserve_for_execution(buffer, additional)
+            .map_err(|error| self.attempt_error_to_instruction_error(error))
     }
 
     /// Bridge an ISI-owned signature while keeping its original local refusal.
@@ -833,7 +1138,16 @@ impl crate::state::StateTransaction<'_, '_> {
     ///
     /// The first refusal leaves exactly once. Reusing that same transaction after
     /// export is a custody invariant violation, not another copy of the original cause.
+    ///
+    /// Validators between an encoder and this boundary may keep only their closed error. The
+    /// caller's encode-work scope still remembers that this node ran out of allowance, so any
+    /// result reached since then is unfinished work. A refused source is a completed verdict.
     pub(crate) fn ensure_execution_ready(&mut self) -> Result<(), ExecutionDeferred> {
+        use norito::core::{EncodeWorkRefusal, encode_work_refusal};
+        if encode_work_refusal().is_some_and(|refusal| refusal != EncodeWorkRefusal::Source) {
+            self.world
+                .record_execution_deferral(ExecutionDeferral::ActiveMemoryCapacity);
+        }
         self.world.execution_deferral.borrow_mut().ensure_ready()
     }
 
@@ -908,10 +1222,185 @@ impl crate::state::StateTransaction<'_, '_> {
 }
 
 #[cfg(test)]
+#[path = "execution_attempt/forged_instruction.rs"]
+pub(crate) mod forged_instruction;
+
+#[cfg(test)]
 mod tests {
     use ivm::error::VMError;
     use ivm_abi::error::{VmDeferral, VmTrap};
     include!("execution_attempt/json_scoped_tests.rs");
+
+    #[test]
+    fn a_genesis_key_this_build_cannot_check_defers_and_a_refused_one_stays_invalid() {
+        use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+        use iroha_data_model::sumeragi_finality::GenesisReadError;
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Secp256k1,
+            operation: CryptoOperation::VerifySignature,
+        };
+        let deferred = super::genesis_read_attempt_error(
+            GenesisReadError::CryptoImplementationUnavailable(missing),
+            |_| -> String { panic!("a missing implementation never reaches the rejection mapper") },
+        );
+        let super::ExecutionAttemptError::Deferred(original) = deferred else {
+            panic!("a missing implementation is not a verdict on the genesis");
+        };
+        assert_eq!(
+            original.reason(),
+            super::ExecutionDeferral::CryptoImplementationUnavailable(missing)
+        );
+        let rejected = super::genesis_read_attempt_error(
+            GenesisReadError::Invalid("signature refused".into()),
+            |error| error.to_string(),
+        );
+        assert!(matches!(
+            rejected,
+            super::ExecutionAttemptError::Rejected(message) if message == "signature refused"
+        ));
+    }
+
+    /// Unit B9: a genesis transaction whose signed message this node could not encode defers
+    /// every genesis reader's consumer (the certified-chain adapter, SNS, the snapshot floor,
+    /// block post-execution and native genesis policy), with the encoder's own deferral.
+    #[test]
+    fn a_genesis_message_this_node_cannot_encode_defers() {
+        use iroha_data_model::{
+            sumeragi_finality::GenesisReadError, transaction::signed::EncodeRefusal,
+        };
+        for (refusal, expected) in [
+            (
+                EncodeRefusal::EncodeWork,
+                super::ExecutionDeferral::ActiveMemoryCapacity,
+            ),
+            (
+                EncodeRefusal::Allocation,
+                super::ExecutionDeferral::AllocationUnavailable,
+            ),
+        ] {
+            let deferred = super::genesis_read_attempt_error(
+                GenesisReadError::MessageUnencoded(refusal),
+                |_| -> String {
+                    panic!("a local encode refusal never reaches the rejection mapper")
+                },
+            );
+            let super::ExecutionAttemptError::Deferred(original) = deferred else {
+                panic!("a local encode refusal is not a verdict on the genesis");
+            };
+            assert_eq!(original.reason(), expected);
+        }
+    }
+
+    #[test]
+    fn query_reservation_refusal_defers_only_inside_a_guest_query_scope() {
+        use iroha_data_model::query::error::QueryExecutionFail;
+        let mut buffer: Vec<u64> = Vec::new();
+        assert!(super::query_reservation(buffer.try_reserve_exact(8)).is_ok());
+        let refused = super::with_refused_execution_reservations(|| {
+            super::query_reservation(buffer.try_reserve_exact(8))
+        });
+        assert_eq!(
+            refused,
+            Err(QueryExecutionFail::CapacityLimit),
+            "outside a guest scope the paging caller keeps its own status"
+        );
+        let scoped: Result<(), super::ExecutionAttemptError<QueryExecutionFail>> =
+            super::with_query_allocation_scope(|| {
+                super::with_refused_execution_reservations(|| {
+                    super::query_reservation(buffer.try_reserve_exact(8))
+                })?;
+                Ok(())
+            });
+        let Err(super::ExecutionAttemptError::Deferred(original)) = scoped else {
+            panic!("an allocator refusal inside a guest query cannot become a rejection");
+        };
+        assert_eq!(
+            original.reason(),
+            super::ExecutionDeferral::AllocationUnavailable
+        );
+        let deterministic: Result<(), super::ExecutionAttemptError<QueryExecutionFail>> =
+            super::with_query_allocation_scope(|| Err(QueryExecutionFail::NotFound.into()));
+        assert!(matches!(
+            deterministic,
+            Err(super::ExecutionAttemptError::Rejected(
+                QueryExecutionFail::NotFound
+            ))
+        ));
+        let outer: Result<(), super::ExecutionAttemptError<QueryExecutionFail>> =
+            super::with_query_allocation_scope(|| {
+                let inner: Result<(), super::ExecutionAttemptError<QueryExecutionFail>> =
+                    super::with_query_allocation_scope(|| {
+                        let _ = super::with_refused_execution_reservations(|| {
+                            super::query_reservation(buffer.try_reserve_exact(8))
+                        });
+                        Ok(())
+                    });
+                assert!(
+                    matches!(inner, Err(super::ExecutionAttemptError::Deferred(_))),
+                    "a swallowed allocation error cannot publish a guest-visible fallback result"
+                );
+                Err(QueryExecutionFail::NotFound.into())
+            });
+        assert!(
+            matches!(outer, Err(super::ExecutionAttemptError::Rejected(_))),
+            "an inner scope's refusal does not leak into its parent"
+        );
+    }
+
+    #[test]
+    fn query_allocation_scope_restores_after_unwind_and_keeps_the_first_owner() {
+        let outer = super::QueryAllocationScope::enter();
+        let _ = super::query_allocation::<()>(|| None);
+        let unwound = std::panic::catch_unwind(|| {
+            let _inner = super::QueryAllocationScope::enter();
+            panic!("leave a nested query before it reports a result");
+        });
+        assert!(unwound.is_err());
+        let mut fallback: Result<(), super::ExecutionAttemptError<()>> = Ok(());
+        outer.finish(&mut fallback);
+        assert!(matches!(
+            fallback,
+            Err(super::ExecutionAttemptError::Deferred(_))
+        ));
+
+        let scope = super::QueryAllocationScope::enter();
+        let _ = super::query_allocation::<()>(|| None);
+        let mut original: Result<(), super::ExecutionAttemptError<()>> =
+            Err(super::ExecutionAttemptError::Deferred(
+                super::ExecutionDeferral::ActiveMemoryCapacity.into(),
+            ));
+        scope.finish(&mut original);
+        let Err(super::ExecutionAttemptError::Deferred(reason)) = original else {
+            panic!("the original deferral must survive");
+        };
+        assert_eq!(
+            reason.reason(),
+            super::ExecutionDeferral::ActiveMemoryCapacity
+        );
+    }
+
+    #[test]
+    fn execution_reservation_refusal_defers_and_success_reserves() {
+        let mut buffer: Vec<u64> = Vec::new();
+        super::reserve_for_execution::<u64, String>(&mut buffer, 16)
+            .expect("an available allocator grants a bounded reservation");
+        assert!(buffer.capacity() >= 16);
+        let mut refused: Vec<u64> = Vec::new();
+        let error = super::with_refused_execution_reservations(|| {
+            super::reserve_for_execution::<u64, String>(&mut refused, 16)
+        })
+        .expect_err("the seam stands in for an exhausted allocator");
+        let super::ExecutionAttemptError::Deferred(original) = error else {
+            panic!("allocator refusal cannot become a completed rejection");
+        };
+        assert_eq!(
+            original.reason(),
+            super::ExecutionDeferral::AllocationUnavailable
+        );
+        assert_eq!(refused.capacity(), 0);
+        super::reserve_for_execution::<u64, String>(&mut refused, 1)
+            .expect("the seam restores the allocator after its scope");
+    }
 
     #[test]
     fn vm_failure_classification_preserves_custody_for_each_rejection_type() {
@@ -1462,7 +1951,7 @@ mod tests {
     };
 
     #[test]
-    fn norito_global_archive_cap_is_terminal_inside_an_outer_decode_scope() {
+    fn norito_stream_archive_cap_is_terminal_inside_an_outer_decode_scope() {
         let mut bytes = norito::to_bytes(&vec![7_u64]).unwrap();
         let limit = norito::core::max_archive_len();
         let length_offset = 4 + 1 + 1 + 16 + 1;
@@ -1470,7 +1959,13 @@ mod tests {
         norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 32),
             || {
-                let error = norito::decode_from_bytes::<Vec<u64>>(&bytes).unwrap_err();
+                let short = norito::decode_from_bytes::<Vec<u64>>(&bytes).unwrap_err();
+                assert!(matches!(
+                    super::norito_decode_attempt_error(short, std::convert::identity),
+                    ExecutionAttemptError::Rejected(norito::Error::LengthMismatch)
+                ));
+                let error =
+                    norito::deserialize_stream::<_, Vec<u64>>(bytes.as_slice()).unwrap_err();
                 assert!(
                     matches!(&error, norito::Error::ArchiveLengthExceeded { length, limit: actual } if *length == limit + 1 && *actual == limit)
                 );
@@ -1481,7 +1976,7 @@ mod tests {
                             norito::Error::ArchiveLengthExceeded { .. }
                         )
                     ),
-                    "global archive format cap was mistaken for an inherited local refusal"
+                    "unverified stream cap was mistaken for an inherited local refusal"
                 );
             },
         );
@@ -2299,6 +2794,74 @@ mod move_only_owner_tests;
 #[cfg(test)]
 #[path = "execution_attempt/physical_allocator_tests.rs"]
 mod physical_allocator_tests;
+
+#[cfg(test)]
+#[test]
+fn evidence_decode_retains_the_original_pool_or_physical_failure() {
+    use iroha_allocation::{AllocationBudget, ChargedBufferError, PrepaidSharedError};
+    use iroha_data_model::{
+        block::PreparedSignatureBlockError, consensus::NposEvidenceAdmissionsCustodyError as Cause,
+    };
+    let pool = AllocationBudget::new(8);
+    let held = pool.try_reserve_bytes(8).unwrap();
+    let original = pool.try_reserve_bytes(1).unwrap_err();
+    let classify = |cause| {
+        prepared_signature_block_attempt_error(
+            PreparedSignatureBlockError::EvidenceAdmissions(cause),
+            |reason| reason,
+        )
+    };
+    for cause in [
+        Cause::Buffer(ChargedBufferError::Admission(original.clone())),
+        Cause::ControlAdmission(original.clone()),
+    ] {
+        let ExecutionAttemptError::Deferred(retained) = classify(cause) else {
+            panic!("evidence capacity must defer")
+        };
+        assert_eq!(
+            retained.allocation_refusal(),
+            Some(&original),
+            "HC920 retain the exact evidence capacity refusal"
+        );
+    }
+    for cause in [
+        Cause::Buffer(ChargedBufferError::Allocator {
+            requested_bytes: 37,
+        }),
+        Cause::ControlAllocation(PrepaidSharedError::Allocator {
+            requested_bytes: 61,
+        }),
+    ] {
+        let ExecutionAttemptError::Deferred(retained) = classify(cause) else {
+            panic!("evidence allocator failure must defer")
+        };
+        assert!(retained.allocation_refusal().is_none());
+        let ivm::VMError::Deferred(VmDeferral::AllocatorDeferred(original)) =
+            retained.into_vm_error()
+        else {
+            panic!("lost physical evidence failure")
+        };
+        assert!(
+            matches!(
+                original.buffer_error(),
+                Some(ChargedBufferError::Allocator {
+                    requested_bytes: 37
+                })
+            ) || matches!(
+                original.shared_error(),
+                Some(PrepaidSharedError::Allocator {
+                    requested_bytes: 61
+                })
+            )
+        );
+    }
+    assert!(matches!(
+        classify(Cause::ForeignPool),
+        ExecutionAttemptError::Rejected(_)
+    ));
+    drop(held);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
 
 #[cfg(test)]
 #[test]

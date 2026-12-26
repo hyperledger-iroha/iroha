@@ -186,6 +186,34 @@ async fn release_notification_wakes_owner_without_service_or_delivery_completion
 }
 
 #[test]
+fn coalesced_releases_keep_connection_order_across_budget_turns() {
+    let mut owner = Arbitration::default();
+    let mut held = Vec::new();
+    for id in 1_u8..=3 {
+        let (first, mut permission, _) = candidate(&peer(72 + id), u64::from(id), 1);
+        assert!(owner.admit(first).accepted);
+        held.push(permission.try_recv().unwrap());
+    }
+    assert!(owner.ready_release().is_none());
+    drop(held.pop().unwrap());
+    drop(held.remove(0));
+    // One release is handled by the pre-drain. Polling must return the
+    // other even though both readers finished before waker registration.
+    assert_eq!(owner.ready_release(), Some(1));
+    owner.released(1);
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    assert_eq!(owner.poll_released(&mut cx), Poll::Ready(3));
+    owner.released(3);
+    assert_eq!(owner.poll_released(&mut cx), Poll::Pending);
+    assert!(owner.entries.contains_key(&2));
+    drop(held);
+    assert_eq!(owner.poll_released(&mut cx), Poll::Ready(2));
+    owner.released(2);
+    assert!(owner.ready_release().is_none());
+    assert!(owner.entries.is_empty());
+}
+
+#[test]
 fn unissued_cancel_and_owner_drop_retire_waiters_without_releasing_active_reader() {
     let p = peer(68);
     let mut owner = Arbitration::default();
@@ -266,9 +294,16 @@ fn completed_higher_session_does_not_reject_fresh_candidate_before_global_releas
     drop(r1.try_recv().unwrap());
     let (second, mut r2, cancelled) = candidate(&p, 2, 1);
     assert!(owner.admit(second).accepted);
-    let _held = r2.try_recv().unwrap();
+    let held = r2.try_recv().unwrap();
+    // Admission consumed the old fence directly. Its stale wakeup must
+    // leave the successor intact and keep listening for its real release.
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    assert_eq!(owner.poll_released(&mut cx), Poll::Pending);
+    assert!(!owner.releases.take_pending());
     assert!(!*cancelled.borrow());
     assert!(owner.claim_connected(2, p.id(), u64::from_be_bytes([1; 8])));
+    drop(held);
+    assert_eq!(owner.poll_released(&mut cx), Poll::Ready(2));
 }
 
 #[test]

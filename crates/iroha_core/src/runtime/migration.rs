@@ -10,7 +10,8 @@
 //!    the successor (`run_stages`). The old storage stays authoritative. At the end of every
 //!    block the write barrier mirrors the old rows that block touched at or before the cursor
 //!    (`resume_barrier`), whichever code wrote them, so the staged part of the successor is exact.
-//!    When no old row lies after the cursor the record is `Complete`; the barrier keeps holding.
+//!    Once the record is `Complete`, the barrier mirrors all keys until cutover,
+//!    including newly inserted rows beyond the last cursor.
 //! 2. **Cutover.** A change set restricts the migration to completion only, together with the
 //!    transitions that move the release's readers and writers to the successor. It activates
 //!    only once the record is `Complete`. From its height the successor is authoritative, the
@@ -42,6 +43,7 @@ use mv::storage::StorageReadOnly as _;
 use super::{catalog::additions::RUNTIME_LIFECYCLE, release_catalog};
 use crate::state::{WorldBlock, WorldTransaction};
 
+pub mod installed;
 mod scratch;
 pub mod storage;
 
@@ -62,7 +64,6 @@ pub(crate) type MigrationBoundaryResult<T> = Result<T, MigrationBoundaryError>;
 /// The actual block-start context, shared by each independently disposable World child.
 /// Migration callbacks never receive this context or the World itself.
 pub(crate) struct MigrationContext<'context, 'world> {
-    pub(crate) lane_config: &'context iroha_config::parameters::actual::LaneConfig,
     pub(crate) current_slot: u64,
     pub(crate) lane_map: &'context std::collections::BTreeMap<
         iroha_model_base::topology::DataSpaceId,
@@ -83,7 +84,7 @@ impl<'world> MigrationContext<'_, 'world> {
         world.try_transaction_with_axt_lane_map(
             #[cfg(feature = "telemetry")]
             self.telemetry,
-            self.lane_config.clone(),
+            None,
             self.current_slot,
             self.lane_map.clone(),
         )
@@ -141,8 +142,8 @@ fn active_migrations<'a>(
 /// move no row.
 ///
 /// - Activating a migration or retiring storage needs the lifecycle State in `committed`.
-/// - A migration is activated over old storage the predecessor installs, and no other migration
-///   the successor activates shares storage with it.
+/// - A migration is activated over old storage the predecessor installs, stays active in the
+///   successor, and shares no storage with another active migration.
 /// - Storage is retired only together with the deactivation of an active migration whose old
 ///   storage it is, and that deactivation retires all of the migration's old storage.
 /// - A migration is otherwise deactivated only together with the activation of a replacement
@@ -155,6 +156,57 @@ pub(super) fn unsupported_transition(
     successor: &RootSelectionV1,
     lookup: &impl DefinitionLookup,
 ) -> Option<String> {
+    let catalog = match release_catalog() {
+        Ok(catalog) => catalog,
+        Err(error) => return Some(error.to_string()),
+    };
+    if let Some(id) = catalog.unsupported_stock(successor) {
+        return Some(format!(
+            "Stock migration and selected session owners disagree at {id}"
+        ));
+    }
+    if let Some(target) = catalog.world_storage.get("world.replay_game_sessions")
+        && catalog
+            .additions
+            .iter()
+            .any(|addition| addition.module == super::catalog::additions::STOCK_REPLAY.module)
+    {
+        let installed = |s: &RootSelectionV1| s.installed_storage.binary_search(target).is_ok();
+        let before = super::stock_replay::selected(predecessor);
+        let after = super::stock_replay::selected(successor);
+        if predecessor.services_profile != successor.services_profile
+            && predecessor
+                .active
+                .iter()
+                .chain(&successor.active)
+                .any(|id| {
+                    catalog
+                        .migration(id)
+                        .is_some_and(|program| program.module == super::stock_replay::MIGRATION)
+                })
+        {
+            return Some("Stock migration must finish before changing execution services".into());
+        }
+        if before && !after {
+            return Some("Stock cutover cannot return to drained session storage".into());
+        }
+        if installed(predecessor) != installed(successor) || before != after
+            || change_set.transitions.iter().any(|transition| matches!(transition,
+                SelectionTransitionV1::Deactivate(id) if catalog.migration(id).is_some_and(|program| program.module == super::stock_replay::MIGRATION)))
+        {
+            if change_set.root != iroha_data_model::runtime::lifecycle::RootScopeV1::Universal {
+                return Some("Stock migration requires the universal root".into());
+            }
+            if after && !before && (!installed(predecessor)
+                || !change_set.transitions.iter().any(|transition| matches!(transition,
+                    SelectionTransitionV1::Restrict { definition, restriction: RestrictionKindV1::CompletionOnly }
+                    if predecessor.active.binary_search(definition).is_ok()
+                      && catalog.migration(definition).is_some_and(|program| program.module == super::stock_replay::MIGRATION))))
+            {
+                return Some("Stock activation requires the staged migration cutover".into());
+            }
+        }
+    }
     let activated: Vec<(DefinitionId, &MigrationDescriptorV1)> = change_set
         .transitions
         .iter()
@@ -200,6 +252,13 @@ pub(super) fn unsupported_transition(
         );
     }
     for (id, descriptor) in &activated {
+        // A transient activation would create a cursor that no selection ever runs.
+        // It must not stand in for a replacement when removing a live migration.
+        if deactivated.iter().any(|(old, _)| old == id) {
+            return Some(format!(
+                "migration {id} cannot activate and deactivate in one change set"
+            ));
+        }
         if let Some(missing) = descriptor.from.iter().find(|storage| {
             predecessor
                 .installed_storage
@@ -225,9 +284,11 @@ pub(super) fn unsupported_transition(
         }
     }
     for storage in &retired {
-        let owned = deactivated
-            .iter()
-            .any(|(_, descriptor)| descriptor.from.contains(storage));
+        // Governance may exclude an inactive identity. Only a migration the root
+        // actually selected has a drain obligation for this storage.
+        let owned = deactivated.iter().any(|(id, descriptor)| {
+            predecessor.active.binary_search(id).is_ok() && descriptor.from.contains(storage)
+        });
         if !owned {
             return Some(format!(
                 "storage {storage} is retired outside the retirement of its migration"
@@ -357,8 +418,9 @@ pub(super) fn activated(
         })
         .collect();
     for (id, descriptor) in started {
-        // The migration this one replaces: deactivated by the same change set over the same
-        // storage and cursor. The structural rules allow at most one.
+        // Only the current barrier owner can hand over its cursor. A change set
+        // can also exclude inactive identities, including a prior replacement
+        // with a historical cursor over this same pair of tables.
         let replaced = change_set
             .transitions
             .iter()
@@ -370,20 +432,18 @@ pub(super) fn activated(
                                 && old_descriptor.to == descriptor.to
                                 && old_descriptor.cursor == descriptor.cursor =>
                         {
-                            Some(*old)
+                            world
+                                .runtime_migrations
+                                .get(old)
+                                .filter(|record| record.barrier_holds())
+                                .map(|record| (*old, record.clone()))
                         }
                         _ => None,
                     }
                 }
                 _ => None,
             });
-        let record = match replaced.and_then(|old| {
-            world
-                .runtime_migrations
-                .get(&old)
-                .cloned()
-                .map(|record| (old, record))
-        }) {
+        let record = match replaced {
             Some((old, mut record)) => {
                 let taken_over = record.taken_over();
                 record.status = MigrationStatusV1::Replaced(height);
@@ -504,7 +564,7 @@ pub(crate) struct BarrierProgress {
 }
 
 /// Keep every staged successor exact at the end of the block at `height` (§5.4): mirror the old
-/// rows the block touched at or before each cursor while the migration's barrier holds, and stop
+/// rows the block touched at or before each cursor (all rows after copy completion), and stop
 /// the drain of a migration whose old storage the block still wrote after its cutover.
 ///
 /// It reads the block's own journal of touched rows, so it covers every writer of the old
@@ -537,7 +597,11 @@ pub(crate) fn resume_barrier(
             continue;
         };
         if entry.barrier_holds {
-            migration.code.barrier(world, held.cursor(entry))?;
+            migration.code.barrier(
+                world,
+                held.cursor(entry),
+                matches!(entry.status, MigrationStatusV1::Complete(_)),
+            )?;
         } else if matches!(
             entry.status,
             MigrationStatusV1::CutOver(_) | MigrationStatusV1::Drained(_)

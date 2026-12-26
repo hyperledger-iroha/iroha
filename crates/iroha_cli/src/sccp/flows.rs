@@ -1,7 +1,7 @@
 //! Original signed transfer custody and observation-only recovery for SCCP commands.
 
 use super::*;
-use eyre::ensure;
+use eyre::{WrapErr as _, ensure};
 use iroha::client::PreparedTransactionPayload;
 use iroha_data_model::transaction::{Executable, SignedTransaction};
 use iroha_sccp_wallet::{
@@ -23,7 +23,7 @@ pub struct FlowArgs {
     /// Reconcile first, then rebroadcast only identical retained signed bytes if still unknown.
     #[arg(long)]
     pub rebroadcast: bool,
-    /// Prepare a new attempt only after the retained attempt has an authenticated terminal result.
+    /// Prepare a new attempt only after the retained attempt has a terminal result.
     #[arg(long)]
     pub retry: bool,
 }
@@ -48,6 +48,9 @@ pub struct FlowStep<'a> {
     pub(super) flow: &'a Flow,
     pub(super) action: SccpFlowActionV1,
 }
+
+/// Label of the position of the TON event that a step caused, as other commands take it.
+pub(super) const TON_EVENT: &str = "ton.effect.event";
 
 pub(super) fn evidence(
     label: &str,
@@ -153,6 +156,12 @@ fn check_action_intent(flow: &Flow, action: SccpFlowActionV1) -> Result<()> {
         check_flow(flow, &previous)?;
     }
     Ok(())
+}
+
+/// Whether the step may be closed once its original can no longer be included, without proof
+/// that it never was. Either it was never sent, or a second attempt has no second effect.
+fn closes_when_lapsed(step: &SccpJournalStep) -> Result<bool> {
+    Ok(step.record().action.repeats_safely() || !step.submission_recorded()?)
 }
 
 fn newer_prerequisite(previous: &[SccpEvidenceItemV1], offered: &[SccpEvidenceItemV1]) -> bool {
@@ -318,7 +327,8 @@ fn taira_signed<C: RunContext>(
             SccpNetworkV1::SoraTaira,
             transaction.encode_wire_v1()?,
             items,
-        )?
+        )
+        .wrap_err("nothing was sent, because the transaction could not be recorded first")?
     };
     check_flow(flow, &step)?;
     run_taira_step(context, original, &step, flow.rebroadcast)
@@ -380,8 +390,18 @@ pub(super) fn finish_message(
         "message status names another id"
     );
     context.print_data(&status)?;
-    if !original.verify_message(message_id, &status)? || flow.pending()?.is_some() {
+    if !original.verify_message(message_id, &status)? {
         return Ok(false);
+    }
+    if let Some(step) = flow.pending()? {
+        // An interrupted run retained the final status, but not yet as the step's outcome.
+        // The status was verified again just now, against this run's cut.
+        if step.record().action != SccpFlowActionV1::ObserveComplete {
+            return Ok(false);
+        }
+        check_flow(flow, &step)?;
+        complete_observation(&step, message_id)?;
+        return Ok(true);
     }
     if flow.phase()? == iroha_sccp_wallet::flow::SccpFlowPhaseV1::Complete {
         return Ok(true);
@@ -395,14 +415,20 @@ pub(super) fn finish_message(
         SccpFlowActionV1::ObserveComplete,
         SccpNetworkV1::SoraTaira,
         Vec::new(),
-        items.clone(),
+        items,
     )?;
+    complete_observation(&step, message_id)?;
+    Ok(true)
+}
+
+/// Record the outcome of a retained final message status, with the evidence it was built from.
+fn complete_observation(step: &SccpJournalStep, message_id: &[u8; 32]) -> Result<()> {
     step.complete(&SccpJournalOutcomeV1 {
         outcome: SccpStepOutcomeKindV1::Confirmed,
         transaction: message_id.to_vec(),
-        evidence: items,
+        evidence: step.record().evidence.clone(),
     })?;
-    Ok(true)
+    Ok(())
 }
 
 fn checked_outcome(outcome: Option<SccpJournalOutcomeV1>) -> Result<Option<SccpJournalOutcomeV1>> {
@@ -423,27 +449,77 @@ fn drive_and_wait(
     step: &SccpJournalStep,
     rebroadcast: bool,
     guard: impl FnOnce() -> Result<()>,
-    mut observe: impl FnMut(&SccpJournalRecordV1) -> Result<Option<SccpJournalOutcomeV1>>,
+    observe: impl FnMut(&SccpJournalRecordV1) -> Result<Option<SccpJournalOutcomeV1>>,
     dispatch: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
     let config = context.sccp_config()?;
-    let started = std::time::Instant::now();
-    let mut observe = |record: &SccpJournalRecordV1| checked_outcome(observe(record)?);
-    let mut outcome = drive_step_guarded(step, rebroadcast, &mut observe, guard, dispatch)?;
-    while outcome.is_none() {
-        let Some(remaining) = config.confirmation_timeout.checked_sub(started.elapsed()) else {
-            break;
+    let wait = Wait {
+        timeout: config.confirmation_timeout,
+        interval: config.poll_interval,
+    };
+    wait.drive(step, rebroadcast, guard, observe, dispatch)
+}
+
+/// How long to wait for the outcome of a dispatched transaction, and how often to look.
+#[derive(Clone, Copy)]
+struct Wait {
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+}
+
+impl Wait {
+    /// A failed observation stops the step only before the dispatch, when an unknown earlier
+    /// outcome could be hidden. Afterwards nothing is left to refuse, so the wait goes on, and
+    /// the last failure is reported if the outcome is still unknown at the end.
+    fn drive(
+        self,
+        step: &SccpJournalStep,
+        rebroadcast: bool,
+        guard: impl FnOnce() -> Result<()>,
+        mut observe: impl FnMut(&SccpJournalRecordV1) -> Result<Option<SccpJournalOutcomeV1>>,
+        mut dispatch: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Option<SccpJournalOutcomeV1>> {
+        let started = std::time::Instant::now();
+        let dispatched = std::cell::Cell::new(false);
+        let mut failure = None;
+        let mut observe = |record: &SccpJournalRecordV1| {
+            failure = None;
+            match observe(record).and_then(checked_outcome) {
+                Err(error) if dispatched.get() => {
+                    failure = Some(error);
+                    Ok(None)
+                }
+                answer => answer,
+            }
         };
-        std::thread::sleep(config.poll_interval.min(remaining));
-        // The original dispatch marker already exists. Waiting never rebroadcasts, signs,
-        // advances a nonce or classifies a missing receipt as a failed transaction.
-        outcome = drive_step_with_rebroadcast(step, false, &mut observe, |_| {
-            Err(eyre!(
-                "a waiting step unexpectedly lost its durable submission marker"
-            ))
+        let mut outcome = drive_step_guarded(step, rebroadcast, &mut observe, guard, |wire| {
+            dispatch(wire)?;
+            dispatched.set(true);
+            Ok(())
         })?;
+        // Without a dispatch, this step was already sent and has just been reconciled.
+        dispatched.set(true);
+        while outcome.is_none() {
+            let Some(remaining) = self.timeout.checked_sub(started.elapsed()) else {
+                break;
+            };
+            std::thread::sleep(self.interval.min(remaining));
+            // The original dispatch marker already exists. Waiting never rebroadcasts, signs,
+            // advances a nonce or classifies a missing receipt as a failed transaction.
+            outcome = drive_step_with_rebroadcast(step, false, &mut observe, |_| {
+                Err(eyre!(
+                    "a waiting step unexpectedly lost its durable submission marker"
+                ))
+            })?;
+        }
+        match (outcome, failure) {
+            (None, Some(error)) => Err(error.wrap_err(
+                "the transaction was sent, but its outcome could not be read; run the same \
+                 command again to resume",
+            )),
+            (outcome, _) => Ok(outcome),
+        }
     }
-    Ok(outcome)
 }
 
 fn run_taira_step(
@@ -460,22 +536,23 @@ fn run_taira_step(
         .client_from_config()?
         .with_request_deadline(deadline);
     let client = BlockingClient::from_client(native.clone())?;
+    let prepared = PreparedTransactionPayload::from_transaction(&transaction);
+    ensure!(
+        prepared.as_bytes() == step.record().submission,
+        "SDK wire differs from the durable original"
+    );
     let outcome = drive_and_wait(
         context,
         step,
         rebroadcast,
-        || Ok(()),
-        |_| native_receipt::observe(&native, original, &transaction),
-        |wire| {
-            ensure!(
-                wire == transaction.encode_wire_v1()?,
-                "dispatch bytes differ from original signed envelope"
-            );
-            let prepared = PreparedTransactionPayload::from_transaction(&transaction);
-            ensure!(
-                prepared.as_bytes() == wire,
-                "SDK wire differs from the durable original"
-            );
+        || {
+            require_live(
+                &transaction,
+                original.source_verification_time_ms(super::wall_clock_ms()),
+            )
+        },
+        |_| native_receipt::observe(&native, original, &transaction, closes_when_lapsed(step)?),
+        |_| {
             let hash = client.submit_prepared_transaction_payload(&prepared)?;
             ensure!(
                 hash == transaction.hash(),
@@ -484,25 +561,81 @@ fn run_taira_step(
             Ok(())
         },
     )?;
-    print_outcome(context, outcome.as_ref(), transaction.hash().as_ref())?;
+    print_outcome(context, step, outcome.as_ref(), transaction.hash().as_ref())?;
     Ok(outcome)
 }
 
-pub(super) fn print_outcome(
+/// Refuse to send a transaction that can no longer execute.
+///
+/// The dispatch marker is written before the bytes leave. A transfer marked as sent closes only
+/// with proof of its effect, so marking an expired one would leave it open for good.
+fn require_live(transaction: &SignedTransaction, now_ms: u64) -> Result<()> {
+    ensure!(
+        native_receipt::expiry_ms(transaction)?.is_none_or(|expiry_ms| now_ms < expiry_ms),
+        "the signed transaction has expired and can no longer execute; run the command again \
+         without --rebroadcast, at a finalized Taira height after the expiry, to reconcile it. A \
+         step that was never sent then fails, and --retry signs a new attempt"
+    );
+    Ok(())
+}
+
+fn print_outcome(
     context: &mut impl RunContext,
+    step: &SccpJournalStep,
     outcome: Option<&SccpJournalOutcomeV1>,
     hash: &[u8],
 ) -> Result<()> {
+    let kind = outcome.map(|outcome| outcome.outcome);
     context.print_data(&norito::json!({
         "transaction": (hex::encode(hash)),
-        "state": (match outcome.map(|outcome| outcome.outcome) {
+        "event": (ton_event(outcome)?),
+        "state": (match kind {
             Some(SccpStepOutcomeKindV1::Confirmed) => "confirmed",
             Some(SccpStepOutcomeKindV1::Failed) => "failed",
             Some(SccpStepOutcomeKindV1::Superseded) => "superseded",
             None => "awaiting_reconciliation",
         }),
-        "recovery": "reuse the same flow id; --rebroadcast permits only identical original bytes after reconciliation",
+        "recovery": (recovery_hint(step.record().action, kind)),
     }))
+}
+
+/// The retained position of the TON event that ended a step, for `claim` or `refund`.
+fn ton_event(outcome: Option<&SccpJournalOutcomeV1>) -> Result<norito::json::Value> {
+    outcome
+        .and_then(|outcome| outcome.evidence.iter().find(|item| item.label == TON_EVENT))
+        .map_or(Ok(norito::json::Value::Null), |item| {
+            Ok(norito::json::from_slice(&item.bytes)?)
+        })
+}
+
+/// What the operator can do next.
+const fn recovery_hint(
+    action: SccpFlowActionV1,
+    outcome: Option<SccpStepOutcomeKindV1>,
+) -> &'static str {
+    match outcome {
+        // A settlement that finds the message held or deferred only records why it waits.
+        Some(SccpStepOutcomeKindV1::Confirmed)
+            if matches!(
+                action,
+                SccpFlowActionV1::SettleInbound | SccpFlowActionV1::SettleRefund
+            ) =>
+        {
+            "none needed once the message is released or refunded; if its status still names a reason to wait, run the same command with --retry after that has cleared"
+        }
+        Some(SccpStepOutcomeKindV1::Confirmed | SccpStepOutcomeKindV1::Superseded) => {
+            "none needed; the same flow id returns this result"
+        }
+        Some(SccpStepOutcomeKindV1::Failed) => {
+            "run the same command with --retry to sign a new attempt"
+        }
+        None if action.repeats_safely() => {
+            "reuse the same flow id; --rebroadcast permits only identical original bytes after reconciliation"
+        }
+        None => {
+            "reuse the same flow id; --rebroadcast permits only identical original bytes after reconciliation. A new --flow-id is a second transfer: use one only if you accept that both may complete"
+        }
+    }
 }
 
 /// Retain a verified EVM call before signing/broadcasting and recover its exact receipt.
@@ -658,16 +791,20 @@ fn run_evm_step(
             let Some((receipt, mut proof_items)) =
                 destination.receipt(&blocking(context)?, original, &step.record().submission)?
             else {
-                return Ok(None);
+                return if closes_when_lapsed(step)? {
+                    destination.lapsed(&signed)
+                } else {
+                    Ok(None)
+                };
             };
             ensure!(
                 receipt.transaction_hash == hash,
                 "receipt differs from the original transaction hash"
             );
-            let kind = match receipt.status {
-                Some(1) => SccpStepOutcomeKindV1::Confirmed,
-                Some(0) => SccpStepOutcomeKindV1::Failed,
-                _ => return Err(eyre!("receipt lacks a canonical success status")),
+            let kind = if receipt.status == 1 {
+                SccpStepOutcomeKindV1::Confirmed
+            } else {
+                SccpStepOutcomeKindV1::Failed
             };
             if kind == SccpStepOutcomeKindV1::Confirmed
                 && step.record().action == SccpFlowActionV1::Finalize
@@ -689,7 +826,7 @@ fn run_evm_step(
                     proof_items.extend([
                         SccpEvidenceItemV1 {
                             label: "evm.receipt.rlp".to_owned(),
-                            bytes: iroha_sccp_rpc::builders::ethereum::receipt_rlp(&receipt),
+                            bytes: receipt.rlp().to_vec(),
                         },
                         evidence("evm.receipt.locator", &locator)?,
                     ]);
@@ -709,18 +846,35 @@ fn run_evm_step(
             Ok(())
         },
     )?;
-    print_outcome(context, outcome.as_ref(), &hash)?;
+    print_outcome(context, step, outcome.as_ref(), &hash)?;
     Ok(outcome)
 }
 
+/// What the finalized destination shows of the effect of a TON step.
+#[derive(Debug)]
+pub(super) enum TonEffect {
+    /// The effect, with its evidence.
+    Applied(Vec<SccpEvidenceItemV1>),
+    /// No effect, and nothing under way that could still have one.
+    Absent,
+    /// No effect yet, but one may still follow, for this reason.
+    Open(String),
+}
+
+impl From<Option<Vec<SccpEvidenceItemV1>>> for TonEffect {
+    fn from(evidence: Option<Vec<SccpEvidenceItemV1>>) -> Self {
+        evidence.map_or(Self::Absent, Self::Applied)
+    }
+}
+
 /// Prepare one TON wallet envelope only after retaining its verified source evidence.
-pub(super) fn ton(
+pub(super) fn ton<E: Into<TonEffect>>(
     context: &mut impl RunContext,
     selected: FlowStep<'_>,
     lite: &iroha_sccp_rpc::ton::LiteClient,
     items: Vec<SccpEvidenceItemV1>,
     prepare: impl FnOnce(&mut Vec<SccpEvidenceItemV1>) -> Result<Vec<u8>>,
-    observe: impl FnMut(&SccpJournalStep) -> Result<Option<Vec<SccpEvidenceItemV1>>>,
+    observe: impl FnMut(&SccpJournalStep) -> Result<E>,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
     ton_observed(
         context,
@@ -736,13 +890,13 @@ pub(super) fn ton(
 /// [`ton`] for a burn: `prepare` runs the guard before a new envelope is signed, and an envelope
 /// that an earlier run retained is dispatched for the first time, or rebroadcast, only after
 /// `guard` accepts it again. The guard is refusal-only; the retained evidence stays the original's.
-pub(super) fn ton_guarded(
+pub(super) fn ton_guarded<E: Into<TonEffect>>(
     context: &mut impl RunContext,
     selected: FlowStep<'_>,
     lite: &iroha_sccp_rpc::ton::LiteClient,
     items: Vec<SccpEvidenceItemV1>,
     prepare: impl FnOnce(&mut Vec<SccpEvidenceItemV1>) -> Result<Vec<u8>>,
-    observe: impl FnMut(&SccpJournalStep) -> Result<Option<Vec<SccpEvidenceItemV1>>>,
+    observe: impl FnMut(&SccpJournalStep) -> Result<E>,
     guard: impl FnOnce() -> Result<()>,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
     ton_step(
@@ -758,13 +912,13 @@ pub(super) fn ton_guarded(
 }
 
 /// Maintenance progress can supersede the need to retry; it does not prove mint/burn completion.
-pub(super) fn ton_observed(
+pub(super) fn ton_observed<E: Into<TonEffect>>(
     context: &mut impl RunContext,
     selected: FlowStep<'_>,
     lite: &iroha_sccp_rpc::ton::LiteClient,
     items: Vec<SccpEvidenceItemV1>,
     prepare: impl FnOnce(&mut Vec<SccpEvidenceItemV1>) -> Result<Vec<u8>>,
-    observe: impl FnMut(&SccpJournalStep) -> Result<Option<Vec<SccpEvidenceItemV1>>>,
+    observe: impl FnMut(&SccpJournalStep) -> Result<E>,
     kind: SccpStepOutcomeKindV1,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
     ton_step(
@@ -783,13 +937,13 @@ pub(super) fn ton_observed(
     clippy::too_many_arguments,
     reason = "one TON step owns its original custody, discovery, outcome kind and dispatch guard"
 )]
-fn ton_step(
+fn ton_step<E: Into<TonEffect>>(
     context: &mut impl RunContext,
     selected: FlowStep<'_>,
     lite: &iroha_sccp_rpc::ton::LiteClient,
     items: Vec<SccpEvidenceItemV1>,
     prepare: impl FnOnce(&mut Vec<SccpEvidenceItemV1>) -> Result<Vec<u8>>,
-    mut observe: impl FnMut(&SccpJournalStep) -> Result<Option<Vec<SccpEvidenceItemV1>>>,
+    mut observe: impl FnMut(&SccpJournalStep) -> Result<E>,
     kind: SccpStepOutcomeKindV1,
     guard: impl FnOnce() -> Result<()>,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
@@ -828,16 +982,39 @@ fn ton_step(
     );
     let hash = iroha_sccp::ton_boc_single_root_hash_v1(&step.record().submission)
         .ok_or_else(|| eyre!("original TON envelope is not a single-root BoC"))?;
+    let deadline_ms = 1_000
+        * u64::from(
+            iroha_sccp_wallet::pure::ton::wallet_v5_envelope(&step.record().submission)?
+                .valid_until,
+        );
     let _confirmation_budget = lite
         .budget()
         .start(context.sccp_config()?.confirmation_timeout);
+    let open = std::cell::RefCell::new(None);
     let outcome = drive_and_wait(
         context,
         &step,
         flow.rebroadcast,
-        || if retained { guard() } else { Ok(()) },
+        || {
+            // Without the marker of a dispatch, the wallet's own state can still close the step.
+            ensure!(
+                super::wall_clock_ms() < deadline_ms,
+                "the retained TON message expired; run the same command again without \
+                 --rebroadcast until its wallet state is proven"
+            );
+            if retained { guard() } else { Ok(()) }
+        },
         |_| {
-            retired_ton_outcome(observe(&step)?, kind, hash, || {
+            let expired = super::wall_clock_ms() >= deadline_ms;
+            let effect = observe(&step)?.into();
+            open.replace(match &effect {
+                TonEffect::Open(reason) => Some(reason.clone()),
+                _ => None,
+            });
+            if !expired && !matches!(effect, TonEffect::Applied(_)) {
+                return Ok(None);
+            }
+            ton_outcome(effect, kind, hash, closes_when_lapsed(&step)?, || {
                 super::ton::wallet_retirement(
                     &blocking(context)?,
                     original,
@@ -854,11 +1031,15 @@ fn ton_step(
             Ok(())
         },
     )?;
-    print_outcome(context, outcome.as_ref(), &hash)?;
-    if outcome.is_none() {
-        let envelope = iroha_sccp_wallet::pure::ton::wallet_v5_envelope(&step.record().submission)?;
-        if u64::from(envelope.valid_until) <= super::wall_clock_ms() / 1000 {
-            context.println(format!("Original TON wallet seqno {} has deadline {}; execution remains unknown. Linked source-history discovery is retained. Expiry does not authorize a new sequence number or a second burn.", envelope.seqno, envelope.valid_until))?;
+    print_outcome(context, &step, outcome.as_ref(), &hash)?;
+    if outcome.is_none() && deadline_ms <= super::wall_clock_ms() {
+        context.println(
+            "The TON wallet message expired and its outcome is still unknown. If the wallet \
+             never accepted it, the step fails once a finalized wallet state proves that. If \
+             the wallet did accept it, only its effect closes a burn.",
+        )?;
+        if let Some(reason) = open.into_inner() {
+            context.println(format!("The step stays open: {reason}"))?;
         }
     }
     Ok(outcome)
@@ -880,22 +1061,38 @@ fn prepare_ton_original(
     Ok(flow.prepare(action, network, submission, items)?)
 }
 
-/// Another relayer's effect cannot free an original envelope that still owns its wallet nonce.
-pub(super) fn retired_ton_outcome(
-    observed: Option<Vec<SccpEvidenceItemV1>>,
+/// Decide a TON step from its effect, if one was found, and the finalized state of the wallet
+/// that signed it.
+///
+/// Another relayer's effect does not end an original envelope that the wallet can still accept.
+/// It counts once the sequence is used or the envelope's deadline has passed. Without an effect
+/// the step fails if the wallet can never accept the envelope again. If the wallet did accept
+/// it, or another message with its sequence, only a step that `closes_when_lapsed` fails, and
+/// not before a delivery between the contracts is implausible or while an effect may still
+/// follow.
+pub(super) fn ton_outcome(
+    effect: TonEffect,
     kind: SccpStepOutcomeKindV1,
     hash: [u8; 32],
+    closes_when_lapsed: bool,
     observe_retirement: impl FnOnce() -> Result<Option<super::ton::WalletRetirement>>,
 ) -> Result<Option<SccpJournalOutcomeV1>> {
-    let Some(mut evidence) = observed else {
-        return Ok(None);
-    };
     let Some(retirement) = observe_retirement()? else {
         return Ok(None);
     };
-    if !retirement.retired() {
-        return Ok(None);
-    }
+    let (kind, mut evidence) = match effect {
+        TonEffect::Applied(evidence) if retirement.retired() || retirement.lapsed() => {
+            (kind, evidence)
+        }
+        // Another message caused whatever is still open.
+        TonEffect::Absent | TonEffect::Open(_) if retirement.lapsed() => {
+            (SccpStepOutcomeKindV1::Failed, Vec::new())
+        }
+        TonEffect::Absent if closes_when_lapsed && retirement.delivered() => {
+            (SccpStepOutcomeKindV1::Failed, Vec::new())
+        }
+        _ => return Ok(None),
+    };
     evidence.push(self::evidence(
         "ton.original_wallet_retirement",
         &retirement,
@@ -905,6 +1102,21 @@ pub(super) fn retired_ton_outcome(
         transaction: hash.to_vec(),
         evidence,
     }))
+}
+
+/// A retained step of a new test flow, for tests of discovery hints.
+#[cfg(test)]
+pub(super) fn test_step(prefix: &str) -> (tempfile::TempDir, SccpJournalStep) {
+    let (dir, flow) = tests::test_flow(prefix);
+    let step = prepare_ton_original(
+        &flow,
+        SccpNetworkV1::TonMainnet,
+        SccpFlowActionV1::Burn,
+        Vec::new(),
+        |_| Ok(vec![1, 2, 3]),
+    )
+    .unwrap();
+    (dir, step)
 }
 
 #[cfg(test)]
@@ -941,15 +1153,14 @@ mod tests {
         assert!(checked_outcome(None).unwrap().is_none());
     }
 
-    #[test]
-    fn ton_preparation_retains_burn_preflight_before_any_dispatch_and_recovery() {
+    pub(in crate::sccp) fn test_flow(prefix: &str) -> (tempfile::TempDir, Flow) {
         let base =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sccp-continuation");
         std::fs::create_dir_all(&base).unwrap();
         // Private-directory custody admits only normal path components.
         let base = base.canonicalize().unwrap();
         let dir = tempfile::Builder::new()
-            .prefix("ton-preflight-")
+            .prefix(prefix)
             .tempdir_in(base)
             .unwrap();
         let network = iroha_data_model::NetworkId::from_genesis_hash(
@@ -973,6 +1184,12 @@ mod tests {
             retry: false,
             intent: [11; 32],
         };
+        (dir, flow)
+    }
+
+    #[test]
+    fn ton_preparation_retains_burn_preflight_before_any_dispatch_and_recovery() {
+        let (_dir, flow) = test_flow("ton-preflight-");
         let preflight = evidence(
             "taira.original_burn_preflight",
             &norito::json!({"generation": 7}),
@@ -1020,6 +1237,193 @@ mod tests {
         assert_eq!(retained.record(), &original);
         assert!(!retained.begin_submission().unwrap());
     }
+
+    #[test]
+    fn a_lapsed_step_closes_unless_a_repeat_could_transfer_twice() {
+        let (_dir, flow) = test_flow("lapsed-");
+        for (action, network, sent_closes) in [
+            (SccpFlowActionV1::Advance, SccpNetworkV1::SoraTaira, true),
+            (SccpFlowActionV1::Burn, SccpNetworkV1::TonMainnet, false),
+        ] {
+            let step =
+                prepare_ton_original(&flow, network, action, Vec::new(), |_| Ok(vec![1])).unwrap();
+            // Nothing was sent, so nothing can have happened.
+            assert!(closes_when_lapsed(&step).unwrap(), "{action:?}");
+            step.begin_submission().unwrap();
+            assert_eq!(
+                closes_when_lapsed(&step).unwrap(),
+                sent_closes,
+                "{action:?}"
+            );
+            let unknown = recovery_hint(action, None);
+            assert_eq!(unknown.contains("second transfer"), !sent_closes);
+            assert!(recovery_hint(action, Some(SccpStepOutcomeKindV1::Failed)).contains("--retry"));
+            // Only a settlement can be confirmed and still leave the message waiting.
+            assert_eq!(
+                recovery_hint(action, Some(SccpStepOutcomeKindV1::Confirmed)).contains("--retry"),
+                matches!(
+                    action,
+                    SccpFlowActionV1::SettleInbound | SccpFlowActionV1::SettleRefund
+                )
+            );
+            step.complete(&SccpJournalOutcomeV1 {
+                outcome: SccpStepOutcomeKindV1::Failed,
+                transaction: vec![1; 32],
+                evidence: vec![evidence("lapsed", &norito::json!({"nonce": 1})).unwrap()],
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_expired_transaction_is_refused_before_it_is_marked_as_sent() {
+        // A transfer: once it is marked as sent, only proof closes it.
+        let (_dir, step) = test_step("expired-");
+        let signer = iroha_crypto::KeyPair::random();
+        let transaction = {
+            let mut builder = iroha_data_model::transaction::TransactionBuilder::new(
+                iroha_data_model::NetworkId::from_genesis_hash(
+                    iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+                        [12; 32],
+                    )),
+                ),
+                iroha_data_model::account::AccountId::new(signer.public_key().clone()),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions(core::iter::empty::<InstructionBox>());
+            builder.set_creation_time(std::time::Duration::from_millis(10_000));
+            builder.set_ttl(std::time::Duration::from_millis(1_000));
+            builder.sign(signer.private_key())
+        };
+        assert!(require_live(&transaction, 10_999).is_ok());
+        assert!(require_live(&transaction, 11_000).is_err());
+
+        let wait = Wait {
+            timeout: std::time::Duration::from_millis(5),
+            interval: std::time::Duration::from_millis(1),
+        };
+        let refused = wait
+            .drive(
+                &step,
+                false,
+                || require_live(&transaction, 11_000),
+                |_| Ok(None),
+                |_| panic!("an expired transfer was sent"),
+            )
+            .unwrap_err();
+        assert!(refused.to_string().contains("--retry"), "{refused}");
+        // Nothing was marked as sent, so the lapse may close even this transfer.
+        assert!(!step.submission_recorded().unwrap());
+        assert!(closes_when_lapsed(&step).unwrap());
+    }
+
+    #[test]
+    fn an_interrupted_final_observation_completes_from_its_retained_evidence() {
+        use iroha_sccp_wallet::flow::SccpFlowPhaseV1;
+        let (_dir, flow) = test_flow("observe-complete-");
+        let mut items =
+            vec![evidence("taira.final_message_status", &norito::json!({"n": 1})).unwrap()];
+        bind_flow(&flow, &mut items);
+        // The run ended between retaining the status and recording it as the outcome.
+        drop(
+            flow.prepare(
+                SccpFlowActionV1::ObserveComplete,
+                SccpNetworkV1::SoraTaira,
+                Vec::new(),
+                items.clone(),
+            )
+            .unwrap(),
+        );
+        assert_ne!(flow.phase().unwrap(), SccpFlowPhaseV1::Complete);
+        let step = flow.pending().unwrap().unwrap();
+        complete_observation(&step, &[4; 32]).unwrap();
+        let outcome = step.outcome().unwrap().unwrap();
+        assert_eq!(outcome.outcome, SccpStepOutcomeKindV1::Confirmed);
+        assert_eq!(outcome.transaction, vec![4; 32]);
+        assert_eq!(outcome.evidence, items);
+        drop(step);
+        assert_eq!(flow.phase().unwrap(), SccpFlowPhaseV1::Complete);
+    }
+
+    #[test]
+    fn a_wait_outlives_failed_observations_only_after_the_dispatch() {
+        let (_dir, flow) = test_flow("wait-");
+        let prepare = |bytes: Vec<u8>| {
+            prepare_ton_original(
+                &flow,
+                SccpNetworkV1::TonMainnet,
+                SccpFlowActionV1::Burn,
+                vec![evidence("verified.burn_intent", &norito::json!({"amount": "15"})).unwrap()],
+                |_| Ok(bytes),
+            )
+            .unwrap()
+        };
+        let wait = Wait {
+            timeout: std::time::Duration::from_secs(60),
+            interval: std::time::Duration::from_millis(1),
+        };
+        let confirmed = || SccpJournalOutcomeV1 {
+            outcome: SccpStepOutcomeKindV1::Confirmed,
+            transaction: vec![1; 32],
+            evidence: vec![evidence("receipt", &norito::json!({"status": 1})).unwrap()],
+        };
+        let step = prepare(vec![1, 2, 3]);
+        // An unreadable chain could hide an earlier outcome, so nothing is sent.
+        let refused = wait.drive(
+            &step,
+            false,
+            || panic!("the guard runs after reconciliation"),
+            |_| Err(eyre!("endpoint unavailable")),
+            |_| panic!("dispatched without reconciliation"),
+        );
+        assert!(refused.is_err());
+        assert!(!step.submission_recorded().unwrap());
+
+        // The outcome stays unknown for the whole wait: the caller learns why.
+        let mut reads = 0;
+        let unknown = Wait {
+            timeout: std::time::Duration::from_millis(5),
+            ..wait
+        }
+        .drive(
+            &step,
+            false,
+            || Ok(()),
+            |_| {
+                reads += 1;
+                eyre::ensure!(reads == 1, "endpoint unavailable");
+                Ok(None)
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(reads >= 2, "{reads}");
+        assert!(format!("{unknown:#}").contains("endpoint unavailable"));
+        assert!(unknown.to_string().contains("run the same command again"));
+        assert!(step.submission_recorded().unwrap());
+        assert!(step.outcome().unwrap().is_none());
+
+        // A resumed wait reconciles first, then rides out a failure in between.
+        let mut answers = [
+            Ok(None),
+            Ok(None),
+            Err(eyre!("endpoint unavailable")),
+            Ok(Some(confirmed())),
+        ]
+        .into_iter();
+        let outcome = wait
+            .drive(
+                &step,
+                false,
+                || panic!("a resumed wait does not ask the guard"),
+                |_| answers.next().unwrap(),
+                |_| panic!("a resumed wait does not rebroadcast"),
+            )
+            .unwrap();
+        assert_eq!(outcome, Some(confirmed()));
+        assert_eq!(step.outcome().unwrap(), Some(confirmed()));
+    }
+
     #[test]
     fn flow_intent_is_domain_separated_and_exact() {
         use sha2::{Digest as _, Sha256};

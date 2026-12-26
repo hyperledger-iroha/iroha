@@ -170,27 +170,39 @@ theorem outcome_eq_of_vec (a g t : UInt64) (c : Config) {size : Nat}
     outcome a g t (some (.ready c)) = some (HeightResume.enter a g t (some (.ready c))) :=
   outcome_eq a g t _ fun c' h => by cases h; exact enter_capacity_of_vec c vec wide
 
-/-! ## `minimum_transport_frame_bytes` (pacemaker.rs:42)
+/-! ## `minimum_transport_frame_bytes` (pacemaker.rs:48)
 
 `max_block_bytes as u64 + 2 * FRAME_OVERHEAD as u64`. The translator folded
-`2 * FRAME_OVERHEAD` to `528448`; `FRAME_OVERHEAD = 264224` appears in
+`2 * FRAME_OVERHEAD` to `11940244`; `FRAME_OVERHEAD = 5970122` appears in
 `CompiledValidateHeight.chain`. -/
 
 theorem minimum_frame_fits (m : UInt32) :
-    2 * 264224 < 2^64 ∧ CompiledValidateHeight.minimumFrame m.toNat = m.toNat + 2 * 264224 ∧
+    2 * 5970122 < 2^64 ∧ CompiledValidateHeight.minimumFrame m.toNat = m.toNat + 2 * 5970122 ∧
       CompiledValidateHeight.minimumFrame m.toNat < 2^64 := by
   have := m.toNat_lt
   refine ⟨by decide, rfl, ?_⟩
   simp only [CompiledValidateHeight.minimumFrame]
   omega
 
-/-! ## `Core::report`: `3 * (3 * self.n() + 1)` (machine/mod.rs:781)
+/-! ## `Core::report`: `3 * (3 * self.n() + 1)` (machine/mod.rs:867)
 
 The pool translator checks `report`'s exact MIR and projects its effects away;
 no generated definition carries the cap. `n` is the committee vector's length. -/
 
 theorem report_cap_fits {n size : Nat} (vec : VecFits n size) (wide : 8 ≤ size) :
     3 * n < 2^64 ∧ 3 * n + 1 < 2^64 ∧ 3 * (3 * n + 1) < 2^64 := by
+  unfold VecFits isizeMax at vec
+  have : n * 8 ≤ n * size := Nat.mul_le_mul_left _ wide
+  omega
+
+/-- `Core::footprint` adds the live vote count to the frozen Prepare count.
+Three live views each have two vote kinds and one slot per member. The
+two replay collectors together occupy at most 2n slots. Both bounds are
+premises. The arithmetic also covers committees outside the global chain. -/
+theorem replay_footprint_fits {n size live replay : Nat}
+    (vec : VecFits n size) (wide : 8 ≤ size)
+    (slots : live ≤ 3 * 2 * n) (frozen : replay ≤ 2 * n) :
+    live + replay ≤ 3 * 2 * n + 2 * n ∧ 3 * 2 * n + 2 * n < 2^64 ∧ live + replay < 2^64 := by
   unfold VecFits isizeMax at vec
   have : n * 8 ≤ n * size := Nat.mul_le_mul_left _ wide
   omega
@@ -286,7 +298,7 @@ theorem recent_headers_capacity (len window : UInt64) :
     refine ⟨by simp, ?_⟩
     simp; omega
 
-/-! ## `LocalParams::default` and `ChainParams::default` (api.rs:110, types.rs:406)
+/-! ## `LocalParams::default` and `ChainParams::default` (api.rs:110, types.rs:398)
 
 `16 * 1024 * 1024` on `u32` (`max_block_bytes`), and in `LocalParams` that plus
 `FRAME_OVERHEAD` (`sync_max_bytes`). Every operand is a constant, so the dev build's
@@ -294,7 +306,7 @@ checks see exactly these steps; `--check` re-reads them from the MIR (premise
 `default-sizes`). Each result is below `2^32`, so no check fails. -/
 
 theorem default_sizes_fit :
-    16 * 1024 < 2^32 ∧ 16 * 1024 * 1024 < 2^32 ∧ 16 * 1024 * 1024 + 264224 < 2^32 := by
+    16 * 1024 < 2^32 ∧ 16 * 1024 * 1024 < 2^32 ∧ 16 * 1024 * 1024 + 5970122 < 2^32 := by
   decide
 
 end Sumeragi.ProfileSites

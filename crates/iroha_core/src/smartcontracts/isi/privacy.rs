@@ -368,13 +368,10 @@ fn prepare_proof_managed_note_apply_v1(
     })?;
     let mut seen_nullifier_keys = BTreeSet::new();
     let mut nullifier_keys = Vec::new();
-    nullifier_keys
-        .try_reserve_exact(verified_nullifiers.len())
-        .map_err(|_| {
-            Error::InvariantViolation(
-                format!("verified {protocol_label} nullifier allocation failed").into(),
-            )
-        })?;
+    // Bounded by the verified statement; the allocator answer is local capacity.
+    state_transaction
+        .world
+        .reserve_for_execution(&mut nullifier_keys, verified_nullifiers.len())?;
     for nullifier in verified_nullifiers {
         let key = PrivacyNullifierKeyV1::proof_managed_nullifier(effect.namespace(), *nullifier)
             .map_err(|error| {
@@ -397,13 +394,9 @@ fn prepare_proof_managed_note_apply_v1(
     }
     let mut seen_commitment_keys = BTreeSet::new();
     let mut output_records = Vec::new();
-    output_records
-        .try_reserve_exact(verified_outputs.len())
-        .map_err(|_| {
-            Error::InvariantViolation(
-                format!("verified {protocol_label} output allocation failed").into(),
-            )
-        })?;
+    state_transaction
+        .world
+        .reserve_for_execution(&mut output_records, verified_outputs.len())?;
     for (output_index, commitment) in verified_outputs.iter().copied().enumerate() {
         let key =
             PrivacyCommitmentKeyV1::proof_managed_pool_commitment(effect.namespace(), commitment)
@@ -1342,13 +1335,10 @@ impl Execute for BootstrapPrivacyProofManagedPoolV1 {
             <[iroha_data_model::privacy::PrivacyFcmpOutputTupleV1]>::len,
         );
         let mut output_records = Vec::new();
-        output_records
-            .try_reserve_exact(output_count)
-            .map_err(|_| {
-                Error::InvariantViolation(
-                    "proof-managed pool bootstrap output allocation failed".into(),
-                )
-            })?;
+        // Bounded by the bootstrap carried in this instruction.
+        state_transaction
+            .world
+            .reserve_for_execution(&mut output_records, output_count)?;
         if let Some(outputs) = self.bootstrap.initial_fcmp_outputs() {
             for (position, output) in outputs.iter().copied().enumerate() {
                 let key = PrivacyCommitmentKeyV1::fcmp_output(namespace, output.output_id())
@@ -1663,22 +1653,28 @@ fn pgc_account_root_error(
     state.attempt_error_to_instruction_error(attempt)
 }
 fn privacy_state_validation_error(
+    pool: &'static str,
     error: crate::privacy_state::PrivacyStateValidationErrorV1,
 ) -> crate::execution_attempt::ExecutionAttemptError<Error> {
     use crate::execution_attempt::ExecutionAttemptError;
     use crate::privacy_state::PrivacyStateValidationErrorV1;
     match error {
+        PrivacyStateValidationErrorV1::ProofManagedAllocation(original) => {
+            ExecutionAttemptError::Deferred(original.into())
+        }
+        PrivacyStateValidationErrorV1::ProofManagedLayout => ExecutionAttemptError::Deferred(
+            iroha_allocation::AllocationRefusal::DemandOverflow.into(),
+        ),
         PrivacyStateValidationErrorV1::PgcAccountRoot(original) => {
             pgc_root_attempt_error(original, |original| {
                 Error::InvariantViolation(
-                    format!("trusted Anonymous PGC pool state failed validation: {original}")
-                        .into(),
+                    format!("trusted {pool} pool state failed validation: {original}").into(),
                 )
             })
         }
         PrivacyStateValidationErrorV1::Invalid(message) => {
             ExecutionAttemptError::Rejected(Error::InvariantViolation(
-                format!("trusted Anonymous PGC pool state failed validation: {message}").into(),
+                format!("trusted {pool} pool state failed validation: {message}").into(),
             ))
         }
     }
@@ -1689,14 +1685,23 @@ fn pgc_attachment_error(
 ) -> Error {
     use crate::execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error};
     use crate::executor::attachment_custody::{CustodyError, pgc_bootstrap::BootstrapError};
+    // An absent implementation, or a signed message this node could not encode, is this
+    // node's unfinished work (`crate::tx::signature_deferral`).
+    if let BootstrapError::Custody(CustodyError::Signature(signature)) = &error
+        && let Some(deferral) = crate::tx::signature_deferral(signature)
+    {
+        return state
+            .attempt_error_to_instruction_error(ExecutionAttemptError::Deferred(deferral.into()));
+    }
     let attempt = match error {
         BootstrapError::Root(original) => return pgc_account_root_error(state, original),
         BootstrapError::Custody(CustodyError::Declaration(
             iroha_data_model::transaction::signed_attachments::SignedAttachmentErrorV1::LocalResource(original),
         )) => ExecutionAttemptError::Deferred(original.into()),
+        // The witness diagnostic is not committed: the refusal carries fixed text.
         BootstrapError::Custody(CustodyError::Signature(
-            iroha_data_model::transaction::signed::TransactionSignatureError::UnsupportedImplementation(original),
-        )) => ExecutionAttemptError::Deferred(ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into()),
+            iroha_data_model::transaction::signed::TransactionSignatureError::MalformedAuthorityWitness(_),
+        )) => ExecutionAttemptError::Rejected(invalid_privacy_parameter("privacy PGC bootstrap proof verification failed: malformed transaction authority witness".to_owned())),
         BootstrapError::NativeRead(crate::privacy_engines::anonymous_pgc::AnonymousPgcReadError::Codec(original)) => canonical_decode_attempt_error(original, |error| invalid_privacy_parameter(format!("privacy PGC bootstrap proof verification failed: original canonical decoding: {error}"))),
         BootstrapError::Encoding(original) => canonical_decode_attempt_error(original, |error| invalid_privacy_parameter(format!("privacy PGC canonical encoding failed: {error}"))),
         original => ExecutionAttemptError::Rejected(invalid_privacy_parameter(format!("privacy PGC bootstrap proof verification failed: {original}"))),
@@ -3960,8 +3965,9 @@ impl PreparedPrivacySubmissionV1 {
                     &state_transaction.world.privacy_root_heads,
                 )
                 .map_err(|error| {
-                    state_transaction
-                        .attempt_error_to_instruction_error(privacy_state_validation_error(error))
+                    state_transaction.attempt_error_to_instruction_error(
+                        privacy_state_validation_error("Anonymous PGC", error),
+                    )
                 })?,
             )
         } else {
@@ -4128,8 +4134,8 @@ impl PreparedPrivacySubmissionV1 {
                 &state_transaction.world.privacy_root_heads,
             )
             .map_err(|error| {
-                Error::InvariantViolation(
-                    format!("trusted proof-managed pool state failed validation: {error}").into(),
+                state_transaction.attempt_error_to_instruction_error(
+                    privacy_state_validation_error("proof-managed", error),
                 )
             })?;
             if snapshot.namespace() != namespace
@@ -5151,13 +5157,9 @@ impl PreparedPrivacySubmissionV1 {
                                     .into(),
                             ));
                         }
-                        nullifier_keys
-                            .try_reserve_exact(key_images.len())
-                            .map_err(|_| {
-                                Error::InvariantViolation(
-                                    "verified FCMP++ key-image allocation failed".into(),
-                                )
-                            })?;
+                        state_transaction
+                            .world
+                            .reserve_for_execution(&mut nullifier_keys, key_images.len())?;
                         for key_image in key_images {
                             let key = PrivacyNullifierKeyV1::fcmp_key_image(
                                 effect.namespace(),
@@ -5181,13 +5183,9 @@ impl PreparedPrivacySubmissionV1 {
                             }
                             nullifier_keys.push(key);
                         }
-                        output_records
-                            .try_reserve_exact(outputs.len())
-                            .map_err(|_| {
-                                Error::InvariantViolation(
-                                    "verified FCMP++ output allocation failed".into(),
-                                )
-                            })?;
+                        state_transaction
+                            .world
+                            .reserve_for_execution(&mut output_records, outputs.len())?;
                         for (output_index, output) in outputs.iter().copied().enumerate() {
                             let key = PrivacyCommitmentKeyV1::fcmp_output(
                                 effect.namespace(),
@@ -5829,10 +5827,32 @@ impl PreparedPrivacySubmissionV1 {
                         "verified ZK-AMS provisioning target account already exists",
                     ));
                 }
-                super::domain::isi::ensure_controller_policy(
-                    effect.account_id.controller(),
-                    state_transaction.crypto_admission_policy().map_err(|message| iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(message.into()))?,
-                )?;
+                // A provisioned target is a fresh single-key account
+                // (`specs/account_id_commitment.md` section 7.3): a multisig or protocol
+                // target is refused before any state change, and a single-key target passes
+                // the clear-curve check. No record is read.
+                match effect.account_id.class() {
+                    iroha_data_model::account::AccountClass::Multisig => {
+                        return Err(invalid_privacy_parameter(
+                            "ZK-AMS provisioning target must not be multisig",
+                        ));
+                    }
+                    iroha_data_model::account::AccountClass::Protocol => {
+                        return Err(invalid_privacy_parameter(
+                            "ZK-AMS provisioning target must not be a protocol account",
+                        ));
+                    }
+                    iroha_data_model::account::AccountClass::SingleKey => {
+                        super::account_admission::ensure_clear_curve_admitted(
+                            &effect.account_id,
+                            state_transaction.crypto_admission_policy().map_err(|message| {
+                                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                                    message.into(),
+                                )
+                            })?,
+                        )?;
+                    }
+                }
                 let item_provenance = PrivacyStateItemRecordV1::zk_ams_verified_proof(
                     snapshot.bootstrap_digest(),
                     self.envelope.statement_digest,
@@ -6138,6 +6158,35 @@ mod tests {
             1_800_000_000_000,
             0,
         )
+    }
+
+    /// Two real step W3 refusals with different diagnostics project one committed PGC
+    /// refusal carrying fixed text, never the rule or decoder that failed (review round 3A,
+    /// A9).
+    #[test]
+    fn malformed_witness_refusals_project_one_pgc_reason() {
+        use crate::executor::attachment_custody::{CustodyError, pgc_bootstrap::BootstrapError};
+        let state = governance_execution_state();
+        let mut block = state.block(governance_execution_header(&state));
+        let mut transaction = block.transaction();
+        let [first, second] = crate::unit_test_support::malformed_witness_errors();
+        assert_ne!(first.to_string(), second.to_string());
+        let [first, second] = [first, second].map(|error| {
+            format!(
+                "{:?}",
+                pgc_attachment_error(
+                    &mut transaction,
+                    BootstrapError::Custody(CustodyError::Signature(error)),
+                )
+            )
+        });
+        assert_eq!(first, second);
+        assert!(
+            first.contains(
+                "privacy PGC bootstrap proof verification failed: malformed transaction authority witness"
+            ),
+            "{first}"
+        );
     }
 
     #[test]
@@ -7767,6 +7816,54 @@ mod tests {
             proof_managed_state_snapshot(&transaction, pq_config_key),
             before,
             "rejected PQ-MASP apply mutated roots, heads, nullifiers, commitments, config, or budget: {error:?}"
+        );
+        assert!(!transaction.is_execution_deferred());
+        // The honest effect reaches the statement-bounded buffers; an allocator
+        // refusal there is this node's capacity and defers instead of rejecting.
+        let honest_pq_effect = VerifiedProofManagedPoolLedgerEffectV1::from_test_parts(
+            VerifiedProofManagedPoolLedgerEffectTestPartsV1 {
+                namespace: pq_snapshot.namespace(),
+                bootstrap_digest: pq_snapshot.bootstrap_digest(),
+                asset_definition_id: pq_statement.asset_definition_id.clone(),
+                current_root: pq_snapshot.current_root(),
+                current_epoch: pq_snapshot.current_epoch(),
+                next_root: pq_successor.root(),
+                next_epoch: pq_successor.epoch(),
+                transition: VerifiedProofManagedPoolTransitionV1::PqMasp {
+                    nullifiers: pq_statement.nullifiers.clone(),
+                    output_commitments: pq_statement.output_commitments.clone(),
+                    successor_state: pq_successor.clone(),
+                },
+                value_balance: None,
+                public_balance_scope: None,
+            },
+        );
+        let refused = crate::execution_attempt::with_refused_execution_reservations(|| {
+            prepare_proof_managed_note_apply_v1(
+                ProofManagedNoteApplyContextV1 {
+                    effect: &honest_pq_effect,
+                    snapshot: &pq_snapshot,
+                    statement_digest: pq_statement_digest,
+                    block_height: transaction.block_height(),
+                    expected_action_index: 0,
+                    state_transaction: &transaction,
+                },
+                TypedProofManagedNoteApplyV1::PqMasp {
+                    statement: &pq_statement,
+                    nullifiers: &pq_statement.nullifiers,
+                    output_commitments: &pq_statement.output_commitments,
+                    successor_state: &pq_successor,
+                },
+            )
+        });
+        assert!(refused.is_err());
+        assert!(
+            transaction.is_execution_deferred(),
+            "allocator refusal cannot become a rejected private transfer"
+        );
+        assert_eq!(
+            proof_managed_state_snapshot(&transaction, pq_config_key),
+            before
         );
     }
     #[test]
@@ -9686,6 +9783,45 @@ mod tests {
         );
         assert_empty_and_unbudgeted(&retry);
     }
+    /// A bootstrap custody signature whose message this node could not encode defers; one
+    /// with no canonical encoding is refused (`specs/account_id_commitment.md` section 9.4,
+    /// B5).
+    #[test]
+    fn pgc_custody_message_encode_refusal_defers_unless_it_has_no_canonical_encoding() {
+        use crate::executor::attachment_custody::{CustodyError, pgc_bootstrap::BootstrapError};
+        use iroha_data_model::transaction::signed::{EncodeRefusal, TransactionSignatureError};
+        let unencoded = |refusal| {
+            BootstrapError::Custody(CustodyError::Signature(
+                TransactionSignatureError::MessageUnencoded(refusal),
+            ))
+        };
+        let (state, _source) = executor_pgc_state_and_source();
+        let mut block = state.block(governance_execution_header(&state));
+        for (refusal, deferral) in [
+            (
+                EncodeRefusal::Allocation,
+                ivm::error::ExecutionDeferral::AllocationUnavailable,
+            ),
+            (
+                EncodeRefusal::EncodeWork,
+                ivm::error::ExecutionDeferral::ActiveMemoryCapacity,
+            ),
+        ] {
+            let mut tx = block.transaction();
+            let _error = pgc_attachment_error(&mut tx, unencoded(refusal));
+            let retained = tx
+                .take_execution_deferral()
+                .expect("the local refusal reaches its retry owner");
+            assert_eq!(retained.reason(), deferral, "{refusal:?}");
+            assert_empty_and_unbudgeted(&tx);
+        }
+        let mut tx = block.transaction();
+        let _error = pgc_attachment_error(&mut tx, unencoded(EncodeRefusal::NoCanonicalEncoding));
+        assert!(
+            !tx.is_execution_deferred(),
+            "a message with no canonical encoding is refused on every node"
+        );
+    }
     #[test]
     fn pgc_native_read_projection_keeps_original_retry_and_intrinsic_rejection() {
         use crate::execution_attempt::ExecutionAttemptError;
@@ -9762,9 +9898,10 @@ mod tests {
                     },
                     source: original,
                 }),
-                2 => privacy_state_validation_error(PrivacyStateValidationErrorV1::PgcAccountRoot(
-                    original,
-                )),
+                2 => privacy_state_validation_error(
+                    "Anonymous PGC",
+                    PrivacyStateValidationErrorV1::PgcAccountRoot(original),
+                ),
                 _ => pgc_root_attempt_error(original, |_| {
                     panic!("local successor failure became invariant rejection")
                 }),
@@ -9788,9 +9925,10 @@ mod tests {
                 code: PrivacyAnonymousPgcStateFailureCodeV1::CurrentRootRecomputationFailed,
                 source: PrivacyPgcAccountStateRootErrorV1::ZeroEpoch,
             }),
-            privacy_state_validation_error(PrivacyStateValidationErrorV1::Invalid(
-                "orphan table".to_owned(),
-            )),
+            privacy_state_validation_error(
+                "Anonymous PGC",
+                PrivacyStateValidationErrorV1::Invalid("orphan table".to_owned()),
+            ),
         ] {
             assert!(
                 matches!(

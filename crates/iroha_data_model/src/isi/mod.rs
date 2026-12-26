@@ -92,6 +92,36 @@ macro_rules! impl_aos_decode_from_slice {
     };
 }
 pub(crate) use impl_aos_decode_from_slice;
+// An instruction box is an enum tag followed by one length-delimited variant payload.
+macro_rules! impl_box_decode_from_slice {
+    ($ty:ident { $($tag:literal => $variant:ident($variant_ty:ty)),+ $(,)? }) => {
+        impl<'a> norito::core::DecodeFromSlice<'a> for $ty {
+            fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
+                let flags = $crate::isi::instruction_tuple_flags();
+                // A `u32` word in minor-0 layouts, a varint in the dense layout.
+                let (tag, mut offset) = norito::core::read_enum_tag_from_slice(bytes)?;
+                let value = match tag {
+                    $($tag => Self::$variant($crate::isi::decode_aos_slice_field::<$variant_ty>(
+                        $crate::isi::read_aos_field(bytes, &mut offset, flags)?,
+                        flags,
+                    )?),)+
+                    _ => {
+                        return Err(norito::core::Error::Message(format!(
+                            concat!("invalid ", stringify!($ty), " tag {}"),
+                            tag
+                        )));
+                    }
+                };
+                if offset != bytes.len() {
+                    return Err(norito::core::Error::LengthMismatch);
+                }
+                norito::core::note_payload_access(bytes, offset);
+                Ok((value, offset))
+            }
+        }
+    };
+}
+pub(crate) use impl_box_decode_from_slice;
 
 /// Explicit threshold administration of independently founded child roots.
 pub mod child_runtime;
@@ -103,6 +133,7 @@ pub mod endorsement;
 pub mod governance;
 /// Ministry agenda intake instructions.
 pub mod ministry;
+pub mod parliament_candidate_activation;
 pub mod runtime_carrier;
 /// Typed one-time SoraFS successor repair instruction.
 pub mod sorafs_repair;
@@ -274,12 +305,23 @@ impl_direct_instruction_box!(crate::isi::privacy::RevokePrivacyZkX509CrlV1);
 impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyProofV1);
 impl_direct_instruction_box!(crate::isi::privacy::SubmitPrivacyZkX509CertificateV1);
 impl_direct_instruction_box!(crate::isi::private_settlement::ActivatePrivateSettlementPoolV1);
+impl_direct_instruction_box!(
+    crate::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1,
+    crate::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1,
+);
 impl_direct_instruction_box!(crate::isi::private_settlement::RotatePrivateSettlementPoolPolicyV1);
 impl_direct_instruction_box!(
     crate::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1
 );
 impl_direct_instruction_box!(crate::isi::private_settlement::AbortAtomicPrivateSettlementV1);
 impl_direct_instruction_box!(crate::isi::private_settlement::FinalizeAtomicPrivateSettlementV1);
+impl_direct_instruction_box!(
+    crate::isi::private_swap::RegisterPrivateSwapPoolV1,
+    crate::isi::private_swap::UpdatePrivateSwapPoolV1,
+    crate::isi::private_swap::RegisterPricedSettlementPrepareV1,
+    crate::isi::private_swap::RecordPricedSettlementCommitV1,
+    crate::isi::private_swap::ReleaseExpiredPricedSettlementV1,
+);
 impl_direct_instruction_box!(crate::isi::bridge::SubmitBridgeProof);
 impl_direct_instruction_box!(crate::isi::bridge::RecordBridgeReceipt);
 impl_direct_instruction_box!(crate::isi::asset_alias::SetAssetDefinitionAlias);
@@ -303,6 +345,15 @@ impl_direct_instruction_box!(crate::isi::asset_fi_context::AssertAssetFiTransfer
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::BindRetailIdentityV1);
 impl_direct_instruction_box!(crate::isi::retail_daily_limit::RetailMonetaryMovementV1);
 impl_direct_instruction_box!(crate::isi::account_signing_key::SetAccountSigningKeyV1);
+impl_direct_instruction_box!(
+    crate::isi::kaigi_session::SetKaigiMediaKeyV1,
+    crate::isi::kaigi_session::SetKaigiTariffV1,
+    crate::isi::kaigi_session::FundKaigiUsageV1,
+    crate::isi::kaigi_session::ClaimKaigiUsageV1,
+    crate::isi::kaigi_session::RefundKaigiUsageV1,
+    crate::isi::kaigi_session::PruneKaigiV1,
+);
+impl_direct_instruction_box!(crate::isi::citizen_referendum::CreateCitizenReferendumV1);
 impl_direct_instruction_box!(
     crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
     crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
@@ -455,6 +506,9 @@ impl_direct_instruction_box!(crate::isi::taira_read_scope::ScheduleTairaReadScop
 impl_direct_instruction_box!(
     crate::isi::taira_parliament_bootstrap::ScheduleTairaParliamentBootstrapV1
 );
+impl_direct_instruction_box!(
+    crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1
+);
 impl_direct_instruction_box!(crate::isi::child_runtime::AuthorizeChildRuntimeActionV1);
 impl_direct_instruction_box!(crate::isi::child_runtime::AttestChildRuntimeSupportV1);
 impl_direct_instruction_box!(crate::isi::runtime_carrier::StageRuntimeCarrierArtifactV1);
@@ -486,6 +540,8 @@ impl_direct_instruction_box!(crate::isi::game::OpenGameSessionV1);
 impl_direct_instruction_box!(crate::isi::game::JoinGameSessionV1);
 impl_direct_instruction_box!(crate::isi::game::StartGameSessionV1);
 impl_direct_instruction_box!(crate::isi::game::CommitGameCheckpointV1);
+impl_direct_instruction_box!(crate::isi::game::CommitStockCheckpointV1);
+impl_direct_instruction_box!(crate::isi::game::SettleStockSessionV1);
 impl_direct_instruction_box!(crate::isi::game::ChallengeGameSessionV1);
 impl_direct_instruction_box!(crate::isi::game::CommitGameInputsV1);
 impl_direct_instruction_box!(crate::isi::game::RevealGameInputsV1);
@@ -526,6 +582,8 @@ impl_direct_instruction_box!(
     crate::isi::sccp::InitializeSccpV1,
     crate::isi::sccp::SubmitSccpForgeryEvidenceV1,
     crate::isi::sccp::RecordSccpMessage,
+    crate::isi::sccp::FundSccpReconciliationV1,
+    crate::isi::sccp::ProveSccpRotationV1,
     crate::isi::sccp::SubmitSccpInboundMessageV1,
     crate::isi::sccp::SettleSccpV1,
     crate::isi::sccp::SubmitSccpOutboundVoidV1,
@@ -854,9 +912,7 @@ where
         if norito::core::dense_layout_active() {
             return write_dense_instruction_pair(writer, wire_id, self);
         }
-        norito::core::write_frame_with_prefix(self, writer, |writer, frame_len| {
-            write_instruction_pair_prefix(writer, wire_id, frame_len)
-        })
+        norito::core::write_frame_with_prefix(self, writer, instruction_pair_prefix(wire_id))
     }
     fn dyn_frame_len(&self) -> Result<usize, norito::core::Error> {
         norito::core::encoded_frame_len(self)
@@ -876,6 +932,15 @@ where
 }
 fn instruction_tuple_flags() -> u8 {
     norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
+}
+// The prefix depends only on the registry name. Defining the closure outside
+// the blanket Instruction impl lets every instruction share its measurement
+// and prefix code without a boxed callback or a second serialization pass.
+fn instruction_pair_prefix(
+    wire_id: &str,
+) -> impl for<'w> FnOnce(&mut norito::core::Encoder<'w>, usize) -> Result<(), norito::core::Error> + '_
+{
+    move |writer, frame_len| write_instruction_pair_prefix(writer, wire_id, frame_len)
 }
 fn write_instruction_pair_prefix<W: std::io::Write>(
     mut writer: W,
@@ -1312,12 +1377,15 @@ fn instruction_box_from_base64_literal(
         .decode_slice(encoded.as_bytes(), &mut bytes)
         .map_err(|error| norito::json::Error::Message(error.to_string()))?;
     bytes.truncate(used);
-    norito::decode_canonical::<InstructionBox>(&bytes).map_err(|error| {
-        if cfg!(all(test, sumeragi_model_mutation = "DM30")) && error.is_decode_resource_limit() {
-            return norito::json::Error::Message(error.to_string());
-        }
-        norito::json::Error::from_decode_resource(error)
-    })
+    // The frame sets its own decode limits: a refusal by them is a verdict on every node.
+    norito::core::decode_nested_attempt(|| norito::decode_canonical::<InstructionBox>(&bytes))
+        .map_err(|error| {
+            if cfg!(all(test, sumeragi_model_mutation = "DM30")) && error.is_decode_resource_limit()
+            {
+                return norito::json::Error::Message(error.to_string());
+            }
+            norito::json::Error::from_decode_resource(error)
+        })
 }
 
 fn json_required_string(map: &norito::json::Map, key: &str) -> Result<String, norito::json::Error> {
@@ -1605,7 +1673,11 @@ pub fn decode_instruction_from_pair(
 /// - a wire ID that is not well formed: malformed envelope framing on every release;
 /// - a registered, non-tolerant wire ID whose frame fails to decode;
 /// - a local refusal (an allocator failure or the caller's enclosing decode budget), which is no
-///   verdict about the bytes and never becomes an opaque envelope.
+///   verdict about the bytes and never becomes an opaque envelope;
+/// - a refusal by a limit an enclosing decoder installed (the budget of the frame that carries
+///   this envelope) when the frame's own limits admit it, which is that frame's failure and never
+///   becomes an opaque envelope. A frame its own limits refuse is invalid in itself and stays
+///   opaque, whatever else refuses it.
 pub fn decode_instruction_envelope(
     wire_id: &str,
     frame: &[u8],
@@ -1634,7 +1706,13 @@ pub fn decode_instruction_envelope(
     }
     // Invalid bytes and the decoder's own protocol limits are deterministic verdicts about the
     // frame: a release without the registration keeps it opaque, so this one does too. A local
-    // refusal depends on this node and stays an error.
+    // refusal depends on this node and stays an error. So does a refusal by a limit that was live
+    // before this decode, such as the canonical budget of the frame that carries this envelope:
+    // it is the enclosing frame's failure, not this frame's. An outer observer reports that limit
+    // as a protocol limit (`Invalid`), so the kind alone cannot tell it from this frame's own.
+    // When this frame's own limits refuse the same operation, Norito reports their refusal
+    // instead, so a frame invalid in itself stays opaque under any observer. The header is judged
+    // before anything is expanded (`tolerant_frame_header`), so no node's archive cap decides.
     match norito::core::classify_decode_attempt(decode) {
         Ok(instruction) => Ok(instruction),
         Err(attempt)
@@ -1642,7 +1720,7 @@ pub fn decode_instruction_envelope(
                 attempt.kind(),
                 norito::core::DecodeAttemptErrorKind::Allocator
                     | norito::core::DecodeAttemptErrorKind::EnclosingLimit
-            ) =>
+            ) || attempt.refused_by_enclosing_layer() =>
         {
             Err(attempt.into_error())
         }
@@ -2007,9 +2085,39 @@ where
     let instruction = norito::core::from_bytes_view(input)?.decode::<T>()?;
     Ok(InstructionBox::from_boxed(Box::new(instruction)))
 }
+/// Decide what a tolerant frame's header alone decides, before this node expands the frame or
+/// applies its configured archive cap to it.
+///
+/// A compressed frame is never the canonical frame, and an uncompressed frame that declares more
+/// payload than it holds is malformed: both are invalid on every node, so the envelope stays
+/// opaque. Expanded first, a compressed frame was judged by the configured archive cap
+/// (`norito.max_archive_len`, node configuration) and by the remaining budget of the frame that
+/// carries it: a node whose cap was below the declared expansion kept the envelope opaque, and a
+/// node with a wider cap reached the carrying frame's refusal, which fails the carrying frame
+/// (B15, Ruling 51 finding 2). What passes is an uncompressed frame this node holds in full. If
+/// its cap is below that frame's length, the refusal is this node's configuration and no verdict
+/// on the bytes, so it is reported like an allocator refusal, which callers defer. An enclosing
+/// frame that holds these bytes has passed the same cap, so on a nested decode it never is.
+fn tolerant_frame_header(input: &[u8]) -> Result<(), norito::Error> {
+    let header = norito::core::Header::read(input)?;
+    if header.compression != norito::core::Compression::None {
+        return Err(norito::Error::NonCanonicalEncoding);
+    }
+    let held = input.len().saturating_sub(norito::core::Header::SIZE);
+    if header.length > u64::try_from(held).unwrap_or(u64::MAX) {
+        return Err(norito::Error::LengthMismatch);
+    }
+    if header.length > norito::core::max_archive_len() {
+        return Err(norito::Error::AllocationFailed {
+            bytes: header.length,
+        });
+    }
+    Ok(())
+}
 /// Constructor of a tolerant registration: the typed instruction only when `input` is exactly
 /// its canonical frame, so it re-encodes byte for byte like the opaque envelope that releases
-/// without the registration keep (`specs/live_runtime_upgrades.md` §5.2).
+/// without the registration keep (`specs/live_runtime_upgrades.md` §5.2). The header is judged
+/// first ([`tolerant_frame_header`]).
 fn decode_canonical_instruction_payload<T>(
     input: &[u8],
     header_flags: u8,
@@ -2018,6 +2126,7 @@ where
     T: Instruction + Decode + 'static + norito::NoritoSerialize,
     for<'a> T: norito::NoritoDeserialize<'a>,
 {
+    tolerant_frame_header(input)?;
     let instruction = {
         let _guard = norito::core::DecodeFlagsGuard::enter(header_flags);
         norito::decode_from_bytes::<T>(input)?
@@ -2034,6 +2143,7 @@ where
     T: Instruction + Decode + 'static + norito::NoritoSerialize,
     for<'a> T: norito::NoritoDeserialize<'a> + norito::core::DecodeFromSlice<'a>,
 {
+    tolerant_frame_header(input)?;
     let instruction = {
         let _guard = norito::core::DecodeFlagsGuard::enter(header_flags);
         norito::core::from_bytes_view(input)?.decode::<T>()?
@@ -2191,6 +2301,23 @@ fn instruction_encoding_entry(type_name: &'static str) -> Option<InstructionEnco
             .map(InstructionEncodingEntry::from);
     }
     registry::default_encoding_entry(type_name)
+}
+
+/// Snapshot the installed registry without initializing the cold default.
+/// Each installation owns a fresh Arc. Holding the old Arc across a measurement
+/// detects a concurrent replacement even if the same wire ID is restored.
+pub(crate) fn installed_instruction_registry() -> Option<Arc<InstructionRegistry>> {
+    #[cfg(test)]
+    if let Some(local) = INSTRUCTION_REGISTRY_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return Some(local);
+    }
+    INSTRUCTION_REGISTRY.get().map(|lock| {
+        Arc::clone(
+            &lock
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    })
 }
 
 fn instruction_registry() -> InstructionRegistryReadGuard {
@@ -2368,6 +2495,7 @@ pub mod bond;
 pub mod bridge;
 /// Shared chain-level due-work maintenance.
 pub mod chain;
+pub mod citizen_referendum;
 /// Confidential registry management instructions.
 pub mod confidential;
 /// Content lane instructions.
@@ -2382,10 +2510,15 @@ pub mod escrow;
 pub mod escrow_control;
 /// Hidden-function-backed identifier policy instructions.
 pub mod identifier;
+pub mod installed_sccp;
+pub mod installed_settlement;
+pub mod installed_soracloud;
 /// KAGEMUSHA wallet ledger boundary.
 pub mod kagemusha_wallet;
 /// Kaigi collaboration instructions.
 pub mod kaigi;
+pub mod kaigi_session;
+pub mod layout_successors;
 /// Mint and burn instruction variants and helpers.
 pub mod mint_burn;
 /// Musubi package registry instructions.
@@ -2399,6 +2532,8 @@ pub mod privacy;
 pub mod private_dataspace;
 /// Atomic private cross-dataspace settlement carrier instructions.
 pub mod private_settlement;
+/// Private swap and priced private-settlement carrier instructions.
+pub mod private_swap;
 /// Generic RAM-LFE program-policy instructions.
 pub mod ram_lfe;
 /// Registration-related instructions (accounts, assets, domains, etc.).
@@ -2799,7 +2934,7 @@ pub mod error {
             DefaultRoleError(AccountAdmissionDefaultRoleError),
             /// Implicit account creation quota exceeded: {0}.
             QuotaExceeded(AccountAdmissionQuotaExceeded),
-            /// Signing algorithm {0} is not permitted for implicit account creation.
+            /// Signing algorithm {0} is not permitted by the committed crypto admission policy.
             AlgorithmNotAllowed(iroha_crypto::Algorithm),
             /// Implicit account creation in the genesis domain is not permitted.
             GenesisDomainForbidden,
@@ -2807,6 +2942,22 @@ pub mod error {
             FeeUnsatisfied(AccountAdmissionFeeUnsatisfied),
             /// Receipt amount is below the minimum required to create an account implicitly.
             MinInitialAmountUnsatisfied(AccountAdmissionMinInitialAmountUnsatisfied),
+            /// The multisig account has no controller record: register it with its policy first.
+            MultisigRegistrationRequired,
+            /// The transaction's bound witness differs from the authority's controller record.
+            AccountControllerConflict,
+            /// The supplied controller does not bind to the account ID.
+            AccountControllerMismatch,
+            /// A multisig account must be registered with its controller.
+            AccountControllerRequired,
+            /// The supplied account controller is invalid: {0}.
+            InvalidAccountController(String),
+            /// Protocol accounts are registered only by the initial genesis.
+            ProtocolAccountRegistration,
+            /// The protocol account has not been created by genesis or its owning protocol.
+            ProtocolAccountNotCreated,
+            /// Curve identifier {0} is not assigned to any signing algorithm.
+            UnassignedCurve(u8),
         }
         /// Account admission policy payload is invalid: {reason}.
         #[derive(
@@ -3454,29 +3605,18 @@ mod checked_container_cleanup_tests {
 // These explicit transient validators share the sole built-in inventory. They
 // run only inside the lifecycle scanner's prepaid scope, never as fallback
 // decoders for ordinary instruction admission.
-fn validate_instruction_frame_for_lifecycle<T>(
-    frame: &[u8],
-    limits: norito::core::EncodeWorkLimits,
-) -> Result<(), norito::Error>
+fn validate_instruction_frame_for_lifecycle<T>(frame: &[u8]) -> Result<(), norito::Error>
 where
     T: Instruction + norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
 {
-    norito::core::with_bounded_encode_work(limits, || {
-        let payload =
-            norito::canonical_frame_payload::<T>(frame, norito::core::default_encode_flags())?;
-        let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-        let (value, used) = norito::core::decode_field_canonical::<T>(payload)?;
-        if used != payload.len() {
-            return Err(norito::Error::LengthMismatch);
-        }
-        norito::codec::verify_exact_payload(&value, payload)
-    })
-    .map_err(|error| match error {
-        norito::core::BoundedEncodeWorkError::Codec(error) => error,
-        norito::core::BoundedEncodeWorkError::Refused(_) => norito::Error::InvalidValue {
-            context: "instruction canonical comparison work limit",
-        },
-    })
+    let payload =
+        norito::canonical_frame_payload::<T>(frame, norito::core::default_encode_flags())?;
+    let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let (value, used) = norito::core::decode_field_canonical::<T>(payload)?;
+    if used != payload.len() {
+        return Err(norito::Error::LengthMismatch);
+    }
+    norito::codec::verify_exact_payload(&value, payload)
 }
 
 fn decode_instruction_frame_for_lifecycle<T>(frame: &[u8]) -> Result<InstructionBox, norito::Error>
@@ -3500,6 +3640,38 @@ where
 mod lifecycle_registry_identity_tests {
     use super::*;
     use iroha_allocation::AllocationBudget;
+
+    #[test]
+    fn lifecycle_dispatch_bounds_the_entire_canonical_comparison() {
+        let frame = norito::encode_canonical(&Log::new(Level::INFO, "bounded".into())).unwrap();
+        let pool = AllocationBudget::new(1_000_000);
+        let reservation = pool.try_reserve_bytes(500_000).unwrap();
+        let context = norito::core::DecodeBudgetContext::try_new_owned(
+            norito::core::DecodeLimits::new(100_000, 100_000, 100_000, 500_000, 64),
+            &pool,
+        )
+        .unwrap();
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: 100_000,
+            max_byte_visits: 1_000_000,
+            max_operations: 100_000,
+            max_depth: 64,
+        };
+        norito::core::with_prepaid_validation(&reservation, &context, || {
+            let refused = norito::core::EncodeWorkLimits {
+                max_operations: 0,
+                ..limits
+            };
+            assert!(matches!(
+                registry::validate_lifecycle_frame(Log::WIRE_ID, &frame, refused),
+                Err(norito::Error::InvalidValue {
+                    context: "instruction canonical comparison work limit"
+                })
+            ));
+            registry::validate_lifecycle_frame(Log::WIRE_ID, &frame, limits)
+        })
+        .unwrap();
+    }
 
     struct RegistryGuard(Option<Arc<InstructionRegistry>>);
     impl RegistryGuard {

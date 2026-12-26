@@ -55,6 +55,9 @@ pub(in super::super) struct ResetTopologyIntentV1 {
     pub(in super::super) validator_clients: Vec<ValidatorClientV1>,
     pub(in super::super) edge: ResetEdgeIntentV1,
     pub(in super::super) canary_onboarding_request: AccountOnboardingPlanRequestV1,
+    /// Canonical public key of the canary account. The account ID is a commitment and carries
+    /// no key; every reader binds this key to the account (`specs/account_id_commitment.md`).
+    pub(in super::super) canary_public_key: String,
     pub(in super::super) faucet_policy: FaucetPolicyV1,
     pub(in super::super) fee_intent: FeeIntentV1,
     pub(in super::super) cleanup: CleanupV1,
@@ -137,6 +140,16 @@ pub(in super::super) fn validate_topology_intent(intent: &ResetTopologyIntentV1)
         if validator.slug != expected || client.slug != expected {
             return Err(eyre!("topology validator roles differ"));
         }
+        if !validator
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.role.as_str())
+            .eq(VALIDATOR_ARTIFACT_ROLES)
+        {
+            return Err(eyre!(
+                "topology requires the complete ordered validator artifacts"
+            ));
+        }
     }
     execution_lifetime_for_host_identities(
         &intent.timeouts,
@@ -186,6 +199,7 @@ impl DerivedResetContext {
             edge: self.edge.clone(),
             inrou_canary: self.runtime.inrou_canary.clone(),
             canary_onboarding_request: self.canary_onboarding_request.clone(),
+            canary_public_key: self.public_inputs.canary_public_key.to_string(),
             faucet_policy: self.intent.faucet_policy.clone(),
             fee_intent: self.intent.fee_intent.clone(),
             beacon_bootstrap,
@@ -223,7 +237,9 @@ pub(in super::super) fn derive_reset_context(
         .qualification_scope
         .validate_stage_argument(inputs.inrou_stage_dir.as_deref())?;
     let public = public_inputs::load(&inputs.public_inputs)?;
-    if public.canary_onboarding_request != intent.canary_onboarding_request {
+    if public.canary_onboarding_request != intent.canary_onboarding_request
+        || public.canary_public_key.to_string() != intent.canary_public_key
+    {
         return Err(eyre!(
             "topology canary differs from actual public genesis bundle"
         ));
@@ -425,7 +441,7 @@ fn derive_runtime_parts(
         service_sha256: file_hash("service.json")?,
         bundle_payload_sha256: file_hash("payloads/bundle.bin")?,
         bundle_manifest_sha256: file_hash("manifests/bundle.to")?,
-        guest_manifest_sha256: file_hash("manifests/aarch64.to")?,
+        guest_manifest_sha256: file_hash("manifests/x86_64.to")?,
         discovery_document_sha256: file_hash("payloads/discovery/index.json")?,
         discovery_manifest_sha256: file_hash("manifests/discovery.to")?,
     });
@@ -493,6 +509,7 @@ impl<Beacon> From<&InventoryRecordV1<Beacon>> for ResetTopologyIntentV1 {
                 initial_state: value.edge.initial_state.clone(),
             },
             canary_onboarding_request: value.canary_onboarding_request.clone(),
+            canary_public_key: value.canary_public_key.clone(),
             faucet_policy: value.faucet_policy.clone(),
             fee_intent: value.fee_intent.clone(),
             cleanup: value.cleanup.clone(),
@@ -554,6 +571,7 @@ impl history::TerminalInventory {
                 initial_state: value.edge.initial_state.clone(),
             },
             canary_onboarding_request: value.canary_onboarding_request.clone(),
+            canary_public_key: value.canary_public_key.clone(),
             faucet_policy: value.faucet_policy.clone(),
             fee_intent: value.fee_intent.clone(),
             cleanup: value.cleanup.clone(),

@@ -48,7 +48,7 @@ use std::{
 
 const PRIVATE_DATASPACE: DataSpaceId = DataSpaceId::new(10);
 const PRIVATE_LANE: LaneId = LaneId::new(1);
-const BPNG_LANE: LaneId = LaneId::new(2);
+const PUBLIC_LANE: LaneId = LaneId::new(2);
 
 struct Fixture {
     state: Arc<State>,
@@ -64,7 +64,7 @@ fn fixture() -> Fixture {
     fixture_with_expanded_catalog(false)
 }
 
-fn fixture_with_expanded_catalog(include_bpng: bool) -> Fixture {
+fn fixture_with_expanded_catalog(include_public: bool) -> Fixture {
     let (config, signer, owner, collector, payment_asset) = fixture_config();
     let catalog_signer = config.genesis_key.clone();
     let chain =
@@ -78,8 +78,8 @@ fn fixture_with_expanded_catalog(include_bpng: bool) -> Fixture {
         collector,
         payment_asset,
     };
-    if include_bpng {
-        commit_bpng_catalog(&fixture);
+    if include_public {
+        commit_public_catalog(&fixture);
     }
     fixture
 }
@@ -265,7 +265,7 @@ fn alias_registry_fixture_consensus_registration_requires_original_signer_permis
     assert!(view.world().consensus_keys().iter().next().is_none());
 }
 
-fn commit_bpng_catalog(fixture: &Fixture) {
+fn commit_public_catalog(fixture: &Fixture) {
     let before = fixture.state.nexus_snapshot();
     let network = *fixture.state.network_id_ref();
     let mut chain = fixture.chain.borrow_mut();
@@ -278,8 +278,8 @@ fn commit_bpng_catalog(fixture: &Fixture) {
         .block()
         .encode_wire()
         .expect("original executed genesis wire");
-    let bootstrap = AliasDataspaceBootstrapGrantV1::try_new("bpng", fixture.owner.clone())
-        .expect("canonical BPNG authority");
+    let bootstrap = AliasDataspaceBootstrapGrantV1::try_new("public", fixture.owner.clone())
+        .expect("canonical public authority");
     let peers = chain
         .validators()
         .iter()
@@ -289,15 +289,15 @@ fn commit_bpng_catalog(fixture: &Fixture) {
         &fixture.state,
         DataSpaceMetadata {
             id: bootstrap.dataspace.dataspace_id,
-            alias: "bpng".to_owned(),
+            alias: "public".to_owned(),
             description: None,
             fault_tolerance: 1,
         },
         bootstrap.name_hash,
         LaneConfig {
-            id: BPNG_LANE,
+            id: PUBLIC_LANE,
             dataspace_id: bootstrap.dataspace.dataspace_id,
-            alias: "bpng".to_owned(),
+            alias: "public".to_owned(),
             ..LaneConfig::default()
         },
         &peers,
@@ -409,7 +409,7 @@ fn commit_bpng_catalog(fixture: &Fixture) {
         .expect("completed original routing metadata read")
         .expect("committed native lane policy");
     let lane = native
-        .fixed_lane(BPNG_LANE)
+        .fixed_lane(PUBLIC_LANE)
         .expect("new lane has authenticated authority");
     assert_eq!(lane.dataspace, bootstrap.dataspace.dataspace_id);
     assert_eq!(lane.committee.len(), 4);
@@ -439,8 +439,8 @@ fn alias_registry_routing_local_config_cannot_authorize_catalog_expansion() {
     let mut configured = before.clone();
     let mut entries = before.configured_dataspace_catalog.entries().to_vec();
     entries.push(DataSpaceMetadata {
-        id: sns::dataspace_id_for_sns_alias("bpng").unwrap(),
-        alias: "bpng".to_owned(),
+        id: sns::dataspace_id_for_sns_alias("public").unwrap(),
+        alias: "public".to_owned(),
         description: None,
         fault_tolerance: 1,
     });
@@ -602,7 +602,7 @@ fn apply(fixture: &Fixture, instructions: Vec<InstructionBox>) -> Result<(), Str
         )
         .expect("completed original physical policy capture");
     crate::state::StateBlock::execute_accepted_transaction_in_overlay(
-        transaction,
+        transaction.admitted(),
         &mut overlay,
         &mut IvmCache::new(),
         leg.route,
@@ -620,8 +620,8 @@ fn apply(fixture: &Fixture, instructions: Vec<InstructionBox>) -> Result<(), Str
 
 fn bootstrap_grant(fixture: &Fixture) -> InstructionBox {
     SetParameter::new(Parameter::Custom(
-        AliasDataspaceBootstrapGrantV1::try_new("bpng", fixture.owner.clone())
-            .expect("canonical BPNG grant")
+        AliasDataspaceBootstrapGrantV1::try_new("public", fixture.owner.clone())
+            .expect("canonical public grant")
             .into_custom_parameter()
             .expect("canonical grant parameter"),
     ))
@@ -702,11 +702,12 @@ fn ensure(fixture: &Fixture, intent: AliasIntentV1) -> EnsureAlias {
     )
 }
 
-fn bpng_intent(owner: &AccountId) -> AliasIntentV1 {
-    let dataspace_id = sns::dataspace_id_for_sns_alias("bpng").expect("canonical hash-derived ID");
-    assert_eq!(dataspace_id.as_u64(), 8_648_377_547_929_788_715);
+fn public_intent(owner: &AccountId) -> AliasIntentV1 {
+    let dataspace_id =
+        sns::dataspace_id_for_sns_alias("public").expect("canonical hash-derived ID");
+    assert_eq!(dataspace_id.as_u64(), 3_023_328_293_465_740_382);
     AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
-        dataspace: ResolvedDataSpaceV1::new("bpng".parse().expect("name"), dataspace_id),
+        dataspace: ResolvedDataSpaceV1::new("public".parse().expect("name"), dataspace_id),
         owner: owner.clone(),
     })
 }
@@ -726,8 +727,8 @@ fn balance(fixture: &Fixture, account: &AccountId) -> Quantity {
 #[test]
 fn alias_registry_routing_paid_post_genesis_dataspace_domain_and_renewal() {
     let fixture = fixture();
-    let dataspace = ensure(&fixture, bpng_intent(&fixture.owner));
-    let bpng = dataspace.intent.target().dataspace_id();
+    let dataspace = ensure(&fixture, public_intent(&fixture.owner));
+    let public = dataspace.intent.target().dataspace_id();
     assert_universal_queue_and_block(
         &fixture,
         &accepted(&fixture, vec![dataspace.clone().into()]),
@@ -738,7 +739,7 @@ fn alias_registry_routing_paid_post_genesis_dataspace_domain_and_renewal() {
         &accepted(&fixture, vec![dataspace.clone().into()]),
     );
     let before = balance(&fixture, &fixture.owner);
-    apply(&fixture, vec![dataspace.clone().into()]).expect("paid BPNG acquisition after genesis");
+    apply(&fixture, vec![dataspace.clone().into()]).expect("paid public acquisition after genesis");
     let paid = balance(&fixture, &fixture.owner);
     assert!(paid < before, "acquisition must debit actual global XOR");
     assert!(balance(&fixture, &fixture.collector) > Quantity::zero());
@@ -747,7 +748,7 @@ fn alias_registry_routing_paid_post_genesis_dataspace_domain_and_renewal() {
             .state
             .nexus_snapshot()
             .dataspace_catalog
-            .by_id(bpng)
+            .by_id(public)
             .is_none(),
         "the name lease must not fabricate a catalog entry"
     );
@@ -760,17 +761,17 @@ fn alias_registry_routing_paid_post_genesis_dataspace_domain_and_renewal() {
 
     // The catalog is protocol authority: commit its additive transition instead of
     // replacing the process-configured baseline with a locally expanded configuration.
-    commit_bpng_catalog(&fixture);
+    commit_public_catalog(&fixture);
     assert_universal_queue_and_block(
         &fixture,
         &accepted(&fixture, vec![dataspace.clone().into()]),
     );
 
-    let domain_id = DomainId::try_new("mibank", "bpng").expect("domain");
+    let domain_id = DomainId::try_new("banka", "public").expect("domain");
     let domain = ensure(
         &fixture,
         AliasIntentV1::Domain(AliasDomainIntentV1 {
-            domain: ResolvedDomainV1::new(domain_id.clone(), bpng),
+            domain: ResolvedDomainV1::new(domain_id.clone(), public),
             owner: fixture.owner.clone(),
         }),
     );
@@ -791,8 +792,10 @@ fn alias_registry_routing_paid_post_genesis_dataspace_domain_and_renewal() {
     apply(&fixture, vec![domain.clone().into()]).expect("idempotent domain repair");
     assert_eq!(balance(&fixture, &fixture.owner), domain_paid);
 
-    let account_alias =
-        ResolvedAccountAliasV1::new("treasury@mibank.bpng".parse().expect("account alias"), bpng);
+    let account_alias = ResolvedAccountAliasV1::new(
+        "treasury@banka.public".parse().expect("account alias"),
+        public,
+    );
     let account = ensure(
         &fixture,
         AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
@@ -860,7 +863,7 @@ fn alias_registry_routing_paid_post_genesis_dataspace_domain_and_renewal() {
 fn alias_registry_routing_is_independent_of_height_and_catalog() {
     let fixture = fixture();
     for intent in [
-        bpng_intent(&fixture.owner),
+        public_intent(&fixture.owner),
         AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
             dataspace: ResolvedDataSpaceV1::new("paynet".parse().expect("name"), PRIVATE_DATASPACE),
             owner: fixture.owner.clone(),
@@ -899,7 +902,7 @@ fn alias_registry_routing_nested_walkers_use_universal_registry() {
     };
 
     let fixture = fixture();
-    let mut lease = ensure(&fixture, bpng_intent(&fixture.owner));
+    let mut lease = ensure(&fixture, public_intent(&fixture.owner));
     if let AliasIntentV1::Dataspace(intent) = &mut lease.intent {
         intent.dataspace =
             ResolvedDataSpaceV1::new("paynet".parse().expect("name"), PRIVATE_DATASPACE);
@@ -961,15 +964,15 @@ fn alias_registry_routing_nested_walkers_use_universal_registry() {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 1_000,
+        max_cycles: 0,
         abi_version: 1,
     };
-    let mut bytecode = crate::ivm_test_support::baseline_header(meta.clone());
+    let mut bytecode = meta.clone().encode();
     bytecode.extend_from_slice(b"LTLB");
     for _ in 0..3 {
         bytecode.extend_from_slice(&0u32.to_le_bytes());
     }
-    bytecode.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    bytecode.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let executables = vec![
         Executable::Batch(
             payload
@@ -1022,7 +1025,7 @@ fn alias_registry_routing_nested_walkers_use_universal_registry() {
 #[test]
 fn alias_registry_routing_does_not_bypass_id_owner_quote_or_catalog_guards() {
     let fixture = fixture();
-    let lease = ensure(&fixture, bpng_intent(&fixture.owner));
+    let lease = ensure(&fixture, public_intent(&fixture.owner));
     let before = balance(&fixture, &fixture.owner);
     let mut invalid_id = lease.clone();
     if let AliasIntentV1::Dataspace(intent) = &mut invalid_id.intent {
@@ -1068,6 +1071,54 @@ fn alias_registry_routing_does_not_bypass_id_owner_quote_or_catalog_guards() {
 
 #[test]
 fn alias_registry_routing_cold_replay_with_expanded_catalog_preserves_paid_bootstrap() {
+    fn acquire_once(fixture: &Fixture, lease: &EnsureAlias) {
+        use iroha_data_model::{alias_setup::ALIAS_LEASE_YEAR_MS, sns::NameStatus};
+
+        let selector =
+            selector_for_resolved_alias_target(&lease.intent.target()).expect("selector");
+        let record = || {
+            sns::record_by_selector(fixture.state.view().world(), &selector).expect("lease storage")
+        };
+        assert!(
+            record().is_none(),
+            "each replay starts with an absent lease"
+        );
+        // ensure() sets the cap to the exact one-year quote. Ordinary fees are zero here.
+        let price = &lease.quote_guard.max_amount;
+        assert!(price > &Quantity::zero());
+        assert_eq!(
+            lease.quote_guard.expected_payment_asset,
+            fixture.payment_asset
+        );
+        let payer = balance(fixture, &fixture.owner)
+            .checked_sub(price)
+            .expect("funded lease payer");
+        let collector = balance(fixture, &fixture.collector)
+            .checked_add(price)
+            .expect("lease collector credit");
+        assert_universal_queue_and_block(fixture, &accepted(fixture, vec![lease.clone().into()]));
+        apply(fixture, vec![lease.clone().into()]).expect("first paid acquisition");
+        let acquired = record().expect("paid acquisition must publish the lease");
+        assert_eq!(acquired.selector, selector);
+        assert_eq!(acquired.name_hash, selector.name_hash());
+        assert_eq!(acquired.owner, fixture.owner);
+        assert_eq!(acquired.ownership_generation, 1);
+        assert_eq!(acquired.status, NameStatus::Active);
+        assert_eq!(
+            acquired
+                .expires_at_ms
+                .checked_sub(acquired.registered_at_ms),
+            Some(ALIAS_LEASE_YEAR_MS)
+        );
+        assert_eq!(balance(fixture, &fixture.owner), payer);
+        assert_eq!(balance(fixture, &fixture.collector), collector);
+
+        apply(fixture, vec![lease.clone().into()]).expect("exact replay is idempotent");
+        assert_eq!(record(), Some(acquired));
+        assert_eq!(balance(fixture, &fixture.owner), payer);
+        assert_eq!(balance(fixture, &fixture.collector), collector);
+    }
+
     // Reconstruct the original pre-lease world, not a snapshot already containing the SNS name.
     // The second independent instance commits the additive catalog before paid replay starts.
     // Both retain the same signed genesis and replay the exact bootstrap grant and signed
@@ -1100,9 +1151,9 @@ fn alias_registry_routing_cold_replay_with_expanded_catalog_preserves_paid_boots
             .unwrap(),
         "cold paid replay retains the same authentic executed genesis"
     );
-    let dataspace = ensure(&original, bpng_intent(&original.owner));
+    let dataspace = ensure(&original, public_intent(&original.owner));
     let target = dataspace.intent.target();
-    let selector = selector_for_resolved_alias_target(&target).expect("BPNG selector");
+    let selector = selector_for_resolved_alias_target(&target).expect("public selector");
     assert!(
         sns::record_by_selector(replay.state.view().world(), &selector)
             .expect("record storage")
@@ -1119,14 +1170,9 @@ fn alias_registry_routing_cold_replay_with_expanded_catalog_preserves_paid_boots
     }
     for fixture in [&original, &replay] {
         apply(fixture, vec![grant.clone()]).expect("replay the prior governed grant");
-        assert_universal_queue_and_block(
-            fixture,
-            &accepted(fixture, vec![dataspace.clone().into()]),
-        );
-        apply(fixture, vec![dataspace.clone().into()])
-            .expect("replay the first paid acquisition, not a no-op");
+        acquire_once(fixture, &dataspace);
     }
-    let domain_id = DomainId::try_new("mibank", "bpng").expect("domain");
+    let domain_id = DomainId::try_new("banka", "public").expect("domain");
     let domain = ensure(
         &original,
         AliasIntentV1::Domain(AliasDomainIntentV1 {
@@ -1138,8 +1184,31 @@ fn alias_registry_routing_cold_replay_with_expanded_catalog_preserves_paid_boots
         accepted(&original, vec![domain.clone().into()]).entrypoint(),
         accepted(&replay, vec![domain.clone().into()]).entrypoint()
     );
+    let expected_grant = AliasDataspaceBootstrapGrantV1::try_new("public", original.owner.clone())
+        .expect("original owner grant");
+    let grant_id = expected_grant.parameter_id().expect("grant parameter ID");
     for fixture in [&original, &replay] {
-        apply(fixture, vec![domain.clone().into()]).expect("replay paid derived domain creation");
+        acquire_once(fixture, &domain);
+        let view = fixture.state.view();
+        let custom = view
+            .world()
+            .parameters()
+            .custom()
+            .get(&grant_id)
+            .expect("paid bootstrap must preserve the grant");
+        assert_eq!(
+            AliasDataspaceBootstrapGrantV1::from_custom_parameter(custom)
+                .expect("valid grant")
+                .as_ref(),
+            Some(&expected_grant)
+        );
+        assert_eq!(
+            view.world()
+                .domain(&domain_id)
+                .expect("paid domain")
+                .owned_by(),
+            &fixture.owner
+        );
     }
     assert_eq!(
         sns::record_by_selector(original.state.view().world(), &selector).expect("original lease"),

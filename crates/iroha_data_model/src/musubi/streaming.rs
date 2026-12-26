@@ -274,134 +274,18 @@ pub(super) fn musubi_json_len_bounded(
     Ok(counter.bytes)
 }
 
-struct FixedAccountAddress {
-    bytes: [u8; MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1],
-    len: usize,
-}
-
-impl FixedAccountAddress {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1],
-            len: 0,
-        }
-    }
-    fn push(&mut self, byte: u8) -> Result<(), norito::json::BoundedJsonError> {
-        let slot = self
-            .bytes
-            .get_mut(self.len)
-            .ok_or(norito::json::BoundedJsonError::Unsupported)?;
-        *slot = byte;
-        self.len += 1;
-        Ok(())
-    }
-    fn extend(&mut self, bytes: &[u8]) -> Result<(), norito::json::BoundedJsonError> {
-        let end = self
-            .len
-            .checked_add(bytes.len())
-            .ok_or(norito::json::BoundedJsonError::Unsupported)?;
-        let destination = self
-            .bytes
-            .get_mut(self.len..end)
-            .ok_or(norito::json::BoundedJsonError::Unsupported)?;
-        destination.copy_from_slice(bytes);
-        self.len = end;
-        Ok(())
-    }
-}
-
+/// Write the canonical I105 JSON string of `account`'s 50 ID bytes
+/// (`specs/account_id_commitment.md` section 2.4) without staging it.
 fn write_account_i105_json(
     account: &AccountId,
     out: &mut dyn norito::json::JsonWriteSink,
 ) -> Result<(), norito::json::BoundedJsonError> {
-    let mut canonical = FixedAccountAddress::new();
-    match account.controller() {
-        AccountController::Single(key) => {
-            canonical.push(0b0000_0010)?;
-            let (algorithm, payload) = key
-                .borrowed_parts()
-                .map_err(|_| norito::json::BoundedJsonError::Unsupported)?;
-            if let Ok(length) = u8::try_from(payload.len()) {
-                canonical.extend(&[0, musubi_curve_id(algorithm), length])?;
-            } else {
-                let length = u16::try_from(payload.len())
-                    .map_err(|_| norito::json::BoundedJsonError::Unsupported)?;
-                canonical.extend(&[2, musubi_curve_id(algorithm)])?;
-                canonical.extend(&length.to_be_bytes())?;
-            }
-            canonical.extend(payload)?;
-        }
-        AccountController::Multisig(policy) => {
-            canonical.extend(&[0b0000_1010, 1, policy.version()])?;
-            canonical.extend(&policy.threshold().to_be_bytes())?;
-            let member_count = u16::try_from(policy.members().len())
-                .map_err(|_| norito::json::BoundedJsonError::Unsupported)?;
-            canonical.extend(&member_count.to_be_bytes())?;
-            for member in policy.members() {
-                let (algorithm, payload) = member
-                    .public_key()
-                    .borrowed_parts()
-                    .map_err(|_| norito::json::BoundedJsonError::Unsupported)?;
-                let length = u16::try_from(payload.len())
-                    .map_err(|_| norito::json::BoundedJsonError::Unsupported)?;
-                canonical.push(musubi_curve_id(algorithm))?;
-                canonical.extend(&member.weight().to_be_bytes())?;
-                canonical.extend(&length.to_be_bytes())?;
-                canonical.extend(payload)?;
-            }
-        }
-    }
-    let canonical_len = canonical.len;
-    let canonical = &mut canonical.bytes[..canonical_len];
-    let checksum = crate::account::address::i105_checksum_digits(canonical);
-    let leading_zeros = canonical.iter().take_while(|&&byte| byte == 0).count();
-    // Base 105 needs fewer than two digits per input byte; including canonical leading zeroes,
-    // twice the bounded account-address capacity is a strict fixed upper bound.
-    let mut digits = [0_u8; 2 * MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1];
-    let mut digit_len = 0_usize;
-    let mut start = leading_zeros;
-    while start < canonical.len() {
-        let mut remainder = 0_u32;
-        for byte in &mut canonical[start..] {
-            let accumulator = (remainder << 8) | u32::from(*byte);
-            *byte = u8::try_from(accumulator / 105).expect("base-105 quotient fits in one byte");
-            remainder = accumulator % 105;
-        }
-        let slot = digits
-            .get_mut(digit_len)
-            .ok_or(norito::json::BoundedJsonError::Unsupported)?;
-        *slot = u8::try_from(remainder).expect("base-105 remainder fits in one byte");
-        digit_len += 1;
-        while start < canonical.len() && canonical[start] == 0 {
-            start += 1;
-        }
-    }
-    for _ in 0..leading_zeros {
-        let slot = digits
-            .get_mut(digit_len)
-            .ok_or(norito::json::BoundedJsonError::Unsupported)?;
-        *slot = 0;
-        digit_len += 1;
-    }
-    if digit_len == 0 {
-        digits[0] = 0;
-        digit_len = 1;
-    }
     out.push('"')?;
-    let mut numeric_sentinel = [0_u8; 6];
-    out.push_str(
-        core::str::from_utf8(crate::account::address::write_i105_sentinel(
-            crate::account::address::chain_discriminant(),
-            &mut numeric_sentinel,
-        ))
-        .expect("I105 sentinels are ASCII"),
-    )?;
-    for &digit in digits[..digit_len].iter().rev().chain(checksum.iter()) {
-        out.push_str(
-            crate::account::address::i105_symbol(digit)
-                .ok_or(norito::json::BoundedJsonError::Unsupported)?,
-        )?;
-    }
+    account
+        .id_bytes()
+        .visit_i105(crate::account::address::chain_discriminant(), |piece| {
+            out.push_str(piece)
+        })?;
     out.push('"')
 }
 
@@ -424,10 +308,6 @@ pub(super) mod account_i105_json {
     ) -> Result<AccountId, norito::json::Error> {
         <AccountId as norito::json::JsonDeserialize>::json_deserialize(parser)
     }
-}
-
-fn musubi_curve_id(algorithm: iroha_crypto::Algorithm) -> u8 {
-    crate::account::curve::CurveId::from_algorithm(algorithm).as_u8()
 }
 
 // Borrowing is an implementation detail of the existing preimage identity;

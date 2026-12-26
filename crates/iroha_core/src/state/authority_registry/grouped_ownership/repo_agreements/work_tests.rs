@@ -1,8 +1,11 @@
-//! Literal Name/controller geometry, complete original tails and refusal custody.
+//! Literal Name and account ID geometry, complete original tails and refusal custody.
 use super::test_support::*;
 use super::*;
-use iroha_data_model::account::{MultisigMember, MultisigPolicy};
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
+use iroha_data_model::account::{MultisigMember, MultisigPolicy, protocol_domains};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 use std::collections::BTreeMap;
 fn other_id() -> RepoAgreementId {
@@ -26,8 +29,8 @@ fn multisig() -> AccountId {
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),
@@ -35,13 +38,13 @@ fn multisig() -> AccountId {
 }
 #[test]
 fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exact() {
-    // Required group per image: source (1+1+68+30) and membership (1+1+30+68) rows.
+    // Required group per image: source (1+1+100+30) and membership (1+1+30+100) rows.
     // Some custodian adds one option tag to each of its four visits.
     assert_eq!(
         REPO_AGREEMENT_WORK_PER_ROW,
-        2 * (100 + 100 + 100 + 100 + 101 + 101)
+        2 * (132 + 132 + 132 + 132 + 133 + 133)
     );
-    for (custodian, exact) in [(false, 804), (true, 1204)] {
+    for (custodian, exact) in [(false, 1060), (true, 1588)] {
         let world = fixture(custodian);
         assert_eq!(world_work(&world), exact);
         assert_eq!(
@@ -50,7 +53,7 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
         );
         assert_eq!(check(&world, exact), Ok(()));
     }
-    for (label, bytes, exact) in [("é".to_owned(), 2, 892), ("x".repeat(255), 255, 6964)] {
+    for (label, bytes, exact) in [("é".to_owned(), 2, 1276), ("x".repeat(255), 255, 7348)] {
         let mut world = fixture(true);
         let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
         let name: RepoAgreementId = label.parse().unwrap();
@@ -65,7 +68,7 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
         );
         assert_eq!(check(&world, exact), Ok(()));
     }
-    for (custodian, exact) in [(false, 1604), (true, 2404)] {
+    for (custodian, exact) in [(false, 1060), (true, 1588)] {
         let mut world = fixture(custodian);
         let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
         record.initiator = multisig();
@@ -80,7 +83,7 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
         );
         assert_eq!(check(&world, exact), Ok(()));
     }
-    for (initial_custodian, exact) in [(false, 2079), (true, 2012)] {
+    for (initial_custodian, exact) in [(false, 2687), (true, 2588)] {
         let mut world = fixture(initial_custodian);
         let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
         record.initiator = BOB_ID.clone();
@@ -94,7 +97,7 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
             tx.apply();
             block.commit();
         }
-        // Mandatory groups 870 each; optional appearing/disappearing group 339/272.
+        // Each mandatory group costs 1126. The optional group costs 435 or 336.
         assert_eq!(world_work(&world), exact);
         assert_eq!(
             check(&world, exact - 1),
@@ -156,10 +159,10 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
             undo
         );
     }
-    // Required groups 556+1956 each; optional group 198+1162.
-    assert_eq!(world_work(&world), 6384);
-    assert_eq!(check(&world, 6383), Err(GroupedOwnershipError::WorkLimit));
-    assert_eq!(check(&world, 6384), Ok(()));
+    // Current and predecessor scans cost 748 + 2532 per required group and 262 + 1450 for the custodian.
+    assert_eq!(world_work(&world), 8272);
+    assert_eq!(check(&world, 8271), Err(GroupedOwnershipError::WorkLimit));
+    assert_eq!(check(&world, 8272), Ok(()));
 }
 #[test]
 fn repo_physical_mask_lookup_and_member_tails_are_fully_prepaid() {
@@ -228,8 +231,8 @@ fn repo_physical_mask_lookup_and_member_tails_are_fully_prepaid() {
         .map(|member| ((ALICE_ID.clone(), member), ()))
         .collect();
     let member_view = member_rows.try_committed_view_nonblocking().unwrap();
-    // Two physical rows, two 68-unit group equalities, then both member equalities.
-    for (key, exact) in [(&first, 192), (&second, 180)] {
+    // Two physical rows, two 100-unit group equalities, then both member equalities.
+    for (key, exact) in [(&first, 256), (&second, 244)] {
         assert_eq!(
             contains(
                 &member_view,
@@ -302,16 +305,20 @@ fn masked_repo_current_rows_and_every_absent_preimage_are_prepaid() {
     );
 }
 #[test]
-fn full_repo_name_and_controller_geometry_precedes_equal_or_unequal_keys() {
+fn full_repo_name_and_account_geometry_precedes_equal_or_unequal_keys() {
     let wide = multisig();
-    let mut key = ALICE_ID.expect_single_signatory().clone();
-    key.zeroize_for_confidential_discard();
-    let discarded = AccountId::new(key);
+    let protocol = AccountId::protocol(protocol_domains::ESCROW_CUSTODY, &[b"repo participant"]);
+    let unassigned = unassigned_curve_account();
+    let unknown = unknown_account_commitment();
     for (left, right, exact, truth) in [
-        (&*ALICE_ID, &*ALICE_ID, 68, true),
-        (&wide, &wide, 168, true),
-        (&*ALICE_ID, &wide, 118, false),
-        (&discarded, &discarded, 4, true),
+        (&*ALICE_ID, &*ALICE_ID, 100, true),
+        (&wide, &wide, 100, true),
+        (&*ALICE_ID, &wide, 100, false),
+        (&protocol, &protocol, 100, true),
+        (&wide, &protocol, 100, false),
+        (&unassigned, &unassigned, 100, true),
+        (&unknown, &unknown, 100, true),
+        (&unassigned, &*ALICE_ID, 100, false),
     ] {
         assert_eq!(
             equal(left, right, &mut RepoWork::bounded(exact - 1)),
@@ -357,7 +364,7 @@ fn full_repo_name_and_controller_geometry_precedes_equal_or_unequal_keys() {
 }
 #[test]
 fn absent_repo_source_and_membership_rows_have_independent_exact_work() {
-    for (custodian, base, delta) in [(false, 804, 140), (true, 1204, 168)] {
+    for (custodian, base, delta) in [(false, 1060, 140), (true, 1588, 168)] {
         let world = fixture(custodian);
         {
             let mut block = world.repo_agreements.block();
@@ -371,12 +378,12 @@ fn absent_repo_source_and_membership_rows_have_independent_exact_work() {
         );
         assert_eq!(check(&world, base + delta), Ok(()));
     }
-    // One absent membership undo row adds (1+49+44)+2 to both predecessor visits.
+    // One absent membership undo row adds (1+65+60)+2 to both predecessor visits.
     for (custodian, source, base, delta) in [
-        (true, 0, 1204, 192),
-        (true, 1, 1204, 192),
-        (true, 2, 1204, 192),
-        (false, 2, 804, 2),
+        (true, 0, 1588, 256),
+        (true, 1, 1588, 256),
+        (true, 2, 1588, 256),
+        (false, 2, 1060, 2),
     ] {
         let world = fixture(custodian);
         match source {
@@ -516,19 +523,24 @@ fn all_repo_original_results_preserve_first_actual_native_refusal() {
 }
 #[test]
 fn repo_grouping_does_not_add_economic_reference_or_record_id_authority() {
-    let mut world = fixture(false);
-    let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
-    let mut key = ALICE_ID.expect_single_signatory().clone();
-    key.zeroize_for_confidential_discard();
-    record.initiator = AccountId::new(key);
-    record.id = other_id();
-    record.cash_leg.quantity = iroha_primitives::numeric::Quantity::zero();
-    record.collateral_leg.quantity = iroha_primitives::numeric::Quantity::zero();
-    record.maturity_timestamp_ms = 0;
-    world.accounts = Storage::default();
-    world.repo_agreements.insert(id(), record);
-    world.rebuild_repo_agreement_indexes();
-    assert_eq!(check(&world, TEST_WORK_ALLOWANCE), Ok(()));
+    let protocol = AccountId::protocol(protocol_domains::ESCROW_CUSTODY, &[b"unknown initiator"]);
+    for initiator in [
+        protocol,
+        unassigned_curve_account(),
+        unknown_account_commitment(),
+    ] {
+        let mut world = fixture(false);
+        let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
+        record.initiator = initiator;
+        record.id = other_id();
+        record.cash_leg.quantity = iroha_primitives::numeric::Quantity::zero();
+        record.collateral_leg.quantity = iroha_primitives::numeric::Quantity::zero();
+        record.maturity_timestamp_ms = 0;
+        world.accounts = Storage::default();
+        world.repo_agreements.insert(id(), record);
+        world.rebuild_repo_agreement_indexes();
+        assert_eq!(check(&world, TEST_WORK_ALLOWANCE), Ok(()));
+    }
     let source = include_str!("../repo_agreements.rs");
     let source = source.split("#[cfg(test)]").next().unwrap();
     for retired in [

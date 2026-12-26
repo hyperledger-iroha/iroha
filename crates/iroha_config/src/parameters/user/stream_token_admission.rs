@@ -119,6 +119,25 @@ pub struct SorafsStreamTokenGatewayNativeConfig {
     /// Closed uncertainty on either side of a fresh UTC sample, within 0..=5000 ms.
     pub clock_uncertainty_ms: Option<u64>,
 }
+/// Whether the operator, observer and recorder are single-key Ed25519 accounts
+/// and no two of them are the same account. For single-key accounts this is
+/// the disjointness of their keys (`specs/account_id_commitment.md` section
+/// 6.2), read from the IDs without extracting a key.
+fn direct_ed25519_accounts_are_distinct(
+    operator: &AccountId,
+    observer: &AccountId,
+    reputation_recorder: &AccountId,
+) -> bool {
+    let ed25519 = |account: &AccountId| {
+        account.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519)
+    };
+    ed25519(reputation_recorder)
+        && ed25519(operator)
+        && ed25519(observer)
+        && operator != reputation_recorder
+        && observer != reputation_recorder
+        && operator != observer
+}
 impl SorafsStreamTokenGatewayNativeConfig {
     fn is_configured(&self) -> bool {
         self.operator.is_some()
@@ -147,16 +166,7 @@ impl SorafsStreamTokenGatewayNativeConfig {
             let operator = self.operator.as_ref()?;
             let observer = self.observer.as_ref()?;
             let reputation_recorder = self.reputation_recorder.as_ref()?;
-            let recorder_key = reputation_recorder.try_signatory()?;
-            let operator_key = operator.try_signatory()?;
-            let observer_key = observer.try_signatory()?;
-            if operator_key == recorder_key
-                || observer_key == recorder_key
-                || recorder_key.algorithm() != iroha_crypto::Algorithm::Ed25519
-                || operator_key == observer_key
-                || operator_key.algorithm() != iroha_crypto::Algorithm::Ed25519
-                || observer_key.algorithm() != iroha_crypto::Algorithm::Ed25519
-            {
+            if !direct_ed25519_accounts_are_distinct(operator, observer, reputation_recorder) {
                 return None;
             }
             let operator_credential = self.operator_credential.as_ref()?;
@@ -209,5 +219,66 @@ impl SorafsStreamTokenGatewayNativeConfig {
             ));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+
+    fn account(seed: u8, algorithm: Algorithm) -> AccountId {
+        AccountId::new(
+            KeyPair::from_seed(vec![seed; 32], algorithm)
+                .public_key()
+                .clone(),
+        )
+    }
+
+    #[test]
+    fn gateway_accounts_are_distinct_single_key_ed25519_accounts() {
+        let operator = account(0x71, Algorithm::Ed25519);
+        let observer = account(0x72, Algorithm::Ed25519);
+        let recorder = account(0x73, Algorithm::Ed25519);
+        assert!(direct_ed25519_accounts_are_distinct(
+            &operator, &observer, &recorder
+        ));
+        for (operator, observer, recorder) in [
+            (&operator, &operator, &recorder),
+            (&operator, &observer, &operator),
+            (&operator, &observer, &observer),
+        ] {
+            assert!(!direct_ed25519_accounts_are_distinct(
+                operator, observer, recorder
+            ));
+        }
+        let secp256k1 = account(0x74, Algorithm::Secp256k1);
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![
+                    MultisigMember::new(
+                        KeyPair::from_seed(vec![0x75; 32], Algorithm::Ed25519)
+                            .public_key()
+                            .clone(),
+                        1,
+                    )
+                    .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        for other in [&secp256k1, &multisig] {
+            assert!(!direct_ed25519_accounts_are_distinct(
+                other, &observer, &recorder
+            ));
+            assert!(!direct_ed25519_accounts_are_distinct(
+                &operator, other, &recorder
+            ));
+            assert!(!direct_ed25519_accounts_are_distinct(
+                &operator, &observer, other
+            ));
+        }
     }
 }

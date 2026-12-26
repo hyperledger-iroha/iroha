@@ -19,21 +19,6 @@ internal sealed class TransactionEncodingContext
 {
     private const byte AssetDefinitionVersion = 1;
 
-    private static readonly Dictionary<CurveId, byte> PublicKeyAlgorithmTags = new()
-    {
-        [CurveId.Ed25519] = 0,
-        [CurveId.Secp256k1] = 1,
-        [CurveId.BlsNormal] = 2,
-        [CurveId.BlsSmall] = 3,
-        [CurveId.MlDsa] = 4,
-        [CurveId.Gost256A] = 5,
-        [CurveId.Gost256B] = 6,
-        [CurveId.Gost256C] = 7,
-        [CurveId.Gost512A] = 8,
-        [CurveId.Gost512B] = 9,
-        [CurveId.Sm2] = 10,
-    };
-
     private static readonly Dictionary<char, int> Base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
         .Select(static (character, index) => new KeyValuePair<char, int>(character, index))
         .ToDictionary();
@@ -60,45 +45,17 @@ internal sealed class TransactionEncodingContext
         return TransactionWireCodec.EncodeDomain(Layout, networkId.AsSpan());
     }
 
+    /// <summary>The Norito form of a canonical I105 account id: its 50 ID bytes as a byte string.</summary>
     public byte[] EncodeAccountId(string accountId)
     {
-        return EncodeAccountController(accountId);
+        return AccountIdCodec.Encode(Layout, ToWireAccountId(accountId));
     }
 
-    public byte[] EncodeAccountController(string accountId)
+    /// <summary>The wire-level id of a canonical I105 account id.</summary>
+    internal static AccountAddress ToWireAccountId(string accountId)
     {
-        return TransactionWireCodec.EncodeAccountController(Layout, ToWireController(accountId));
-    }
-
-    /// <summary>The wire-level controller of a canonical, natively admitted account id.</summary>
-    internal WireAccountController ToWireController(string accountId)
-    {
-        var parsed = AccountAddress.Parse(CanonicalizeAccountId(accountId));
-        if (parsed.GetMultisigPolicy() is { } policy)
-        {
-            var members = new WireMultisigMember[policy.Members.Count];
-            for (var index = 0; index < members.Length; index++)
-            {
-                var member = policy.Members[index];
-                members[index] = new WireMultisigMember(
-                    TagPublicKey(member.Curve, member.PublicKey),
-                    member.Weight);
-            }
-
-            return new WireMultisigController(policy.Version, policy.Threshold, Array.AsReadOnly(members));
-        }
-
-        return new WireSingleKeyController(TagPublicKey(parsed.CurveIdentifier!.Value, parsed.PublicKey));
-    }
-
-    private static byte[] TagPublicKey(CurveId curve, ReadOnlySpan<byte> publicKey)
-    {
-        if (!PublicKeyAlgorithmTags.TryGetValue(curve, out var algorithmTag))
-            throw new ArgumentException($"Unsupported account curve `{curve}` for managed Norito encoding.", nameof(curve));
-        var compactKey = new byte[publicKey.Length + 1];
-        compactKey[0] = algorithmTag;
-        publicKey.CopyTo(compactKey.AsSpan(1));
-        return compactKey;
+        const string paramName = "accountId";
+        return AccountIdCodec.RequireCanonical(RequireExactNonBlank(accountId, paramName), paramName);
     }
 
     public byte[] EncodeString(string value)
@@ -325,7 +282,7 @@ internal sealed class TransactionEncodingContext
         {
             AuthorityFeePaymentIntent => new WireAuthorityFeePayment(Array.AsReadOnly(limits), feePayment.GasLimit),
             SponsorFeePaymentIntent sponsor => new WireSponsorFeePayment(
-                ToWireController(sponsor.ProgramId.Sponsor),
+                ToWireAccountId(sponsor.ProgramId.Sponsor),
                 RequireCanonicalName(sponsor.ProgramId.Name),
                 sponsor.ProgramRevision,
                 Array.AsReadOnly(limits),
@@ -367,16 +324,22 @@ internal sealed class TransactionEncodingContext
         return writer.ToArray();
     }
 
-    public void EnsureAuthorityMatchesPrivateKey(ReadOnlySpan<byte> privateKeySeed)
+    /// <summary>
+    /// The single-key witness of the Ed25519 signing key, after checking that the key's account
+    /// id is the authority, <c>FromPublicKey(key) == authority</c>
+    /// (<c>specs/account_id_commitment.md</c> sections 5.1 and 5.2).
+    /// </summary>
+    public WireAuthorityWitness EnsureAuthorityMatchesPrivateKey(ReadOnlySpan<byte> privateKeySeed)
     {
         var publicKey = Ed25519Signer.GetPublicKey(privateKeySeed);
-        var authority = AccountAddress.Parse(AuthorityAccountId);
-        if (authority.CurveIdentifier != CurveId.Ed25519
-            || !authority.PublicKey.AsSpan().SequenceEqual(publicKey))
+        var witness = new WireSingleKeyWitness(CurveId.Ed25519, publicKey);
+        if (AccountAddress.FromPublicKey(publicKey, CurveId.Ed25519) != AccountIdCodec.Parse(AuthorityAccountId))
         {
             throw new InvalidOperationException(
                 $"The signing key does not control transaction authority `{AuthorityAccountId}`.");
         }
+
+        return witness;
     }
 
     private static string WriteJsonNode(JsonNode? node)
@@ -508,15 +471,8 @@ internal sealed class TransactionEncodingContext
     internal static string CanonicalizeAccountId(string accountId, string paramName = "accountId")
     {
         var exact = RequireExactNonBlank(accountId, paramName);
-        try
-        {
-            _ = AccountAddress.Parse(exact);
-            return exact;
-        }
-        catch (AccountAddressException exception)
-        {
-            throw new ArgumentException("Account id must be a canonical I105 account id.", paramName, exception);
-        }
+        _ = AccountIdCodec.RequireCanonical(exact, paramName);
+        return exact;
     }
 
     private static byte[] DecodeBase58(string literal, string paramName)

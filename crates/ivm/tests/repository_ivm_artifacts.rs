@@ -135,9 +135,8 @@ fn every_checked_in_ivm_artifact_is_owned_authenticated_and_fresh() {
         BTreeSet::from([PathBuf::from("defaults/executor.to")]),
         "the default executor must retain its exact owner"
     );
-    // Contracts and the default executor run under the interface profile (the frozen baseline
-    // engine, the default Kotodama target); the predecoder fixtures exercise the C10 predecoder.
-    let interface = ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1);
+    // Every generator targets the same authenticated C10 ABI V1 profile.
+    let profile = ivm::IvmProfileId::C10_ABI_V1;
     let compiler = kotodama_lang::compiler::Compiler::new();
     let zk_compiler = kotodama_lang::compiler::Compiler::new_with_options(
         kotodama_lang::compiler::CompilerOptions {
@@ -150,11 +149,7 @@ fn every_checked_in_ivm_artifact_is_owned_authenticated_and_fresh() {
         let path = root.join(&relative);
         let bytes = fs::read(&path)
             .unwrap_or_else(|error| panic!("read owned artifact {}: {error}", path.display()));
-        let profile = match artifact.owner {
-            "predecoder" => ivm::IvmProfileId::C10_ABI_V1,
-            _ => interface,
-        };
-        let layout = profile.engine().header_layout();
+        let layout = ivm::HEADER_LAYOUT;
         let parsed = ivm::ProgramMetadata::parse_for_profile(&bytes, profile)
             .unwrap_or_else(|error| panic!("{} has invalid metadata: {error}", path.display()));
         assert_eq!(parsed.header_len, layout.size, "{} header", path.display());

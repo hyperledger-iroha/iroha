@@ -98,9 +98,9 @@ pub struct SccpVoidStatusV1 {
     pub kind: SccpVoidKindV1,
     /// Taira height at which the void was proven.
     pub proven_at_height: u64,
-    /// Why the refund waits for `SettleSccpV1::Refund`, or `None` after completion (SCCP disabled, the revision
-    /// paused, the credit refused by the release movement now, or the void's inline release
-    /// budget spent, §4.16).
+    /// Why the refund waits for `SettleSccpV1::Refund` (§4.16). A stored `Voided`
+    /// record always has a reason. Completion replaces the status with `Refunded`
+    /// or `Stranded`. A `Voided` record with `None` is invalid.
     #[norito(required)]
     pub refund_pending: Option<SccpPendingReasonV1>,
 }

@@ -162,6 +162,7 @@ mod shutdown_tests {
             .expect("absolute fixture executable");
         let (_, module) = module_path!().split_once("::").expect("test module path");
         command
+            .arg("--ignored")
             .arg("--exact")
             .arg(format!("{module}::peer_shutdown_child_fixture"))
             .arg("--nocapture")
@@ -174,14 +175,21 @@ mod shutdown_tests {
     }
 
     #[tokio::test]
+    #[ignore = "subprocess fixture invoked by the peer shutdown tests"]
     async fn peer_shutdown_child_fixture() {
-        let Ok(mode) = std::env::var(SHUTDOWN_FIXTURE_MODE) else {
-            return;
-        };
+        let mode = std::env::var(SHUTDOWN_FIXTURE_MODE).expect("parent supplies shutdown mode");
         if mode == "exit" {
             return;
         }
         use std::io::Write as _;
+        if mode == "stdout-failure" {
+            println!("\npeer-shutdown-ready");
+            println!(
+                "ERROR irohad: Panic occurred, shutting down Iroha gracefully... private context"
+            );
+            std::io::stdout().flush().expect("flush only stdout");
+            std::process::exit(101);
+        }
         #[cfg(unix)]
         if matches!(mode.as_str(), "drain-term" | "ignore-term") {
             use tokio::signal::unix::{SignalKind, signal};
@@ -372,6 +380,7 @@ mod shutdown_tests {
             block_height,
             fatal_rx,
             stderr_log_ready: Arc::new(Notify::new()),
+            stdout_exit: Arc::default(),
             stderr_live: Arc::new(StdMutex::new(LiveStderrState::default())),
         };
         let status = peer_exit
@@ -411,6 +420,7 @@ mod shutdown_tests {
             block_height,
             fatal_rx,
             stderr_log_ready: Arc::clone(&stderr_log_ready),
+            stdout_exit: Arc::default(),
             stderr_live: Arc::new(StdMutex::new(LiveStderrState::default())),
         };
         tokio::spawn(async move {
@@ -471,9 +481,88 @@ mod shutdown_tests {
             block_height,
             fatal_rx,
             stderr_log_ready,
+            stdout_exit: Arc::default(),
             stderr_live: Arc::new(StdMutex::new(LiveStderrState::default())),
         };
+        if mode != "stdout-failure" {
+            peer.stdout_exit.ready.notify_one();
+        }
         (peer, output, fatal_tx)
+    }
+
+    #[test]
+    fn stdout_failure_markers_keep_only_the_first_known_label_per_boot() {
+        for (message, label) in [
+            (
+                "Panic occurred, shutting down Iroha gracefully...",
+                "panic_shutdown",
+            ),
+            (
+                "Some task panicked, shutting down everything...",
+                "supervisor_panic",
+            ),
+            (
+                "Some task exited unexpectedly, shutting down everything...",
+                "supervisor_unexpected_exit",
+            ),
+            ("sumeragi: the instance halted", "sumeragi_instance_halted"),
+            (
+                "sumeragi driver thread stopped; the instance stops",
+                "sumeragi_worker_stopped",
+            ),
+            (
+                "sumeragi: a worker stopped and the instance with it; a restart recovers",
+                "sumeragi_worker_stopped",
+            ),
+            ("Torii failed to terminate gracefully", "torii_failure"),
+        ] {
+            let exit = PeerExitStdout::default();
+            exit.observe("ERROR private details");
+            exit.observe("WARN Panic occurred with shutdown suppression active");
+            exit.observe(&format!("WARN {message} private details"));
+            assert!(exit.marker.get().is_none());
+            exit.observe(&format!("ERROR {message} private details"));
+            exit.observe("ERROR Some task exited unexpectedly, shutting down everything...");
+            exit.observe("ERROR Some task panicked, shutting down everything...");
+            assert_eq!(exit.marker.get().copied(), Some(label));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn unsuccessful_peer_drains_stdout_even_with_empty_stderr() {
+        let (peer, output, _fatal_tx) = native_shutdown_fixture("stdout-failure").await;
+        let mut events = peer.events.subscribe();
+        peer.stderr_live.lock().expect("live logs").reset(2);
+        let observed = Arc::clone(&peer.stdout_exit);
+        let running = Arc::clone(&peer.is_running);
+        let fatal = peer.fatal_rx.clone();
+        let directory = tempdir().expect("log directory");
+        let log = File::create(directory.path().join("stdout"))
+            .await
+            .expect("stdout");
+        let (_tx, rx) = oneshot::channel();
+        let monitor = peer.monitor(rx);
+        let drain = async {
+            drain_log_lines(
+                output,
+                log,
+                fatal,
+                running,
+                |line| observed.observe(line),
+                Some(Arc::clone(&observed.ready)),
+                "stdout",
+            )
+            .await;
+        };
+        let (result, ()) = tokio::join!(biased; monitor, drain);
+        result.expect("observe original process");
+        let PeerLifecycleEvent::Terminated { status } = events.try_recv().expect("terminal status")
+        else {
+            panic!("expected a terminal observation")
+        };
+        assert_eq!(status.code(), Some(101));
+        assert_eq!(observed.marker.get().copied(), Some("panic_shutdown"));
     }
 
     #[cfg(windows)]

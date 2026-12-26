@@ -2,7 +2,7 @@
 ///
 /// Structural limits must cover the uncompressed payload, while the cumulative allocation limit
 /// stays anchored to the bytes supplied by the caller. The latter keeps a small compressed frame
-/// from authorizing arbitrary expansion; [`deserialize_stream`] charges the complete declared
+/// from authorizing arbitrary expansion. The decoder charges the complete declared
 /// payload before it allocates or decompresses it.
 fn framed_decode_limits(frame_len: usize, uncompressed_payload_len: usize) -> DecodeLimits {
     let frame_limits = canonical_decode_limits(frame_len);
@@ -30,13 +30,33 @@ where
     T: NoritoSerialize,
     for<'de> T: NoritoDeserialize<'de>,
 {
-    let header = core::Header::read(std::io::Cursor::new(bytes))?;
-    if header.schema != norito::schema::identity::frame_hash::<T>() {
-        return Err(Error::SchemaMismatch);
-    }
-    let payload_len = core::payload_len_to_usize(header.length)?;
+    let header = core::Header::read(bytes)?;
+    header.check_schema::<T>()?;
+    let payload_len = core::len_u64_to_usize(header.length)?;
     with_decode_limits(framed_decode_limits(bytes.len(), payload_len), || {
-        decode_from_bytes_inner(bytes)
+        core::prepare_header_decode();
+        decode_frame(bytes, &header, None)
+    })
+}
+
+/// Decode a Norito archive with explicit per-value and cumulative resource limits.
+///
+/// This enters the private decoder directly rather than recursively invoking [`decode_from_bytes`],
+/// so a caller can provide a larger, still-finite budget for trusted high-compression data. Nested
+/// bounded decodes continue to inherit the stricter of the inner and outer limits.
+///
+/// # Errors
+/// Returns an archive-validation, deserialization, or resource-budget error.
+pub fn decode_from_bytes_with_limits<T>(bytes: &[u8], limits: DecodeLimits) -> Result<T, Error>
+where
+    T: NoritoSerialize,
+    for<'de> T: NoritoDeserialize<'de>,
+{
+    with_decode_limits(limits, || {
+        let header = core::Header::read(bytes)?;
+        core::prepare_header_decode();
+        header.check_schema::<T>()?;
+        decode_frame(bytes, &header, None)
     })
 }
 
@@ -67,27 +87,49 @@ where
     if header.layout() != core::WireLayout::Dense {
         return Err(Error::NonCanonicalEncoding);
     }
-    if header.schema != schema::identity::frame_hash::<T>() {
-        return Err(Error::SchemaMismatch);
-    }
+    header.check_schema::<T>()?;
     if header.length > limit.saturating_sub(core::Header::SIZE as u64) {
         return Err(Error::ArchiveLengthExceeded {
             length: header.length.saturating_add(core::Header::SIZE as u64),
             limit,
         });
     }
-    let payload_len = core::payload_len_to_usize(header.length)?;
+    let payload_len = core::len_u64_to_usize(header.length)?;
     let window_log = max_window_bytes
         .checked_ilog2()
         .filter(|&log| log >= 10)
         .ok_or_else(|| Error::Message("zstd window ceiling is below 1 KiB".into()))?;
-    with_decode_limits(
-        framed_decode_limits(bytes.len(), payload_len),
-        || match header.compression {
-            Compression::None => decode_from_uncompressed_bytes::<T>(bytes, header),
-            Compression::Zstd => deserialize_stream_with_window(bytes, Some(window_log.min(27))),
-        },
-    )
+    with_decode_limits(framed_decode_limits(bytes.len(), payload_len), || {
+        core::prepare_header_decode();
+        decode_frame(bytes, &header, Some(window_log.min(27)))
+    })
+}
+
+/// Decode a frame whose header and schema have passed the caller's admission checks.
+fn decode_frame<T>(
+    bytes: &[u8],
+    header: &core::Header,
+    window_log_max: Option<u32>,
+) -> Result<T, Error>
+where
+    T: NoritoSerialize,
+    for<'de> T: NoritoDeserialize<'de>,
+{
+    let flags = header.layout_code();
+    let _guard = core::DecodeFlagsGuard::enter(flags);
+    let expanded;
+    let payload = match header.compression {
+        Compression::None => {
+            let padding = core::payload_padding_for::<T>(flags);
+            header.exact_payload(bytes, padding, core::ArchiveLimit::Configured)?
+        }
+        Compression::Zstd => {
+            core::reserve_decode_allocation(core::len_u64_to_usize(header.length)?)?;
+            expanded = header.expand_payload(bytes, window_log_max)?;
+            &expanded
+        }
+    };
+    core::decode_canonical_value(payload)
 }
 
 #[cfg(all(test, feature = "compression"))]

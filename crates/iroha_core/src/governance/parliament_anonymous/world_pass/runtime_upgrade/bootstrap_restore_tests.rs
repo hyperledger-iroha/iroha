@@ -1,4 +1,4 @@
-//! Snapshot restore of a bootstrap ballot during casting and after its G3 scheduling receipt.
+//! Restore a bootstrap ballot during casting, after G3 scheduling and at the activation boundary.
 
 use super::super::tests::header;
 use super::*;
@@ -10,6 +10,7 @@ use crate::{
         test_driver::{Answer, anchor, lifecycle_parameters, network},
         world_tests::{arm_at, signed},
     },
+    runtime::catalog::additions,
     smartcontracts::Execute,
     state::{
         State, World, deserialize,
@@ -22,7 +23,7 @@ use iroha_data_model::{
         Digest512, NullifierV1, ParliamentBallotPurposeV1, ParliamentNetworkBootstrapV1,
         ProofProfileIdV1, RegisterParliamentCredentialV1, VoteAuthorizationV1,
     },
-    runtime::lifecycle::{ChangeSetStatusV1, RuntimeUpgradeActionV1},
+    runtime::lifecycle::{ChangeSetStatusV1, ChangeSetV1, RootScopeV1, RuntimeUpgradeActionV1},
 };
 use iroha_parliament_ballot::{
     board::BallotBoardV1,
@@ -44,32 +45,30 @@ fn roundtrip(state: &State, height: u64) -> World {
     restored
 }
 
-#[test]
-fn bootstrap_voting_and_enacted_snapshots_authenticate_both_cuts() {
+fn on_snapshot_stack(check: fn()) {
     // The fixture holds the before/after Worlds and decodes both snapshot cuts by value.
     let worker = std::thread::Builder::new()
         .name("parliament-bootstrap-restore".into())
         .stack_size(16 * 1024 * 1024)
-        .spawn(check_bootstrap_snapshots)
+        .spawn(check)
         .expect("spawn the full World snapshot fixture");
     if let Err(panic) = worker.join() {
         std::panic::resume_unwind(panic);
     }
 }
 
-fn check_bootstrap_snapshots() {
+/// Exercise the signed creator and the selected G3 owner with a fixture bootstrap certificate
+/// and compact ballot records. No validator has attested the resulting schedule yet.
+fn scheduled_addition(
+    module: &str,
+    window: u64,
+) -> (State, GovernanceAnchorV1, GovernanceAttemptId, ChangeSetV1) {
     let state = state(world(false, None));
     let mut block = state.block(header(5, 1_000_000));
     let mut tx = block.transaction();
-    let change = crate::runtime::draft_addition(
-        &*tx.world,
-        network(),
-        crate::runtime::catalog::additions::KAGEMUSHA_SPARTAN.module,
-        900_010,
-        [0x59; 32],
-    )
-    .expect("node draft after Parliament activation");
-    let target = change.id().unwrap();
+    let change = crate::runtime::draft_addition(&*tx.world, network(), module, 900_010, [0x59; 32])
+        .expect("node draft after Parliament activation");
+    assert_eq!(change.root, RootScopeV1::Universal);
     let mut parameters = lifecycle_parameters();
     for sizing in &mut parameters.body_sizes {
         if sizing.body == JURY {
@@ -79,7 +78,7 @@ fn check_bootstrap_snapshots() {
     }
     let mut driver = create_bootstrap_driver(
         &mut tx,
-        RuntimeUpgradeActionV1::Schedule(change),
+        RuntimeUpgradeActionV1::Schedule(change.clone()),
         &parameters,
     );
     tx.apply();
@@ -211,6 +210,28 @@ fn check_bootstrap_snapshots() {
     let mut tx = block.transaction();
     store_attempt(&mut tx.world, id, driver.state);
     store_board(&mut tx.world, scope, ballot.record());
+    // A real closed board authenticates its original opening independently of the
+    // proposal kind. This runtime-only purpose can never authorize an SCCP action.
+    let attempt = stored_attempt(&tx, id).unwrap();
+    let certificate = attempt.certificate().unwrap();
+    let original = ballot.record().opening.unwrap();
+    assert_eq!(
+        sccp::policy_opening(&tx, &attempt, certificate).unwrap(),
+        original
+    );
+    let mut wrong = ballot.record();
+    wrong.opening.as_mut().unwrap().position += 1;
+    store_board(&mut tx.world, scope, wrong);
+    assert!(sccp::policy_opening(&tx, &attempt, certificate).is_err());
+    store_board(&mut tx.world, scope, ballot.record());
+    // The proposal froze notice with a one-height policy. G3 must take the window
+    // from the policy committed at scheduling, even if it changed during voting.
+    if window != 1 {
+        use crate::runtime::change_set::test_support;
+        let mut policy = test_support::short_policy(1);
+        policy.support_window_blocks = std::num::NonZeroU64::new(window).unwrap();
+        test_support::commit_policy(&mut tx, &policy);
+    }
     tx.apply();
     block.commit_world_overlay_for_testing().unwrap();
 
@@ -232,6 +253,17 @@ fn check_bootstrap_snapshots() {
     )
     .unwrap();
     block.commit_world_overlay_for_testing().unwrap();
+    (state, at, id, change)
+}
+
+#[test]
+fn bootstrap_voting_and_enacted_snapshots_authenticate_both_cuts() {
+    on_snapshot_stack(check_bootstrap_snapshots);
+}
+
+fn check_bootstrap_snapshots() {
+    let (state, at, id, change) = scheduled_addition(additions::KAGEMUSHA_SPARTAN.module, 3);
+    let target = change.id().unwrap();
     let enacted = roundtrip(&state, at.height);
     assert_eq!(
         enacted
@@ -241,6 +273,17 @@ fn check_bootstrap_snapshots() {
             .unwrap()
             .status,
         GovernanceAttemptStatusV1::Enacted
+    );
+    assert_eq!(
+        enacted
+            .view()
+            .runtime_change_sets
+            .get(&target)
+            .unwrap()
+            .support_window_blocks
+            .get(),
+        1,
+        "the Spartan cutover retains its single eligible height"
     );
     assert_eq!(
         enacted
@@ -289,4 +332,299 @@ fn check_bootstrap_snapshots() {
             .contains("activated network-bootstrap certificate"),
         "{err}"
     );
+}
+
+/// Check the actual selected handlers and tables independently of the change-set status.
+fn assert_selection(world: &impl WorldReadOnly, expected: Option<&str>) {
+    use crate::{
+        runtime::{
+            catalog::{ivm_c10, parliament_runtime_enactment},
+            migration, multisig_registration, release_catalog,
+        },
+        smartcontracts::ivm::profile::{ResolvedIvmProfile, activates, is_selected},
+    };
+
+    let catalog = release_catalog().unwrap();
+    let selection = world.runtime_selection();
+    parliament_runtime_enactment::require_production_support(selection).unwrap();
+    for (addition, selected) in [
+        (additions::IVM_C10, ivm_c10::selected(selection)),
+        (
+            additions::RUNTIME_LIFECYCLE,
+            migration::lifecycle_installed(selection),
+        ),
+        (
+            additions::MULTISIG_REGISTRATION,
+            multisig_registration::selected(selection),
+        ),
+    ] {
+        assert_eq!(
+            selected,
+            expected == Some(addition.module),
+            "{}",
+            addition.module
+        );
+        for wire in addition.instructions.iter().chain(addition.rebinds) {
+            let owner = selection
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == *wire)
+                .and_then(|binding| catalog.native_module(&binding.implementation));
+            assert_eq!(owner == Some(addition.module), selected, "{wire}");
+        }
+        for storage in addition.storage {
+            let field = storage.field();
+            assert_eq!(
+                selection
+                    .installed_storage
+                    .contains(&catalog.world_storage[field]),
+                selected,
+                "{field}"
+            );
+        }
+    }
+    // C10 opens a service on the existing ABI V1 host. Both the three-statement
+    // lapse and four-statement activation must preserve its published definition.
+    // The service, instruction bindings and storage are checked independently above.
+    let host = ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1);
+    assert_eq!(host, ResolvedIvmProfile::interface_default());
+    assert!(selection.active.contains(&host.definition_id()));
+    assert!(activates(world, &host.definition_id(), host));
+    assert!(is_selected(world, host));
+}
+
+fn check_governed_activation(module: &str) {
+    use crate::runtime::{attestation, change_set};
+    use iroha_data_model::isi::runtime_upgrade::AttestRuntimeSupportV1;
+
+    let (original, at, attempt, change) = scheduled_addition(module, 1);
+    let target = change.id().unwrap();
+    let height = change.effective_height;
+    let support_height = height.checked_sub(1).expect("height before activation");
+    assert!(support_height > at.height);
+    // Two independent restores of the very same G3 approval. A consensus quorum cannot
+    // substitute for the missing fourth release statement.
+    for count in [3, 4] {
+        let branch = state(roundtrip(&original, at.height));
+        // The signed genesis fixture's ready slots cover both the support block
+        // and the following activation boundary. Neither reads commit topology.
+        let validators =
+            change_set::test_support::install_support_committee(&branch, support_height);
+        let (statements, activation_ms) = {
+            let world = branch.world.view();
+            let committee = attestation::support_committee(&world, support_height).unwrap();
+            assert_eq!(committee.len(), 4);
+            assert_eq!(
+                attestation::support_committee(&world, height).unwrap(),
+                committee
+            );
+            let record = world.runtime_change_sets.get(&target).unwrap();
+            assert_eq!(record.change_set, change);
+            assert_eq!(record.status, ChangeSetStatusV1::Scheduled);
+            assert_eq!(record.approved_height, at.height);
+            assert_eq!(record.support_window_end(), Some(height + 1));
+            assert!(record.attestations.is_empty());
+            assert_eq!(
+                world.runtime_selection.get().id().unwrap(),
+                change.predecessor
+            );
+            assert_selection(&world, None);
+            let activation_ms = (record.proposed_ms + record.notice.ms)
+                .max(record.approved_ms + record.notice.approval_cushion_ms)
+                .max(at.timestamp_ms + 2);
+            assert!(record.notice_elapsed(activation_ms));
+            let statements: Vec<_> = validators[..count]
+                .iter()
+                .map(|key| {
+                    attestation::sign_support(
+                        &world, &committee, at.height, target, key, [0x51; 32],
+                    )
+                    .expect("the release resolves the approved successor from restored World")
+                })
+                .collect();
+            (statements, activation_ms)
+        };
+        let mut block = branch.block(header(support_height, at.timestamp_ms + 1));
+        let mut tx = block.transaction();
+        for attestation in statements {
+            AttestRuntimeSupportV1 { attestation }
+                .execute(&iroha_test_samples::ALICE_ID, &mut tx)
+                .unwrap();
+        }
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+        let boundary = branch.try_block(header(height, activation_ms)).unwrap();
+        assert!(SelectedResultOwner::of(&boundary).unwrap().is_some());
+        boundary.commit_world_overlay_for_testing().unwrap();
+        let restored = roundtrip(&branch, height);
+        let world = restored.view();
+        let receipt = world
+            .parliament_anonymous_runtime_enactments
+            .get(&attempt)
+            .unwrap();
+        assert_eq!(receipt.status, GovernanceAttemptStatusV1::Enacted);
+        assert_eq!(receipt.anchor, at);
+        let record = world.runtime_change_sets.get(&target).unwrap();
+        assert_eq!(record.attestations.len(), count);
+        let (status, expected) = if count == 4 {
+            (ChangeSetStatusV1::Activated(height), change.successor)
+        } else {
+            (ChangeSetStatusV1::Lapsed(height), change.predecessor)
+        };
+        assert_eq!(record.status, status);
+        assert_eq!(world.runtime_selection.get().id().unwrap(), expected);
+        assert_selection(&world, (count == 4).then_some(module));
+        eprintln!(
+            "N14_G3 root=universal fixture=bootstrap module={module} change={target} statements={count}/4 status={status:?} predecessor={} selection={expected}",
+            change.predecessor
+        );
+    }
+}
+
+#[test]
+fn universal_g3_multisig_schedule_needs_all_four_validators_after_restore() {
+    on_snapshot_stack(|| check_governed_activation(additions::MULTISIG_REGISTRATION.module));
+}
+
+#[test]
+fn universal_g3_c10_schedule_needs_all_four_validators_after_restore() {
+    on_snapshot_stack(|| check_governed_activation(additions::IVM_C10.module));
+}
+
+#[test]
+fn universal_g3_c10_restores_waiting_support_then_activates_or_lapses_at_deadline() {
+    on_snapshot_stack(|| {
+        use crate::runtime::{attestation, change_set::test_support};
+        use iroha_data_model::{
+            isi::runtime_upgrade::AttestRuntimeSupportV1, runtime::lifecycle::missing_supporters,
+        };
+
+        let module = additions::IVM_C10.module;
+        let (scheduled, at, attempt, change) = scheduled_addition(module, 3);
+        let target = change.id().unwrap();
+        let first = change.effective_height;
+        let last = first + 2;
+        let validators = test_support::install_support_committee(&scheduled, first);
+        let (committee, start_ms, statements) = {
+            let world = scheduled.world.view();
+            let row = world.runtime_change_sets.get(&target).unwrap();
+            assert_eq!(row.support_window_end(), Some(last + 1));
+            assert!(row.notice.ms > 0, "the original proposal notice is frozen");
+            let start_ms = (row.proposed_ms + row.notice.ms)
+                .max(row.approved_ms + row.notice.approval_cushion_ms)
+                .max(at.timestamp_ms + 1);
+            let committee = attestation::support_committee(&world, first).unwrap();
+            let statements: Vec<_> = validators[..3]
+                .iter()
+                .map(|key| {
+                    attestation::sign_support(
+                        &world, &committee, at.height, target, key, [0x51; 32],
+                    )
+                    .unwrap()
+                })
+                .collect();
+            (committee, start_ms, statements)
+        };
+        let mut carrier = scheduled.try_block(header(first, start_ms)).unwrap();
+        let mut tx = carrier.transaction();
+        for attestation in &statements {
+            AttestRuntimeSupportV1 {
+                attestation: attestation.clone(),
+            }
+            .execute(&iroha_test_samples::ALICE_ID, &mut tx)
+            .unwrap();
+        }
+        // A new one-height policy cannot narrow the scheduled change's window.
+        test_support::commit_policy(&mut tx, &test_support::short_policy(1));
+        tx.apply();
+        carrier.commit_world_overlay_for_testing().unwrap();
+
+        for finish in [false, true] {
+            // Recover the original schedule and statements without reinstalling the committee.
+            let branch = state(roundtrip(&scheduled, first));
+            let fourth = {
+                let world = branch.world.view();
+                let row = world.runtime_change_sets.get(&target).unwrap();
+                assert_eq!(row.status, ChangeSetStatusV1::Scheduled);
+                assert_eq!(row.support_window_end(), Some(last + 1));
+                assert_eq!(row.attestations, statements);
+                assert_eq!(
+                    attestation::support_committee(&world, first + 1).unwrap(),
+                    committee
+                );
+                assert_eq!(
+                    attestation::support_committee(&world, last).unwrap(),
+                    committee
+                );
+                assert_eq!(
+                    missing_supporters(&committee, &row.attestations, target, last),
+                    [validators[3].public_key().clone()]
+                );
+                assert_selection(&world, None);
+                finish.then(|| {
+                    attestation::sign_support(
+                        &world,
+                        &committee,
+                        first,
+                        target,
+                        &validators[3],
+                        [0x51; 32],
+                    )
+                    .unwrap()
+                })
+            };
+            let mut carrier = branch.try_block(header(first + 1, start_ms + 1)).unwrap();
+            if let Some(attestation) = fourth {
+                let mut tx = carrier.transaction();
+                AttestRuntimeSupportV1 { attestation }
+                    .execute(&iroha_test_samples::ALICE_ID, &mut tx)
+                    .unwrap();
+                tx.apply();
+            }
+            // Transactions cannot activate their own block.
+            assert_eq!(
+                carrier.world.runtime_selection.get().id().unwrap(),
+                change.predecessor
+            );
+            assert_eq!(
+                carrier
+                    .world
+                    .runtime_change_sets
+                    .get(&target)
+                    .unwrap()
+                    .status,
+                ChangeSetStatusV1::Scheduled
+            );
+            carrier.commit_world_overlay_for_testing().unwrap();
+            let boundary = branch.try_block(header(last, start_ms + 2)).unwrap();
+            boundary.commit_world_overlay_for_testing().unwrap();
+            let restored = roundtrip(&branch, last);
+            let world = restored.view();
+            let row = world.runtime_change_sets.get(&target).unwrap();
+            let (status, expected) = if finish {
+                (ChangeSetStatusV1::Activated(last), change.successor)
+            } else {
+                (ChangeSetStatusV1::Lapsed(last), change.predecessor)
+            };
+            assert_eq!(row.status, status);
+            assert_eq!(world.runtime_selection.get().id().unwrap(), expected);
+            assert_selection(&world, finish.then_some(module));
+            let receipt = world
+                .parliament_anonymous_runtime_enactments
+                .get(&attempt)
+                .unwrap();
+            assert_eq!(receipt.anchor, at);
+            assert_eq!(receipt.status, GovernanceAttemptStatusV1::Enacted);
+            eprintln!(
+                "N14_G3 root=universal fixture=waiting module={module} change={target} statements={}/4 status={status:?} predecessor={} selection={expected}",
+                row.attestations.len(),
+                change.predecessor
+            );
+        }
+    });
+}
+
+#[test]
+fn universal_g3_lifecycle_schedule_needs_all_four_validators_after_restore() {
+    on_snapshot_stack(|| check_governed_activation(additions::RUNTIME_LIFECYCLE.module));
 }

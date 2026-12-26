@@ -24,7 +24,7 @@
 //!   Hash journals and structural frame decoding alone grant no execution authority.
 //! - [`CertifiedChain::certified`]: the committed read **plus the local `CommitQC`**. The
 //!   certificate must certify exactly this header and result (kind, height, block hash, result,
-//!   instance) and verify under the exact BLS quorum of the committee of its height.
+//!   instance) and verify under the exact native quorum of the committee of its height.
 //!   Native finality also requires
 //!   the authenticated result, schedule and signed availability; signatures alone are insufficient.
 //! - [`CertifiedChain::certified_from_execution`]: the same full certificate checks
@@ -76,8 +76,11 @@ use iroha_data_model::{
             TrustedBlockProofAnchor, TrustedBlockProofAnchorError, TrustedExecutionOutputAnchor,
         },
     },
-    sumeragi::epoch::ValidatorEpochContextV1,
-    sumeragi_finality::{CertifiedResultError, CertifiedResultV1, EpochValidationScope},
+    sumeragi::epoch::{BeaconEpochBindingV1, ValidatorEpochContextV1},
+    sumeragi_finality::{
+        CertifiedResultError, CertifiedResultV1, EpochValidationScope, MeasuredBlockWire,
+        QueryBlockWire, QueryWireScope, pq_beacon,
+    },
     transaction::TransactionEntrypoint,
 };
 use iroha_sumeragi::{
@@ -110,7 +113,10 @@ pub(in crate::sumeragi) mod artifacts;
 mod native_acquisition;
 pub(crate) use archive_prefix::{ArchiveCapturePrefix, ArchivePrefixPoint};
 mod successor_context;
+mod taira_resume;
 pub(crate) use successor_context::SuccessorContextPreparation;
+use taira_resume::taira_context;
+pub(crate) use taira_resume::{authenticated_instance, authenticated_root};
 mod prefix_checkpoints;
 mod retained_query_authority;
 pub(crate) use retained_query_authority::QueryCacheOwner;
@@ -120,8 +126,9 @@ pub(crate) use retained_query_authority::{
     query_authority_shell_layout, with_refused_query_authority_shell,
 };
 mod query_reader;
+mod schedule_custody;
 pub(crate) use query_reader::{
-    QueryCertifiedChain, native_finality_authority_bytes, native_finality_source_control_bytes,
+    QueryCertifiedChain, native_finality_metadata_bytes, native_finality_source_control_bytes,
 };
 mod current_cut;
 mod portable_resume;
@@ -134,7 +141,8 @@ mod identity;
 pub(crate) use identity::committed_identity;
 pub(crate) use prefix_checkpoints::{FinalityPrefixCheckpoints, PrefixCheckpoint};
 use query_projection::{
-    CertificateSource, CheckedFrameRef, ParentProjection, PrefixRef, ProjectedCertificateSource,
+    CertificateSource, CheckedFrameRef, ParentBeacon, ParentCertificateSource, ParentProjection,
+    PrefixRef, ProjectedCertificateSource,
 };
 mod terminal_selection;
 pub(crate) use artifacts::PrefixArtifacts;
@@ -270,6 +278,12 @@ impl core::ops::Deref for PrefixHeader {
     }
 }
 
+impl core::borrow::Borrow<BlockHeader> for PrefixHeader {
+    fn borrow(&self) -> &BlockHeader {
+        self
+    }
+}
+
 /// The consensus-visible receipt of a committed height: identical on every honest node, derived
 /// from the stored block, its core header and its result preimage (never from the `CommitQC`).
 #[derive(Clone, Debug)]
@@ -308,6 +322,17 @@ impl CommittedBlock {
     #[must_use]
     pub fn header(&self) -> Option<&BlockHeader> {
         self.header.as_deref()
+    }
+
+    /// Split a verified ancestor for the evidence walk. The demotion window keeps its
+    /// original header owner, and only the grandparent contributes a schedule.
+    pub(super) fn into_demotion_parts(
+        self,
+    ) -> (
+        Option<impl core::borrow::Borrow<BlockHeader>>,
+        CertifiedResultV1,
+    ) {
+        (self.header, self.certified_result)
     }
 
     /// The core block hash: the hash of the core header, or the iroha hash bytes for genesis.
@@ -529,17 +554,54 @@ fn read_prepared_frame(
     validation: &mut EpochValidationScope,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
 ) -> Result<CommittedBlock, ExecutionAttemptError<ChainReadError>> {
-    read_frame_capturing_payload(block, height, root_scope, validation, prepared, None)
+    read_frame_capturing_payload(block.into(), height, root_scope, validation, prepared, None)
         .map(|(original, _)| original)
 }
 
+// Each measurement stays coupled to its own immutable block. Both readers
+// share the complete C1-C5 predicates, including the executed-wire comparison.
+#[derive(Clone, Copy)]
+enum FrameRef<'a> {
+    Receipt(&'a MeasuredBlockWire),
+    Query(&'a QueryBlockWire),
+}
+
+impl<'a> FrameRef<'a> {
+    fn block(self) -> &'a SignedBlock {
+        match self {
+            Self::Receipt(frame) => frame.block(),
+            Self::Query(frame) => frame.block(),
+        }
+    }
+
+    fn proposal_identity(self) -> Option<(usize, Hash)> {
+        match self {
+            Self::Receipt(frame) => frame.proposal_identity(),
+            Self::Query(frame) => frame.proposal_identity(),
+        }
+    }
+
+    fn executed_identity(self) -> Result<(u64, Hash), norito::Error> {
+        match self {
+            Self::Receipt(frame) => frame.executed_identity(),
+            Self::Query(frame) => frame.executed_identity(),
+        }
+    }
+}
+
+struct PayloadCapture<'a> {
+    budget: &'a iroha_allocation::AllocationBudget,
+    maximum: usize,
+    original: Option<&'a [u8]>,
+}
+
 fn read_frame_capturing_payload(
-    block: iroha_data_model::block::SharedSignedBlock,
+    frame: QueryBlockWire,
     height: u64,
     root_scope: SumeragiRootScope,
     validation: &mut EpochValidationScope,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
-    capture: Option<(&iroha_allocation::AllocationBudget, usize)>,
+    capture: Option<PayloadCapture<'_>>,
 ) -> Result<
     (
         CommittedBlock,
@@ -548,8 +610,9 @@ fn read_frame_capturing_payload(
     ExecutionAttemptError<ChainReadError>,
 > {
     let (header, core_hash, payload) =
-        checked_frame_header_with_payload(&block, height, prepared, capture)?;
-    let certificate = block
+        checked_frame_header_with_payload(FrameRef::Query(&frame), height, prepared, capture)?;
+    let certificate = frame
+        .block()
         .commit_certificate()
         .ok_or(ChainReadError::MissingCertificate { height })?;
     let result = result_of_preimage(certificate.result_preimage())
@@ -560,11 +623,17 @@ fn read_frame_capturing_payload(
         validation,
     )
     .map_err(|error| frame_result_error(height, error))?;
-    validate_frame_result(&block, height, header.as_deref(), &commitment, validation)?;
+    validate_frame_result(
+        FrameRef::Query(&frame),
+        height,
+        header.as_deref(),
+        &commitment,
+        validation,
+    )?;
     Ok((
         CommittedBlock {
             height,
-            block,
+            block: frame.into_block(),
             header,
             core_hash,
             result,
@@ -577,19 +646,19 @@ fn read_frame_capturing_payload(
 
 // These three stages retain the original predicate order for both value and placed owners.
 fn checked_frame_header(
-    block: &SignedBlock,
+    frame: &MeasuredBlockWire,
     height: u64,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
 ) -> Result<(Option<PrefixHeader>, Hash32), ExecutionAttemptError<ChainReadError>> {
-    checked_frame_header_with_payload(block, height, prepared, None)
+    checked_frame_header_with_payload(FrameRef::Receipt(frame), height, prepared, None)
         .map(|(header, hash, _)| (header, hash))
 }
 
 fn checked_frame_header_with_payload(
-    block: &SignedBlock,
+    frame: FrameRef<'_>,
     height: u64,
     prepared: Option<artifacts::metadata::FundedMetadata<BlockHeader>>,
-    capture: Option<(&iroha_allocation::AllocationBudget, usize)>,
+    capture: Option<PayloadCapture<'_>>,
 ) -> Result<
     (
         Option<PrefixHeader>,
@@ -600,6 +669,7 @@ fn checked_frame_header_with_payload(
 > {
     #[cfg(test)]
     relation_counts::frame(height);
+    let block = frame.block();
     let malformed = |reason: String| ChainReadError::Malformed { height, reason };
     // Hashing only: the chain hash `H` needs no admitted key.
     let hasher = BlsCrypto::new();
@@ -621,29 +691,49 @@ fn checked_frame_header_with_payload(
         } else {
             decode_original_header(certificate, height)?
         };
-        let payload_len = block
-            .resultless_proposal_wire_len()
-            .map_err(|error| malformed(error.to_string()))?;
-        let payload = match capture {
-            Some((budget, maximum)) => Some(query_reader::capture_payload(
-                block,
-                payload_len,
-                maximum,
-                budget,
-                height,
-            )?),
-            None => None,
-        };
-        let payload_hash = Hash::new_from_writer(|writer| {
-            writer.write_all(TAG_PAY)?;
-            match payload.as_ref() {
-                Some(original) => writer.write_all(original.as_slice()),
+        // A reader that must deliver the actual payload still funds and captures it.
+        // The hash-only path can consume the exact checked image of this allocation.
+        let measured = frame.proposal_identity();
+        #[cfg(test)]
+        if matches!(frame, FrameRef::Query(_)) && measured.is_some() {
+            relation_counts::projected_query(height);
+        }
+        let (payload_len, payload_hash, payload) = if let (None, Some((len, hash))) =
+            (&capture, measured)
+        {
+            (len, hash, None)
+        } else {
+            let payload_len = match measured {
+                Some((length, _)) => length,
                 None => block
-                    .write_resultless_proposal_wire(writer)
-                    .map_err(std::io::Error::other),
-            }
-        })
-        .map_err(|error| malformed(error.to_string()))?;
+                    .resultless_proposal_wire_len()
+                    .map_err(|error| malformed(error.to_string()))?,
+            };
+            let payload = match capture {
+                Some(capture) => Some(query_reader::capture_payload_with(
+                    payload_len,
+                    capture.maximum,
+                    capture.budget,
+                    height,
+                    |writer| match frame {
+                        FrameRef::Query(frame) => frame.write_proposal(capture.original, writer),
+                        FrameRef::Receipt(_) => block.write_resultless_proposal_wire(writer),
+                    },
+                )?),
+                None => None,
+            };
+            let payload_hash = Hash::new_from_writer(|writer| {
+                writer.write_all(TAG_PAY)?;
+                match payload.as_ref() {
+                    Some(original) => writer.write_all(original.as_slice()),
+                    None => block
+                        .write_resultless_proposal_wire(writer)
+                        .map_err(std::io::Error::other),
+                }
+            })
+            .map_err(|error| malformed(error.to_string()))?;
+            (payload_len, payload_hash, payload)
+        };
         if certificate.availability().is_empty()
             || header.height != height
             || header.payload_len == 0
@@ -708,13 +798,14 @@ fn frame_result_error(
 }
 
 fn validate_frame_result(
-    block: &SignedBlock,
+    frame: FrameRef<'_>,
     height: u64,
     header: Option<&BlockHeader>,
     certified_result: &CertifiedResultV1,
     validation: &mut EpochValidationScope,
 ) -> Result<(), ExecutionAttemptError<ChainReadError>> {
     let malformed = |reason: String| ChainReadError::Malformed { height, reason };
+    let block = frame.block();
     let timestamp_ms = u64::try_from(block.header().creation_time().as_millis())
         .map_err(|_| malformed("block time exceeds u64 milliseconds".into()))?;
     certified_result
@@ -722,11 +813,18 @@ fn validate_frame_result(
         .map_err(|error| frame_result_error(height, error))?;
     let commitment = certified_result.commitment();
     if let Some(header) = header {
-        super::epoch_beacon::control::verify_result(
-            &header.control_witness,
-            commitment.beacon.as_ref(),
-        )
-        .map_err(|error| malformed(error.to_string()))?;
+        if commitment.schedule.current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+            // The original header commits the phase and draw. Public openings are
+            // checked separately by the PQ execution verifier.
+            pq_beacon::validate_control(commitment, header)
+                .map_err(|error| malformed(error.to_string()))?;
+        } else {
+            super::epoch_beacon::control::verify_result(
+                &header.control_witness,
+                commitment.beacon.as_ref(),
+            )
+            .map_err(|error| malformed(error.to_string()))?;
+        }
         if commitment.beacon.as_ref().is_some_and(|pulse| {
             pulse.context.instance != header.instance.0
                 || pulse.context.epoch != header.epoch.epoch
@@ -743,8 +841,8 @@ fn validate_frame_result(
             return Err(ChainReadError::HeaderMismatch { height }.into());
         }
     }
-    let (wire_len, wire_hash) = block
-        .executed_block_wire_identity()
+    let (wire_len, wire_hash) = frame
+        .executed_identity()
         .map_err(|error| malformed(error.to_string()))?;
     if commitment.height != height
         || block.header().height().get() != height
@@ -958,7 +1056,7 @@ fn initialize_frame_result_admitted(
 fn initialize_frame_admitted(
     original: &mut iroha_allocation::ChargedBuffer<CommittedBlock>,
     result_slot: &mut Option<iroha_allocation::ChargedBuffer<CertifiedResultV1>>,
-    block: iroha_data_model::block::SharedSignedBlock,
+    frame: MeasuredBlockWire,
     coordinates: (u64, iroha_data_model::block::consensus::SumeragiRootScope),
     validation: &mut EpochValidationScope,
     budget: &iroha_allocation::AllocationBudget,
@@ -968,8 +1066,9 @@ fn initialize_frame_admitted(
     if !original.as_slice().is_empty() {
         return Ok(());
     }
-    let (header, core_hash) = checked_frame_header(&block, height, prepared)?;
-    let certificate = block
+    let (header, core_hash) = checked_frame_header(&frame, height, prepared)?;
+    let certificate = frame
+        .block()
         .commit_certificate()
         .ok_or(ChainReadError::MissingCertificate { height })?;
     let result = result_of_preimage(certificate.result_preimage())
@@ -986,12 +1085,13 @@ fn initialize_frame_admitted(
         validation,
     )?;
     validate_frame_result(
-        &block,
+        FrameRef::Receipt(&frame),
         height,
         header.as_deref(),
         &commitment.as_slice()[0],
         validation,
     )?;
+    let block = frame.into_block();
     let pointer = original.spare_capacity_mut()[0].as_mut_ptr();
     let commitment = result_slot.take().expect("complete original result slot");
     // SAFETY: one aligned CommittedBlock slot was prepaid. Every fallible predicate
@@ -1028,7 +1128,7 @@ struct AdmittedFrameRead {
 impl AdmittedFrameRead {
     fn initialize(
         &mut self,
-        block: iroha_data_model::block::SharedSignedBlock,
+        block: impl Into<MeasuredBlockWire>,
         height: u64,
         root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
         validation: &mut EpochValidationScope,
@@ -1039,7 +1139,7 @@ impl AdmittedFrameRead {
 
     fn initialize_prepared(
         &mut self,
-        block: iroha_data_model::block::SharedSignedBlock,
+        block: impl Into<MeasuredBlockWire>,
         height: u64,
         root_scope: SumeragiRootScope,
         validation: &mut EpochValidationScope,
@@ -1058,11 +1158,13 @@ impl AdmittedFrameRead {
         }
         #[cfg(all(test, sumeragi_core_mutation = "HC952"))]
         let _ = &self.budget;
+        let frame = block.into();
+        let block = frame.block();
         // A retained slot binds one exact carrier and scope. A different carrier, even one
         // re-read from Kura with identical bytes, is a local custody fault like a foreign
         // pool: its verdict must never depend on pointer identity.
         let foreign_retained = self.source.as_ref().is_some_and(|original| {
-            !iroha_data_model::block::SharedSignedBlock::ptr_eq(original, &block)
+            !iroha_data_model::block::SharedSignedBlock::ptr_eq(original, block)
         }) || self.scope.is_some_and(|original| original != root_scope);
         #[cfg(all(test, sumeragi_core_mutation = "HC962"))]
         if foreign_retained {
@@ -1089,7 +1191,7 @@ impl AdmittedFrameRead {
                 .as_mut()
                 .expect("original frame slot retained"),
             &mut self.result,
-            block,
+            frame,
             (height, root_scope),
             validation,
             budget,
@@ -1151,7 +1253,7 @@ fn prepaid_verification_slot<T>(
 }
 
 fn read_frame_admitted(
-    block: iroha_data_model::block::SharedSignedBlock,
+    block: impl Into<MeasuredBlockWire>,
     height: u64,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
     validation: &mut EpochValidationScope,
@@ -1165,18 +1267,26 @@ fn read_frame_admitted(
 
 /// One complete receipt in exact backing admitted by the original history pool.
 /// Nested result graphs and cryptographic scratch retain their separate funding rules.
-pub(crate) struct AdmittedCommittedBlock(iroha_allocation::ChargedBuffer<CommittedBlock>);
+// An admitted receipt may still need to emit its proposal before this
+// walk returns. Keep the same immutable reader beside its charged slot.
+// Demoting the receipt to an owned value releases that optional image.
+pub(crate) struct AdmittedCommittedBlock(
+    iroha_allocation::ChargedBuffer<CommittedBlock>,
+    MeasuredBlockWire,
+);
 
 impl AdmittedCommittedBlock {
     /// Use the existing complete frame decoder and original slot-transfer kernel.
     pub(crate) fn read(
-        block: iroha_data_model::block::SharedSignedBlock,
+        block: impl Into<MeasuredBlockWire>,
         height: u64,
         root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
         validation: &mut EpochValidationScope,
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
-        read_frame_admitted(block, height, root_scope, validation, budget).map(Self)
+        let frame = block.into();
+        read_frame_admitted(frame.clone(), height, root_scope, validation, budget)
+            .map(|receipt| Self(receipt, frame))
     }
 
     /// Move the original receipt only after its full decode has returned.
@@ -1486,7 +1596,7 @@ impl core::fmt::Debug for CertifiedPrefixCursor {
 /// publisher source authorization, finalized archive capture) pay a cost that grows with the
 /// chain. Such a reader instead resumes from the highest retained prefix strictly below its target
 /// whose tip is still its own view's block at that height; every later height is verified under
-/// the exact BLS quorum of its committee as before. Entries are process-local and in-memory only,
+/// the exact native quorum of its committee as before. Entries are process-local and in-memory only,
 /// never serialized or accepted from a peer, and never carry an epoch validation scope.
 static SHARED_PREFIXES: std::sync::Mutex<Vec<CertifiedPrefixCursor>> =
     std::sync::Mutex::new(Vec::new());
@@ -1765,6 +1875,9 @@ impl PrefixVerifierContext {
             .schedule
             .advanced_with_validation(frame.schedule, prefix.validation)
             .map_err(|error| malformed(error.to_string()))?;
+        if query {
+            schedule_custody::check_prefix(&schedule)?;
+        }
         // A local byte fence is folded only after complete native authentication; it never
         // supplies finality, and failure of this pure projection merely disables reuse.
         let proof_source = prefix.proof_source.and_then(|previous| {
@@ -1912,6 +2025,7 @@ impl PrefixVerifierContext {
         Ok(certificate.into_certified(committed))
     }
 
+    #[cfg(test)]
     fn prepare_certificate_with_scratch_admission(
         &self,
         committed: &CommittedBlock,
@@ -1920,32 +2034,13 @@ impl PrefixVerifierContext {
         artifacts: Option<PrefixArtifacts>,
         admit_scratch: &mut dyn FnMut(usize) -> Result<(), ExecutionDeferred>,
     ) -> Result<CertificateVerdict, VerificationReadError> {
-        self.prepare_certificate_with_original_pool(
-            committed,
-            authority,
-            config,
-            artifacts,
-            admit_scratch,
-            None,
-        )
-    }
-
-    fn prepare_certificate_with_original_pool(
-        &self,
-        committed: &CommittedBlock,
-        authority: AuthorityRef<'_>,
-        config: Option<&iroha_sumeragi::types::HeightConfig>,
-        artifacts: Option<PrefixArtifacts>,
-        admit_scratch: &mut dyn FnMut(usize) -> Result<(), ExecutionDeferred>,
-        budget: Option<&iroha_allocation::AllocationBudget>,
-    ) -> Result<CertificateVerdict, VerificationReadError> {
         self.prepare_certificate_source_with_admission(
             CertificateSource::Original(committed),
             authority,
             config,
             artifacts,
             admit_scratch,
-            budget,
+            None,
         )
     }
 
@@ -2050,9 +2145,33 @@ fn verify_boundary_context(
                 "boundary selection anchor differs from certified parent".into(),
             ));
         }
-        let pulse = parent.beacon.as_ref().ok_or_else(|| {
-            malformed("boundary predecessor omits its certified selection pulse".into())
-        })?;
+        if authority.material.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+            let ParentBeacon::Pq([leader, election]) = &parent.beacon else {
+                return Err(malformed(
+                    "boundary predecessor omits the certified PQ draw".into(),
+                ));
+            };
+            if boundary.next.leader_seed != *leader {
+                return Err(malformed(
+                    "boundary leader seed differs from certified PQ draw".into(),
+                ));
+            }
+            if boundary
+                .preparation
+                .as_ref()
+                .is_some_and(|preparation| preparation.election_seed != *election)
+            {
+                return Err(malformed(
+                    "frozen election seed differs from certified PQ draw".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let ParentBeacon::Threshold(pulse) = &parent.beacon else {
+            return Err(malformed(
+                "boundary predecessor omits its certified selection pulse".into(),
+            ));
+        };
         let expected_seed = crate::beacon::global_threshold_beacon_npos_successor_seed_v1(
             pulse,
             height,
@@ -2175,8 +2294,10 @@ fn verify_availability_source(
         )
         .map_err(availability_error);
     }
-    let CertificateSource::Original(committed) = source else {
-        unreachable!()
+    let (committed, parent) = match source {
+        CertificateSource::Original(committed) => (committed, None),
+        CertificateSource::Parent(parent) => (parent.original, Some(parent.measured)),
+        CertificateSource::Projected(_) => unreachable!(),
     };
     let payload_len = header.payload_len as usize;
     admit_scratch(payload_len).map_err(VerificationReadError::Deferred)?;
@@ -2188,10 +2309,16 @@ fn verify_availability_source(
             iroha_allocation::AllocatorRefusal::from_vec_reserve(original, layout).into(),
         )
     })?;
-    committed
-        .block
-        .write_resultless_proposal_wire(&mut payload)
-        .map_err(|error| malformed(error.to_string()))?;
+    // Only the writer changes. Admission and allocation still precede
+    // projection, and the full signed row check below consumes these bytes.
+    if !parent.is_some_and(|frame| {
+        payload.resize(payload_len, 0);
+        frame.try_write_parent_proposal_into(&committed.block, &mut payload)
+    }) {
+        payload.clear();
+        super::payload::write_reserved_proposal(&committed.block, payload_len, &mut payload)
+            .map_err(|error| malformed(error.to_string()))?;
+    }
     iroha_data_model::sumeragi_finality::verify_payload_availability_with_admission(
         header.instance,
         config,
@@ -2568,6 +2695,37 @@ pub struct CertifiedPrefix {
     prefix: VerifiedPrefix,
 }
 impl CertifiedPrefix {
+    /// Start a private phase replay from an already verified, funded parent.
+    /// A failed multi-block replay must leave the original schedule and tip intact.
+    /// No caller-provided receipt, roster or replacement pool can seed this copy.
+    pub(super) fn fork_for_phase(
+        &self,
+    ) -> Result<iroha_allocation::ChargedBuffer<Self>, ExecutionAttemptError<ChainReadError>> {
+        let (Some(budget), PrefixAuthority::Funded(authority), None) = (
+            self.original_budget.as_ref(),
+            &self.prefix.authority,
+            self.prefix.proof_source,
+        ) else {
+            return Err(ExecutionAttemptError::Deferred(
+                retained_query_authority::invariant(),
+            ));
+        };
+        let mut slot = admit_verification_slot::<Self>(budget)?;
+        slot.push_reserved(Self {
+            original_budget: Some(budget.clone()),
+            instance: self.instance,
+            root_scope: self.root_scope,
+            prefix: VerifiedPrefix {
+                tip: self.prefix.tip.clone(),
+                schedule: self.prefix.schedule.clone(),
+                authority: PrefixAuthority::Funded(authority.clone()),
+                validation: EpochValidationScope::new(),
+                proof_source: None,
+            },
+        });
+        Ok(slot)
+    }
+
     /// Construct directly in one exact original-pool slot without a complete prefix on the stack.
     /// All authentication is shared with `new`; admission itself confers no source authority.
     /// The immutable authority owns its exact epoch material, native configuration,
@@ -2709,7 +2867,7 @@ impl CertifiedPrefix {
         self.instance
     }
 
-    /// Verify the exact next canonical carrier with BLS quorum and signed availability checks.
+    /// Verify the exact next canonical carrier with native quorum and signed availability checks.
     ///
     /// # Errors
     /// Rejects changed/skipped parents, result/context substitutions, malformed certificates,
@@ -2941,17 +3099,27 @@ fn authenticate_genesis_with(
     Ok((epoch, instance, root_scope))
 }
 
-// Borrow representations only: both feed the same pinned native decoder and
+// Borrow representations only: all feed the same pinned native decoder and
 // signed-genesis prefix verifier. Neither a journal nor a hash grants authority.
 enum PinnedHashes<'v> {
     Slice(&'v [HashOf<IrohaHeader>]),
     Captured(&'v dyn crate::state::BlockHashRead),
+    // The successor certifies the restored publication but is not part of it.
+    Snapshot {
+        prefix: &'v dyn crate::state::BlockHashRead,
+        successor: HashOf<IrohaHeader>,
+    },
 }
 impl PinnedHashes<'_> {
     fn get(&self, index: usize) -> Option<&HashOf<IrohaHeader>> {
         match self {
             Self::Slice(hashes) => hashes.get(index),
             Self::Captured(hashes) => hashes.get(index),
+            Self::Snapshot { prefix, successor } => match index.cmp(&prefix.len()) {
+                core::cmp::Ordering::Less => prefix.get(index),
+                core::cmp::Ordering::Equal => Some(successor),
+                core::cmp::Ordering::Greater => None,
+            },
         }
     }
 }
@@ -3179,7 +3347,7 @@ impl<V: StateReadOnly + ?Sized> core::fmt::Debug for CertifiedChain<'_, V> {
 }
 
 impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
-    /// A reader over `view` with exact BLS quorum and native source checks.
+    /// A reader over `view` with exact committee quorum and native source checks.
     ///
     /// # Errors
     /// The view has no genesis, or Kura's genesis is not the view's network genesis.
@@ -3778,6 +3946,29 @@ impl<'v> CertifiedChain<'v, StateView<'v>> {
         })
     }
 
+    /// Borrow the original snapshot journal plus exactly one separately pinned successor.
+    /// Like `from_pinned`, this never borrows authority from a live State or its cursor cache.
+    pub(crate) fn for_snapshot(
+        chain_id: &'v ChainId,
+        network: &'v NetworkId,
+        prefix: &'v dyn crate::state::BlockHashRead,
+        successor: HashOf<IrohaHeader>,
+        kura: &'v Kura,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<Self, ExecutionAttemptError<ChainReadError>> {
+        if prefix.is_empty() || prefix.len().checked_add(1).is_none() {
+            return Err(ChainReadError::ForeignGenesis.into());
+        }
+        Self::from_source(ChainSource::Pinned {
+            chain_id,
+            network,
+            hashes: PinnedHashes::Snapshot { prefix, successor },
+            kura,
+            budget: budget.clone(),
+            maximum_wire_bytes: usize::MAX,
+        })
+    }
+
     /// Verify an exact pinned history cut before a restored State exists.
     ///
     /// No `StateView` is constructed: that concrete generic type only selects this constructor.
@@ -3910,9 +4101,8 @@ pub use execution_read::{
 };
 #[cfg(any(test, feature = "iroha-core-tests", feature = "bench"))]
 pub(crate) use state_certificate::admit_parent_service_fixture;
-pub(crate) use state_certificate::{
-    ParentServiceError, ParentServicePreparation, VerifiedParentService,
-};
+pub use state_certificate::{ArchivedTairaParent, ParentServiceError};
+pub(crate) use state_certificate::{ParentServicePreparation, VerifiedParentService};
 
 #[cfg(test)]
 pub(crate) use state_certificate::{

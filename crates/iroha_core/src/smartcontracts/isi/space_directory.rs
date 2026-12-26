@@ -84,7 +84,6 @@ impl Execute for ExpireSpaceDirectoryManifest {
                 uaid,
                 dataspace,
                 self.expired_epoch,
-                &state_transaction.nexus.lane_config,
                 state_transaction.axt_current_slot(),
             )?;
         state_transaction.refresh_axt_policies_from_directory();
@@ -394,15 +393,21 @@ mod tests {
         parameters.commit();
         State::new_for_testing(world, kura, query)
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("Space Directory fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("Space Directory fixture key generation should succeed")
     }
     fn checked_account_id() -> AccountId {
         AccountId::new(checked_keypair().public_key().clone())
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
     }
     fn grant_manifest_permission(world: &mut World, authority: &AccountId, dataspace: DataSpaceId) {
         let mut permissions = Permissions::new();
@@ -518,21 +523,7 @@ mod tests {
             dataspace,
             foreign_domain,
         );
-        // Initial instruction boundaries require the committed network root scope.
-        // This fixture is a Global chain with a dynamically added DPN dataspace.
-        {
-            let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world)
-                .expect("funded parameter fixture block");
-            crate::state::set_parameter_cell_for_testing(
-                &mut parameters,
-                crate::sumeragi::lanes::routing::test_support::metadata(
-                    iroha_data_model::block::consensus::SumeragiRootScope::Global,
-                ),
-                state.world.sccp_committee_generations.allocation_budget(),
-            )
-            .expect("valid fixture parameters");
-            parameters.commit();
-        }
+        seed_global_root_scope(&state);
         // This isolated committed catalog fixture follows the native runtime reader tests.
         // It proves later State scopes read the current catalog, not global finalization.
         let catalog = iroha_data_model::nexus::NexusRuntimeCatalogV1 {
@@ -1042,13 +1033,149 @@ mod tests {
         );
     }
 
+    // Initial instruction boundaries require the committed network root scope.
+    fn seed_global_root_scope(state: &State) {
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world)
+            .expect("funded parameter fixture block");
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            crate::sumeragi::lanes::routing::test_support::metadata(
+                iroha_data_model::block::consensus::SumeragiRootScope::Global,
+            ),
+            state.world.sccp_committee_generations.allocation_budget(),
+        )
+        .expect("valid fixture parameters");
+        parameters.commit();
+    }
+
+    #[test]
+    fn universal_domain_grant_admits_only_enrolled_signers_after_commit() {
+        use crate::{
+            executor::{Executor, is_initial_genesis_context},
+            nexus::space_directory::{LaneIdentityMetadataError, extract_lane_identity_metadata},
+        };
+        use iroha_data_model::{account::rekey::AccountAlias, prelude::Grant};
+
+        // The service need not own the domain. Giving it publication authority
+        // and enrolling individual signing accounts are distinct operations.
+        let mut state = test_state();
+        seed_global_root_scope(&state);
+        let universal = DataSpaceId::UNIVERSAL;
+        let operator = checked_account_id();
+        let owner = checked_account_id();
+        let registrar = checked_account_id();
+        let domain = DomainId::try_new("inoridpn", "universal").unwrap();
+        let other = DomainId::try_new("other", "universal").unwrap();
+        seed_domain(&mut state, &domain, &owner);
+        seed_domain(&mut state, &other, &owner);
+        grant_manifest_permission(&mut state.world, &operator, universal);
+        let [seller, buyer, outsider] = [
+            "seller@inoridpn.universal",
+            "buyer@inoridpn.universal",
+            "customer@other.universal",
+        ]
+        .map(|alias| {
+            (
+                checked_account_id(),
+                UniversalAccountId::from_hash(Hash::new(alias.as_bytes())),
+                alias,
+            )
+        });
+        let signers = [&seller, &buyer, &outsider];
+        {
+            let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 1000, 0));
+            let mut tx = block.transaction();
+            for account in [&operator, &owner, &registrar] {
+                Register::account(NewAccount::new(account.clone()))
+                    .execute(&operator, &mut tx)
+                    .unwrap();
+            }
+            for (account, uaid, name) in signers {
+                Register::account(NewAccount::new(account.clone()).with_uaid(Some(*uaid)))
+                    .execute(&registrar, &mut tx)
+                    .unwrap();
+                let alias = AccountAlias::from_literal(name, &tx.nexus.dataspace_catalog).unwrap();
+                seed_active_cross_dataspace_alias(&mut tx, &alias, account);
+            }
+            tx.apply();
+            block.commit_world_overlay_for_testing().unwrap();
+        }
+        let grant = Grant::account_permission(
+            Permission::from(CanPublishSpaceDirectoryManifestForAccountDomain {
+                dataspace: universal,
+                domain,
+            }),
+            registrar.clone(),
+        )
+        .into();
+        let publish = |uaid| {
+            let mut manifest = sample_manifest(uaid, universal, 3_000);
+            manifest.activation_epoch = 0;
+            PublishSpaceDirectoryManifest::new(manifest).into()
+        };
+        let executor = Executor::Initial;
+        {
+            let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 2000, 0));
+            for unauthorized in [&owner, &registrar] {
+                let mut tx = block.transaction();
+                assert!(!is_initial_genesis_context(&tx));
+                executor
+                    .execute_instruction(&mut tx, unauthorized, &grant)
+                    .expect_err(
+                        "domain ownership and service identity cannot commission publication",
+                    );
+            }
+            let mut tx = block.transaction();
+            executor
+                .execute_instruction(&mut tx, &operator, &grant)
+                .expect("existing universal publisher delegates exactly one domain");
+            tx.apply();
+            block.commit_world_overlay_for_testing().unwrap();
+        }
+        {
+            let mut block = state.block(BlockHeader::new(nonzero!(3_u64), None, None, 3000, 0));
+            for (account, uaid, _) in signers {
+                let mut tx = block.transaction();
+                assert_eq!(
+                    extract_lane_identity_metadata(&tx.world, account, universal),
+                    Err(LaneIdentityMetadataError::MissingDataspaceBinding {
+                        uaid: *uaid,
+                        dataspace: universal
+                    })
+                );
+                let result = executor.execute_instruction(&mut tx, &registrar, &publish(*uaid));
+                if account == &outsider.0 {
+                    result.expect_err("sibling domain remains outside the grant");
+                } else {
+                    result.expect("scoped publication activates an identity-only manifest");
+                    tx.apply();
+                }
+            }
+            block.commit_world_overlay_for_testing().unwrap();
+        }
+        let mut block = state.block(BlockHeader::new(nonzero!(4_u64), None, None, 4000, 0));
+        let tx = block.transaction();
+        for (account, uaid, _) in [&seller, &buyer] {
+            assert_eq!(
+                extract_lane_identity_metadata(&tx.world, account, universal),
+                Ok((Some(*uaid), vec![]))
+            );
+        }
+        assert!(
+            tx.world
+                .space_directory_manifests
+                .get(&outsider.1)
+                .is_none()
+        );
+    }
+
     #[test]
     fn home_domain_publishes_empty_universal_membership_for_lane_admission() {
         use crate::nexus::space_directory::{
             LaneIdentityMetadataError, extract_lane_identity_metadata,
         };
         let (state, registrar, customer, uaid, _) =
-            cross_dataspace_domain_fixture("bpng", "retail");
+            cross_dataspace_domain_fixture("bank", "retail");
         let home = DataSpaceId::new(7);
         let universal = DataSpaceId::UNIVERSAL;
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 2_000, 0));
@@ -1108,7 +1235,7 @@ mod tests {
             "stale-catalog",
         ] {
             let (mut state, registrar, customer, uaid, alias) =
-                cross_dataspace_domain_fixture("bpng", "retail");
+                cross_dataspace_domain_fixture("bank", "retail");
             let target = DataSpaceId::UNIVERSAL;
             {
                 let mut block =
@@ -1137,7 +1264,7 @@ mod tests {
                         } else {
                             "retail"
                         },
-                        "bpng",
+                        "bank",
                     )
                     .unwrap(),
                 );
@@ -1167,7 +1294,7 @@ mod tests {
                     &mut state.world,
                     &registrar,
                     target,
-                    DomainId::try_new("retail", "bpng").unwrap(),
+                    DomainId::try_new("retail", "bank").unwrap(),
                 );
             }
             let mut block = state.block(BlockHeader::new(nonzero!(3_u64), None, None, 2_000, 0));

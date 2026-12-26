@@ -193,6 +193,29 @@ fn malformed_frames_remain_corruption_without_funded_destination_or_absence() {
 }
 
 #[test]
+fn stored_table_preflight_matches_native_framing_for_both_suites() {
+    for count in [2u32, 7, iroha_sumeragi::availability::MAX_DA_CHUNK_COUNT] {
+        for width in [SIGNATURE_LEN, ML_DSA_SIGNATURE_LEN] {
+            let expected = 4 + width + count as usize * (32 + width);
+            for len in [expected - 1, expected, expected + 1] {
+                let mut bytes = vec![0; len];
+                bytes[..4].copy_from_slice(&count.to_be_bytes());
+                let raw = norito::encode_canonical(&TableRef(&bytes)).unwrap();
+                let range = table_range(&raw);
+                assert_eq!(range.is_ok(), len == expected);
+                if let Ok(range) = range {
+                    assert_eq!(&raw[range], bytes);
+                }
+                if len <= MAX_AVAILABILITY_FRAME_BYTES {
+                    let frame = AvailabilityFrame::from_untrusted(bytes).unwrap();
+                    assert_eq!(frame.has_valid_structure(), len == expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn malformed_signed_table_count_and_header_cap_reject_before_output_allocation() {
     let source = fixture();
     let c = source.commit_certificate().unwrap();
@@ -428,7 +451,7 @@ impl QcWire {
             block_hash: qc.block_hash,
             result: qc.result,
             signers: qc.signers.clone(),
-            agg_sig: qc.agg_sig,
+            agg_sig: qc.agg_sig.clone(),
         }
     }
 }

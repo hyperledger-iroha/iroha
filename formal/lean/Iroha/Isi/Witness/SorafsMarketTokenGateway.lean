@@ -22,7 +22,8 @@ def recorder : AccountId := ⟨74⟩
 def op : Opaque where
   gatewayId := fun _ _ => 900
   policyDigest := fun _ => 77
-  apart := fun _ => true
+  binds := fun _ _ => true
+  keys := fun c => [c]
   policyRec := fun r => 600 + r.policy.qual.revision
   mutRec := fun m => 1000 + m.after.revision
   request := fun _ => true
@@ -72,7 +73,7 @@ def ctx (tx : Nat) : Ctx := ⟨some 0, true, tx, some 1⟩
 
 def qual : Qual := ⟨900, 1, 77, 10, 5, 1000⟩
 
-def policy : Policy := ⟨1, 2, qual, [operator], [observer], true, 1, 1000000000000, 300000⟩
+def policy : Policy := ⟨1, 2, qual, [(operator, 1)], [(observer, 2)], true, 1, 1000000000000, 300000⟩
 
 theorem configure_succeeds :
     (Configure.exec (blk 10 4000000) (ctx 1) manager ⟨1, 900, 0, 0, 8000⟩ policy).succeeds world0

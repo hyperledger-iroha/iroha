@@ -2,8 +2,10 @@
 
 use iroha_data_model::{
     ValidationFail,
+    account::AccountId,
     block::consensus::SumeragiRootScope,
     isi::{GrantBox, InstructionBox, Log, RevokeBox, SetParameter},
+    permission::Permission,
 };
 use iroha_executor_data_model::isi::multisig::MultisigInstructionBox;
 
@@ -207,11 +209,18 @@ fn ensure_address_scope(
 /// Static transaction routing is insufficient for generated instructions and deferred multisig.
 pub fn ensure_instruction_scope(
     instruction: &InstructionBox,
+    authority: &AccountId,
     state: &mut StateTransaction<'_, '_>,
 ) -> Result<(), ValidationFail> {
     let scope = execution_root_scope(state)?;
+    if (state.genesis_execution_scope.is_some() || scope == SumeragiRootScope::Global)
+        && direct_amx_permission(instruction).is_some()
+    {
+        return Err(denied(
+            "AMX debit approval requires a post-genesis grant on its private root",
+        ));
+    }
     let SumeragiRootScope::Dataspace { dataspace_id, .. } = scope else {
-        // Global roots refuse only work scoped to a dataspace retired from parent execution.
         return crate::state::dataspace_retirement::ensure_instruction_outside_retired_dataspaces(
             instruction,
             state,
@@ -224,11 +233,12 @@ pub fn ensure_instruction_scope(
             "private instruction execution differs from its signed root dataspace",
         ));
     }
-    ensure_private_instruction(instruction, state, scope, dataspace_id, 0)
+    ensure_private_instruction(instruction, authority, state, scope, dataspace_id, 0)
 }
 
 fn ensure_private_instruction(
     instruction: &InstructionBox,
+    authority: &AccountId,
     state: &mut StateTransaction<'_, '_>,
     scope: SumeragiRootScope,
     dataspace: iroha_model_base::topology::DataSpaceId,
@@ -254,11 +264,9 @@ fn ensure_private_instruction(
     let bootstrap = state.genesis_execution_scope.is_some();
     if !bootstrap
         && !cfg!(all(test, sumeragi_core_mutation = "HC341"))
-        && is_exact_local_amx_approval(instruction, state, scope)?
+        && is_exact_local_amx_approval(instruction, authority, state, scope)?
     {
-        // Scope ownership only: normal Grant/Revoke execution still requires the
-        // debit owner's authorization and forbids holder redelegation. The relay's
-        // universal account or aliases do not determine the consent's root.
+        // The debit owner and root must agree even for an installed executor.
         return Ok(());
     }
     let resolve = if bootstrap {
@@ -290,39 +298,48 @@ fn ensure_private_instruction(
         // bootstrap initializes its own alias registry, never a foreign dataspace or parent registry.
         return Ok(());
     }
-    let multisig = match crate::runtime::ironwood::admission::multisig_instruction(
+    // One observer covers the parse and its classification (B15): a local refusal inside a
+    // nested tolerant envelope defers instead of skipping the proposal's private-root review.
+    let multisig = match crate::tx::multisig_instruction_attempt(
         instruction,
         state.world.runtime_selection.get(),
     ) {
         Ok(multisig) => Some(multisig),
-        Err(error) => {
-            match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
-                error,
-                |_| (),
-            ) {
-                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                    return Err(state.defer_execution(reason));
-                }
-                crate::execution_attempt::ExecutionAttemptError::Rejected(()) => None,
-            }
+        Err(crate::execution_attempt::ExecutionAttemptError::Deferred(reason)) => {
+            return Err(state.defer_execution(reason));
         }
+        Err(crate::execution_attempt::ExecutionAttemptError::Rejected(_)) => None,
     };
     if let Some(multisig) = multisig {
         match multisig {
             MultisigInstructionBox::Propose(propose) => {
                 for nested in &propose.instructions {
-                    ensure_private_instruction(nested, state, scope, dataspace, depth + 1)?;
+                    ensure_private_instruction(
+                        nested,
+                        &propose.account,
+                        state,
+                        scope,
+                        dataspace,
+                        depth + 1,
+                    )?;
                 }
             }
             MultisigInstructionBox::Approve(approve) => {
-                if let Some((_, instructions)) =
+                if let Some((account, instructions)) =
                     crate::smartcontracts::isi::multisig::live_proposal_instructions_for_approval(
                         state, &approve,
                     )
                     .map_err(|error| state.attempt_error_to_validation_fail(error))?
                 {
                     for nested in &instructions {
-                        ensure_private_instruction(nested, state, scope, dataspace, depth + 1)?;
+                        ensure_private_instruction(
+                            nested,
+                            &account,
+                            state,
+                            scope,
+                            dataspace,
+                            depth + 1,
+                        )?;
                     }
                 }
             }
@@ -346,13 +363,8 @@ fn ensure_private_instruction(
     ))
 }
 
-// Only the direct account wrappers have this reviewed scope owner. Role grants
-// and every other permission continue through the existing private-root profile.
-fn is_exact_local_amx_approval(
-    instruction: &InstructionBox,
-    state: &mut StateTransaction<'_, '_>,
-    scope: SumeragiRootScope,
-) -> Result<bool, ValidationFail> {
+// Only the canonical direct account wrappers can convey a debit owner's consent.
+fn direct_amx_permission(instruction: &InstructionBox) -> Option<&Permission> {
     let any = instruction.as_any();
     let permission = match (
         any.downcast_ref::<GrantBox>(),
@@ -360,11 +372,20 @@ fn is_exact_local_amx_approval(
     ) {
         (Some(GrantBox::Permission(grant)), _) => &grant.object,
         (_, Some(RevokeBox::Permission(revoke))) => &revoke.object,
-        _ => return Ok(false),
+        _ => return None,
     };
-    if permission.name() != "CanPrepareAmx" {
+    (permission.name() == "CanPrepareAmx").then_some(permission)
+}
+
+fn is_exact_local_amx_approval(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state: &mut StateTransaction<'_, '_>,
+    scope: SumeragiRootScope,
+) -> Result<bool, ValidationFail> {
+    let Some(permission) = direct_amx_permission(instruction) else {
         return Ok(false);
-    }
+    };
     let token = super::decode_exact_amx_approval_permission(permission)
         .map_err(|error| state.attempt_error_to_validation_fail(error))?;
     let instance = scope
@@ -378,6 +399,13 @@ fn is_exact_local_amx_approval(
         .approval
         .validate_root(*state.network_id(), scope, instance.0)
         .map_err(|_| denied("AMX approval belongs to another private root"))?;
+    if !cfg!(all(test, sumeragi_core_mutation = "HC879"))
+        && token.approval.debited_asset.account() != authority
+    {
+        return Err(denied(
+            "only the AMX debit owner may grant or revoke its exact approval",
+        ));
+    }
     Ok(true)
 }
 

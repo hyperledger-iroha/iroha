@@ -50,7 +50,7 @@ def status (w : Numeric.W) (a : AccountId) : Except Err (Option Maintenance.Wall
   let some recd ← m.wallets a | return none
   let reg ← lookup (← w.fam.payment.registry) .policy
   let head ← lookup reg.prices.getLast? .policy
-  let k := AssetKey.mk a head.asset .global
+  let k := m.amx.paymentAsset a head.asset
   let isReserve ← Maintenance.reserved k (m.reserve k)
   let available := !isReserve && recd.balance != 0 && w.ledger.account a &&
     (Controls.decodeStore (m.controls.raw a)).toOption.any (fun store =>
@@ -72,6 +72,7 @@ def quote (c : Context) (w : Numeric.W) (a : AccountId) (d : AssetDefId) (legs :
   check (!legs.isEmpty && legs.length ≤ 1000 && legs.all (fun e => e.2 != 0))
   let account ← status w a
   let (start,stop) ← Maintenance.bounds m.now
+  check (!m.amx.pendingPayment a start)
   let used := (account.map (·.payments)).getD 0
   let qualifying := (legs.filter (fun (dst,_) => dst != a)).length
   let rate ← if account.isSome then pure 0 else cents p.fee

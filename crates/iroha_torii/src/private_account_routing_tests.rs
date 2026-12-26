@@ -219,7 +219,11 @@ async fn account_response(
             route,
             vec![target.to_string()],
             None,
-            Vec::new(),
+            if matches!(endpoint, ToriiReadEndpointV1::AccountPermissionsQuery) {
+                b"{}".to_vec()
+            } else {
+                Vec::new()
+            },
         ),
         route,
         "local",
@@ -331,4 +335,164 @@ async fn private_account_route_never_falls_back_to_global_physical_materializati
         }) if dataspace_id == dataspace
     ));
     assert!(torii_visible_account_read_routes(&app, Some(&owner)).is_empty());
+}
+
+fn global_alias_app() -> (SharedAppState, AccountId, AccountId) {
+    use iroha_executor_data_model::permission::parameter::CanSetParameters;
+    let owner = AccountId::new(iroha_crypto::KeyPair::random().public_key().clone());
+    let stranger = AccountId::new(iroha_crypto::KeyPair::random().public_key().clone());
+    let mut world = World::with(
+        [],
+        [
+            Account::new(owner.clone()).build(&owner),
+            Account::new(stranger.clone()).build(&owner),
+        ],
+        [],
+    );
+    world.account_permissions_mut_for_testing().insert(
+        owner.clone(),
+        [Permission::from(CanSetParameters)].into_iter().collect(),
+    );
+    let app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world_and_nexus(
+        world,
+        crate::tests_runtime_handlers::private_ingress_nexus_for_test(),
+    );
+    let visibility = torii_dataspace_read_visibility(&app, Some(&owner));
+    assert!(visibility.allows_account(&app.state.world_view(), &owner));
+    crate::tests_runtime_handlers::commit_dynamic_account_alias_for_routing_test(
+        &app,
+        &owner,
+        "admin@restricted",
+        DataSpaceId::new(10),
+    );
+    let visibility = torii_dataspace_read_visibility(&app, Some(&owner));
+    assert!(!visibility.allows_dataspace(DataSpaceId::new(10)));
+    assert!(!visibility.allows_account(&app.state.world_view(), &owner));
+    (app, owner, stranger)
+}
+
+#[tokio::test]
+async fn global_restricted_alias_preserves_exact_owner_account_read() {
+    let (app, owner, stranger) = global_alias_app();
+    for caller in [None, Some(&stranger), Some(&owner)] {
+        let response = account_response(
+            &app,
+            &owner,
+            caller,
+            DataSpaceId::UNIVERSAL,
+            ToriiReadEndpointV1::AccountGet,
+        )
+        .await;
+        if caller == Some(&owner) {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let account: AccountReadResponse = norito::json::from_slice(&body).unwrap();
+            assert_eq!(account.account_id, owner);
+            assert!(account.label.is_none());
+        } else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+}
+
+#[tokio::test]
+async fn global_restricted_alias_preserves_exact_owner_permission_pages() {
+    use iroha_data_model::alias_setup::ResolvedAccountAliasV1;
+    use iroha_executor_data_model::permission::{
+        account::{
+            AccountAliasPermissionScope, CanDelegateAccountAliasResolution, CanManageAccountAlias,
+            CanResolveAccountAlias,
+        },
+        parameter::CanSetParameters,
+    };
+
+    // Native alias repair adds three exact grants alongside the deployment capability.
+    let scope = AccountAliasPermissionScope::Alias(ResolvedAccountAliasV1::new(
+        "admin@restricted".parse().unwrap(),
+        DataSpaceId::new(10),
+    ));
+    let expected = [
+        Permission::from(CanDelegateAccountAliasResolution {
+            scope: scope.clone(),
+        }),
+        Permission::from(CanManageAccountAlias {
+            scope: scope.clone(),
+        }),
+        Permission::from(CanResolveAccountAlias { scope }),
+        Permission::from(CanSetParameters),
+    ];
+    let (app, owner, stranger) = global_alias_app();
+    for caller in [None, Some(&stranger), Some(&owner)] {
+        for endpoint in [
+            ToriiReadEndpointV1::AccountPermissionsQuery,
+            ToriiReadEndpointV1::AccountPermissionsGet,
+        ] {
+            let response =
+                account_response(&app, &owner, caller, DataSpaceId::UNIVERSAL, endpoint).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let permissions: norito::json::Value = norito::json::from_slice(&body).unwrap();
+            let items = permissions["items"].as_array().unwrap();
+            assert_eq!(
+                permissions.get("next_cursor"),
+                Some(&norito::json::Value::Null)
+            );
+            if caller == Some(&owner) {
+                assert_eq!(items.len(), expected.len());
+                for (row, grant) in items.iter().zip(&expected) {
+                    assert_eq!(row["name"].as_str(), Some(grant.name()));
+                    let payload: norito::json::Value =
+                        norito::json::from_str(grant.payload().get()).unwrap();
+                    assert_eq!(row.get("payload"), Some(&payload));
+                }
+            } else {
+                assert!(items.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn global_exact_owner_read_is_bound_to_endpoint_subject_and_route() {
+    let (app, owner, stranger) = global_alias_app();
+    let route = RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL);
+    let mut request = torii_read_request(
+        ToriiReadEndpointV1::AccountGet,
+        torii_account_read_route_scope(&owner, Some(&owner), true),
+        route,
+        vec![owner.to_string()],
+        None,
+        Vec::new(),
+    );
+    let visibility = torii_routed_read_visibility(&app, &request, route).unwrap();
+    assert_eq!(visibility.exact_account_id(), Some(&owner));
+    assert!(!visibility.allows_account(&app.state.world_view(), &stranger));
+    assert!(!visibility.allows_dataspace(DataSpaceId::new(10)));
+
+    request.endpoint = ToriiReadEndpointV1::AccountsList;
+    assert!(
+        torii_routed_read_visibility(&app, &request, route)
+            .unwrap()
+            .exact_account_id()
+            .is_none()
+    );
+    request.endpoint = ToriiReadEndpointV1::AccountPermissionsQuery;
+    request.route_scope = torii_account_read_route_scope(&owner, Some(&stranger), true);
+    assert!(
+        torii_routed_read_visibility(&app, &request, route)
+            .unwrap()
+            .exact_account_id()
+            .is_none()
+    );
+    request.route_scope = torii_account_read_route_scope(&owner, Some(&owner), true);
+    request.path_args = vec![stranger.to_string()];
+    assert!(
+        matches!(torii_routed_read_visibility(&app, &request, route), Err(response) if response.status() == StatusCode::BAD_REQUEST)
+    );
+    request.path_args = vec![owner.to_string()];
+    let wrong_route = RoutingDecision::new(LaneId::new(9), DataSpaceId::UNIVERSAL);
+    request.expected_route = ToriiRouteHintV1::from(wrong_route);
+    assert!(
+        matches!(torii_routed_read_visibility(&app, &request, wrong_route), Err(response) if response.status() == StatusCode::FORBIDDEN)
+    );
 }

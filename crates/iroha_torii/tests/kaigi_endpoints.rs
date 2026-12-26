@@ -138,6 +138,9 @@ fn build_app_with_stream_signer() -> (
         hpke_public_key: relay_hpke_key(),
         bandwidth_class: 5,
     };
+    let genesis_clock = TimeSource::new_system();
+    let created_at_ms = u64::try_from(genesis_clock.get_unix_time().as_millis())
+        .expect("genesis call creation fits");
     let feedback = KaigiRelayFeedback {
         relay_id: relay_id.clone(),
         call: KaigiId::new(
@@ -146,18 +149,32 @@ fn build_app_with_stream_signer() -> (
         ),
         reported_by: owner_id.clone(),
         status: KaigiRelayHealthStatus::Healthy,
-        reported_at_ms: 1_650_000,
+        reported_at_ms: created_at_ms,
         notes: Some("operational".to_string()),
     };
     let mut metadata = Metadata::default();
     let call = NewKaigi::with_defaults(feedback.call.clone(), owner_id.clone());
     metadata.insert(
         kaigi_metadata_key(&call.id.call_name).expect("call metadata key"),
-        Json::try_new(KaigiRecord::from_new(&call, 0)).expect("call JSON"),
+        Json::try_new(KaigiRecord::from_new(&call, created_at_ms)).expect("call JSON"),
+    );
+    let mut public_call = NewKaigi::with_defaults(
+        KaigiId::new(domain_id.clone(), "open".parse().expect("public call name")),
+        owner_id.clone(),
+    );
+    public_call.room_policy = iroha_data_model::kaigi::KaigiRoomPolicy::Public;
+    metadata.insert(
+        kaigi_metadata_key(&public_call.id.call_name).expect("public call metadata key"),
+        Json::try_new(KaigiRecord::from_new(&public_call, created_at_ms))
+            .expect("public call JSON"),
     );
     metadata.insert(
         kaigi_relay_metadata_key(&relay_id).expect("metadata key"),
         Json::try_new(registration).expect("registration json"),
+    );
+    metadata.insert(
+        iroha_data_model::kaigi::kaigi_relay_lease_key(&relay_id).unwrap(),
+        created_at_ms.saturating_add(iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1),
     );
     metadata.insert(
         kaigi_relay_feedback_key(&relay_id).expect("feedback key"),
@@ -178,7 +195,7 @@ fn build_app_with_stream_signer() -> (
         &cfg.common.key_pair,
         Vec::new(),
         None,
-        &TimeSource::new_system(),
+        &genesis_clock,
     );
     let state = native_chain.state().clone();
     let kura = native_chain.kura().clone();
@@ -324,6 +341,12 @@ async fn kaigi_endpoints_report_metadata() {
         Some("a05c5cade188bf6ea4db2234d63c75adf186d40ce7d044cac79a8148c00395d7")
     );
     assert_eq!(summary["items"][0]["status"].as_str(), Some("healthy"));
+    let lease_expires_at_ms = summary["items"][0]["reported_at_ms"].as_u64().unwrap()
+        + iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1;
+    assert_eq!(
+        summary["items"][0]["lease_expires_at_ms"].as_u64(),
+        Some(lease_expires_at_ms)
+    );
     // Detail endpoint
     let detail_path = format!("/v1/kaigi/relays/{relay_literal}");
     let detail_resp = get_kaigi(&app, &operator_key_pair, detail_path, None).await;
@@ -337,6 +360,10 @@ async fn kaigi_endpoints_report_metadata() {
         64
     );
     assert_eq!(detail["relay"]["status"].as_str(), Some("healthy"));
+    assert_eq!(
+        detail["relay"]["lease_expires_at_ms"].as_u64(),
+        Some(lease_expires_at_ms)
+    );
     assert_eq!(
         detail["hpke_public_key_b64"].as_str(),
         Some(relay_hpke_key_b64().as_str())
@@ -827,9 +854,41 @@ async fn kaigi_call_participation_reports_only_the_signed_account() {
     );
     let hosted = json_body(hosted).await;
     assert_eq!(hosted["call_id"].as_str(), Some("kaigi.universal:demo"));
+    assert_eq!(hosted["status"].as_str(), Some("active"));
+    let public = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/kaigi/calls/kaigi.universal:demo")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(public.status(), StatusCode::OK);
+    let public = json_body(public).await;
+    assert_eq!(public["status"], hosted["status"]);
+    assert!(public.get("admission_granted").is_none());
+    assert_eq!(public["expires_at_ms"], hosted["expires_at_ms"]);
+    assert_eq!(
+        public["expires_at_ms"].as_u64(),
+        Some(
+            public["created_at_ms"].as_u64().unwrap()
+                + iroha_data_model::kaigi::KAIGI_CALL_LIFETIME_MS_V1
+        )
+    );
+    for suffix in ["signals", "events"] {
+        let request = Request::builder()
+            .uri(format!("/v1/kaigi/calls/kaigi.universal:demo/{suffix}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
     assert_eq!(hosted["privacy_mode"].as_str(), Some("transparent"));
     assert_eq!(hosted["is_host"].as_bool(), Some(true));
     assert_eq!(hosted["active"].as_bool(), Some(true));
+    assert_eq!(hosted["admission_granted"].as_bool(), Some(false));
     assert_eq!(hosted["segments_recorded"].as_u64(), Some(0));
     assert!(hosted["host_account_id"].is_string());
     assert_eq!(hosted["original_account_id"], hosted["host_account_id"]);
@@ -845,12 +904,34 @@ async fn kaigi_call_participation_reports_only_the_signed_account() {
     let bystander = json_body(bystander).await;
     assert_eq!(bystander["is_host"].as_bool(), Some(false));
     assert_eq!(bystander["active"].as_bool(), Some(false));
+    assert_eq!(bystander["admission_granted"].as_bool(), Some(false));
     assert!(bystander.get("host_account_id").is_none());
     assert!(bystander["original_account_id"].is_string());
     assert_ne!(
         bystander["original_account_id"],
         hosted["original_account_id"]
     );
+
+    let open = app
+        .clone()
+        .oneshot(signed(
+            &relay_account,
+            &relay_key,
+            "/v1/kaigi/calls/kaigi.universal:open/participation",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(open.status(), StatusCode::OK);
+    let open = json_body(open).await;
+    assert_eq!(open["active"].as_bool(), Some(false));
+    assert_eq!(open["admission_granted"].as_bool(), Some(true));
+    assert!(open.get("host_account_id").is_none());
+    // A call in domain metadata has no run and takes no deposits.
+    for view in [&public, &hosted, &open] {
+        for field in ["instance_hex", "tariff", "deposit"] {
+            assert!(view.get(field).is_none(), "{field}");
+        }
+    }
 
     let missing = app
         .clone()

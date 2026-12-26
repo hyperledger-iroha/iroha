@@ -259,7 +259,6 @@ impl IVM {
             max_cycles: self.max_cycles,
             metadata: self.metadata.clone(),
             profile: self.profile,
-            baseline: self.baseline.clone(),
             program_image_valid: self.program_image_valid,
             code_hash: self.code_hash,
             contract_interface: self.contract_interface.clone(),

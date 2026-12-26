@@ -28,7 +28,7 @@ use iroha::{
     client::Client,
     config::{MusubiFetchConfig, MusubiFetchProviderGatewayConfig},
 };
-use iroha_crypto::{ExposedPrivateKey, KeyPair, PrivateKey, PublicKey, Signature};
+use iroha_crypto::{ExposedPrivateKey, KeyPair, PrivateKey, PublicKey, Signature, is_public_ip};
 use iroha_data_model::{
     NetworkId,
     musubi::{
@@ -1623,6 +1623,7 @@ impl Read for GatewayPayloadReaderV1 {
             let fetched = self
                 .runtime
                 .block_on(self.session.fetcher.fetch(FetchRequest {
+                    car_range: None,
                     provider: Arc::clone(&self.session.provider),
                     spec: spec.clone(),
                     attempt: 1,
@@ -1658,6 +1659,9 @@ fn classify_gateway_fetch_error(error: &GatewayFetchError) -> MusubiArchiveRunti
         }
         GatewayFetchError::ResponseTooLarge { status, .. } => {
             integrity("MUSUBI_ARCHIVE_CHUNK_RESPONSE_INVALID").with_http_status(*status)
+        }
+        GatewayFetchError::InvalidCarRange { .. } => {
+            integrity("MUSUBI_ARCHIVE_CHUNK_INTEGRITY_FAILED")
         }
         GatewayFetchError::CacheVersionMismatch { .. } => {
             integrity("MUSUBI_ARCHIVE_CHUNK_RESPONSE_INVALID")
@@ -1931,41 +1935,6 @@ fn bounded_http_builder(request_timeout: Duration) -> reqwest::blocking::ClientB
         .retry(reqwest::retry::never())
         .connect_timeout(request_timeout.min(Duration::from_secs(10)))
         .timeout(request_timeout)
-}
-fn is_public_ip(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => {
-            let [first, second, third, _] = address.octets();
-            !address.is_private()
-                && !address.is_loopback()
-                && !address.is_link_local()
-                && !address.is_broadcast()
-                && !address.is_documentation()
-                && !address.is_unspecified()
-                && !address.is_multicast()
-                && first != 0
-                && !(first == 100 && (64..=127).contains(&second))
-                && !(first == 192 && second == 0 && third == 0)
-                && !(first == 192 && second == 88 && third == 99)
-                && !(first == 198 && (18..=19).contains(&second))
-                && first < 240
-        }
-        IpAddr::V6(address) => {
-            let segments = address.segments();
-            let global_unicast = segments[0] & 0xe000 == 0x2000;
-            let documentation = (segments[0] == 0x2001 && segments[1] == 0x0db8)
-                || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0);
-            let special_purpose = segments[0] == 0x2001 && segments[1] <= 0x01ff;
-            let six_to_four = segments[0] == 0x2002;
-            global_unicast
-                && !documentation
-                && !special_purpose
-                && !six_to_four
-                && !address.is_loopback()
-                && !address.is_unspecified()
-                && !address.is_multicast()
-        }
-    }
 }
 fn gateway_origin(url: &Url) -> Option<(String, String, u16)> {
     Some((
@@ -3112,7 +3081,6 @@ operator_private_key_file = "provider.key"
         let retryable_error = classify_gateway_fetch_error(&GatewayFetchError::UnexpectedStatus {
             provider: "redacted-provider".to_owned(),
             status: StatusCode::TOO_MANY_REQUESTS,
-            body: None,
         });
         assert_eq!(
             retryable_error.class(),
@@ -3255,6 +3223,19 @@ operator_private_key_file = "provider.key"
                     Err(error) => panic!("loopback accept failed: {error}"),
                 }
             };
+            // A response sent immediately on accept can reach Hyper before it has
+            // dispatched the request. Only the partial response body should time out.
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(limit)).unwrap();
+            let mut request = [0_u8; 4096];
+            let mut used = 0;
+            while !request[..used].ends_with(b"\r\n\r\n") {
+                assert!(used < request.len(), "oversized loopback request");
+                let n = stream.read(&mut request[used..]).unwrap();
+                assert_ne!(n, 0, "incomplete loopback request");
+                used += n;
+            }
+            assert!(request[..used].starts_with(b"GET / HTTP/1.1\r\n"));
             stream.set_write_timeout(Some(limit)).unwrap();
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n{").unwrap();
             keep_open.recv_timeout(limit).unwrap();
@@ -3323,7 +3304,6 @@ operator_private_key_file = "provider.key"
             let error = classify_gateway_fetch_error(&GatewayFetchError::UnexpectedStatus {
                 provider: "private-provider".into(),
                 status,
-                body: Some("private response".into()),
             });
             assert_eq!(error.code(), code);
             assert_eq!(error.request_timed_out(), timed_out);

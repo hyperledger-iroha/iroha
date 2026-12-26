@@ -1,8 +1,12 @@
 package org.hyperledger.iroha.sdk.client
 
+import java.math.BigInteger
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.Optional
+import org.hyperledger.iroha.sdk.json.Json
+import org.hyperledger.iroha.sdk.json.JsonObject
+import org.hyperledger.iroha.sdk.json.JsonString
 
 /** Helpers for validating Torii's metadata-only public pipeline status. */
 internal object PipelineStatusExtractor {
@@ -10,6 +14,24 @@ internal object PipelineStatusExtractor {
         setOf("Queued", "Approved", "Committed", "Applied", "Rejected", "Expired")
     private val ROOT_FIELDS = setOf("hash", "status", "scope", "resolved_from")
     private val STATUS_FIELDS = setOf("kind", "block_height")
+    private const val NOT_FOUND = "pipeline_transaction_status_not_found"
+    private const val NOT_FOUND_MAX_BYTES = 4096
+
+    /** Match the exact scoped absence and any rejection code supplied by the transport. */
+    fun isGlobalStatusMiss(body: ByteArray, expectedHash: String, rejectCodes: List<String>?): Boolean {
+        if (rejectCodes != null && rejectCodes.singleOrNull() != NOT_FOUND) return false
+        if (body.size !in 1..NOT_FOUND_MAX_BYTES) return false
+        val envelope = try {
+            Json.parse(body) as? JsonObject ?: return false
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        val details = envelope["details"] as? JsonObject ?: return false
+        val lookup = details[NOT_FOUND] as? JsonObject ?: return false
+        return envelope.size == 3 && envelope["code"] == JsonString(NOT_FOUND) &&
+            envelope["message"] is JsonString && details.size == 1 && lookup.size == 2 &&
+            lookup["hash"] == JsonString(expectedHash) && lookup["scope"] == JsonString("global")
+    }
 
     /** Return the canonical top-level status kind, if present. */
     @JvmStatic
@@ -22,7 +44,7 @@ internal object PipelineStatusExtractor {
         return if (kind in STATUS_KINDS) Optional.of(kind) else Optional.empty()
     }
 
-    /** Reject retired detail fields and return a fresh metadata-only map. */
+    /** Validate public status metadata. Only state-resolved Applied requires a height. */
     @JvmStatic
     fun normalizePublicStatus(payload: Map<String, Any>?): Map<String, Any> {
         checkNotNull(payload) { "Pipeline status response must not be empty" }
@@ -71,6 +93,11 @@ internal object PipelineStatusExtractor {
         check(resolvedFrom in setOf("queue", "cache", "state")) {
             "Pipeline status has an unsupported resolution source"
         }
+        if (kind == "Applied" && resolvedFrom == "state") {
+            check("block_height" in normalizedStatus) {
+                "State-resolved Applied pipeline status must have a positive block height"
+            }
+        }
         val normalized = LinkedHashMap<String, Any>()
         normalized["hash"] = hash
         normalized["status"] = Collections.unmodifiableMap(normalizedStatus)
@@ -82,6 +109,13 @@ internal object PipelineStatusExtractor {
     /** Validate one exact global status observation and return its canonical kind. */
     @JvmStatic
     fun requireAuthoritativeStatus(payload: Map<String, Any>?, expectedHash: String): String {
+        val normalized = normalizeGlobalStatus(payload, expectedHash)
+        val status = normalized["status"] as Map<*, *>
+        return status["kind"] as String
+    }
+
+    /** Return a bound, immutable observation for classification and receipt construction. */
+    fun normalizeGlobalStatus(payload: Map<String, Any>?, expectedHash: String): Map<String, Any> {
         check(expectedHash.matches(Regex("[0-9a-f]{63}[13579bdf]"))) {
             "Requested transaction hash must be an exact lowercase marked 32-byte hash"
         }
@@ -90,20 +124,13 @@ internal object PipelineStatusExtractor {
             "Pipeline status hash does not match the requested transaction hash"
         }
         check(normalized["scope"] == "global") { "Pipeline status must use global scope" }
-        val status = normalized["status"] as Map<*, *>
-        val kind = status["kind"] as String
-        val resolvedFrom = normalized["resolved_from"] as String
-        if (kind == "Applied") {
-            check(hasPositiveBlockHeight(status["block_height"])) {
-                "Applied pipeline status must have a positive block height"
-            }
-        }
-        return kind
+        return normalized
     }
 
-    private fun hasPositiveBlockHeight(value: Any?): Boolean {
-        val number = value as? Number ?: return false
-        val double = number.toDouble()
-        return double.isFinite() && double > 0.0 && double == kotlin.math.floor(double)
+    // Torii emits a u64. JsonParser preserves integral tokens as Long or BigInteger.
+    private fun hasPositiveBlockHeight(value: Any?): Boolean = when (value) {
+        is Byte, is Short, is Int, is Long -> (value as Number).toLong() > 0
+        is BigInteger -> value.signum() > 0 && value.bitLength() <= 64
+        else -> false
     }
 }

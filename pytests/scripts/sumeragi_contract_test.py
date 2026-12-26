@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -68,6 +69,7 @@ def test_only_changes_inside_a_reviewed_item_invalidate_it(contract, monkeypatch
     module.parent.mkdir(parents=True)
     module.write_text("namespace Sumeragi\nend Sumeragi\n", encoding="utf-8")
     monkeypatch.setattr(contract, "MODELS", {"Sumeragi.Committee": {"types": ("fn quorum(",)}})
+    monkeypatch.setattr(contract, "UNREGISTERED", {})
     manifest = tmp_path / "manifest.json"
     monkeypatch.setattr(contract, "MANIFEST", manifest)
     source = tmp_path / "crates/iroha_sumeragi/src/types.rs"
@@ -94,3 +96,90 @@ def test_only_changes_inside_a_reviewed_item_invalidate_it(contract, monkeypatch
     module.unlink()
     assert contract.main() == 1
     assert "missing Lean module Sumeragi.Committee" in capsys.readouterr().err
+
+
+def test_every_module_is_registered_or_has_a_reason(contract):
+    assert contract.coverage(ROOT / "formal/lean") == []
+
+
+@pytest.fixture
+def small(contract, monkeypatch, tmp_path):
+    """A folder with one registered module and one that has a reason."""
+    folder = tmp_path / "formal/lean/Sumeragi"
+    folder.mkdir(parents=True)
+    for name in ("Committee", "Example"):
+        (folder / f"{name}.lean").write_text("", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"Sumeragi.Committee": {}}', encoding="utf-8")
+    monkeypatch.setattr(contract, "ROOT", tmp_path)
+    monkeypatch.setattr(contract, "MANIFEST", manifest)
+    monkeypatch.setattr(contract, "MODELS", {"Sumeragi.Committee": {}})
+    monkeypatch.setattr(contract, "UNREGISTERED", {"witness or fixture": ("Sumeragi.Example",)})
+    monkeypatch.setattr(sys, "argv", ["sumeragi_contract", "--check"])
+    assert contract.main() == 0
+    return folder
+
+
+def test_check_rejects_a_module_in_neither_table(contract, small, capsys):
+    (small / "Added.lean").write_text("", encoding="utf-8")
+    assert contract.main() == 1
+    assert "Sumeragi.Added: in neither MODELS nor UNREGISTERED" in capsys.readouterr().err
+    (small / "Added.lean").unlink()
+    (small / "Nested").mkdir()
+    (small / "Nested/Added.lean").write_text("", encoding="utf-8")
+    assert contract.main() == 1
+    assert "Sumeragi.Nested.Added: in neither MODELS nor UNREGISTERED" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["Committee", "Example"])
+def test_check_rejects_an_entry_without_a_file(contract, small, capsys, name):
+    (small / f"{name}.lean").unlink()
+    assert contract.main() == 1
+    assert f"missing Lean module Sumeragi.{name}" in capsys.readouterr().err
+
+
+def test_check_rejects_a_module_in_both_tables(contract, small, monkeypatch, capsys):
+    monkeypatch.setattr(contract, "MODELS", {"Sumeragi.Committee": {}, "Sumeragi.Example": {}})
+    assert contract.main() == 1
+    assert "Sumeragi.Example: both registered in MODELS and listed in UNREGISTERED" in capsys.readouterr().err
+
+
+def test_check_accepts_one_known_reason_for_each_module(contract, small, monkeypatch, capsys):
+    monkeypatch.setattr(contract, "UNREGISTERED", {"reviewed by hand": ("Sumeragi.Example",)})
+    assert contract.main() == 1
+    assert "unknown reason for unregistered modules: reviewed by hand" in capsys.readouterr().err
+    twice = {reason: ("Sumeragi.Example",) for reason in ("witness or fixture", "design only")}
+    monkeypatch.setattr(contract, "UNREGISTERED", twice)
+    assert contract.main() == 1
+    assert "Sumeragi.Example: listed in UNREGISTERED more than once" in capsys.readouterr().err
+
+
+def test_the_named_scripts_compare_or_write_the_modules(contract):
+    """A module is compared by the script its reason names, and one translator writes a generated one."""
+    prefix = "compared by "
+    for reason, names in contract.UNREGISTERED.items():
+        if not reason.startswith(prefix):
+            continue
+        script = ROOT / "scripts/formal" / reason.removeprefix(prefix)
+        (tool,) = set(re.findall(r"tools/(\w+\.lean)", script.read_text(encoding="utf-8")))
+        text = (ROOT / "formal/lean/tools" / tool).read_text(encoding="utf-8")
+        rules = set(re.findall(r"\b(\w+)\.(\w*(?:Rust|Rules))\b", text))
+        for name in names:
+            module = (ROOT / "formal/lean" / name.replace(".", "/")).with_suffix(".lean").read_text(encoding="utf-8")
+            spaces = re.findall(r"^namespace Sumeragi\.(\w+)$", module, re.M)
+            defined = re.findall(r"^def (\w+)", module, re.M)
+            assert rules & {(space, rule) for space in spaces for rule in defined}, f"{tool} takes no rule from {name}"
+    scripts = [path.read_text(encoding="utf-8") for path in (ROOT / "scripts/formal").glob("*.py")]
+    for name in contract.UNREGISTERED["generated program"]:
+        output = re.compile(rf"""(OUTPUT|"output")\s*[=:].*\b{name.removeprefix("Sumeragi.")}\.lean""")
+        assert sum(bool(output.search(text)) for text in scripts) == 1, f"no single translator writes {name}"
+
+
+def test_the_proof_guide_states_the_current_counts(contract):
+    guide = (ROOT / "formal/lean/README.md").read_text(encoding="utf-8")
+    unregistered = sum(map(len, contract.UNREGISTERED.values()))
+    registered = len(contract.MODELS)
+    assert f"The table lists {registered} of the {registered + unregistered} modules" in guide
+    for reason, names in contract.UNREGISTERED.items():
+        label = re.sub(r"(\w+\.py)", r"`\1`", reason)
+        assert f"| {label} | {len(names)} |" in guide, reason

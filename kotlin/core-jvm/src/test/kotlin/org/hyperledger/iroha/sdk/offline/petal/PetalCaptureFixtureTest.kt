@@ -18,7 +18,7 @@ import org.hyperledger.iroha.sdk.offline.petal.PetalTestSupport.number
 import org.hyperledger.iroha.sdk.offline.petal.PetalTestSupport.text
 
 /**
- * Decodes the golden camera captures in `fixtures/petal/petal_captures_v5.json`.
+ * Decodes the golden camera captures in `fixtures/petal/petal_captures_v6.json`.
  *
  * Every conforming decoder must read the lanes named in `must_decode`, the turn
  * lanes named in `must_turn` and the kana lanes named in `must_kana`, must never
@@ -34,12 +34,12 @@ import org.hyperledger.iroha.sdk.offline.petal.PetalTestSupport.text
  * needs the local read for one field lane and `barrel-480p` the lens distortion
  * search, so they prove that all three are implemented faithfully; the sharp,
  * mirrored, covered and cut-off captures and both tracking pairs read every turn
- * lane, and the soft, blurred, veiled and distorted ones none. The four upright
+ * lane. The veiled capture recovers a single turn lane. The four upright
  * captures see both katakana bands: the sharp, older and soft 720p cameras read
  * all four kana lanes and the 480p one three.
  */
 class PetalCaptureFixtureTest {
-    private val doc: JsonObject = PetalTestSupport.loadFixture("petal_captures_v5.json")
+    private val doc: JsonObject = PetalTestSupport.loadFixture("petal_captures_v6.json")
 
     private fun lumaOf(entry: JsonObject, key: String = "luma_zlib_base64", sizes: JsonObject = entry): PetalLuma {
         val data = PetalTestSupport.inflateBase64(entry.text(key))
@@ -132,6 +132,42 @@ class PetalCaptureFixtureTest {
         }
         assertEquals(entry.text("reference_kana"), names.toString(), "$name: kana lanes read by the reference")
         return names.toString()
+    }
+
+    @Test
+    fun turnWindowsAreReusedAfterBlurEarlyStopAndSpillRecovery() {
+        val reader = PetalTurnReader()
+        val results = arrayOfNulls<PetalLaneResult>(PetalLayout.SECTORS)
+        val captures = doc.array("captures").associate { it.jsonObject.text("name") to it.jsonObject }
+        fun read(name: String, requested: String = "0123") {
+            val entry = captures.getValue(name)
+            val image = lumaOf(entry)
+            val frame = assertNotNull(PetalDecoder.decode(image).frame)
+            val skip = BooleanArray(results.size) { it.digitToChar() !in requested }
+            reader.read(image, frame, skip, results)
+            val expected = entry.text("reference_turned").filter { it in requested }
+            val data = entry.array("turn_data")
+            for ((sector, result) in results.withIndex()) {
+                if (sector.digitToChar() in expected) {
+                    val bytes = PetalTestSupport.hex(data[sector].jsonPrimitive.content)
+                    assertContentEquals(bytes, assertNotNull(result, "$name T$sector").data)
+                } else {
+                    assertNull(result, "$name T$sector")
+                }
+            }
+        }
+
+        // The blur fit samples future sectors even if no turns can be resolved.
+        read("soft-480p-blur1.9")
+        assertTrue(reader.cachedWindows in 1 until PetalTurns.TURN_CARRIERS * PetalLayout.SECTORS)
+        read("upright-legacy-720p", "0")
+        read("upright-soft-720p")
+        val retained = reader.cachedWindows
+        assertTrue(retained < PetalTurns.TURN_CARRIERS * PetalLayout.SECTORS)
+        read("soft-480p-blur1.9")
+        read("upright-legacy-720p", "0")
+        read("upright-soft-720p")
+        assertEquals(retained, reader.cachedWindows)
     }
 
     @Test
@@ -306,11 +342,11 @@ class PetalCaptureFixtureTest {
                 assertTrue(letter in sessionMerged, "$name: the session did not recover lane $letter (merged $sessionMerged)")
             }
             assertTrue(stats.merges > 0, "$name: no merge")
-            // what the Rust reference merges, bit for bit: the four captures' mean, and the session
-            // merging two, then three, then four held captures
+            // Rust recovers 013 after two captures and 2 after three. No further
+            // attempt is needed when the fourth capture arrives.
             assertEquals(referenceMerges.getValue(name), mergedCounts(results), "$name: corrected/erasures of the merge")
             assertEquals(referenceSessionMerges.getValue(name), sessionMerged, "$name: lanes the session merged")
-            assertEquals(3L, stats.merges, name)
+            assertEquals(2L, stats.merges, name)
             assertEquals(sessionMerged.length.toLong(), stats.mergedLanes, name)
             // merged lanes are not single-capture reads: no turn lane rides on them
             assertEquals(0L, stats.turnLanes, name)
@@ -370,144 +406,144 @@ class PetalCaptureFixtureTest {
     private val referenceReadings = mapOf(
         "clean-512" to ReferenceReading(
             listOf(
-                "3fdfff8ddf52cda6", "bee412d9ed20c9b7", "3f97a166fceb58cc",
-                "3eecebfdbcab1e3c", "3fdffff276f1c000", "40641ea0f6b7c8d5",
-                "3e573f675e4559bb", "be5597a69185da0c", "3ff0000000000000",
+                "3fe00005259388e5", "3ef24cb73c10f14b", "bf54964e2393876f",
+                "bb7950cc89835c48", "3fe0005a2d889eac", "40641ee29f012451",
+                "baef15e3688984d0", "3e724cb73c11014a", "3ff0000000000000",
             ),
             "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:0/0 3:0/0", 0,
             "P0:0/0 K0:0/0 P1:0/0 K1:0/0", "0:0/8/298 1:0/8/298",
         ),
         "modern-720p-rotated" to ReferenceReading(
             listOf(
-                "3fd9e008ae2bd201", "bfd0656f6355bcad", "4082f508a824e44c",
-                "3fd31e537512ef36", "3fd90bc6fa9f7169", "401fa3c02acb15ab",
-                "3f0532b87b63e680", "3f0952a53b9fed37", "3ff0000000000000",
+                "3fd9e02655bf6573", "bfd06566557dc13b", "4082f5090db9fbfc",
+                "3fd31e6b2bebac4a", "3fd90bc23a84a170", "401f9fb765105a06",
+                "3f053420721d9187", "3f09529c95202550", "3ff0000000000000",
             ),
             "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:0/0 3:0/0", 2,
-            "P0:- K0:- P1:3/0 K1:7/0", "0:1/6/234 1:2/7/286",
+            "P0:13/13 K0:- P1:3/0 K1:7/0", "0:1/6/234 1:2/7/286",
         ),
         "legacy-540p-tilted" to ReferenceReading(
             listOf(
-                "bfd552cab4a0bdb1", "3fca44b7862fdeec", "408340dc489ba43a",
-                "bfbd1d5b905b47b4", "bfd5ee9237a5b0ff", "40806d21e330ca93",
-                "3f181826b18cc906", "3f1c8eca58e40851", "3ff0000000000000",
+                "bfd552fc29ffb223", "3fca4468e45c17b0", "408340e240daf5b7",
+                "bfbd1e9be0887c93", "bfd5ee9f220f2f5b", "40806d2ae30b9ccd",
+                "3f1815b280a65df0", "3f1c8ddcb2ea0042", "3ff0000000000000",
             ),
             "0000000000000000", 2, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 3,
             "P0:- K0:- P1:8/0 K1:-", "0:3/5/188 1:3/6/255",
         ),
         "soft-480p-blur1.9" to ReferenceReading(
             listOf(
-                "bfc22178f04e1e64", "bfd48033c546793b", "408066360226465e",
-                "3fd12a348896bf5e", "bfc1505fb5e40897", "406287ef0fa82d6e",
-                "bf1c53c29b500535", "bf165063ddb10711", "3ff0000000000000",
+                "bfc215044d3c15a0", "bfd473c2b716d0e7", "408062b44ce597c1",
+                "3fd121bbe8b8bd9e", "bfc1449a730742a1", "40628e3cad3c4895",
+                "bf1c314289982493", "bf1635527c3cb678", "3ff0000000000000",
             ),
-            "0000000000000000", 1, false, "D:0/0 0:3/0 1:4/0 2:11/0 3:3/0", "0:- 1:- 2:- 3:-", 5,
-            "P0:- K0:- P1:- K1:-", "0:4/5/285 1:4/4/245",
+            "3f8eb851eb851eb8", 1, false, "D:0/0 0:2/0 1:8/0 2:11/0 3:10/0", "0:- 1:- 2:- 3:-", 5,
+            "P0:12/8 K0:- P1:15/13 K1:-", "0:4/5/285 1:4/4/242",
         ),
         "small-480p" to ReferenceReading(
             listOf(
-                "3fb74b5bb9090c74", "3fd5b9ca94c22997", "4058e6e53b3d28cb",
-                "bfd5ba0841a8824e", "3fb7464ec09b81b9", "4076f41b31190b2d",
-                "3e8145127b8058e2", "be86fc0550f28051", "3ff0000000000000",
+                "3fb74aed2da319b8", "3fd5b98fd680cef7", "4058e722a6f8981b",
+                "bfd5b9fb399e9d08", "3fb745a9e1469d31", "4076f419bddc139e",
+                "3e7ecbbb1f80190e", "be893fd25d74bf8f", "3ff0000000000000",
             ),
-            "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 4,
-            "P0:2/0 K0:- P1:1/0 K1:-", "0:4/6/294 1:4/6/294",
+            "0000000000000000", 3, false, "D:0/0 0:1/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 4,
+            "P0:2/0 K0:7/7 P1:0/0 K1:9/7", "0:4/6/294 1:4/6/294",
         ),
         "selfie-mirrored-540p" to ReferenceReading(
             listOf(
-                "bfd8d0b4f8dc45ce", "3fb60e87caf54e18", "40838bb442f72eb4",
-                "3fba99faafec8dd4", "3fd8200d5825dbff", "4032cf1d0b089819",
-                "3e65e3b3c6ed141a", "bf031ceadf99a021", "3ff0000000000000",
+                "bfd8d099aeccb78a", "3fb60e525c121639", "40838bb4f09b2f3a",
+                "3fba9a8f89de2f77", "3fd82007785bd8b4", "4032ceb075934198",
+                "3e6c80cbf20b78df", "bf031cee168e39fc", "3ff0000000000000",
             ),
             "0000000000000000", 1, true, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:0/0 3:0/0", 2,
             "P0:- K0:- P1:- K1:-", "0:2/5/145 1:2/4/110",
         ),
         "overexposed-540p" to ReferenceReading(
             listOf(
-                "3fd64b2d160af7cf", "bfc420af24e07fb1", "4079b04de9a626ce",
-                "3fc7b9f996dc010a", "3fd5d6f5b4bca05d", "401538874739992c",
-                "3f01fa5e1883a6f7", "3f06441201ef7bbb", "3ff0000000000000",
+                "3fd64b402383df5d", "bfc420c478b713cd", "4079b04d85e00c94",
+                "3fc7ba07bd7e3988", "3fd5d6f76bf82ae6", "4015385f25bc3b09",
+                "3f01fb2eb3ddf703", "3f06439e40742f88", "3ff0000000000000",
             ),
-            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:10/0 2:- 3:-", 3,
-            "P0:- K0:- P1:12/8 K1:-", "0:2/5/207 1:2/6/250",
+            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:23/9 1:23/9 2:10/0 3:14/0", 3,
+            "P0:- K0:- P1:12/8 K1:28/23", "0:2/5/207 1:2/6/250",
         ),
         "veiled-720p" to ReferenceReading(
             listOf(
-                "bfc0365d22b48a29", "3fe33889d4c2bbaa", "407ed85e07c16b1d",
-                "bfdf4c000f054092", "bfc0abf548cfc139", "40861c367ebb6504",
-                "3f18f8eea571ebfb", "3f1d6ee482a381de", "3ff0000000000000",
+                "bfc03635ecb20745", "3fe3387767d01f94", "407ed855ea988194",
+                "bfdf4bfd0be64507", "bfc0ac05061c9428", "40861c34dd026cc5",
+                "3f18f916b4a7b13f", "3f1d6e12910a4cdc", "3ff0000000000000",
             ),
-            "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 3,
-            "P0:6/0 K0:16/0 P1:0/0 K1:9/0", "0:2/6/283 1:2/8/298",
+            "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:20/4 3:-", 3,
+            "P0:6/0 K0:16/0 P1:0/0 K1:10/0", "0:2/6/283 1:2/8/298",
         ),
         "shadow-band-540p" to ReferenceReading(
             listOf(
-                "3fdc6a322736a5ec", "bfafc71aac347787", "4071c8051105d191",
-                "3fafee546c038a6c", "3fdc6aedff78bf88", "4025a5b107d6b00c",
-                "be73b818d805ad2e", "3e9d3cb223ffb43b", "3ff0000000000000",
+                "3fdc6a26037d2696", "bfafc521f7a13eb1", "4071c7e38786782f",
+                "3fafee22fdd5c0f6", "3fdc6b07e1e64cda", "4025a58f3a79ac97",
+                "be78066918199379", "3e9ef3a63aef5ee6", "3ff0000000000000",
             ),
-            "0000000000000000", 0, false, "D:- 0:0/0 1:15/11 2:10/0 3:11/0", "0:5/0 1:6/0 2:3/0 3:9/0", 2,
+            "0000000000000000", 0, false, "D:- 0:1/0 1:13/5 2:11/0 3:10/0", "0:7/0 1:5/0 2:1/0 3:8/0", 2,
             "P0:- K0:- P1:- K1:-", "0:1/3/44 1:1/3/44",
         ),
         "hidden-corner-540p" to ReferenceReading(
             listOf(
-                "bfd7b3937fd531d2", "bfbd8bac91abe4af", "40876e6e51ac7558",
-                "3fc353bece274026", "bfd800c433f34e8b", "4078c99a2fe3329c",
-                "3f03493960fc473f", "3f09f1db3f0bc982", "3ff0000000000000",
+                "bfd7b3c07b10e12c", "bfbd8d28bc554ba6", "40876e65221b5c12",
+                "3fc352f29756d02d", "bfd800b873acf197", "4078c998e2aa7964",
+                "3f0342f020050770", "3f09e3b31e296719", "3ff0000000000000",
             ),
             "0000000000000000", 2, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:0/0 3:0/0", 2,
             "P0:- K0:- P1:- K1:-", "0:2/5/146 1:2/5/184",
         ),
         "cut-corner-720p" to ReferenceReading(
             listOf(
-                "3fd643cc1e754c38", "bfd644e7505e01f6", "4084cceabc83ea78",
-                "3fd644e395a7941d", "3fd64692a123ccf5", "405682f988221c02",
-                "be7fe54208f4295c", "3e7d26eefdd5c34e", "3ff0000000000000",
+                "3fd64347e1528e42", "bfd6450226308aea", "4084cce662da3b3f",
+                "3fd6448c07877001", "3fd6464f2c18d576", "4056833b88312f7b",
+                "be84702523ba9ac8", "3e759fe0c2df88bc", "3ff0000000000000",
             ),
             "0000000000000000", 1, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:0/0 3:0/0", 1,
             "P0:1/0 K0:1/0 P1:- K1:-", "0:1/7/296 1:1/4/179",
         ),
         "barrel-480p" to ReferenceReading(
             listOf(
-                "3fd4be076556447d", "bfba58133b2cdc5c", "406acb20591a5813",
-                "3fbe33e55b66e401", "3fd56642d3111452", "402c1a393810f225",
-                "3e7009da8aaa04df", "3f0830ea4e0a30a7", "3ff0000000000000",
+                "3fd4bded61c6df62", "bfba57a6059a2969", "406acb308089b68a",
+                "3fbe336f235c712d", "3fd56612f44dc1a1", "402c1eb8fc8573b6",
+                "3e730691cad1459a", "3f0830afd429ed4e", "3ff0000000000000",
             ),
-            "bfbeb851eb851eb8", 0, false, "D:0/0 0:0/0 1:0/0 2:1/0 3:0/0", "0:- 1:- 2:- 3:-", 3,
-            "P0:- K0:- P1:- K1:-", "0:3/4/191 1:3/5/224",
+            "bfbeb851eb851eb8", 0, false, "D:0/0 0:2/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 3,
+            "P0:- K0:- P1:15/13 K1:-", "0:3/4/191 1:3/5/224",
         ),
         "upright-720p" to ReferenceReading(
             listOf(
-                "bf5ba008bcd3ce40", "bfe305b4351d847d", "408f2dc962b27a0c",
-                "3fe4daa9ff0297f8", "bf9f9bbac0ccb7fc", "404c20ee2bf32de8",
-                "3f10fbbdde986951", "3f0c268441949c72", "3ff0000000000000",
+                "bf5b7f17169ef932", "bfe305adfb995aa6", "408f2dd549d9b1d2",
+                "3fe4dab16c990645", "bf9f9b5c42346562", "404c20cbebe70da7",
+                "3f10fca3e9e84ed6", "3f0c2797409d504f", "3ff0000000000000",
             ),
             "0000000000000000", 1, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:0/0 3:0/0", 1,
             "P0:0/0 K0:0/0 P1:0/0 K1:0/0", "0:1/8/298 1:1/8/298",
         ),
         "upright-legacy-720p" to ReferenceReading(
             listOf(
-                "bf734d40ac63f708", "3fe61e44ff163189", "407880e9607d4b5f",
-                "bfe2553b6a775243", "bf81488654367b8f", "4085a07431cc8701",
-                "3f1b98d565bc7e82", "3f204092cb09d266", "3ff0000000000000",
+                "bf73354c75bef4ba", "3fe61e9a247b10cb", "407880c400c8cead",
+                "bfe255640ecf3e13", "bf8145209dfbfa3c", "4085a0a9fba126fe",
+                "3f1b9b5650552013", "3f2041e993d8d7ab", "3ff0000000000000",
             ),
-            "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:3/0 2:2/0 3:0/0", 2,
+            "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:14/0 1:3/0 2:0/0 3:1/0", 2,
             "P0:0/0 K0:15/0 P1:0/0 K1:10/0", "0:2/8/298 1:2/8/298",
         ),
         "upright-soft-720p" to ReferenceReading(
             listOf(
-                "3fb6700af200cd27", "bfe2ed6b4977dcb9", "408b60b557e2a78c",
-                "3fe1b2e8d456cfc5", "3fb020bd192c8960", "40402cbf8da2dbed",
-                "3e7451548694003b", "bf116f756e0f9278", "3ff0000000000000",
+                "3fb670923f1fde5b", "bfe2ed6a3fc993c5", "408b60b17a220ea7",
+                "3fe1b2f9769ca6bd", "3fb020d23e134ac4", "40402d0a09c0f411",
+                "3e77e38023d6efd4", "bf116f1c9540c5dd", "3ff0000000000000",
             ),
-            "0000000000000000", 1, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 3,
+            "0000000000000000", 1, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:12/7 1:17/9 2:21/9 3:-", 3,
             "P0:0/0 K0:0/0 P1:2/0 K1:6/0", "0:3/8/298 1:3/6/290",
         ),
         "upright-480p" to ReferenceReading(
             listOf(
-                "3f8dc022d717619e", "3fdc2b98bc136eac", "40593c7f88af9782",
-                "bfda950706d8595d", "3fa1c881091abe19", "407bd46ee0463187",
-                "3e65fbcc4a6e6285", "3f16281589005824", "3ff0000000000000",
+                "3f8dc1e177699592", "3fdc2b5d131e9d11", "40593c5231011436",
+                "bfda94e6cd0fdc04", "3fa1c7e0e6bfef1c", "407bd463c11ed862",
+                "3e6caaf438674604", "3f1626796129fed2", "3ff0000000000000",
             ),
             "0000000000000000", 3, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:- 1:- 2:- 3:-", 3,
             "P0:12/8 K0:- P1:0/0 K1:0/0", "0:3/5/205 1:3/8/298",
@@ -517,32 +553,32 @@ class PetalCaptureFixtureTest {
     private val referenceTracks = mapOf(
         "steady-hand-540p" to ReferenceReading(
             listOf(
-                "3fd3fe3727a3225f", "bfc6d6c19bf0ba9c", "407ab75dae2089a8",
-                "3fc8fc47dbb4e82c", "3fd483384ee94185", "401d0353fa850028",
-                "3e4e13866530f1b1", "3f0181ce3d3cf047", "3ff0000000000000",
+                "3fd3fe3ad1862f3a", "bfc6d70cbd1cdc60", "407ab768b4856768",
+                "3fc8fc502c88e419", "3fd483076a84ea7d", "401d0506e89a307c",
+                "3e566318696b5bf5", "3f017f33525d588b", "3ff0000000000000",
             ),
-            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:1/0 1:0/0 2:1/0 3:0/0", 2,
-            "P0:- K0:- P1:- K1:-", "0:2/6/219 1:2/6/243",
+            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:1/0 3:1/0", 2,
+            "P0:14/13 K0:- P1:13/13 K1:31/29", "0:2/6/219 1:2/6/243",
         ),
         "thumb-arrives-540p" to ReferenceReading(
             listOf(
-                "3fd4e787425acb92", "bfc6cf93a574b93b", "407976eddc59137b",
-                "3fc9220fffe4adc3", "3fd57315c2f843cf", "401617f8a4f3f7a7",
-                "3e9a526a0595628f", "3f03719795f336a1", "3ff0000000000000",
+                "3fd4e786561bd70c", "bfc6cf905f37c54c", "407976ee071bcf15",
+                "3fc922185e86cef5", "3fd573017e92f9b4", "4016185c4f58b072",
+                "3e9aa596b29ff90a", "3f0370e79c43662d", "3ff0000000000000",
             ),
-            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:0/0 1:0/0 2:0/0 3:0/0", 2,
-            "P0:- K0:- P1:- K1:-", "0:2/5/214 1:2/6/225",
+            "0000000000000000", 0, false, "D:0/0 0:0/0 1:0/0 2:0/0 3:0/0", "0:1/0 1:0/0 2:0/0 3:0/0", 2,
+            "P0:- K0:- P1:13/13 K1:-", "0:2/5/214 1:2/6/225",
         ),
     )
 
     /** The four-capture merge of each merge set as the Rust reference reads it (`merge_fields`). */
     private val referenceMerges = mapOf(
-        "noisy-480p" to "0:5/0 1:10/0 2:- 3:11/0",
-        "mixed-frames-480p" to "0:7/0 1:9/0 2:- 3:7/0",
+        "noisy-480p" to "0:6/0 1:9/0 2:9/0 3:6/0",
+        "mixed-frames-480p" to "0:2/0 1:6/0 2:10/0 3:9/0",
     )
 
     /** The lanes a reference `ScanSession` merges from the noisy set, in the order it offers them. */
-    private val referenceSessionMerges = mapOf("noisy-480p" to "013")
+    private val referenceSessionMerges = mapOf("noisy-480p" to "0132")
 
     private fun bits(value: Double): String = String.format("%016x", java.lang.Double.doubleToRawLongBits(value))
 
@@ -580,7 +616,12 @@ class PetalCaptureFixtureTest {
         assertEquals(expected.turnLanes, turnCounts(PetalTurns.readTurns(image, frame)), "$name: corrected/erasures per turn lane")
         val observed = assertNotNull(PetalTurns.observedTurns(image, frame), "$name: carriers")
         assertEquals(PetalTurns.TURN_BLURS[expected.fittedBlur], observed.blur, "$name: fitted blur")
-        assertEquals(PetalLayout.SECTORS * PetalTurns.TURN_CARRIERS, observed.carriers.size, "$name: carriers")
+        val carriers = frame.fields.withIndex().sumOf { (sector, field) ->
+            val word = PetalLanes.encodeLane(PetalLane.field(sector), assertNotNull(field).data)
+            val lit = word.sumOf { Integer.bitCount(it.toInt() and 0xFF) }
+            if (lit < 360) 0 else minOf(lit / 4, 106) * 4
+        }
+        assertEquals(carriers, observed.carriers.size, "$name: carriers")
         assertEquals(expected.kanaLanes, kanaCounts(PetalKana.readKana(image, frame, headerOf(frame))), "$name: corrected/erasures per kana lane")
         assertEquals(expected.kanaBands, bandReadings(image, frame), "$name: kana blur, pilots and tiles read per band")
     }
@@ -622,7 +663,8 @@ class PetalCaptureFixtureTest {
             PetalDecoder.readSectors(levels, 0, level, workspace)
             val levelLanes = PetalLane.FIELDS.filter { level[it.sector] != null }.joinToString("") { it.letter.toString() }
             // what the Rust reference's level read alone decodes under the decoded pose
-            assertEquals(if (name == "shadow-band-540p") "012" else "0123", levelLanes, "$name: lanes of the level read")
+            val expected = if (name == "shadow-band-540p") "012" else "0123"
+            assertEquals(expected, levelLanes, "$name: lanes of the level read")
             // decode keeps every lane the level read has and takes the others from the local read
             for (lane in PetalLane.FIELDS) {
                 level[lane.sector]?.let { assertEquals(it, decoded.lane(lane), "$name: $lane from the level read") }
@@ -646,7 +688,7 @@ class PetalCaptureFixtureTest {
     fun recordedLaneDataIsAValidCodewordOfItsStream() {
         val payload = PetalTestSupport.hex(doc.text("payload_hex"))
         val encoder = PetalStreamEncoder(payload, doc.number("payload_kind").toInt())
-        val stream = PetalTestSupport.loadFixture("petal_stream_v5.json").array("streams")
+        val stream = PetalTestSupport.loadFixture("petal_stream_v6.json").array("streams")
             .map { it.jsonObject }.single { it.text("name") == "one-pass" }
         assertContentEquals(stream.hexBytes("payload_hex"), payload)
         fun checkTurns(name: String, entry: JsonObject, data: PetalFrameLanes) {

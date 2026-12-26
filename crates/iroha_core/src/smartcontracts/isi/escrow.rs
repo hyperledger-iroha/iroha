@@ -1,4 +1,6 @@
 //! Native asset escrow instruction handlers.
+pub mod account_reads;
+pub(super) mod account_settlement;
 pub(crate) mod controlled;
 pub(crate) mod controlled_waterfall;
 use super::{Error, Execute, asset::isi::assert_numeric_spec_with};
@@ -10,7 +12,6 @@ use crate::{
     state::{StateReadOnly, StateTransaction, WorldReadOnly},
 };
 use eyre::Result;
-use iroha_crypto::derive_non_signing_ed25519_public_key;
 #[cfg(test)]
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 #[cfg(test)]
@@ -62,6 +63,10 @@ pub(in crate::smartcontracts::isi) enum VerifiedNativeEscrowPurpose {
     },
     Retained {
         escrow_id: EscrowId,
+    },
+    AccountSettlement {
+        escrow_id: EscrowId,
+        evidence: iroha_crypto::Hash,
     },
     CustodyPartition {
         parent_id: EscrowId,
@@ -160,7 +165,6 @@ impl VerifiedNativeEscrowMovement {
 }
 /// Permission name required to resolve disputed native escrows.
 pub const CAN_RESOLVE_ESCROW_DISPUTE: &str = "CanResolveEscrowDispute";
-const ESCROW_CUSTODY_ACCOUNT_DOMAIN: &str = "iroha-native-asset-escrow-v1";
 const ORDERBOOK_ORDER_LOCK_MARKER_KEY_PREFIX: &str = "sorafs_orderbook_order_lock_marker_v1_";
 const ORDERBOOK_ORDER_LOCK_MARKER_VALUE: &[u8] = b"v1";
 const ORDERBOOK_CHANNEL_LOCK_MARKER_KEY_PREFIX: &str = "sorafs_orderbook_channel_lock_marker_v1_";
@@ -374,6 +378,28 @@ fn reject_native_orderbook_lock(
     }
     Ok(())
 }
+
+/// Refuse a draw, cancel or expiry of a funding lock that a registered private-settlement
+/// bundle pins.
+///
+/// Only that bundle's Finalize moves a pinned lock; its own millisecond expiry is suspended
+/// until Abort or the bundle's expiry height releases the pin. Every escrow row write also
+/// refuses a pinned lock, so a path that skips this early check still cannot move it.
+fn reject_pinned_lock(
+    world: &impl WorldReadOnly,
+    escrow_id: &EscrowId,
+    operation: &str,
+) -> Result<(), Error> {
+    if crate::private_settlement::global_state::private_settlement_lock_pinned_v1(
+        world.private_settlement_staged_locks(),
+        escrow_id,
+    ) {
+        return Err(validation_err(format!(
+            "funding locks pinned by a private-settlement bundle cannot be {operation}"
+        )));
+    }
+    Ok(())
+}
 /// Derive the deterministic protocol custody account for an escrow.
 pub fn escrow_custody_account_id(
     network_id: &iroha_data_model::NetworkId,
@@ -381,15 +407,14 @@ pub fn escrow_custody_account_id(
     asset_definition: &AssetDefinitionId,
 ) -> AccountId {
     let asset_definition = asset_definition.to_string();
-    let public_key = derive_non_signing_ed25519_public_key(
-        ESCROW_CUSTODY_ACCOUNT_DOMAIN.as_bytes(),
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
         &[
             network_id.as_bytes(),
             escrow_id.as_hash().as_ref(),
             asset_definition.as_bytes(),
         ],
-    );
-    AccountId::new(public_key)
+    )
 }
 fn has_permission(
     state_transaction: &StateTransaction<'_, '_>,
@@ -491,6 +516,24 @@ pub(crate) fn open_orderbook_order_asset_lock(
         .cloned()
         .ok_or_else(|| validation_err("new native orderbook bid lock disappeared"))
 }
+/// Does the custody balance back the recorded remainder of an orderbook lock?
+///
+/// Custody addresses are public, so any account can send funds to one. The reliability rules
+/// ignore such a surplus: every movement uses recorded amounts, and a surplus stays where its
+/// sender put it. The original rules require the exact remainder.
+fn orderbook_custody_covers(
+    state_transaction: &StateTransaction<'_, '_>,
+    balance: &Quantity,
+    remaining: &Quantity,
+) -> Result<bool, Error> {
+    if balance == remaining {
+        return Ok(true);
+    }
+    let surplus_allowed =
+        crate::runtime::sorafs_reliability_enabled(state_transaction.world.runtime_selection.get())
+            .map_err(|error| validation_err(&error.to_string()))?;
+    Ok(surplus_allowed && balance > remaining)
+}
 fn validate_native_orderbook_lock_record(
     state_transaction: &StateTransaction<'_, '_>,
     escrow_id: &EscrowId,
@@ -546,7 +589,11 @@ fn validate_native_orderbook_lock_record(
         .assets
         .get(&resolved_custody_asset)
         .map_or_else(Quantity::zero, |value| value.as_ref().clone());
-    if custody_balance != record.remaining_amount {
+    if !orderbook_custody_covers(
+        state_transaction,
+        &custody_balance,
+        &record.remaining_amount,
+    )? {
         return Err(validation_err(
             "native orderbook custody balance does not match its asset-lock record",
         ));
@@ -853,7 +900,11 @@ pub(crate) fn partition_orderbook_asset_lock(
         .get(&resolved_parent_custody_asset)
         .map(|value| value.as_ref().clone())
         .ok_or_else(|| validation_err("orderbook bid custody balance is missing"))?;
-    if parent_custody_balance != parent.remaining_amount {
+    if !orderbook_custody_covers(
+        state_transaction,
+        &parent_custody_balance,
+        &parent.remaining_amount,
+    )? {
         return Err(validation_err(
             "orderbook bid custody balance does not match its asset-lock record",
         ));
@@ -1123,7 +1174,7 @@ pub(crate) fn settle_orderbook_asset_lock(
         .get(&event_source_id)
         .map(|value| value.as_ref().clone())
         .ok_or_else(|| validation_err("orderbook settlement custody balance is missing"))?;
-    if source_balance != record.remaining_amount {
+    if !orderbook_custody_covers(state_transaction, &source_balance, &record.remaining_amount)? {
         return Err(validation_err(
             "orderbook settlement custody balance does not match the asset-lock record",
         ));
@@ -1191,31 +1242,58 @@ pub(crate) fn is_native_escrow_custody_asset(
             .world
             .game_custody_by_account
             .get(resolved_id.account())
-            .and_then(|id| state_transaction.world.game_sessions.get(id))
-            .is_some_and(|session| session.asset_definition == *resolved_id.definition())
-        || state_transaction
-            .world
-            .asset_escrows
-            .iter()
-            .any(|(_, record)| {
-                record.asset_definition == *resolved_id.definition()
-                    && record.custody == *resolved_id.account()
+            .is_some_and(|id| {
+                if crate::runtime::stock_replay::selected(
+                    state_transaction.world.runtime_selection.get(),
+                ) {
+                    state_transaction
+                        .world
+                        .replay_game_sessions
+                        .get(id)
+                        .is_some_and(|session| {
+                            session.asset_definition == *resolved_id.definition()
+                        })
+                } else {
+                    state_transaction
+                        .world
+                        .game_sessions
+                        .get(id)
+                        .is_some_and(|session| {
+                            session.asset_definition == *resolved_id.definition()
+                        })
+                }
             })
-        || state_transaction
-            .world
-            .vpn_leases
-            .iter()
-            .any(|(_, record)| {
-                record.asset_definition == *resolved_id.definition()
-                    && record.custody_account_id == *resolved_id.account()
-            }))
+        || (!state_transaction.world.asset_escrows.is_empty()
+            && state_transaction
+                .world
+                .asset_escrows
+                .iter()
+                .any(|(_, record)| {
+                    record.asset_definition == *resolved_id.definition()
+                        && record.custody == *resolved_id.account()
+                }))
+        // Every lease names a protocol account (`validate_static_vpn_quote`). Closed leases stay
+        // in the State, so other accounts must not pay for a walk through all of them.
+        || (resolved_id.account().class() == iroha_data_model::account::AccountClass::Protocol
+            && state_transaction
+                .world
+                .vpn_leases
+                .iter()
+                .any(|(_, record)| {
+                    record.asset_definition == *resolved_id.definition()
+                        && record.custody_account_id == *resolved_id.account()
+                }))
+        || super::kaigi::settlement::is_kaigi_usage_custody(
+            state_transaction,
+            resolved_id.account(),
+        ))
 }
 /// Reject retiring asset definitions while native escrow custody still depends on them.
 ///
 /// Unregistering an asset definition (directly or through its domain) deletes
 /// every balance of that definition, including the deterministic custody
-/// buckets of marketplace escrows, asset locks, conditional escrows and VPN
-/// leases. Such a definition is retained while any of those records is still
+/// buckets of marketplace escrows, asset locks, conditional escrows, VPN
+/// leases and Kaigi deposits. Such a definition is retained while any of those records is still
 /// active or its custody bucket still holds a balance; the record must first
 /// reach its release, refund or expiry terminal path. Closed records with empty
 /// custody remain as audit history and do not block retirement.
@@ -1269,9 +1347,26 @@ pub(crate) fn ensure_asset_definitions_not_retained_by_native_escrows(
             lease.asset_definition
         )));
     }
+    if let Some((id, call)) = state_transaction
+        .world
+        .kaigi_calls
+        .iter()
+        .find(|(_, call)| {
+            call.open_deposits > 0
+                && call
+                    .tariff
+                    .as_ref()
+                    .is_some_and(|tariff| definitions.contains(&tariff.asset))
+        })
+    {
+        return Err(validation_err(format!(
+            "cannot {context}: Kaigi {id} still holds {} deposits in that asset; refund them first",
+            call.open_deposits
+        )));
+    }
     Ok(())
 }
-/// Return whether an account is retained as native-escrow or VPN-lease custody.
+/// Return whether an account is retained as native-escrow, VPN-lease or Kaigi custody.
 ///
 /// Closed records remain authoritative: removing their accounts would destroy audit history and
 /// any unexpected residual balance instead of surfacing the violated zero-balance invariant.
@@ -1295,6 +1390,7 @@ pub(crate) fn is_protocol_escrow_custody_account(
             .vpn_leases
             .iter()
             .any(|(_, record)| record.custody_account_id == *account_id)
+        || super::kaigi::settlement::is_kaigi_usage_custody(state_transaction, account_id)
 }
 impl Execute for OpenAssetEscrow {
     fn execute(
@@ -1864,6 +1960,11 @@ fn execute_drawdown_asset_lock(
         &instruction.escrow_id,
         "drawn down",
     )?;
+    reject_pinned_lock(
+        state_transaction.world(),
+        &instruction.escrow_id,
+        "drawn down",
+    )?;
     if record.status != AssetEscrowStatus::Locked {
         return Err(validation_err("only locked asset locks can be drawn down"));
     }
@@ -1966,6 +2067,11 @@ fn execute_cancel_asset_lock(
         &instruction.escrow_id,
         "cancelled",
     )?;
+    reject_pinned_lock(
+        state_transaction.world(),
+        &instruction.escrow_id,
+        "cancelled",
+    )?;
     if record.status != AssetEscrowStatus::Locked {
         return Err(validation_err("only locked asset locks can be cancelled"));
     }
@@ -2046,6 +2152,7 @@ fn execute_expire_asset_lock(
     };
     ensure_asset_lock(&record)?;
     reject_native_orderbook_lock(state_transaction.world(), &instruction.escrow_id, "expired")?;
+    reject_pinned_lock(state_transaction.world(), &instruction.escrow_id, "expired")?;
     if record.status != AssetEscrowStatus::Locked {
         return Err(validation_err("only locked asset locks can expire"));
     }
@@ -2818,6 +2925,7 @@ impl ValidQuery for FindAssetEscrowsByStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("escrow/account_reads_tests.rs");
     include!("escrow/native_capture_tests.rs");
     use crate::state::State;
     use iroha_data_model::{
@@ -2839,12 +2947,15 @@ mod tests {
     use iroha_model_base::domain::DomainId;
     use iroha_primitives::{json::Json, numeric::Numeric};
     use std::{collections::BTreeMap, sync::Arc};
-    fn fixture_account(label: &str) -> AccountId {
+    fn fixture_key(label: &str) -> iroha_crypto::PublicKey {
         let seed: Vec<u8> = label.as_bytes().iter().copied().cycle().take(32).collect();
         let (public_key, _) = KeyPair::try_from_seed(seed, Algorithm::Ed25519)
             .expect("derive escrow fixture account key")
             .into_parts();
-        AccountId::new(public_key)
+        public_key
+    }
+    fn fixture_account(label: &str) -> AccountId {
+        AccountId::new(fixture_key(label))
     }
     fn fixture_asset_definition_domain() -> DomainId {
         DomainId::try_new("aitai", "universal").expect("domain id")
@@ -3076,6 +3187,8 @@ mod tests {
         );
         let mut block = state.block(block_header(&state, 1_000));
         let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0xD4; Hash::LENGTH]));
+        let ordinary = AssetId::new(asset_definition.clone(), seller.clone());
+        assert!(!is_native_escrow_custody_asset(&tx, &ordinary).unwrap());
         OpenConditionalEscrow::new(
             escrow_id,
             asset_definition.clone(),
@@ -3087,6 +3200,9 @@ mod tests {
         .execute(&seller, &mut tx)
         .expect("open conditional escrow");
         let custody = escrow_record(&tx, &escrow_id).custody;
+        let reserved = AssetId::new(asset_definition.clone(), custody.clone());
+        assert!(is_native_escrow_custody_asset(&tx, &reserved).unwrap());
+        assert!(!is_native_escrow_custody_asset(&tx, &ordinary).unwrap());
         let assert_retained = |error: Error, tx: &StateTransaction<'_, '_>| {
             assert!(
                 error.to_string().contains("retained by native escrow"),
@@ -3121,6 +3237,7 @@ mod tests {
             Quantity::from(40_u32)
         );
         assert_eq!(balance(&tx, &custody, &asset_definition), Quantity::zero());
+        assert!(is_native_escrow_custody_asset(&tx, &reserved).unwrap());
         ensure_asset_definitions_not_retained_by_native_escrows(
             &tx,
             &BTreeSet::from([asset_definition.clone()]),
@@ -3415,7 +3532,9 @@ mod tests {
             "same-label deployments with different genesis hashes need disjoint custody",
         );
         let mut public_seed_material = Vec::new();
-        public_seed_material.extend_from_slice(ESCROW_CUSTODY_ACCOUNT_DOMAIN.as_bytes());
+        public_seed_material.extend_from_slice(
+            iroha_data_model::account::protocol_domains::ESCROW_CUSTODY.as_bytes(),
+        );
         public_seed_material.extend_from_slice(network_id.as_bytes());
         public_seed_material.extend_from_slice(escrow_id.as_hash().as_ref());
         public_seed_material.extend_from_slice(asset_definition.to_string().as_bytes());
@@ -3786,6 +3905,438 @@ mod tests {
         );
     }
     #[test]
+    fn account_ticket_requires_a_live_native_debit_and_rejects_a_refund() {
+        use iroha_data_model::nexus::account_bridge::{
+            PrivateSettlementAccountBatchV1, PrivateSettlementAccountRowV1,
+            private_settlement_account_batch_authorization_v1,
+            private_settlement_account_funding_lock_id_v1,
+        };
+        use iroha_primitives::numeric::NumericSpec;
+        let payer = fixture_account("bridge-payer");
+        let recipient = fixture_account("bridge-recipient");
+        let third = fixture_account("bridge-third");
+        let first = fixture_asset_definition_id();
+        let second = AssetDefinitionId::derive_from_components(
+            fixture_asset_definition_domain(),
+            "bridge-second".parse().unwrap(),
+        );
+        let domain = Domain::new(fixture_asset_definition_domain()).build(&payer);
+        let definition = |a: &AssetDefinitionId| {
+            AssetDefinition::new(
+                a.clone(),
+                "bridge",
+                NumericSpec::integer(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            )
+            .build(&payer)
+        };
+        let basis = Quantity::from(100u32);
+        for cancel in [false, true] {
+            let world = crate::state::World::with_assets(
+                [domain.clone()],
+                [&payer, &recipient, &third].map(|a| Account::new(a.clone()).build(&payer)),
+                [definition(&first), definition(&second)],
+                [&first, &second]
+                    .map(|a| Asset::new(AssetId::new(a.clone(), payer.clone()), basis.clone())),
+                [],
+            );
+            let state = original_escrow_state(world);
+            let mut block = state.block(block_header(&state, 1_000));
+            let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"account-bridge"));
+            let network = *tx.network_id();
+            let row =
+                |n, asset: &AssetDefinitionId, owner: &AccountId| PrivateSettlementAccountRowV1 {
+                    ticket: [n; 32],
+                    bucket: AssetId::new(asset.clone(), owner.clone()),
+                    atomic_scale: 0,
+                    quantity: Quantity::from(40u32),
+                };
+            let plan = PrivateSettlementAccountBatchV1 {
+                network_id: network,
+                debits: vec![row(1, &first, &payer), row(2, &second, &payer)],
+                credits: vec![row(3, &second, &third), row(4, &first, &recipient)],
+            };
+            let digest = plan.authorization(2).unwrap();
+            // The funding locks Register would have pinned, in debit order.
+            let locks = plan
+                .debits
+                .iter()
+                .map(|debit| private_settlement_account_funding_lock_id_v1(network, &debit.ticket))
+                .collect::<Vec<_>>();
+            assert!(account_settlement::redeem(&mut tx, &plan, digest, &locks).is_err());
+            let evidence = private_settlement_account_batch_authorization_v1(network, &digest);
+            for debit in &plan.debits {
+                let id = private_settlement_account_funding_lock_id_v1(network, &debit.ticket);
+                OpenAssetLock::with_options(
+                    id,
+                    debit.bucket.definition().clone(),
+                    payer.clone(),
+                    debit.quantity.clone(),
+                    Some(payer.clone()),
+                    Some(10_000),
+                    vec![evidence],
+                )
+                .execute(&payer, &mut tx)
+                .unwrap();
+                assert_eq!(
+                    balance(&tx, &payer, debit.bucket.definition()),
+                    Quantity::from(60u32)
+                );
+                assert_eq!(
+                    balance(
+                        &tx,
+                        &escrow_record(&tx, &id).custody,
+                        debit.bucket.definition()
+                    ),
+                    debit.quantity
+                );
+            }
+            if cancel {
+                let debit = &plan.debits[1];
+                let id = private_settlement_account_funding_lock_id_v1(network, &debit.ticket);
+                CancelAssetLock::new(id, debit.quantity.clone())
+                    .execute(&payer, &mut tx)
+                    .unwrap();
+                assert!(account_settlement::redeem(&mut tx, &plan, digest, &locks).is_err());
+                assert_eq!(balance(&tx, &recipient, &first), Quantity::zero());
+                assert_eq!(balance(&tx, &third, &second), Quantity::zero());
+            } else {
+                assert!(account_settlement::redeem(&mut tx, &plan, [29; 32], &locks).is_err());
+                // Redemption accepts exactly the released locks, in debit order.
+                let reversed = [locks[1], locks[0]];
+                assert!(account_settlement::redeem(&mut tx, &plan, digest, &[]).is_err());
+                assert!(account_settlement::redeem(&mut tx, &plan, digest, &locks[..1]).is_err());
+                assert!(account_settlement::redeem(&mut tx, &plan, digest, &reversed).is_err());
+                account_settlement::redeem(&mut tx, &plan, digest, &locks).unwrap();
+                for row in &plan.credits {
+                    assert_eq!(
+                        balance(&tx, row.bucket.account(), row.bucket.definition()),
+                        row.quantity
+                    );
+                }
+                assert!(account_settlement::redeem(&mut tx, &plan, digest, &locks).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn account_ticket_redemption_tolerates_dust_sent_to_public_custody() {
+        use iroha_data_model::nexus::account_bridge::{
+            PrivateSettlementAccountBatchV1, PrivateSettlementAccountRowV1,
+            private_settlement_account_batch_authorization_v1,
+            private_settlement_account_funding_lock_id_v1,
+        };
+        use iroha_primitives::numeric::NumericSpec;
+        let payer = fixture_account("dust-payer");
+        let recipient = fixture_account("dust-recipient");
+        let stranger = fixture_account("dust-stranger");
+        let first = fixture_asset_definition_id();
+        let second = AssetDefinitionId::derive_from_components(
+            fixture_asset_definition_domain(),
+            "dust-second".parse().unwrap(),
+        );
+        let domain = Domain::new(fixture_asset_definition_domain()).build(&payer);
+        let definition = |a: &AssetDefinitionId| {
+            AssetDefinition::new(
+                a.clone(),
+                "dust",
+                NumericSpec::integer(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            )
+            .build(&payer)
+        };
+        let world = crate::state::World::with_assets(
+            [domain],
+            [&payer, &recipient, &stranger].map(|a| Account::new(a.clone()).build(&payer)),
+            [definition(&first), definition(&second)],
+            [
+                Asset::new(
+                    AssetId::new(first.clone(), payer.clone()),
+                    Quantity::from(100u32),
+                ),
+                Asset::new(
+                    AssetId::new(second.clone(), payer.clone()),
+                    Quantity::from(100u32),
+                ),
+                Asset::new(
+                    AssetId::new(first.clone(), stranger.clone()),
+                    Quantity::from(5u32),
+                ),
+            ],
+            [],
+        );
+        let state = original_escrow_state(world);
+        let mut block = state.block(block_header(&state, 1_000));
+        let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"account-bridge-dust"));
+        let network = *tx.network_id();
+        let row = |n, asset: &AssetDefinitionId, owner: &AccountId| PrivateSettlementAccountRowV1 {
+            ticket: [n; 32],
+            bucket: AssetId::new(asset.clone(), owner.clone()),
+            atomic_scale: 0,
+            quantity: Quantity::from(40u32),
+        };
+        let plan = PrivateSettlementAccountBatchV1 {
+            network_id: network,
+            debits: vec![row(1, &first, &payer), row(2, &second, &payer)],
+            credits: vec![row(3, &second, &recipient), row(4, &first, &recipient)],
+        };
+        let digest = plan.authorization(2).unwrap();
+        let evidence = private_settlement_account_batch_authorization_v1(network, &digest);
+        for debit in &plan.debits {
+            OpenAssetLock::with_options(
+                private_settlement_account_funding_lock_id_v1(network, &debit.ticket),
+                debit.bucket.definition().clone(),
+                payer.clone(),
+                debit.quantity.clone(),
+                Some(payer.clone()),
+                Some(10_000),
+                vec![evidence],
+            )
+            .execute(&payer, &mut tx)
+            .unwrap();
+        }
+        let id = private_settlement_account_funding_lock_id_v1(network, &plan.debits[0].ticket);
+        let custody = escrow_record(&tx, &id).custody;
+        // The lock id and its derived custody account are public once the funding
+        // block is applied; nothing refuses a generic credit into custody.
+        Transfer::asset_quantity(
+            AssetId::new(first.clone(), stranger.clone()),
+            1_u32,
+            custody.clone(),
+        )
+        .execute(&stranger, &mut tx)
+        .expect("a generic transfer into native lock custody is accepted");
+        assert_eq!(balance(&tx, &custody, &first), Quantity::from(41u32));
+        let locks = plan
+            .debits
+            .iter()
+            .map(|debit| private_settlement_account_funding_lock_id_v1(network, &debit.ticket))
+            .collect::<Vec<_>>();
+        account_settlement::redeem(&mut tx, &plan, digest, &locks)
+            .expect("dust in custody does not block redemption");
+        assert_eq!(balance(&tx, &recipient, &first), Quantity::from(40u32));
+        assert_eq!(balance(&tx, &recipient, &second), Quantity::from(40u32));
+        assert_eq!(
+            balance(&tx, &custody, &first),
+            Quantity::from(1u32),
+            "only the recorded amount is paid; the dust stays in closed custody"
+        );
+        let record = escrow_record(&tx, &id);
+        assert_eq!(record.status, AssetEscrowStatus::DrawnDown);
+        assert!(record.remaining_amount.is_zero());
+        assert!(account_settlement::redeem(&mut tx, &plan, digest, &locks).is_err());
+    }
+
+    #[test]
+    fn account_settlement_movement_requires_the_exact_live_lock_evidence_and_custody() {
+        use iroha_data_model::nexus::account_bridge::private_settlement_account_funding_lock_id_v1;
+        use iroha_primitives::numeric::NumericSpec;
+        let payer = fixture_account("movement-payer");
+        let recipient = fixture_account("movement-recipient");
+        let asset = fixture_asset_definition_id();
+        let other = AssetDefinitionId::derive_from_components(
+            fixture_asset_definition_domain(),
+            "movement-other".parse().unwrap(),
+        );
+        let domain = Domain::new(fixture_asset_definition_domain()).build(&payer);
+        let definition = |a: &AssetDefinitionId| {
+            AssetDefinition::new(
+                a.clone(),
+                "movement",
+                NumericSpec::integer(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            )
+            .build(&payer)
+        };
+        let world = crate::state::World::with_assets(
+            [domain],
+            [&payer, &recipient].map(|a| Account::new(a.clone()).build(&payer)),
+            [definition(&asset), definition(&other)],
+            [&asset, &other].map(|a| {
+                Asset::new(
+                    AssetId::new(a.clone(), payer.clone()),
+                    Quantity::from(100u32),
+                )
+            }),
+            [],
+        );
+        let state = original_escrow_state(world);
+        let mut block = state.block(block_header(&state, 1_000));
+        let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"account-movement"));
+        let network = *tx.network_id();
+        let evidence = Hash::new(b"account-movement-evidence");
+        let id = private_settlement_account_funding_lock_id_v1(network, &[9; 32]);
+        OpenAssetLock::with_options(
+            id,
+            asset.clone(),
+            payer.clone(),
+            Quantity::from(40u32),
+            Some(payer.clone()),
+            Some(10_000),
+            vec![evidence],
+        )
+        .execute(&payer, &mut tx)
+        .unwrap();
+        let record = escrow_record(&tx, &id);
+        let movement = |escrow_id, evidence, source_id, destination_id, amount: u32| {
+            VerifiedNativeEscrowMovement {
+                purpose: VerifiedNativeEscrowPurpose::AccountSettlement {
+                    escrow_id,
+                    evidence,
+                },
+                source_id,
+                destination_id,
+                amount: Quantity::from(amount),
+            }
+        };
+        let custody = custody_asset(&record);
+        let to = party_asset(&record, &recipient);
+        for (case, refused) in [
+            (
+                "wrong evidence",
+                movement(id, Hash::new(b"other"), custody.clone(), to.clone(), 40),
+            ),
+            (
+                "unknown lock",
+                movement(
+                    private_settlement_account_funding_lock_id_v1(network, &[8; 32]),
+                    evidence,
+                    custody.clone(),
+                    to.clone(),
+                    40,
+                ),
+            ),
+            (
+                "above the remaining amount",
+                movement(id, evidence, custody.clone(), to.clone(), 41),
+            ),
+            (
+                "zero amount",
+                movement(id, evidence, custody.clone(), to.clone(), 0),
+            ),
+            (
+                "source outside custody",
+                movement(id, evidence, party_asset(&record, &payer), to.clone(), 40),
+            ),
+            (
+                "destination in another asset",
+                movement(
+                    id,
+                    evidence,
+                    custody.clone(),
+                    AssetId::new(other.clone(), recipient.clone()),
+                    40,
+                ),
+            ),
+        ] {
+            assert!(
+                transfer_numeric_asset_for_escrow(&mut tx, refused).is_err(),
+                "{case} was accepted"
+            );
+        }
+        // A record that is no longer a `Locked` lock grants no movement, though custody is funded.
+        // Rewriting the row directly is possible only because this fixture runs without native
+        // escrow capture, which would refuse a row change outside the escrow instructions.
+        let mut closed = record.clone();
+        closed.status = AssetEscrowStatus::DrawnDown;
+        tx.world.insert_asset_escrow_entry(&closed).unwrap();
+        assert!(
+            transfer_numeric_asset_for_escrow(
+                &mut tx,
+                movement(id, evidence, custody.clone(), to.clone(), 40)
+            )
+            .is_err()
+        );
+        tx.world.insert_asset_escrow_entry(&record).unwrap();
+        assert_eq!(balance(&tx, &recipient, &asset), Quantity::zero());
+        transfer_numeric_asset_for_escrow(&mut tx, movement(id, evidence, custody, to, 40))
+            .expect("the exact movement out of a live lock");
+        assert_eq!(balance(&tx, &recipient, &asset), Quantity::from(40u32));
+    }
+
+    #[test]
+    fn register_refuses_a_plan_whose_rows_finalize_could_not_settle() {
+        use iroha_data_model::nexus::account_bridge::{
+            PrivateSettlementAccountBatchV1, PrivateSettlementAccountRowV1,
+        };
+        use iroha_primitives::numeric::NumericSpec;
+        let payer = fixture_account("settleable-payer");
+        let recipient = fixture_account("settleable-recipient");
+        let absent = fixture_account("settleable-absent");
+        let first = fixture_asset_definition_id();
+        let second = AssetDefinitionId::derive_from_components(
+            fixture_asset_definition_domain(),
+            "settleable-second".parse().unwrap(),
+        );
+        let domain = Domain::new(fixture_asset_definition_domain()).build(&payer);
+        let definition = |a: &AssetDefinitionId| {
+            AssetDefinition::new(
+                a.clone(),
+                "settleable",
+                NumericSpec::integer(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            )
+            .build(&payer)
+        };
+        let world = crate::state::World::with_assets(
+            [domain],
+            [&payer, &recipient].map(|a| Account::new(a.clone()).build(&payer)),
+            [definition(&first), definition(&second)],
+            [&first, &second].map(|a| {
+                Asset::new(
+                    AssetId::new(a.clone(), payer.clone()),
+                    Quantity::from(100u32),
+                )
+            }),
+            [],
+        );
+        let state = original_escrow_state(world);
+        let mut block = state.block(block_header(&state, 1_000));
+        let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"account-settleable"));
+        let network = *tx.network_id();
+        let row = |n, asset: &AssetDefinitionId, owner: &AccountId| PrivateSettlementAccountRowV1 {
+            ticket: [n; 32],
+            bucket: AssetId::new(asset.clone(), owner.clone()),
+            atomic_scale: 0,
+            quantity: Quantity::from(40u32),
+        };
+        let plan = |credit_owner: &AccountId| PrivateSettlementAccountBatchV1 {
+            network_id: network,
+            debits: vec![row(1, &first, &payer), row(2, &second, &payer)],
+            credits: vec![row(3, &second, credit_owner), row(4, &first, &recipient)],
+        };
+        let settleable = plan(&recipient);
+        account_settlement::ensure_settleable_plan(&mut tx, &settleable)
+            .expect("existing recipients in the governed denomination");
+        assert!(
+            account_settlement::ensure_settleable_plan(&mut tx, &plan(&absent)).is_err(),
+            "a credit to an account that does not exist cannot settle"
+        );
+        let mut rescaled = settleable.clone();
+        rescaled.credits[1].atomic_scale = 2;
+        assert!(
+            account_settlement::ensure_settleable_plan(&mut tx, &rescaled).is_err(),
+            "a row in another denomination cannot settle"
+        );
+        let mut unknown = settleable;
+        unknown.debits[0].bucket = AssetId::new(
+            AssetDefinitionId::derive_from_components(
+                fixture_asset_definition_domain(),
+                "settleable-unregistered".parse().unwrap(),
+            ),
+            payer.clone(),
+        );
+        assert!(
+            account_settlement::ensure_settleable_plan(&mut tx, &unknown).is_err(),
+            "a row in an unregistered asset cannot settle"
+        );
+    }
+
+    #[test]
     fn asset_lock_drawdown_respects_release_authority_and_tracks_remaining() {
         let source = fixture_account("lock-source");
         let destination = fixture_account("lock-destination");
@@ -3923,7 +4474,7 @@ mod tests {
         block.nexus.dataspace_catalog = catalog.clone();
         let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0xC9; Hash::LENGTH]));
         tx.nexus.dataspace_catalog = catalog.clone();
-        tx.world.dataspace_catalog = catalog;
+        *tx.world.dataspace_catalog = catalog;
         tx.current_dataspace_id = Some(iroha_model_base::topology::DataSpaceId::UNIVERSAL);
         tx.world.current_dataspace_id = Some(iroha_model_base::topology::DataSpaceId::UNIVERSAL);
         OpenAssetLock::new(
@@ -5298,10 +5849,11 @@ mod tests {
         let record = escrow_record(&tx, &escrow_id);
         let custody = record.custody.clone();
         let custody_asset = AssetId::of(asset_definition.clone(), record.custody.clone());
-        let replacement = fixture_account("custody-controller-replacement");
         let rekey_error = ReplaceAccountController {
             account: custody.clone(),
-            new_controller: replacement.controller().clone(),
+            new_controller: iroha_data_model::account::AccountController::single(fixture_key(
+                "custody-controller-replacement",
+            )),
         }
         .execute(&custody, &mut tx)
         .expect_err("protocol custody account must not be rekeyed");

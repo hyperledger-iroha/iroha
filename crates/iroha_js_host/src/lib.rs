@@ -10,6 +10,7 @@
     clippy::too_many_lines,
     clippy::unnecessary_wraps
 )]
+pub mod anonymous_ballot_wallet;
 mod authenticated_block_proofs;
 mod privacy_x509_transaction;
 mod transaction_attachment_context;
@@ -25,16 +26,44 @@ mod kaigi_authorization_v1;
 mod kaigi_proof_v1;
 mod kaigi_usage_v1;
 pub use kaigi_authorization_v1::{JsKaigiAuthorizationProofV1, build_kaigi_authorization_proof_v1};
+pub use kaigi_proof_v1::{
+    kaigi_media_key_id_v1, kaigi_voucher_digest_v1, kaigi_voucher_public_key_v1,
+    sign_kaigi_voucher_v1, verify_kaigi_proof_v1, verify_kaigi_voucher_v1,
+};
 pub use kaigi_usage_v1::{JsKaigiUsageProofV1, build_kaigi_usage_proof_v1};
+mod native_payment_workflow;
+pub use native_payment_workflow::{
+    native_payment_call_cancel_v1, native_payment_call_wait_v1, native_payment_create_v1,
+    native_payment_full_return_create_v1, native_payment_full_return_verify_v1,
+    native_payment_inbox_acknowledge_v1, native_payment_inbox_credit_v1,
+    native_payment_inbox_notification_v1, native_payment_linked_return_link_json_v1,
+    native_payment_linked_return_original_v1, native_payment_linked_return_reverse_v1,
+    native_payment_outcome_carrier_json_v1, native_payment_outcome_failure_kind_v1,
+    native_payment_outcome_failure_reason_v1, native_payment_outcome_linked_return_v1,
+    native_payment_outcome_receipt_v1, native_payment_receipt_evidence_norito_v1,
+    native_payment_receipt_fee_json_v1, native_payment_receipt_settlement_json_v1,
+    native_payment_receipt_transaction_hash_v1, native_payment_receiver_outcome_failure_kind_v1,
+    native_payment_receiver_outcome_receipt_v1, native_payment_receiver_receipt_v1,
+    native_payment_receiver_verify_next_v1, native_payment_recover_v1, native_payment_resume_v1,
+    native_payment_return_terms_json_v1, native_payment_submit_v1, native_payment_workflow_id_v1,
+    open_native_payment_receipt_verifier_v1, open_native_payment_session_v1, open_payment_inbox_v1,
+};
 mod private_settlement_response;
 mod private_settlement_session;
 mod secure_private_fs;
 mod settlement_lifecycle;
 pub use settlement_lifecycle::{
-    JsAccountFaucetPreparedVerification, JsRepoIntentHashes, account_faucet_binding_json,
-    canonical_settle_atomic_instruction_json, decode_transaction_payload_json,
-    instruction_json_from_wire_pair, repo_intent_hashes_json, settle_atomic_intent_hash_json,
-    transaction_payload_signing_hash, verify_account_faucet_prepared_transaction_json,
+    JsAccountFaucetPreparedVerification, JsRepoIntentHashes, JsStockEvidencePartsV1,
+    JsStockHistoryV1, account_faucet_binding_json, advance_stock_history_v1,
+    canonical_settle_atomic_instruction_json, canonical_stock_session_v1,
+    clear_stock_history_review_v1, create_stock_history_v1, decode_transaction_payload_json,
+    derive_stock_settlement_v1, fork_stock_history_v1, inspect_stock_lobby_v1,
+    inspect_stock_recovery_v1, instruction_json_from_wire_pair, receipt_stock_history_v1,
+    repo_intent_hashes_json, review_stock_history_v1, settle_atomic_intent_hash_json,
+    split_stock_evidence_v1, transaction_payload_signing_hash,
+    verify_account_faucet_prepared_transaction_json, verify_stock_checkpoint_v1,
+    verify_stock_claim_v1, verify_stock_finality_v1, verify_stock_open_receipt_v1,
+    verify_stock_pq_beacon_policy_v1, verify_stock_receipt_v1, verify_stock_settlement_v1,
 };
 mod sorafs_orderbook_submission;
 macro_rules! norito_json {
@@ -73,7 +102,7 @@ use iroha_crypto::{
 use iroha_data_model::{
     HasMetadata, NetworkId,
     account::{
-        AccountId,
+        AccountAlgorithmError, AccountId, AuthorityWitnessRef,
         address::{AccountAddress, AccountAddressError, ChainDiscriminantGuard},
     },
     asset::id::{AssetDefinitionId, AssetId},
@@ -122,7 +151,7 @@ use std::{
     collections::HashSet,
     convert::{TryFrom, TryInto},
     fmt, fs,
-    num::{NonZeroU32, NonZeroU64},
+    num::NonZeroU32,
     path::PathBuf,
     ptr,
     str::FromStr,
@@ -992,6 +1021,24 @@ pub fn account_address_render(
         i105: rendered.i105,
     })
 }
+/// Admit one account controller key without building an account.
+///
+/// `curve_id` is the account curve identifier and `key` the algorithm's
+/// canonical public-key bytes. A refusal carries the account-address error code
+/// as its message prefix, as the address parser's refusals do. This replaces
+/// validating a key by wrapping it in an account address
+/// (`specs/account_id_commitment.md` section 6.7).
+#[allow(clippy::needless_pass_by_value)] // napi binding prefers owned typed arrays
+#[napi]
+pub fn account_public_key_admit(curve_id: u32, key: Uint8Array) -> napi::Result<()> {
+    let curve_id = u8::try_from(curve_id).map_err(|_| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("ERR_UNKNOWN_CURVE: curve identifier {curve_id} is outside 0..=255"),
+        )
+    })?;
+    iroha_js_codec::account_public_key_admit(curve_id, key.as_ref()).map_err(codec_to_napi)
+}
 fn parse_account_id(input: &str, label: &str) -> napi::Result<AccountId> {
     iroha_js_codec::parse_account_id(input, label).map_err(codec_to_napi)
 }
@@ -1004,7 +1051,8 @@ fn scoped_chain_discriminant_for_literal(input: &str) -> napi::Result<ChainDiscr
         AccountAddress::i105_discriminant(input).map_err(|error| account_address_err(&error))?;
     Ok(ChainDiscriminantGuard::enter(prefix))
 }
-/// Build a canonical public `AssetId` literal from definition/account parts.
+/// Build the global balance bucket literal `<definition-id>#<i105-account-id>`.
+/// The public asset ID is the Base58 definition ID alone.
 #[napi]
 #[allow(clippy::needless_pass_by_value)] // napi-rs requires owned `String` inputs at the boundary
 pub fn encode_asset_id(asset_definition_id: String, account_id: String) -> napi::Result<String> {
@@ -1069,7 +1117,9 @@ pub fn ed25519_keypair(seed: Option<Uint8Array>) -> napi::Result<JsKeyPair> {
 }
 /// Parse an exact canonical `iroha_crypto` algorithm label; `None` selects the default signing algorithm.
 fn parse_crypto_algorithm(value: Option<&str>) -> napi::Result<Algorithm> {
-    let value = value.unwrap_or(Algorithm::default().as_static_str());
+    let Some(value) = value else {
+        return Ok(Algorithm::default());
+    };
     value.parse::<Algorithm>().map_err(|_| {
         napi::Error::new(
             napi::Status::InvalidArg,
@@ -1082,10 +1132,12 @@ fn transaction_signing_algorithm(
     authority: &AccountId,
     requested: Option<&str>,
 ) -> napi::Result<Algorithm> {
-    if requested.is_none()
-        && let Some(key) = authority.try_signatory()
-    {
-        return key.try_algorithm().map_err(norito_to_napi);
+    if requested.is_none() {
+        match authority.single_key_algorithm() {
+            Ok(algorithm) => return Ok(algorithm),
+            Err(AccountAlgorithmError::NotSingleKey) => {}
+            Err(error) => return Err(norito_to_napi(error)),
+        }
     }
     parse_crypto_algorithm(requested)
 }
@@ -1380,32 +1432,23 @@ pub fn norito_decode_instruction_box_archive(
     iroha_js_codec::decode_instruction_archive_with_layout(bytes.as_ref(), prefix, selected_layout)
         .map_err(codec_to_napi)
 }
-/// The exact first-release subscription program: one 8-bit `SCALL` and `HALT` under the frozen
-/// baseline header of the interface profile, declaring `max_cycles` (Torii's program).
-fn subscription_syscall_program_bytes(syscall: u32, max_cycles: NonZeroU64) -> Vec<u8> {
-    use ivm_abi::baseline::{encoding::wide, instruction::wide::system};
-    let opcode = u8::try_from(syscall).expect("subscription syscall opcode fits in u8");
-    let mut artifact = ProgramMetadata {
-        max_cycles: max_cycles.get(),
-        ..ProgramMetadata::default()
-    }
-    .encode_for_profile(subscription_program_profile(), 0);
-    artifact.extend_from_slice(&wide::encode_sys(system::SCALL, opcode).to_le_bytes());
-    artifact.extend_from_slice(&wide::encode_halt().to_le_bytes());
-    artifact
-}
-/// Subscription triggers are registered through the interface, whose profile runs the frozen
-/// baseline engine.
-fn subscription_program_profile() -> ivm_abi::IvmProfileId {
-    ivm_abi::IvmProfileId::of_policy(ivm_abi::SyscallPolicy::AbiV1)
+/// The billing program contains one SCALL followed by HALT.
+fn subscription_syscall_program_bytes(syscall: u32) -> Vec<u8> {
+    use ivm_abi::encoding::wide;
+    let mut bytes = ProgramMetadata::default().encode();
+    bytes.extend_from_slice(&wide::encode_scall(syscall).to_le_bytes());
+    bytes.extend_from_slice(&wide::encode_halt().to_le_bytes());
+    bytes
 }
 /// Inspect and fail closed on one subscription trigger action returned inside
 /// a Torii unsigned mutation draft.
 ///
-/// The returned summary is intentionally small: this function first verifies that the full action
-/// contains only the exact first-release billing or usage syscall program, repetition policy, event
-/// filter, retry policy, and metadata shape. JavaScript then binds the trusted summary to the
-/// reviewed account, subscription, trigger, and charge time before signing.
+/// Verify the complete billing, usage or guarded owner program and its action.
+/// The usage summary identifies the exact subscription NFT bound by the program.
+/// The owner summary binds the exact state write and reports which operations
+/// the signed snapshot permits. JavaScript binds the result to the client request.
+/// Billing reports `charge_at_ms: null` for a one-shot `PreCommit` action. Only an
+/// immediate charge with no requested timestamp may use that filter.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
 pub fn inspect_subscription_trigger_action(
@@ -1426,26 +1469,67 @@ pub fn inspect_subscription_trigger_action(
             "subscription trigger executable must be exact IVM bytecode",
         ));
     };
-    let parsed =
-        ProgramMetadata::parse_for_profile(bytecode.as_ref(), subscription_program_profile())
-            .map_err(norito_to_napi)?;
-    let max_cycles = NonZeroU64::new(parsed.metadata.max_cycles).ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            "subscription trigger max_cycles must be non-zero",
-        )
-    })?;
+    let mut summary = json::Map::new();
     let program_kind = if bytecode.as_ref()
-        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_BILL, max_cycles)
+        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_BILL)
     {
         "billing"
-    } else if bytecode.as_ref()
-        == subscription_syscall_program_bytes(
-            syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-            max_cycles,
-        )
+    } else if let Some(subscription_id) =
+        iroha_torii_shared::subscriptions::usage::inspect(bytecode.as_ref())
     {
+        summary.insert(
+            "subscription_id".to_owned(),
+            json::Value::String(subscription_id.to_string()),
+        );
         "usage"
+    } else if let Some((id, expected, resulting)) =
+        iroha_torii_shared::subscriptions::owner::inspect(&action)
+    {
+        use iroha_data_model::subscription::{
+            SUBSCRIPTION_METADATA_KEY, SubscriptionState, SubscriptionStatus,
+        };
+        let before: SubscriptionState = expected
+            .content
+            .get(SUBSCRIPTION_METADATA_KEY)
+            .ok_or_else(|| {
+                napi::Error::new(napi::Status::InvalidArg, "missing subscription snapshot")
+            })?
+            .try_into_any_norito()
+            .map_err(norito_to_napi)?;
+        let paused = before.status == SubscriptionStatus::Paused;
+        let actions: Vec<_> = ["pause", "resume", "cancel", "keep", "charge-now"]
+            .into_iter()
+            .filter(|name| {
+                iroha_torii_shared::subscriptions::owner::permits(
+                    &expected, paused, name, &resulting,
+                )
+            })
+            .map(|name| {
+                if name == "charge-now" {
+                    "charge_now"
+                } else {
+                    name
+                }
+            })
+            .collect();
+        if actions.is_empty() || id == resulting.billing_trigger_id {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "invalid subscription owner transition",
+            ));
+        }
+        let authority = account_id_to_canonical_i105(&expected.owned_by)?;
+        return json::to_json(&norito::json!({
+            "version": 1_u64,
+            "kind": "owner",
+            "authority": (authority),
+            "trigger_id": (id.to_string()),
+            "subscription_id": (expected.id.to_string()),
+            "paused": (paused),
+            "actions": (actions),
+            "resulting_subscription": (resulting)
+        }))
+        .map_err(norito_to_napi);
     } else {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
@@ -1458,7 +1542,6 @@ pub fn inspect_subscription_trigger_action(
             "subscription trigger retry_policy must be null",
         ));
     }
-    let mut summary = json::Map::new();
     summary.insert(
         "version".to_owned(),
         json::Value::Number(json::Number::from(1_u64)),
@@ -1471,10 +1554,6 @@ pub fn inspect_subscription_trigger_action(
         "authority".to_owned(),
         json::Value::String(account_id_to_canonical_i105(action.authority())?),
     );
-    summary.insert(
-        "max_cycles".to_owned(),
-        json::Value::String(max_cycles.get().to_string()),
-    );
     match program_kind {
         "billing" => {
             if action.repeats() != Repeats::Exactly(1) {
@@ -1483,26 +1562,22 @@ pub fn inspect_subscription_trigger_action(
                     "billing subscription trigger must repeat exactly once",
                 ));
             }
-            let EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(schedule))) =
-                action.filter()
-            else {
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "billing subscription trigger must use an exact one-shot time schedule",
-                ));
+            let charge_at_ms = match action.filter() {
+                EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)) => {
+                    json::Value::Null
+                }
+                EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(schedule)))
+                    if schedule.period_ms.is_none() =>
+                {
+                    json::Value::Number(json::Number::from(schedule.start_ms))
+                }
+                _ => {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        "billing subscription trigger must use PreCommit or a one-shot schedule",
+                    ));
+                }
             };
-            if schedule.period_ms.is_some() {
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "billing subscription trigger schedule period must be null",
-                ));
-            }
-            if action.metadata().iter().len() != 1 {
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "billing subscription trigger metadata must contain only subscription_ref",
-                ));
-            }
             let reference = action
                 .metadata()
                 .get(SUBSCRIPTION_TRIGGER_REF_METADATA_KEY)
@@ -1514,10 +1589,18 @@ pub fn inspect_subscription_trigger_action(
                 })?;
             let reference: SubscriptionTriggerRef =
                 reference.try_into_any_norito().map_err(norito_to_napi)?;
-            summary.insert(
-                "charge_at_ms".to_owned(),
-                json::Value::Number(json::Number::from(schedule.start_ms)),
+            let binding = iroha_torii_shared::subscriptions::subscription_billing_binding_key(
+                &reference.subscription_nft_id,
             );
+            if action.metadata().iter().len() != 2
+                || action.metadata().get(&binding) != Some(&Json::new(true))
+            {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "billing trigger metadata must contain only subscription_ref and its matching true binding",
+                ));
+            }
+            summary.insert("charge_at_ms".to_owned(), charge_at_ms);
             summary.insert(
                 "subscription_id".to_owned(),
                 json::Value::String(reference.subscription_nft_id.to_string()),
@@ -2699,12 +2782,14 @@ pub struct JsMultiFetchProviderReport {
 /// Per-chunk execution details returned from multi-fetch.
 pub struct JsMultiFetchChunkReceipt {
     /// Chunk index within the plan.
+    #[napi(js_name = "chunk_index")]
     pub chunk_index: u32,
     /// Provider that supplied the chunk.
     pub provider: String,
     /// Total attempts required until success.
     pub attempts: u32,
     /// Latency of the successful attempt in milliseconds.
+    #[napi(js_name = "latency_ms")]
     pub latency_ms: f64,
     /// Size of the chunk payload in bytes.
     pub bytes: u32,
@@ -2969,10 +3054,15 @@ fn proof_to_js_record(report: &ProofReport) -> JsDaProofRecord {
         verified: report.verified,
     }
 }
+
+// The SoraFS wrapper translates its public camelCase API to snake_case gateway
+// descriptors in both directions. Pin multiword fields at the N-API boundary
+// (including the shared chunk receipt) to prevent automatic camelCase renaming.
 #[napi(object)]
 /// Norito bridge configuration for the local QUIC proxy.
 pub struct JsProxyNoritoBridgeConfig {
     /// Directory where Norito payloads are spooled.
+    #[napi(js_name = "spool_dir")]
     pub spool_dir: String,
     /// Optional file extension applied to spool artefacts.
     pub extension: Option<String>,
@@ -2981,85 +3071,131 @@ pub struct JsProxyNoritoBridgeConfig {
 /// CAR bridge configuration for the local QUIC proxy.
 pub struct JsProxyCarBridgeConfig {
     /// Directory where CAR archives are cached.
+    #[napi(js_name = "cache_dir")]
     pub cache_dir: String,
     /// Optional file extension applied to cached archives.
     pub extension: Option<String>,
     /// Whether `.zst` archives are permitted.
+    #[napi(js_name = "allow_zst")]
     pub allow_zst: Option<bool>,
 }
 #[napi(object)]
 /// Kaigi bridge configuration for the local QUIC proxy.
 pub struct JsProxyKaigiBridgeConfig {
     /// Directory where Kaigi spool entries are stored.
+    #[napi(js_name = "spool_dir")]
     pub spool_dir: String,
     /// Optional file extension applied to Kaigi spool files.
     pub extension: Option<String>,
-    /// Optional room policy label (`public` or `authenticated`).
+    /// Kaigi file delivery requires explicit `public` policy.
+    #[napi(js_name = "room_policy")]
     pub room_policy: Option<String>,
 }
 #[napi(object)]
 /// Optional local QUIC proxy configuration surfaced to gateway fetches.
 pub struct JsLocalProxyConfig {
     /// Bind address (e.g. `127.0.0.1:0`) for the proxy.
+    #[napi(js_name = "bind_addr")]
     pub bind_addr: Option<String>,
     /// Telemetry label attached to proxy metrics.
+    #[napi(js_name = "telemetry_label")]
     pub telemetry_label: Option<String>,
     /// Optional guard cache key rendered as hexadecimal.
+    #[napi(js_name = "guard_cache_key_hex")]
     pub guard_cache_key_hex: Option<String>,
     /// Whether to emit browser manifests in the handshake.
+    #[napi(js_name = "emit_browser_manifest")]
     pub emit_browser_manifest: Option<bool>,
     /// Proxy mode label (`bridge` or `metadata-only`).
+    #[napi(js_name = "proxy_mode")]
     pub proxy_mode: Option<String>,
     /// Whether circuits should be pre-warmed.
+    #[napi(js_name = "prewarm_circuits")]
     pub prewarm_circuits: Option<bool>,
     /// Maximum concurrent streams per circuit.
+    #[napi(js_name = "max_streams_per_circuit")]
     pub max_streams_per_circuit: Option<u32>,
     /// Suggested circuit TTL in seconds.
+    #[napi(js_name = "circuit_ttl_hint_secs")]
     pub circuit_ttl_hint_secs: Option<u32>,
     /// Optional Norito bridge configuration.
+    #[napi(js_name = "norito_bridge")]
     pub norito_bridge: Option<JsProxyNoritoBridgeConfig>,
     /// Optional CAR bridge configuration.
+    #[napi(js_name = "car_bridge")]
     pub car_bridge: Option<JsProxyCarBridgeConfig>,
     /// Optional Kaigi bridge configuration.
+    #[napi(js_name = "kaigi_bridge")]
     pub kaigi_bridge: Option<JsProxyKaigiBridgeConfig>,
+}
+#[napi(object)]
+#[derive(Default)]
+/// Explicit policy overrides supplied to the native SoraFS gateway entry point.
+pub struct JsGatewayPolicyOverride {
+    /// Additional transport requirement. A strict base policy cannot be relaxed.
+    #[napi(js_name = "transport_policy")]
+    pub transport_policy: Option<String>,
+    /// Advertised provider capability preference.
+    #[napi(js_name = "anonymity_policy")]
+    pub anonymity_policy: Option<String>,
 }
 #[napi(object)]
 #[derive(Default)]
 /// Options controlling `sorafsGatewayFetch`.
 pub struct JsGatewayFetchOptions {
     /// Base64-encoded manifest envelope forwarded to providers.
+    #[napi(js_name = "manifest_envelope_b64")]
     pub manifest_envelope_b64: Option<String>,
     /// Expected manifest CID expressed as hexadecimal.
+    #[napi(js_name = "manifest_cid_hex")]
     pub manifest_cid_hex: Option<String>,
     /// Expected cache version advertised by successful gateway responses.
+    #[napi(js_name = "cache_version")]
     pub cache_version: Option<String>,
     /// Optional client identifier forwarded via headers.
+    #[napi(js_name = "client_id")]
     pub client_id: Option<String>,
     /// Telemetry region label attached to orchestrator metrics.
+    #[napi(js_name = "telemetry_region")]
     pub telemetry_region: Option<String>,
     /// Rollout phase label controlling the default anonymity policy.
+    #[napi(js_name = "rollout_phase")]
     pub rollout_phase: Option<String>,
     /// Maximum number of providers considered for the session.
+    #[napi(js_name = "max_peers")]
     pub max_peers: Option<u32>,
     /// Retry budget applied per chunk (minimum 1).
+    #[napi(js_name = "retry_budget")]
     pub retry_budget: Option<u32>,
     /// Transport policy label (`soranet-first`, `soranet-strict`, `direct-only`).
+    #[napi(js_name = "transport_policy")]
     pub transport_policy: Option<String>,
     /// Anonymity policy label (`anon-guard-pq`, `anon-majority-pq`, `anon-strict-pq`).
+    #[napi(js_name = "anonymity_policy")]
     pub anonymity_policy: Option<String>,
     /// Write-mode hint controlling PQ enforcement (`read-only`, `upload-pq-only`).
+    #[napi(js_name = "write_mode")]
     pub write_mode: Option<String>,
+    /// Explicit transport or provider preference overrides.
+    #[napi(js_name = "policy_override")]
+    pub policy_override: Option<JsGatewayPolicyOverride>,
     /// Optional local proxy configuration for browser integrations.
+    #[napi(js_name = "local_proxy")]
     pub local_proxy: Option<JsLocalProxyConfig>,
     /// File path used to persist the computed scoreboard (mirrors `--scoreboard-out`).
+    #[napi(js_name = "scoreboard_out_path")]
     pub scoreboard_out_path: Option<String>,
     /// Override for the Unix timestamp used when evaluating adverts (`--scoreboard-now`).
+    #[napi(js_name = "scoreboard_now_unix_secs")]
     pub scoreboard_now_unix_secs: Option<JsU64>,
     /// Optional label recorded as the scoreboard `telemetry_source`.
+    #[napi(js_name = "scoreboard_telemetry_label")]
     pub scoreboard_telemetry_label: Option<String>,
     /// Whether implicit provider metadata was allowed during scoring (metadata hint).
+    #[napi(js_name = "scoreboard_allow_implicit_metadata")]
     pub scoreboard_allow_implicit_metadata: Option<bool>,
     /// Whether the caller allowed a temporary downgrade to a single provider.
+    #[napi(js_name = "allow_single_source_fallback")]
     pub allow_single_source_fallback: Option<bool>,
 }
 #[napi(object)]
@@ -3068,14 +3204,19 @@ pub struct JsGatewayProviderSpec {
     /// Human-readable provider name.
     pub name: String,
     /// Provider identifier rendered as 32-byte hexadecimal.
+    #[napi(js_name = "provider_id_hex")]
     pub provider_id_hex: String,
     /// Ed25519 key that verifies the provider's stream token, as 32-byte hex.
+    #[napi(js_name = "gateway_public_key_hex")]
     pub gateway_public_key_hex: String,
     /// Base URL for the Torii gateway.
+    #[napi(js_name = "base_url")]
     pub base_url: String,
     /// Stream token presented when fetching chunks.
+    #[napi(js_name = "stream_token_b64")]
     pub stream_token_b64: String,
     /// Optional privacy events endpoint.
+    #[napi(js_name = "privacy_events_url")]
     pub privacy_events_url: Option<String>,
 }
 #[napi(object)]
@@ -3084,102 +3225,141 @@ pub struct JsCarArchiveStats {
     /// Total CAR archive size in bytes.
     pub size: JsU64,
     /// Hex-encoded digest of the CAR payload section.
+    #[napi(js_name = "payload_digest_hex")]
     pub payload_digest_hex: String,
     /// Hex-encoded digest of the full CAR archive.
+    #[napi(js_name = "archive_digest_hex")]
     pub archive_digest_hex: String,
     /// CID rendered as hexadecimal.
+    #[napi(js_name = "cid_hex")]
     pub cid_hex: String,
     /// Root CIDs for the archive rendered as hexadecimal.
+    #[napi(js_name = "root_cids_hex")]
     pub root_cids_hex: Vec<String>,
     /// Whether verification succeeded.
     pub verified: bool,
     /// Number of `PoR` leaves observed during verification.
+    #[napi(js_name = "por_leaf_count")]
     pub por_leaf_count: JsU64,
 }
 #[napi(object)]
 /// Council signature exported from a manifest governance proof bundle.
 pub struct JsCouncilSignature {
     /// Signer identifier rendered as hexadecimal.
+    #[napi(js_name = "signer_hex")]
     pub signer_hex: String,
     /// Raw signature rendered as hexadecimal.
+    #[napi(js_name = "signature_hex")]
     pub signature_hex: String,
 }
 #[napi(object)]
 /// Governance proofs bundled with the manifest.
 pub struct JsManifestGovernance {
     /// Council signatures authorising the manifest.
+    #[napi(js_name = "council_signatures")]
     pub council_signatures: Vec<JsCouncilSignature>,
 }
 #[napi(object)]
 /// CAR verification artefacts emitted after gateway fetches.
 pub struct JsCarVerification {
     /// Hex digest of the manifest.
+    #[napi(js_name = "manifest_digest_hex")]
     pub manifest_digest_hex: String,
     /// Hex digest of the manifest payload.
+    #[napi(js_name = "manifest_payload_digest_hex")]
     pub manifest_payload_digest_hex: String,
     /// Hex digest of the CAR archive recorded in the manifest.
+    #[napi(js_name = "manifest_car_digest_hex")]
     pub manifest_car_digest_hex: String,
     /// Manifest-declared content length.
+    #[napi(js_name = "manifest_content_length")]
     pub manifest_content_length: JsU64,
     /// Manifest-declared chunk count.
+    #[napi(js_name = "manifest_chunk_count")]
     pub manifest_chunk_count: JsU64,
     /// Chunk profile handle advertised by the manifest.
+    #[napi(js_name = "manifest_chunk_profile_handle")]
     pub manifest_chunk_profile_handle: String,
     /// Governance proofs bundled with the manifest.
+    #[napi(js_name = "manifest_governance")]
     pub manifest_governance: JsManifestGovernance,
     /// CAR archive statistics.
+    #[napi(js_name = "car_archive")]
     pub car_archive: JsCarArchiveStats,
 }
 #[napi(object)]
 /// Result payload produced by `sorafsGatewayFetch`.
 pub struct JsGatewayFetchResult {
     /// Manifest identifier rendered as hexadecimal.
+    #[napi(js_name = "manifest_id_hex")]
     pub manifest_id_hex: String,
     /// Chunker handle used for the session.
+    #[napi(js_name = "chunker_handle")]
     pub chunker_handle: String,
     /// Number of chunks assembled.
+    #[napi(js_name = "chunk_count")]
     pub chunk_count: u32,
     /// Total assembled bytes.
+    #[napi(js_name = "assembled_bytes")]
     pub assembled_bytes: JsU64,
     /// Concatenated payload (`CARv2` body).
     pub payload: Buffer,
     /// Optional telemetry region label.
+    #[napi(js_name = "telemetry_region")]
     pub telemetry_region: Option<String>,
     /// Requested anonymity policy label.
+    #[napi(js_name = "anonymity_policy")]
     pub anonymity_policy: String,
     /// Resulting policy status label.
+    #[napi(js_name = "anonymity_status")]
     pub anonymity_status: String,
     /// Reason for policy fallback, if any.
+    #[napi(js_name = "anonymity_reason")]
     pub anonymity_reason: String,
     /// Number of `SoraNet` providers selected.
+    #[napi(js_name = "anonymity_soranet_selected")]
     pub anonymity_soranet_selected: u32,
     /// Number of PQ-capable providers selected.
+    #[napi(js_name = "anonymity_pq_selected")]
     pub anonymity_pq_selected: u32,
     /// Number of classical providers selected.
+    #[napi(js_name = "anonymity_classical_selected")]
     pub anonymity_classical_selected: u32,
     /// Ratio of classical providers in the selection.
+    #[napi(js_name = "anonymity_classical_ratio")]
     pub anonymity_classical_ratio: f64,
     /// Ratio of PQ-capable providers in the selection.
+    #[napi(js_name = "anonymity_pq_ratio")]
     pub anonymity_pq_ratio: f64,
     /// Ratio of PQ-capable candidates in the scoreboard.
+    #[napi(js_name = "anonymity_candidate_ratio")]
     pub anonymity_candidate_ratio: f64,
     /// PQ deficit ratio relative to the requested policy.
+    #[napi(js_name = "anonymity_deficit_ratio")]
     pub anonymity_deficit_ratio: f64,
     /// PQ supply delta between candidates and selection.
+    #[napi(js_name = "anonymity_supply_delta")]
     pub anonymity_supply_delta: f64,
     /// Whether a brownout occurred.
+    #[napi(js_name = "anonymity_brownout")]
     pub anonymity_brownout: bool,
     /// Whether the brownout should trigger operator alerts.
+    #[napi(js_name = "anonymity_brownout_effective")]
     pub anonymity_brownout_effective: bool,
     /// Whether classical providers participated.
+    #[napi(js_name = "anonymity_uses_classical")]
     pub anonymity_uses_classical: bool,
     /// Provider-level outcome reports.
+    #[napi(js_name = "provider_reports")]
     pub provider_reports: Vec<JsMultiFetchProviderReport>,
     /// Per-chunk receipts summarising fetch attempts.
+    #[napi(js_name = "chunk_receipts")]
     pub chunk_receipts: Vec<JsMultiFetchChunkReceipt>,
     /// Browser manifest rendered as JSON when a local proxy is active.
+    #[napi(js_name = "local_proxy_manifest_json")]
     pub local_proxy_manifest_json: Option<String>,
     /// Manifest/CAR verification metadata.
+    #[napi(js_name = "car_verification")]
     pub car_verification: Option<JsCarVerification>,
     /// Scoreboard metadata captured during the fetch session.
     pub metadata: JsGatewayMetadata,
@@ -3189,50 +3369,73 @@ pub struct JsGatewayFetchResult {
 /// Scoreboard metadata emitted by the gateway orchestrator.
 pub struct JsGatewayMetadata {
     /// Number of direct `SoraNet` providers participating in the session.
+    #[napi(js_name = "provider_count")]
     pub provider_count: JsU64,
     /// Number of Torii gateway providers participating in the session.
+    #[napi(js_name = "gateway_provider_count")]
     pub gateway_provider_count: JsU64,
     /// Provider-mix label derived from the direct/gateway counts.
+    #[napi(js_name = "provider_mix")]
     pub provider_mix: String,
     /// Requested transport policy label.
+    #[napi(js_name = "transport_policy")]
     pub transport_policy: String,
     /// Whether a transport-policy override was applied.
+    #[napi(js_name = "transport_policy_override")]
     pub transport_policy_override: bool,
     /// Optional label describing the override that was applied.
+    #[napi(js_name = "transport_policy_override_label")]
     pub transport_policy_override_label: Option<String>,
     /// Requested anonymity policy label.
+    #[napi(js_name = "anonymity_policy")]
     pub anonymity_policy: String,
     /// Whether an anonymity-policy override was applied.
+    #[napi(js_name = "anonymity_policy_override")]
     pub anonymity_policy_override: bool,
     /// Optional label describing the anonymity override that was applied.
+    #[napi(js_name = "anonymity_policy_override_label")]
     pub anonymity_policy_override_label: Option<String>,
     /// Write-mode hint applied during the session.
+    #[napi(js_name = "write_mode")]
     pub write_mode: String,
     /// Whether the write-mode enforces PQ-only transport.
+    #[napi(js_name = "write_mode_enforces_pq")]
     pub write_mode_enforces_pq: bool,
     /// Maximum number of parallel chunks fetched per batch.
+    #[napi(js_name = "max_parallel")]
     pub max_parallel: Option<JsU64>,
     /// Maximum number of providers considered for the session.
+    #[napi(js_name = "max_peers")]
     pub max_peers: Option<JsU64>,
     /// Retry budget enforced per chunk.
+    #[napi(js_name = "retry_budget")]
     pub retry_budget: Option<JsU64>,
     /// Provider failure threshold enforced by the orchestrator.
+    #[napi(js_name = "provider_failure_threshold")]
     pub provider_failure_threshold: JsU64,
     /// Unix timestamp used when evaluating provider adverts.
+    #[napi(js_name = "assume_now_unix")]
     pub assume_now_unix: JsU64,
     /// Telemetry label recorded for the capture.
+    #[napi(js_name = "telemetry_source_label")]
     pub telemetry_source_label: Option<String>,
     /// Telemetry region label recorded for the capture.
+    #[napi(js_name = "telemetry_region")]
     pub telemetry_region: Option<String>,
     /// Whether a signed gateway manifest envelope was supplied.
+    #[napi(js_name = "gateway_manifest_provided")]
     pub gateway_manifest_provided: bool,
     /// Optional manifest identifier recorded for the capture.
+    #[napi(js_name = "gateway_manifest_id")]
     pub gateway_manifest_id: Option<String>,
     /// Optional manifest CID recorded for the capture.
+    #[napi(js_name = "gateway_manifest_cid")]
     pub gateway_manifest_cid: Option<String>,
     /// Whether downgrades to a single provider were permitted.
+    #[napi(js_name = "allow_single_source_fallback")]
     pub allow_single_source_fallback: bool,
     /// Whether implicit provider metadata was allowed when scoring adverts.
+    #[napi(js_name = "allow_implicit_metadata")]
     pub allow_implicit_metadata: bool,
 }
 fn js_range_capability_to_input(range: JsRangeCapability) -> RangeCapabilityInput {
@@ -3507,28 +3710,20 @@ fn build_local_proxy_config(cfg: &JsLocalProxyConfig) -> napi::Result<LocalQuicP
                 "localProxy.kaigiBridge.spoolDir must not be empty when provided",
             ));
         }
-        let mut bridge = ProxyKaigiBridgeConfig {
+        if kaigi_cfg.room_policy.as_deref() != Some("public") {
+            return Err(invalid_arg(
+                "localProxy.kaigiBridge.roomPolicy must be `public` for file delivery",
+            ));
+        }
+        let bridge = ProxyKaigiBridgeConfig {
             spool_dir: trimmed.to_string(),
             extension: kaigi_cfg
                 .extension
                 .as_ref()
                 .map(|ext| ext.trim().to_string())
                 .filter(|ext| !ext.is_empty()),
-            room_policy: None,
+            room_policy: Some("public".into()),
         };
-        if let Some(policy) = kaigi_cfg.room_policy.as_ref() {
-            let normalized = policy.trim().to_ascii_lowercase();
-            match normalized.as_str() {
-                "public" | "authenticated" => {
-                    bridge.room_policy = Some(normalized);
-                }
-                _ => {
-                    return Err(invalid_arg(
-                        "localProxy.kaigiBridge.roomPolicy must be `public` or `authenticated`",
-                    ));
-                }
-            }
-        }
         proxy.kaigi_bridge = Some(bridge);
     }
     Ok(proxy)
@@ -3583,14 +3778,6 @@ fn build_gateway_provider_input(
         privacy_events_url: privacy_url,
     })
 }
-fn manifest_envelope_from_options(options: &JsGatewayFetchOptions) -> Option<String> {
-    options
-        .manifest_envelope_b64
-        .as_ref()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
 fn client_id_from_options(options: &JsGatewayFetchOptions) -> Option<String> {
     options
         .client_id
@@ -3599,35 +3786,39 @@ fn client_id_from_options(options: &JsGatewayFetchOptions) -> Option<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
+fn canonical_gateway_manifest_cid(value: &str) -> napi::Result<String> {
+    sorafs_car::gateway::validate_gateway_manifest_cid_hex(value).map_err(|_| {
+        invalid_arg(
+            "manifestCidHex must be a canonical 36-byte CIDv1 dag-cbor/BLAKE3-256 lowercase hex string",
+        )
+    })?;
+    Ok(value.to_owned())
+}
 fn build_gateway_fetch_config(
     manifest_id_hex: &str,
     chunker_handle: &str,
     options: &JsGatewayFetchOptions,
 ) -> napi::Result<GatewayFetchConfig> {
-    let manifest_envelope_b64 = manifest_envelope_from_options(options);
+    if let Some(encoded) = &options.manifest_envelope_b64 {
+        sorafs_car::gateway::decode_manifest_approval_base64(encoded)
+            .map_err(|reason| invalid_arg(format!("manifestEnvelopeB64: {reason}")))?;
+    }
     let client_id = client_id_from_options(options);
     let expected_cid_hex = options
         .manifest_cid_hex
-        .as_ref()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty());
+        .as_deref()
+        .map(canonical_gateway_manifest_cid)
+        .transpose()?;
     let expected_cache_version = options
         .cache_version
         .as_ref()
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    if let Some(ref cid) = expected_cid_hex
-        && (cid.len() != 64 || !cid.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err(invalid_arg(
-            "manifestCidHex must be a 32-byte hex string when provided",
-        ));
-    }
     Ok(GatewayFetchConfig {
         manifest_id_hex: manifest_id_hex.to_string(),
         chunker_handle: chunker_handle.to_string(),
-        manifest_envelope_b64,
+        manifest_envelope_b64: options.manifest_envelope_b64.clone(),
         client_id,
         expected_manifest_cid_hex: expected_cid_hex,
         blinded_cid_b64: None,
@@ -3937,14 +4128,11 @@ fn apply_gateway_options(
     options: &JsGatewayFetchOptions,
 ) -> napi::Result<Option<usize>> {
     if let Some(budget) = options.retry_budget {
-        if budget == 0 {
-            config.fetch.per_chunk_retry_limit = None;
-        } else {
-            let limit = usize::try_from(budget).map_err(|_| {
-                invalid_arg("retryBudget exceeds supported range (must fit within usize)")
-            })?;
-            config.fetch.per_chunk_retry_limit = Some(limit);
-        }
+        // The orchestrator refuses zero and anything above its own limit.
+        let limit = usize::try_from(budget).map_err(|_| {
+            invalid_arg("retryBudget exceeds supported range (must fit within usize)")
+        })?;
+        config.fetch.per_chunk_retry_limit = Some(limit);
     }
     let max_peers = if let Some(limit) = options.max_peers {
         let limit = usize::try_from(limit.max(1))
@@ -3996,6 +4184,20 @@ fn apply_gateway_options(
         config.write_mode = WriteModeHint::parse(mode).ok_or_else(|| {
             invalid_arg("writeMode must be one of 'read-only' or 'upload-pq-only'")
         })?;
+    }
+    if let Some(overrides) = &options.policy_override {
+        if let Some(policy) = &overrides.transport_policy {
+            config.policy_override.transport_policy = Some(
+                TransportPolicy::parse(policy)
+                    .ok_or_else(|| invalid_arg("invalid policyOverride.transportPolicy"))?,
+            );
+        }
+        if let Some(policy) = &overrides.anonymity_policy {
+            config.policy_override.anonymity_policy = Some(
+                AnonymityPolicy::parse(policy)
+                    .ok_or_else(|| invalid_arg("invalid policyOverride.anonymityPolicy"))?,
+            );
+        }
     }
     if let Some(proxy_cfg) = options.local_proxy.as_ref() {
         let config_value = build_local_proxy_config(proxy_cfg)?;
@@ -4233,6 +4435,14 @@ pub fn sorafs_gateway_fetch(
     providers: Vec<JsGatewayProviderSpec>,
     options: Option<JsGatewayFetchOptions>,
 ) -> napi::Result<JsGatewayFetchResult> {
+    let opts = options.unwrap_or_default();
+    let mut orchestrator_config = OrchestratorConfig::default();
+    let max_peers = apply_gateway_options(&mut orchestrator_config, &opts)?;
+    if orchestrator_config.requires_established_route() {
+        return Err(invalid_arg(
+            "soranet-strict requires an established SoraNet route",
+        ));
+    }
     if providers.is_empty() {
         return Err(invalid_arg(
             "providers list must contain at least one entry",
@@ -4270,8 +4480,6 @@ pub fn sorafs_gateway_fetch(
         .iter()
         .map(build_gateway_provider_input)
         .collect::<napi::Result<Vec<_>>>()?;
-    let opts = options.unwrap_or_default();
-    let mut orchestrator_config = OrchestratorConfig::default();
     let mut scoreboard_path = scoreboard_path_from_options(&opts)?;
     if let Some(now) = opts.scoreboard_now_unix_secs.as_ref().map(|value| value.0) {
         orchestrator_config.scoreboard.now_unix_secs = now;
@@ -4279,7 +4487,6 @@ pub fn sorafs_gateway_fetch(
     let telemetry_label = trimmed_string_option(opts.scoreboard_telemetry_label.as_deref());
     let allow_implicit_metadata = opts.scoreboard_allow_implicit_metadata.unwrap_or(false);
     let allow_single_source_fallback = opts.allow_single_source_fallback.unwrap_or(false);
-    let max_peers = apply_gateway_options(&mut orchestrator_config, &opts)?;
     let telemetry_region = orchestrator_config.telemetry_region.clone();
     let gateway_config = build_gateway_fetch_config(&manifest_id, chunker_handle_trimmed, &opts)?;
     let manifest_envelope_present = gateway_config.manifest_envelope_b64.is_some();
@@ -7046,17 +7253,17 @@ pub fn build_transfer_asset_payload(
     }
     let _chain_guard = ChainDiscriminantGuard::enter(authority_discriminant);
     let authority = parse_account_id(&authority, "authority account id")?;
-    let authority_signatory = authority.try_signatory().ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            "transparent browser transfer requires a single-key authority",
-        )
-    })?;
-    if authority_signatory
-        .try_algorithm()
-        .map_err(norito_to_napi)?
-        != Algorithm::Ed25519
-    {
+    let authority_algorithm = match authority.single_key_algorithm() {
+        Ok(algorithm) => algorithm,
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "transparent browser transfer requires a single-key authority",
+            ));
+        }
+        Err(error) => return Err(norito_to_napi(error)),
+    };
+    if authority_algorithm != Algorithm::Ed25519 {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "transparent browser transfer supports only Ed25519 authorities",
@@ -7183,14 +7390,24 @@ pub fn finalize_signed_transaction(
             ));
         }
     }
-    let public_key = expected_authority.try_signatory().ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            "expected a single-key transaction authority",
-        )
-    })?;
-    let (algorithm, controller_bytes) = public_key.try_to_bytes().map_err(norito_to_napi)?;
-    if controller_bytes != input.public_key.as_ref() {
+    let algorithm = match expected_authority.single_key_algorithm() {
+        Ok(algorithm) => algorithm,
+        Err(AccountAlgorithmError::NotSingleKey) => {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "expected a single-key transaction authority",
+            ));
+        }
+        Err(error) => return Err(norito_to_napi(error)),
+    };
+    // The carried key must be the single key of the authority
+    // (`AccountId::new(key) == authority`, `specs/account_id_commitment.md`
+    // section 6.2); its bytes are checked before any key is decoded.
+    let witness = AuthorityWitnessRef::Single {
+        algorithm,
+        key: input.public_key.as_ref(),
+    };
+    if expected_authority.bind_signer_witness(witness).is_err() {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "publicKey does not control the transaction authority",
@@ -7198,16 +7415,26 @@ pub fn finalize_signed_transaction(
     }
     let signature = iroha_crypto::parse_account_signature(algorithm, input.signature.as_ref())
         .map_err(norito_to_napi)?;
-    let tx = builder.build_with_signature(signature);
-    if tx.authority() != &expected_authority {
+    if builder.payload().authority != expected_authority {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
             "asserted authority does not match payloadBytes",
         ));
     }
+    let public_key = witness.single_public_key().map_err(norito_to_napi)?;
+    // The key controls the authority (checked above), so the transaction
+    // carries it as its witness (`specs/account_id_commitment.md` section 5.2).
+    let tx = builder
+        .try_build_with_signature(signature, &public_key)
+        .map_err(|_| {
+            napi::Error::new(
+                napi::Status::InvalidArg,
+                "publicKey does not control the transaction authority",
+            )
+        })?;
     tx.signature()
         .payload()
-        .verify(public_key, &payload_hash)
+        .verify(&public_key, &payload_hash)
         .map_err(norito_to_napi)?;
     transaction_codec::signed_result(&tx, codec_options)
 }
@@ -7830,6 +8057,8 @@ pub fn build_precommit_trigger_action(
 }
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     fn test_network_id(label: &[u8]) -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
             label,
@@ -7843,6 +8072,10 @@ mod tests {
         assert_eq!(
             parse_crypto_algorithm(None).expect("default crypto algorithm"),
             Algorithm::MlDsa
+        );
+        assert_eq!(
+            parse_crypto_algorithm(None).expect("default crypto algorithm"),
+            Algorithm::default()
         );
         for expected in SUPPORTED_CRYPTO_ALGORITHMS {
             let label = expected.as_static_str();
@@ -8655,6 +8888,7 @@ mod tests {
             events::execute_trigger::ExecuteTriggerEventFilter,
             subscription::{SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionTriggerRef},
         };
+        use iroha_torii_shared::subscriptions::subscription_billing_binding_key;
         let authority = AccountId::new(
             KeyPair::random_with_algorithm(Algorithm::Ed25519)
                 .public_key()
@@ -8663,7 +8897,6 @@ mod tests {
         let subscription_id: NftId = "sub_demo$subscriptions.universal"
             .parse()
             .expect("subscription NFT id");
-        let max_cycles = NonZeroU64::new(17).expect("positive cycle limit");
         let mut metadata = Metadata::default();
         metadata.insert(
             SUBSCRIPTION_TRIGGER_REF_METADATA_KEY
@@ -8673,30 +8906,66 @@ mod tests {
                 subscription_nft_id: subscription_id.clone(),
             }),
         );
-        let billing_action = Action::new(
-            Executable::Ivm(IvmBytecode::from_compiled(
-                subscription_syscall_program_bytes(
-                    kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_BILL,
-                    max_cycles,
-                ),
-            )),
-            Repeats::Exactly(1),
-            authority.clone(),
-            TimeEventFilter(ExecutionTime::Schedule(TimeSchedule {
-                start_ms: 42_000,
-                period_ms: None,
-            })),
-        )
-        .expect("trigger action fixture satisfies validation invariants")
-        .with_metadata(metadata);
-        let encoded_billing = json::to_value(&billing_action)
-            .expect("billing action JSON")
-            .as_str()
-            .expect("encoded billing action")
-            .to_owned();
+        let inspect_at = |time, repeats: Repeats, metadata| {
+            let action = Action::new(
+                Executable::Ivm(IvmBytecode::from_compiled(
+                    subscription_syscall_program_bytes(
+                        kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_BILL,
+                    ),
+                )),
+                repeats,
+                authority.clone(),
+                TimeEventFilter(time),
+            )
+            .expect("trigger action fixture satisfies validation invariants")
+            .with_metadata(metadata);
+            let encoded = json::to_value(&action)
+                .expect("billing action JSON")
+                .as_str()
+                .expect("encoded billing action")
+                .to_owned();
+            inspect_subscription_trigger_action(encoded, 369.0)
+        };
+        let inspect_billing = |metadata| {
+            inspect_at(
+                ExecutionTime::Schedule(TimeSchedule {
+                    start_ms: 42_000,
+                    period_ms: None,
+                }),
+                Repeats::Exactly(1),
+                metadata,
+            )
+        };
+        let binding = subscription_billing_binding_key(&subscription_id);
+        let mut missing_reference = Metadata::default();
+        missing_reference.insert(binding.clone(), Json::new(true));
+        let error = inspect_billing(missing_reference).expect_err("missing subscription reference");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert!(error.reason.contains("missing subscription_ref"));
+        let other_id: NftId = "sub_other$subscriptions.universal"
+            .parse()
+            .expect("different subscription NFT id");
+        let other_binding = subscription_billing_binding_key(&other_id);
+        for marker in [
+            None,
+            Some((other_binding.clone(), Json::new(true))),
+            Some((binding.clone(), Json::new(false))),
+            Some((binding.clone(), Json::new("true"))),
+        ] {
+            let mut invalid = metadata.clone();
+            if let Some((key, value)) = marker {
+                invalid.insert(key, value);
+            }
+            let error = inspect_billing(invalid).expect_err("invalid billing binding");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.contains("matching true binding"));
+        }
+        metadata.insert(binding, Json::new(true));
+        let mut extra = metadata.clone();
+        extra.insert(other_binding, Json::new(true));
+        inspect_billing(extra).expect_err("a second billing binding must be rejected");
         let billing_summary: json::Value = json::from_json(
-            &inspect_subscription_trigger_action(encoded_billing, 369.0)
-                .expect("inspect billing subscription trigger"),
+            &inspect_billing(metadata.clone()).expect("inspect billing subscription trigger"),
         )
         .expect("billing summary JSON");
         assert_eq!(
@@ -8713,31 +8982,66 @@ mod tests {
             billing_summary["authority"].as_str(),
             Some(authority.to_i105_for_discriminant(369).unwrap().as_str())
         );
+        let precommit: json::Value = json::from_json(
+            &inspect_at(
+                ExecutionTime::PreCommit,
+                Repeats::Exactly(1),
+                metadata.clone(),
+            )
+            .expect("inspect one-shot immediate billing"),
+        )
+        .expect("immediate billing summary JSON");
+        assert_eq!(precommit.get("charge_at_ms"), Some(&json::Value::Null));
+        assert_eq!(precommit["kind"], billing_summary["kind"]);
+        assert_eq!(precommit["authority"], billing_summary["authority"]);
+        assert_eq!(
+            precommit["subscription_id"],
+            billing_summary["subscription_id"]
+        );
+        for repeats in [Repeats::Exactly(2), Repeats::Indefinitely] {
+            inspect_at(ExecutionTime::PreCommit, repeats, metadata.clone())
+                .expect_err("immediate billing must run exactly once");
+        }
+        inspect_at(
+            ExecutionTime::Schedule(TimeSchedule {
+                start_ms: 42_000,
+                period_ms: Some(60_000),
+            }),
+            Repeats::Exactly(1),
+            metadata,
+        )
+        .expect_err("periodic billing filters are forbidden");
         let usage_trigger_id: TriggerId = "sub_usage_demo".parse().expect("usage trigger id");
-        let usage_action = Action::new(
-            Executable::Ivm(IvmBytecode::from_compiled(
-                subscription_syscall_program_bytes(
-                    kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-                    max_cycles,
-                ),
-            )),
-            Repeats::Indefinitely,
-            authority.clone(),
-            ExecuteTriggerEventFilter::new()
-                .for_trigger(usage_trigger_id.clone())
-                .under_authority(authority),
-        )
-        .expect("trigger action fixture satisfies validation invariants");
-        let encoded_usage = json::to_value(&usage_action)
-            .expect("usage action JSON")
-            .as_str()
-            .expect("encoded usage action")
-            .to_owned();
-        let usage_summary: json::Value = json::from_json(
-            &inspect_subscription_trigger_action(encoded_usage, 369.0)
-                .expect("inspect usage subscription trigger"),
-        )
-        .expect("usage summary JSON");
+        let inspect_usage = |program: Vec<u8>| {
+            let action = Action::new(
+                Executable::Ivm(IvmBytecode::from_compiled(program)),
+                Repeats::Indefinitely,
+                authority.clone(),
+                ExecuteTriggerEventFilter::new()
+                    .for_trigger(usage_trigger_id.clone())
+                    .under_authority(authority.clone()),
+            )
+            .expect("trigger action fixture satisfies validation invariants");
+            let encoded = json::to_value(&action)
+                .expect("usage action JSON")
+                .as_str()
+                .expect("encoded usage action")
+                .to_owned();
+            inspect_subscription_trigger_action(encoded, 369.0)
+        };
+        let unbound =
+            subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE);
+        let error = inspect_usage(unbound).expect_err("usage must bind the subscription NFT");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        let program = iroha_torii_shared::subscriptions::usage::program(&subscription_id)
+            .expect("usage program");
+        let usage_summary: json::Value =
+            json::from_json(&inspect_usage(program).expect("inspect usage subscription trigger"))
+                .expect("usage summary JSON");
+        assert_eq!(
+            usage_summary["subscription_id"].as_str(),
+            Some(subscription_id_literal.as_str())
+        );
         assert_eq!(
             usage_summary["kind"],
             json::Value::String("usage".to_owned())
@@ -9307,6 +9611,26 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             );
             assert!(transaction_signing_algorithm(&authority, Some("invalid")).is_err());
         }
+        // A multisig authority names no algorithm; the request or the default selects it.
+        let member = iroha_data_model::account::MultisigMember::new(
+            KeyPair::try_from_seed(vec![0x41; 32], Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .clone(),
+            1,
+        )
+        .unwrap();
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(1, vec![member]).unwrap(),
+        );
+        assert_eq!(
+            transaction_signing_algorithm(&multisig, None).unwrap(),
+            Algorithm::default()
+        );
+        assert_eq!(
+            transaction_signing_algorithm(&multisig, Some("secp256k1")).unwrap(),
+            Algorithm::Secp256k1
+        );
     }
     #[test]
     fn crypto_keypair_exports_checked_public_key_payload() {
@@ -9895,7 +10219,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         }
     }
     fn make_stream_token_b64(
-        manifest_id_hex: &str,
+        manifest_cid_hex: &str,
         provider_id_hex: &str,
         profile: &str,
         max_streams: u16,
@@ -9905,7 +10229,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             .copy_from_slice(&hex::decode(provider_id_hex).expect("decode provider identifier"));
         let body = StreamTokenBodyV1 {
             token_id: "01TESTTOKEN0000000000000000".to_string(),
-            manifest_cid: hex::decode(manifest_id_hex).expect("decode manifest id"),
+            manifest_cid: hex::decode(manifest_cid_hex).expect("decode manifest root CID"),
             provider_id,
             profile_handle: profile.to_string(),
             max_streams,
@@ -9968,6 +10292,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             transport_policy: None,
             anonymity_policy: None,
             write_mode: None,
+            policy_override: None,
             local_proxy: None,
             scoreboard_out_path: None,
             scoreboard_now_unix_secs: None,
@@ -9975,6 +10300,66 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             scoreboard_allow_implicit_metadata: None,
             allow_single_source_fallback: None,
         }
+    }
+    #[test]
+    fn gateway_config_preserves_supplied_approval_or_refuses_it() {
+        let manifest = "aa".repeat(32);
+        let build = |options: &JsGatewayFetchOptions| {
+            build_gateway_fetch_config(&manifest, "sorafs.sf1@1.0.0", options)
+        };
+        let mut options = empty_gateway_options();
+        assert!(build(&options).unwrap().manifest_envelope_b64.is_none());
+        for invalid in ["", " ", " YQ==", "YQ== ", "Y Q==", "YQ", "YR=="] {
+            options.manifest_envelope_b64 = Some(invalid.to_owned());
+            assert!(build(&options).is_err());
+        }
+        options.manifest_envelope_b64 = Some("YQ==".to_owned());
+        assert_eq!(
+            build(&options).unwrap().manifest_envelope_b64,
+            options.manifest_envelope_b64
+        );
+    }
+
+    #[test]
+    fn gateway_config_accepts_only_canonical_manifest_root_cid() {
+        let cid = hex::encode(sorafs_manifest::canonical_manifest_root_cid([0xab; 32]));
+        let manifest_id = "aa".repeat(32);
+        let mut options = empty_gateway_options();
+        options.manifest_cid_hex = Some(cid.clone());
+        let config = build_gateway_fetch_config(&manifest_id, "sorafs.sf1@1.0.0", &options)
+            .expect("canonical 36-byte root CID reaches the gateway unchanged");
+        assert_eq!(config.manifest_id_hex, manifest_id);
+        assert_eq!(
+            config.expected_manifest_cid_hex.as_deref(),
+            Some(cid.as_str())
+        );
+        for invalid in [
+            "aa".repeat(32),
+            String::new(),
+            cid.to_ascii_uppercase(),
+            format!(" {cid}"),
+            format!("{cid} "),
+            format!("0x{cid}"),
+            format!("00711f20{}", "ab".repeat(32)),
+            format!("01551f20{}", "ab".repeat(32)),
+            format!("01711220{}", "ab".repeat(32)),
+            format!("01711f1f{}", "ab".repeat(32)),
+            format!("01711f20{}", "00".repeat(32)),
+            format!("{cid}00"),
+            format!("8100711f20{}", "ab".repeat(32)),
+        ] {
+            options.manifest_cid_hex = Some(invalid);
+            assert!(
+                build_gateway_fetch_config(&manifest_id, "sorafs.sf1@1.0.0", &options).is_err()
+            );
+        }
+        options.manifest_cid_hex = None;
+        assert!(
+            build_gateway_fetch_config(&manifest_id, "sorafs.sf1@1.0.0", &options)
+                .expect("absent optional root remains absent")
+                .expected_manifest_cid_hex
+                .is_none()
+        );
     }
     #[test]
     fn gateway_rollout_phase_updates_default_anonymity() {
@@ -10011,12 +10396,12 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         );
     }
     #[test]
-    fn gateway_retry_budget_zero_disables_cap() {
+    fn gateway_retry_budget_zero_is_left_for_the_orchestrator_to_refuse() {
         let mut config = OrchestratorConfig::default();
         let mut opts = empty_gateway_options();
         opts.retry_budget = Some(0);
         apply_gateway_options(&mut config, &opts).expect("apply retry budget");
-        assert!(config.fetch.per_chunk_retry_limit.is_none());
+        assert_eq!(config.fetch.per_chunk_retry_limit, Some(0));
     }
     #[test]
     fn gateway_retry_budget_sets_positive_limit() {
@@ -10025,6 +10410,61 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         opts.retry_budget = Some(3);
         apply_gateway_options(&mut config, &opts).expect("apply retry budget");
         assert_eq!(config.fetch.per_chunk_retry_limit, Some(3));
+    }
+    #[test]
+    fn gateway_strict_admission_precedes_plan_and_scoreboard_access() {
+        let fixture: Value = json::from_str(include_str!(
+            "../../../fixtures/sdk/sorafs_transport_admission_v1.json"
+        ))
+        .expect("shared transport admission fixture");
+        let refusal = fixture["refusal"].as_str().expect("refusal text");
+        let fetch = |policy: Option<&str>, requested: Option<&str>, mode: Option<&str>| {
+            let mut opts = empty_gateway_options();
+            opts.transport_policy = policy.map(str::to_owned);
+            opts.policy_override = requested.map(|requested| JsGatewayPolicyOverride {
+                transport_policy: Some(requested.into()),
+                anonymity_policy: None,
+            });
+            opts.write_mode = mode.map(str::to_owned);
+            opts.scoreboard_out_path = Some(String::new());
+            sorafs_gateway_fetch(
+                String::new(),
+                String::new(),
+                String::new(),
+                vec![],
+                Some(opts),
+            )
+            .err()
+            .expect("an empty provider list must fail")
+            .reason
+        };
+        for case in fixture["cases"].as_array().expect("cases") {
+            let field = |name: &str| case.get(name).and_then(Value::as_str);
+            let reason = fetch(
+                field("transport_policy"),
+                field("transport_policy_override"),
+                field("write_mode"),
+            );
+            if case["admitted"].as_bool().expect("admitted") {
+                assert!(reason.contains("providers list"), "{case:?}: {reason}");
+            } else {
+                assert!(reason.contains(refusal), "{case:?}: {reason}");
+            }
+        }
+        for (name, is_mode) in [
+            ("invalid_transport_policies", false),
+            ("invalid_write_modes", true),
+        ] {
+            for label in fixture[name].as_array().expect("labels") {
+                let label = label.as_str().expect("label");
+                let reason = if is_mode {
+                    fetch(None, None, Some(label))
+                } else {
+                    fetch(Some(label), None, None)
+                };
+                assert!(!reason.contains("providers list"), "{label:?}: {reason}");
+            }
+        }
     }
     #[test]
     fn gateway_write_mode_parses_upload_hint() {
@@ -10865,9 +11305,10 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         let manifest_id_hex = hex::encode(manifest_digest.as_bytes());
         let manifest_governance = manifest.governance.clone();
         let manifest_digest_copy = manifest_digest;
+        let manifest_cid_hex = hex::encode(&manifest.root_cid);
         let provider_id_hex = "aa".repeat(32);
         let stream_token_b64 = make_stream_token_b64(
-            &manifest_id_hex,
+            &manifest_cid_hex,
             &provider_id_hex,
             &chunker_handle,
             u16::try_from(plan.chunks.len()).expect("chunk count fits in u16"),
@@ -10881,7 +11322,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         fs::create_dir_all(&car_dir).expect("create car directory");
         let options = JsGatewayFetchOptions {
             manifest_envelope_b64: None,
-            manifest_cid_hex: None,
+            manifest_cid_hex: Some(manifest_cid_hex),
             cache_version: None,
             client_id: Some("ci-test".into()),
             telemetry_region: Some("ci-region".into()),
@@ -10891,6 +11332,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             transport_policy: Some("soranet-first".into()),
             anonymity_policy: None,
             write_mode: None,
+            policy_override: None,
             local_proxy: Some(JsLocalProxyConfig {
                 bind_addr: Some("127.0.0.1:0".into()),
                 telemetry_label: Some("test-proxy".into()),
@@ -12956,6 +13398,95 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         assert_eq!(finalized.hash.as_ref(), transaction.hash().as_ref());
     }
     #[test]
+    fn external_transfer_and_finalizer_require_a_single_key_ed25519_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let authority_key =
+            KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("authority key");
+        let destination = AccountId::new(
+            KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519)
+                .expect("destination key")
+                .public_key()
+                .clone(),
+        );
+        let i105 = |account: &AccountId| {
+            AccountAddress::from_account_id(account)
+                .expect("account address")
+                .to_i105_for_discriminant(0x02F1)
+                .expect("account I105")
+        };
+        let definition: AssetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
+            .parse()
+            .expect("asset definition address");
+        let network_id = test_network_id(b"browser-native-authority-class");
+        let build = |authority: &AccountId| {
+            build_transfer_asset_payload(
+                Uint8Array::from(network_id.as_bytes().to_vec()),
+                i105(authority),
+                AssetId::new(definition.clone(), authority.clone()).canonical_literal(),
+                "1".to_owned(),
+                i105(&destination),
+                authority_fee_payment_json(),
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+            )
+        };
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(authority_key.public_key().clone(), 1).unwrap()],
+            )
+            .unwrap(),
+        );
+        let secp256k1 = AccountId::new(
+            KeyPair::try_from_seed(vec![0x52; 32], Algorithm::Secp256k1)
+                .expect("secp256k1 key")
+                .public_key()
+                .clone(),
+        );
+        for (authority, reason) in [
+            (
+                &multisig,
+                "transparent browser transfer requires a single-key authority",
+            ),
+            (
+                &secp256k1,
+                "transparent browser transfer supports only Ed25519 authorities",
+            ),
+        ] {
+            let error = build(authority)
+                .err()
+                .expect("the authority class must reject");
+            assert_eq!(error.reason, reason);
+        }
+        let authority = AccountId::new(authority_key.public_key().clone());
+        let built = build(&authority).expect("single-key Ed25519 baseline payload");
+        let signature =
+            Signature::try_new(authority_key.private_key(), built.payload_hash.as_ref())
+                .expect("baseline signature");
+        let (_, public_key_bytes) = authority_key
+            .public_key()
+            .try_to_bytes()
+            .expect("authority public key bytes");
+        let error = finalize_signed_transaction(
+            JsExternalTransactionSignature {
+                network_id: Buffer::from(network_id.as_bytes().to_vec()),
+                payload_bytes: Buffer::from(built.payload_bytes.as_ref().to_vec()),
+                payload_hash_hex: Some(hex::encode(built.payload_hash.as_ref())),
+                signature: Buffer::from(signature.payload().to_vec()),
+                public_key: Buffer::from(public_key_bytes.to_vec()),
+                authority: i105(&multisig),
+            },
+            None,
+            None,
+        )
+        .err()
+        .expect("a multisig asserted authority must reject");
+        assert_eq!(error.reason, "expected a single-key transaction authority");
+    }
+    #[test]
     fn external_transfer_builder_and_finalizer_reject_adversarial_inputs() {
         let authority_key =
             KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("authority key");
@@ -13129,7 +13660,17 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         assert!(finalize_signed_transaction(mismatched_hash, None, None).is_err());
         let mut wrong_public_key = valid_input();
         wrong_public_key.public_key = Buffer::from(other_public_key_bytes.to_vec());
-        assert!(finalize_signed_transaction(wrong_public_key, None, None).is_err());
+        let mut short_public_key = valid_input();
+        short_public_key.public_key = Buffer::from(public_key_bytes[..31].to_vec());
+        for input in [wrong_public_key, short_public_key] {
+            let error = finalize_signed_transaction(input, None, None)
+                .err()
+                .expect("a key that does not bind the authority must reject");
+            assert_eq!(
+                error.reason,
+                "publicKey does not control the transaction authority"
+            );
+        }
         let mut bad_signature = valid_input();
         bad_signature.signature[0] ^= 0x80;
         assert!(finalize_signed_transaction(bad_signature, None, None).is_err());
@@ -13905,6 +14446,21 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         assert_eq!(i105_discriminant_hint("n65536payload"), None);
     }
     #[test]
+    fn account_public_key_admit_keeps_the_address_error_prefix() {
+        let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let (_, key) = keypair.public_key().to_bytes();
+        account_public_key_admit(1, Uint8Array::from(key.to_vec())).expect("admitted key");
+        for (curve_id, bytes, code) in [
+            (255, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+            (256, key.to_vec(), "ERR_UNKNOWN_CURVE: "),
+            (1, vec![0_u8; 32], "ERR_INVALID_PUBLIC_KEY: "),
+        ] {
+            let error = account_public_key_admit(curve_id, Uint8Array::from(bytes)).unwrap_err();
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.starts_with(code), "{}", error.reason);
+        }
+    }
+    #[test]
     fn account_address_parse_encoded_reports_embedded_numeric_prefix() {
         let keypair = KeyPair::random_with_algorithm(Algorithm::Ed25519);
         let authority = AccountId::new(keypair.public_key().clone());
@@ -14279,20 +14835,46 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             })
         });
         value_to_instruction(canonical).expect("parse canonical account registration");
+        for field in [
+            "id",
+            "controller",
+            "metadata",
+            "label",
+            "uaid",
+            "opaque_ids",
+        ] {
+            let mut incomplete = account_json.clone();
+            incomplete
+                .as_object_mut()
+                .expect("account JSON object")
+                .remove(field)
+                .expect("required canonical field");
+            let error = value_to_instruction(norito_json!({
+                "Register": norito_json!({
+                    "Account": incomplete
+                })
+            }))
+            .expect_err("missing account field must be rejected");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert_eq!(
+                error.reason,
+                format!("invalid Register.Account: JSON error: missing field `{field}`")
+            );
+        }
         let account_id = account_json
             .get("id")
             .cloned()
             .expect("serialized account id");
-        let defaults = norito_json!({
+        let id_only = norito_json!({
             "Register": norito_json!({
                 "Account": norito_json!({
                     "id": account_id
                 })
             })
         });
-        let error = value_to_instruction(defaults).expect_err("native account requires metadata");
+        let error = value_to_instruction(id_only)
+            .expect_err("an account id alone cannot register an account");
         assert_eq!(error.status, napi::Status::InvalidArg);
-        assert!(error.reason.contains("metadata"));
         let mut unknown_account_json = account_json.clone();
         unknown_account_json
             .as_object_mut()

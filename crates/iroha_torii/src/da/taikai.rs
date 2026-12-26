@@ -2,7 +2,9 @@
 
 #![allow(clippy::redundant_pub_crate)]
 use super::{ingest::ManifestArtifacts, persistence::DaReceiptLog, storage_class_label};
-use crate::{routing::MaybeTelemetry, sorafs::AliasCachePolicy};
+pub(crate) mod stream;
+pub(crate) mod window;
+use crate::routing::MaybeTelemetry;
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use blake3::{Hasher as Blake3Hasher, hash as blake3_hash};
@@ -13,59 +15,32 @@ use iroha_data_model::{
     da::prelude::*,
     sorafs::pin_registry::StorageClass,
     taikai::{
-        SegmentDuration, SegmentTimestamp, TaikaiAliasBinding, TaikaiAnchorReceiptV1,
-        TaikaiAudioLayout, TaikaiAvailabilityClass, TaikaiCarPointer, TaikaiCodec, TaikaiEventId,
-        TaikaiIngestPointer, TaikaiParseError, TaikaiRenditionId, TaikaiRenditionRouteV1,
-        TaikaiResolution, TaikaiRoutingManifestV1, TaikaiSegmentEnvelopeV1,
+        TaikaiAliasBinding, TaikaiAnchorReceiptV1, TaikaiAvailabilityClass, TaikaiIngestPointer,
+        TaikaiRenditionRouteV1, TaikaiRoutingManifestV1, TaikaiSegmentEnvelopeV1,
         TaikaiSegmentSigningBodyV1, TaikaiSegmentSigningManifestV1, TaikaiSegmentWindow,
-        TaikaiStreamId, TaikaiTrackKind, TaikaiTrackMetadata, is_canonical_taikai_anchor_base_id,
+        is_canonical_taikai_anchor_base_id,
     },
 };
 use iroha_futures::supervisor::ShutdownSignal;
 use iroha_logger::debug;
-use iroha_model_base::name::Name;
 use iroha_model_base::topology::LaneId;
-use iroha_torii_shared::da::sampling::compute_sample_window;
+
 use norito::{
     decode_from_bytes,
     json::{self, Map, Value},
 };
 use reqwest::Client;
 use sorafs_car::ChunkStore;
-use sorafs_manifest::{ProviderAdmissionCouncilPolicy, canonical_manifest_root_cid};
+
 use std::{
     borrow::Cow,
     fs::{self, OpenOptions},
     io::ErrorKind,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub(crate) const TAIKAI_SPOOL_SUBDIR: &str = "taikai";
-pub(crate) const META_TAIKAI_EVENT_ID: &str = "taikai.event_id";
-pub(crate) const META_TAIKAI_STREAM_ID: &str = "taikai.stream_id";
-pub(crate) const META_TAIKAI_RENDITION_ID: &str = "taikai.rendition_id";
-pub(crate) const META_TAIKAI_TRACK_KIND: &str = "taikai.track.kind";
-pub(crate) const META_TAIKAI_TRACK_CODEC: &str = "taikai.track.codec";
-pub(crate) const META_TAIKAI_TRACK_BITRATE: &str = "taikai.track.bitrate_kbps";
-pub(crate) const META_TAIKAI_TRACK_RESOLUTION: &str = "taikai.track.resolution";
-pub(crate) const META_TAIKAI_TRACK_AUDIO_LAYOUT: &str = "taikai.track.audio_layout";
-pub(crate) const META_TAIKAI_SEGMENT_SEQUENCE: &str = "taikai.segment.sequence";
-pub(crate) const META_TAIKAI_SEGMENT_START: &str = "taikai.segment.start_pts";
-pub(crate) const META_TAIKAI_SEGMENT_DURATION: &str = "taikai.segment.duration";
-pub(crate) const META_TAIKAI_WALLCLOCK_MS: &str = "taikai.wallclock_unix_ms";
-pub(crate) const META_TAIKAI_INGEST_LATENCY_MS: &str = "taikai.instrumentation.ingest_latency_ms";
-pub(crate) const META_TAIKAI_LIVE_EDGE_DRIFT_MS: &str = "taikai.instrumentation.live_edge_drift_ms";
-pub(crate) const META_TAIKAI_INGEST_NODE_ID: &str = "taikai.instrumentation.ingest_node_id";
-pub(crate) const META_TAIKAI_SSM: &str = "taikai.ssm";
-pub(crate) const META_TAIKAI_TRM: &str = "taikai.trm";
-pub(crate) const META_TAIKAI_AVAILABILITY_CLASS: &str = "taikai.availability_class";
-pub(crate) const META_TAIKAI_REPLICATION_REPLICAS: &str = "taikai.replication.replicas";
-pub(crate) const META_TAIKAI_REPLICATION_STORAGE: &str = "taikai.replication.storage_class";
-pub(crate) const META_TAIKAI_REPLICATION_HOT_SECS: &str = "taikai.replication.hot_retention_secs";
-pub(crate) const META_TAIKAI_REPLICATION_COLD_SECS: &str = "taikai.replication.cold_retention_secs";
-pub(crate) const META_DA_PROOF_TIER: &str = "da.proof.tier";
-pub(crate) const META_DA_PDP_SAMPLE_WINDOW: &str = "da.proof.pdp.sample_window";
-pub(crate) const META_DA_POTR_SAMPLE_WINDOW: &str = "da.proof.potr.sample_window";
+pub(crate) use sorafs_car::taikai_publication::*;
 pub(crate) const TAIKAI_ANCHOR_SENTINEL_PREFIX: &str = "taikai-anchor-";
 pub(crate) const TAIKAI_ANCHOR_SENTINEL_SUFFIX: &str = ".ok";
 pub(crate) const TAIKAI_ANCHOR_INVALID_SUFFIX: &str = ".invalid";
@@ -75,12 +50,10 @@ pub(crate) const TAIKAI_ANCHOR_READY_PREFIX: &str = "taikai-ready-";
 pub(crate) const TAIKAI_ANCHOR_READY_SUFFIX: &str = ".ok";
 pub(crate) const TAIKAI_TRM_LINEAGE_PREFIX: &str = "taikai-trm-state-";
 pub(crate) const TAIKAI_TRM_LINEAGE_SUFFIX: &str = ".json";
-pub(crate) const TAIKAI_TRM_PENDING_PREFIX: &str = "taikai-trm-pending-";
-pub(crate) const TAIKAI_TRM_PENDING_SUFFIX: &str = ".json";
 pub(crate) const TAIKAI_TRM_LOCK_PREFIX: &str = "taikai-trm-lock-";
 pub(crate) const TAIKAI_TRM_LOCK_SUFFIX: &str = ".lock";
 pub(crate) const TAIKAI_LINEAGE_HINT_PREFIX: &str = "taikai-lineage";
-/// Maximum envelopes selected by one deterministic anchor-worker pass.
+/// Maximum envelopes selected for one page in an anchor-worker sweep.
 pub(crate) const TAIKAI_ANCHOR_BATCH_MAX: usize = 16;
 /// Retained replay-suppression window: four complete anchor-worker batches.
 pub(crate) const TAIKAI_ANCHOR_ACK_RETENTION_MAX: usize = 4 * TAIKAI_ANCHOR_BATCH_MAX;
@@ -88,9 +61,8 @@ pub(crate) const TAIKAI_ANCHOR_ACK_RETENTION_MAX: usize = 4 * TAIKAI_ANCHOR_BATC
 pub(crate) const TAIKAI_ANCHOR_SENTINEL_MAX_BYTES: usize = 8 * 1024;
 /// Maximum decoded HTTP body accepted from the Taikai anchor.
 pub(crate) const TAIKAI_ANCHOR_RESPONSE_MAX_BYTES: usize = TAIKAI_ANCHOR_SENTINEL_MAX_BYTES;
-const TAIKAI_ANCHOR_READY_MARKER: &[u8] = b"ready-v1\n";
-/// Maximum encoded Taikai segment envelope accepted by the anchor spool.
-pub(crate) const TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES: usize = 256 * 1024;
+const TAIKAI_ANCHOR_FRAGMENT_MARKER: &[u8] = b"fragment-v1\n";
+const TAIKAI_ANCHOR_WINDOW_MARKER: &[u8] = b"window-v1\n";
 /// Maximum encoded Taikai indexes JSON accepted by the anchor spool.
 pub(crate) const TAIKAI_ANCHOR_INDEXES_MAX_BYTES: usize = 256 * 1024;
 /// Maximum encoded Taikai signing manifest accepted by the anchor spool.
@@ -102,24 +74,24 @@ pub(crate) const TAIKAI_ANCHOR_LINEAGE_MAX_BYTES: usize = 64 * 1024;
 /// Maximum canonical JSON request capture sent to the anchor service.
 ///
 /// This exceeds the base64 expansion of both capped 4 MiB manifests plus the
-/// capped envelope, indexes, lineage, and JSON field overhead.
+/// capped envelope, indexes, lineage, window seal, and JSON field overhead.
 pub(crate) const TAIKAI_ANCHOR_REQUEST_MAX_BYTES: usize = 16 * 1024 * 1024;
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) mod taikai_ingest {
     use super::*;
     use crate::secure_file_metadata::{self, SecureMetadata};
-    use sorafs_car::{CarBuildPlan, CarWriter};
+
     use std::{
         cmp::Reverse,
         collections::BinaryHeap,
         ffi::OsStr,
         io::{self, Read, Write},
-        str::FromStr,
         sync::atomic::{AtomicU64, Ordering},
     };
     static ARTIFACT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     pub(crate) const STREAM_LABEL_FALLBACK: &str = "<unknown>";
     pub(crate) struct EnvelopeArtifacts {
+        pub envelope: TaikaiSegmentEnvelopeV1,
         pub envelope_bytes: Vec<u8>,
         pub indexes_json: Vec<u8>,
         pub telemetry: TaikaiTelemetrySample,
@@ -168,11 +140,23 @@ pub(crate) mod taikai_ingest {
         alias_name: String,
         _lock: TrmAliasLock,
         record_path: PathBuf,
-        pending_path: PathBuf,
         previous: Option<TrmLineageRecord>,
-        pending: Option<TrmLineageRecord>,
     }
     impl TrmLineageGuard {
+        /// A committed routing window is a permanent replay boundary, including for
+        /// renditions introduced after that window was anchored.
+        fn require_open_sequence(
+            previous: Option<&TrmLineageRecord>,
+            sequence: u64,
+        ) -> io::Result<()> {
+            if previous.is_some_and(|prev| sequence <= prev.window_end_sequence) {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "Taikai media sequence belongs to a closed routing window",
+                ));
+            }
+            Ok(())
+        }
         pub fn new(
             spool_dir: &Path,
             alias: &TaikaiAliasBinding,
@@ -190,7 +174,6 @@ pub(crate) mod taikai_ingest {
             let alias_slug = alias_slug(&alias.namespace, &alias.name);
             let lock = TrmAliasLock::acquire(&base_dir, &alias_slug)?;
             let record_path = lineage_record_path(&base_dir, &alias_slug);
-            let pending_path = pending_lineage_record_path(&base_dir, &alias_slug);
             let previous = read_lineage_record(&record_path).map_err(|err| {
                 internal_error(format!(
                     "failed to read Taikai routing manifest lineage `{}`: {err}",
@@ -206,36 +189,13 @@ pub(crate) mod taikai_ingest {
                         ))
                     })?;
             }
-            let pending = read_lineage_record(&pending_path).map_err(|err| {
-                internal_error(format!(
-                    "failed to read pending Taikai routing manifest lineage `{}`: {err}",
-                    pending_path.display()
-                ))
-            })?;
-            if let Some(pending) = &pending {
-                validate_lineage_alias(pending, &alias.namespace, &alias.name, &pending_path)
-                    .map_err(|err| {
-                        internal_error(format!(
-                            "failed to validate pending Taikai routing manifest lineage `{}`: {err}",
-                            pending_path.display()
-                        ))
-                    })?;
-                if pending.artifact_base_id.is_none() {
-                    return Err(internal_error(format!(
-                        "pending Taikai routing manifest lineage `{}` is missing artifact provenance",
-                        pending_path.display()
-                    )));
-                }
-            }
             Ok(Some(Self {
                 manifest_store_dir: spool_dir.to_path_buf(),
                 alias_namespace: alias.namespace.clone(),
                 alias_name: alias.name.clone(),
                 _lock: lock,
                 record_path,
-                pending_path,
                 previous,
-                pending,
             }))
         }
         pub fn validate(
@@ -243,12 +203,6 @@ pub(crate) mod taikai_ingest {
             manifest: &TaikaiRoutingManifestV1,
             manifest_digest_hex: &str,
         ) -> Result<(), (StatusCode, String)> {
-            if self.pending.is_some() {
-                return Err(internal_error(format!(
-                    "pending routing manifest lineage for alias {}.{} must be reconciled against the durable receipt log before validation",
-                    self.alias_name, self.alias_namespace
-                )));
-            }
             if let Some(previous) = &self.previous {
                 if previous.manifest_digest_hex == manifest_digest_hex {
                     return Err(bad_request(
@@ -351,125 +305,6 @@ pub(crate) mod taikai_ingest {
             self.validate(manifest, manifest_digest_hex)?;
             Ok(TrmLineageValidation::Fresh)
         }
-        /// Reconcile an interrupted two-phase lineage update against the
-        /// cryptographically verified durable receipt log.
-        ///
-        /// A pending record without its exact receipt is discarded. A pending
-        /// record with that receipt is promoted after its staged TRM bytes are
-        /// re-read and matched to the recorded digest. This makes the receipt,
-        /// rather than an earlier artifact write, the lineage commit point.
-        pub fn recover_pending(
-            &mut self,
-            receipt_log: &DaReceiptLog,
-        ) -> Result<(), (StatusCode, String)> {
-            let Some(pending) = self.pending.clone() else {
-                return Ok(());
-            };
-            if self.previous.as_ref() == Some(&pending) {
-                self.remove_pending_record()?;
-                return Ok(());
-            }
-            validate_lineage_successor(self.previous.as_ref(), &pending).map_err(|err| {
-                internal_error(format!(
-                    "failed to validate pending Taikai routing manifest lineage `{}`: {err}",
-                    self.pending_path.display()
-                ))
-            })?;
-            let artifact_base_id = pending.artifact_base_id.as_deref().ok_or_else(|| {
-                internal_error(
-                    "pending Taikai routing manifest lineage is missing artifact provenance"
-                        .to_owned(),
-                )
-            })?;
-            let coordinates = parse_taikai_artifact_base_id(artifact_base_id).map_err(|err| {
-                internal_error(format!(
-                    "failed to parse pending Taikai routing manifest artifact identity: {err}"
-                ))
-            })?;
-            if coordinates.storage_ticket.as_bytes() != coordinates.fingerprint.as_bytes() {
-                return Err(internal_error(
-                    "pending Taikai routing manifest artifact identity does not bind the storage ticket to its replay fingerprint"
-                        .to_owned(),
-                ));
-            }
-            let receipt = receipt_log
-                .receipt_for_duplicate(
-                    LaneEpoch::new(coordinates.lane_id, coordinates.epoch),
-                    coordinates.sequence,
-                    coordinates.fingerprint,
-                )
-                .map_err(|err| {
-                    internal_error(format!(
-                        "failed to verify the receipt for pending Taikai routing manifest lineage: {err}"
-                    ))
-                })?;
-            let Some((_, receipt)) = receipt else {
-                self.remove_pending_record()?;
-                return Ok(());
-            };
-            if receipt.storage_ticket != coordinates.storage_ticket {
-                return Err(internal_error(
-                    "pending Taikai routing manifest lineage does not match the durable receipt storage ticket"
-                        .to_owned(),
-                ));
-            }
-            validate_pending_trm_artifact(&self.manifest_store_dir, &pending).map_err(|err| {
-                internal_error(format!(
-                    "failed to verify the TRM for pending Taikai routing manifest lineage: {err}"
-                ))
-            })?;
-            write_lineage_record(&self.record_path, &pending).map_err(|err| {
-                internal_error(format!(
-                    "failed to promote Taikai routing manifest lineage `{}`: {err}",
-                    self.record_path.display()
-                ))
-            })?;
-            self.previous = Some(pending);
-            self.remove_pending_record()?;
-            Ok(())
-        }
-        /// Stage an alias-lineage advance before the exact durable receipt is
-        /// appended. The staged record is not authoritative until
-        /// [`Self::recover_pending`] verifies that receipt.
-        #[allow(clippy::too_many_arguments)]
-        pub fn stage_ingest(
-            &mut self,
-            window: TaikaiSegmentWindow,
-            manifest_digest_hex: &str,
-            lane_id: LaneId,
-            epoch: u64,
-            sequence: u64,
-            storage_ticket: &StorageTicketId,
-            fingerprint: &ReplayFingerprint,
-        ) -> Result<(), (StatusCode, String)> {
-            if self.pending.is_some() {
-                return Err(internal_error(format!(
-                    "pending routing manifest lineage for alias {}.{} was not reconciled before staging",
-                    self.alias_name, self.alias_namespace
-                )));
-            }
-            let artifact_base_id =
-                taikai_artifact_base_id(lane_id, epoch, sequence, storage_ticket, fingerprint);
-            let record = self.build_record(window, manifest_digest_hex, Some(artifact_base_id))?;
-            validate_lineage_successor(self.previous.as_ref(), &record).map_err(|err| {
-                internal_error(format!(
-                    "failed to validate staged Taikai routing manifest lineage: {err}"
-                ))
-            })?;
-            write_lineage_record(&self.pending_path, &record).map_err(|err| {
-                internal_error(format!(
-                    "failed to stage Taikai routing manifest lineage `{}`: {err}",
-                    self.pending_path.display()
-                ))
-            })?;
-            self.pending = Some(record);
-            Ok(())
-        }
-        /// Discard a staged lineage update after the receipt outcome proves
-        /// that the ingest did not durably commit.
-        pub fn discard_pending(&mut self) -> Result<(), (StatusCode, String)> {
-            self.remove_pending_record()
-        }
         pub fn persist_lineage_hint(
             &self,
             lane_id: LaneId,
@@ -516,11 +351,8 @@ pub(crate) mod taikai_ingest {
         ) -> Result<(), (StatusCode, String)> {
             self.commit_record(window, manifest_digest_hex, None)
         }
-        /// Commit test-fixture lineage with deterministic artifact identity.
-        ///
-        /// Production ingest uses [`Self::stage_ingest`] followed by
-        /// [`Self::recover_pending`] at the durable receipt boundary.
-        #[cfg(test)]
+        /// Atomically advance the stream floor after persisting the signed
+        /// pin and its slot. The same pin journal covers interrupted rotation.
         #[allow(clippy::too_many_arguments)]
         pub fn commit_ingest(
             &mut self,
@@ -536,7 +368,6 @@ pub(crate) mod taikai_ingest {
                 taikai_artifact_base_id(lane_id, epoch, sequence, storage_ticket, fingerprint);
             self.commit_record(window, manifest_digest_hex, Some(artifact_base_id))
         }
-        #[cfg(test)]
         fn commit_record(
             &mut self,
             window: TaikaiSegmentWindow,
@@ -584,19 +415,9 @@ pub(crate) mod taikai_ingest {
                 updated_unix: current_unix_seconds(),
             })
         }
-        fn remove_pending_record(&mut self) -> Result<(), (StatusCode, String)> {
-            remove_lineage_record(&self.pending_path).map_err(|err| {
-                internal_error(format!(
-                    "failed to remove pending Taikai routing manifest lineage `{}`: {err}",
-                    self.pending_path.display()
-                ))
-            })?;
-            self.pending = None;
-            Ok(())
-        }
     }
-    /// Recover every interrupted alias-lineage transaction before an anchor
-    /// worker can observe a receipt-backed envelope.
+    /// Recover interrupted pin publications and lineage updates before
+    /// starting the anchor worker.
     pub fn recover_pending_lineages(
         spool_dir: &Path,
         receipt_log: &DaReceiptLog,
@@ -604,65 +425,8 @@ pub(crate) mod taikai_ingest {
         if spool_dir.as_os_str().is_empty() {
             return Ok(());
         }
-        let base_dir = spool_dir.join(TAIKAI_SPOOL_SUBDIR);
-        let entries = match fs::read_dir(&base_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(internal_error(format!(
-                    "failed to scan pending Taikai routing manifest lineages in `{}`: {err}",
-                    base_dir.display()
-                )));
-            }
-        };
-        for entry in entries {
-            let entry = entry.map_err(|err| {
-                internal_error(format!(
-                    "failed to enumerate pending Taikai routing manifest lineages in `{}`: {err}",
-                    base_dir.display()
-                ))
-            })?;
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-                continue;
-            };
-            if !name.starts_with(TAIKAI_TRM_PENDING_PREFIX)
-                || !name.ends_with(TAIKAI_TRM_PENDING_SUFFIX)
-            {
-                continue;
-            }
-            let pending = read_lineage_record(&path)
-                .map_err(|err| {
-                    internal_error(format!(
-                        "failed to read pending Taikai routing manifest lineage `{}`: {err}",
-                        path.display()
-                    ))
-                })?
-                .ok_or_else(|| {
-                    internal_error(format!(
-                        "pending Taikai routing manifest lineage disappeared during recovery: {}",
-                        path.display()
-                    ))
-                })?;
-            let alias = TaikaiAliasBinding {
-                name: pending.alias_name.clone(),
-                namespace: pending.alias_namespace.clone(),
-                proof: Vec::new(),
-            };
-            let expected_path =
-                pending_lineage_record_path(&base_dir, &alias_slug(&alias.namespace, &alias.name));
-            if path != expected_path {
-                return Err(internal_error(format!(
-                    "pending Taikai routing manifest lineage filename does not match its alias: {}",
-                    path.display()
-                )));
-            }
-            let mut guard = TrmLineageGuard::new(spool_dir, &alias)?.ok_or_else(|| {
-                internal_error("Taikai lineage recovery requires durable storage".to_owned())
-            })?;
-            guard.recover_pending(receipt_log)?;
-        }
-        Ok(())
+        pin::recover_all(spool_dir, receipt_log)
+            .map_err(|err| internal_error(format!("failed to recover Taikai pin: {err}")))
     }
     struct TrmAliasLock {
         _file: fs::File,
@@ -807,11 +571,6 @@ pub(crate) mod taikai_ingest {
     fn lineage_record_path(base_dir: &Path, slug: &str) -> PathBuf {
         base_dir.join(format!(
             "{TAIKAI_TRM_LINEAGE_PREFIX}{slug}{TAIKAI_TRM_LINEAGE_SUFFIX}"
-        ))
-    }
-    fn pending_lineage_record_path(base_dir: &Path, slug: &str) -> PathBuf {
-        base_dir.join(format!(
-            "{TAIKAI_TRM_PENDING_PREFIX}{slug}{TAIKAI_TRM_PENDING_SUFFIX}"
         ))
     }
     fn current_unix_seconds() -> u64 {
@@ -1135,29 +894,6 @@ pub(crate) mod taikai_ingest {
         }
         Ok(())
     }
-    fn remove_lineage_record(path: &Path) -> io::Result<()> {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!(
-                        "Taikai routing manifest lineage record is not a regular file: {}",
-                        path.display()
-                    ),
-                ));
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err),
-        }
-        fs::remove_file(path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            sync_dir(parent)?;
-        }
-        Ok(())
-    }
     fn validate_lineage_alias(
         record: &TrmLineageRecord,
         expected_namespace: &str,
@@ -1257,12 +993,12 @@ pub(crate) mod taikai_ingest {
         if let Some(previous) = previous {
             if previous.manifest_digest_hex == candidate.manifest_digest_hex {
                 return Err(invalid_lineage_record(
-                    "pending Taikai routing manifest repeats the committed manifest digest",
+                    "Taikai routing manifest repeats the committed manifest digest",
                 ));
             }
             if candidate.window_start_sequence <= previous.window_end_sequence {
                 return Err(invalid_lineage_record(
-                    "pending Taikai routing manifest overlaps the committed segment window",
+                    "Taikai routing manifest overlaps the committed segment window",
                 ));
             }
             let expected_start = previous.window_end_sequence.checked_add(1).ok_or_else(|| {
@@ -1272,7 +1008,7 @@ pub(crate) mod taikai_ingest {
             })?;
             if candidate.window_start_sequence != expected_start {
                 return Err(invalid_lineage_record(format!(
-                    "pending Taikai routing manifest starts at sequence {}; expected contiguous successor {expected_start}",
+                    "Taikai routing manifest starts at sequence {}; expected contiguous successor {expected_start}",
                     candidate.window_start_sequence
                 )));
             }
@@ -1280,33 +1016,6 @@ pub(crate) mod taikai_ingest {
             return Err(invalid_lineage_record(
                 "initial Taikai routing manifest lineage must start at sequence 0",
             ));
-        }
-        Ok(())
-    }
-    fn validate_pending_trm_artifact(
-        manifest_store_dir: &Path,
-        pending: &TrmLineageRecord,
-    ) -> io::Result<()> {
-        let artifact_base_id = pending.artifact_base_id.as_deref().ok_or_else(|| {
-            invalid_lineage_record(
-                "pending Taikai routing manifest lineage is missing artifact provenance",
-            )
-        })?;
-        validate_taikai_artifact_base_id(artifact_base_id)?;
-        let path = manifest_store_dir
-            .join(TAIKAI_SPOOL_SUBDIR)
-            .join(format!("taikai-trm-{artifact_base_id}.norito"));
-        let bytes = read_regular_taikai_file_bounded(
-            &path,
-            "pending Taikai routing manifest",
-            TAIKAI_ANCHOR_TRM_MAX_BYTES,
-        )?;
-        let observed = hex::encode(blake3_hash(&bytes).as_bytes());
-        if observed != pending.manifest_digest_hex {
-            return Err(invalid_lineage_record(format!(
-                "pending Taikai routing manifest digest mismatch at {}",
-                path.display()
-            )));
         }
         Ok(())
     }
@@ -1371,159 +1080,19 @@ pub(crate) mod taikai_ingest {
         canonical_payload: &[u8],
         chunking_observer: Option<&dyn Fn(Duration)>,
     ) -> Result<EnvelopeArtifacts, (StatusCode, String)> {
-        let metadata = &manifest.manifest.metadata;
-        let event_id = TaikaiEventId::new(parse_name(metadata, META_TAIKAI_EVENT_ID)?);
-        let stream_id = TaikaiStreamId::new(parse_name(metadata, META_TAIKAI_STREAM_ID)?);
-        let rendition_id = TaikaiRenditionId::new(parse_name(metadata, META_TAIKAI_RENDITION_ID)?);
-        let track_kind = TaikaiTrackKind::from_str(require_utf8(metadata, META_TAIKAI_TRACK_KIND)?)
-            .map_err(|err| parse_error(META_TAIKAI_TRACK_KIND, &(err)))?;
-        let codec = TaikaiCodec::from_str(require_utf8(metadata, META_TAIKAI_TRACK_CODEC)?)
-            .map_err(|err| parse_error(META_TAIKAI_TRACK_CODEC, &(err)))?;
-        let bitrate = parse_u32(
-            require_utf8(metadata, META_TAIKAI_TRACK_BITRATE)?,
-            META_TAIKAI_TRACK_BITRATE,
-        )?;
-        if bitrate == 0 {
-            return Err(bad_request(
-                META_TAIKAI_TRACK_BITRATE,
-                "must be greater than zero",
-            ));
-        }
-        let track = match track_kind {
-            TaikaiTrackKind::Video => {
-                let resolution_str = require_utf8(metadata, META_TAIKAI_TRACK_RESOLUTION)?;
-                let resolution = TaikaiResolution::from_str(resolution_str)
-                    .map_err(|err| parse_error(META_TAIKAI_TRACK_RESOLUTION, &(err)))?;
-                if !matches!(
-                    codec,
-                    TaikaiCodec::AvcHigh
-                        | TaikaiCodec::HevcMain10
-                        | TaikaiCodec::Av1Main
-                        | TaikaiCodec::Custom(_)
-                ) {
-                    return Err(bad_request(
-                        META_TAIKAI_TRACK_CODEC,
-                        "codec is not valid for a video track; expected AV1/AVC/HEVC or custom",
-                    ));
-                }
-                TaikaiTrackMetadata::video(codec, bitrate, resolution)
-            }
-            TaikaiTrackKind::Audio => {
-                let layout_str = require_utf8(metadata, META_TAIKAI_TRACK_AUDIO_LAYOUT)?;
-                let layout = TaikaiAudioLayout::from_str(layout_str)
-                    .map_err(|err| parse_error(META_TAIKAI_TRACK_AUDIO_LAYOUT, &(err)))?;
-                if !matches!(
-                    codec,
-                    TaikaiCodec::AacLc | TaikaiCodec::Opus | TaikaiCodec::Custom(_)
-                ) {
-                    return Err(bad_request(
-                        META_TAIKAI_TRACK_CODEC,
-                        "codec is not valid for an audio track; expected AAC/Opus or custom",
-                    ));
-                }
-                TaikaiTrackMetadata::audio(codec, bitrate, layout)
-            }
-            TaikaiTrackKind::Data => TaikaiTrackMetadata::data(codec, bitrate),
-        };
-        if matches!(track.kind, TaikaiTrackKind::Video) && track.resolution.is_none() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "metadata entry `{META_TAIKAI_TRACK_RESOLUTION}` is required for video tracks"
-                ),
-            ));
-        }
-        if matches!(track.kind, TaikaiTrackKind::Audio) && track.audio_layout.is_none() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "metadata entry `{META_TAIKAI_TRACK_AUDIO_LAYOUT}` is required for audio tracks"
-                ),
-            ));
-        }
-        let segment_sequence = parse_u64(
-            require_utf8(metadata, META_TAIKAI_SEGMENT_SEQUENCE)?,
-            META_TAIKAI_SEGMENT_SEQUENCE,
-        )?;
-        let segment_start_pts = parse_u64(
-            require_utf8(metadata, META_TAIKAI_SEGMENT_START)?,
-            META_TAIKAI_SEGMENT_START,
-        )?;
-        let segment_duration = parse_u32(
-            require_utf8(metadata, META_TAIKAI_SEGMENT_DURATION)?,
-            META_TAIKAI_SEGMENT_DURATION,
-        )?;
-        if segment_duration == 0 {
-            return Err(bad_request(
-                META_TAIKAI_SEGMENT_DURATION,
-                "must be greater than zero",
-            ));
-        }
-        let wallclock_unix_ms = parse_u64(
-            require_utf8(metadata, META_TAIKAI_WALLCLOCK_MS)?,
-            META_TAIKAI_WALLCLOCK_MS,
-        )?;
-        let chunk_count: u32 = chunk_store
-            .chunks()
-            .len()
-            .try_into()
-            .map_err(|_| internal_error("chunk count exceeds supported range".into()))?;
-        let chunking_started = Instant::now();
-        let plan = CarBuildPlan::single_file(canonical_payload)
-            .map_err(|err| internal_error(format!("failed to derive CAR plan: {err}")))?;
-        let mut sink = io::sink();
-        let stats = CarWriter::new(&plan, canonical_payload)
-            .map_err(|err| internal_error(format!("failed to initialise CAR writer: {err}")))?
-            .write_to(&mut sink)
-            .map_err(|err| internal_error(format!("failed to compute CAR digests: {err}")))?;
-        if let Some(observer) = chunking_observer {
-            observer(chunking_started.elapsed());
-        }
-        let car_digest = BlobDigest::from_hash(stats.car_archive_digest);
-        let car_pointer = TaikaiCarPointer::new(
-            format!("b{}", encode_base32_lower(&stats.car_cid)),
-            car_digest,
-            stats.car_size,
-        );
-        let ingest_pointer = TaikaiIngestPointer::new(
+        let envelope = sorafs_car::taikai_publication::canonical_envelope(
+            &manifest.manifest,
             manifest.manifest_hash,
-            manifest.storage_ticket,
-            manifest.chunk_root,
-            chunk_count,
-            car_pointer,
-        );
-        let event_label = event_id.as_name().as_ref().to_owned();
-        let stream_label = stream_id.as_name().as_ref().to_owned();
-        let rendition_label = rendition_id.as_name().as_ref().to_owned();
-        let mut envelope = TaikaiSegmentEnvelopeV1::new(
-            event_id,
-            stream_id,
-            rendition_id,
-            track,
-            segment_sequence,
-            SegmentTimestamp::new(segment_start_pts),
-            SegmentDuration::new(segment_duration),
-            wallclock_unix_ms,
-            ingest_pointer,
-        );
-        if let Some(latency_str) = optional_utf8(metadata, META_TAIKAI_INGEST_LATENCY_MS)? {
-            let latency = parse_u32(latency_str, META_TAIKAI_INGEST_LATENCY_MS)?;
-            envelope.instrumentation.encoder_to_ingest_latency_ms = Some(latency);
-        }
-        let live_edge_drift_ms =
-            if let Some(drift_str) = optional_utf8(metadata, META_TAIKAI_LIVE_EDGE_DRIFT_MS)? {
-                Some(parse_i32(drift_str, META_TAIKAI_LIVE_EDGE_DRIFT_MS)?)
-            } else {
-                None
-            };
-        if let Some(drift) = live_edge_drift_ms {
-            envelope.instrumentation.live_edge_drift_ms = Some(drift);
-        }
-        if let Some(node_id) = optional_utf8(metadata, META_TAIKAI_INGEST_NODE_ID)?
-            && !node_id.trim().is_empty()
-        {
-            envelope.instrumentation.ingest_node_id = Some(node_id.trim().to_owned());
-        }
+            chunk_store,
+            canonical_payload,
+            chunking_observer,
+        )?;
+        let event_label = envelope.event_id.to_string();
+        let stream_label = envelope.stream_id.to_string();
+        let rendition_label = envelope.rendition_id.to_string();
+        let segment_sequence = envelope.segment_sequence;
+        let live_edge_drift_ms = envelope.instrumentation.live_edge_drift_ms;
+        let car_digest = envelope.ingest.car.car_digest;
         let indexes = envelope.indexes();
         let envelope_bytes = norito::to_bytes(&envelope)
             .map_err(|err| internal_error(format!("failed to encode Taikai envelope: {err}")))?;
@@ -1543,7 +1112,8 @@ pub(crate) mod taikai_ingest {
             indexes_json,
             telemetry,
             car_digest,
-            ingest: envelope.ingest,
+            ingest: envelope.ingest.clone(),
+            envelope,
         })
     }
     pub(crate) fn persist_envelope(
@@ -1668,6 +1238,37 @@ pub(crate) mod taikai_ingest {
             )),
         }
     }
+    /// Reject a second DA request for a closed position before assigning a ticket.
+    /// An exact completed retry is resolved by its original signed scope instead.
+    pub(crate) fn require_open_segment(
+        root: &Path,
+        alias: &TaikaiAliasBinding,
+        sequence: u64,
+    ) -> Result<(), (StatusCode, String)> {
+        // This is only a preflight. Read the atomically installed floor without
+        // creating a spool or racing the checkpoint writer for an exclusive lock.
+        // Publication repeats the check under that lock after pending recovery.
+        let spool = root.join(TAIKAI_SPOOL_SUBDIR);
+        if let Err(error) = validate_taikai_spool_dir_no_follow(&spool) {
+            if error.kind() == ErrorKind::NotFound {
+                return Ok(());
+            }
+            return Err(internal_error(error.to_string()));
+        }
+        let path = lineage_record_path(&spool, &alias_slug(&alias.namespace, &alias.name));
+        let prior = read_lineage_record(&path).map_err(|err| internal_error(err.to_string()))?;
+        if let Some(record) = &prior {
+            validate_lineage_alias(record, &alias.namespace, &alias.name, &path)
+                .map_err(|err| internal_error(err.to_string()))?;
+        }
+        TrmLineageGuard::require_open_sequence(prior.as_ref(), sequence)
+            .map_err(|err| (StatusCode::CONFLICT, err.to_string()))
+    }
+
+    mod pin;
+    pub(in crate::da) use pin::publish_segment;
+    pub(crate) use pin::recover_pin;
+
     pub(crate) fn persist_anchor_ready(
         spool_dir: &Path,
         lane_id: LaneId,
@@ -1675,7 +1276,15 @@ pub(crate) mod taikai_ingest {
         sequence: u64,
         storage_ticket: &StorageTicketId,
         fingerprint: &ReplayFingerprint,
+        checkpoint: bool,
     ) -> io::Result<Option<PathBuf>> {
+        // Record intent explicitly so loss of the TRM and its hint cannot
+        // silently convert a checkpoint to an individual fragment anchor.
+        let marker = if checkpoint {
+            TAIKAI_ANCHOR_WINDOW_MARKER
+        } else {
+            TAIKAI_ANCHOR_FRAGMENT_MARKER
+        };
         persist_artifact(
             spool_dir,
             lane_id,
@@ -1685,16 +1294,33 @@ pub(crate) mod taikai_ingest {
             fingerprint,
             "taikai-ready",
             "ok",
-            TAIKAI_ANCHOR_READY_MARKER,
-            TAIKAI_ANCHOR_READY_MARKER.len(),
+            marker,
+            marker.len(),
         )
     }
+    /// Removing the temporary hard link changes the published file's change
+    /// time. Keep same-process comparisons outside that publication window.
+    /// Stripe by the generated filename so different spellings of the spool
+    /// path share a lock. Staging and flushing temporary data stay independent.
+    fn lock_artifact_slot(path: &Path) -> parking_lot::MutexGuard<'static, ()> {
+        use std::hash::{Hash as _, Hasher as _};
+        const SLOTS: usize = 64;
+        static LOCKS: [parking_lot::Mutex<()>; SLOTS] =
+            [const { parking_lot::Mutex::new(()) }; SLOTS];
+        let mut hash = std::hash::DefaultHasher::new();
+        path.file_name().hash(&mut hash);
+        let index = usize::try_from(hash.finish() % SLOTS as u64)
+            .expect("a slot index below SLOTS fits usize");
+        LOCKS[index].lock()
+    }
+
     fn install_artifact_without_overwrite(
         tmp_path: &Path,
         target_path: &Path,
         expected: &[u8],
         prefix: &str,
     ) -> io::Result<()> {
+        let publication = lock_artifact_slot(target_path);
         match fs::hard_link(tmp_path, target_path) {
             Ok(()) => {
                 let sync_result = sync_parent_dir(target_path);
@@ -1703,6 +1329,8 @@ pub(crate) mod taikai_ingest {
                 remove_result
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                // The comparison takes the same lock, including on a fast-path hit.
+                drop(publication);
                 let existing_result =
                     validate_existing_taikai_artifact(target_path, expected, prefix);
                 let remove_result = remove_temp_artifact(tmp_path);
@@ -1768,6 +1396,37 @@ pub(crate) mod taikai_ingest {
             )),
         }
     }
+    #[cfg(test)]
+    #[test]
+    fn closed_sequences_stay_closed_after_restart_without_slot_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let alias = TaikaiAliasBinding {
+            namespace: "taikai".into(),
+            name: "recorded".into(),
+            proof: vec![1],
+        };
+        require_open_segment(dir.path(), &alias, 0).unwrap();
+        assert!(!dir.path().join(TAIKAI_SPOOL_SUBDIR).exists());
+        {
+            let mut guard = TrmLineageGuard::new(dir.path(), &alias).unwrap().unwrap();
+            guard
+                .commit(TaikaiSegmentWindow::new(0, 19), &"01".repeat(32))
+                .unwrap();
+        }
+        for sequence in [0, 1, 19] {
+            assert_eq!(
+                require_open_segment(dir.path(), &alias, sequence)
+                    .unwrap_err()
+                    .0,
+                StatusCode::CONFLICT
+            );
+        }
+        require_open_segment(dir.path(), &alias, 20).unwrap();
+        let mut other = alias;
+        other.name.push('2');
+        require_open_segment(dir.path(), &other, 0).unwrap();
+    }
+
     #[cfg(test)]
     mod temp_cleanup_tests {
         use super::*;
@@ -2004,6 +1663,7 @@ pub(crate) mod taikai_ingest {
         expected: &[u8],
         prefix: &str,
     ) -> io::Result<Option<PathBuf>> {
+        let _comparison = lock_artifact_slot(target_path);
         let metadata = match fs::symlink_metadata(target_path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -2164,57 +1824,9 @@ pub(crate) mod taikai_ingest {
             fingerprint_hex = hex::encode(fingerprint.as_bytes()),
         )
     }
-    fn parse_u64(value: &str, key: &str) -> Result<u64, (StatusCode, String)> {
-        value
-            .trim()
-            .parse::<u64>()
-            .map_err(|err| bad_request(key, format!("invalid integer `{value}`: {err}")))
-    }
-    pub(crate) fn parse_u64_metadata(
-        metadata: &ExtraMetadata,
-        key: &str,
-    ) -> Result<u64, (StatusCode, String)> {
-        parse_u64(require_utf8(metadata, key)?, key)
-    }
-    fn parse_u32(value: &str, key: &str) -> Result<u32, (StatusCode, String)> {
-        value
-            .trim()
-            .parse::<u32>()
-            .map_err(|err| bad_request(key, format!("invalid integer `{value}`: {err}")))
-    }
-    fn parse_i32(value: &str, key: &str) -> Result<i32, (StatusCode, String)> {
-        value
-            .trim()
-            .parse::<i32>()
-            .map_err(|err| bad_request(key, format!("invalid integer `{value}`: {err}")))
-    }
-    pub(crate) fn parse_name(
-        metadata: &ExtraMetadata,
-        key: &str,
-    ) -> Result<Name, (StatusCode, String)> {
-        let value = require_utf8(metadata, key)?;
-        Name::from_str(value.trim())
-            .map_err(|err| bad_request(key, format!("invalid Name `{value}`: {err}")))
-    }
-    fn require_utf8<'a>(
-        metadata: &'a ExtraMetadata,
-        key: &str,
-    ) -> Result<&'a str, (StatusCode, String)> {
-        let entry = metadata_entry(metadata, key)?;
-        std::str::from_utf8(&entry.value).map_err(|_| bad_request(key, "value must be valid UTF-8"))
-    }
-    fn optional_utf8<'a>(
-        metadata: &'a ExtraMetadata,
-        key: &str,
-    ) -> Result<Option<&'a str>, (StatusCode, String)> {
-        let Some(entry) = unique_metadata_entry(metadata, key)? else {
-            return Ok(None);
-        };
-        validate_metadata_entry(entry).map_err(|message| bad_request(key, message))?;
-        let value = std::str::from_utf8(&entry.value)
-            .map_err(|_| bad_request(key, "value must be valid UTF-8"))?;
-        Ok(Some(value))
-    }
+    pub(crate) use sorafs_car::taikai_publication::{
+        bad_request, internal_error, parse_name, parse_u64_metadata,
+    };
     pub(crate) fn take_ssm_entry(
         metadata: &mut ExtraMetadata,
     ) -> Result<Option<Vec<u8>>, (StatusCode, String)> {
@@ -2271,79 +1883,6 @@ pub(crate) mod taikai_ingest {
         }
         Ok(None)
     }
-    fn metadata_entry<'a>(
-        metadata: &'a ExtraMetadata,
-        key: &str,
-    ) -> Result<&'a MetadataEntry, (StatusCode, String)> {
-        let entry = unique_metadata_entry(metadata, key)?.ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("metadata entry `{key}` is required for Taikai segments"),
-            )
-        })?;
-        validate_metadata_entry(entry).map_err(|message| bad_request(key, message))?;
-        Ok(entry)
-    }
-    fn unique_metadata_entry<'a>(
-        metadata: &'a ExtraMetadata,
-        key: &str,
-    ) -> Result<Option<&'a MetadataEntry>, (StatusCode, String)> {
-        let mut matching = metadata.items.iter().filter(|entry| entry.key == key);
-        let first = matching.next();
-        if matching.next().is_some() {
-            return Err(bad_request(key, "metadata entry must appear at most once"));
-        }
-        Ok(first)
-    }
-    fn validate_metadata_entry(entry: &MetadataEntry) -> Result<(), String> {
-        if entry.visibility != MetadataVisibility::Public {
-            return Err("must use public visibility".into());
-        }
-        if !matches!(entry.encryption, MetadataEncryption::None) {
-            return Err("must not be encrypted".into());
-        }
-        Ok(())
-    }
-    pub(crate) fn bad_request(key: &str, message: impl Into<String>) -> (StatusCode, String) {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("invalid Taikai metadata `{key}`: {}", message.into()),
-        )
-    }
-    fn parse_error(key: &str, err: &TaikaiParseError) -> (StatusCode, String) {
-        bad_request(key, err.to_string())
-    }
-    pub(crate) fn internal_error(message: String) -> (StatusCode, String) {
-        (StatusCode::INTERNAL_SERVER_ERROR, message)
-    }
-    fn encode_base32_lower(data: &[u8]) -> String {
-        const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-        if data.is_empty() {
-            return String::new();
-        }
-        let mut acc = 0u32;
-        let mut bits = 0u32;
-        let capacity = data.len().saturating_mul(8).div_ceil(5);
-        let mut out = Vec::with_capacity(capacity);
-        for &byte in data {
-            acc = (acc << 8) | u32::from(byte);
-            bits += 8;
-            while bits >= 5 {
-                bits -= 5;
-                let index = ((acc >> bits) & 0x1f) as usize;
-                out.push(ALPHABET[index]);
-            }
-        }
-        if bits > 0 {
-            let index = ((acc << (5 - bits)) & 0x1f) as usize;
-            out.push(ALPHABET[index]);
-        }
-        let mut encoded = String::with_capacity(out.len());
-        for byte in out {
-            encoded.push(char::from(byte));
-        }
-        encoded
-    }
     /// Validate and start the configured Taikai anchor worker.
     pub async fn spawn_anchor_worker(
         manifest_store_dir: PathBuf,
@@ -2373,11 +1912,11 @@ pub(crate) mod taikai_ingest {
         fs as async_fs,
         time::{MissedTickBehavior, interval},
     };
-    struct HttpAnchorSender {
+    pub(in crate::da) struct HttpAnchorSender {
         client: Client,
     }
     impl HttpAnchorSender {
-        fn new(request_timeout: Duration) -> Result<Self, reqwest::Error> {
+        pub(in crate::da) fn new(request_timeout: Duration) -> Result<Self, reqwest::Error> {
             Ok(Self {
                 client: Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
@@ -2392,7 +1931,6 @@ pub(crate) mod taikai_ingest {
         async fn send(
             &self,
             endpoint: &reqwest::Url,
-            base_id: &str,
             body: &str,
             api_token: Option<&str>,
         ) -> Result<Vec<u8>, AnchorSendError>;
@@ -2402,7 +1940,6 @@ pub(crate) mod taikai_ingest {
         async fn send(
             &self,
             endpoint: &reqwest::Url,
-            _base_id: &str,
             body: &str,
             api_token: Option<&str>,
         ) -> Result<Vec<u8>, AnchorSendError> {
@@ -2413,11 +1950,10 @@ pub(crate) mod taikai_ingest {
             if let Some(token) = api_token {
                 request = request.header("authorization", token);
             }
-            let mut response = request
-                .body(body.to_owned())
-                .send()
-                .await?
-                .error_for_status()?;
+            let mut response = request.body(body.to_owned()).send().await?;
+            if !response.status().is_success() {
+                return Err(format!("anchor returned HTTP {}", response.status()).into());
+            }
             crate::read_reqwest_response_body_bounded(
                 &mut response,
                 TAIKAI_ANCHOR_RESPONSE_MAX_BYTES,
@@ -2431,6 +1967,7 @@ pub(crate) mod taikai_ingest {
         base_id: String,
         body: String,
         sentinel_path: PathBuf,
+        checkpoint: bool,
     }
     #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
     struct PendingEnvelope {
@@ -2438,10 +1975,30 @@ pub(crate) mod taikai_ingest {
         base_id: String,
         envelope_path: PathBuf,
     }
+    /// One finite scan of the upload queue. A failing upload is eligible again
+    /// on the next poll, while new arrivals cannot extend the scan forever.
+    #[derive(Default)]
+    struct AnchorSweep {
+        after: Option<String>,
+        through: Option<String>,
+        first_error: Option<String>,
+    }
     #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
     struct AnchorAckRecord {
         acknowledged_unix_secs: u64,
         base_id: String,
+        request_digest: [u8; 32],
+        marker_digest: [u8; 32],
+    }
+    impl AnchorAckRecord {
+        fn verified(receipt: TaikaiAnchorReceiptV1, marker: &[u8]) -> Self {
+            Self {
+                acknowledged_unix_secs: receipt.body.acknowledged_unix_secs,
+                base_id: receipt.body.base_id,
+                request_digest: receipt.body.request_digest,
+                marker_digest: *blake3_hash(marker).as_bytes(),
+            }
+        }
     }
     impl PendingUpload {
         #[cfg(test)]
@@ -2466,6 +2023,15 @@ pub(crate) mod taikai_ingest {
         let request_path = spool_dir.join(format!(
             "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
         ));
+        // Exact retries already have a durable capture. Avoid an unnecessary
+        // staging file and sync while still rejecting any byte mismatch.
+        match fs::symlink_metadata(&request_path) {
+            Ok(_) => {
+                return validate_existing_anchor_request_capture(&request_path, body.as_bytes());
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         let Some(name) = request_path.file_name().and_then(|name| name.to_str()) else {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -2654,17 +2220,113 @@ pub(crate) mod taikai_ingest {
         Ok(quarantine_path)
     }
 
-    fn retire_anchored_source_artifacts(spool_dir: &Path, base_id: &str) -> io::Result<()> {
+    /// Prune only the slots named by a signed checkpoint, and only behind a
+    /// durable lineage boundary. A retry after partial cleanup skips absent slots.
+    fn retire_sealed_slots(
+        spool: &Path,
+        base_id: &str,
+        key: &iroha_crypto::PublicKey,
+    ) -> io::Result<()> {
+        let trm_path = spool.join(format!("taikai-trm-{base_id}.norito"));
+        let trm_bytes = match read_regular_taikai_file_bounded(
+            &trm_path,
+            "Taikai routing manifest",
+            TAIKAI_ANCHOR_TRM_MAX_BYTES,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let request = read_regular_taikai_file_bounded(
+            &spool.join(format!(
+                "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
+            )),
+            "Taikai anchor request",
+            TAIKAI_ANCHOR_REQUEST_MAX_BYTES,
+        )?;
+        let ack = read_regular_taikai_file_bounded(
+            &spool.join(format!(
+                "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
+            )),
+            "Taikai anchor receipt",
+            TAIKAI_ANCHOR_SENTINEL_MAX_BYTES,
+        )?;
+        let invalid = |msg: String| io::Error::new(ErrorKind::InvalidData, msg);
+        validate_anchor_receipt(&ack, base_id, &request, key).map_err(invalid)?;
+        let payload: Value = json::from_slice(&request).map_err(|err| invalid(err.to_string()))?;
+        if payload.get("trm_base64").and_then(Value::as_str)
+            != Some(BASE64.encode(&trm_bytes).as_str())
+        {
+            return Err(invalid(
+                "Taikai routing checkpoint differs from acknowledged bytes".into(),
+            ));
+        }
+        let trm: TaikaiRoutingManifestV1 =
+            decode_from_bytes(&trm_bytes).map_err(|err| invalid(err.to_string()))?;
+        let root = spool
+            .parent()
+            .ok_or_else(|| invalid("missing DA spool parent".into()))?;
+        let guard =
+            TrmLineageGuard::new(root, &trm.alias_binding).map_err(|(_, msg)| invalid(msg))?;
+        let Some(committed) = guard.as_ref().and_then(|guard| guard.previous.as_ref()) else {
+            return Ok(());
+        };
+        if committed.window_end_sequence < trm.segment_window.end_sequence {
+            return Err(invalid(
+                "Taikai routing checkpoint exceeds the published lineage".into(),
+            ));
+        }
+        if committed.window_end_sequence == trm.segment_window.end_sequence
+            && committed.manifest_digest_hex != hex::encode(blake3_hash(&trm_bytes).as_bytes())
+        {
+            return Err(invalid(
+                "Taikai routing checkpoint conflicts with the published lineage".into(),
+            ));
+        }
+        // The lineage is monotonic. No writer may ever claim a sequence at
+        // or below that floor, so later windows can publish during cleanup.
+        drop(guard);
+        let seal = payload
+            .get("window_seal")
+            .ok_or_else(|| invalid("missing acknowledged window seal".into()))?;
+        window::retire_window(spool, &trm, seal)
+    }
+
+    fn retire_anchored_source_artifacts(
+        spool_dir: &Path,
+        base_id: &str,
+        receipt_public_key: &iroha_crypto::PublicKey,
+    ) -> io::Result<()> {
+        if unlink_anchored_source_artifacts(spool_dir, base_id, receipt_public_key)? {
+            sync_dir(spool_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Caller must sync the directory before pruning any acknowledgements.
+    fn unlink_anchored_source_artifacts(
+        spool_dir: &Path,
+        base_id: &str,
+        receipt_public_key: &iroha_crypto::PublicKey,
+    ) -> io::Result<bool> {
         if !valid_spool_artifact_base_id(base_id) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 format!("malformed Taikai spool artifact id `{base_id}`"),
             ));
         }
+        retire_sealed_slots(spool_dir, base_id, receipt_public_key)?;
+        let mut removed = false;
+        for (file_name, label) in anchored_source_artifacts(base_id) {
+            removed |= remove_regular_taikai_file_if_present(&spool_dir.join(file_name), label)?;
+        }
+        Ok(removed)
+    }
+    fn anchored_source_artifacts(base_id: &str) -> [(String, &'static str); 6] {
         // Remove the envelope last. If cleanup is interrupted, its durable
         // acknowledgement still suppresses delivery and a later scan retries
         // retirement of the remaining companions.
-        let artifacts = [
+        [
             (
                 format!("taikai-indexes-{base_id}.json"),
                 "Taikai indexes JSON",
@@ -2689,15 +2351,7 @@ pub(crate) mod taikai_ingest {
                 format!("taikai-envelope-{base_id}.norito"),
                 "Taikai envelope",
             ),
-        ];
-        let mut removed = false;
-        for (file_name, label) in artifacts {
-            removed |= remove_regular_taikai_file_if_present(&spool_dir.join(file_name), label)?;
-        }
-        if removed {
-            sync_dir(spool_dir)?;
-        }
-        Ok(())
+        ]
     }
     fn remove_regular_taikai_file_if_present(path: &Path, label: &str) -> io::Result<bool> {
         let metadata = match fs::symlink_metadata(path) {
@@ -2727,21 +2381,47 @@ pub(crate) mod taikai_ingest {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                biased;
                 () = shutdown.receive() => break,
-                _ = ticker.tick() => {
-                    if let Err(err) = process_batch(&spool_dir, &anchor_cfg, &sender).await {
+                _ = ticker.tick() => {}
+            }
+            tokio::select! {
+                biased;
+                () = shutdown.receive() => break,
+                result = process_batch(&spool_dir, &anchor_cfg, &sender) => {
+                    if let Err(err) = result {
                         iroha_logger::error!(?err, "failed to process Taikai anchor batch");
                     }
                 }
             }
         }
     }
-    /// Deliver at most one fixed-size spool batch to the configured anchor.
+    // Spool names are small and fixed-width. Keep a bounded lookahead over
+    // names only so a burst does not require a full directory scan per page.
+    const ANCHOR_SCAN_LIMIT: usize = 1_024;
+    // At most one page of bodies between preparation and delivery, with
+    // only one checkpoint POST active. Fragment retries are independent.
+    const ANCHOR_PIPELINE_WIDTH: usize = TAIKAI_ANCHOR_BATCH_MAX / 2;
+    type AnchorHistory = BinaryHeap<Reverse<AnchorAckRecord>>;
+
+    /// Keep filesystem and signature verification work off the Tokio runtime.
+    /// One task handles a complete phase, including the durability barriers.
+    async fn anchor_io<T: Send + 'static>(
+        phase: &'static str,
+        run: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        crate::panic_recovery::join_recoverable(crate::panic_recovery::spawn_blocking_recoverable(
+            run,
+        ))
+        .await
+        .map_err(|err| format!("Taikai {phase} worker failed: {err}"))?
+    }
+
+    /// Drain the current spool in bounded pages without waiting for a poll
+    /// between them. Each selected upload is attempted at most once per sweep.
     ///
-    /// Directory enumeration retains only the earliest bounded set of paths,
-    /// and each request body is loaded, sent, and dropped before the next one.
-    /// A successful delivery is acknowledged durably before its source files
-    /// are retired; acknowledgement/request audit files use a fixed window.
+    /// A page failure does not prevent independent uploads later in the queue
+    /// from advancing. Retain at most one page of diagnostics for the caller.
     pub(crate) async fn process_batch<S>(
         spool_dir: &Path,
         anchor_cfg: &DaTaikaiAnchor,
@@ -2750,108 +2430,93 @@ pub(crate) mod taikai_ingest {
     where
         S: AnchorSender + ?Sized,
     {
-        let pending = collect_pending_envelopes(spool_dir, &anchor_cfg.receipt_public_key).await?;
-        prune_anchor_ack_history(spool_dir, &anchor_cfg.receipt_public_key).await?;
+        let mut sweep = AnchorSweep::default();
+        let mut history = AnchorHistory::with_capacity(TAIKAI_ANCHOR_ACK_RETENTION_MAX + 1);
+        loop {
+            let spool = spool_dir.to_owned();
+            let key = anchor_cfg.receipt_public_key.clone();
+            let pending;
+            (sweep, history, pending) = anchor_io("spool scan", move || {
+                // Reconstruct trust once per sweep. Fresh deliveries already
+                // have authenticated receipts and rotate the same bounded heap.
+                if sweep.after.is_none()
+                    && let Err(err) = prune_anchor_ack_history(&spool, &key, &mut history)
+                {
+                    sweep.first_error = Some(format!(
+                        "failed to prune Taikai anchor acknowledgements: {err}"
+                    ));
+                }
+                let uploads =
+                    collect_pending_envelopes(&spool, &key, &mut sweep, ANCHOR_SCAN_LIMIT)?;
+                Ok((sweep, history, uploads))
+            })
+            .await?;
+            let mut queue = pending.into_iter();
+            while !queue.as_slice().is_empty() {
+                let page = queue.by_ref().take(TAIKAI_ANCHOR_BATCH_MAX).collect();
+                if let Err(err) =
+                    deliver_anchor_page(spool_dir, anchor_cfg, sender, page, &mut history).await
+                {
+                    sweep.first_error.get_or_insert(err);
+                }
+                tokio::task::yield_now().await;
+            }
+            if sweep.after.is_none() {
+                return sweep.first_error.map_or(Ok(()), Err);
+            }
+        }
+    }
+    async fn deliver_anchor_page<S: AnchorSender + ?Sized>(
+        spool_dir: &Path,
+        anchor_cfg: &DaTaikaiAnchor,
+        sender: &S,
+        pending: Vec<PendingEnvelope>,
+        history: &mut AnchorHistory,
+    ) -> Result<(), String> {
+        use futures::{StreamExt as _, stream};
         let mut processing_errors = Vec::with_capacity(pending.len());
-        for candidate in pending {
-            let candidate_base_id = candidate.base_id.clone();
-            let upload = match load_pending_upload(spool_dir, candidate).await {
-                Ok(upload) => upload,
-                Err(err) => {
-                    let message =
-                        format!("failed to load Taikai anchor upload `{candidate_base_id}`: {err}");
-                    iroha_logger::warn!(
-                        base = candidate_base_id.as_str(),
-                        ?err,
-                        "failed to load Taikai anchor upload"
-                    );
-                    processing_errors.push(message);
-                    continue;
-                }
-            };
-            let PendingUpload {
-                base_id,
-                body,
-                sentinel_path,
-            } = upload;
-            match sender
-                .send(
-                    &anchor_cfg.endpoint,
-                    &base_id,
-                    &body,
-                    anchor_cfg.api_token.as_deref(),
-                )
-                .await
-            {
-                Ok(response) => {
-                    let receipt = match validate_anchor_receipt(
-                        &response,
-                        &base_id,
-                        body.as_bytes(),
-                        &anchor_cfg.receipt_public_key,
-                    ) {
-                        Ok(receipt) => receipt,
-                        Err(err) => {
-                            let message = format!(
-                                "anchor service returned an invalid Taikai receipt for `{base_id}`: {err}"
-                            );
-                            iroha_logger::warn!(
-                                base = base_id.as_str(),
-                                ?err,
-                                "anchor service returned an invalid Taikai receipt"
-                            );
-                            processing_errors.push(message);
-                            continue;
-                        }
+        // Buffered, ordered preparation prevents a large checkpoint from
+        // being overtaken by a later checkpoint that was cheaper to load.
+        let checkpoint_order = tokio::sync::Mutex::new(());
+        let deliveries = stream::iter(pending)
+            .map(|candidate| async move {
+                let id = candidate.base_id.clone();
+                load_pending_upload(spool_dir, candidate)
+                    .await
+                    .map_err(|err| format!("failed to load Taikai anchor upload `{id}`: {err}"))
+            })
+            .buffered(ANCHOR_PIPELINE_WIDTH)
+            .map(|result| {
+                let order = &checkpoint_order;
+                async move {
+                    let upload = result?;
+                    let _guard = if upload.checkpoint {
+                        Some(order.lock().await)
+                    } else {
+                        None
                     };
-                    let canonical_receipt = json::to_vec(&receipt).map_err(|err| {
-                        format!(
-                            "failed to encode verified Taikai anchor receipt for `{base_id}`: {err}"
-                        )
-                    })?;
-                    if let Err(err) = persist_anchor_sentinel(&sentinel_path, &canonical_receipt) {
-                        let message = format!(
-                            "failed to persist Taikai anchor sentinel `{}`: {err}",
-                            sentinel_path.display()
-                        );
-                        iroha_logger::warn!(
-                            ?err,
-                            sentinel = %sentinel_path.display(),
-                            base = base_id.as_str(),
-                            "failed to persist Taikai anchor sentinel"
-                        );
-                        processing_errors.push(message);
-                    } else if let Err(err) = retire_anchored_source_artifacts(spool_dir, &base_id) {
-                        let message = format!(
-                            "failed to retire anchored Taikai source artifacts for `{base_id}`: {err}"
-                        );
-                        iroha_logger::warn!(
-                            ?err,
-                            base = base_id.as_str(),
-                            "failed to retire anchored Taikai source artifacts"
-                        );
-                        processing_errors.push(message);
-                    }
+                    deliver_anchor_upload(spool_dir, anchor_cfg, sender, upload).await
                 }
-                Err(err) => {
-                    let message = format!(
-                        "failed to deliver Taikai envelope `{}` to anchor service: {err}",
-                        base_id.as_str()
-                    );
-                    iroha_logger::warn!(
-                        ?err,
-                        base = base_id.as_str(),
-                        "failed to deliver Taikai envelope to anchor service"
-                    );
+            })
+            .buffer_unordered(ANCHOR_PIPELINE_WIDTH);
+        futures::pin_mut!(deliveries);
+        let mut evicted = Vec::new();
+        while let Some(result) = deliveries.next().await {
+            match result {
+                Ok(record) => retain_anchor_ack(history, record, &mut evicted),
+                Err(message) => {
+                    iroha_logger::warn!(?message, "failed to process Taikai anchor upload");
                     processing_errors.push(message);
                 }
             }
         }
-        if let Err(err) = prune_anchor_ack_history(spool_dir, &anchor_cfg.receipt_public_key).await
+        let spool = spool_dir.to_owned();
+        if let Err(err) = anchor_io("acknowledgement cleanup", move || {
+            prune_evicted_acks(&spool, evicted)
+        })
+        .await
         {
-            processing_errors.push(format!(
-                "failed to prune Taikai anchor acknowledgements: {err}"
-            ));
+            processing_errors.push(err);
         }
         match processing_errors.as_slice() {
             [] => Ok(()),
@@ -2863,139 +2528,203 @@ pub(crate) mod taikai_ingest {
             )),
         }
     }
+    async fn deliver_anchor_upload<S: AnchorSender + ?Sized>(
+        spool_dir: &Path,
+        anchor_cfg: &DaTaikaiAnchor,
+        sender: &S,
+        upload: PendingUpload,
+    ) -> Result<AnchorAckRecord, String> {
+        let PendingUpload {
+            base_id,
+            body,
+            sentinel_path,
+            ..
+        } = upload;
+        let response = sender
+            .send(&anchor_cfg.endpoint, &body, anchor_cfg.api_token.as_deref())
+            .await
+            .map_err(|err| {
+                format!("failed to deliver Taikai envelope `{base_id}` to anchor service: {err}")
+            })?;
+        let key = anchor_cfg.receipt_public_key.clone();
+        let spool_dir = spool_dir.to_owned();
+        anchor_io("acknowledgement", move || {
+            let receipt = validate_anchor_receipt(&response, &base_id, body.as_bytes(), &key)
+                .map_err(|err| {
+                    format!(
+                        "anchor service returned an invalid Taikai receipt for `{base_id}`: {err}"
+                    )
+                })?;
+            let canonical_receipt = json::to_vec(&receipt).map_err(|err| {
+                format!("failed to encode verified Taikai anchor receipt for `{base_id}`: {err}")
+            })?;
+            // A valid response only authorizes retiring the exact capture
+            // that went over the wire. Recheck it after the network wait.
+            let capture = spool_dir.join(format!(
+                "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
+            ));
+            validate_existing_anchor_request_capture(&capture, body.as_bytes()).map_err(|err| {
+                format!("Taikai request capture changed during delivery for `{base_id}`: {err}")
+            })?;
+            persist_anchor_sentinel(&sentinel_path, &canonical_receipt).map_err(|err| {
+                format!(
+                    "failed to persist Taikai anchor sentinel `{}`: {err}",
+                    sentinel_path.display()
+                )
+            })?;
+            unlink_anchored_source_artifacts(&spool_dir, &base_id, &key).map_err(|err| {
+                format!("failed to retire anchored Taikai source artifacts for `{base_id}`: {err}")
+            })?;
+            Ok(AnchorAckRecord::verified(receipt, &canonical_receipt))
+        })
+        .await
+    }
     /// Collect one deterministic, bounded upload batch for source-coupled tests.
     ///
-    /// Production processing loads and sends one selected envelope at a time;
-    /// this adapter remains bounded by [`TAIKAI_ANCHOR_BATCH_MAX`].
+    /// This adapter remains bounded by [`TAIKAI_ANCHOR_BATCH_MAX`].
     #[cfg(test)]
     pub(crate) async fn collect_pending_uploads(
         spool_dir: &Path,
     ) -> Result<Vec<PendingUpload>, String> {
         let receipt_public_key = test_anchor_receipt_public_key();
-        let pending = collect_pending_envelopes(spool_dir, &receipt_public_key).await?;
+        let mut sweep = AnchorSweep::default();
+        let pending = collect_pending_envelopes(
+            spool_dir,
+            &receipt_public_key,
+            &mut sweep,
+            TAIKAI_ANCHOR_BATCH_MAX,
+        )?;
+        if let Some(error) = sweep.first_error {
+            return Err(error);
+        }
         let mut uploads = Vec::with_capacity(pending.len());
         for candidate in pending {
             uploads.push(load_pending_upload(spool_dir, candidate).await?);
         }
         Ok(uploads)
     }
-    async fn collect_pending_envelopes(
+    fn collect_pending_envelopes(
         spool_dir: &Path,
         receipt_public_key: &iroha_crypto::PublicKey,
+        sweep: &mut AnchorSweep,
+        limit: usize,
     ) -> Result<Vec<PendingEnvelope>, String> {
-        let mut earliest = BinaryHeap::with_capacity(TAIKAI_ANCHOR_BATCH_MAX);
-        let Some(mut dir) = open_taikai_spool_dir(spool_dir).await? else {
+        let mut earliest = BinaryHeap::<PendingEnvelope>::with_capacity(limit);
+        let Some(dir) = open_taikai_spool_dir(spool_dir)? else {
+            sweep.after = None;
             return Ok(Vec::new());
         };
-        while let Some(entry) = dir.next_entry().await.map_err(|err| {
-            format!(
-                "failed to iterate Taikai spool directory `{}`: {err}",
-                spool_dir.display()
-            )
-        })? {
+        for entry in dir {
+            let entry = entry.map_err(|err| {
+                format!(
+                    "failed to iterate Taikai spool directory `{}`: {err}",
+                    spool_dir.display()
+                )
+            })?;
             let file_name = entry.file_name();
-            let Some(file_name) = taikai_envelope_file_name(&file_name)?.map(ToOwned::to_owned)
-            else {
-                continue;
+            let file_name = match taikai_envelope_file_name(&file_name) {
+                Ok(Some(name)) => name.to_owned(),
+                Ok(None) => continue,
+                Err(err) => {
+                    sweep.first_error.get_or_insert(err);
+                    continue;
+                }
             };
             let base_id =
                 file_name["taikai-envelope-".len()..file_name.len() - ".norito".len()].to_string();
             if !valid_spool_artifact_base_id(base_id.as_str()) {
-                return Err(format!(
-                    "Taikai envelope has malformed spool artifact id `{base_id}`"
-                ));
-            }
-            let sentinel_path = spool_dir.join(format!(
-                "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
-            ));
-            match async_fs::symlink_metadata(&sentinel_path).await {
-                Ok(metadata) => {
-                    if metadata.file_type().is_file() {
-                        if let Err(err) = read_verified_anchor_ack(
-                            spool_dir,
-                            &sentinel_path,
-                            &base_id,
-                            receipt_public_key,
-                        )
-                        .await
-                        {
-                            let marker = read_required_regular_file(
-                                &sentinel_path,
-                                "Taikai anchor sentinel",
-                                TAIKAI_ANCHOR_SENTINEL_MAX_BYTES,
-                            )
-                            .await
-                            .map_err(|read_err| {
-                                format!(
-                                    "{err}; failed to read invalid Taikai anchor sentinel `{}` for quarantine: {read_err}",
-                                    sentinel_path.display()
-                                )
-                            })?;
-                            let quarantine_path = quarantine_invalid_anchor_sentinel(
-                                &sentinel_path,
-                                &marker,
-                            )
-                            .map_err(|quarantine_err| {
-                                format!(
-                                    "{err}; failed to quarantine invalid Taikai anchor sentinel `{}`: {quarantine_err}",
-                                    sentinel_path.display()
-                                )
-                            })?;
-                            iroha_logger::warn!(
-                                base = base_id.as_str(),
-                                sentinel = %sentinel_path.display(),
-                                quarantine = %quarantine_path.display(),
-                                reason = err,
-                                "quarantined invalid Taikai anchor acknowledgement"
-                            );
-                        } else {
-                            retire_anchored_source_artifacts(spool_dir, &base_id).map_err(|err| {
-                                format!(
-                                    "failed to retire acknowledged Taikai source artifacts for `{base_id}`: {err}"
-                                )
-                            })?;
-                            continue;
-                        }
-                    } else {
-                        return Err(format!(
-                            "Taikai anchor sentinel `{}` is not a regular file",
-                            sentinel_path.display()
-                        ));
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(format!(
-                        "failed to inspect Taikai anchor sentinel `{}`: {err}",
-                        sentinel_path.display()
-                    ));
-                }
-            }
-            let ready_path = spool_dir.join(format!(
-                "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
-            ));
-            if matches!(
-                async_fs::symlink_metadata(&ready_path).await,
-                Err(ref err) if err.kind() == ErrorKind::NotFound
-            ) {
+                sweep.first_error.get_or_insert_with(|| {
+                    format!("Taikai envelope has malformed spool artifact id `{base_id}`")
+                });
                 continue;
             }
-            let candidate = PendingEnvelope {
+            if let Some(after) = &sweep.after {
+                if &base_id <= after || sweep.through.as_ref().is_some_and(|end| &base_id > end) {
+                    continue;
+                }
+            } else if sweep.through.as_ref().is_none_or(|end| &base_id > end) {
+                sweep.through = Some(base_id.clone());
+            }
+            // Skip filesystem probes for entries that cannot enter this page.
+            if earliest.len() == limit
+                && earliest.peek().is_some_and(|last| base_id >= last.base_id)
+            {
+                continue;
+            }
+            match anchor_upload_pending(spool_dir, &base_id, receipt_public_key) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    sweep.first_error.get_or_insert(err);
+                    continue;
+                }
+            }
+            if earliest.len() == limit {
+                let _ = earliest.pop();
+            }
+            earliest.push(PendingEnvelope {
                 file_name,
                 base_id,
                 envelope_path: entry.path(),
-            };
-            if earliest.len() < TAIKAI_ANCHOR_BATCH_MAX {
-                earliest.push(candidate);
-            } else if earliest
-                .peek()
-                .is_some_and(|latest_selected| candidate < *latest_selected)
-            {
-                let _ = earliest.pop();
-                earliest.push(candidate);
+            });
+        }
+        sweep.after = earliest
+            .peek()
+            .filter(|last| {
+                earliest.len() == limit
+                    && sweep
+                        .through
+                        .as_ref()
+                        .is_some_and(|end| last.base_id < *end)
+            })
+            .map(|last| last.base_id.clone());
+        Ok(earliest.into_sorted_vec())
+    }
+    fn anchor_upload_pending(
+        spool_dir: &Path,
+        base_id: &str,
+        receipt_public_key: &iroha_crypto::PublicKey,
+    ) -> Result<bool, String> {
+        let sentinel_path = spool_dir.join(format!(
+            "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
+        ));
+        match fs::symlink_metadata(&sentinel_path) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(format!(
+                    "Taikai anchor sentinel `{}` is not a regular file",
+                    sentinel_path.display()
+                ));
+            }
+            Ok(_) => {
+                if verified_or_quarantined_ack(
+                    spool_dir,
+                    &sentinel_path,
+                    base_id,
+                    receipt_public_key,
+                )?
+                .is_some()
+                {
+                    retire_anchored_source_artifacts(spool_dir, base_id, receipt_public_key).map_err(|err| {
+                        format!("failed to retire acknowledged Taikai source artifacts for `{base_id}`: {err}")
+                    })?;
+                    return Ok(false);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect Taikai anchor sentinel `{}`: {err}",
+                    sentinel_path.display()
+                ));
             }
         }
-        Ok(earliest.into_sorted_vec())
+        let ready_path = spool_dir.join(format!(
+            "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
+        ));
+        Ok(!matches!(
+            fs::symlink_metadata(&ready_path),
+            Err(ref err) if err.kind() == ErrorKind::NotFound
+        ))
     }
     #[cfg(test)]
     fn test_anchor_receipt_public_key() -> iroha_crypto::PublicKey {
@@ -3027,6 +2756,16 @@ pub(crate) mod taikai_ingest {
         spool_dir: &Path,
         candidate: PendingEnvelope,
     ) -> Result<PendingUpload, String> {
+        let spool = spool_dir.to_owned();
+        anchor_io("request preparation", move || {
+            prepare_anchor_request(&spool, candidate)
+        })
+        .await
+    }
+    fn prepare_anchor_request(
+        spool_dir: &Path,
+        candidate: PendingEnvelope,
+    ) -> Result<PendingUpload, String> {
         let PendingEnvelope {
             base_id,
             envelope_path,
@@ -3035,35 +2774,38 @@ pub(crate) mod taikai_ingest {
         let ready_path = spool_dir.join(format!(
             "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
         ));
-        let ready_marker = read_required_regular_file(
+        let ready_marker = read_anchor_file(
             &ready_path,
             "Taikai anchor readiness marker",
-            TAIKAI_ANCHOR_READY_MARKER.len(),
-        )
-        .await?;
-        if ready_marker != TAIKAI_ANCHOR_READY_MARKER {
-            return Err(format!(
-                "Taikai anchor readiness marker `{}` has invalid contents",
-                ready_path.display()
-            ));
-        }
+            TAIKAI_ANCHOR_FRAGMENT_MARKER
+                .len()
+                .max(TAIKAI_ANCHOR_WINDOW_MARKER.len()),
+        )?;
+        let checkpoint = match ready_marker.as_slice() {
+            TAIKAI_ANCHOR_FRAGMENT_MARKER => false,
+            TAIKAI_ANCHOR_WINDOW_MARKER => true,
+            _ => {
+                return Err(format!(
+                    "Taikai anchor readiness marker `{}` has invalid contents",
+                    ready_path.display()
+                ));
+            }
+        };
         let indexes_name = format!("taikai-indexes-{base_id}.json");
         let indexes_path = spool_dir.join(&indexes_name);
         let ssm_name = format!("taikai-ssm-{base_id}.norito");
         let ssm_path = spool_dir.join(&ssm_name);
-        let envelope_bytes = read_required_regular_file(
+        let envelope_bytes = read_anchor_file(
             &envelope_path,
             "Taikai envelope",
             TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES,
-        )
-        .await?;
-        let envelope_b64 = BASE64.encode(envelope_bytes);
-        let indexes_bytes = read_required_regular_file(
+        )?;
+        let envelope_b64 = BASE64.encode(&envelope_bytes);
+        let indexes_bytes = read_anchor_file(
             &indexes_path,
             "Taikai indexes JSON",
             TAIKAI_ANCHOR_INDEXES_MAX_BYTES,
-        )
-        .await?;
+        )?;
         let indexes_value: Value = json::from_slice(&indexes_bytes).map_err(|err| {
             format!(
                 "failed to parse Taikai indexes JSON `{}`: {err}",
@@ -3071,31 +2813,28 @@ pub(crate) mod taikai_ingest {
             )
         })?;
         drop(indexes_bytes);
-        let ssm_bytes = read_required_regular_file(
+        let ssm_bytes = read_anchor_file(
             &ssm_path,
             "Taikai signing manifest",
             TAIKAI_ANCHOR_SSM_MAX_BYTES,
-        )
-        .await?;
+        )?;
+        pin::require_anchorable(spool_dir, &base_id, &envelope_bytes, &ssm_bytes)
+            .map_err(|err| format!("cannot anchor Taikai segment `{base_id}`: {err}"))?;
         let ssm_b64 = BASE64.encode(ssm_bytes);
         let trm_name = format!("taikai-trm-{base_id}.norito");
         let trm_path = spool_dir.join(&trm_name);
-        let trm_b64 = read_optional_regular_file(
+        let trm_bytes = read_optional_anchor_file(
             &trm_path,
             "Taikai routing manifest",
             TAIKAI_ANCHOR_TRM_MAX_BYTES,
-        )
-        .await?
-        .map(|bytes| BASE64.encode(bytes));
+        )?;
         let lineage_name = format!("{TAIKAI_LINEAGE_HINT_PREFIX}-{base_id}.json");
         let lineage_path = spool_dir.join(&lineage_name);
-        let lineage_value = match read_optional_regular_file(
+        let lineage_value = match read_optional_anchor_file(
             &lineage_path,
             "Taikai lineage hint JSON",
             TAIKAI_ANCHOR_LINEAGE_MAX_BYTES,
-        )
-        .await?
-        {
+        )? {
             Some(bytes) => Some(json::from_slice(&bytes).map_err(|err| {
                 format!(
                     "failed to parse Taikai lineage hint JSON `{}`: {err}",
@@ -3105,10 +2844,22 @@ pub(crate) mod taikai_ingest {
             None => None,
         };
         let mut payload = Map::new();
+        // The receipt authenticates both this identifier and the exact POST
+        // body. DA replay coordinates cannot be inferred from media sequence.
+        payload.insert("base_id".to_string(), Value::String(base_id.clone()));
         payload.insert("envelope_base64".to_string(), Value::String(envelope_b64));
         payload.insert("indexes".to_string(), indexes_value);
         payload.insert("ssm_base64".to_string(), Value::String(ssm_b64));
-        if let Some(trm_b64) = trm_b64 {
+        if trm_bytes.is_some() != checkpoint || lineage_value.is_some() != checkpoint {
+            return Err(format!(
+                "incomplete Taikai checkpoint artifacts for `{base_id}`"
+            ));
+        }
+        if let Some(trm_bytes) = trm_bytes {
+            let trm_b64 = BASE64.encode(&trm_bytes);
+            let seal = super::window::seal_for_anchor(spool_dir, &trm_bytes, &envelope_bytes)
+                .map_err(|err| format!("failed to seal Taikai window for `{base_id}`: {err}"))?;
+            payload.insert("window_seal".to_string(), seal);
             payload.insert("trm_base64".to_string(), Value::String(trm_b64));
         }
         if let Some(value) = lineage_value {
@@ -3141,6 +2892,7 @@ pub(crate) mod taikai_ingest {
             base_id,
             body,
             sentinel_path,
+            checkpoint,
         })
     }
     fn validate_anchor_receipt(
@@ -3176,18 +2928,17 @@ pub(crate) mod taikai_ingest {
             .map_err(|err| format!("Taikai anchor receipt signature validation failed: {err}"))?;
         Ok(receipt)
     }
-    async fn read_verified_anchor_ack(
+    fn read_verified_anchor_ack(
         spool_dir: &Path,
         sentinel_path: &Path,
         expected_base_id: &str,
         receipt_public_key: &iroha_crypto::PublicKey,
-    ) -> Result<TaikaiAnchorReceiptV1, String> {
-        let marker = read_required_regular_file(
+    ) -> Result<AnchorAckRecord, String> {
+        let marker = read_anchor_file(
             sentinel_path,
             "Taikai anchor sentinel",
             TAIKAI_ANCHOR_SENTINEL_MAX_BYTES,
         )
-        .await
         .map_err(|err| {
             format!(
                 "failed to validate Taikai anchor sentinel `{}`: {err}",
@@ -3197,13 +2948,13 @@ pub(crate) mod taikai_ingest {
         let request_path = spool_dir.join(format!(
             "{TAIKAI_ANCHOR_REQUEST_PREFIX}{expected_base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
         ));
-        let request_body = read_required_regular_file(
+        let request_body = read_anchor_file(
             &request_path,
             "Taikai anchor request capture",
             TAIKAI_ANCHOR_REQUEST_MAX_BYTES,
-        )
-        .await?;
+        )?;
         validate_anchor_receipt(&marker, expected_base_id, &request_body, receipt_public_key)
+            .map(|receipt| AnchorAckRecord::verified(receipt, &marker))
             .map_err(|err| {
                 format!(
                     "Taikai anchor sentinel `{}` is not a verified receipt: {err}",
@@ -3211,88 +2962,95 @@ pub(crate) mod taikai_ingest {
                 )
             })
     }
-    async fn prune_anchor_ack_history(
+    fn prune_anchor_ack_history(
         spool_dir: &Path,
         receipt_public_key: &iroha_crypto::PublicKey,
+        history: &mut AnchorHistory,
     ) -> Result<(), String> {
-        let Some(mut dir) = open_taikai_spool_dir(spool_dir).await? else {
+        let Some(dir) = open_taikai_spool_dir(spool_dir)? else {
             return Ok(());
         };
-        let mut newest = BinaryHeap::with_capacity(TAIKAI_ANCHOR_ACK_RETENTION_MAX);
-        let mut acknowledgement_count = 0usize;
-        while let Some(entry) = dir.next_entry().await.map_err(|err| {
-            format!(
-                "failed to scan Taikai anchor acknowledgements in `{}`: {err}",
-                spool_dir.display()
-            )
-        })? {
-            let Some(record) =
-                read_anchor_ack_record(spool_dir, &entry, receipt_public_key).await?
-            else {
-                continue;
-            };
-            retire_anchored_source_artifacts(spool_dir, &record.base_id).map_err(|err| {
+        let mut evicted = Vec::new();
+        // A damaged entry must remain visible, but cannot suspend retention
+        // of every other verified acknowledgement in the spool.
+        let mut first_error = None;
+        for entry in dir {
+            let entry = entry.map_err(|err| {
                 format!(
-                    "failed to retire acknowledged Taikai source artifacts for `{}`: {err}",
-                    record.base_id
-                )
-            })?;
-            acknowledgement_count = acknowledgement_count.checked_add(1).ok_or_else(|| {
-                "Taikai anchor acknowledgement count exceeds platform limits".to_string()
-            })?;
-            if newest.len() < TAIKAI_ANCHOR_ACK_RETENTION_MAX {
-                newest.push(Reverse(record));
-            } else if newest
-                .peek()
-                .is_some_and(|oldest_retained| record > oldest_retained.0)
-            {
-                let _ = newest.pop();
-                newest.push(Reverse(record));
-            }
-        }
-        drop(dir);
-        if acknowledgement_count <= TAIKAI_ANCHOR_ACK_RETENTION_MAX {
-            return Ok(());
-        }
-        let retention_floor = newest
-            .peek()
-            .map(|Reverse(record)| record.clone())
-            .ok_or_else(|| "Taikai anchor acknowledgement retention window is empty".to_string())?;
-        let Some(mut dir) = open_taikai_spool_dir(spool_dir).await? else {
-            return Ok(());
-        };
-        let mut removed = false;
-        while let Some(entry) = dir.next_entry().await.map_err(|err| {
-            format!(
-                "failed to prune Taikai anchor acknowledgements in `{}`: {err}",
-                spool_dir.display()
-            )
-        })? {
-            let Some(record) =
-                read_anchor_ack_record(spool_dir, &entry, receipt_public_key).await?
-            else {
-                continue;
-            };
-            if record >= retention_floor {
-                continue;
-            }
-            ensure_anchor_source_retired(spool_dir, &record.base_id).await?;
-            removed |= remove_anchor_ack_record(spool_dir, &record.base_id, &entry.path()).await?;
-        }
-        drop(dir);
-        if removed {
-            sync_dir(spool_dir).map_err(|err| {
-                format!(
-                    "failed to sync pruned Taikai anchor acknowledgements in `{}`: {err}",
+                    "failed to scan Taikai anchor acknowledgements in `{}`: {err}",
                     spool_dir.display()
                 )
             })?;
+            let Some(record) = read_anchor_ack_record(spool_dir, &entry, receipt_public_key)
+                .unwrap_or_else(|err| {
+                    first_error.get_or_insert(err);
+                    None
+                })
+            else {
+                continue;
+            };
+            if let Err(err) =
+                retire_anchored_source_artifacts(spool_dir, &record.base_id, receipt_public_key)
+            {
+                first_error.get_or_insert_with(|| {
+                    format!(
+                        "failed to retire acknowledged Taikai source artifacts for `{}`: {err}",
+                        record.base_id
+                    )
+                });
+                continue;
+            }
+            retain_anchor_ack(history, record, &mut evicted);
+            if evicted.len() == TAIKAI_ANCHOR_BATCH_MAX
+                && let Err(err) = prune_evicted_acks(spool_dir, std::mem::take(&mut evicted))
+            {
+                first_error.get_or_insert(err);
+            }
         }
-        Ok(())
+        prune_evicted_acks(spool_dir, evicted)?;
+        first_error.map_or(Ok(()), Err)
     }
-    async fn read_anchor_ack_record(
+    /// Keep only the latest signed records. The caller flushes evictions in
+    /// bounded groups without rescanning the directory for each page.
+    fn retain_anchor_ack(
+        history: &mut AnchorHistory,
+        record: AnchorAckRecord,
+        evicted: &mut Vec<AnchorAckRecord>,
+    ) {
+        history.push(Reverse(record));
+        if history.len() > TAIKAI_ANCHOR_ACK_RETENTION_MAX
+            && let Some(Reverse(oldest)) = history.pop()
+        {
+            evicted.push(oldest);
+        }
+    }
+
+    fn prune_evicted_acks(spool: &Path, evicted: Vec<AnchorAckRecord>) -> Result<(), String> {
+        // Each receipt was durable before its source was unlinked. Flush
+        // those unlinks before touching evidence, including on partial page
+        // failure and after an interruption between delivery and this barrier.
+        sync_dir(spool).map_err(|err| format!("failed to sync retired Taikai uploads: {err}"))?;
+        if evicted.is_empty() {
+            return Ok(());
+        }
+        let mut first_error = None;
+        for record in evicted {
+            if let Err(err) = remove_anchor_ack_record(spool, &record) {
+                first_error.get_or_insert(err);
+            }
+        }
+        // Sync even if a capture unlink failed after its marker was removed.
+        sync_dir(spool).map_err(|err| {
+            format!(
+                "failed to sync pruned Taikai anchor acknowledgements in {}: {err}",
+                spool.display()
+            )
+        })?;
+        first_error.map_or(Ok(()), Err)
+    }
+    fn read_anchor_ack_record(
         spool_dir: &Path,
-        entry: &async_fs::DirEntry,
+        entry: &fs::DirEntry,
         receipt_public_key: &iroha_crypto::PublicKey,
     ) -> Result<Option<AnchorAckRecord>, String> {
         let file_name = entry.file_name();
@@ -3305,30 +3063,36 @@ pub(crate) mod taikai_ingest {
                 "Taikai anchor sentinel has malformed spool artifact id `{base_id}`"
             ));
         }
-        let sentinel_path = entry.path();
+        verified_or_quarantined_ack(spool_dir, &entry.path(), &base_id, receipt_public_key)
+    }
+    /// Recovery and retention both require the pinned signature over the
+    /// original request. Invalid markers can never retire the source upload.
+    fn verified_or_quarantined_ack(
+        spool_dir: &Path,
+        sentinel_path: &Path,
+        base_id: &str,
+        receipt_public_key: &iroha_crypto::PublicKey,
+    ) -> Result<Option<AnchorAckRecord>, String> {
         let receipt = match read_verified_anchor_ack(
             spool_dir,
-            &sentinel_path,
-            &base_id,
+            sentinel_path,
+            base_id,
             receipt_public_key,
-        )
-        .await
-        {
+        ) {
             Ok(receipt) => receipt,
             Err(reason) => {
-                let marker = read_required_regular_file(
-                    &sentinel_path,
+                let marker = read_anchor_file(
+                    sentinel_path,
                     "Taikai anchor sentinel",
                     TAIKAI_ANCHOR_SENTINEL_MAX_BYTES,
                 )
-                .await
                 .map_err(|read_err| {
                     format!(
                         "{reason}; failed to read invalid Taikai anchor sentinel `{}` for quarantine: {read_err}",
                         sentinel_path.display()
                     )
                 })?;
-                let quarantine_path = quarantine_invalid_anchor_sentinel(&sentinel_path, &marker)
+                let quarantine_path = quarantine_invalid_anchor_sentinel(sentinel_path, &marker)
                     .map_err(|quarantine_err| {
                         format!(
                             "{reason}; failed to quarantine invalid Taikai anchor sentinel `{}`: {quarantine_err}",
@@ -3336,7 +3100,7 @@ pub(crate) mod taikai_ingest {
                         )
                     })?;
                 iroha_logger::warn!(
-                    base = base_id.as_str(),
+                    base = base_id,
                     sentinel = %sentinel_path.display(),
                     quarantine = %quarantine_path.display(),
                     reason,
@@ -3345,74 +3109,65 @@ pub(crate) mod taikai_ingest {
                 return Ok(None);
             }
         };
-        Ok(Some(AnchorAckRecord {
-            acknowledged_unix_secs: receipt.body.acknowledged_unix_secs,
-            base_id,
-        }))
+        Ok(Some(receipt))
     }
-    async fn ensure_anchor_source_retired(spool_dir: &Path, base_id: &str) -> Result<(), String> {
-        let envelope_path = spool_dir.join(format!("taikai-envelope-{base_id}.norito"));
-        match async_fs::symlink_metadata(&envelope_path).await {
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(format!(
-                "failed to inspect acknowledged Taikai envelope `{}`: {err}",
-                envelope_path.display()
-            )),
-            Ok(_) => Err(format!(
-                "refusing to prune Taikai anchor acknowledgement while source envelope remains: {}",
-                envelope_path.display()
-            )),
-        }
-    }
-    async fn remove_anchor_ack_record(
-        spool_dir: &Path,
-        base_id: &str,
-        sentinel_path: &Path,
-    ) -> Result<bool, String> {
+    fn remove_anchor_ack_record(spool_dir: &Path, record: &AnchorAckRecord) -> Result<(), String> {
+        let base_id = &record.base_id;
+        let sentinel_path = spool_dir.join(format!(
+            "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
+        ));
         let request_path = spool_dir.join(format!(
             "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
         ));
-        let mut removed = false;
-        // Source retirement is verified before pruning. Remove the sentinel
-        // first so a crash can never leave a receipt that has lost the exact
-        // request capture required for restart verification.
-        removed |=
-            remove_regular_taikai_file_if_present_async(sentinel_path, "Taikai anchor sentinel")
-                .await?;
-        removed |= remove_regular_taikai_file_if_present_async(
-            &request_path,
-            "Taikai anchor request capture",
-        )
-        .await?;
-        Ok(removed)
-    }
-    async fn remove_regular_taikai_file_if_present_async(
-        path: &Path,
-        label: &str,
-    ) -> Result<bool, String> {
-        let metadata = match async_fs::symlink_metadata(path).await {
-            Ok(metadata) => metadata,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(err) => {
-                return Err(format!(
-                    "failed to inspect {label} `{}`: {err}",
-                    path.display()
-                ));
+        // The heap stores only records authenticated during this sweep. Match
+        // the exact bytes again before pruning, including the marker itself.
+        for (path, label, limit, expected) in [
+            (
+                &sentinel_path,
+                "Taikai anchor sentinel",
+                TAIKAI_ANCHOR_SENTINEL_MAX_BYTES,
+                record.marker_digest,
+            ),
+            (
+                &request_path,
+                "Taikai anchor request capture",
+                TAIKAI_ANCHOR_REQUEST_MAX_BYTES,
+                record.request_digest,
+            ),
+        ] {
+            let bytes = read_anchor_file(path, label, limit)?;
+            if blake3_hash(&bytes).as_bytes() != &expected {
+                return Err(format!("{label} changed before retirement for `{base_id}`"));
             }
-        };
-        if !metadata.file_type().is_file() {
-            return Err(format!(
-                "{label} `{}` is not a regular file",
-                path.display()
-            ));
         }
-        async_fs::remove_file(path)
-            .await
-            .map_err(|err| format!("failed to remove {label} `{}`: {err}", path.display()))?;
-        Ok(true)
+        for (name, label) in anchored_source_artifacts(base_id) {
+            let path = spool_dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "failed to inspect acknowledged {label} `{}`: {err}",
+                        path.display()
+                    ));
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing to prune Taikai anchor acknowledgement while {label} remains: {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        // Remove the sentinel first so a crash cannot strand a receipt
+        // without the request capture needed to verify it after restart.
+        remove_regular_taikai_file_if_present(&sentinel_path, "Taikai anchor sentinel")
+            .map_err(|err| err.to_string())?;
+        remove_regular_taikai_file_if_present(&request_path, "Taikai anchor request capture")
+            .map_err(|err| err.to_string())?;
+        Ok(())
     }
-    async fn open_taikai_spool_dir(spool_dir: &Path) -> Result<Option<async_fs::ReadDir>, String> {
-        let metadata = match async_fs::symlink_metadata(spool_dir).await {
+    fn open_taikai_spool_dir(spool_dir: &Path) -> Result<Option<fs::ReadDir>, String> {
+        let metadata = match fs::symlink_metadata(spool_dir) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => {
@@ -3423,15 +3178,12 @@ pub(crate) mod taikai_ingest {
             }
         };
         validate_taikai_spool_dir_metadata(spool_dir, &metadata).map_err(|err| err.to_string())?;
-        async_fs::read_dir(spool_dir)
-            .await
-            .map(Some)
-            .map_err(|err| {
-                format!(
-                    "failed to read Taikai spool directory `{}`: {err}",
-                    spool_dir.display()
-                )
-            })
+        fs::read_dir(spool_dir).map(Some).map_err(|err| {
+            format!(
+                "failed to read Taikai spool directory `{}`: {err}",
+                spool_dir.display()
+            )
+        })
     }
     async fn create_taikai_spool_dir_no_follow_async(spool_dir: &Path) -> Result<(), String> {
         async_fs::create_dir_all(spool_dir).await.map_err(|err| {
@@ -3448,46 +3200,26 @@ pub(crate) mod taikai_ingest {
         })?;
         validate_taikai_spool_dir_metadata(spool_dir, &metadata).map_err(|err| err.to_string())
     }
-    async fn read_required_regular_file(
-        path: &Path,
-        label: &str,
-        maximum: usize,
-    ) -> Result<Vec<u8>, String> {
-        read_optional_regular_file(path, label, maximum)
-            .await?
-            .ok_or_else(|| {
-                format!(
-                    "failed to read {label} `{}`: entity not found",
-                    path.display()
-                )
-            })
+    fn read_anchor_file(path: &Path, label: &str, maximum: usize) -> Result<Vec<u8>, String> {
+        read_optional_anchor_file(path, label, maximum)?.ok_or_else(|| {
+            format!(
+                "failed to read {label} `{}`: entity not found",
+                path.display()
+            )
+        })
     }
-    async fn read_optional_regular_file(
+    fn read_optional_anchor_file(
         path: &Path,
         label: &str,
         maximum: usize,
     ) -> Result<Option<Vec<u8>>, String> {
-        let owned_path = path.to_path_buf();
-        let owned_label = label.to_owned();
-        let display_path = owned_path.clone();
-        let result = crate::panic_recovery::join_recoverable(
-            crate::panic_recovery::spawn_blocking_recoverable(move || {
-                read_regular_taikai_file_bounded(&owned_path, &owned_label, maximum)
-            }),
-        )
-        .await
-        .map_err(|err| {
-            format!(
-                "failed to read {label} `{}` because the blocking reader failed: {err}",
-                display_path.display()
-            )
-        })?;
+        let result = read_regular_taikai_file_bounded(path, label, maximum);
         match result {
             Ok(bytes) => Ok(Some(bytes)),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(format!(
                 "failed to read {label} `{}`: {err}",
-                display_path.display()
+                path.display()
             )),
         }
     }
@@ -3737,14 +3469,19 @@ pub(crate) mod taikai_ingest {
                     spool_dir.join(format!(
                         "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
                     )),
-                    TAIKAI_ANCHOR_READY_MARKER,
+                    TAIKAI_ANCHOR_FRAGMENT_MARKER,
                 )
                 .await
                 .expect("write readiness marker");
             }
-            let pending = collect_pending_envelopes(&spool_dir, &test_anchor_receipt_public_key())
-                .await
-                .expect("select bounded batch");
+            let mut sweep = AnchorSweep::default();
+            let pending = collect_pending_envelopes(
+                &spool_dir,
+                &test_anchor_receipt_public_key(),
+                &mut sweep,
+                TAIKAI_ANCHOR_BATCH_MAX,
+            )
+            .expect("select bounded batch");
             let observed: Vec<_> = pending
                 .into_iter()
                 .map(|candidate| candidate.base_id)
@@ -3753,17 +3490,50 @@ pub(crate) mod taikai_ingest {
                 .map(anchor_test_base_id)
                 .collect();
             assert_eq!(observed, expected);
+            // An arrival beyond the initial high-water mark waits for the
+            // next sweep even if the first page could not be delivered.
+            let later = anchor_test_base_id(total);
+            async_fs::write(
+                spool_dir.join(format!("taikai-envelope-{later}.norito")),
+                b"envelope",
+            )
+            .await
+            .expect("write new envelope");
+            async_fs::write(
+                spool_dir.join(format!(
+                    "{TAIKAI_ANCHOR_READY_PREFIX}{later}{TAIKAI_ANCHOR_READY_SUFFIX}"
+                )),
+                TAIKAI_ANCHOR_FRAGMENT_MARKER,
+            )
+            .await
+            .expect("write readiness marker");
+            let remaining = collect_pending_envelopes(
+                &spool_dir,
+                &test_anchor_receipt_public_key(),
+                &mut sweep,
+                TAIKAI_ANCHOR_BATCH_MAX,
+            )
+            .expect("select final page");
+            assert_eq!(
+                remaining
+                    .into_iter()
+                    .map(|candidate| candidate.base_id)
+                    .collect::<Vec<_>>(),
+                (TAIKAI_ANCHOR_BATCH_MAX..total)
+                    .map(anchor_test_base_id)
+                    .collect::<Vec<_>>()
+            );
+            assert!(sweep.after.is_none());
         }
         #[tokio::test]
-        async fn bounded_async_artifact_read_rejects_oversized_sparse_file() {
+        async fn bounded_anchor_artifact_read_rejects_oversized_sparse_file() {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("taikai-envelope.norito");
             let file = async_fs::File::create(&path)
                 .await
                 .expect("create artifact");
             file.set_len(65).await.expect("extend sparse artifact");
-            let err = read_required_regular_file(&path, "Taikai envelope", 64)
-                .await
+            let err = read_anchor_file(&path, "Taikai envelope", 64)
                 .expect_err("oversized artifact rejects before buffering");
             assert!(err.contains("exceeding the 64-byte limit"));
         }
@@ -3776,8 +3546,6 @@ pub(crate) mod taikai_ingest {
                 format!("taikai-envelope-{base_id}.norito"),
                 format!("taikai-indexes-{base_id}.json"),
                 format!("taikai-ssm-{base_id}.norito"),
-                format!("taikai-trm-{base_id}.norito"),
-                format!("{TAIKAI_LINEAGE_HINT_PREFIX}-{base_id}.json"),
                 format!("{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"),
             ];
             for name in &source_names {
@@ -3789,14 +3557,71 @@ pub(crate) mod taikai_ingest {
             let capture = spool_dir.join(format!(
                 "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
             ));
-            fs::write(&sentinel, b"ack").expect("write sentinel");
+            fs::write(
+                &sentinel,
+                test_anchor_receipt_bytes(&base_id, b"request", 1),
+            )
+            .expect("write sentinel");
             fs::write(&capture, b"request").expect("write capture");
-            retire_anchored_source_artifacts(spool_dir, &base_id).expect("retire source artifacts");
+            retire_anchored_source_artifacts(
+                spool_dir,
+                &base_id,
+                &test_anchor_receipt_public_key(),
+            )
+            .expect("retire source artifacts");
             for name in source_names {
                 assert!(!spool_dir.join(name).exists(), "source artifact remains");
             }
             assert!(sentinel.exists(), "durable acknowledgement must remain");
             assert!(capture.exists(), "bounded request capture must remain");
+        }
+        #[test]
+        fn anchor_ack_pruning_rechecks_verified_files_and_retired_source() {
+            let dir = tempfile::tempdir().unwrap();
+            let spool = dir.path();
+            let base_id = anchor_test_base_id(7);
+            let marker = spool.join(format!(
+                "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
+            ));
+            let capture = spool.join(format!(
+                "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
+            ));
+            let ack = test_anchor_receipt_bytes(&base_id, b"request", 1);
+            fs::write(&marker, &ack).unwrap();
+            fs::write(&capture, b"request").unwrap();
+            let record = read_verified_anchor_ack(
+                spool,
+                &marker,
+                &base_id,
+                &test_anchor_receipt_public_key(),
+            )
+            .unwrap();
+
+            // A replacement may itself be valid, but it was never selected
+            // for eviction by the authenticated retention heap.
+            fs::write(&marker, test_anchor_receipt_bytes(&base_id, b"request", 2)).unwrap();
+            assert!(
+                remove_anchor_ack_record(spool, &record)
+                    .unwrap_err()
+                    .contains("sentinel changed")
+            );
+            fs::write(&marker, &ack).unwrap();
+            fs::write(&capture, b"changed").unwrap();
+            assert!(
+                remove_anchor_ack_record(spool, &record)
+                    .unwrap_err()
+                    .contains("capture changed")
+            );
+            fs::write(&capture, b"request").unwrap();
+            for (name, label) in anchored_source_artifacts(&base_id) {
+                let source = spool.join(name);
+                fs::write(&source, b"retry").unwrap();
+                let error = prune_evicted_acks(spool, vec![record.clone()]).unwrap_err();
+                assert!(error.contains(&format!("{label} remains")), "{error}");
+                fs::remove_file(source).unwrap();
+            }
+            assert_eq!(fs::read(&marker).unwrap(), ack);
+            assert_eq!(fs::read(&capture).unwrap(), b"request");
         }
         #[tokio::test]
         async fn anchor_ack_history_retains_only_deterministic_newest_window() {
@@ -3830,9 +3655,52 @@ pub(crate) mod taikai_ingest {
                 .await
                 .expect("write request capture");
             }
-            prune_anchor_ack_history(&spool_dir, &test_anchor_receipt_public_key())
-                .await
-                .expect("prune acknowledgement history");
+            // Model restart after a durable receipt but before the last
+            // source companions were removed. A blocked unlink must protect
+            // the evidence even for the oldest acknowledged request.
+            let oldest = anchor_test_base_id(0);
+            let source = spool_dir.join(format!("taikai-envelope-{oldest}.norito"));
+            let obstacle = spool_dir.join(format!("taikai-ssm-{oldest}.norito"));
+            fs::write(&source, b"partially retired").unwrap();
+            fs::create_dir(&obstacle).unwrap();
+            let err = prune_anchor_ack_history(
+                &spool_dir,
+                &test_anchor_receipt_public_key(),
+                &mut AnchorHistory::new(),
+            )
+            .expect_err("failed retirement must preserve the receipt for recovery");
+            assert!(err.contains(&oldest), "{err}");
+            assert!(source.is_file());
+            assert!(
+                spool_dir
+                    .join(format!(
+                        "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{oldest}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
+                    ))
+                    .is_file()
+            );
+            assert!(
+                spool_dir
+                    .join(format!(
+                        "{TAIKAI_ANCHOR_REQUEST_PREFIX}{oldest}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
+                    ))
+                    .is_file()
+            );
+            fs::remove_dir(&obstacle).unwrap();
+
+            let blocked = spool_dir.join(format!(
+                "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}",
+                anchor_test_base_id(total)
+            ));
+            async_fs::create_dir(&blocked).await.unwrap();
+            let err = prune_anchor_ack_history(
+                &spool_dir,
+                &test_anchor_receipt_public_key(),
+                &mut AnchorHistory::new(),
+            )
+            .expect_err("blocked sentinel must be reported without suspending retention");
+            assert!(err.contains(&anchor_test_base_id(total)));
+            assert!(blocked.is_dir());
+            assert!(!source.exists());
             for sequence in 0..total {
                 let base_id = anchor_test_base_id(sequence);
                 let sentinel = spool_dir.join(format!(
@@ -3873,21 +3741,20 @@ pub(crate) mod taikai_ingest {
             );
         }
         #[tokio::test]
-        async fn taikai_async_reader_rejects_oversized_artifact() {
+        async fn taikai_anchor_reader_rejects_oversized_artifact() {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("taikai-artifact.norito");
             async_fs::write(&path, b"replacement-artifact")
                 .await
                 .expect("seed oversized artifact");
             let err =
-                read_optional_regular_file(&path, "Taikai artifact test", b"old-artifact".len())
-                    .await
+                read_optional_anchor_file(&path, "Taikai artifact test", b"old-artifact".len())
                     .expect_err("oversized artifact must reject");
             assert!(err.contains("exceeding"), "unexpected error: {err}");
         }
         #[cfg(unix)]
         #[tokio::test]
-        async fn taikai_async_read_revalidation_rejects_symlink_replacement() {
+        async fn taikai_anchor_read_revalidation_rejects_symlink_replacement() {
             use std::os::unix::fs::symlink;
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("taikai-artifact.norito");
@@ -3903,8 +3770,7 @@ pub(crate) mod taikai_ingest {
                 .expect("remove original artifact");
             symlink(&target, &path).expect("replace artifact with symlink");
             let err =
-                read_optional_regular_file(&path, "Taikai artifact test", b"old-artifact".len())
-                    .await
+                read_optional_anchor_file(&path, "Taikai artifact test", b"old-artifact".len())
                     .expect_err("symlink replacement must reject");
             assert!(
                 err.contains("Taikai artifact test") && err.contains("taikai-artifact.norito"),
@@ -3981,7 +3847,7 @@ pub(crate) struct TaikaiSsmOutcome {
     pub(crate) alias_label: String,
     /// Digest of the signing manifest payload.
     pub(crate) ssm_digest: BlobDigest,
-    /// Alias binding authenticated by the SSM proof.
+    /// Stream-local routing identity derived from the signed transaction reference.
     pub(crate) alias_binding: TaikaiAliasBinding,
 }
 /// Validate a Taikai signing manifest payload against ingest artifacts.
@@ -3990,9 +3856,6 @@ pub(crate) fn validate_taikai_ssm(
     (manifest_hash, car_digest): (&BlobDigest, &BlobDigest),
     envelope_bytes: &[u8],
     expected_sequence: u64,
-    alias_policy: &AliasCachePolicy,
-    alias_council_policy: Option<&ProviderAdmissionCouncilPolicy>,
-    telemetry: &MaybeTelemetry,
 ) -> Result<TaikaiSsmOutcome, (StatusCode, String)> {
     taikai_ingest::ensure_taikai_artifact_size(
         "Taikai signing manifest",
@@ -4054,8 +3917,11 @@ pub(crate) fn validate_taikai_ssm(
                 format!("publisher signature verification failed: {err}"),
             )
         })?;
-    if signing_manifest.body.publisher_account
-        != AccountId::new(signing_manifest.body.publisher_key.clone())
+    if signing_manifest
+        .body
+        .publisher_account
+        .bind_signer_key(&signing_manifest.body.publisher_key)
+        .is_err()
     {
         return Err(taikai_ingest::bad_request(
             META_TAIKAI_SSM,
@@ -4087,67 +3953,14 @@ pub(crate) fn validate_taikai_ssm(
             "segment sequence mismatch between SSM and ingest metadata",
         ));
     }
-    let alias_binding = &signing_manifest.body.alias_binding;
-    if alias_binding.proof.is_empty() {
-        return Err(taikai_ingest::bad_request(
-            META_TAIKAI_SSM,
-            "alias proof payload must not be empty",
-        ));
-    }
+    let alias_binding = signing_manifest.body.stream.alias_binding();
     let alias_label = format!("{}/{}", alias_binding.namespace, alias_binding.name);
-    let alias_council_policy = alias_council_policy.ok_or_else(|| {
-        taikai_ingest::internal_error(
-            "Taikai alias admission requires a configured SoraFS council trust policy".into(),
-        )
-    })?;
-    let alias_proof = crate::sorafs::decode_alias_proof(&alias_binding.proof, alias_council_policy)
-        .map_err(|err| {
-            taikai_ingest::bad_request(
-                META_TAIKAI_SSM,
-                format!("alias proof failed validation for `{alias_label}`: {err}"),
-            )
-        })?;
-    if alias_proof.binding.alias != alias_label {
-        return Err(taikai_ingest::bad_request(
-            META_TAIKAI_SSM,
-            format!(
-                "alias proof binding `{}` does not match signing manifest alias `{alias_label}`",
-                alias_proof.binding.alias
-            ),
-        ));
-    }
-    let expected_manifest_cid = canonical_manifest_root_cid(*manifest_hash.as_bytes());
-    if alias_proof.binding.manifest_cid != expected_manifest_cid {
-        return Err(taikai_ingest::bad_request(
-            META_TAIKAI_SSM,
-            format!(
-                "alias proof manifest CID does not commit to the canonical DA manifest for `{alias_label}`"
-            ),
-        ));
-    }
-    let now_secs = crate::sorafs::unix_now_secs();
-    let evaluation = alias_policy.evaluate(&alias_proof, now_secs);
-    let status_label = evaluation.status_label();
-    let result = if evaluation.state.is_servable() {
-        "success"
-    } else {
-        "error"
-    };
-    telemetry.with_metrics(|metrics| {
-        metrics.record_sorafs_alias_cache(result, status_label, evaluation.age.as_secs_f64());
-    });
-    if !evaluation.state.is_servable() {
-        return Err(taikai_ingest::bad_request(
-            META_TAIKAI_SSM,
-            format!("alias proof for `{alias_label}` expired ({status_label})"),
-        ));
-    }
     let ssm_digest = BlobDigest::from_hash(blake3_hash(ssm_bytes));
     Ok(TaikaiSsmOutcome {
         publisher_account: signing_manifest.body.publisher_account.clone(),
         alias_label,
         ssm_digest,
-        alias_binding: alias_binding.clone(),
+        alias_binding,
     })
 }
 /// Require the outer DA principal to be the publisher authenticated by the SSM.
@@ -4264,72 +4077,6 @@ fn validate_taikai_trm_binding<'a>(
     }
     Ok(route)
 }
-/// Apply Taikai-specific metadata tags for ingest and proof policy enforcement.
-pub(crate) fn apply_taikai_ingest_tags(
-    metadata: &mut ExtraMetadata,
-    availability: Option<TaikaiAvailabilityClass>,
-    retention: &RetentionPolicy,
-    payload_len: u64,
-) {
-    let availability_class =
-        availability.unwrap_or_else(|| TaikaiAvailabilityClass::from(retention.storage_class));
-    upsert_metadata(
-        metadata,
-        META_TAIKAI_AVAILABILITY_CLASS,
-        availability_label(availability_class),
-    );
-    upsert_metadata(
-        metadata,
-        META_DA_PROOF_TIER,
-        storage_class_label(retention.storage_class),
-    );
-    upsert_metadata(
-        metadata,
-        META_TAIKAI_REPLICATION_REPLICAS,
-        retention.required_replicas.to_string(),
-    );
-    upsert_metadata(
-        metadata,
-        META_TAIKAI_REPLICATION_STORAGE,
-        storage_class_label(retention.storage_class),
-    );
-    upsert_metadata(
-        metadata,
-        META_TAIKAI_REPLICATION_HOT_SECS,
-        retention.hot_retention_secs.to_string(),
-    );
-    upsert_metadata(
-        metadata,
-        META_TAIKAI_REPLICATION_COLD_SECS,
-        retention.cold_retention_secs.to_string(),
-    );
-    let sample_window = compute_sample_window(payload_len);
-    upsert_metadata(
-        metadata,
-        META_DA_PDP_SAMPLE_WINDOW,
-        sample_window.to_string(),
-    );
-    upsert_metadata(
-        metadata,
-        META_DA_POTR_SAMPLE_WINDOW,
-        sample_window.to_string(),
-    );
-}
-fn upsert_metadata(metadata: &mut ExtraMetadata, key: &str, value: impl Into<Vec<u8>>) {
-    metadata.items.retain(|entry| entry.key != key);
-    metadata.items.push(MetadataEntry::new(
-        key,
-        value.into(),
-        MetadataVisibility::Public,
-    ));
-}
-fn availability_label(class: TaikaiAvailabilityClass) -> &'static str {
-    match class {
-        TaikaiAvailabilityClass::Hot => "hot",
-        TaikaiAvailabilityClass::Warm => "warm",
-        TaikaiAvailabilityClass::Cold => "cold",
-    }
-}
 /// Validate a Taikai routing manifest payload against the segment envelope.
 pub(crate) fn validate_taikai_trm(
     trm_bytes: &[u8],
@@ -4355,6 +4102,14 @@ pub(crate) fn validate_taikai_trm(
         envelope.telemetry.rendition_id.as_str(),
         envelope.telemetry.segment_sequence,
     )?;
+    if envelope.telemetry.segment_sequence != route.ssm_range.end_sequence
+        || envelope.telemetry.segment_sequence != manifest.segment_window.end_sequence
+    {
+        return Err(taikai_ingest::bad_request(
+            META_TAIKAI_TRM,
+            "routing head must be the final sequence of its rendition and segment window",
+        ));
+    }
     if &manifest.alias_binding != ssm_alias_binding {
         return Err(taikai_ingest::bad_request(
             META_TAIKAI_TRM,

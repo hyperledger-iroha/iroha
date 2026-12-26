@@ -13,6 +13,18 @@ use std::{
 #[cfg(windows)]
 pub(super) mod windows;
 
+/// Give even malformed test frames the same file custody as a published record.
+/// A private-file refusal must never stand in for the intended decoder failure.
+#[cfg(test)]
+pub(super) fn create_test_artifact(path: &std::path::Path, bytes: &[u8]) {
+    use std::io::Write as _;
+
+    let mut original = iroha_fs::RetainedFile::create_new_private(path).unwrap();
+    original.file_mut().write_all(bytes).unwrap();
+    let original = original.seal().unwrap();
+    iroha_fs::FileSnapshot::private_journal(original.file()).unwrap();
+}
+
 /// Prefix of exclusive staged artifacts awaiting publication under their canonical name.
 pub(super) const STAGED_FILE_PREFIX: &str = ".staged-";
 

@@ -173,7 +173,7 @@ pub mod data_dir {
             "privacy_bootle_lantern_issuer",
         ),
     ];
-    /// Validator BLS private key (`private_key_file`).
+    /// Validator consensus private key (`private_key_file`).
     pub const VALIDATOR_KEY: &str = "validator.key";
     /// `SoraNet` transport Ed25519 private key (`soranet_transport_private_key_file`). A
     /// node-local identity: `iroha3d` creates it when absent and not pinned
@@ -200,6 +200,15 @@ pub mod lifecycle {
 }
 /// Canonical first-release Taira deployment policy shared by generators and launchers.
 pub mod taira {
+    /// Taira retains both source and producer records across validator restarts.
+    /// These are local storage quotas, independent of proof and wire admission.
+    pub const FASTPQ_ARTIFACT_POLICY: crate::parameters::actual::KuraFastpqArtifactPolicy =
+        crate::parameters::actual::KuraFastpqArtifactPolicy {
+            max_artifact_bytes: iroha_primitives::nonzero!(32_usize * 1024 * 1024),
+            max_artifacts: iroha_primitives::nonzero!(16_384_usize),
+            max_total_bytes: iroha_primitives::nonzero!(4_u64 * 1024 * 1024 * 1024),
+        };
+
     /// Canonical first-release Inrou canary guest CPU allocation.
     pub const INROU_CANARY_CPU_MILLIS: u32 = 750;
     /// Canonical first-release Inrou canary guest RAM.
@@ -268,10 +277,6 @@ pub mod taira {
     pub const PROVIDER_SORAFS_STORAGE_CAP_BYTES: u64 = PROVIDER_NEXUS_STORAGE_BUDGET_BYTES
         * NEXUS_SORAFS_BPS as u64
         / STORAGE_WEIGHT_BASIS_POINTS as u64;
-    /// Inrou egress request budget per minute.
-    pub const INROU_EGRESS_RATE_PER_MINUTE: u32 = 600;
-    /// Inrou egress byte budget per minute.
-    pub const INROU_EGRESS_MAX_BYTES_PER_MINUTE: u64 = 100 * 1024 * 1024;
 
     const _: () = assert!(
         NEXUS_KURA_BLOCKS_BPS + NEXUS_WSV_SNAPSHOTS_BPS + NEXUS_SORAFS_BPS
@@ -444,6 +449,8 @@ pub mod soracloud_runtime {
     pub const MODEL_WEIGHT_CACHE_BUDGET_BYTES: NonZeroU64 = nonzero!(4_096_u64 * 1024 * 1024);
     /// Whether this node advertises local Inrou hosting by default.
     pub const INROU_ENABLED: bool = false;
+    /// A qualified host must opt in before accepting local live preseed sessions.
+    pub const INROU_LIVE_PRESEED: bool = false;
     /// First uid/gid in the canonical four-slot `PortableVM` identity reservation.
     pub const INROU_PORTABLE_VM_ID_BASE: u32 = 70_000;
     /// Number of canonical `PortableVM` identities that may coexist on one host.
@@ -504,24 +511,16 @@ pub mod soracloud_runtime {
     pub const INROU_START_GRACE_MS: u64 = 30_000;
     /// Default shutdown grace window in milliseconds for Inrou microVMs.
     pub const INROU_STOP_GRACE_MS: u64 = 10_000;
+    /// How long a host keeps the disks of an ended Inrou lease: seven days in milliseconds.
+    pub const INROU_ENDED_LEASE_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
     /// Minimum operator lifecycle grace accepted for Inrou microVMs.
     pub const INROU_LIFECYCLE_GRACE_MIN_MS: u64 = 100;
     /// Maximum operator lifecycle grace, matching
     /// [`iroha_data_model::soracloud::SORA_INROU_LIFECYCLE_GRACE_MAX_SECS_V1`].
     pub const INROU_LIFECYCLE_GRACE_MAX_MS: u64 = 600_000;
-    /// Default outbound egress posture for the embedded runtime manager.
-    pub const EGRESS_DEFAULT_ALLOW: bool = false;
-    /// Default outbound request-rate cap per service/minute. `None` means quota is unset.
-    pub const EGRESS_RATE_PER_MINUTE: Option<u32> = None;
-    /// Default outbound byte budget per service/minute. `None` means budget is unset.
-    pub const EGRESS_MAX_BYTES_PER_MINUTE: Option<u64> = None;
     /// Default root directory for Soracloud runtime-manager state.
     pub fn state_dir() -> PathBuf {
         PathBuf::from(STATE_DIR)
-    }
-    /// Default allowlist for outbound runtime egress destinations.
-    pub fn egress_allowed_hosts() -> Vec<String> {
-        Vec::new()
     }
 }
 /// Pending-transaction queue defaults used by consensus and Torii.
@@ -1067,7 +1066,7 @@ pub mod network {
         /// Home profile soft cap for inbound connections.
         pub const HOME_MAX_INCOMING: usize = 12;
     }
-    /// Interval between transaction gossip batches.
+    /// Interval between periodic transaction gossip ticks, which send due resends.
     pub const TRANSACTION_GOSSIP_PERIOD: Duration = Duration::from_secs(1);
     /// Number of gossip ticks to wait before re-sending the same transactions.
     pub const TRANSACTION_GOSSIP_RESEND_TICKS: NonZeroU32 = nonzero!(3u32);
@@ -1094,21 +1093,28 @@ pub mod network {
     }
 
     /// Poll twice per batch of fresh paid transfers so repair traffic has equal headroom.
-    /// The 20k profile keeps its 500-entry wire batch and 100 ms resend horizon.
+    /// Both transfer profiles use a 500-entry wire batch and a resend horizon of at least 100 ms.
     #[must_use]
-    pub fn benchmark_paid_transfer_gossip(cadence_ms: u64) -> (u64, u32) {
-        benchmark_transaction_gossip(
-            cadence_ms / 2,
-            iroha_data_model::parameter::system::BlockParameters::TRANSFER_BENCHMARK_INPUTS,
-        )
+    pub fn benchmark_paid_transfer_gossip(cadence_ms: u64, inputs: NonZeroU32) -> (u64, u32) {
+        benchmark_transaction_gossip(cadence_ms / 2, inputs)
     }
 
     #[cfg(test)]
     #[test]
     fn paid_transfer_gossip_budgets_fresh_and_repair_polls() {
-        assert_eq!(benchmark_paid_transfer_gossip(100), (10, 10));
-        assert_eq!(benchmark_paid_transfer_gossip(0), (1, 100));
-        assert_eq!(benchmark_paid_transfer_gossip(u64::MAX), (100, 1));
+        use iroha_data_model::parameter::system::BlockParameters;
+
+        let short = BlockParameters::TRANSFER_BENCHMARK_INPUTS;
+        assert_eq!(benchmark_paid_transfer_gossip(100, short), (10, 10));
+        assert_eq!(benchmark_paid_transfer_gossip(0, short), (1, 100));
+        assert_eq!(benchmark_paid_transfer_gossip(u64::MAX, short), (100, 1));
+        assert_eq!(
+            benchmark_paid_transfer_gossip(
+                BlockParameters::TRANSFER_ONE_SECOND_CADENCE_MS,
+                BlockParameters::TRANSFER_ONE_SECOND_INPUTS,
+            ),
+            (12, 9)
+        );
     }
 
     #[cfg(test)]
@@ -1179,8 +1185,9 @@ pub mod network {
     pub const DEFERRED_SEND_TTL_MS: u64 = 1_500;
     /// Maximum deferred outbound frames retained per peer while session is missing.
     pub const DEFERRED_SEND_MAX_PER_PEER: usize = 256;
-    /// Maximum stream-wire bytes retained per peer by deferred outbound frames.
-    pub const DEFERRED_SEND_MAX_BYTES_PER_PEER: usize = 32 * 1024 * 1024;
+    /// Retain a 32 MiB progress frame and a separate 2 MiB safety frame,
+    /// including the stream prefix and AEAD expansion on each.
+    pub const DEFERRED_SEND_MAX_BYTES_PER_PEER: usize = 36 * 1024 * 1024;
     /// Maximum stream-wire bytes retained by all deferred outbound peer queues together.
     pub const DEFERRED_SEND_MAX_BYTES_TOTAL: usize = 128 * 1024 * 1024;
     /// Idle timeout before expiring accept throttle buckets.
@@ -1228,15 +1235,16 @@ pub mod network {
     /// decryption itself reuses the source allocation. The actor adds one maximum control-frame
     /// safety charge and one maximum route-qualified semantic-progress frame charge as disjoint
     /// reserves; each authenticated peer separately gets one such progress charge bounded by the
-    /// connection cap.
+    /// connection cap. The four high writer classes reserve plaintext and
+    /// encryption copies of 2, 32, 32 and 2 MiB, plus framing and control.
     pub const P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_BYTES: NonZeroUsize =
-        nonzero!(128 * 1024 * 1024_usize);
+        nonzero!(144 * 1024 * 1024_usize);
     /// Maximum low-priority stream wire bytes retained per peer, including frame prefixes; the
     /// inbound transport mirrors this as separate process-wide source and alignment-scratch pools.
-    /// This funds plaintext and encryption copies for both 17 MiB `BlockSync` and gossip
+    /// This funds plaintext and encryption copies for 32 MiB `BlockSync` and 17 MiB gossip
     /// classes, plus their bounded envelopes, without sharing either class's reservation.
     pub const P2P_OUTBOUND_FRAME_QUEUE_MAX_LOW_BYTES: NonZeroUsize =
-        nonzero!(72 * 1024 * 1024_usize);
+        nonzero!(104 * 1024 * 1024_usize);
     /// Maximum encrypted high-priority outbound frames retained per peer.
     pub const P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_FRAMES: NonZeroUsize = nonzero!(8192_usize);
     /// Maximum encrypted low-priority outbound frames retained per peer.
@@ -1281,26 +1289,18 @@ pub mod network {
     /// Default hop limit for relayed frames.
     pub const RELAY_TTL: u8 = 8;
     /// Complete plaintext P2P frame ceiling used by the largest topic classes.
-    pub const MAX_PLAINTEXT_FRAME_BYTES: NonZeroUsize = nonzero!(17 * 1024 * 1024_usize); // 17 MiB
+    pub const MAX_PLAINTEXT_FRAME_BYTES: NonZeroUsize = nonzero!(32 * 1024 * 1024_usize); // 32 MiB
     /// Nonce and authentication-tag bytes added by the first-release
     /// ChaCha20-Poly1305 transport.
     pub const DEFAULT_AEAD_FRAME_OVERHEAD_BYTES: usize = 12 + 16;
     // Maximum allowed encrypted frame size for peer messages (bytes).
     /// Maximum encrypted frame size for peer messages in bytes.
     ///
-    /// The plaintext ceiling is 17 MiB. Sumeragi proposals, manifests and sync entries carry
-    /// signed metadata and the availability table, never the payload, and payload rows are
-    /// at most 256 KiB, so the largest Sumeragi frame is a sync response. Startup keeps the
-    /// local `sync_max_bytes` within the chain frame limit (16 MiB of payload plus
-    /// `2 * FRAME_OVERHEAD`, 17,305,664 bytes) minus one allowance. The largest
-    /// transaction-gossip frame, a 10,485,760-byte signed transaction in its signed relay and
-    /// Data envelope, is 10,486,244 bytes. Both leave room within 17 MiB for the bounded P2P
-    /// wrappers while every retained frame allocation stays finite.
-    /// The encrypted ceiling includes AEAD expansion in addition to the full
-    /// 17 MiB plaintext topic cap; keeping these as distinct constants avoids
-    /// making the default geometry invalid by exactly one nonce and tag.
+    /// The 32 MiB plaintext ceiling includes the 16 MiB block payload, two
+    /// complete ML-DSA availability and certificate allowances and P2P framing.
+    /// The encrypted cap additionally includes nonce and tag expansion.
     pub const MAX_FRAME_BYTES: NonZeroUsize =
-        nonzero!(17 * 1024 * 1024_usize + DEFAULT_AEAD_FRAME_OVERHEAD_BYTES);
+        nonzero!(MAX_PLAINTEXT_FRAME_BYTES.get() + DEFAULT_AEAD_FRAME_OVERHEAD_BYTES);
     // Per-topic caps describe complete canonical plaintext frames.
     /// Maximum frame size for consensus control traffic.
     ///
@@ -1312,21 +1312,20 @@ pub mod network {
     ///
     /// Sumeragi votes, certificates, timeouts, status and requests use the consensus-safety
     /// topic with this cap; proposals and manifests use the consensus-payload topic, which
-    /// shares the block-sync cap. At the generic core bounds (1,024 members, 128-byte keys) a
-    /// complete timeout certificate is 18,075 bytes and a status 19,303 bytes, far below 2 MiB
-    /// with the bounded P2P envelope overhead.
+    /// shares the block-sync cap. The control cap includes the validator signatures
+    /// and the P2P envelope.
     pub const MAX_FRAME_BYTES_CONTROL: NonZeroUsize = nonzero!(2 * 1024 * 1024_usize);
     /// Maximum frame size for block sync / consensus payload traffic.
     pub const MAX_FRAME_BYTES_BLOCK_SYNC: NonZeroUsize = MAX_PLAINTEXT_FRAME_BYTES;
     /// Maximum complete transaction-gossip frame, including signed relay metadata.
     /// This carries the maximum committed transaction under the global plaintext ceiling.
-    pub const MAX_FRAME_BYTES_TX_GOSSIP: NonZeroUsize = MAX_PLAINTEXT_FRAME_BYTES;
+    pub const MAX_FRAME_BYTES_TX_GOSSIP: NonZeroUsize = nonzero!(17 * 1024 * 1024_usize);
     /// Maximum frame size for peer gossip.
     pub const MAX_FRAME_BYTES_PEER_GOSSIP: NonZeroUsize = nonzero!(65_536_usize); // 64 KiB
     /// Maximum frame size for health-check channel messages.
     pub const MAX_FRAME_BYTES_HEALTH: NonZeroUsize = nonzero!(32_768_usize); // 32 KiB
     /// Maximum Connect relay envelope, separate from health/diagnostic traffic.
-    pub const MAX_FRAME_BYTES_CONNECT: NonZeroUsize = nonzero!(131_072_usize); // 128 KiB
+    pub const MAX_FRAME_BYTES_CONNECT: NonZeroUsize = nonzero!(262_144_usize); // 256 KiB
     /// Maximum frame size for other miscellaneous topics.
     pub const MAX_FRAME_BYTES_OTHER: NonZeroUsize = nonzero!(131_072_usize); // 128 KiB
     // TCP options
@@ -1464,8 +1463,10 @@ pub mod sorafs {
         pub const PDP_SAMPLE_WINDOW: u16 = 64;
         /// Protocol ceiling for configured PDP segment samples.
         pub const PDP_SAMPLE_WINDOW_MAX: u16 = 500;
-        /// Aggregate in-memory budget for canonical PDP tree indexes.
-        pub const PDP_TREE_MEMORY_LIMIT_BYTES: Bytes = Bytes(512 * 1024 * 1024);
+        /// Aggregate in-memory budget for canonical PDP tree indexes. A tree takes about 1/64
+        /// of its payload, so this covers `MAX_CAPACITY_BYTES`. A smaller budget is the
+        /// effective capacity limit.
+        pub const PDP_TREE_MEMORY_LIMIT_BYTES: Bytes = Bytes(2 * 1024 * 1024 * 1024);
         /// Authenticated AI-screening admission is opt-in until a governed
         /// authority bundle and its reviewed digest are configured.
         pub const MODERATION_SCREENING_ENABLED: bool = false;
@@ -1773,9 +1774,9 @@ pub mod sorafs {
                 /// Maximum provider projections admitted at one anchor.
                 pub const MAX_PROVIDERS_PER_ANCHOR: usize = 1_024;
                 /// Maximum assigned orders admitted for one provider at one anchor.
-                pub const MAX_ORDERS_PER_PROVIDER: usize = 256;
+                pub const MAX_ORDERS_PER_PROVIDER: usize = 4_096;
                 /// Maximum aggregate provider/order rows admitted at one anchor.
-                pub const MAX_TOTAL_ORDERS_PER_ANCHOR: usize = 256;
+                pub const MAX_TOTAL_ORDERS_PER_ANCHOR: usize = 4_096;
                 /// Maximum rows returned by one provider-indexed archive page.
                 pub const MAX_PAGE_ROWS: usize = 64;
                 /// Maximum authenticated lag between the Kura and archive tips.
@@ -1852,7 +1853,14 @@ pub mod sorafs {
                         + TERMINAL_ENTRY_CANONICAL_FRAMING_RESERVE_BYTES_V1;
                 /// Canonical envelope headroom reserved after encoding the unsigned
                 /// completion transaction.
-                pub const SIGNED_TRANSACTION_ENVELOPE_RESERVE_BYTES_V1: u64 = 4 * 1024;
+                ///
+                /// The unsigned transaction does not contain the completion
+                /// signer's controller (its `AccountId` is the fixed 50-byte
+                /// commitment), so the reserve holds the signature and the
+                /// carried authority witness, which
+                /// `COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1` (8 KiB) bounds
+                /// (`specs/account_id_commitment.md`, caps table).
+                pub const SIGNED_TRANSACTION_ENVELOPE_RESERVE_BYTES_V1: u64 = 12 * 1024;
                 /// Production floor for one canonical signed completion transaction.
                 ///
                 /// The daemon's canonical completion-payload fixture is encoded,
@@ -2215,6 +2223,10 @@ pub mod sorafs {
     }
     /// Defaults for native `SoraFS` repair workers and transaction forwarding.
     pub mod repair {
+        /// Polling cadence for the optional supplemental replication issuer.
+        pub const RECOVERY_INTERVAL_SECS: u64 = 30;
+        /// Maximum pairs of manifest and original provider in a recovery policy.
+        pub const RECOVERY_COPY_LIMIT: usize = 128;
         /// Maximum total authenticated remote repair duration in milliseconds.
         pub const SOURCE_TIMEOUT_MS: u64 = 60_000;
         /// Enable native repair processing (disabled by default).
@@ -2532,6 +2544,8 @@ pub mod torii {
     pub const QUERY_FANOUT_MAX_WORKING_SET_BYTES: Bytes = Bytes(48_000_000);
     /// Initial native-finality and completed-anchor working-set ceiling, sharing the fanout pool.
     pub const FINALITY_MAX_WORKING_SET_BYTES: Bytes = Bytes(384_000_000);
+    /// Shared Torii endpoint execution pool, independent of State execution credit.
+    pub const ENDPOINT_EXECUTION_MAX_BYTES: Bytes = Bytes(512 * 1024 * 1024);
     /// Persistent SCCP history-node backing, independent of transient query leases.
     pub const SCCP_HISTORY_CACHE_MAX_BYTES: Bytes = Bytes(8_000_000);
     /// Minimum aggregate V1 query-memory pool for ingress, retained bodies and one fanout.
@@ -2655,10 +2669,45 @@ pub mod torii {
         Some(DEFAULT_REQUEST_RATE_PER_SEC);
     /// Default public Soracloud local-read burst capacity per remote IP.
     pub const SORACLOUD_PUBLIC_BURST_PER_IP: Option<u32> = Some(DEFAULT_REQUEST_BURST);
-    /// Default maximum number of concurrent public Soracloud local-read executions.
-    pub const SORACLOUD_PUBLIC_MAX_INFLIGHT: NonZeroUsize = nonzero!(32usize);
-    /// Maximum hosted Soracloud response body buffered for P2P proxy forwarding.
-    pub const SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES: Bytes = Bytes(64 * 1024 * 1024);
+    /// Public Soracloud requests this node holds at once.
+    pub const SORACLOUD_PUBLIC_MAX_INFLIGHT: NonZeroUsize = nonzero!(128usize);
+    /// Largest hosted Soracloud response body, whichever node hosts the replica.
+    ///
+    /// A replica on another node answers through one peer frame. This is what the default
+    /// Control frame leaves for a body, so every node offers the same limit.
+    pub const SORACLOUD_PUBLIC_MAX_RESPONSE_BYTES: Bytes = Bytes(960 * 1024);
+    /// Largest public Soracloud request body, whichever node hosts the replica.
+    pub const SORACLOUD_HOSTED_HTTP_MAX_REQUEST_BYTES: Bytes = Bytes(960 * 1024);
+    /// Public requests one Soracloud service may hold at once under the global limit.
+    pub const SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_SERVICE: NonZeroUsize = nonzero!(16usize);
+    /// Requests one client address may hold at once at the gateway and in each direction between
+    /// nodes.
+    ///
+    /// A slow request keeps its permit until the hold deadline, so without this share a few
+    /// clients could occupy the gateway for every service. Every other limit is larger, so one
+    /// client alone never uses up what a service, a peer or a whole lane may hold.
+    pub const SORACLOUD_HOSTED_HTTP_MAX_INFLIGHT_PER_CLIENT: NonZeroUsize = nonzero!(8usize);
+    /// Absolute deadline for reading one public Soracloud request body.
+    pub const SORACLOUD_HOSTED_HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Longest time one public response body, streams included, may hold its admission.
+    pub const SORACLOUD_HOSTED_HTTP_BODY_HOLD_TIMEOUT: Duration = Duration::from_secs(120);
+    /// Hosted requests this node exchanges with peers at once, separately in each direction.
+    ///
+    /// It equals the gateway's limit, so it takes as many services and clients to fill it. Each
+    /// request holds at most one request body and one response body.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT: NonZeroUsize = nonzero!(128usize);
+    /// Hosted peer requests one service may hold at once in each direction.
+    ///
+    /// It equals the gateway's limit, so a service gets the same share whichever node hosts it.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_SERVICE: NonZeroUsize =
+        nonzero!(16usize);
+    /// Hosted requests this node exchanges with one peer at once in each direction.
+    ///
+    /// The other three nodes of the smallest network cannot fill the lane together, and neither
+    /// one service nor a few clients can use up what a peer may hold.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_MAX_INFLIGHT_PER_PEER: NonZeroUsize = nonzero!(32usize);
+    /// Time a tenant has to finish a body that this node returns to a peer in one message.
+    pub const SORACLOUD_HOSTED_HTTP_PROXY_BODY_TIMEOUT: Duration = Duration::from_secs(15);
     /// Default signed Soracloud mutation rate per account+origin every second.
     pub const SORACLOUD_MUTATION_RATE_PER_ACCOUNT_ORIGIN_PER_SEC: Option<u32> =
         Some(DEFAULT_REQUEST_RATE_PER_SEC);
@@ -3226,6 +3275,30 @@ pub mod torii {
             pub const MAX_CONNECTIONS: NonZeroUsize = nonzero!(1024usize);
             /// Maximum accepted TCP connections retained for one source IP.
             pub const MAX_CONNECTIONS_PER_IP: NonZeroUsize = nonzero!(64usize);
+            /// Maximum event streams and WebSocket sessions held for one client address.
+            pub const MAX_STREAMS_PER_CLIENT: NonZeroUsize = nonzero!(32usize);
+            /// Accepted TCP connections of one trusted proxy: three quarters of them all,
+            /// so that direct connections keep a reserve.
+            #[must_use]
+            pub const fn max_connections_per_trusted_proxy(
+                max_connections: NonZeroUsize,
+            ) -> NonZeroUsize {
+                at_least_one(max_connections.get() / 4 * 3)
+            }
+            /// Event streams and WebSocket sessions of all clients: two thirds of a trusted
+            /// proxy's connections, so that its ordinary requests keep a reserve.
+            #[must_use]
+            pub const fn max_streams(
+                max_connections_per_trusted_proxy: NonZeroUsize,
+            ) -> NonZeroUsize {
+                at_least_one(max_connections_per_trusted_proxy.get() / 3 * 2)
+            }
+            const fn at_least_one(count: usize) -> NonZeroUsize {
+                match NonZeroUsize::new(count) {
+                    Some(count) => count,
+                    None => NonZeroUsize::MIN,
+                }
+            }
             /// Absolute deadline for reading one HTTP/1 request head.
             pub const HEADER_READ_TIMEOUT_MS: u64 = 10_000;
             /// Maximum duration without socket write progress and graceful connection-drain deadline.
@@ -3258,7 +3331,8 @@ pub mod torii {
             }
             /// Default rollout stage label for Norito-RPC.
             pub const STAGE: &str = "ga";
-            /// Default allowlist of clients permitted to use Norito-RPC (empty = unrestricted).
+            /// Default Norito-RPC canary allowlist. An empty list admits no canary tokens.
+            /// The `ga` stage ignores the allowlist.
             #[must_use]
             pub fn allowed_clients() -> Vec<String> {
                 Vec::new()
@@ -3580,6 +3654,36 @@ pub mod nexus {
         /// Hard byte ceiling implemented by the V1 sidecar store.
         pub const SIDECAR_MAX_TOTAL_BYTES_LIMIT: u64 =
             12 * 1024 * 1024 * SIDECAR_MAX_RECORDS_LIMIT as u64;
+        /// Sidecar records one sponsor may hold before a Prepare certificate or
+        /// committed finalization ends their charge.
+        ///
+        /// A validator holds at most one record per leg it serves, so a three-leg
+        /// bundle leaves at most three unbound records on one validator. 32 holds
+        /// ten such bundles from one sponsor on the same validator, failed
+        /// attempts included until their signed retention passes.
+        pub const SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR: u32 = 32;
+        /// Canonical sidecar bytes one sponsor may hold before a Prepare
+        /// certificate or committed finalization ends their charge.
+        ///
+        /// Every admitted record is below the 12 MiB record cap, so at this default
+        /// the byte quota never binds before the record quota.
+        pub const SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR: u64 =
+            12 * 1024 * 1024 * SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR as u64;
+        /// Private-settlement requests of one class doing blocking proof, signing
+        /// or storage work at once.
+        ///
+        /// Sponsor-account, operator-key and unauthenticated status and receipt
+        /// requests each get this many permits. 32 admits four sponsors at the per-account cap,
+        /// or eight sponsors each running one bundle (four requests apiece).
+        pub const MAX_INFLIGHT_REQUESTS: u32 = 32;
+        /// Hard ceiling for the private-settlement in-flight request bound.
+        pub const MAX_INFLIGHT_REQUESTS_LIMIT: u32 = 1_024;
+        /// Private-settlement requests one account may have in flight at once.
+        ///
+        /// The SDK runs at most four legs of one phase together and sends each
+        /// committee member one request per leg, so one bundle puts at most four
+        /// concurrent requests on a validator. Eight admit two such bundles.
+        pub const MAX_INFLIGHT_REQUESTS_PER_ACCOUNT: u32 = 8;
     }
     /// Storage budget defaults for Nexus nodes.
     pub mod storage {
@@ -3597,9 +3701,10 @@ pub mod nexus {
         pub const MAX_WSV_MEMORY_BYTES: Bytes = Bytes(8 * 1024 * 1024 * 1024);
         /// Shared retained carrier shell/effects/descriptor allowance, not total RAM.
         pub const RETAINED_CARRIER_SHELL_BYTES: usize = 256 * 1024 * 1024;
+        const EVIDENCE_RECORDS: usize = 4 * iroha_model_base::topology::MAX_VALIDATORS_PER_HEIGHT;
         /// Exact backing for one maximum-size committed-evidence prune-key plan.
         pub const CONSENSUS_EVIDENCE_PRUNE_PLAN_BYTES: usize =
-            4 * 31 * core::mem::size_of::<iroha_crypto::Hash>();
+            EVIDENCE_RECORDS * core::mem::size_of::<iroha_crypto::Hash>();
         /// Exact in-memory shape of one pending penalty metadata entry.
         /// Each optional peer's compact bytes hold a separate original charge.
         pub type ConsensusPenaltyPendingEntry = (
@@ -3616,22 +3721,33 @@ pub mod nexus {
             )>,
         );
         /// Exact fixed backing for the maximum retained pending penalty plan.
-        pub const CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES: usize = 4
-            * 31
+        pub const CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES: usize = EVIDENCE_RECORDS
             * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS
             * core::mem::size_of::<ConsensusPenaltyPendingEntry>();
-        /// Sole native BLS-normal compact signer owner: one algorithm tag and 48 key bytes.
-        /// Core validates this exact geometry before retaining a pending signer.
-        pub const CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES: usize = 1 + 48;
-        /// Maximum native peer-key backing in one pending plan, including fixed lane committees.
-        pub const CONSENSUS_EVIDENCE_PENDING_PEER_KEYS_MAX_BYTES: usize = 4
-            * 31
-            * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS
-            * CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES;
+        /// Compact BLS-normal peer key including its algorithm tag.
+        pub const CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES: usize =
+            1 + iroha_crypto::bls::consensus::PUBLIC_KEY_LEN;
+        /// Compact ML-DSA-65 peer key including its algorithm tag.
+        pub const CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES: usize =
+            1 + iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES;
+        /// Largest complete pending plan. Each native record belongs to one
+        /// homogeneous committee. BLS lane committees can reach 1,024 members,
+        /// while ML-DSA committees are bounded by the Global roster limit.
+        /// Compare complete costs so the wider keys only pay for their own rows.
+        pub const CONSENSUS_EVIDENCE_PENDING_MAX_BYTES: usize = {
+            let bls = CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES
+                + EVIDENCE_RECORDS
+                    * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS
+                    * CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES;
+            let ml_dsa = EVIDENCE_RECORDS
+                * iroha_model_base::topology::MAX_VALIDATORS_PER_HEIGHT
+                * (core::mem::size_of::<ConsensusPenaltyPendingEntry>()
+                    + CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES);
+            if bls > ml_dsa { bls } else { ml_dsa }
+        };
         /// Minimum pool able to retain one maximum prune plan and one pending plan.
-        pub const CONSENSUS_EVIDENCE_ONE_PLAN_BYTES: usize = CONSENSUS_EVIDENCE_PRUNE_PLAN_BYTES
-            + CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES
-            + CONSENSUS_EVIDENCE_PENDING_PEER_KEYS_MAX_BYTES;
+        pub const CONSENSUS_EVIDENCE_ONE_PLAN_BYTES: usize =
+            CONSENSUS_EVIDENCE_PRUNE_PLAN_BYTES + CONSENSUS_EVIDENCE_PENDING_MAX_BYTES;
         /// Simultaneously retained proposal, validation, application and replay plans.
         pub const CONSENSUS_EVIDENCE_PREPARATION_CONCURRENT_PLANS: usize = 8;
         /// Finite pool for eight maximum prune/pending plans, original peer keys,
@@ -3640,12 +3756,11 @@ pub mod nexus {
         pub const CONSENSUS_EVIDENCE_PREPARATION_BYTES: usize = CONSENSUS_EVIDENCE_ONE_PLAN_BYTES
             * CONSENSUS_EVIDENCE_PREPARATION_CONCURRENT_PLANS
             + 9 * 1024 * 1024;
-        /// Minimum original-owner backing for one public-lane stake-share key,
-        /// one validator group, three cloned Ed25519 account identifiers, and
-        /// four aggregate charge descriptors with three nonzero magnitudes.
-        /// The Core group is a transparent wrapper around this exact tuple
-        /// layout. Larger keys, multisig controllers and exact final quantity
-        /// magnitudes are measured against the configured finite pool.
+        /// Minimum pool for one self-bonded share and its validator group.
+        /// The three account commitments are inline in these two tuple layouts.
+        /// Each of the four aggregate quantities needs a charge descriptor.
+        /// A unit self-bond has three single-word magnitudes (bonded, self and
+        /// exposure). Its zero pending amount needs no magnitude allocation.
         pub const CONSENSUS_STAKE_INDEX_MIN_BYTES: usize = core::mem::size_of::<(
             iroha_model_base::topology::LaneId,
             iroha_data_model::account::AccountId,
@@ -3658,10 +3773,8 @@ pub mod nexus {
             iroha_primitives::numeric::Quantity,
             iroha_primitives::numeric::Quantity,
             Option<iroha_primitives::numeric::Quantity>,
-        )>() + 3
-            * (1 + 32 + core::mem::size_of::<iroha_allocation::AllocationCharge>())
-            + 4 * core::mem::size_of::<iroha_allocation::AllocationCharge>()
-            + 3 * core::mem::size_of::<usize>();
+        )>() + 3 * core::mem::size_of::<usize>()
+            + 4 * core::mem::size_of::<iroha_allocation::AllocationCharge>();
         /// Finite process-local pool for stake-index backings, keys and aggregate magnitudes.
         pub const CONSENSUS_STAKE_INDEX_BYTES: usize = 64 * 1024 * 1024;
         /// Budget share for Kura block storage (basis points).
@@ -3758,11 +3871,16 @@ pub mod nexus {
     pub mod fees {
         use iroha_data_model::account::AccountId;
         use iroha_primitives::numeric::Quantity;
-        /// Account that receives collected fees (string form).
+        /// Default fee sink commitment under the default chain discriminant.
         pub const FEE_SINK_ACCOUNT_ID: &str = super::pipeline::GAS_TECH_ACCOUNT_ID;
-        /// Protocol account that physically custodies isolated sponsor-program vault assets.
+        /// Account that receives collected fees (string form): the gas
+        /// technical account, built from its key.
+        pub fn fee_sink_account() -> String {
+            super::pipeline::gas_tech_account()
+        }
+        /// Single-key commitment of the default sponsor vault custody account.
         pub const SPONSOR_VAULT_CUSTODY_ACCOUNT_ID: &str =
-            "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT";
+            "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK";
         /// Base fee charged per transaction.
         pub fn base_fee() -> Quantity {
             Quantity::zero()
@@ -3785,8 +3903,7 @@ pub mod nexus {
             iroha_data_model::block::consensus::RootFeePolicy {
                 fee_asset_id: fee_asset_id().parse().expect("canonical default fee asset"),
                 // Known protocol identities are constructed from their public keys.
-                // Decoding an address here would consume the caller's input quota
-                // and could panic while constructing an otherwise fallible World.
+                // This keeps genesis independent of the caller's chain context.
                 fee_sink_account_id: super::super::governance::bond_escrow_account_id(),
                 sponsor_vault_custody_account_id: sponsor_vault_custody_account_id(),
                 successful_claim_fee_exempt_authorities:
@@ -3878,7 +3995,28 @@ pub mod connect {
     /// Session inactivity TTL (milliseconds).
     pub const SESSION_TTL: Duration = Duration::from_millis(300_000); // 5 minutes
     /// Maximum WS frame size accepted for Connect frames (bytes).
-    pub const FRAME_MAX_BYTES: usize = 64_000;
+    ///
+    /// The bound admits a wallet `Approve` frame from a single-key account of
+    /// the largest key and signature (ML-DSA-87): the frame carries the
+    /// account's public key (`specs/account_id_commitment.md` section 6.4).
+    /// A frame at the bound, once relayed, fits the default P2P Connect topic
+    /// cap ([`RELAY_P2P_OVERHEAD_MAX_BYTES`]).
+    /// A full eight-player cooperative Stock checkpoint needs 118,826 bytes
+    /// with ML-DSA-65 signatures and the encrypted sign-request envelope.
+    pub const FRAME_MAX_BYTES: usize = 192 * 1024;
+    /// Upper bound of the bytes a Connect frame gains when Torii relays it to
+    /// peers: the sealed relay envelope and the P2P broadcast frame around the
+    /// frame's bare encoding. A node that relays (`relay_enabled` with the
+    /// `broadcast` strategy) must keep `torii.connect.frame_max_bytes` plus
+    /// this within `network.max_frame_bytes_connect`; configuration refuses
+    /// it otherwise.
+    /// Includes the largest native validator origin and signature plus
+    /// canonical relay, P2P and authenticated envelope framing.
+    pub const RELAY_P2P_OVERHEAD_MAX_BYTES: usize = 16 * 1024;
+    const _: () = assert!(
+        FRAME_MAX_BYTES + RELAY_P2P_OVERHEAD_MAX_BYTES
+            <= super::network::MAX_FRAME_BYTES_CONNECT.get()
+    );
     /// Maximum buffered payload per session (bytes) for pending delivery.
     pub const SESSION_BUFFER_MAX_BYTES: usize = 262_144; // 256 KiB
     /// Heartbeat ping interval (milliseconds).
@@ -3985,8 +4123,12 @@ pub mod pipeline {
     pub const IVM_CACHE_MAX_DECODED_OPS: usize = 8_000_000;
     /// Aggregate IVM preparation/runtime allocation retention budget (0 disables).
     pub const IVM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
-    /// Finite requested allocation credits for active IVM execution (zero denies allocation).
-    pub const IVM_EXECUTION_MAX_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB
+    /// Startup floor for one deepest public VM chain, in requested bytes.
+    /// Core checks this mirror of `ivm::execution_memory::worst_case_transaction_bytes()`
+    /// at compile time so the configuration crate stays independent of IVM.
+    pub const IVM_EXECUTION_MIN_BYTES: usize = 1_889 * 1024 * 1024;
+    /// Local execution pool default rounded up to the next whole GiB.
+    pub const IVM_EXECUTION_MAX_BYTES: usize = (((IVM_EXECUTION_MIN_BYTES - 1) >> 30) + 1) << 30;
     /// Independent local State capture admission, never consensus or allocation limits.
     ///
     /// Defaults select finite service envelopes: sixteen million nested source
@@ -4038,8 +4180,17 @@ pub mod pipeline {
     pub const SIGNATURE_BATCH_MAX_PQC: usize = 8;
     /// BLS-specific batch size (0 disables batching).
     pub const SIGNATURE_BATCH_MAX_BLS: usize = 16;
-    /// Default gas-collection technical account identifier (encoded-only literal).
-    pub const GAS_TECH_ACCOUNT_ID: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    /// Default gas-collection account commitment under the default chain discriminant.
+    pub const GAS_TECH_ACCOUNT_ID: &str =
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+    /// Default gas-collection technical account: the I105 literal, under the
+    /// default chain discriminant, of the single-key account of
+    /// [`super::governance::BOND_ESCROW_PUBLIC_KEY`] (the published sample key
+    /// `ALICE`), built from the key so that it takes the account ID layout of
+    /// the build.
+    pub fn gas_tech_account() -> String {
+        super::governance::bond_escrow_account()
+    }
     /// Admission-time upper bound for the ZK trace bound `max_cycles` of ZK-mode IVM headers.
     pub const IVM_MAX_CYCLES_UPPER_BOUND: NonZeroU64 = nonzero!(1_000_000_u64);
     /// Maximum decoded Kotodama instructions accepted during admission (0 = unlimited).
@@ -4228,6 +4379,9 @@ pub mod zk {
         pub const PRODUCER_MAX_SOURCE_ENTRIES: std::num::NonZeroU32 = nonzero!(65_536_u32);
         /// Finite admitted canonical nonempty statement count.
         pub const PRODUCER_MAX_SOURCE_STATEMENTS: std::num::NonZeroU32 = nonzero!(16_384_u32);
+        /// Threads that prove and recheck artifacts at background priority (None = as many as
+        /// the process-wide Rayon pool).
+        pub const PRODUCER_WORKER_THREADS: Option<NonZeroUsize> = None;
         /// Default execution mode for the FASTPQ prover (`cpu` or `gpu`).
         pub const EXECUTION_MODE: &str = "cpu";
         /// Default Poseidon pipeline mode (`cpu` or `gpu`).
@@ -4347,7 +4501,7 @@ pub mod sumeragi {
     /// Grace window after declared consensus-key expiry.
     pub const KEY_EXPIRY_GRACE_BLOCKS: u64 = 0;
     /// Allowed consensus signing algorithms.
-    pub const KEY_ALLOWED_ALGOS: &[Algorithm] = &[Algorithm::BlsNormal];
+    pub const KEY_ALLOWED_ALGOS: &[Algorithm] = &[Algorithm::BlsNormal, Algorithm::MlDsa];
     /// Default list of allowed consensus signing algorithms.
     pub fn key_allowed_algorithms() -> Vec<Algorithm> {
         KEY_ALLOWED_ALGOS.to_vec()
@@ -4623,7 +4777,7 @@ pub mod governance {
         }
         /// Treasury account that receives public pin fees.
         pub fn treasury_account() -> String {
-            super::super::nexus::fees::FEE_SINK_ACCOUNT_ID.to_string()
+            super::super::nexus::fees::fee_sink_account()
         }
         /// Treasury account parsed under the default Sora chain discriminant.
         pub fn treasury_account_id() -> AccountId {
@@ -4773,27 +4927,15 @@ pub mod soranet {
         /// Capacity of the in-memory privacy event buffer.
         pub const EVENT_BUFFER_CAPACITY: usize = 4_096;
     }
-    /// Defaults for the `SoraNet` VPN control plane and scheduler.
+    /// Defaults for the paid `SoraNet` VPN that a node offers. The relay has settings of its own.
     pub mod vpn {
         use std::time::Duration;
         /// Enable the VPN tunnel by default.
         pub const ENABLED: bool = false;
-        /// Fixed cell size (bytes).
-        pub const CELL_SIZE_BYTES: u16 = 1_024;
         /// Flow label width (bits).
         pub const FLOW_LABEL_BITS: u8 = 24;
-        /// Cover-to-data ratio expressed in permille.
-        pub const COVER_TO_DATA_PER_MILLE: u16 = 250;
-        /// Maximum burst of consecutive cover cells.
-        pub const MAX_COVER_BURST: u16 = 3;
-        /// Heartbeat cadence for keepalives (milliseconds).
-        pub const HEARTBEAT_MS: u16 = 500;
-        /// Maximum jitter applied to cover/keepalive slots (milliseconds).
-        pub const JITTER_MS: u16 = 10;
         /// Padding budget advertised in headers (milliseconds).
         pub const PADDING_BUDGET_MS: u16 = 15;
-        /// Guard/exit refresh cadence (seconds).
-        pub const GUARD_REFRESH_SECS: Duration = Duration::from_hours(1);
         /// Control-plane lease duration (seconds).
         pub const LEASE_SECS: Duration = Duration::from_mins(10);
         /// DNS push interval (seconds).
@@ -4812,8 +4954,12 @@ pub mod soranet {
         pub fn lease_fee() -> iroha_primitives::numeric::Quantity {
             "0.001".parse().expect("default SoraNet VPN lease fee")
         }
-        /// Default settlement grace after disconnect before escrow is refundable.
-        pub const SETTLEMENT_GRACE_SECS: u64 = 60;
+        /// Default time after the expiry of a lease in which the operator can still settle it.
+        ///
+        /// Afterwards anyone can refund the whole fee to the client. Until the lease is settled or
+        /// refunded the client cannot open another one, so a longer time delays clients of an
+        /// operator that does not settle.
+        pub const SETTLEMENT_GRACE_SECS: u64 = 15 * 60;
         /// Default operator account for the disabled profile.
         ///
         /// Enabling VPN requires a dedicated Ed25519 private key that matches
@@ -4836,11 +4982,6 @@ pub mod soranet {
         pub fn dns_servers() -> Vec<String> {
             vec![DEFAULT_DNS_SERVER.to_string()]
         }
-        /// Returns the default guard refresh cadence.
-        #[must_use]
-        pub const fn guard_refresh_secs() -> Duration {
-            GUARD_REFRESH_SECS
-        }
         /// Returns the default lease duration.
         #[must_use]
         pub const fn lease_secs() -> Duration {
@@ -4850,11 +4991,6 @@ pub mod soranet {
         #[must_use]
         pub const fn dns_push_interval_secs() -> Duration {
             DNS_PUSH_INTERVAL_SECS
-        }
-        /// Helper returning the guard refresh cadence in seconds.
-        #[must_use]
-        pub fn guard_refresh_secs_u64() -> u64 {
-            GUARD_REFRESH_SECS.as_secs()
         }
         /// Helper returning the lease duration in seconds.
         #[must_use]
@@ -4908,7 +5044,8 @@ pub mod sccp {
     pub mod light_client_keeper {
         /// The keeper advances stale light clients by default.
         pub const ENABLED: bool = true;
-        /// `0` advances once `ws_bound_ms / 4` of each light client has elapsed without progress.
+        /// `0` advances once a quarter of the light client's `ws_bound_ms`, or one hour on BSC,
+        /// has elapsed without progress.
         pub const ADVANCE_AFTER_MS: u64 = 0;
         /// Per-network cadence of checking local light-client state.
         pub const POLL_INTERVAL_MS: u64 = 60_000;

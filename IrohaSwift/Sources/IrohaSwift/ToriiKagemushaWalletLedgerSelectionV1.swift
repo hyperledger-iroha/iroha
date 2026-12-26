@@ -4,10 +4,10 @@ import Foundation
 /// from Native's Awaiting outcome, which Native derived from the retained signed wire; an
 /// app-supplied or Core-reported transaction hash is never used. It identifies DATA only.
 public struct ToriiKagemushaWalletLedgerSelectionV1: Equatable, Sendable {
-    /// Complete direct finality original: one certificate, one output row, paths and framing.
-    public static let finalityMaximumBytes = 1_327_104
-    /// One epoch boundary certificate.
-    public static let epochMaximumBytes = 262_144
+    /// One Sumeragi epoch boundary certificate for a Load or ledger attempt.
+    public static let epochMaximumBytes = 1024 * 1024
+    /// One certificate, one bootstrap output row, paths and framing.
+    public static let finalityMaximumBytes = epochMaximumBytes + 1024 * 1024 + 16 * 1024
     public let schemeID: Data
     public let walletID: Data
     public let entrypointHash: Data

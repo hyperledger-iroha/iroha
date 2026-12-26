@@ -33,7 +33,6 @@ use iroha_data_model::{
         lifecycle::{
             ChangeSetEndorsementV1, ChangeSetRecordV1, ChangeSetStatusV1, ChangeSetV1,
             RestrictionKindV1, RuntimeNoticeV1, SelectionTransitionV1, SupportAttestationV1,
-            committee_digest,
         },
     },
     sns::{NameControllerV1, NameRecordV1},
@@ -248,11 +247,8 @@ fn retirement_change(
 }
 
 fn activate_parent(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
-    let committee: Vec<_> = fixture_keys()
-        .into_iter()
-        .map(|key| key.public_key().clone())
-        .collect();
     let mut record = ChangeSetRecordV1 {
+        support_window_blocks: std::num::NonZeroU64::MIN,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
         proposed_ms: 0,
@@ -274,7 +270,6 @@ fn activate_parent(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
                 change_set: change.id().unwrap(),
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: committee_digest(&committee).unwrap(),
                 tested_checkpoint: 1,
                 valid_from: 0,
                 valid_until: u64::MAX,
@@ -343,6 +338,44 @@ fn activate_child(chain: &mut CertifiedTestChain, change: ChangeSetV1) {
         chain.state().world_view().runtime_selection().id().unwrap(),
         change.successor
     );
+}
+
+/// Use the actual kernel adoption and profile cutover. In particular the
+/// child's signed genesis must start on its prescribed foundation.
+fn activate_keyed(
+    chain: &mut CertifiedTestChain,
+    activate: fn(&mut CertifiedTestChain, ChangeSetV1),
+) {
+    for marker in [0x68, 0x69] {
+        let change = crate::runtime::draft_addition(
+            chain.state().view().world(),
+            chain.network_id(),
+            iroha_data_model::runtime::keyed_state::PROFILE_NAME,
+            chain.height() + 4,
+            [marker; 32],
+        )
+        .unwrap();
+        activate(chain, change);
+    }
+    assert!(crate::runtime::keyed_state::selected(
+        chain.state().world_view().runtime_selection()
+    ));
+}
+
+fn activate_retirement_roots(
+    parent: &mut CertifiedTestChain,
+    child: &mut CertifiedTestChain,
+    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) {
+    // The parent's explicit approval fixture can publish only a World cut.
+    // Carry the approved retirement census across the governed keyed switch.
+    // The child schedules with signed admin instructions on the keyed root.
+    let parent_change = retirement_change(parent, aliases);
+    activate_parent(parent, parent_change);
+    activate_keyed(parent, activate_parent);
+    activate_keyed(child, activate_child);
+    let child_change = retirement_change(child, aliases);
+    activate_child(child, child_change);
 }
 
 fn retire(
@@ -574,14 +607,54 @@ fn original_parent_and_registered_child_receipts_join_every_reviewed_native_alia
 }
 
 fn verify_certified_join() {
-    let (owner, aliases) = reviewed_aliases();
+    let (owner, mut aliases) = reviewed_aliases();
     let mut parent = CertifiedTestChain::start(parent_config(seed_parent_alias)).unwrap();
     let home = crate::sns::dataspace_id_for_sns_alias(ALIAS).unwrap();
     let mut config = child_fixture::config_for_root(parent.network_id(), home);
     config.genesis_parameters.push(checkpoint_policy());
     let mut child = CertifiedTestChain::start(config).unwrap();
-    let parent_change = retirement_change(&parent, &aliases);
-    let child_change = retirement_change(&child, &aliases);
+    activate_keyed(&mut parent, activate_parent);
+    activate_keyed(&mut child, activate_child);
+    let mut parent_change = retirement_change(&parent, &aliases);
+    let mut child_change = retirement_change(&child, &aliases);
+    let compiled_id = *aliases.keys().next().unwrap();
+    // The child publishes a distinct, inactive descriptor of this owner. Its parent
+    // knows only the ID. Neither the parent's definitions nor this release's catalog
+    // can supply this alias to the source inventory. Both roots must exclude it.
+    let mut local = child_change
+        .publish
+        .iter()
+        .find(|value| code(value) == Some(&owner))
+        .unwrap()
+        .clone();
+    let DefinitionDescriptorV1::Implementation(implementation) = &mut local else {
+        unreachable!()
+    };
+    implementation.limits.max_gas = implementation.limits.max_gas.checked_sub(1).unwrap();
+    let local_id = local.id().unwrap();
+    assert!(
+        !crate::runtime::release_catalog()
+            .unwrap()
+            .definitions
+            .contains_key(&local_id)
+    );
+    child_change
+        .publish
+        .retain(|value| code(value) != Some(&owner));
+    child_change.publish.push(local.clone());
+    child_change
+        .publish
+        .sort_by_cached_key(|value| value.id().unwrap());
+    for change in [&mut parent_change, &mut child_change] {
+        change.transitions.extend([
+            SelectionTransitionV1::Restrict {
+                definition: local_id,
+                restriction: RestrictionKindV1::Disabled,
+            },
+            SelectionTransitionV1::Deactivate(local_id),
+        ]);
+    }
+    assert!(aliases.insert(local_id, local).is_none());
     activate_parent(&mut parent, parent_change);
     activate_child(&mut child, child_change);
     retire(&mut parent, &aliases);
@@ -673,14 +746,21 @@ fn verify_certified_join() {
     assert_eq!(visited.len(), aliases.len() * 2);
     evidence.recheck_sources().unwrap();
 
-    let missing = (*aliases.keys().next().unwrap(), child_root);
-    assert!(
-        verify_source_candidate(&sources, &parent_cut, &child_cuts, &mut |id, root| {
-            Ok(((id, root) != missing).then(|| read(id, root)).flatten())
-        })
-        .is_err(),
-        "one missing child alias must refuse the complete join"
-    );
+    assert_eq!(proofs[&local_id][0].receipt.last_required, None);
+    assert!(proofs[&local_id][1].receipt.last_required.is_some());
+    for missing in [
+        (compiled_id, child_root),
+        (local_id, parent_root),
+        (local_id, child_root),
+    ] {
+        assert!(
+            verify_source_candidate(&sources, &parent_cut, &child_cuts, &mut |id, root| {
+                Ok(((id, root) != missing).then(|| read(id, root)).flatten())
+            })
+            .is_err(),
+            "every alias needs a receipt from each root, even a child-only alias"
+        );
+    }
     assert!(
         verify_source_candidate(&sources, &parent_cut, &[], &mut |_, _| {
             panic!("missing registered root refuses before receipt lookup")
@@ -717,7 +797,11 @@ fn verify_certified_join() {
 
     // The retained native file owner detects the changed custody before any digest comparison;
     // the join preserves that original I/O refusal, as the source-only recheck does.
-    std::fs::write(directory.path().join("handler.rs"), b"substituted").unwrap();
+    change_retained_source(
+        &sources,
+        directory.path().join("handler.rs"),
+        b"substituted",
+    );
     assert!(matches!(
         verify_source_candidate(&sources, &new_parent_cut, &new_child_cuts, &mut |_, _| {
             panic!("changed source refuses before receipt acquisition")

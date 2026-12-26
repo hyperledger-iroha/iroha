@@ -83,6 +83,8 @@ sm = [
 ]
 ## WalletConnect-style WS + minimal in-node relay. Non-consensus.
 connect = []
+# The Taira release selects its standalone loopback relay explicitly.
+taira-connect-bin = ["connect"]
 ## Enable HTTPS webhook delivery using reqwest + rustls native roots (client-only).
 app_api_https = []
 ## Enable WebSocket/WebSocket Secure webhook delivery using tokio-tungstenite (client-only).
@@ -94,7 +96,7 @@ push = ["app_api", "reqwest/form"]
 ws_integration_tests = ["app_api_wss"]
 ## Prototype: read-only debug endpoints for proof tag index; forwards to `iroha_core/zk-proof-tags`.
 zk-proof-tags = ["iroha_core/zk-proof-tags"]
-ipa-commitment = ["dep:iroha_zkp_halo2"]
+ipa-commitment = ["dep:iroha_zkp_halo2", "sorafs_car/da-ipa"]
 zk-tests = ["iroha_core/zk-tests"]
 # Exposes in-process handlers that deliberately omit network admission so the
 # registered benchmarks can measure the execution hot path. Never enable this
@@ -110,6 +112,11 @@ required-features = ["app_api"]
 name = "iroha-verify-iso-native-payment"
 path = "src/bin/iroha-verify-iso-native-payment.rs"
 required-features = ["iso-native-payment-verifier"]
+
+[[bin]]
+name = "iroha-taira-connect"
+path = "src/bin/iroha-taira-connect.rs"
+required-features = ["taira-connect-bin"]
 
 [dependencies]
 zeroize = { workspace = true }
@@ -202,6 +209,11 @@ rustix = { version = "1.1.4", features = ["fs", "process"] }
 bytes = { workspace = true, optional = true, features = ["std"] }
 
 [dev-dependencies]
+# The shared paid-recovery replay asserts the exact committed QC via the
+# simulator's read-only oracle, including in isolated Torii test builds.
+iroha_sumeragi = { workspace = true, features = ["sim"] }
+# DA rejection tests count individual signature verifications.
+iroha_data_model = { workspace = true, default-features = false, features = ["identity-probe", "test-fixtures"] }
 crossbeam-epoch = "0.9.20"
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
 iroha_p2p = { workspace = true, features = ["test-fixtures"] }

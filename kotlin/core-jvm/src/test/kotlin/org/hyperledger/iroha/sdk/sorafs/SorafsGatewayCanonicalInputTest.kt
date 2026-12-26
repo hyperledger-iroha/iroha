@@ -2,6 +2,8 @@ package org.hyperledger.iroha.sdk.sorafs
 
 import java.io.InputStream
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Paths
 import java.time.Duration
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
@@ -9,6 +11,7 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.stream.Stream
 import org.hyperledger.iroha.sdk.client.HttpTransportExecutor
+import org.hyperledger.iroha.sdk.client.JsonParser
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.client.transport.StreamingTransportExecutor
@@ -28,7 +31,7 @@ private const val PROVIDER_ID_HEX =
 private val GATEWAY_PUBLIC_KEY_HEX = TestEd25519Keys.publicKeyHex(0x2B)
 private val ED25519_IDENTITY_KEY_HEX = "01" + "00".repeat(31)
 private const val MANIFEST_CID_HEX =
-    "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    "01711f20cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
 private const val CHUNKER_HANDLE = "sorafs.sf1@1.0.0"
 private const val STREAM_TOKEN_BASE64 = "c3RyZWFtLXRva2Vu"
 
@@ -248,7 +251,7 @@ class SorafsGatewayCanonicalInputTest {
                 "retry_budget" to 5,
                 "transport_policy" to "direct-only",
                 "anonymity_policy" to "anon-majority-pq",
-                "write_mode_hint" to "upload-pq-only",
+                "write_mode" to "upload-pq-only",
             ),
             options.toJson(),
         )
@@ -265,6 +268,15 @@ class SorafsGatewayCanonicalInputTest {
         assertNull(options.rolloutPhase)
     }
 
+    @Test
+    fun manifestEnvelopeLimitAppliesToEncodedHeader() {
+        val exact = "A".repeat(64 * 1024)
+        assertEquals(exact, GatewayFetchOptions(manifestEnvelopeBase64 = exact).manifestEnvelopeBase64)
+        assertThrows(IllegalArgumentException::class.java) {
+            GatewayFetchOptions(manifestEnvelopeBase64 = exact + "AAAA")
+        }
+    }
+
     @ParameterizedTest(name = "manifest envelope rejects [{0}]")
     @MethodSource("nonCanonicalBase64")
     fun optionsRejectNonCanonicalManifestEnvelope(value: String) {
@@ -274,7 +286,7 @@ class SorafsGatewayCanonicalInputTest {
     }
 
     @ParameterizedTest(name = "manifest CID rejects [{0}]")
-    @MethodSource("nonCanonicalHex32")
+    @MethodSource("nonCanonicalManifestRootCid")
     fun optionsRejectNonCanonicalManifestCid(value: String) {
         assertThrows(IllegalArgumentException::class.java) {
             GatewayFetchOptions(manifestCidHex = value)
@@ -343,6 +355,57 @@ class SorafsGatewayCanonicalInputTest {
                 CHUNKER_HANDLE,
                 providers = List(257) { sampleProvider() },
             )
+        }
+    }
+
+    @Test
+    fun strictTransportFailsBeforeGatewayDispatch() {
+        val name = "fixtures/sdk/sorafs_transport_admission_v1.json"
+        val root = generateSequence(Paths.get("").toAbsolutePath()) { it.parent }
+            .first { Files.isRegularFile(it.resolve(name)) }
+        val fixture = JsonParser.parse(
+            String(Files.readAllBytes(root.resolve(name)), Charsets.UTF_8),
+        ) as Map<*, *>
+        val calls = AtomicBoolean(false)
+        val executor = object : HttpTransportExecutor {
+            override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
+                calls.set(true)
+                return NoopExecutor.execute(request)
+            }
+        }
+        val outcomes = mutableSetOf<Any?>()
+        SorafsGatewayClient(URI.create("https://gateway.example/"), executor).use { client ->
+            // This SDK has no separate transport override.
+            for (case in (fixture["cases"] as List<*>).map { it as Map<*, *> }
+                .filter { "transport_policy_override" !in it }) {
+                val options = GatewayFetchOptions(
+                    transportPolicy = (case["transport_policy"] as String?)
+                        ?.let { requireNotNull(TransportPolicy.fromLabel(it)) }
+                        ?: TransportPolicy.SORANET_FIRST,
+                    writeModeHint = (case["write_mode"] as String?)
+                        ?.let { requireNotNull(WriteModeHint.fromLabel(it)) }
+                        ?: WriteModeHint.READ_ONLY,
+                )
+                val request = GatewayFetchRequest(
+                    MANIFEST_ID_HEX, CHUNKER_HANDLE, options, listOf(sampleProvider()),
+                )
+                calls.set(false)
+                for (fetch in listOf(client::fetch, client::fetchSummary)) {
+                    val future = fetch(request)
+                    if (case["admitted"] == true) continue
+                    val error = assertThrows(CompletionException::class.java) { future.join() }
+                    assertEquals(fixture["refusal"], error.cause?.message, "${case["name"]}")
+                }
+                assertEquals(case["admitted"], calls.get(), "${case["name"]}")
+                outcomes += case["admitted"]
+            }
+        }
+        assertEquals(setOf<Any?>(true, false), outcomes)
+        for (label in fixture["invalid_transport_policies"] as List<*>) {
+            assertNull(TransportPolicy.fromLabel(label as String), "accepted alias '$label'")
+        }
+        for (label in fixture["invalid_write_modes"] as List<*>) {
+            assertNull(WriteModeHint.fromLabel(label as String), "accepted alias '$label'")
         }
     }
 
@@ -547,6 +610,16 @@ class SorafsGatewayCanonicalInputTest {
             MANIFEST_ID_HEX + "00",
             MANIFEST_ID_HEX.substring(0, 62) + "gg",
             "00".repeat(32),
+        )
+
+        @JvmStatic
+        fun nonCanonicalManifestRootCid(): Stream<String> = Stream.of(
+            MANIFEST_ID_HEX, "", MANIFEST_CID_HEX.uppercase(),
+            "0x$MANIFEST_CID_HEX", " $MANIFEST_CID_HEX", "$MANIFEST_CID_HEX ",
+            "00711f20" + "ab".repeat(32), "01551f20" + "ab".repeat(32),
+            "01711220" + "ab".repeat(32), "01711f1f" + "ab".repeat(32),
+            "01711f20" + "00".repeat(32), MANIFEST_CID_HEX + "00",
+            "8100711f20" + "ab".repeat(32),
         )
 
         @JvmStatic

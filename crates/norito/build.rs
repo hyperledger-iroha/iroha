@@ -125,7 +125,7 @@ const CFG: &str = "sumeragi_norito_mutation";
 const ENV: &str = "SUMERAGI_NORITO_MUTATION";
 const IDS: &[&str] = &[
     "NC1", "NC2", "NC3", "NC4", "NC5", "NC6", "NC7", "NC8", "NC9", "NC10", "NC11", "NC12", "NC13",
-    "NC14", "NC15",
+    "NC14", "NC15", "NC16",
 ];
 
 fn emit_mutation_cfg() {

@@ -30,12 +30,13 @@ structure Sound (c : Crypto) (s : State) : Prop where
   sorted : ∀ id r, s.records id = some r → Sorted r.attestations
   signed : ∀ id r, s.records id = some r → ∀ a ∈ r.attestations,
     a.changeSet = id ∧ a.successor = r.changeSet.successor ∧ c.verify a = true ∧
-      a.validFrom ≤ r.changeSet.effective ∧ r.changeSet.effective < a.validUntil
+      validWindow r.changeSet.effective r.window = true ∧
+      a.validFrom ≤ r.changeSet.effective ∧ r.changeSet.effective + r.window ≤ a.validUntil
 
-theorem sound_put {c : Crypto} {s t : State} (sd : Sound c s) {cs : ChangeSet} {st p h m n}
-    (e : t.records = put s.records cs.id (some ⟨cs, st, p, h, m, n, []⟩)) : Sound c t := by
+theorem sound_put {c : Crypto} {s t : State} (sd : Sound c s) {cs : ChangeSet} {st p h m n width}
+    (e : t.records = put s.records cs.id (some ⟨cs, st, p, h, m, n, width, []⟩)) : Sound c t := by
   have look : ∀ id r, t.records id = some r →
-      (id = cs.id ∧ r = ⟨cs, st, p, h, m, n, []⟩) ∨ s.records id = some r := by
+      (id = cs.id ∧ r = ⟨cs, st, p, h, m, n, width, []⟩) ∨ s.records id = some r := by
     intro id r hr
     rw [e] at hr
     by_cases q : id = cs.id
@@ -73,18 +74,18 @@ theorem sound_attest {c : Crypto} {s t : State} {a : Attestation} {r : Record} (
       rw [hr] at h0; cases h0
       intro x hx
       rcases mem_recordAtt hx with rfl | ⟨hx, _⟩
-      · exact ⟨rfl, sup.successor, sup.verified, sup.window⟩
+      · exact ⟨rfl, sup.successor, sup.verified, sup.valid, sup.window⟩
       · exact old x hx
     · exact old
 
 theorem sound_status {c : Crypto} {s t : State} (sd : Sound c s)
     (h : ∀ id q, t.records id = some q → ∃ q0, s.records id = some q0 ∧ q.changeSet = q0.changeSet ∧
-      q.attestations = q0.attestations) : Sound c t := by
+      q.window = q0.window ∧ q.attestations = q0.attestations) : Sound c t := by
   refine ⟨fun id q hq => ?_, fun id q hq => ?_, fun id q hq => ?_⟩ <;>
-    obtain ⟨q0, h0, e1, e2⟩ := h id q hq
+    obtain ⟨q0, h0, e1, width, e2⟩ := h id q hq
   · rw [e1]; exact sd.own _ _ h0
   · rw [e2]; exact sd.sorted _ _ h0
-  · rw [e1, e2]; exact sd.signed _ _ h0
+  · rw [e1, width, e2]; exact sd.signed _ _ h0
 
 theorem step_sound {c k index} {w w' : World State} (sd : Sound c w.fam) (st : Step c k index w w') :
     Sound c w'.fam := by
@@ -106,21 +107,21 @@ theorem step_sound {c k index} {w w' : World State} (sd : Sound c w.fam) (st : S
       · subst e
         rw [put_self, Option.map_eq_some_iff] at hq'
         obtain ⟨q0, h0, rfl⟩ := hq'
-        exact ⟨q0, h0, rfl, rfl⟩
-      · rw [put_ne e] at hq'; exact ⟨q, hq', rfl, rfl⟩
-    | rotate p => exact sound_status sd fun i q hq => ⟨q, hq, rfl, rfl⟩
+        exact ⟨q0, h0, rfl, rfl, rfl⟩
+      · rw [put_ne e] at hq'; exact ⟨q, hq', rfl, rfl, rfl⟩
+    | rotate p => exact sound_status sd fun i q hq => ⟨q, hq, rfl, rfl, rfl⟩
   | taira h =>
     obtain ⟨_, _, _, rfl⟩ := (taira_ok ..).1 h
     exact sound_put sd rfl
   | arm =>
-    refine sound_status sd fun i q hq => ⟨q, ?_, rfl, rfl⟩
+    refine sound_status sd fun i q hq => ⟨q, ?_, rfl, rfl, rfl⟩
     unfold arm at hq; split at hq <;> exact hq
   | block b =>
     refine sound_status sd fun i q hq => ?_
     rcases b.records i with e | ⟨r, h, hr, _, e | e⟩ <;> rw [e] at hq
-    · exact ⟨q, hq, rfl, rfl⟩
-    · cases hq; exact ⟨r, hr, rfl, rfl⟩
-    · cases hq; exact ⟨r, hr, rfl, rfl⟩
+    · exact ⟨q, hq, rfl, rfl, rfl⟩
+    · cases hq; exact ⟨r, hr, rfl, rfl, rfl⟩
+    · cases hq; exact ⟨r, hr, rfl, rfl, rfl⟩
 
 theorem reach_sound {c k index} {w w' : World State} (h : Reach (Step c k index) w w')
     (sd : Sound c w.fam) : Sound c w'.fam := h.invariant (P := fun w => Sound c w.fam) step_sound sd

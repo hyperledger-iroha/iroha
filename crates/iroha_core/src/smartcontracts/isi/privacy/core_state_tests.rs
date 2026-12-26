@@ -1,5 +1,94 @@
 // Same-scope regression coverage extracted to keep the parent source budget bounded.
 #[test]
+fn proof_managed_snapshot_allocation_refusal_preserves_submission_for_retry() {
+    let fixture = fcmp_runtime_fixture_for_test();
+    let state = state_with_fcmp_runtime_fixture(&fixture);
+    let config_key =
+        PrivacyCommitmentKeyV1::proof_managed_pool_config(fixture.snapshot.namespace())
+            .expect("FCMP++ config key");
+    let instruction = SubmitPrivacyProofV1::new(
+        fixture
+            .envelope
+            .clone()
+            .try_into()
+            .expect("exact FCMP++ fixture"),
+    );
+    let mut block = state.block(fcmp_test_header(&fixture));
+    let baseline;
+    {
+        let mut tx = block.transaction();
+        baseline = proof_managed_state_snapshot(&tx, config_key);
+        bind_submit_privacy_instruction(&mut tx, &instruction);
+        let submission =
+            PreparedPrivacySubmissionV1::prepare(instruction.clone(), &ALICE_ID, &mut tx)
+                .expect("valid signed context");
+        let admitted = resolve_admitted_privacy_protocol_v1(
+            &tx.world.privacy_protocol_policies,
+            submission.envelope.protocol_id,
+            tx.block_height(),
+        )
+        .expect("admitted FCMP++ fixture");
+        assert_eq!(
+            fixture
+                .snapshot
+                .bootstrap()
+                .initial_fcmp_outputs()
+                .unwrap()
+                .len(),
+            1
+        );
+        let (result, refused) = crate::test_allocations::refuse_one_layout_during(
+            crate::privacy_state::fcmp_snapshot_output_layout_for_test(),
+            || {
+                submission.execute_after_admission(
+                    &ALICE_ID,
+                    &mut tx,
+                    *admitted.profile(),
+                    *admitted.protocol_limits(),
+                )
+            },
+        );
+        assert!(
+            refused,
+            "the ordered FCMP++ buffer must reach the allocator"
+        );
+        result.expect_err("a refused snapshot cannot stage the instruction");
+        let owner = tx
+            .take_execution_deferral()
+            .expect("physical refusal must defer");
+        assert_eq!(
+            owner.reason(),
+            ivm::error::ExecutionDeferral::AllocationUnavailable
+        );
+        assert!(
+            owner.allocation_refusal().is_none(),
+            "no State-pool wake source"
+        );
+        let (_, layout) = owner
+            .allocator_refusal()
+            .and_then(iroha_allocation::AllocatorRefusal::vec_reserve_error)
+            .expect("retain the failed snapshot vector reservation");
+        assert_eq!(
+            layout,
+            crate::privacy_state::fcmp_snapshot_output_layout_for_test()
+        );
+        assert!(tx.take_execution_deferral().is_none());
+        assert_eq!(proof_managed_state_snapshot(&tx, config_key), baseline);
+    }
+    let mut tx = block.transaction();
+    assert_eq!(proof_managed_state_snapshot(&tx, config_key), baseline);
+    bind_submit_privacy_instruction(&mut tx, &instruction);
+    execute_privacy_proof_after_admission_for_test(instruction, &ALICE_ID, &mut tx)
+        .expect("the same signed input succeeds when the buffer is available");
+    assert!(tx.take_execution_deferral().is_none());
+    let staged = proof_managed_state_snapshot(&tx, config_key);
+    assert_eq!(staged.budget.0, baseline.budget.0 + 1);
+    assert_ne!(staged.config, baseline.config);
+    assert_ne!(staged.root_heads, baseline.root_heads);
+    assert!(staged.nullifiers.len() > baseline.nullifiers.len());
+}
+
+#[test]
 fn fcmp_submit_rejections_and_transaction_drop_preserve_exact_proof_managed_state() {
     let fixture = fcmp_runtime_fixture_for_test();
     let state = state_with_fcmp_runtime_fixture(&fixture);
@@ -195,6 +284,10 @@ fn fcmp_submit_rejections_and_transaction_drop_preserve_exact_proof_managed_stat
             ),
             config_key,
             "trusted proof-managed pool state failed validation",
+        );
+        assert!(
+            transaction.take_execution_deferral().is_none(),
+            "a substituted frontier is a deterministic invariant violation"
         );
     }
     let baseline;

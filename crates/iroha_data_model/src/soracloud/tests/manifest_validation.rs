@@ -105,7 +105,7 @@ fn service_validate_rejects_duplicate_binding_names() {
         placement_targets: BTreeSet::new(),
         route: Some(SoraRouteTargetV1 {
             host: "wallet.sora".to_string(),
-            path_prefix: "/".to_string(),
+            path_prefix: "/api".to_string(),
             service_port: NonZeroU16::new(8080).expect("nonzero"),
             visibility: SoraRouteVisibilityV1::Public,
             tls_mode: SoraTlsModeV1::Required,
@@ -360,6 +360,7 @@ fn service_validate_rejects_ciphertext_update_without_mailbox() {
 fn service_validate_accepts_http_service_with_lease_volumes() {
     let mut manifest = sample_service(Vec::new());
     manifest.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
+    manifest.economics.lease_duration_blocks = NonZeroU64::new(5).expect("five-block lease");
     manifest.state_bindings.clear();
     manifest.handlers.clear();
     manifest.artifacts.clear();
@@ -886,6 +887,7 @@ fn deployment_bundle_validate_accepts_replica_private_inrou_http_service() {
     let container_hash = Hash::new(Encode::encode(&container));
     let mut service = sample_service(Vec::new());
     service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
+    service.economics.lease_duration_blocks = NonZeroU64::new(5).expect("five-block lease");
     service.rollout.canary_percent = 0;
     service.replicas = NonZeroU16::new(3).expect("nonzero");
     service.placement_targets = sample_inrou_placement_targets(service.replicas.get());
@@ -906,28 +908,11 @@ fn deployment_bundle_validate_accepts_replica_private_inrou_http_service() {
 
 #[test]
 fn deployment_bundle_rejects_inrou_canary_state_split() {
-    let mut container = sample_container();
-    container.runtime = SoraContainerRuntimeV1::Inrou;
-    container.entrypoint = "/app/bin/service".to_string();
-    container.inrou = Some(sample_inrou_manifest());
-    container.capabilities.network = SoraNetworkPolicyV1::Isolated;
-    let container_hash = Hash::new(Encode::encode(&container));
-    let mut service = sample_service(Vec::new());
-    service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
-    service.rollout.canary_percent = 25;
-    service.placement_targets = sample_inrou_placement_targets(service.replicas.get());
-    service.container.manifest_hash = container_hash;
-    service.state_bindings.clear();
-    service.handlers.clear();
-    service.artifacts.clear();
-    service.lease_volumes = sample_inrou_lease_volumes();
-    let error = SoraDeploymentBundleV1 {
-        schema_version: SORA_DEPLOYMENT_BUNDLE_VERSION_V1,
-        container,
-        service,
-    }
-    .validate_for_admission()
-    .expect_err("Inrou canaries must fail before two revision-private disk sets are admitted");
+    let (mut bundle, _) = sample_hosted_active_bundle_and_deployment();
+    bundle.service.rollout.canary_percent = 25;
+    let error = bundle
+        .validate_for_admission()
+        .expect_err("Inrou canaries must fail before two revision-private disk sets are admitted");
     assert_soracloud_invalid_field(error, "service.rollout.canary_percent");
 }
 
@@ -1872,6 +1857,7 @@ fn deployment_bundle_validate_rejects_http_service_without_data_lease_volume() {
     let container_hash = Hash::new(Encode::encode(&container));
     let mut service = sample_service(Vec::new());
     service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
+    service.economics.lease_duration_blocks = NonZeroU64::new(5).expect("five-block lease");
     service.rollout.canary_percent = 0;
     service.replicas = NonZeroU16::new(2).expect("nonzero");
     service.placement_targets = sample_inrou_placement_targets(service.replicas.get());
@@ -1906,6 +1892,7 @@ fn deployment_bundle_validate_accepts_http_service_with_confidential_data_lease(
     let container_hash = Hash::new(Encode::encode(&container));
     let mut service = sample_service(Vec::new());
     service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
+    service.economics.lease_duration_blocks = NonZeroU64::new(5).expect("five-block lease");
     service.rollout.canary_percent = 0;
     service.replicas = NonZeroU16::new(2).expect("nonzero");
     service.placement_targets = sample_inrou_placement_targets(service.replicas.get());
@@ -2387,6 +2374,7 @@ fn sample_hosted_active_bundle_and_deployment()
     container.capabilities.network = SoraNetworkPolicyV1::Isolated;
     let mut service = sample_service(Vec::new());
     service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
+    service.economics.lease_duration_blocks = NonZeroU64::new(5).expect("five-block lease");
     service.rollout.canary_percent = 0;
     service.placement_targets = sample_inrou_placement_targets(service.replicas.get());
     service.container.manifest_hash = Hash::new(Encode::encode(&container));
@@ -2533,7 +2521,6 @@ fn service_lease_norito_rejects_retired_implicit_audit_sequence_clock_layout() {
         SoraServiceLeaseStatusV1::Active,
         SoraServiceLeaseStatusV1::Expired,
         SoraServiceLeaseStatusV1::Exhausted,
-        SoraServiceLeaseStatusV1::Suspended,
     ] {
         let retired = RetiredImplicitClockLeaseStateV1 {
             schema_version: lease.schema_version,
@@ -2584,6 +2571,35 @@ fn hosted_service_lease_bills_only_canonical_elapsed_blocks() {
         sample_hosted_lease_volume("root", SoraLeaseVolumeKindV1::PersistentRootLeaseVolume, 1);
     assert!(volume.is_active_at(14));
     assert!(!volume.is_active_at(15));
+}
+
+#[test]
+fn lease_remaining_percent_uses_full_term_and_aggregate_byte_allowance() {
+    let mut lease = sample_hosted_service_lease(3);
+    // Five blocks cost five units. The remaining ten buy exactly 100 MiB.
+    lease.prepaid_runtime_balance = "15".parse().unwrap();
+    lease.runtime_price_per_block = "1".parse().unwrap();
+    lease.storage_price_per_gib_block = "0".parse().unwrap();
+    lease.egress_price_per_mib = "0.1".parse().unwrap();
+    let mib = u128::from(SORA_NETWORK_BYTES_PER_MIB);
+    for (used, expected) in [
+        (0, 100),
+        (1, 99),
+        (90 * mib, 10),
+        (90 * mib + 1, 9),
+        (100 * mib, 0),
+        (u128::MAX, 0),
+    ] {
+        lease.settled_egress_bytes = used;
+        lease.refresh_accounted_egress_bytes().unwrap();
+        assert_eq!(lease.egress_remaining_percent(0).unwrap(), expected);
+    }
+    lease.settled_egress_bytes = 0;
+    lease.refresh_accounted_egress_bytes().unwrap();
+    lease.prepaid_runtime_balance = "5".parse().unwrap();
+    assert_eq!(lease.egress_remaining_percent(0).unwrap(), 0);
+    lease.prepaid_runtime_balance = "4".parse().unwrap();
+    assert!(lease.egress_remaining_percent(0).is_err());
 }
 
 #[test]
@@ -2658,7 +2674,13 @@ fn hosted_minimum_prepaid_multiplies_storage_by_replica_count() {
         .economics
         .runtime_price_per_block
         .checked_add(&three_gib_storage)
-        .expect("one-block runtime and storage charge");
+        .expect("one-block runtime and storage charge")
+        .try_mul_decimal(&Numeric::from(
+            manifest.economics.lease_duration_blocks.get(),
+        ))
+        .expect("whole-term runtime and storage charge")
+        .checked_add(&manifest.economics.egress_price_per_mib)
+        .expect("one shared MiB for initial responses");
     assert_eq!(minimum, expected);
 
     manifest.economics.prepaid_runtime_balance = minimum.clone();
@@ -2708,6 +2730,72 @@ fn service_lease_json_fixture() -> (
         finalize_reporter: false,
     };
     (lease, volume, checkpoint)
+}
+
+#[test]
+fn lease_slot_windows_partition_the_epoch_across_versions_and_heights() {
+    let (mut lease, _, mut checkpoint) = service_lease_json_fixture();
+    lease.replica_count = NonZeroU16::new(3).unwrap();
+    lease.runtime_price_per_block = "0.3".parse().unwrap();
+    lease.storage_price_per_gib_block = "0.1".parse().unwrap();
+    lease.egress_price_per_mib = "0.125".parse().unwrap();
+    // Five blocks at 0.5, followed by exactly one MiB of shared traffic.
+    let storage = SORA_STORAGE_BYTES_PER_GIB + 1;
+    lease.prepaid_runtime_balance = "2.625".parse().unwrap();
+    lease.settled_egress_bytes = u128::from(SORA_NETWORK_BYTES_PER_MIB - 10);
+    lease.refresh_accounted_egress_bytes().unwrap();
+    assert_eq!(
+        lease.egress_budget(storage).unwrap(),
+        "0.125".parse().unwrap()
+    );
+    assert_eq!(lease.egress_window_for_slot(0, storage, 20).unwrap(), 0);
+    assert_eq!(lease.egress_window_for_slot(4, storage, 20).unwrap(), 0);
+    assert_eq!(lease.egress_window_for_slot(2, storage, 2).unwrap(), 2);
+    assert_eq!(
+        lease.egress_window_for_slot(2, storage, u64::MAX).unwrap(),
+        3
+    );
+    checkpoint.accounted_egress_bytes = 2;
+    checkpoint.finalize_reporter = true;
+    lease.egress_reporter_checkpoints.push(checkpoint.clone());
+    checkpoint.assignment.service_version = "2.0.0".into();
+    checkpoint.accounted_egress_bytes = 1;
+    checkpoint.finalize_reporter = false;
+    lease.egress_reporter_checkpoints.push(checkpoint.clone());
+    lease.refresh_accounted_egress_bytes().unwrap();
+    assert_eq!(lease.egress_window_for_slot(1, storage, 99).unwrap(), 0);
+    assert_eq!(lease.egress_window_for_slot(2, storage, 99).unwrap(), 3);
+    assert_eq!(
+        lease.status_at(14, storage).unwrap(),
+        SoraServiceLeaseStatusV1::Active
+    );
+    lease.validate_egress_allocation(storage).unwrap();
+    let mut over = lease.clone();
+    over.egress_reporter_checkpoints[1].accounted_egress_bytes += 1;
+    over.refresh_accounted_egress_bytes().unwrap();
+    assert!(over.validate_egress_allocation(storage).is_err());
+    let mut conflict = lease.clone();
+    conflict.egress_reporter_checkpoints[0].finalize_reporter = false;
+    conflict.egress_reporter_checkpoints[0]
+        .assignment
+        .placement
+        .placement_incarnation = Hash::new(b"other-owner");
+    assert!(conflict.validate_egress_allocation(storage).is_err());
+    for slot in [2, 3] {
+        checkpoint.assignment.placement.replica_slot = slot;
+        checkpoint.accounted_egress_bytes = 3;
+        lease.egress_reporter_checkpoints.push(checkpoint.clone());
+    }
+    lease.refresh_accounted_egress_bytes().unwrap();
+    lease.validate_egress_allocation(storage).unwrap();
+    assert_eq!(
+        lease.status_at(10, storage).unwrap(),
+        SoraServiceLeaseStatusV1::Exhausted
+    );
+    assert_eq!(
+        lease.status_at(15, storage).unwrap(),
+        SoraServiceLeaseStatusV1::Expired
+    );
 }
 
 #[test]

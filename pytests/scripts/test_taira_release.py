@@ -28,7 +28,7 @@ SPEC.loader.exec_module(release)
 import taira_release_check as development_gate
 
 
-def elf(machine=183):
+def elf(machine=62):
     header = bytearray(64)
     header[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HH", header, 16, 3, machine)
@@ -37,7 +37,10 @@ def elf(machine=183):
 
 class TairaPrepareTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
+        # Cargo custody walks every ancestor. Linux /tmp is world-writable.
+        parent = SCRIPT.parents[1] / "target/unit-tests/script-tests"
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory = tempfile.TemporaryDirectory(dir=parent)
         self.root = Path(self.directory.name).resolve()
         self.target = self.root / "target"
         self.target.mkdir(mode=0o700)
@@ -122,12 +125,12 @@ class TairaPrepareTests(unittest.TestCase):
         for row in result["artifacts"]:
             image = Path(row["path"]).read_bytes()
             self.assertTrue(release.linux_gnu_elf_matches_target(image, self.args.target))
-            self.assertFalse(release.linux_gnu_elf_matches_target(image, release.TARGET))
+            self.assertFalse(release.linux_gnu_elf_matches_target(image, "aarch64-unknown-linux-gnu"))
         repeated, _, compiled = self.prepare()
         self.assertEqual(repeated, result)
         compiled.assert_not_called()
         original_request = (self.out / "request.json").read_bytes()
-        self.args.target = release.TARGET
+        self.args.target = "aarch64-unknown-linux-gnu"
         with self.assertRaisesRegex(release.PrepareError, "checkpoint belongs to different inputs"):
             self.prepare(build=lambda *_: self.fail("changed target rebuilt into original custody"))
         self.assertEqual((self.out / "request.json").read_bytes(), original_request)
@@ -191,7 +194,7 @@ class TairaPrepareTests(unittest.TestCase):
         self.assertEqual(events, ["build"])
         gate.assert_not_called()
         self.assertEqual(compile.call_count, 1)
-        self.assertEqual(len(result["artifacts"]), 4)
+        self.assertEqual(len(result["artifacts"]), len(release.BINARIES))
         self.assertFalse(result["release_qualified"])
         self.assertFalse(result["deployed"])
         for row in result["artifacts"]:
@@ -207,7 +210,7 @@ class TairaPrepareTests(unittest.TestCase):
         result, gate, build = self.prepare(check=development_gate.CheckError("fixture gate failed"))
         gate.assert_not_called()
         build.assert_called_once()
-        self.assertEqual(len(result["artifacts"]), 4)
+        self.assertEqual(len(result["artifacts"]), len(release.BINARIES))
         self.assertIs(release.read_record(self.out / "checks.json")["passed"], False)
 
     def test_captured_source_drift_stops_before_linux_build(self):
@@ -228,9 +231,9 @@ class TairaPrepareTests(unittest.TestCase):
 
     def test_wrong_architecture_cannot_publish_result(self):
         def build(_root, _command, _env, log):
-            self.binaries(machine=62)
+            self.binaries(machine=183)
             log.write_bytes(b"fixture wrong architecture\n")
-        with self.assertRaisesRegex(release.PrepareError, "ELF differs from requested target aarch64-unknown-linux-gnu"):
+        with self.assertRaisesRegex(release.PrepareError, "ELF differs from requested target x86_64-unknown-linux-gnu"):
             self.prepare(build=build)
         self.assertFalse((self.out / "result.json").exists())
 
@@ -696,7 +699,7 @@ class TairaPrepareTests(unittest.TestCase):
         self.assertFalse(result["release_qualified"])
         self.assertFalse(result["deployed"])
         self.assertEqual(result["native_check_scope"], "build-only")
-        self.assertEqual(len(result["artifacts"]), 4)
+        self.assertEqual(len(result["artifacts"]), len(release.BINARIES))
         self.assertNotIn("native CLI checks", result["timings_seconds"])
         for row in result["artifacts"]:
             self.assertEqual(stat.S_IMODE(Path(row["path"]).stat().st_mode), 0o500)
@@ -746,7 +749,7 @@ class TairaPrepareTests(unittest.TestCase):
                    "--cargo-zigbuild", str(self.zigbuild),
                    "--cargo-zigbuild-sha256", self.args.cargo_zigbuild_sha256]
         self.assertEqual(release.parser().parse_args(["prepare", *options]).native_check_scope, "build-only")
-        self.assertEqual(release.parser().parse_args(["prepare", *options]).target, release.TARGET)
+        self.assertEqual(release.parser().parse_args(["prepare", *options]).target, "x86_64-unknown-linux-gnu")
         self.assertEqual(release.parser().parse_args(["prepare", *options, "--target", "x86_64-unknown-linux-gnu"]).target,
                          "x86_64-unknown-linux-gnu")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -758,11 +761,21 @@ class TairaPrepareTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             release.parser().parse_args(["prepare", "--build-only", *options])
 
-    def test_build_command_uses_four_fixed_binaries_six_jobs_and_warm_lane(self):
+    def test_build_command_includes_taira_helpers_and_uses_the_warm_lane(self):
         command = release.build_command(Path("/frozen"), self.target, "/fixed/cargo", self.args.target)
         self.assertEqual(command[:4], ["/fixed/cargo", "zigbuild", "--config", "/frozen/.cargo/config.toml"])
         self.assertEqual(command[4:6], ["--manifest-path", "/frozen/Cargo.toml"])
-        self.assertEqual(command.count("--bin"), 4)
+        self.assertEqual([command[i + 1] for i, flag in enumerate(command) if flag == "--bin"], [
+            "iroha3d_taira", "iroha", "sorafs-node", "kagami", "attachment_sanitizer",
+            "iroha-taira-connect", "taira_bootle_lantern_broker", "sorafs_governance_dag",
+            "sorafs_external_software_signer",
+        ])
+        self.assertEqual(command[command.index("--features") + 1].split(","), [
+            "irohad/external-software-signer-bin", "iroha_torii/taira-connect-bin",
+            "iroha_torii/zk-proof-tags",
+            "irohad/telegram-alerts", "irohad/profiling-endpoint",
+        ])
+        self.assertEqual(command.count("-p"), len(set(package for _, package in release.BINARIES)))
         self.assertEqual(command[command.index("--profile") + 1], "release")
         self.assertNotIn("clean", command)
 
@@ -2261,6 +2274,45 @@ class TairaPrepareTests(unittest.TestCase):
         with self.assertRaisesRegex(release.PrepareError, "empty"):
             release.development_target(repo, None, {"TAIRA_TESTNET_CARGO_TARGET_DIR": ""})
 
+    def test_check_creates_only_the_default_private_target_and_reuses_it(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        default = release.routine_target(repo)
+        self.assertFalse(default.exists())
+        self.assertEqual(release.development_target(repo, None, {}), default)
+        self.assertEqual(stat.S_IMODE(default.stat().st_mode), 0o700)
+        existing = default / "compiled"
+        existing.write_bytes(b"cached")
+        self.assertEqual(release.development_target(repo, None, {}), default)
+        self.assertEqual(existing.read_bytes(), b"cached")
+        with self.assertRaises(FileNotFoundError):
+            release.development_target(repo, None, {"TAIRA_TESTNET_CARGO_TARGET_DIR": str(self.root / "absent")})
+
+    def test_check_refuses_redirected_default_parent_before_creating_target(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        release.routine_target(repo).parent.symlink_to(self.target, target_is_directory=True)
+        with self.assertRaises((release.ReleaseArtifactError, release.PrepareError, OSError)):
+            release.development_target(repo, None, {})
+        self.assertFalse((self.target / "routine").exists())
+
+    def test_prepare_creates_default_target_only_after_source_admission(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        argv = ["taira_release.py", "prepare", "--repo-root", str(repo), "--expected-commit", "a" * 40,
+                "--expected-signer", "A" * 40, "--output-dir", str(self.out), "--zig", str(self.zig),
+                "--zig-sha256", "b" * 64, "--cargo-zigbuild", str(self.zigbuild), "--cargo-zigbuild-sha256", "c" * 64]
+        with patch.object(release.sys, "argv", argv), patch.object(release, "preflight_preparation_tmpdir"), \
+             patch.object(release, "verify_signed_source", side_effect=[release.PrepareError("unsigned"), "a" * 40]), \
+             patch.object(release, "prepare", return_value={"commit": "a" * 40}) as prepare, \
+             contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(release.main(), 1)
+            prepare.assert_not_called()
+            self.assertFalse((repo / "target").exists())
+            self.assertEqual(release.main(), 0)
+            self.assertEqual(prepare.call_args.args[0].target_dir, repo / "target")
+            self.assertEqual(stat.S_IMODE((repo / "target").stat().st_mode), 0o700)
+
     def test_missing_and_symlinked_development_target_never_create_lane(self):
         repo, _ = self.development_paths()
         missing = self.root / "missing"
@@ -2455,6 +2507,37 @@ class TairaPrepareTests(unittest.TestCase):
         self.assertEqual((Path(development["CARGO_HOME"]) / "registry").resolve(), cache / "registry")
         self.assertFalse((Path(development["CARGO_HOME"]) / "config.toml").exists())
         self.assertNotIn("RUSTFLAGS", development)
+
+    def test_external_target_bootstraps_private_cargo_home_in_clean_checkout(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.93.1"\n')
+        env = release.child_environment({"HOME": str(self.root), "PATH": "/fixture"}, self.target)
+        target = repo / "target"
+        home = target / "taira-release-cargo-home"
+        with patch.object(release.subprocess, "check_output", return_value=str(self.zig) + "\n"), \
+             patch.object(release.shutil, "which", return_value=None):
+            selected, _ = release.isolated_cargo_environment(repo, repo, env)
+            self.assertEqual(selected["CARGO_HOME"], str(home))
+            self.assertEqual(selected["CARGO_TARGET_DIR"], str(self.target))
+            for directory in (target, home):
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            target.chmod(0o755)
+            reused, _ = release.isolated_cargo_environment(repo, repo, env)
+            self.assertEqual(selected, reused)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+
+    def test_isolated_cargo_home_refuses_redirected_target_before_writing(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.93.1"\n')
+        (repo / "target").symlink_to(self.target, target_is_directory=True)
+        env = release.child_environment({"HOME": str(self.root), "PATH": "/fixture"}, self.target)
+        with patch.object(release.subprocess, "check_output", return_value=str(self.zig) + "\n"), \
+             patch.object(release.shutil, "which", return_value=None), \
+             self.assertRaises((release.ReleaseArtifactError, release.PrepareError, OSError)):
+            release.isolated_cargo_environment(repo, repo, env)
+        self.assertFalse((self.target / "taira-release-cargo-home").exists())
 
     def test_development_lane_is_bound_to_the_canonical_repository(self):
         repo, routine = self.development_paths()
@@ -2747,7 +2830,7 @@ class TairaPrepareTests(unittest.TestCase):
         self.assertEqual(result["source_root"], str(self.source))
         self.assertEqual(result["source_snapshot_sha256"], hashlib.sha256(release.canonical_json_bytes([])).hexdigest())
         self.assertEqual(result["jobs"], 6)
-        self.assertEqual(len(result["artifacts"]), 4)
+        self.assertEqual(len(result["artifacts"]), len(release.BINARIES))
         self.assertTrue(result["source_unchanged"])
         self.assertEqual(compile.call_count, 1)
         gate.assert_not_called()

@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -195,11 +196,12 @@ def test_source_path_list_rejects_replacement_after_read(
     module.write_source_path_list(path_list, ["a.txt"])
     module.write_source_path_list(replacement, ["b.txt"])
     real_lstat = Path.lstat
+    observed_paths = {path_list, module._source_io_path(path_list)}
     observations = 0
 
     def replace_before_path_recheck(path: Path):
         nonlocal observations
-        if path == path_list:
+        if path in observed_paths:
             observations += 1
             if observations == 2:
                 if os.name == "nt":
@@ -255,6 +257,34 @@ def test_manifest_tracks_file_permissions(tmp_path: Path) -> None:
         executable = module._manifest_for_paths(tmp_path, ["gate.sh"])
         assert regular != executable
         assert os.access(script, os.X_OK)
+
+
+def test_windows_directory_size_is_not_a_source_identity_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module()
+    parent = tmp_path / "formal"
+    parent.mkdir()
+    observed = parent.lstat()
+    fields = {name: getattr(observed, name) for name in module._STABLE_FILE_FIELDS}
+    # A populated NTFS directory reported both 0 and 49152 during one
+    # clean-index scan, with the same original identity and timestamps.
+    first = SimpleNamespace(**(fields | {"st_size": 0}))
+    second = SimpleNamespace(**(fields | {"st_size": 49152}))
+    monkeypatch.setattr(module, "_windows_host_semantics", lambda: True)
+    assert not module._stable_metadata_changed(first, second)
+    assert not module._stable_metadata_changed(second, first)
+    module._require_same_portable_source_parents([(parent, second)])
+    for field in fields.keys() - {"st_size"}:
+        changed = SimpleNamespace(**(vars(second) | {field: fields[field] + 1}))
+        with pytest.raises(module.SourceSealError, match="parent changed"):
+            module._require_same_portable_source_parents([(parent, changed)])
+    for kind in (stat.S_IFREG, stat.S_IFLNK):
+        before = SimpleNamespace(**(vars(first) | {"st_mode": kind}))
+        after = SimpleNamespace(**(vars(second) | {"st_mode": kind}))
+        assert module._stable_metadata_changed(before, after)
+    monkeypatch.setattr(module, "_windows_host_semantics", lambda: False)
+    assert module._stable_metadata_changed(first, second)
 
 
 def test_windows_reader_normalizes_only_cross_api_ctime_and_execute_bits(
@@ -494,6 +524,57 @@ def test_native_artifact_manifest_normalizes_windows_checkout_materialization(
         module.native_artifact_workspace_source_manifest(tmp_path)
 
 
+def test_windows_git_symlink_target_requires_exact_swift_link() -> None:
+    module = load_module()
+    member = b"IrohaSwift/NoritoBridge.xcframework"
+    canonical = b"../dist/NoritoBridge.xcframework"
+    native = rb"..\dist\NoritoBridge.xcframework"
+    assert module._windows_git_symlink_target(member, native) == canonical
+    assert module._windows_git_symlink_target(b"other", native) == native
+    for target in (
+        canonical,
+        rb"..\dist/NoritoBridge.xcframework",
+        rb"..\dist\.\NoritoBridge.xcframework",
+        rb"..\dist\\NoritoBridge.xcframework",
+        rb"..\DIST\NoritoBridge.xcframework",
+        rb"..\other\NoritoBridge.xcframework",
+    ):
+        with pytest.raises(module.DirtyReleaseSourceError, match="tracked changes"):
+            module._windows_git_symlink_target(member, target)
+
+
+@pytest.mark.parametrize("materialized", [False, True])
+def test_portable_manifest_authenticates_windows_swift_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, materialized: bool
+) -> None:
+    module = load_module()
+    init_release_repo(tmp_path)
+    monkeypatch.setattr(module, "_windows_host_semantics", lambda: True)
+    member = b"IrohaSwift/NoritoBridge.xcframework"
+    canonical = b"../dist/NoritoBridge.xcframework"
+    native = rb"..\dist\NoritoBridge.xcframework"
+    oid = hashlib.sha1(f"blob {len(canonical)}\0".encode() + canonical).hexdigest()
+    entries = [(member, "120000", oid)]
+    link = tmp_path / os.fsdecode(member)
+    link.parent.mkdir()
+    if materialized:
+        link.write_bytes(native)
+        with pytest.raises(module.DirtyReleaseSourceError, match="tracked changes"):
+            module._portable_clean_index_manifest_snapshot(tmp_path, entries)
+        link.write_bytes(canonical)
+    else:
+        link.symlink_to(os.fsdecode(native))
+    expected = _fixture_manifest([(member, b"L", 0o777, canonical)])
+    assert module._portable_clean_index_manifest_snapshot(tmp_path, entries) == expected
+    with pytest.raises(module.DirtyReleaseSourceError, match="tracked changes"):
+        module._portable_clean_index_manifest_snapshot(tmp_path, [(member, "120000", "0" * 40)])
+    if not materialized:
+        observations = iter((native, canonical))
+        monkeypatch.setattr(module, "_retained_source_readlink", lambda path: next(observations))
+        with pytest.raises(module.SourceSealError, match="changed while inspected"):
+            module._portable_clean_index_manifest_snapshot(tmp_path, entries)
+
+
 def test_native_artifact_manifest_cli_uses_host_portable_entrypoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -545,6 +626,138 @@ def test_retained_observation_hashes_original_regular_link_absent_and_directory(
         records.append((os.fsencode(name), kind, mode, payload))
     assert module._retained_path_manifest(tmp_path, paths) == _fixture_manifest(records)
     assert module._manifest_for_paths(tmp_path, paths) == _fixture_manifest(records)
+
+
+def test_fresh_nested_inputs_are_readable_on_the_first_retained_observation(tmp_path: Path) -> None:
+    module = load_module()
+    root = tmp_path / "source"
+    nested = root / "first" / "second"
+    nested.mkdir(parents=True)
+    (nested / "input").write_bytes(b"original")
+    # Do not list or open these directories before the first source observation.
+    paths = ["first/second/input", "first/missing/file"]
+    digest = module._retained_path_manifest(root, paths)
+    mode = stat.S_IMODE((nested / "input").lstat().st_mode)
+    assert digest == _fixture_manifest([
+        (b"first/missing/file", b"D", 0, b""),
+        (b"first/second/input", b"F", mode, b"original"),
+    ])
+
+
+def test_retained_observation_checks_member_bound_before_opening_directories(tmp_path, monkeypatch):
+    module = load_module()
+    monkeypatch.setattr(module, "_MAX_PATH_COUNT", 1)
+    monkeypatch.setattr(module, "_source_custody_module", lambda: pytest.fail("opened custody"))
+    with pytest.raises(module.SourcePathListError, match="count"):
+        module._retained_path_manifest(tmp_path, iter(["first/input", "first/input", "second"]))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows source names and extended paths")
+def test_local_source_io_rejects_win32_aliases_and_preserves_namespaces(tmp_path):
+    module = load_module()
+    assert module._source_io_path(tmp_path) == Path("\\\\?\\" + str(tmp_path))
+    for other in (Path(r"\\server\share\source"), Path(r"\\?\C:\source"), Path("relative")):
+        assert module._source_io_path(other) == other
+    for unsafe in (rb"a\..\outside", b"C:/other", b"source:stream", b"name.", b"name ",
+                   b".Git/config", b"nul", b"COM1.rs", b"aux/input"):
+        with pytest.raises(module.SourcePathListError, match="unsafe path"):
+            module._validate_source_path_bytes(unsafe)
+
+
+def test_windows_source_discovery_refuses_successful_partial_listings(tmp_path, monkeypatch):
+    module = load_module()
+    init_release_repo(tmp_path)
+    monkeypatch.setattr(module, "_windows_host_semantics", lambda: True)
+    run = subprocess.run
+
+    def partial(command, **kwargs):
+        result = run(command, **kwargs)
+        if "--others" in command and "--cached" in command:
+            assert kwargs["stderr"] == subprocess.PIPE
+            result.stderr = b"warning: could not open directory"
+        return result
+
+    monkeypatch.setattr(module.subprocess, "run", partial)
+    with pytest.raises(module.SourceSealError, match="could not open directory"):
+        module._git_source_paths(tmp_path)
+
+
+def test_deep_git_operation_marker_and_path_list(tmp_path, monkeypatch):
+    module = load_module()
+    nested = Path(*(["admin" * 12] * 5))
+    physical_root = Path("\\\\?\\" + str(tmp_path)) if os.name == "nt" else tmp_path
+    physical = physical_root / nested
+    physical.mkdir(parents=True)
+    try:
+        # A linked worktree's administrative directory may be much deeper
+        # than the checkout. Keep the real OS lookup of each marker.
+        monkeypatch.setattr(module, "_git_path", lambda root, name: root / nested / name)
+        (physical / "MERGE_HEAD").write_bytes(b"pending")
+        with pytest.raises(module.ActiveGitOperationError, match="merge"):
+            module._reject_active_git_operations(tmp_path)
+        (physical / "MERGE_HEAD").unlink()
+        module._reject_active_git_operations(tmp_path)
+        path_list = tmp_path / nested / "paths.bin"
+        module.write_source_path_list(path_list, ["nested/input"])
+        assert module.read_source_path_list(path_list) == ["nested/input"]
+        with pytest.raises(FileExistsError):
+            module.write_source_path_list(path_list, ["changed"])
+    finally:
+        (physical / "MERGE_HEAD").unlink(missing_ok=True)
+        (physical / "paths.bin").unlink(missing_ok=True)
+        for parent in (physical, *physical.parents):
+            if parent == physical_root:
+                break
+            parent.rmdir()
+
+
+def test_deep_git_member_is_authenticated_and_retained_by_its_original_name(tmp_path):
+    module = load_module()
+    root = tmp_path / "source"
+    root.mkdir()
+    init_release_repo(root)
+    subprocess.run(["git", "config", "core.longpaths", "true"], cwd=root, check=True)
+    relative = "/".join(["nested" * 10] * 5 + ["input.rs"])
+    # Construct independently of the reader, even on hosts with MAX_PATH enabled.
+    physical_root = Path("\\\\?\\" + str(root)) if os.name == "nt" else root
+    path = physical_root / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"original\n")
+    try:
+        subprocess.run(["git", "add", "-f", "Cargo.lock", relative], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-qm", "deep fixture"], cwd=root, check=True)
+        # A transient checkout override need not survive in local config.
+        subprocess.run(["git", "config", "core.longpaths", "false"], cwd=root, check=True)
+        assert len(str(root / relative)) > 260
+        expected = _fixture_manifest([
+            (name.encode(), b"F", 0o644, (physical_root / name).read_bytes())
+            for name in (".gitignore", "tracked.txt", "Cargo.lock", relative)
+        ])
+        assert module.release_source_identity(root)["workspace_source_manifest_sha256"] == expected
+        assert module._portable_clean_index_manifest(root) == expected
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        assert module._retained_path_manifest(root, [relative]) == _fixture_manifest([
+            (relative.encode(), b"F", mode, b"original\n")
+        ])
+        with module.retained_workspace_source(root, expected) as owner:
+            with owner.reader(root / relative) as stream:
+                assert stream.read() == b"original\n"
+        extra = path.with_name("untracked.rs")
+        extra.write_bytes(b"untracked\n")
+        try:
+            with pytest.raises(module.DirtyReleaseSourceError, match="untracked.rs"):
+                module._portable_clean_index_manifest(root)
+        finally:
+            extra.unlink()
+        path.write_bytes(b"modified\n")
+        with pytest.raises(module.DirtyReleaseSourceError, match="tracked changes"):
+            module._portable_clean_index_manifest(root)
+    finally:
+        path.unlink()
+        for parent in path.parents:
+            if parent == physical_root:
+                break
+            parent.rmdir()
 
 
 def test_portable_release_and_native_artifact_bind_same_tracked_lock(
@@ -1508,9 +1721,12 @@ def test_release_identity_binds_clean_head_tree_manifest_and_lock(
     git_state = _git_mutable_state(index, objects)
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "hostile-git-dir"))
     monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "hostile-index"))
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.fsmonitor")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    # Append the hostile override. On Windows restoring an inherited empty
+    # value via os.putenv removes it from subsequent Git child environments.
+    slot = int(os.environ.get("GIT_CONFIG_COUNT") or "0")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(slot + 1))
+    monkeypatch.setenv(f"GIT_CONFIG_KEY_{slot}", "core.fsmonitor")
+    monkeypatch.setenv(f"GIT_CONFIG_VALUE_{slot}", "true")
     monkeypatch.setenv("GIT_EXTERNAL_DIFF", str(tmp_path / "hostile-diff"))
     trace_paths = [
         tmp_path / "hostile-trace",
@@ -1553,12 +1769,14 @@ def test_release_identity_streams_lock_once_per_snapshot(
     module = load_module()
     init_release_repo(tmp_path)
     real_open = module.os.open
+    lock = tmp_path / "Cargo.lock"
+    lock_paths = {lock, module._source_io_path(lock)}
     lock_opens = 0
 
     def count_lock_open(path, flags, *args, **kwargs):
         nonlocal lock_opens
         if ((path == b"Cargo.lock" and kwargs.get("dir_fd") is not None)
-                or path == tmp_path / "Cargo.lock"):
+                or path in lock_paths):
             lock_opens += 1
         return real_open(path, flags, *args, **kwargs)
 

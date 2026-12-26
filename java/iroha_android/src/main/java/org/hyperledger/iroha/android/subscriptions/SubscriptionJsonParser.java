@@ -1,11 +1,10 @@
 package org.hyperledger.iroha.android.subscriptions;
 
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import org.hyperledger.iroha.android.client.JsonNumbers;
 import org.hyperledger.iroha.android.client.JsonParser;
+import org.hyperledger.iroha.sdk.subscriptions.SubscriptionRecord;
 
 /** JSON parser for subscription Torii endpoints. */
 public final class SubscriptionJsonParser {
@@ -18,22 +17,6 @@ public final class SubscriptionJsonParser {
     final String planId = asString(object.get("plan_id"), "plan_id");
     final String txHashHex = transactionHash(object.get("tx_hash_hex"), "tx_hash_hex");
     return new SubscriptionPlanCreateResponse(ok, planId, txHashHex);
-  }
-
-  public static SubscriptionPlanListResponse parsePlanList(final byte[] payload) {
-    final Map<String, Object> object = expectObject(parse(payload), "root");
-    final List<Object> items = asArrayOrEmpty(object.get("items"), "items");
-    final long total = asLongOrDefault(object.get("total"), "total", items.size());
-    final List<SubscriptionPlanListResponse.SubscriptionPlanListItem> parsed =
-        new ArrayList<>(items.size());
-    for (int i = 0; i < items.size(); i++) {
-      final String path = "items[" + i + "]";
-      final Map<String, Object> entry = expectObject(items.get(i), path);
-      final String planId = asString(entry.get("plan_id"), path + ".plan_id");
-      final Map<String, Object> plan = expectObject(entry.get("plan"), path + ".plan");
-      parsed.add(new SubscriptionPlanListResponse.SubscriptionPlanListItem(planId, plan));
-    }
-    return new SubscriptionPlanListResponse(parsed, total);
   }
 
   public static SubscriptionCreateResponse parseSubscriptionCreateResponse(final byte[] payload) {
@@ -51,20 +34,7 @@ public final class SubscriptionJsonParser {
         ok, subscriptionId, billingTriggerId, usageTriggerId, firstChargeMs, txHashHex);
   }
 
-  public static SubscriptionListResponse parseSubscriptionList(final byte[] payload) {
-    final Map<String, Object> object = expectObject(parse(payload), "root");
-    final List<Object> items = asArrayOrEmpty(object.get("items"), "items");
-    final long total = asLongOrDefault(object.get("total"), "total", items.size());
-    final List<SubscriptionListResponse.SubscriptionRecord> parsed =
-        new ArrayList<>(items.size());
-    for (int i = 0; i < items.size(); i++) {
-      parsed.add(parseSubscriptionRecord(items.get(i), "items[" + i + "]"));
-    }
-    return new SubscriptionListResponse(parsed, total);
-  }
-
-  public static SubscriptionListResponse.SubscriptionRecord parseSubscriptionRecord(
-      final byte[] payload) {
+  public static SubscriptionRecord parseSubscriptionRecord(final byte[] payload) {
     return parseSubscriptionRecord(parse(payload), "root");
   }
 
@@ -90,21 +60,6 @@ public final class SubscriptionJsonParser {
       throw new IllegalStateException(path + " is not a JSON object");
     }
     return (Map<String, Object>) value;
-  }
-
-  @SuppressWarnings("unchecked")
-  private static List<Object> asArray(final Object value, final String path) {
-    if (!(value instanceof List)) {
-      throw new IllegalStateException(path + " is not a JSON array");
-    }
-    return (List<Object>) value;
-  }
-
-  private static List<Object> asArrayOrEmpty(final Object value, final String path) {
-    if (value == null) {
-      return List.of();
-    }
-    return asArray(value, path);
   }
 
   private static String asString(final Object value, final String path) {
@@ -152,14 +107,7 @@ public final class SubscriptionJsonParser {
     return parsed;
   }
 
-  private static long asLongOrDefault(final Object value, final String path, final long defaultValue) {
-    if (value == null) {
-      return defaultValue;
-    }
-    return asNonNegativeLong(value, path);
-  }
-
-  private static SubscriptionListResponse.SubscriptionRecord parseSubscriptionRecord(
+  private static SubscriptionRecord parseSubscriptionRecord(
       final Object value, final String path) {
     final Map<String, Object> entry = expectObject(value, path);
     final String subscriptionId = asString(entry.get("subscription_id"), path + ".subscription_id");
@@ -168,7 +116,7 @@ public final class SubscriptionJsonParser {
     final Map<String, Object> invoice =
         asOptionalObject(entry.get("invoice"), path + ".invoice");
     final Map<String, Object> plan = asOptionalObject(entry.get("plan"), path + ".plan");
-    return new SubscriptionListResponse.SubscriptionRecord(subscriptionId, subscription, invoice, plan);
+    return new SubscriptionRecord(subscriptionId, subscription, invoice, plan);
   }
 
   private static Map<String, Object> asOptionalObject(final Object value, final String path) {

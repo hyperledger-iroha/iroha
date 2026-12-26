@@ -318,7 +318,7 @@ theorem FundCashflow.principal_coverage (a d i src w w')
   by_cases zero : f.due = 0
   · exact Or.inl zero
   · simp only [FundCashflow.LegResult,if_neg zero] at legs
-    obtain ⟨p,routed,before,after,keys,eq,principal⟩ := movement_principal legs.2
+    obtain ⟨p,routed,before,after,keys,eq,principal⟩ := movement_principal legs
     have dst := routed_distinct keys
     have result := funding_principal_vault_cover principal dst 0 (Nat.zero_le _)
     exact Or.inr ⟨p,routed,before,after,keys,principal,eq ▸ result.1,

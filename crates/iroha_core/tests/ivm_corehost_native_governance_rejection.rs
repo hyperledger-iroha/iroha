@@ -22,7 +22,7 @@ use iroha_executor_data_model::permission::governance::{
 use iroha_primitives::json::Json;
 use iroha_primitives::nonzero;
 use iroha_test_samples::ALICE_ID;
-use ivm::{IVM, PointerType, ProgramMetadata, encoding, instruction, syscalls as ivm_sys};
+use ivm::{IVM, PointerType, ProgramMetadata, encoding, syscalls as ivm_sys};
 use ivm_abi::error::VmTrap;
 use mv::storage::StorageReadOnly as _;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -235,10 +235,22 @@ fn generic_native_verification_cannot_authorize_vendor_ballot() {
         _ => false,
     });
     // Generic verification creates no queued instruction or governance authority.
+    assert_eq!(
+        CoreHost::with_host(&mut vm, |host| host.queued_effect_count()),
+        0,
+        "generic verification must queue no effect"
+    );
+    // This component transaction has no signed-root budget, so applying host effects is
+    // refused before any effect, whatever the queue holds.
+    let error = CoreHost::with_host(&mut vm, |host| host.apply_queued(&mut stx, &authority))
+        .expect_err("host effects require an exact signed-root budget");
     assert!(
-        CoreHost::with_host(&mut vm, |host| host.apply_queued(&mut stx, &authority))
-            .expect("empty generic effect queue")
-            .is_empty()
+        matches!(
+            error,
+            iroha_data_model::ValidationFail::InternalError(ref reason)
+                if reason == "instruction effects have no exact signed-root budget"
+        ),
+        "{error:?}"
     );
     assert!(stx.world.elections().get(&"e1".to_owned()).is_none());
 }

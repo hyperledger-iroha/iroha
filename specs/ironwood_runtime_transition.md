@@ -89,7 +89,8 @@ the predecessor root from the original undo under the original selection.
 deactivation, storage replacement and binding transitions. Existing governance
 provenance, notice and **all-validator** support-attestation checks apply. No
 selection changes merely because this binary is installed. The approved change
-activates at its committed height; a missing validator attestation lapses it.
+can activate from its effective height through the last height of its frozen
+support window. Missing support at the deadline causes a lapse.
 Constructing a change set is not approval. Existing obligations and composition
 closure checks remain mandatory.
 
@@ -191,16 +192,23 @@ The Ironwood qualification preceding the certified C10 addition recorded
 its opaque instruction roots do not bind the privacy payload registry. It differs from
 `8c6e5380…` because covered wire roots changed since, among them the execution commitment's
 World roots becoming `KeyedStateRoot` (`sumeragi.md` §16.6): LtHash roots keep their bytes, but
-a reader built before that change refuses a keyed root whose marker bit is clear. IVM ABI V1 (the interface profile, the frozen
-baseline engine) is `7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7`.
-The candidate with certified C10 outputs has wire identity
-`6dd75f608b5935ee4de7fb9c72b1c192c6c906b0963b52cbc83a9865184727b1`. It extends the approved
+a reader built before that change refuses a keyed root whose marker bit is clear. The first-release IVM ABI V1 hash is
+`53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5`.
+The recorded rollout pin for certified C10 outputs is
+`89515a0cd3212939c24bbd048a38ceb464e45623d5e6aca0d3318b0fded6479b`. It extends the approved
 C10 identity `f06b6d0e…` with the DA proof scheme's corrected label (tag 0 `SorafsPorBlake3`,
 formerly `MerkleSha256`) and the exact BLAKE3 commitment `chunk_root`; the stored pin-intent
 types keep the frozen baseline layout. The new closure includes
-the tag-7 C10 result with its original rejection, receipts, emissions and source. The installed
-Taira selection, baseline ABI and Ironwood fixture bytes retain their recorded identities.
-Before C10 activation the rollout also covers BPNG and CBSI consumers of certified block
+the tag-7 C10 result with its original rejection, receipts, emissions and source. The current build computes
+`21b0c1b5921fdf7fa5aaca01690538e7ada01885ef2f539623407688ee5e747d`
+with the single IVM ABI, the certified result's projected validator rosters
+and the `PqV1` beacon binding. Core's release, snapshot and trigger tests pin
+this compiled identity. The result peer projects as `PeerId` in the schema,
+so decoders must also verify the tagged ML-DSA representation against the
+result codec. Deployment still requires coordinated decoder qualification.
+Recompile and re-sign contracts
+for the selected host profile before activation.
+Before C10 activation the rollout also covers all application consumers of certified block
 output and transaction proofs. The opt-in event subprotocol `iroha.events.c10.norito.v1`
 uses a single `EventSubscriptionC10V1` and sends `EventMessageC10V1` for matching certified
 Network executions on the authenticated events WebSocket.

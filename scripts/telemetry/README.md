@@ -108,8 +108,8 @@ Utility scripts for Android telemetry readiness and SoraFS chaos drill tracking.
   automate the “no event within 30 minutes” alert requirement.
 - `run_soradns_transparency_tail.sh`: wraps the SoraDNS transparency tailer,
   exporting JSONL/TSV artefacts and Prometheus metrics for resolver events, and
-  optionally pushing the metrics to a Pushgateway. Designed for the managed
-  telemetry cron job backing DG-5a.
+  optionally pushing the metrics to a Pushgateway. Its input log needs an outside
+  collector (`specs/reports/soradns_transparency.md`, "Data Sources").
 - `schedule_soradns_ir_drill.sh`: computes the next quarterly SoraDNS
   transparency IR drill slot and appends a scheduled entry to `ops/drill-log.md`
   so incident response rehearsals stay on cadence. Default slots are derived

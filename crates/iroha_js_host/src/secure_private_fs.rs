@@ -316,7 +316,9 @@ fn inspect_directory_chain(path: &Path) -> Result<DirectoryChain, SecureFsError>
     let mut directories = Vec::new();
     for component in path.components() {
         cursor.push(component.as_os_str());
-        if !cursor.has_root() {
+        // A verbatim Windows drive prefix already reports has_root(), but
+        // the volume root is only a directory after the RootDir component.
+        if matches!(component, Component::Prefix(_)) {
             continue;
         }
         let metadata = fs::symlink_metadata(&cursor)
@@ -1469,7 +1471,7 @@ mod platform {
                 }
             }
             let mut descriptor = Box::<SECURITY_DESCRIPTOR>::default();
-            let descriptor_pointer = descriptor.as_mut() as *mut SECURITY_DESCRIPTOR;
+            let descriptor_pointer = ptr::from_mut(descriptor.as_mut());
             // SAFETY: The descriptor, ACL, and SIDs remain owned by the returned structure.
             if unsafe {
                 InitializeSecurityDescriptor(
@@ -1501,7 +1503,7 @@ mod platform {
             SECURITY_ATTRIBUTES {
                 nLength: u32::try_from(mem::size_of::<SECURITY_ATTRIBUTES>())
                     .expect("SECURITY_ATTRIBUTES size fits u32"),
-                lpSecurityDescriptor: self.descriptor.as_mut() as *mut SECURITY_DESCRIPTOR as _,
+                lpSecurityDescriptor: ptr::from_mut(self.descriptor.as_mut()).cast(),
                 bInheritHandle: 0,
             }
         }
@@ -1608,7 +1610,7 @@ mod platform {
         if unsafe {
             GetAclInformation(
                 dacl,
-                (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+                (&raw mut information).cast(),
                 u32::try_from(mem::size_of::<ACL_SIZE_INFORMATION>())
                     .expect("ACL_SIZE_INFORMATION size fits u32"),
                 AclSizeInformation,
@@ -1659,7 +1661,7 @@ mod platform {
                     path.display()
                 )));
             }
-            let ace_sid = (&ace.SidStart as *const u32).cast_mut().cast();
+            let ace_sid = (&raw const ace.SidStart).cast_mut().cast();
             let Some(position) = expected_sids.iter().position(|expected| {
                 // SAFETY: Both values are valid SID pointers owned by live descriptors.
                 (unsafe { EqualSid(ace_sid, *expected) }) != 0
@@ -1745,7 +1747,7 @@ mod platform {
         if unsafe {
             GetAclInformation(
                 dacl,
-                (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+                (&raw mut information).cast(),
                 u32::try_from(mem::size_of::<ACL_SIZE_INFORMATION>())
                     .expect("ACL_SIZE_INFORMATION size fits u32"),
                 AclSizeInformation,
@@ -1787,7 +1789,7 @@ mod platform {
             }
             // SAFETY: Type validation above establishes ACCESS_ALLOWED_ACE layout.
             let ace = unsafe { &*ace_pointer.cast::<ACCESS_ALLOWED_ACE>() };
-            let ace_sid = (&ace.SidStart as *const u32).cast_mut().cast();
+            let ace_sid = (&raw const ace.SidStart).cast_mut().cast();
             let expected_principal = trusted_sids.iter().any(|expected| {
                 // SAFETY: Both values are valid SID pointers owned by live descriptors.
                 (unsafe { EqualSid(ace_sid, *expected) }) != 0
@@ -2458,6 +2460,29 @@ mod tests {
         let mut supported_file_id = [0_u8; 16];
         supported_file_id[15] = 1;
         assert!(identity_available((0, supported_file_id)));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_directory_chain_pins_the_volume_root_once_for_both_drive_spellings() {
+        let parent = tempfile::tempdir().expect("temporary parent");
+        let canonical = canonical_parent(&parent);
+        let ordinary = Path::new(
+            canonical
+                .to_str()
+                .expect("Unicode parent path")
+                .strip_prefix(r"\\?\")
+                .expect("canonical Windows drive prefix"),
+        );
+        let mut identities = Vec::new();
+        for path in [ordinary, &canonical] {
+            let chain = inspect_directory_chain(path).expect("pin local ancestors");
+            assert_eq!(chain.0.len(), path.components().count() - 1);
+            assert_eq!(chain.0[0].path, path.ancestors().last().unwrap());
+            assert_eq!(chain.0.last().unwrap().path, path);
+            chain.verify().expect("verify every pinned directory");
+            identities.push(chain.0.iter().map(|pin| pin.identity).collect::<Vec<_>>());
+        }
+        assert_eq!(identities[0], identities[1]);
     }
     #[cfg(windows)]
     #[test]

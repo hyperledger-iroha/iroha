@@ -8,54 +8,69 @@ use iroha_data_model::runtime::definition::{
 
 use super::*;
 
+/// Test-only selection IDs derived from the account-commitment release catalog.
+/// The certified Taira read-scope predecessor and successor are different authorities.
+pub(crate) const CANDIDATE_KEYED: &str =
+    "1dc0a1e04d9b646901874a4ccbd8135ffccba9e83f0c1fa6e2678d3fe6701a23";
+/// Keyed selection after activating only the scoped-read permission.
+pub(crate) const CANDIDATE_SCOPED: &str =
+    "1d92f9411b1c524583cf6295bffa2e130cea53658d713f9a9e747f4914e34ee5";
+
 const PINNED: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../specs/runtime_baseline_catalog.json"
 );
 
-/// The installed baseline host profile is built from frozen constants, which are the frozen
-/// baseline engine's own descriptors and the phase-1 descriptor fixture.
+/// The catalog pin covers the ordinary C10 host from the initial selection.
 #[test]
-fn baseline_host_profile_is_the_frozen_engine_descriptor() {
-    const HOST_PROFILE_DESCRIPTOR: &[u8] = include_bytes!(
-        "../../../../ivm/tests/fixtures/baseline_v1/descriptors/host_profile_abi_v1.descriptor.bin"
-    );
-    assert_eq!(
-        BASELINE_HOST_PROFILE_ABI_HASH,
-        ivm::syscalls::compute_baseline_abi_hash(),
-        "the frozen ABI hash is the baseline engine's descriptor"
-    );
-    assert_eq!(
-        BASELINE_HOST_PROFILE_ABI_HASH,
-        ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
-        "the interface policy runs the baseline engine"
-    );
-    assert_eq!(
-        BASELINE_HOST_PROFILE_METERING,
-        <[u8; 32]>::from(ivm::gas::baseline::schedule_hash()),
-        "the frozen metering hash is the baseline engine's schedule"
-    );
+fn initial_host_profile_matches_the_abi_and_schedule() {
+    let catalog = release_catalog().expect("catalog");
     let descriptor = DefinitionDescriptorV1::HostProfile(HostProfileDescriptorV1 {
         abi_version: 1,
-        abi_hash: BASELINE_HOST_PROFILE_ABI_HASH,
-        metering: BASELINE_HOST_PROFILE_METERING,
+        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        metering: ivm::gas::schedule_hash().into(),
     });
-    assert_eq!(
-        descriptor.canonical_bytes().expect("encode host profile"),
-        HOST_PROFILE_DESCRIPTOR,
-        "the descriptor bytes are the anchor's"
-    );
-    let catalog = release_catalog().expect("catalog");
     let id = descriptor.id().expect("host profile id");
     assert_eq!(
-        hex::encode(id.0),
-        "d50c38a8d0d0a229f54a43f9f7568fd45561774cb58f40668eb703ae79611b99"
+        id,
+        crate::smartcontracts::ivm::profile::ResolvedIvmProfile::interface_default()
+            .definition_id()
     );
     assert!(catalog.baseline.active.contains(&id));
     assert!(catalog.baseline_definitions.contains(&id));
+    assert_eq!(catalog.definitions[&id], descriptor);
+}
+
+#[test]
+fn baseline_parameter_identity_survives_fresh_consensus_key_defaults() {
+    use iroha_crypto::Algorithm;
+    use iroha_data_model::parameter::system::Parameters;
+
+    let catalog = release_catalog().expect("catalog");
+    let (id, parameter) = catalog
+        .baseline_definitions
+        .iter()
+        .find_map(|id| match &catalog.definitions[id] {
+            DefinitionDescriptorV1::Parameter(parameter)
+                if parameter.name == "iroha.parameters.v1" =>
+            {
+                Some((id, parameter))
+            }
+            _ => None,
+        })
+        .expect("the baseline owns the chain parameters");
     assert_eq!(
-        hex::encode(catalog.baseline_id.0),
-        "56c2328657d63a48e18c7d1bac5ae8f2406e6e71249a630ece7b504d0f9cd491"
+        id.to_string(),
+        "5799e910327dea79fc74719e5a193d4aa5ca223ccbe534fb149c0a730d789fbf"
+    );
+    let initial: Parameters = norito::decode_canonical(&parameter.initial).unwrap();
+    assert_eq!(
+        initial.sumeragi.key_allowed_algorithms,
+        [Algorithm::BlsNormal]
+    );
+    assert_eq!(
+        Parameters::default().sumeragi.key_allowed_algorithms,
+        [Algorithm::BlsNormal, Algorithm::MlDsa]
     );
 }
 
@@ -538,7 +553,7 @@ mod addition_tests {
     #[test]
     fn the_release_catalog_is_its_baseline_plus_its_additions() {
         let catalog = release_catalog().expect("release catalog");
-        let rebuilt = build(crate::runtime::catalog::additions::ADDITIONS);
+        let rebuilt = ReleaseCatalog::build().expect("release with native migrations");
         assert_eq!(rebuilt.baseline, catalog.baseline);
         assert_eq!(rebuilt.definitions, catalog.definitions);
         assert_eq!(rebuilt.additions, catalog.additions);
@@ -577,11 +592,6 @@ mod addition_tests {
             expected.extend(composition.replacements.values().copied());
             expected.extend(composition.addition.definitions());
         }
-        for composition in catalog.native_amx_capture_compositions.values() {
-            expected.insert(composition.services);
-            expected.extend(composition.replacements.values().copied());
-            expected.extend(composition.addition.definitions());
-        }
         for composition in catalog.native_game_capture_compositions.values() {
             expected.insert(composition.services);
             expected.extend(composition.replacements.values().copied());
@@ -593,6 +603,7 @@ mod addition_tests {
         for composition in catalog
             .retirement_compositions
             .values()
+            .chain(catalog.native_amx_capture_compositions.values())
             .chain(catalog.c10_compositions.values())
             .chain(catalog.parliament_anonymous_compositions.values())
             .chain(catalog.child_admin_compositions.values())
@@ -603,7 +614,25 @@ mod addition_tests {
             expected.extend([composition.host, composition.registry]);
             expected.extend(composition.addition.definitions());
         }
-        // Every native bundle that answers `iroha.custom` has one multisig registration successor.
+        // Include each successor compiled against the native bundles in this release.
+        for composition in catalog.sorafs_reliability_compositions.values() {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.sccp_risk_compositions.values() {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.kaigi_session_compositions.values() {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.single_rebinds.values() {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.citizen_referendum_compositions.values() {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.padding_compositions.values() {
+            expected.extend(composition.definitions());
+        }
         for composition in catalog.multisig_registration_compositions.values() {
             expected.extend(composition.definitions());
         }
@@ -615,6 +644,7 @@ mod addition_tests {
         }
         // The typed committed parameters are published, never part of a founded selection.
         expected.extend(catalog.parameter_definitions());
+        expected.extend(catalog.sccp_verifiers().map(|(_, _, id)| id));
         // The keyed State profile publishes storage for the State-level owners it adopts, its
         // adoption kernel, its commitment profile and the State-row permission; a governed
         // change set selects them.
@@ -627,6 +657,11 @@ mod addition_tests {
         ] {
             expected.insert(descriptor.id().expect("keyed State identity"));
         }
+        expected.insert(
+            crate::runtime::soracloud_service_permission::descriptor()
+                .id()
+                .expect("Soracloud service permission identity"),
+        );
         // The content-publishing permission is published alone; a governed change set selects it.
         expected.insert(
             crate::runtime::content_publish_permission::descriptor()
@@ -671,6 +706,15 @@ mod addition_tests {
                 expected.insert(*id);
             }
         }
+        expected.extend(catalog.migrations.keys().copied());
+        expected.extend(
+            catalog
+                .stock
+                .owners
+                .values()
+                .flat_map(AdditionDefinitions::definitions),
+        );
+        expected.extend(catalog.stock.replacements.values().copied());
         let actual = catalog.definitions.keys().copied().collect::<BTreeSet<_>>();
         assert!(
             actual == expected,
@@ -688,6 +732,31 @@ mod addition_tests {
                 .take(8)
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn service_report_is_strict_and_bound_to_the_foundation_bundle() {
+        const REPORT: &str = "soracloud::SetSoracloudRuntimeState";
+        let catalog = release_catalog().expect("release catalog");
+        let registry = iroha_data_model::isi::registry::default();
+        assert!(registry.contains(REPORT));
+        assert!(!registry.is_tolerant(REPORT));
+        let report = catalog
+            .baseline
+            .bindings
+            .iter()
+            .find(|entry| entry.wire_id == REPORT)
+            .expect("the signed foundation binds service reports");
+        assert_eq!(
+            catalog.native_module(&report.implementation),
+            Some(BASELINE_MODULE)
+        );
+        assert!(
+            !catalog
+                .additions
+                .iter()
+                .any(|module| module.interfaces.contains_key(REPORT))
         );
     }
 
@@ -778,7 +847,7 @@ mod addition_tests {
         };
         assert_eq!(
             implementation.entrypoint,
-            EntrypointV1::Instructions(vec![interface])
+            EntrypointV1::Instructions(vec![interface].into())
         );
         for storage in catalog
             .baseline
@@ -1309,5 +1378,93 @@ fn lifecycle_successor_preserves_retained_restrictions_and_consumes_retired_bund
             .unwrap()
             .selection,
         successor
+    );
+}
+
+#[test]
+fn keyed_genesis_foundation_preserves_application_bindings_and_publishes_exact_owners() {
+    let catalog = release_catalog().unwrap();
+    let recipe = catalog.keyed_genesis_foundation().unwrap();
+    let profile = iroha_data_model::runtime::keyed_state::profile_id();
+    let permission = crate::runtime::state_row_permission::descriptor()
+        .id()
+        .unwrap();
+    let mut expected = catalog.baseline.clone();
+    expected.commitment_profile = profile;
+    expected.active.push(permission);
+    expected.active.sort_unstable();
+    expected
+        .installed_storage
+        .extend_from_slice(&catalog.keyed_storage);
+    expected.installed_storage.sort_unstable();
+    assert_eq!(recipe.selection, expected);
+    assert_eq!(recipe.selection_id, expected.id().unwrap());
+    assert_ne!(recipe.selection_id, catalog.baseline_id);
+
+    let mut published: BTreeSet<_> = catalog.baseline_definitions.iter().copied().collect();
+    assert!(published.remove(&catalog.baseline.commitment_profile));
+    published.extend([profile, permission]);
+    published.extend(catalog.keyed_storage.iter().copied());
+    assert_eq!(
+        recipe.definition_ids,
+        published.into_iter().collect::<Vec<_>>()
+    );
+    let lookup = GenesisDefinitionLookup {
+        catalog,
+        ids: &recipe.definition_ids,
+    };
+    assert!(
+        lookup
+            .definition(&catalog.baseline.commitment_profile)
+            .is_none()
+    );
+    for id in &recipe.definition_ids {
+        assert!(core::ptr::eq(
+            lookup.definition(id).unwrap(),
+            &catalog.definitions[id]
+        ));
+    }
+    recipe.selection.check_closure(&lookup).unwrap();
+    assert_eq!(catalog.unsupported(&recipe.selection), None);
+
+    let exhausted = norito::core::DecodeBudgetContext::new(norito::DecodeLimits::new(
+        usize::MAX,
+        usize::MAX,
+        usize::MAX,
+        0,
+        usize::MAX,
+    ));
+    assert!(exhausted.with(|| core::ptr::eq(catalog.keyed_genesis_foundation().unwrap(), recipe)));
+}
+
+#[test]
+fn keyed_genesis_foundation_rejects_downgrade_and_repeat_cutover() {
+    use iroha_crypto::{Hash, HashOf};
+    let catalog = release_catalog().unwrap();
+    let recipe = catalog.keyed_genesis_foundation().unwrap();
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"fresh keyed genesis",
+    )));
+    let downgrade =
+        crate::runtime::keyed_state::validate_transition(&recipe.selection, &catalog.baseline);
+    assert!(
+        downgrade
+            .unwrap_err()
+            .contains("cannot restore the predecessor commitment")
+    );
+    let redundant = crate::runtime::keyed_state::next_change_set(
+        network,
+        &recipe.selection,
+        &GenesisDefinitionLookup {
+            catalog,
+            ids: &recipe.definition_ids,
+        },
+        5,
+        [1; 32],
+    );
+    assert!(
+        redundant
+            .unwrap_err()
+            .contains("unsupported keyed State activation predecessor")
     );
 }

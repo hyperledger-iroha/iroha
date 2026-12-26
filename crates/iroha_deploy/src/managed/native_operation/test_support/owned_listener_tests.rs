@@ -172,6 +172,32 @@ fn queued_gap_request_is_refused_before_starting_a_fresh_phase() {
     socket
         .write_all(b"GET /unexpected-gap HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .unwrap();
+    // On macOS the client write can finish before the loopback connection
+    // reaches the accept queue. Establish the test precondition without
+    // accepting a connection or retrying the loan under test.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd as _;
+
+        let mut pending = libc::pollfd {
+            fd: owner.listeners[2].listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "poll borrows one initialized entry and its live test-owned descriptor"
+        )]
+        // SAFETY: pending is writable for the single supplied entry. The owner
+        // retains this listener until the nonblocking loan and rollback check.
+        let ready = unsafe { libc::poll(&mut pending, 1, 2_000) };
+        assert_eq!(ready, 1, "gap request did not reach the listener");
+        assert_eq!(
+            pending.revents,
+            libc::POLLIN,
+            "expected a queued connection"
+        );
+    }
     let error = owner.loan_all(&endpoints).err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(

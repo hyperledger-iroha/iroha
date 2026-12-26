@@ -32,6 +32,15 @@ fn state_with(
     committee: &[PublicKey],
     status: ChangeSetStatusV1,
 ) -> crate::state::State {
+    state_with_window(change, committee, status, std::num::NonZeroU64::MIN)
+}
+
+fn state_with_window(
+    change: &ChangeSetV1,
+    committee: &[PublicKey],
+    status: ChangeSetStatusV1,
+    support_window_blocks: std::num::NonZeroU64,
+) -> crate::state::State {
     let state = crate::state::State::new_for_testing(
         crate::state::World::default(),
         crate::kura::Kura::blank_kura_for_testing(),
@@ -52,6 +61,7 @@ fn state_with(
     change_sets.insert(
         change.id().expect("change-set identity"),
         ChangeSetRecordV1 {
+            support_window_blocks,
             change_set: change.clone(),
             status,
             proposed_ms: 0,
@@ -85,10 +95,6 @@ fn a_supported_change_set_is_attested_with_the_node_key_for_its_committee() {
     assert_eq!(attestation.validator, *pairs[2].public_key());
     assert_eq!(attestation.successor, change.successor);
     assert_eq!(attestation.predecessor, change.predecessor);
-    assert_eq!(
-        attestation.committee,
-        committee_digest(&committee).expect("committee digest")
-    );
     assert_eq!(attestation.release, [0x55; 32]);
     assert_eq!(attestation.tested_checkpoint, 42);
     assert_eq!(
@@ -101,6 +107,150 @@ fn a_supported_change_set_is_attested_with_the_node_key_for_its_committee() {
         .expect("recorded change set");
     check_attestation(record, id, &signed, &committee)
         .expect("Core accepts the node's attestation");
+}
+
+#[test]
+fn late_signing_covers_the_entire_frozen_window_through_the_last_representable_end() {
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let key = &pairs[0];
+    for start in [150, u64::MAX - 4] {
+        let change = test_support::deprecate_baseline_bundle(network(), start);
+        let id = change.id().unwrap();
+        let state = state_with_window(
+            &change,
+            &committee,
+            ChangeSetStatusV1::Scheduled,
+            std::num::NonZeroU64::new(4).unwrap(),
+        );
+        let world = state.world_view();
+        let record = world.runtime_change_sets().get(&id).unwrap();
+        let signed = sign_support(&world, &committee, start + 1, id, key, [0x55; 32]).unwrap();
+        let statement = &signed.attestation;
+        assert_eq!(statement.tested_checkpoint, start + 1);
+        assert_eq!(
+            (statement.valid_from, statement.valid_until),
+            (start, start + 4)
+        );
+        check_attestation(record, id, &signed, &committee).unwrap();
+
+        // Both narrower signatures cover the current height, but neither binds every retry.
+        for (from, until) in [(start + 1, start + 4), (start, start + 3)] {
+            let partial = SupportAttestationV1 {
+                valid_from: from,
+                valid_until: until,
+                ..statement.clone()
+            }
+            .sign(key.private_key())
+            .unwrap();
+            assert!(partial.attestation.counts_for(id, start + 1));
+            assert!(check_attestation(record, id, &partial, &committee).is_err());
+        }
+    }
+}
+
+#[test]
+fn signing_requires_a_carrier_before_the_last_possible_activation() {
+    let pairs = validators();
+    let committee = keys(&pairs);
+    for (start, width) in [
+        (150, 1),
+        (150, 3),
+        (150, 4),
+        (u64::MAX - 1, 1),
+        (u64::MAX - 3, 3),
+        (u64::MAX - 4, 4),
+    ] {
+        let change = test_support::deprecate_baseline_bundle(network(), start);
+        let id = change.id().unwrap();
+        let state = state_with_window(
+            &change,
+            &committee,
+            ChangeSetStatusV1::Scheduled,
+            std::num::NonZeroU64::new(width).unwrap(),
+        );
+        let world = state.world_view();
+        let record = world.runtime_change_sets().get(&id).unwrap();
+        let end = record.support_window_end().unwrap();
+        let draft = |height| sign_support(&world, &committee, height, id, &pairs[0], [1; 32]);
+        // A transaction at end − 2 can count at the last start, end − 1.
+        let signed = draft(end - 3).unwrap();
+        check_attestation(record, id, &signed, &committee).unwrap();
+        assert!(signed.attestation.counts_for(id, end - 1));
+        for height in [end - 2, end - 1, end, u64::MAX] {
+            assert!(
+                matches!(
+                    draft(height),
+                    Err(ExecutionAttemptError::Rejected(NodeAttestationError::NoLongerApplies(reason)))
+                        if reason.contains("carrier")
+                ),
+                "the next carrier leaves no activation start"
+            );
+        }
+    }
+}
+
+#[test]
+fn signing_respects_the_retained_support_order_including_ties() {
+    use crate::runtime::change_set::record_attestation;
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let change = test_support::deprecate_baseline_bundle(network(), 150);
+    let id = change.id().unwrap();
+    let state = state_with(&change, &committee, ChangeSetStatusV1::Scheduled);
+    let draft = |height| {
+        sign_support(
+            &state.world_view(),
+            &committee,
+            height,
+            id,
+            &pairs[0],
+            [1; 32],
+        )
+    };
+    let retain = |signed| {
+        let mut records = state.world.runtime_change_sets.block();
+        let mut record = records.get(&id).unwrap().clone();
+        check_attestation(&record, id, &signed, &committee).unwrap();
+        record_attestation(&mut record, signed);
+        records.insert(id, record);
+        records.commit();
+    };
+    let original = draft(42).unwrap();
+    retain(original.clone());
+    assert!(draft(42).is_ok());
+    assert!(draft(43).is_ok());
+    let mut extended = original.attestation;
+    extended.valid_until += 1;
+    retain(extended.sign(pairs[0].private_key()).unwrap());
+    assert!(
+        matches!(
+            draft(43),
+            Err(ExecutionAttemptError::Rejected(NodeAttestationError::NoLongerApplies(reason)))
+                if reason.contains("older support")
+        ),
+        "a locally drafted statement would be rejected by admission"
+    );
+}
+
+#[test]
+fn signer_refuses_an_overflowing_window_instead_of_signing_a_shorter_interval() {
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let change = test_support::deprecate_baseline_bundle(network(), u64::MAX - 2);
+    let id = change.id().unwrap();
+    let state = state_with_window(
+        &change,
+        &committee,
+        ChangeSetStatusV1::Scheduled,
+        std::num::NonZeroU64::new(3).unwrap(),
+    );
+    let world = state.world_view();
+    assert!(matches!(
+        sign_support(&world, &committee, 42, id, &pairs[0], [0x55; 32]),
+        Err(ExecutionAttemptError::Rejected(NodeAttestationError::NoLongerApplies(reason)))
+            if reason == "support window end overflows"
+    ));
 }
 
 #[test]
@@ -139,6 +289,7 @@ fn unfinished_game_export_is_not_drafted_or_signed_without_rewriting_frozen_cons
         block.runtime_change_sets.insert(
             id,
             ChangeSetRecordV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 change_set: change.clone(),
                 status: ChangeSetStatusV1::Scheduled,
                 proposed_ms: 0,
@@ -189,6 +340,104 @@ fn unfinished_game_export_is_not_drafted_or_signed_without_rewriting_frozen_cons
         .is_none(),
         "retained historical definitions do not become newly activated"
     );
+}
+
+#[test]
+fn observation_and_signing_require_capacity_for_the_projected_result_profile() {
+    use iroha_data_model::{
+        block::output_budget::{ExecutionOutputPhase as Phase, ExecutionOutputTerminalCeilings},
+        parameter::{ExecutionOutputPolicyV1, Parameter, system::BlockParameter},
+    };
+
+    let catalog = release_catalog().unwrap();
+    let published: BTreeMap<_, _> = catalog
+        .baseline_definitions
+        .iter()
+        .map(|id| (*id, catalog.definitions[id].clone()))
+        .collect();
+    let c10 = catalog
+        .activation(
+            crate::runtime::catalog::additions::IVM_C10.module,
+            &catalog.baseline,
+            &published,
+            network(),
+            150,
+            [0xc1; 32],
+        )
+        .unwrap();
+    let lifecycle = crate::runtime::lifecycle_activation::from_selection(
+        catalog.clone(),
+        &catalog.baseline,
+        &published,
+        network(),
+        150,
+        [0x19; 32],
+    )
+    .unwrap();
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let ordinary = ExecutionOutputTerminalCeilings::derive().unwrap();
+    let mut tight = ExecutionOutputPolicyV1::bootstrap();
+    tight.max_pipeline_triggers = 0;
+    tight.max_time_triggers = 1;
+    tight.max_time_invocations = 1;
+    tight.max_outputs = 2;
+    tight.max_output_bytes = ordinary
+        .for_phase(Phase::Network)
+        .max(ordinary.for_phase(Phase::Time));
+    tight.validate().unwrap();
+
+    for change in [c10, lifecycle] {
+        let id = change.id().unwrap();
+        let state = state_with(&change, &committee, ChangeSetStatusV1::Scheduled);
+        {
+            let world = state.world_view();
+            let (record, projected, support) = successor_release_support(&world, id).unwrap();
+            assert_eq!(support, ReleaseSupport::Supported);
+            assert_eq!(projected.id().unwrap(), change.successor);
+            let signed = sign_support(&world, &committee, 42, id, &pairs[0], [0x55; 32]).unwrap();
+            check_attestation(&record, id, &signed, &committee).unwrap();
+        }
+
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            Parameter::Block(BlockParameter::ExecutionOutput(tight)),
+            state.world.sccp_committee_generations.allocation_budget(),
+        )
+        .unwrap();
+        parameters.commit();
+        let world = state.world_view();
+        assert_eq!(world.runtime_selection(), &catalog.baseline);
+        assert_eq!(
+            committed_release_support(catalog, &world).unwrap(),
+            ReleaseSupport::Supported
+        );
+        let (_, projected) = successor_selection(&world, id).expect("still structurally valid");
+        assert_eq!(projected.id().unwrap(), change.successor);
+        let observed = successor_release_support(&world, id).unwrap_err();
+        let signing = sign_support(&world, &committee, 42, id, &pairs[0], [0x55; 32]).unwrap_err();
+        for error in [observed, signing] {
+            assert!(
+                matches!(
+                    error,
+                    ExecutionAttemptError::Rejected(NodeAttestationError::OutputSupport(ref reason))
+                        if reason == "execution output envelope has invalid terminal ceilings"
+                ),
+                "{error:?}"
+            );
+        }
+        drop(world);
+        // A restored selection must meet the same capacity requirement as a signed successor.
+        let mut selection = state.world.runtime_selection.block();
+        *selection.get_mut() = projected;
+        selection.commit();
+        assert!(matches!(
+            committed_release_support(catalog, &state.world_view()),
+            Err(ReleaseSupportError::OutputSupport(reason))
+                if reason == "execution output envelope has invalid terminal ceilings"
+        ));
+    }
 }
 
 #[test]
@@ -362,23 +611,16 @@ fn the_release_advertises_dormant_profiles_while_each_root_requires_its_selectio
     assert!(required.iter().all(|id| implemented.contains(id)));
     let definition =
         |id| crate::smartcontracts::ivm::profile::ResolvedIvmProfile::of_id(id).definition_id();
-    let baseline = definition(ivm::IvmProfileId::BASELINE_ABI_V1);
-    let c10 = definition(ivm::IvmProfileId::C10_ABI_V1);
+    let ordinary = definition(ivm::IvmProfileId::C10_ABI_V1);
     let lifecycle = definition(ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE);
-    assert_eq!(required, [baseline]);
-    let mut all = [baseline, c10, lifecycle];
+    assert_eq!(required, [ordinary]);
+    let mut all = [ordinary, lifecycle];
     all.sort();
     assert_eq!(implemented, all);
-    for (additional, absent) in [(c10, lifecycle), (lifecycle, c10)] {
-        let mut selected = catalog.baseline.clone();
-        selected.active.push(additional);
-        selected.active.sort();
-        let mut expected = [baseline, additional];
-        expected.sort();
-        let hosts = active_host_profiles(&selected, &catalog.definitions);
-        assert_eq!(hosts, expected);
-        assert!(!hosts.contains(&absent));
-    }
+    let mut selected = catalog.baseline.clone();
+    selected.active.push(lifecycle);
+    selected.active.sort();
+    assert_eq!(active_host_profiles(&selected, &catalog.definitions), all);
     let state = crate::state::State::new_for_testing(
         crate::state::World::default(),
         crate::kura::Kura::blank_kura_for_testing(),
@@ -414,6 +656,7 @@ fn successor_support_uses_exact_scheduled_and_target_publications() {
         records.insert(
             first_id,
             ChangeSetRecordV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 change_set: first.clone(),
                 status: ChangeSetStatusV1::Scheduled,
                 proposed_ms: 0,
@@ -461,4 +704,34 @@ fn successor_support_uses_exact_scheduled_and_target_publications() {
         release_support(catalog, &after),
         "native support remains the unchanged catalog verdict"
     );
+}
+
+#[test]
+fn support_schedule_preserves_local_causes_and_rejects_malformed_authority() {
+    use crate::sumeragi::schedule::ScheduleError;
+    let budget = iroha_allocation::AllocationBudget::new(8);
+    let occupied = budget.try_reserve_bytes(8).expect("fill pool");
+    let refusal = budget.try_reserve_bytes(1).expect_err("pool is full");
+    let ExecutionAttemptError::Deferred(owner) =
+        schedule_attempt_error(ScheduleError::Admission(refusal.clone()))
+    else {
+        panic!("local capacity refusal became a protocol error");
+    };
+    assert_eq!(owner.allocation_refusal(), Some(&refusal));
+    drop(occupied);
+    let ExecutionAttemptError::Deferred(owner) = schedule_attempt_error(ScheduleError::Allocator {
+        requested_bytes: 42,
+    }) else {
+        panic!("local allocator refusal became a protocol error");
+    };
+    assert!(matches!(
+        owner.allocator_refusal().unwrap().buffer_error(),
+        Some(iroha_allocation::ChargedBufferError::Allocator {
+            requested_bytes: 42
+        })
+    ));
+    assert!(matches!(
+        schedule_attempt_error(ScheduleError::Malformed),
+        ExecutionAttemptError::Rejected(ScheduleError::Malformed)
+    ));
 }

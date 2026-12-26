@@ -204,7 +204,7 @@ theorem s4_highTc : s4.highTc = (some tN).map Tc.head := rfl
 
 /-- `on_payload_authored(0, body 40)` for the template `request_authoring` stored at view 1. -/
 def d2 : AuthoredIn := ⟨false, some OwnProposalWitness.me, true, false, false, some 0, 0,
-  some (some tN.head), false, 5, 5, 1, 1, false, false, false, true, 40⟩
+  some (some tN.head), false, 5, 5, 1, 1, false, false, false, true, false, 0, 40⟩
 
 def b2 : BlockIn := ⟨some OwnProposalWitness.me, 40, some tN.head, fun x => x, 1, true⟩
 

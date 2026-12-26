@@ -330,6 +330,20 @@ fn translated_point_census_bounds_actual_per_column_mask_coordinates() {
         assert_eq!(per_column[&column].len(), 1);
     }
     assert_eq!(per_column.len(), 16);
+    // Simulating the recomposed MAIN quotient needs every translation of
+    // every MAIN query, even when the CA query set is disjoint.
+    let queries = usize::from(ZK_X509_FRI_QUERY_COUNT_V1);
+    let coefficients = usize::from(ZK_X509_CA_TRACE_MASK_DEGREE_V1) + 1;
+    let maximum = per_column.values().map(|maps| maps.len()).max().unwrap();
+    assert_eq!((2 + maximum) * (queries + 4), coefficients);
+    assert!((2 + maximum + 1) * (queries + 4) > coefficients);
+    assert_eq!(
+        2 * ZK_X509_CA_ACCUMULATOR_BASE_WIDTH_V1
+            + 2 * ZK_X509_CA_ACCUMULATOR_AUX_WIDTH_V1
+            + CA_COMPOSITION_DEGREE_CHUNKS_V1
+            + plan.ca_openings.len(),
+        1_758
+    );
     assert_eq!(2 * 136 + 4 * (2 + 13), 332);
     assert!(332 < ZK_X509_CA_TRACE_MASK_DEGREE_V1 as usize + 1);
     assert_eq!(2 * 136 + 4 * 3, 284);

@@ -387,7 +387,7 @@ fn block_capture(block: &VerifiedSumeragiBlock) -> Result<norito::json::Value> {
 
 #[test]
 fn funded_capture_retains_original_x_body_and_outer_result() {
-    use iroha_data_model::testing::native_finality::NativeFinalityFixture;
+    use iroha_core::sumeragi::test_chain::NativeFinalityFixture;
     let mut fixture = NativeFinalityFixture::start("funded-capture-certified-result");
     let carrier = fixture.block_with_submitted_work(fixture.next_header());
     let proof = fixture.certify(carrier);
@@ -413,9 +413,8 @@ fn funded_capture_retains_original_x_body_and_outer_result() {
 
 #[test]
 fn block_capture_preserves_original_certified_result_envelope() {
-    use iroha_data_model::sumeragi_finality::{
-        result_of_preimage, test_fixtures::NativeFinalityFixture,
-    };
+    use iroha_core::sumeragi::test_chain::NativeFinalityFixture;
+    use iroha_data_model::sumeragi_finality::result_of_preimage;
 
     let fixture = NativeFinalityFixture::new();
     let block = fixture

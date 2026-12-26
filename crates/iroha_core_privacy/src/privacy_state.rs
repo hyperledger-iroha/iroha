@@ -57,7 +57,7 @@ mod pgc_account_root;
 pub use pgc_account_root::{
     PrivacyPgcAccountStateRootErrorV1, derive_privacy_pgc_account_state_root_v1,
 };
-/// A malformed persisted privacy invariant or its original local root-encoding refusal.
+/// Persisted privacy validation distinguishes malformed state from a local resource refusal.
 ///
 /// Local resource errors retain their canonical attempt owner; they are never a
 /// malformed-state diagnostic merely because a caller cannot finish validation.
@@ -66,6 +66,12 @@ pub enum PrivacyStateValidationErrorV1 {
     /// Persisted records violate a canonical privacy invariant.
     #[error("{0}")]
     Invalid(String),
+    /// The allocator refused scratch sized from committed proof-managed pool rows.
+    #[error("proof-managed pool snapshot allocation failed")]
+    ProofManagedAllocation(#[source] iroha_allocation::AllocatorRefusal),
+    /// The local machine cannot represent the requested scratch layout.
+    #[error("proof-managed pool snapshot layout exceeds address space")]
+    ProofManagedLayout,
     /// Canonical PGC root derivation failed with its original typed cause.
     #[error("invalid privacy PGC account table: {0}")]
     PgcAccountRoot(#[source] PrivacyPgcAccountStateRootErrorV1),
@@ -79,6 +85,63 @@ impl From<String> for PrivacyStateValidationErrorV1 {
 const PRIVACY_PGC_POOL_INVARIANT_DIGEST_DOMAIN_V1: &[u8] = b"iroha:privacy:pgc-pool-invariant:v1";
 const PRIVACY_PUBLIC_RESERVE_ASSET_DIGEST_DOMAIN_V1: &[u8] =
     b"iroha:privacy:public-reserve-asset:v1";
+
+// The same public balances recur across transfers and their fee settlements. Index
+// only successful canonical encodings by the complete fixed-width asset identifier.
+// No custody record, owner, absence or validation decision survives a lookup.
+struct PublicReserveDigests {
+    rows: [Option<(AssetId, [u8; 32])>; 256],
+    used: [u16; 256],
+    clock: u16,
+}
+
+const _: () = {
+    assert!(!std::mem::needs_drop::<AssetId>());
+    assert!(size_of::<PublicReserveDigests>() <= 32 * 1024);
+};
+
+std::thread_local! {
+    static PUBLIC_RESERVE_DIGESTS: std::cell::RefCell<PublicReserveDigests> =
+        const { std::cell::RefCell::new(PublicReserveDigests {
+            rows: [const { None }; 256],
+            used: [0; 256],
+            clock: 0,
+        }) };
+}
+
+impl PublicReserveDigests {
+    /// Return the matching digest or the insertion slot on a miss.
+    fn probe(&mut self, asset: &AssetId) -> Result<[u8; 32], usize> {
+        // The first two account bytes are the class and curve. Spread the probe
+        // using commitment, definition and scope bytes. Even deliberately colliding
+        // keys cost at most eight comparisons. Clock wrap affects eviction only.
+        let scope = match asset.scope() {
+            AssetBalanceScope::Global => 0,
+            AssetBalanceScope::Dataspace(space) => space.as_u64().to_le_bytes()[0],
+        };
+        let first =
+            asset.account().id_bytes().as_bytes()[2] ^ asset.definition().aid_bytes()[0] ^ scope;
+        self.clock = self.clock.wrapping_add(1);
+        let mut oldest = usize::from(first);
+        for offset in 0..8 {
+            let index = usize::from(first.wrapping_add(offset));
+            let Some((id, digest)) = &self.rows[index] else {
+                return Err(index);
+            };
+            if id == asset {
+                self.used[index] = self.clock;
+                return Ok(*digest);
+            }
+            if self.clock.wrapping_sub(self.used[index])
+                > self.clock.wrapping_sub(self.used[oldest])
+            {
+                oldest = index;
+            }
+        }
+        Err(oldest)
+    }
+}
+
 mod protocol_policy;
 use iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1;
 pub use protocol_policy::{
@@ -3908,7 +3971,31 @@ fn validate_proof_managed_origin_sequence_v1(
         verified_batches,
     })
 }
+/// Physical layout of the single genesis output in the FCMP++ admission test.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+#[must_use]
+pub fn fcmp_snapshot_output_layout_for_test() -> std::alloc::Layout {
+    std::alloc::Layout::new::<OrderedFcmpOutputV1>()
+}
+
+/// Keep the actual reservation and layout separate from persisted-state validation.
+fn proof_managed_scratch<T>(count: usize) -> Result<Vec<T>, PrivacyStateValidationErrorV1> {
+    let layout = std::alloc::Layout::array::<T>(count)
+        .map_err(|_| PrivacyStateValidationErrorV1::ProofManagedLayout)?;
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(count).map_err(|original| {
+        PrivacyStateValidationErrorV1::ProofManagedAllocation(
+            iroha_allocation::AllocatorRefusal::from_vec_reserve(original, layout),
+        )
+    })?;
+    Ok(scratch)
+}
+
 /// Load and cross-check every authoritative component of one proof-managed pool.
+///
+/// Scratch lengths come from the exact committed range. A refusal to reserve
+/// that storage leaves validation incomplete and says nothing about the rows.
 #[doc(hidden)]
 pub fn load_privacy_proof_managed_pool_snapshot_v1(
     namespace: PrivacyRuntimeNamespaceV1,
@@ -3916,11 +4003,13 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
     commitments: &impl StorageReadOnly<PrivacyCommitmentKeyV1, PrivacyStateItemRecordV1>,
     roots: &impl StorageReadOnly<PrivacyRootKeyV1, PrivacyRootProvenanceV1>,
     root_heads: &impl StorageReadOnly<PrivacyRootHeadKeyV1, PrivacyRootHeadRecordV1>,
-) -> Result<PrivacyProofManagedPoolSnapshotV1, String> {
+) -> Result<PrivacyProofManagedPoolSnapshotV1, PrivacyStateValidationErrorV1> {
     let root_role = proof_managed_pool_root_role_v1(namespace)
         .map_err(|error| format!("invalid proof-managed pool namespace: {error}"))?;
     if retained_root_count == 0 {
-        return Err("proof-managed pool retained-root count must be non-zero".to_owned());
+        return Err("proof-managed pool retained-root count must be non-zero"
+            .to_owned()
+            .into());
     }
     let retained_root_count = usize::try_from(retained_root_count)
         .map_err(|_| "proof-managed retained-root count cannot be represented".to_owned())?;
@@ -3942,21 +4031,35 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
         .proof_managed_pool_bootstrap_ref()
         .ok_or_else(|| "proof-managed pool config key has wrong-role provenance".to_owned())?;
     if bootstrap.namespace() != namespace {
-        return Err("proof-managed pool config namespace differs from its bootstrap".to_owned());
+        return Err(
+            "proof-managed pool config namespace differs from its bootstrap"
+                .to_owned()
+                .into(),
+        );
     }
     let expected_digest = bootstrap.digest().map_err(|error| {
         format!("proof-managed pool bootstrap canonical encoding failed: {error}")
     })?;
     if bootstrap_digest != expected_digest {
-        return Err("proof-managed pool config carries a substituted bootstrap digest".to_owned());
+        return Err(
+            "proof-managed pool config carries a substituted bootstrap digest"
+                .to_owned()
+                .into(),
+        );
     }
     let expected_initial_root =
         crate::privacy_engines::proof_managed_pool_initial_root_v1(bootstrap).map_err(|error| {
             format!("proof-managed pool native root derivation failed: {error}")
         })?;
     if initial_root != expected_initial_root {
-        return Err("proof-managed pool config carries a substituted initial root".to_owned());
+        return Err(
+            "proof-managed pool config carries a substituted initial root"
+                .to_owned()
+                .into(),
+        );
     }
+    // TODO: Fund the verified-batch maps and native frontier scratch from
+    // the execution plan alongside these fallibly reserved row vectors.
     let mut ordered_commitments = Vec::new();
     let mut ordered_fcmp_outputs = Vec::new();
     let (output_count, origin_sequence) = match namespace.protocol_id() {
@@ -3968,7 +4071,9 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                 .next()
                 .is_some()
             {
-                return Err("FCMP++ pool contains a foreign note-commitment key".to_owned());
+                return Err("FCMP++ pool contains a foreign note-commitment key"
+                    .to_owned()
+                    .into());
             }
             let genesis_outputs = bootstrap
                 .initial_fcmp_outputs()
@@ -3976,9 +4081,7 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
             let entry_count = commitments
                 .range(PrivacyCommitmentKeyV1::fcmp_output_range(namespace))
                 .count();
-            ordered_fcmp_outputs
-                .try_reserve_exact(entry_count)
-                .map_err(|_| "FCMP++ output-order allocation failed".to_owned())?;
+            ordered_fcmp_outputs = proof_managed_scratch(entry_count)?;
             for (key, record) in
                 commitments.range(PrivacyCommitmentKeyV1::fcmp_output_range(namespace))
             {
@@ -3988,7 +4091,9 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                     .validate()
                     .map_err(|error| format!("invalid FCMP++ output provenance: {error}"))?;
                 let PrivacyCommitmentKeyV1::FcmpOutput { output_id, .. } = *key else {
-                    return Err("FCMP++ output range returned a wrong-role key".to_owned());
+                    return Err("FCMP++ output range returned a wrong-role key"
+                        .to_owned()
+                        .into());
                 };
                 let (output, position, origin, observed) = match record {
                     PrivacyStateItemRecordV1::FcmpBootstrapOutput {
@@ -4031,15 +4136,16 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                         *observed,
                     ),
                     _ => {
-                        return Err(
-                            "FCMP++ output has wrong-role or cross-protocol provenance".to_owned()
-                        );
+                        return Err("FCMP++ output has wrong-role or cross-protocol provenance"
+                            .to_owned()
+                            .into());
                     }
                 };
                 if observed != bootstrap_digest || output.output_id() != output_id {
                     return Err(
                         "FCMP++ output key or provenance differs from its complete tuple"
-                            .to_owned(),
+                            .to_owned()
+                            .into(),
                     );
                 }
                 ordered_fcmp_outputs.push(OrderedFcmpOutputV1 {
@@ -4050,17 +4156,19 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
             }
             ordered_fcmp_outputs.sort_unstable_by_key(|entry| entry.position);
             if ordered_fcmp_outputs.len() < genesis_outputs.len() {
-                return Err("FCMP++ pool omits a canonical genesis output".to_owned());
+                return Err("FCMP++ pool omits a canonical genesis output"
+                    .to_owned()
+                    .into());
             }
             for (entry, expected) in ordered_fcmp_outputs.iter().zip(genesis_outputs) {
                 if entry.output != *expected {
-                    return Err("FCMP++ genesis output order is not canonical".to_owned());
+                    return Err("FCMP++ genesis output order is not canonical"
+                        .to_owned()
+                        .into());
                 }
             }
-            let origins = ordered_fcmp_outputs
-                .iter()
-                .map(|entry| entry.origin)
-                .collect::<Vec<_>>();
+            let mut origins = proof_managed_scratch(ordered_fcmp_outputs.len())?;
+            origins.extend(ordered_fcmp_outputs.iter().map(|entry| entry.origin));
             let sequence = validate_proof_managed_origin_sequence_v1(
                 &origins,
                 genesis_outputs.len(),
@@ -4081,7 +4189,9 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                 .next()
                 .is_some()
             {
-                return Err("private-note pool contains a foreign FCMP++ output key".to_owned());
+                return Err("private-note pool contains a foreign FCMP++ output key"
+                    .to_owned()
+                    .into());
             }
             let genesis_commitments = bootstrap
                 .initial_note_commitments()
@@ -4091,9 +4201,7 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                     namespace,
                 ))
                 .count();
-            ordered_commitments
-                .try_reserve_exact(entry_count)
-                .map_err(|_| "proof-managed commitment-order allocation failed".to_owned())?;
+            ordered_commitments = proof_managed_scratch(entry_count)?;
             for (key, record) in commitments.range(
                 PrivacyCommitmentKeyV1::proof_managed_pool_commitment_range(namespace),
             ) {
@@ -4104,9 +4212,9 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                 })?;
                 let PrivacyCommitmentKeyV1::ProofManagedPoolCommitment { commitment, .. } = *key
                 else {
-                    return Err(
-                        "proof-managed commitment range returned a wrong-role key".to_owned()
-                    );
+                    return Err("proof-managed commitment range returned a wrong-role key"
+                        .to_owned()
+                        .into());
                 };
                 let (position, origin, observed) = match record {
                     PrivacyStateItemRecordV1::ProofManagedPoolBootstrapCommitment {
@@ -4145,11 +4253,15 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                         *bootstrap_digest,
                     ),
                     _ => {
-                        return Err("private-note commitment has wrong-role provenance".to_owned());
+                        return Err("private-note commitment has wrong-role provenance"
+                            .to_owned()
+                            .into());
                     }
                 };
                 if observed != bootstrap_digest {
-                    return Err("private-note commitment has cross-bootstrap provenance".to_owned());
+                    return Err("private-note commitment has cross-bootstrap provenance"
+                        .to_owned()
+                        .into());
                 }
                 ordered_commitments.push(OrderedProofManagedCommitmentV1 {
                     position,
@@ -4159,19 +4271,19 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
             }
             ordered_commitments.sort_unstable_by_key(|entry| entry.position);
             if ordered_commitments.len() < genesis_commitments.len() {
-                return Err("proof-managed pool omits a canonical genesis commitment".to_owned());
+                return Err("proof-managed pool omits a canonical genesis commitment"
+                    .to_owned()
+                    .into());
             }
             for (entry, expected) in ordered_commitments.iter().zip(genesis_commitments) {
                 if entry.commitment != *expected {
-                    return Err(
-                        "proof-managed genesis commitment order is not canonical".to_owned()
-                    );
+                    return Err("proof-managed genesis commitment order is not canonical"
+                        .to_owned()
+                        .into());
                 }
             }
-            let origins = ordered_commitments
-                .iter()
-                .map(|entry| entry.origin)
-                .collect::<Vec<_>>();
+            let mut origins = proof_managed_scratch(ordered_commitments.len())?;
+            origins.extend(ordered_commitments.iter().map(|entry| entry.origin));
             let (max_outputs, max_nullifiers) = match namespace.protocol_id() {
                 PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1 => (
                     IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1,
@@ -4196,7 +4308,11 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                 sequence,
             )
         }
-        _ => return Err("proof-managed pool uses an unsupported protocol".to_owned()),
+        _ => {
+            return Err("proof-managed pool uses an unsupported protocol"
+                .to_owned()
+                .into());
+        }
     };
     let head_key = PrivacyRootHeadKeyV1::new(namespace, root_role)
         .map_err(|error| format!("invalid proof-managed pool head key: {error}"))?;
@@ -4205,12 +4321,19 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
         .ok_or_else(|| "proof-managed pool has no current root head".to_owned())?;
     head.validate()
         .map_err(|error| format!("invalid proof-managed pool head: {error}"))?;
-    let mut retained_roots = Vec::new();
+    // Reserve only the rows present, even for a very large retention policy.
+    // Validate the original range in order, including the first excess row.
+    let retained_len = roots
+        .range(PrivacyRootKeyV1::history_range(namespace, root_role))
+        .take(retained_root_count)
+        .count();
+    let mut retained_roots = proof_managed_scratch(retained_len)?;
     for (key, provenance) in roots.range(PrivacyRootKeyV1::history_range(namespace, root_role)) {
         if retained_roots.len() == retained_root_count {
             return Err(format!(
                 "proof-managed pool root history exceeds retention {retained_root_count}"
-            ));
+            )
+            .into());
         }
         key.validate()
             .map_err(|error| format!("invalid proof-managed pool root key: {error}"))?;
@@ -4225,7 +4348,8 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
             return Err(format!(
                 "proof-managed pool root history contains duplicate epoch {}",
                 key.epoch()
-            ));
+            )
+            .into());
         }
         retained_roots.push((*key, provenance.clone()));
     }
@@ -4247,7 +4371,8 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                 if admitted_at_height != bootstrap_admitted_at_height {
                     return Err(
                         "proof-managed bootstrap root admission height differs from its config"
-                            .to_owned(),
+                            .to_owned()
+                            .into(),
                     );
                 }
             }
@@ -4263,7 +4388,8 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                     return Err(format!(
                         "proof-managed successor root epoch {} has no canonical output batch",
                         key.epoch()
-                    ));
+                    )
+                    .into());
                 };
                 if batch.statement_digest != statement_digest
                     || batch.nullifier_count != nullifier_count
@@ -4274,12 +4400,14 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                     return Err(format!(
                         "proof-managed successor root epoch {} differs from its canonical output-batch provenance",
                         key.epoch()
-                    ));
+                    ).into());
                 }
             }
             _ => {
                 return Err(
-                    "proof-managed pool retained history contains invalid provenance".to_owned(),
+                    "proof-managed pool retained history contains invalid provenance"
+                        .to_owned()
+                        .into(),
                 );
             }
         }
@@ -4291,15 +4419,25 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
         || head.root() != latest.0.root()
         || head.provenance() != &latest.1
     {
-        return Err("proof-managed pool head does not equal latest retained history".to_owned());
+        return Err(
+            "proof-managed pool head does not equal latest retained history"
+                .to_owned()
+                .into(),
+        );
     }
     if head.provenance().proof_managed_pool_origin()
         != Some((bootstrap_digest, namespace.protocol_id()))
     {
-        return Err("proof-managed pool head differs from its typed bootstrap".to_owned());
+        return Err("proof-managed pool head differs from its typed bootstrap"
+            .to_owned()
+            .into());
     }
     if origin_sequence.last_epoch != head.epoch() {
-        return Err("proof-managed output epochs do not terminate at the current head".to_owned());
+        return Err(
+            "proof-managed output epochs do not terminate at the current head"
+                .to_owned()
+                .into(),
+        );
     }
     accumulator_state
         .validate_against_bootstrap(bootstrap, bootstrap_digest, initial_root)
@@ -4315,15 +4453,10 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                 || state.root() != head.root()
                 || state.tree_size() != output_count
             {
-                return Err(
-                    "proof-managed private-note compact frontier differs from its current head or commitment set"
-                        .to_owned(),
-                );
+                return Err("proof-managed private-note compact frontier differs from its current head or commitment set"
+                        .to_owned().into());
             }
-            let mut ordered_values = Vec::new();
-            ordered_values
-                .try_reserve_exact(ordered_commitments.len())
-                .map_err(|_| "proof-managed private-note rebuild allocation failed".to_owned())?;
+            let mut ordered_values = proof_managed_scratch(ordered_commitments.len())?;
             ordered_values.extend(ordered_commitments.iter().map(|entry| entry.commitment));
             let rebuilt =
                 crate::privacy_engines::proof_managed_accumulator::build_proof_managed_frontier_v1(
@@ -4341,7 +4474,8 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
             {
                 return Err(
                     "proof-managed private-note commitment order differs from its compact frontier"
-                        .to_owned(),
+                        .to_owned()
+                        .into(),
                 );
             }
         }
@@ -4355,14 +4489,15 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
                 || state.tree_size() != output_count
             {
                 return Err(
-                    "FCMP++ curve frontier differs from its current head or output set".to_owned(),
+                    "FCMP++ curve frontier differs from its current head or output set"
+                        .to_owned()
+                        .into(),
                 );
             }
-            let native_outputs = ordered_fcmp_outputs
-                .iter()
-                .map(|entry| fcmp_output_to_native_v1(entry.output))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(str::to_owned)?;
+            let mut native_outputs = proof_managed_scratch(ordered_fcmp_outputs.len())?;
+            for entry in &ordered_fcmp_outputs {
+                native_outputs.push(fcmp_output_to_native_v1(entry.output).map_err(str::to_owned)?);
+            }
             let rebuilt =
                 crate::privacy_engines::fcmp_plus_plus::build_fcmp_frontier_v1(&native_outputs)
                     .map_err(|_| {
@@ -4377,12 +4512,15 @@ pub fn load_privacy_proof_managed_pool_snapshot_v1(
             if &rebuilt != state {
                 return Err(
                     "FCMP++ complete output order differs from its compact curve frontier"
-                        .to_owned(),
+                        .to_owned()
+                        .into(),
                 );
             }
         }
         _ => {
-            return Err("proof-managed pool uses an unsupported protocol".to_owned());
+            return Err("proof-managed pool uses an unsupported protocol"
+                .to_owned()
+                .into());
         }
     }
     Ok(PrivacyProofManagedPoolSnapshotV1 {
@@ -6811,8 +6949,29 @@ impl PrivacyCommitmentKeyV1 {
     ///
     /// Rejects failed canonical asset-identifier encoding.
     fn public_reserve_asset_digest(reserve_asset_id: &AssetId) -> Result<[u8; 32], String> {
+        let slot = if norito::core::unmetered_encode_root() {
+            match PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| cache.probe(reserve_asset_id)) {
+                Ok(digest) => return Ok(digest),
+                Err(index) => Some(index),
+            }
+        } else {
+            None
+        };
         let mut hasher = blake3::Hasher::new();
         hasher.update(PRIVACY_PUBLIC_RESERVE_ASSET_DIGEST_DOMAIN_V1);
+        let mut frame = [0; 256];
+        if let Some(index) = slot
+            && let Ok(Some(len)) =
+                norito::core::try_canonical_frame_into_scratch(reserve_asset_id, &mut frame)
+        {
+            hasher.update(&frame[..len]);
+            let digest = *hasher.finalize().as_bytes();
+            PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| {
+                cache.rows[index] = Some((reserve_asset_id.clone(), digest));
+                cache.used[index] = cache.clock;
+            });
+            return Ok(digest);
+        }
         norito::core::write_canonical_to_writer(reserve_asset_id, &mut hasher)
             .map_err(|error| format!("cannot encode exact public-reserve asset ID: {error}"))?;
         Ok(*hasher.finalize().as_bytes())
@@ -10388,7 +10547,7 @@ mod tests {
                 $mutation
                 $fixture.commitments.insert($key, record);
                 let error = $fixture.load().expect_err($rejection);
-                assert!(error.contains($needle));
+                assert!(matches!(&error, PrivacyStateValidationErrorV1::Invalid(message) if message.contains($needle)));
             )+
         };
     }
@@ -10426,7 +10585,7 @@ mod tests {
                 let mut $fixture = $factory;
                 $mutation
                 let error = $fixture.load().expect_err($rejection);
-                assert!(error.contains($needle) $(, $message)?);
+                assert!(matches!(&error, PrivacyStateValidationErrorV1::Invalid(message) if message.contains($needle)) $(, $message)?);
             )+
         };
     }
@@ -10457,6 +10616,64 @@ mod tests {
     include!("privacy_state/test_fixtures.rs");
     include!("privacy_state/retained_window_growth_tests.rs");
     include!("privacy_state/public_reserve_digest_tests.rs");
+
+    #[test]
+    fn public_reserve_digest_collisions_preserve_exact_keys_across_wrap_and_eviction() {
+        use iroha_data_model::account::commitment::AccountIdBytes;
+        use iroha_model_base::topology::DataSpaceId;
+
+        let account = account(92);
+        let mut uuid = [0; 16];
+        uuid[0] = account.id_bytes().as_bytes()[2] ^ 255;
+        uuid[6] = 0x40;
+        uuid[8] = 0x80;
+        let definition = AssetDefinitionId::from_uuid_bytes(uuid).unwrap();
+        // Every probe starts at slot 255. The differences are outside the index
+        // bytes, including the distinction between Global and data space zero.
+        let mut ids = vec![AssetId::new(definition.clone(), account.clone())];
+        let mut other = account.id_bytes().to_array();
+        other[49] ^= 1;
+        ids.push(AssetId::new(
+            definition.clone(),
+            AccountId::from_id_bytes(AccountIdBytes::parse(&other).unwrap()),
+        ));
+        uuid[15] ^= 1;
+        ids.push(AssetId::new(
+            AssetDefinitionId::from_uuid_bytes(uuid).unwrap(),
+            account.clone(),
+        ));
+        ids.extend((0..7).map(|i| {
+            AssetId::with_scope(
+                definition.clone(),
+                account.clone(),
+                AssetBalanceScope::Dataspace(DataSpaceId::new(i * 256)),
+            )
+        }));
+        PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| {
+            cache.rows.fill(None);
+            cache.clock = u16::MAX - 4;
+        });
+        let check = |asset: &AssetId| {
+            let mut expected = blake3::Hasher::new();
+            expected.update(PRIVACY_PUBLIC_RESERVE_ASSET_DIGEST_DOMAIN_V1);
+            norito::core::write_canonical_to_writer(asset, &mut expected).unwrap();
+            let digest = PrivacyCommitmentKeyV1::public_reserve_asset_digest(asset).unwrap();
+            assert_eq!(digest, *expected.finalize().as_bytes());
+            assert_eq!(
+                PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| cache.probe(asset)),
+                Ok(digest)
+            );
+        };
+        ids.iter().take(8).for_each(check);
+        check(&ids[0]);
+        check(&ids[8]);
+        PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| {
+            assert!(cache.probe(&ids[0]).is_ok());
+            assert!(cache.probe(&ids[1]).is_err());
+        });
+        ids.iter().rev().for_each(check);
+    }
+
     mod funded_allowance_tests {
         use super::*;
         include!("privacy_state/funded_allowance_tests.rs");
@@ -13249,6 +13466,17 @@ mod tests {
         );
     }
     #[test]
+    fn proof_managed_scratch_checks_local_layout_before_reserving() {
+        assert!(matches!(
+            proof_managed_scratch::<u64>(usize::MAX),
+            Err(PrivacyStateValidationErrorV1::ProofManagedLayout),
+        ));
+        let scratch = proof_managed_scratch::<u64>(2).unwrap();
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= 2);
+    }
+
+    #[test]
     fn proof_managed_snapshot_rejects_frontier_commitment_divergence_after_restart() {
         let mut fixture = proof_managed_persisted_fixture();
         let origin = fixture.load().expect("coherent proof-managed origin");
@@ -13343,7 +13571,7 @@ mod tests {
         fixture.remove_commitment(missing_key);
         let error = fixture.load().expect_err("omitted output must reject");
         assert!(
-            error.contains("declares 2 outputs but restored 1"),
+            matches!(&error, PrivacyStateValidationErrorV1::Invalid(message) if message.contains("declares 2 outputs but restored 1")),
             "omitted output must fail at the exact declared batch arity: {error}"
         );
         fixture_load_rejection_cases! {
@@ -13511,7 +13739,7 @@ mod tests {
                 .load()
                 .expect_err("coherently truncated declared output arity must reject");
             assert!(
-                error.contains("declares 1 outputs but restored 2"),
+                matches!(&error, PrivacyStateValidationErrorV1::Invalid(message) if message.contains("declares 1 outputs but restored 2")),
                 "unexpected {:?} output-arity rejection: {error}",
                 fixture.namespace.protocol_id()
             );
@@ -13560,7 +13788,7 @@ mod tests {
                 .load()
                 .expect_err("root/output batch provenance substitution must reject");
             assert!(
-                error.contains("canonical output-batch provenance"),
+                matches!(&error, PrivacyStateValidationErrorV1::Invalid(message) if message.contains("canonical output-batch provenance")),
                 "unexpected {:?} root-provenance rejection: {error}",
                 fixture.namespace.protocol_id()
             );

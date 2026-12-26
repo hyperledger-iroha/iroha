@@ -9,12 +9,16 @@ private struct Ed25519PublicKeyAdmissionFixture: Decodable {
         let valid: Bool
         let keyHex: String
         let singleCanonicalHex: String
+        let singleI105: String
+        let malformedI105: String?
 
         private enum CodingKeys: String, CodingKey {
             case name
             case valid
             case keyHex = "key_hex"
             case singleCanonicalHex = "single_canonical_hex"
+            case singleI105 = "single_i105"
+            case malformedI105 = "malformed_i105"
         }
     }
 
@@ -22,6 +26,33 @@ private struct Ed25519PublicKeyAdmissionFixture: Decodable {
 }
 
 final class SigningKeyTests: XCTestCase {
+    #if canImport(Darwin)
+    /// The bytes are read at the release call, while the allocation is still live.
+    func testNativePrivateKeyBufferIsErasedBeforeRelease() {
+        let count = 64
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: count)
+        buffer.initialize(repeating: 0xA5, count: count)
+        var releases: [Data] = []
+        NoritoNativeBridge.eraseAndRelease(buffer, count: count) { released in
+            guard let released else { return XCTFail("the buffer itself must be released") }
+            XCTAssertEqual(released, buffer)
+            releases.append(Data(bytes: released, count: count))
+            released.deallocate()
+        }
+        XCTAssertEqual(releases, [Data(repeating: 0, count: count)])
+    }
+
+    func testNativeSecretArrayIsErasedInPlaceAndItsCopyIsKept() {
+        var secret = [UInt8](repeating: 0xA5, count: 32)
+        let storage = secret.withUnsafeBytes { $0.baseAddress }
+        let copy = Data(secret)
+        NoritoNativeBridge.erase(&secret)
+        XCTAssertEqual(secret, [UInt8](repeating: 0, count: 32))
+        XCTAssertEqual(secret.withUnsafeBytes { $0.baseAddress }, storage)
+        XCTAssertEqual(copy, Data(repeating: 0xA5, count: 32))
+    }
+    #endif
+
     func testAigisSig2Sm3SigningAndPublicKeyInteroperability() throws {
         let fixtureURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -54,12 +85,12 @@ final class SigningKeyTests: XCTestCase {
         XCTAssertEqual(try governancePublicKeyOrderV1(publicLiteral, codingPath: []).algorithm, 12)
 
         let account = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: algorithm.wireName)
-        XCTAssertEqual(Data(try account.canonicalBytes().prefix(5)), Data([0x02, 0x02, 0x11, 0x05, 0x20]))
+        XCTAssertEqual(Data(try account.canonicalBytes().prefix(2)), Data([0x04, 0x11]))
+        XCTAssertEqual(try account.canonicalBytes(), try AccountIdBytes.singleKey(algorithm: algorithm.wireName, publicKey: publicKey).bytes)
         let literal = try account.toI105(networkPrefix: 753)
         XCTAssertEqual(try AccountAddress.fromI105(literal, expectedPrefix: 753).canonicalBytes(),
                        try account.canonicalBytes())
-        let compactController = try account.compactNoritoAccountControllerPayload()
-        XCTAssertTrue(AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(compactController))
+        XCTAssertTrue(AccountIdCodec.isCanonical(AccountIdCodec.encode(account)))
         XCTAssertTrue(NoritoNativeBridge.shared.supportsTransactions(using: algorithm))
     }
 
@@ -318,30 +349,32 @@ final class SigningKeyTests: XCTestCase {
             from: Data(contentsOf: fixtureURL)
         )
 
+        // Every key byte string has a commitment. Parsing it does not admit the key.
         for vector in fixture.vectors {
             let publicKey = try XCTUnwrap(Data(hexString: vector.keyHex), vector.name)
-            let canonical = try XCTUnwrap(
-                Data(hexString: vector.singleCanonicalHex),
-                vector.name
-            )
             XCTAssertEqual(
                 Ed25519PublicKeyAdmission.isValidPublicKey(publicKey),
                 vector.valid,
                 vector.name
             )
+            let canonical = try XCTUnwrap(Data(hexString: vector.singleCanonicalHex), vector.name)
+            let account = try AccountAddress.fromCanonicalBytes(canonical)
+            XCTAssertEqual(account.idBytes, try AccountIdBytes.singleKey(algorithm: "ed25519", publicKey: publicKey), vector.name)
+            XCTAssertEqual(try AccountAddress.fromI105(vector.singleI105), account, vector.name)
+            XCTAssertEqual(try account.toI105(chainDiscriminant: 753), vector.singleI105, vector.name)
+            if let malformed = vector.malformedI105 {
+                XCTAssertThrowsError(try AccountAddress.fromI105(malformed), vector.name) { error in
+                    XCTAssertEqual(error as? AccountAddressError, .checksumMismatch, vector.name)
+                }
+            }
             if vector.valid {
                 let constructed = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
+                XCTAssertEqual(constructed, account, vector.name)
                 XCTAssertEqual(try constructed.canonicalBytes(), canonical, vector.name)
-                XCTAssertNoThrow(try AccountAddress.fromCanonicalBytes(canonical), vector.name)
             } else {
+                // An ID holds only a commitment, so construction is the one place a key is refused.
                 XCTAssertThrowsError(
                     try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519"),
-                    vector.name
-                ) { error in
-                    XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey, vector.name)
-                }
-                XCTAssertThrowsError(
-                    try AccountAddress.fromCanonicalBytes(canonical),
                     vector.name
                 ) { error in
                     XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey, vector.name)
@@ -381,26 +414,6 @@ final class SigningKeyTests: XCTestCase {
             .addMember(algorithm: .ed25519, weight: 1, publicKey: mixedTorsion)
 
         XCTAssertThrowsError(try builder.build()) { error in
-            XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey)
-        }
-    }
-
-    func testCanonicalMultisigRejectsMixedTorsionEd25519Member() throws {
-        var canonical = try XCTUnwrap(Data(hexString:
-            "0A010100030003010001002068F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96" +
-            "01000100207EA0E3BD52E207C9D3B0EBA65C0704E66FCA2D8E165A175218B174FC4160E413" +
-            "0100020020884B8857F4EAA1613C61504DB34D4BEAF346517A0E31DE3CDDD4D9B4201D9D0B"
-        ))
-        let validFirstMember = try XCTUnwrap(
-            Data(hexString: "68F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96")
-        )
-        let mixedTorsion = try XCTUnwrap(
-            Data(hexString: "6AEBC0B955CE4A2F1344029986B775E6EA5C40F93F1112B86EC51678EB9DC0FB")
-        )
-        let memberRange = try XCTUnwrap(canonical.range(of: validFirstMember))
-        canonical.replaceSubrange(memberRange, with: mixedTorsion)
-
-        XCTAssertThrowsError(try AccountAddress.fromCanonicalBytes(canonical)) { error in
             XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey)
         }
     }
@@ -620,7 +633,7 @@ final class SigningKeyTests: XCTestCase {
     }
 
     func testMultihashPrivateKeyMatchesKnownAuthority() throws {
-        let authorityId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let authorityId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         guard let privateKeyBytes = Data(hexString: "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53") else {
             return XCTFail("invalid multihash private key hex")
         }
@@ -629,11 +642,9 @@ final class SigningKeyTests: XCTestCase {
 
         let publicKey = try signingKey.publicKey()
         let address = try AccountAddress.parseEncoded(authorityId, expectedPrefix: 753)
-        guard let controller = address.singleControllerInfo() else {
-            return XCTFail("expected single-key controller in authority_id")
-        }
-        XCTAssertEqual(controller.algorithm, .ed25519)
-        XCTAssertEqual(controller.publicKey, publicKey)
+        // The authority holds no key: the derived key must commit to it.
+        XCTAssertEqual(address.singleKeyAlgorithm, .ed25519)
+        XCTAssertTrue(AccountIdCodec.binds(.single(algorithm: .ed25519, publicKey: publicKey), account: address))
     }
 
 }

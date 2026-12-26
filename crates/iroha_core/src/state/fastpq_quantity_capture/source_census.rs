@@ -8,7 +8,7 @@
 use super::*;
 use crate::state::fastpq_quantity_archive::FrozenQuantityArchive;
 use iroha_allocation::{AllocationBudget, ChargedShared, ReservedChargedShared};
-use iroha_data_model::fastpq::FastpqSourceStatementContextV1;
+use iroha_data_model::fastpq::{FastpqExecutionEffectCommitmentV1, FastpqSourceStatementContextV1};
 use std::sync::Arc;
 
 /// A failed or interrupted original attempt cannot be replaced with another census.
@@ -34,27 +34,30 @@ impl QuantitySourceCensusState {
 /// Fixed-size facts for one position in the original producer's complete order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct QuantitySourceEntrySeal {
-    pub(super) context: FastpqExecutionEffectContextV1,
-    pub(super) effect_count: u32,
+    // Retain the exact context, count and chain that produced the checked digest.
+    // The chain occupies the same space as the final digest.
+    pub(super) commitment: FastpqExecutionEffectCommitmentV1,
     pub(super) frame_bytes: u64,
-    pub(super) effects_digest: Hash,
 }
 
 impl QuantitySourceEntrySeal {
-    fn verify_journal(
+    pub(super) fn verify_journal(
         &self,
         archive: &QuantityCandidateArchive,
-    ) -> Result<(), QuantityCaptureIssue> {
-        let original = archive.commitments.original(self.context)?;
-        if original.count() != self.effect_count
-            || original
-                .digest()
-                .map_err(|_| QuantityCaptureIssue::InvalidFacts)?
-                != self.effects_digest
-        {
+    ) -> Result<bool, QuantityCaptureIssue> {
+        // Always consult the live journal, including its coverage and invalidation
+        // flags. Equality includes every input of the canonical source digest.
+        let (original, present) = archive.commitments.original(*self.commitment.context())?;
+        if original != self.commitment {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
-        Ok(())
+        // A nested caller can still hit a depth refusal even without a work meter.
+        if !norito::core::unmetered_encode_root() {
+            original
+                .digest()
+                .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
+        }
+        Ok(present)
     }
 }
 
@@ -90,7 +93,7 @@ fn entry_seal(
     archive: &QuantityCandidateArchive,
     source: FastpqSourceStatementContextV1,
     entry: FastpqSourceExecutionEntryV1,
-) -> Result<(QuantitySourceEntrySeal, QuantityCandidateUsage), QuantityCaptureIssue> {
+) -> Result<(QuantitySourceEntrySeal, QuantityCandidateUsage, bool), QuantityCaptureIssue> {
     let context = FastpqExecutionEffectContextV1 { source, entry };
     let empty = FastpqExecutionEffectsV1 {
         context,
@@ -126,18 +129,101 @@ fn entry_seal(
     } else {
         QuantityCandidateUsage::default()
     };
-    // This is the exact complete-effect prover domain, not an untyped frame hash.
-    // Context, effect ordinals and every original quantity/authority fact are bound.
-    let effects_digest = iroha_data_model::fastpq::execution_effects_digest_v1(wire)
+    // Independently replay every effect and finalize the tape before
+    // consulting the live journal. This preserves context encoding failures.
+    let tape = FastpqExecutionEffectCommitmentV1::try_from(wire)
         .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
+    let effects_digest = tape
+        .digest()
+        .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
+    let (commitment, present) = archive.commitments.original(context)?;
+    if commitment.count() != effect_count {
+        return Err(QuantityCaptureIssue::InvalidFacts);
+    }
+    // Identical context, count and ordered chain give the very same digest.
+    // Preserve the second encoding under metering or nesting and the original
+    // digest comparison whenever the two independently built inputs differ.
+    if (!norito::core::unmetered_encode_root() || tape != commitment)
+        && commitment
+            .digest()
+            .map_err(|_| QuantityCaptureIssue::InvalidFacts)?
+            != effects_digest
+    {
+        return Err(QuantityCaptureIssue::InvalidFacts);
+    }
     let seal = QuantitySourceEntrySeal {
-        context,
-        effect_count,
+        commitment,
         frame_bytes,
-        effects_digest,
     };
-    seal.verify_journal(archive)?;
-    Ok((seal, usage))
+    Ok((seal, usage, present))
+}
+
+/// Replay the original immutable tapes directly into their prepaid, ordered slots.
+/// Only nonnegative checked sums cross worker boundaries. A refused parallel pass
+/// is discarded and the serial pass reports the first failure in source order.
+pub(super) fn seal_entries(
+    archive: &QuantityCandidateArchive,
+    source: FastpqSourceStatementContextV1,
+    inputs: &[FastpqSourceExecutionEntryV1],
+    entries: &mut ChargedBuffer<QuantitySourceEntrySeal>,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<(QuantityCandidateUsage, usize), QuantityCaptureIssue> {
+    use rayon::prelude::*;
+
+    // A small block cannot amortize dispatch. A nested or metered caller must
+    // visit every value on the original thread, in its original codec scope.
+    if inputs.len() >= 256
+        && norito::core::unmetered_encode_root()
+        && let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1)
+    {
+        let (first, usage, found) = entry_seal(archive, source, inputs[0])?;
+        // Initialize the fixed backing without a second result vector. Every
+        // position except the first is overwritten before a successful return.
+        for _ in inputs {
+            entries.push_reserved(first);
+        }
+        let tail = &mut entries.as_mut_slice()[1..];
+        let totals = pool.install(|| {
+            tail.par_chunks_mut(64)
+                .zip_eq(inputs[1..].par_chunks(64))
+                .map(|(slots, chunk)| {
+                    if !norito::core::unmetered_encode_root() {
+                        return None;
+                    }
+                    let mut subtotal = QuantityCandidateUsage::default();
+                    let mut present = 0usize;
+                    for (slot, &input) in slots.iter_mut().zip(chunk) {
+                        let (seal, contribution, found) =
+                            entry_seal(archive, source, input).ok()?;
+                        *slot = seal;
+                        subtotal = subtotal.checked_add(contribution)?;
+                        present += usize::from(found);
+                    }
+                    Some((subtotal, present))
+                })
+                .try_reduce(
+                    || (QuantityCandidateUsage::default(), 0usize),
+                    |(a, n), (b, m)| Some((a.checked_add(b)?, n.checked_add(m)?)),
+                )
+        });
+        if let Some((rest, count)) = totals
+            && let Some(total) = usage.checked_add(rest)
+        {
+            return Ok((total, count + usize::from(found)));
+        }
+        entries.truncate(0);
+    }
+    let mut usage = QuantityCandidateUsage::default();
+    let mut present = 0usize;
+    for &entry in inputs {
+        let (seal, contribution, found) = entry_seal(archive, source, entry)?;
+        present += usize::from(found);
+        usage = usage
+            .checked_add(contribution)
+            .ok_or(QuantityCaptureIssue::Capacity)?;
+        entries.push_reserved(seal);
+    }
+    Ok((usage, present))
 }
 
 impl QuantitySourceCensus {
@@ -190,21 +276,16 @@ impl QuantitySourceCensus {
                 .map_err(QuantityCaptureIssue::from_prepaid)?;
         let pending_archive = ChargedShared::reserve_from(&mut reservation)
             .map_err(|_| QuantityCaptureIssue::Capacity)?;
-        let mut usage = QuantityCandidateUsage::default();
-        for entry in inventory.entries() {
-            let (seal, contribution) = entry_seal(archive, inventory.source(), *entry)?;
-            usage = usage
-                .checked_add(contribution)
-                .ok_or(QuantityCaptureIssue::Capacity)?;
-            entries.push_reserved(seal);
-        }
+        let pool = block.state_ref.pipeline_parallelism().pool();
+        let (usage, present) = seal_entries(
+            archive,
+            inventory.source(),
+            inventory.entries(),
+            &mut entries,
+            pool.as_deref(),
+        )?;
         if usage != archive.usage
-            || inventory
-                .entries()
-                .iter()
-                .filter(|entry| archive.commitments.get(&entry.entry_hash).is_some())
-                .count()
-                != archive.commitments.entry_count()
+            || present != archive.commitments.entry_count()
             || usize::try_from(usage.entries).ok() != Some(archive.entries.len())
         {
             return Err(QuantityCaptureIssue::InvalidFacts);
@@ -301,23 +382,42 @@ impl QuantitySourceCensus {
         // The independent commitment journal still has to match on every read.
         let metered =
             norito::core::decode_limits_active() || norito::core::encode_work_accounting_active();
+        let mut rows = if norito::core::unmetered_encode_root() {
+            archive.commitments.covered_rows().map(Iterator::peekable)
+        } else {
+            None
+        };
+        let mut present = 0usize;
         for (retained, original) in self.entries.as_slice().iter().zip(self.inventory.entries()) {
-            if metered || retained.frame_bytes > norito::core::max_archive_len() {
-                let (current, _) = entry_seal(archive, self.inventory.source(), *original)?;
+            let found = if metered || retained.frame_bytes > norito::core::max_archive_len() {
+                let (current, _, found) = entry_seal(archive, self.inventory.source(), *original)?;
                 if retained != &current {
                     return Err(QuantityCaptureIssue::InvalidFacts);
                 }
+                found
             } else {
-                retained.verify_journal(archive)?;
-            }
+                // A matching physical row proves presence, including explicit
+                // empty commitments. A missing or out-of-order key still needs
+                // the original lookup and must not consume the next row.
+                let found = if let Some((_, live)) = rows
+                    .as_mut()
+                    .and_then(|rows| rows.next_if(|(key, _)| **key == original.entry_hash))
+                {
+                    if live != &retained.commitment {
+                        return Err(QuantityCaptureIssue::InvalidFacts);
+                    }
+                    true
+                } else {
+                    retained.verify_journal(archive)?
+                };
+                if retained.commitment.context().entry != *original {
+                    return Err(QuantityCaptureIssue::InvalidFacts);
+                }
+                found
+            };
+            present += usize::from(found);
         }
-        if self
-            .inventory
-            .entries()
-            .iter()
-            .filter(|entry| archive.commitments.get(&entry.entry_hash).is_some())
-            .count()
-            != archive.commitments.entry_count()
+        if present != archive.commitments.entry_count()
             || usize::try_from(self.usage.entries).ok() != Some(archive.entries.len())
         {
             return Err(QuantityCaptureIssue::InvalidFacts);
@@ -359,7 +459,7 @@ impl QuantitySourceCensus {
     ) -> Option<iroha_data_model::fastpq::FastpqPublicInputs> {
         let entry = self.entries.as_slice().get(entry_index)?;
         Some(iroha_data_model::fastpq::FastpqPublicInputs {
-            dsid: crate::fastpq::dataspace_id_bytes(entry.context.entry.dataspace_id),
+            dsid: crate::fastpq::dataspace_id_bytes(entry.commitment.context().entry.dataspace_id),
             slot: self.creation_time_ms.saturating_mul(1_000_000),
             old_root: [0; 32],
             new_root: [0; 32],

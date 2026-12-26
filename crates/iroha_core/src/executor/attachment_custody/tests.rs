@@ -178,7 +178,8 @@ fn invalid_original_signature_is_not_authenticated_by_the_descriptor() {
     let tx = direct();
     let invalid = TransactionBuilder::from_payload(tx.payload().clone())
         .unwrap()
-        .build_with_signature(Signature::from_bytes(&[0; 64]));
+        .try_build_with_signature(Signature::from_bytes(&[0; 64]), key(1).public_key())
+        .expect("the source authority's key controls it");
     assert!(matches!(
         AttachmentCustody::new(&invalid).err(),
         Some(CustodyError::Signature(_))

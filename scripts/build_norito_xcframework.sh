@@ -5,8 +5,8 @@ PATH=/usr/bin:/bin
 export PATH
 # One independently selected public signer root is embedded in every Native slice.
 WALLET_RUNTIME_AUTHORITY="${MOBILE_SDK_WALLET_RUNTIME_AUTHORITY:-}"
-case "$WALLET_RUNTIME_AUTHORITY" in bpng-taira-v7|boi-taira-v1|cbsi-release-v1|application-release-v1) ;; *)
-  echo "[-] MOBILE_SDK_WALLET_RUNTIME_AUTHORITY must be bpng-taira-v7, boi-taira-v1, cbsi-release-v1, or application-release-v1" >&2
+case "$WALLET_RUNTIME_AUTHORITY" in boi-taira-v1|cbsi-release-v1|application-release-v1) ;; *)
+  echo "[-] MOBILE_SDK_WALLET_RUNTIME_AUTHORITY must be boi-taira-v1, cbsi-release-v1, or application-release-v1" >&2
   exit 1
   ;;
 esac
@@ -500,6 +500,14 @@ done
 if [[ -z "$CARGO_LOCKFILE" ]]; then
   echo "error: --lockfile-path is required; no implicit Cargo.lock selection" >&2
   exit 64
+fi
+
+# The demo log turns source mismatches into warnings and leaves no mark in the
+# artifact, so only an explicitly non-release build without an archive may use it.
+if [[ -n "${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" ]] \
+    && [[ -n "$ARCHIVE_OUTPUT" || ( "$ALLOW_DIRTY_SOURCE" != "1" && "$LOCAL_INTEGRATION" != "1" ) ]]; then
+  echo "[-] MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG requires --allow-dirty-source or --local-integration and no --archive-output" >&2
+  exit 1
 fi
 
 CI_HANDOFF_DIR="$OUT_DIR/NoritoBridge.ci-handoff"
@@ -1820,8 +1828,8 @@ protocol_abis = re.findall(
     protocol.read_text(encoding="utf-8"),
     re.MULTILINE,
 )
-if header_abis != ["33"]:
-    raise SystemExit("authoritative NoritoBridge public header ABI is not exact 33")
+if header_abis != ["34"]:
+    raise SystemExit("authoritative NoritoBridge public header ABI is not exact 34")
 if bridge_aliases != ["PRIVACY_BRIDGE_ABI_VERSION_V1"]:
     raise SystemExit("NoritoBridge Rust ABI alias is not exact")
 if protocol_abis != header_abis:
@@ -1962,6 +1970,25 @@ cat > "$PUBLISH_MANIFEST" <<EOF
   "required_symbols": [
     "connect_norito_bridge_abi_version",
     "connect_norito_zk_x509_prepare_ownership_signing_v1",
+    "connect_norito_parliament_wallet_revision_v1",
+    "connect_norito_parliament_wallet_register_v1",
+    "connect_norito_parliament_wallet_registration_frame_v1",
+    "connect_norito_parliament_wallet_disclosure_v1",
+    "connect_norito_parliament_wallet_vote_v1",
+    "connect_norito_parliament_wallet_finish_v1",
+    "connect_norito_parliament_wallet_cancel_v1",
+    "connect_norito_parliament_wallet_close_v1",
+    "connect_norito_kaigi_proof_revision_v1",
+    "connect_norito_kaigi_blinding_generate_v1",
+    "connect_norito_kaigi_verifying_key_hashes_v1",
+    "connect_norito_kaigi_derive_v1",
+    "connect_norito_kaigi_prove_v1",
+    "connect_norito_kaigi_verify_v1",
+    "connect_norito_kaigi_media_key_id_v1",
+    "connect_norito_kaigi_voucher_key_v1",
+    "connect_norito_kaigi_voucher_digest_v1",
+    "connect_norito_kaigi_voucher_sign_v1",
+    "connect_norito_kaigi_voucher_verify_v1",
     "connect_norito_domain_id_validate_v1",
     "connect_norito_name_validate_v1",
     "soranet_mldsa_parameters",
@@ -2001,13 +2028,16 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "connect_norito_retail_fee_assessment_marker_v1",
     "connect_norito_retail_fee_assessment_decode_v1",
     "connect_norito_private_settlement_committee_proof_response_verify_v1",
+    "connect_norito_private_settlement_retained_proof_response_verify_v1",
+    "connect_norito_private_settlement_retained_capsule_response_verify_v1",
     "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
     "connect_norito_private_settlement_audit_approval_response_verify_v1",
+    "connect_norito_private_settlement_audit_approval_signature_domain_v1",
     "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json",
     "connect_norito_kagemusha_wallet_revision_v1",
     "connect_norito_kagemusha_spartan_install_v1",
-    "connect_norito_kagemusha_spartan_begin_account_v1",
-    "connect_norito_kagemusha_spartan_authorize_account_v1",
+    "connect_norito_kagemusha_spartan_begin_account_with_account_key_v1",
+    "connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1",
     "connect_norito_kagemusha_spartan_prepare_v1",
     "connect_norito_kagemusha_spartan_credit_status_v1",
     "connect_norito_kagemusha_spartan_epoch_v1",
@@ -2022,8 +2052,8 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "connect_norito_kagemusha_spartan_output_v1",
     "connect_norito_kagemusha_spartan_verify_payment_v1",
     "connect_norito_kagemusha_spartan_discard_v1",
-    "connect_norito_kagemusha_wallet_open_begin_v1",
-    "connect_norito_kagemusha_wallet_open_finish_v1",
+    "connect_norito_kagemusha_wallet_open_begin_with_account_key_v1",
+    "connect_norito_kagemusha_wallet_open_finish_with_account_key_v1",
     "connect_norito_kagemusha_wallet_open_cancel_v1",
     "connect_norito_kagemusha_wallet_close_v1",
     "connect_norito_kagemusha_wallet_activity_v1",
@@ -2056,7 +2086,7 @@ cat > "$PUBLISH_MANIFEST" <<EOF
     "connect_norito_kagemusha_wallet_observe_v1",
     "connect_norito_kagemusha_wallet_account_original_v1",
     "connect_norito_kagemusha_wallet_account_display_v1",
-    "connect_norito_kagemusha_wallet_enrollment_v1",
+    "connect_norito_kagemusha_wallet_enrollment_with_account_key_v1",
     "connect_norito_kagemusha_wallet_enrollment_refusal_v1"
   ],
   "forbidden_symbols": [
@@ -2226,8 +2256,8 @@ for root, directories, files in os.walk(xcframework, followlinks=False):
 
 with manifest_path.open("r", encoding="utf-8") as handle:
     manifest = json.load(handle, object_pairs_hook=object_without_duplicates)
-if manifest.get("native_bridge_abi_version") != 33:
-    raise SystemExit("staged NoritoBridge manifest does not bind exact ABI 33")
+if manifest.get("native_bridge_abi_version") != 34:
+    raise SystemExit("staged NoritoBridge manifest does not bind exact ABI 34")
 hashes = manifest.get("hashes")
 if not isinstance(hashes, dict) or set(hashes) != set(expected_slices):
     raise SystemExit("staged NoritoBridge manifest has a non-canonical slice inventory")
@@ -2646,7 +2676,6 @@ if [[ -n "$ARCHIVE_OUTPUT" ]]; then
     ARCHIVE_OWNER_ARGUMENTS+=(--allow-dirty-source)
   fi
   env -i \
-    MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG="${MOBILE_SDK_DEMO_SOURCE_DRIFT_LOG:-}" \
     HOME="$USER_HOME_DIR" \
     PATH="${PYTHON_BINARY%/*}:${CARGO_BINARY%/*}:${RUSTC_BINARY%/*}:${RUSTDOC_BINARY%/*}:${GIT_BINARY%/*}:/usr/bin:/bin" \
     TMPDIR="$MOBILE_TMPDIR" \

@@ -32,10 +32,7 @@ use iroha_executor_data_model::isi::multisig::{
 use iroha_model_base::{domain::DomainId, state_path::StatePath};
 use iroha_primitives::numeric::{NumericSpec, Quantity};
 use mv::storage::StorageReadOnly;
-use std::{
-    collections::BTreeMap,
-    num::{NonZeroU16, NonZeroU64},
-};
+use std::num::NonZeroU64;
 // Fixed September 2026 Honiara month boundary, before the fixture runner clock.
 const START: u64 = 1_788_181_200_000;
 fn key(seed: u8) -> KeyPair {
@@ -118,7 +115,7 @@ fn unit_callable(entry_pc: u64) -> ivm::call::EmbeddedCallableV1 {
 /// A complete Unit return through the caller-owned result table and protected return address,
 /// in the baseline encoding of the interface profile (the register form of `JALR`).
 fn unit_return() -> [u8; 16] {
-    use ivm_abi::baseline::{
+    use ivm_abi::{
         encoding::wide,
         instruction::wide::{arithmetic, control, memory},
     };
@@ -126,7 +123,7 @@ fn unit_return() -> [u8; 16] {
         wide::encode_store(memory::STORE64, 12, 0, 0),
         wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
         wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
-        wide::encode_rr(control::JALR, 0, 1, 0),
+        wide::encode_ri(control::JALR, 0, 1, 0),
     ];
     let mut code = [0; 16];
     for (slot, instruction) in code.as_chunks_mut::<4>().0.iter_mut().zip(instructions) {
@@ -181,7 +178,7 @@ fn minimal_bound_contract_artifact() -> (
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 1_000_000,
+        max_cycles: 0,
         abi_version: 1,
     };
     let wrapper_entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
@@ -256,9 +253,7 @@ fn minimal_bound_contract_artifact() -> (
     for _ in &entrypoints {
         instructions.extend_from_slice(&unit_return());
     }
-    // The interface profile's baseline header (`test_chain` also builds outside `cfg(test)`).
-    let mut artifact =
-        metadata.encode_for_profile(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1), 0);
+    let mut artifact = metadata.encode();
     artifact.extend_from_slice(&interface.encode_section());
     artifact.extend_from_slice(&instructions);
     let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
@@ -557,14 +552,20 @@ pub fn native_retail_multisig_transfer_fixture() -> NativeRetailMultisigTransfer
             .push(Register::account(Account::new(account(seed))).into());
     }
     let mut chain = CertifiedTestChain::start(config).unwrap();
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(account(0x81), 1), (account(0x82), 1)]),
-        NonZeroU16::new(2).unwrap(),
-        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-    );
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        2,
+        [0x81, 0x82]
+            .map(|seed| {
+                iroha_data_model::account::MultisigMember::new(key(seed).public_key().clone(), 1)
+                    .unwrap()
+            })
+            .to_vec(),
+    )
+    .unwrap();
+    let spec = MultisigSpec::new(policy, NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap());
     let register = chain.sign(
         &genesis_key,
-        [MultisigRegister::with_account(account(0x83), domain, spec).into()],
+        [MultisigRegister::from_spec(domain, spec).into()],
         START + 1_000,
     );
     assert_eq!(chain.commit_at(START + 1_000, vec![register]), [true]);
@@ -573,7 +574,7 @@ pub fn native_retail_multisig_transfer_fixture() -> NativeRetailMultisigTransfer
         .view()
         .world()
         .accounts_iter()
-        .find(|a| a.id().multisig_policy().is_some())
+        .find(|a| a.id().class() == iroha_data_model::account::AccountClass::Multisig)
         .unwrap()
         .id()
         .clone();

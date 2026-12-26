@@ -67,6 +67,22 @@ structure Admitted (h : Host) (cs : ChangeSet) : Prop where
   completes : ∃ meets next, Chain h (timeline h cs) h.current meets ∧
     step h meets cs = .ok next ∧
     (h.ironwoodEnabled meets = true → h.ironwoodValid next.selection next.definitions = true)
+  width : ∃ w, readWindow h cs = .ok w ∧ validWindow cs.effective w = true
+
+/-- The width actually stored by enactment has a representable, nonempty
+exclusive end. Spartan cutover is always an exact-height transition. -/
+theorem Admitted.checked_window {h cs} (admitted : Admitted h cs) :
+    validWindow cs.effective (projectedWindow h cs) = true ∧
+      (cs.spartan = true → projectedWindow h cs = 1) := by
+  obtain ⟨w, found, valid⟩ := admitted.width
+  constructor
+  · unfold projectedWindow
+    rw [found]
+    exact valid
+  · intro cutover
+    unfold projectedWindow readWindow
+    rw [if_pos cutover]
+    rfl
 
 private theorem seq_ok {α β : Type} {v : Attempt α} {k : α → Attempt β} {out} :
     (v >>= k) = .ok out ↔ ∃ a, v = .ok a ∧ k a = .ok out := by cases v <;> simp [bind, Except.bind]
@@ -80,15 +96,15 @@ private theorem guard_ok (b : Bool) : guardOk b = .ok () ↔ b = false := by cas
 
 theorem check_iff (h cs) : check h cs = .ok () ↔ Admitted h cs := by
   simp only [check, seq_ok, exists_unit, guard_ok, decide_eq_false_iff_not, Nat.not_lt,
-    Bool.and_eq_false_iff, Bool.not_eq_false', pure, Except.pure, and_true]
+    Bool.and_eq_false_iff, Bool.not_eq_false']
   constructor
-  · rintro ⟨identity, size, decode, reserve, previous, path, next, ran, ironwood⟩
-    exact ⟨identity, size, decode, reserve, previous, next, replay_refines.mp path, ran, by
-      cases ironwood <;> simp_all⟩
+  · rintro ⟨identity, size, decode, reserve, previous, path, next, ran, ironwood, width⟩
+    refine ⟨identity, size, decode, reserve, ⟨previous, next, replay_refines.mp path, ran, ?_⟩, width⟩
+    cases ironwood <;> simp_all
   · intro valid
     obtain ⟨previous, next, path, ran, ironwood⟩ := valid.completes
     refine ⟨valid.identity, valid.within, valid.decode, valid.reserve, previous, replay_refines.mpr path,
-      next, ran, ?_⟩
+      next, ran, ?_, valid.width⟩
     cases en : h.ironwoodEnabled previous <;> simp [en, ironwood]
 
 
@@ -98,7 +114,7 @@ def admission : Attempt Unit → Admission
   | .error (.localRefusal _) => .defer
 
 def context (h : Host) (c : Context) : Context :=
-  {c with admitSchedule := fun cs => admission (check h cs)}
+  {c with admitSchedule := fun cs => admission (check h cs), supportWindow := projectedWindow h}
 
 def observe (row : Option Record) : Attempt Scheduled → Option (Verdict × Option Record)
   | .ok result => some (.enacted, some result.record)
@@ -113,7 +129,7 @@ frozen in the new record. No predecessor selection or definition is installed at
 theorem success_exact {h scope c cs proposed notice result}
     (ok : schedule h scope c cs proposed notice = .ok result) :
     scope = .ok true ∧ envelope c cs = true ∧ Admitted h cs ∧ findRow h cs.id = none ∧
-    result.id = cs.id ∧ result.record = Enactment.scheduled c.atPass cs proposed notice ∧
+    result.id = cs.id ∧ result.record = Enactment.scheduled c.atPass cs proposed notice (projectedWindow h cs) ∧
     result.review = (cs.id, cs, c.atPass.height) ∧ result.event = (cs.id, cs.effective) := by
   cases scope with
   | error e => simp [schedule, bind, Except.bind] at ok

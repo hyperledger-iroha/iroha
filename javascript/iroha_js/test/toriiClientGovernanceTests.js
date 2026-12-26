@@ -95,6 +95,16 @@ export function registerToriiClientGovernanceTests({
   test,
   toriiFixtures,
 }) {
+  // The Torii contract test asserts that the real handler answers with exactly this draft.
+  const protectedNamespacesDraft = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../fixtures/governance/protected_namespaces_draft_v1.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
   test("governance helpers validate options", async () => {
     const client = new ToriiClient(BASE_URL);
 
@@ -275,7 +285,7 @@ export function registerToriiClientGovernanceTests({
     for (const selector of invalidSelectors) {
       const calls = [
         () =>
-          client.governanceSubmitPlainBallot({
+          client.draftGovernancePlainBallot({
             authority: FIXTURE_ALICE_ID,
             networkId: GOVERNANCE_NETWORK_ID,
             referendumId: selector,
@@ -285,7 +295,7 @@ export function registerToriiClientGovernanceTests({
             direction: "Aye",
           }),
         () =>
-          client.governanceSubmitZkBallotV1({
+          client.draftGovernanceZkBallotV1({
             authority: FIXTURE_ALICE_ID,
             networkId: GOVERNANCE_NETWORK_ID,
             electionId: selector,
@@ -293,7 +303,7 @@ export function registerToriiClientGovernanceTests({
             envelope: [1],
           }),
         () =>
-          client.governanceSubmitZkBallotProofV1({
+          client.draftGovernanceZkBallotProofV1({
             authority: FIXTURE_ALICE_ID,
             networkId: GOVERNANCE_NETWORK_ID,
             electionId: selector,
@@ -1876,7 +1886,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     );
   });
 
-  test("governanceSubmitPlainBallot normalizes amount and direction", async () => {
+  test("draftGovernancePlainBallot normalizes amount and direction", async () => {
     let capturedBody;
     let capturedInit;
     let fetchCalls = 0;
@@ -1892,7 +1902,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
         });
       },
     });
-    const ballot = await client.governanceSubmitPlainBallot(
+    const ballot = await client.draftGovernancePlainBallot(
       {
         authority: FIXTURE_ALICE_ID,
         networkId: GOVERNANCE_NETWORK_ID,
@@ -1943,7 +1953,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
 
       // eslint-disable-next-line no-await-in-loop
       await assert.rejects(
-        () => client.governanceSubmitPlainBallot(
+        () => client.draftGovernancePlainBallot(
           {
             authority: FIXTURE_ALICE_ID,
             networkId: GOVERNANCE_NETWORK_ID,
@@ -1978,12 +1988,12 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       direction: "Aye",
     };
     await assert.rejects(
-      () => client.governanceSubmitPlainBallot(payload),
+      () => client.draftGovernancePlainBallot(payload),
       /canonicalAuth is required/u,
     );
     await assert.rejects(
       () =>
-        client.governanceSubmitPlainBallot(
+        client.draftGovernancePlainBallot(
           payload,
           governanceBallotOptions(FIXTURE_BOB_ID),
         ),
@@ -1991,7 +2001,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     );
     await assert.rejects(
       () =>
-        client.governanceSubmitPlainBallot(
+        client.draftGovernancePlainBallot(
           { ...payload, chainId: "same-label" },
           governanceBallotOptions(FIXTURE_ALICE_ID),
         ),
@@ -2014,7 +2024,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     });
     await assert.rejects(
       () =>
-        client.governanceSubmitPlainBallot(
+        client.draftGovernancePlainBallot(
           {
             authority: FIXTURE_ALICE_ID,
             networkId: GOVERNANCE_NETWORK_ID,
@@ -2043,7 +2053,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     });
     await assert.rejects(
       () =>
-        client.governanceSubmitPlainBallot(
+        client.draftGovernancePlainBallot(
           {
             authority: FIXTURE_ALICE_ID,
             networkId: GOVERNANCE_NETWORK_ID,
@@ -2079,7 +2089,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     for (const direction of ["aye", "nay", "abstain", " Aye", "Aye ", "Approve", 1]) {
       // eslint-disable-next-line no-await-in-loop
       await assert.rejects(
-        () => client.governanceSubmitPlainBallot({ ...base, direction }),
+        () => client.draftGovernancePlainBallot({ ...base, direction }),
         /must be one of Aye, Nay, or Abstain|surrounding whitespace|must be a string/u,
       );
     }
@@ -2128,7 +2138,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
           durationBlocks: 128,
           direction: "Aye",
         },
-        invoke: (payload) => client.governanceSubmitPlainBallot(
+        invoke: (payload) => client.draftGovernancePlainBallot(
           payload,
           governanceBallotOptions(FIXTURE_ALICE_ID),
         ),
@@ -2142,7 +2152,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
           backend: "pipa-r/pasta",
           envelope: [4, 5],
         },
-        invoke: (payload) => client.governanceSubmitZkBallotV1(
+        invoke: (payload) => client.draftGovernanceZkBallotV1(
           payload,
           governanceBallotOptions(FIXTURE_BOB_ID),
         ),
@@ -2150,7 +2160,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       {
         name: "zk-v1 ballot proof",
         payload: proofRequest,
-        invoke: (payload) => client.governanceSubmitZkBallotProofV1(
+        invoke: (payload) => client.draftGovernanceZkBallotProofV1(
           payload,
           governanceBallotOptions(FIXTURE_BOB_ID),
         ),
@@ -2213,7 +2223,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       // eslint-disable-next-line no-await-in-loop
       await assert.rejects(
         () =>
-          client.governanceSubmitZkBallotProofV1({
+          client.draftGovernanceZkBallotProofV1({
             ...proofRequest,
             ballot: { ...proofRequest.ballot, [alias]: "attacker-secret" },
           }),
@@ -2227,7 +2237,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     }
     await assert.rejects(
       () =>
-        client.governanceSubmitZkBallotProofV1({
+        client.draftGovernanceZkBallotProofV1({
           ...proofRequest,
           ballot: { ...proofRequest.ballot, attacker_field: true },
         }),
@@ -2346,7 +2356,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
         "duration_blocks",
       ].map((alias) => [
           alias,
-          () => client.governanceSubmitPlainBallot({ ...plain, [alias]: "shadow" }),
+          () => client.draftGovernancePlainBallot({ ...plain, [alias]: "shadow" }),
         ]),
       ...[
         "chain_id",
@@ -2363,12 +2373,12 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
         "nullifierHex",
       ].map((alias) => [
         alias,
-        () => client.governanceSubmitZkBallotV1({ ...zkV1, [alias]: "shadow" }),
+        () => client.draftGovernanceZkBallotV1({ ...zkV1, [alias]: "shadow" }),
       ]),
       ...["chain_id", "genesis_hash", "genesisHash", "election_id"].map(
         (alias) => [
           alias,
-          () => client.governanceSubmitZkBallotProofV1({
+          () => client.draftGovernanceZkBallotProofV1({
             ...proofRequest,
             [alias]: "shadow",
           }),
@@ -2396,7 +2406,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       // eslint-disable-next-line no-await-in-loop
       await assert.rejects(
         () =>
-          client.governanceSubmitZkBallotProofV1({
+          client.draftGovernanceZkBallotProofV1({
             ...proofRequest,
             ballot: { ...ballot, [alias]: "shadow" },
           }),
@@ -2410,7 +2420,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     assert.equal(fetchCalls, 0);
   });
 
-  test("governanceSubmitPlainBallot dispatches zero as a canonical decimal string", async () => {
+  test("draftGovernancePlainBallot dispatches zero as a canonical decimal string", async () => {
     let capturedBody;
     let fetchCalls = 0;
     const client = governanceBallotClient({
@@ -2425,7 +2435,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       },
     });
 
-    await client.governanceSubmitPlainBallot(
+    await client.draftGovernancePlainBallot(
       {
         authority: FIXTURE_ALICE_ID,
         networkId: GOVERNANCE_NETWORK_ID,
@@ -2442,7 +2452,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     assert.equal(capturedBody.duration_blocks, "0");
   });
 
-  test("governanceSubmitPlainBallot accepts canonical fractional Quantity amounts", async () => {
+  test("draftGovernancePlainBallot accepts canonical fractional Quantity amounts", async () => {
     let capturedBody;
     const client = governanceBallotClient({
       fetchImpl: async (_url, init) => {
@@ -2454,7 +2464,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
         });
       },
     });
-    await client.governanceSubmitPlainBallot(
+    await client.draftGovernancePlainBallot(
       {
         authority: FIXTURE_ALICE_ID,
         networkId: GOVERNANCE_NETWORK_ID,
@@ -2469,7 +2479,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     assert.equal(capturedBody.amount, "12.5");
   });
 
-  test("governanceSubmitPlainBallot enforces canonical lossless Quantity input", async () => {
+  test("draftGovernancePlainBallot enforces canonical lossless Quantity input", async () => {
     let fetchCalls = 0;
     let capturedBody;
     const client = governanceBallotClient({
@@ -2493,7 +2503,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       direction: "Aye",
     };
 
-    await client.governanceSubmitPlainBallot(
+    await client.draftGovernancePlainBallot(
       { ...payload, amount: maximumAmount },
       governanceBallotOptions(FIXTURE_ALICE_ID),
     );
@@ -2501,7 +2511,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     assert.equal(fetchCalls, 1);
 
     await assert.rejects(
-      () => client.governanceSubmitPlainBallot({ ...payload, amount: 1n << 511n }),
+      () => client.draftGovernancePlainBallot({ ...payload, amount: 1n << 511n }),
       /mantissa_overflow/u,
     );
     for (const amount of [
@@ -2516,7 +2526,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       "1".repeat(100_000),
     ]) {
       await assert.rejects(
-        () => client.governanceSubmitPlainBallot({ ...payload, amount }),
+        () => client.draftGovernancePlainBallot({ ...payload, amount }),
         /canonical|JavaScript numbers are rejected|mantissa_overflow/u,
         `amount ${String(amount).slice(0, 32)} must be rejected`,
       );
@@ -2524,7 +2534,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     assert.equal(fetchCalls, 1);
   });
 
-  test("governanceSubmitPlainBallot forwards AbortSignal to fetch", async () => {
+  test("draftGovernancePlainBallot forwards AbortSignal to fetch", async () => {
     let observedSignal;
     const client = governanceBallotClient({
       fetchImpl: async (url, init) => {
@@ -2537,7 +2547,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       },
     });
     const controller = new AbortController();
-    await client.governanceSubmitPlainBallot(
+    await client.draftGovernancePlainBallot(
       {
         authority: FIXTURE_ALICE_ID,
         networkId: GOVERNANCE_NETWORK_ID,
@@ -2558,7 +2568,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       fetchImpl: async (url, init = {}) => {
         captures.push({ url, init });
         const payload = init.method === "POST"
-          ? toriiFixtures.governance.protectedNamespacesApply
+          ? protectedNamespacesDraft.response
           : toriiFixtures.governance.protectedNamespacesGet;
         return createResponse({
           status: 200,
@@ -2568,18 +2578,13 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       },
     });
     const controller = new AbortController();
-    const applyResponse = await client.setProtectedNamespaces(
-      ["apps", "system"],
-      { signal: controller.signal },
-    );
+    await client.draftProtectedNamespaces(["apps", "system"], { signal: controller.signal });
     assert.equal(captures[0].url, `${BASE_URL}/v1/gov/protected-namespaces`);
     assert.equal(captures[0].init.method, "POST");
     assertRequestSignal(captures[0].init.signal, controller.signal);
     assert.deepEqual(JSON.parse(String(captures[0].init.body)), {
       namespaces: ["apps", "system"],
     });
-    assert.equal(applyResponse.ok, true);
-    assert.equal(applyResponse.applied, 2);
 
     const getResponse = await client.getProtectedNamespaces(
       governanceReadOptions({ signal: controller.signal }),
@@ -2598,12 +2603,12 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       },
     });
     await assert.rejects(
-      () => client.setProtectedNamespaces(["apps"], 123),
-      /setProtectedNamespaces options must be an object/,
+      () => client.draftProtectedNamespaces(["apps"], 123),
+      /draftProtectedNamespaces options must be an object/,
     );
     await assert.rejects(
-      () => client.setProtectedNamespaces(["apps"], { signal: "oops" }),
-      /setProtectedNamespaces options\.signal must be an AbortSignal/,
+      () => client.draftProtectedNamespaces(["apps"], { signal: "oops" }),
+      /draftProtectedNamespaces options\.signal must be an AbortSignal/,
     );
     await assert.rejects(
       () => client.getProtectedNamespaces(123),
@@ -2611,7 +2616,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     );
     for (const invalid of ["", " apps", "apps ", "app space", "apps\t", "\u0000apps", "åpps"]) {
       await assert.rejects(
-        () => client.setProtectedNamespaces([invalid]),
+        () => client.draftProtectedNamespaces([invalid]),
         /namespaces\[0\]/,
       );
     }
@@ -2633,8 +2638,8 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       direction: "Aye",
     };
     await assert.rejects(
-      () => client.governanceSubmitPlainBallot(ballotPayload, { unexpected: 1 }),
-      /governanceSubmitPlainBallot options contains unsupported fields: unexpected/,
+      () => client.draftGovernancePlainBallot(ballotPayload, { unexpected: 1 }),
+      /draftGovernancePlainBallot options contains unsupported fields: unexpected/,
     );
   });
 
@@ -2673,7 +2678,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
         });
       },
     });
-    const zkV1Result = await client.governanceSubmitZkBallotV1(
+    const zkV1Result = await client.draftGovernanceZkBallotV1(
       {
         authority: FIXTURE_BOB_ID,
         networkId: GOVERNANCE_NETWORK_ID,
@@ -2698,7 +2703,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     assert.equal(zkV1Result.drafted, true);
     assert.equal(zkV1Result.accepted, undefined);
 
-    const zkProofResult = await client.governanceSubmitZkBallotProofV1(
+    const zkProofResult = await client.draftGovernanceZkBallotProofV1(
       {
         authority: FIXTURE_BOB_ID,
         networkId: GOVERNANCE_NETWORK_ID,
@@ -2743,7 +2748,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       amount: "42",
       durationBlocks: maximum,
     };
-    await client.governanceSubmitZkBallotV1(
+    await client.draftGovernanceZkBallotV1(
       {
         authority: FIXTURE_BOB_ID,
         networkId: GOVERNANCE_NETWORK_ID,
@@ -2756,7 +2761,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       },
       governanceBallotOptions(FIXTURE_BOB_ID),
     );
-    await client.governanceSubmitZkBallotProofV1(
+    await client.draftGovernanceZkBallotProofV1(
       {
         authority: FIXTURE_BOB_ID,
         networkId: GOVERNANCE_NETWORK_ID,
@@ -2800,7 +2805,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     ]) {
       await assert.rejects(
         () =>
-          client.governanceSubmitZkBallotV1({
+          client.draftGovernanceZkBallotV1({
             authority: FIXTURE_BOB_ID,
             networkId: GOVERNANCE_NETWORK_ID,
             electionId: "ref-zk",
@@ -2815,7 +2820,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       );
       await assert.rejects(
         () =>
-          client.governanceSubmitZkBallotProofV1({
+          client.draftGovernanceZkBallotProofV1({
             authority: FIXTURE_BOB_ID,
             networkId: GOVERNANCE_NETWORK_ID,
             electionId: "ref-zk",
@@ -2833,7 +2838,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     }
   });
 
-  test("governanceSubmitZkBallotV1 rejects partial lock hints", async () => {
+  test("draftGovernanceZkBallotV1 rejects partial lock hints", async () => {
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => {
         throw new Error("fetch should not run");
@@ -2841,7 +2846,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     });
     await assert.rejects(
       () =>
-        client.governanceSubmitZkBallotV1({
+        client.draftGovernanceZkBallotV1({
           authority: FIXTURE_BOB_ID,
           networkId: GOVERNANCE_NETWORK_ID,
           electionId: "ref-zk",
@@ -2857,7 +2862,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     );
   });
 
-  test("governanceSubmitZkBallotV1 rejects noncanonical owner", async () => {
+  test("draftGovernanceZkBallotV1 rejects noncanonical owner", async () => {
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => {
         throw new Error("fetch should not run");
@@ -2865,7 +2870,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     });
     await assert.rejects(
       () =>
-        client.governanceSubmitZkBallotV1({
+        client.draftGovernanceZkBallotV1({
           authority: FIXTURE_BOB_ID,
           networkId: GOVERNANCE_NETWORK_ID,
           electionId: "ref-zk",
@@ -2883,7 +2888,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     );
   });
 
-  test("governanceSubmitZkBallotV1 rejects invalid hex hints", async () => {
+  test("draftGovernanceZkBallotV1 rejects invalid hex hints", async () => {
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => {
         throw new Error("fetch should not run");
@@ -2891,7 +2896,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     });
     await assert.rejects(
       () =>
-        client.governanceSubmitZkBallotV1({
+        client.draftGovernanceZkBallotV1({
           authority: FIXTURE_BOB_ID,
           networkId: GOVERNANCE_NETWORK_ID,
           electionId: "ref-zk",
@@ -2924,7 +2929,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       // eslint-disable-next-line no-await-in-loop
       await assert.rejects(
         () =>
-          client.governanceSubmitZkBallotV1({
+          client.draftGovernanceZkBallotV1({
             ...base,
             backend,
             envelope: [4, 5],
@@ -2934,7 +2939,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
       // eslint-disable-next-line no-await-in-loop
       await assert.rejects(
         () =>
-          client.governanceSubmitZkBallotProofV1({
+          client.draftGovernanceZkBallotProofV1({
             ...base,
             ballot: { backend, envelopeBytes: "AAE=" },
           }),
@@ -2944,7 +2949,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     assert.equal(fetchCalls, 0);
   });
 
-  test("governanceSubmitZkBallotProofV1 rejects partial lock hints", async () => {
+  test("draftGovernanceZkBallotProofV1 rejects partial lock hints", async () => {
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => {
         throw new Error("fetch should not run");
@@ -2952,7 +2957,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     });
     await assert.rejects(
       () =>
-        client.governanceSubmitZkBallotProofV1({
+        client.draftGovernanceZkBallotProofV1({
           authority: FIXTURE_BOB_ID,
           networkId: GOVERNANCE_NETWORK_ID,
           electionId: "ref-zk",
@@ -2970,7 +2975,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     );
   });
 
-  test("governanceSubmitZkBallotProofV1 rejects noncanonical owner", async () => {
+  test("draftGovernanceZkBallotProofV1 rejects noncanonical owner", async () => {
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => {
         throw new Error("fetch should not run");
@@ -2978,7 +2983,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     });
     await assert.rejects(
       () =>
-        client.governanceSubmitZkBallotProofV1({
+        client.draftGovernanceZkBallotProofV1({
           authority: FIXTURE_BOB_ID,
           networkId: GOVERNANCE_NETWORK_ID,
           electionId: "ref-zk",
@@ -2998,7 +3003,7 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     );
   });
 
-  test("governanceSubmitZkBallotProofV1 requires its proof envelope before fetch", async () => {
+  test("draftGovernanceZkBallotProofV1 requires its proof envelope before fetch", async () => {
     let fetchCalls = 0;
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => {
@@ -3025,54 +3030,180 @@ wire_id: "iroha.instruction.v1::governance::ProposeDeployContract",
     for (const ballot of invalidBallots) {
       // eslint-disable-next-line no-await-in-loop
       await assert.rejects(
-        () => client.governanceSubmitZkBallotProofV1({ ...base, ballot }),
+        () => client.draftGovernanceZkBallotProofV1({ ...base, ballot }),
         /backend|envelopeBytes/u,
       );
     }
     assert.equal(fetchCalls, 0);
   });
 
-  test("setProtectedNamespaces posts exact namespace list", async () => {
+  test("draftProtectedNamespaces signs as the operator and returns the node's full draft", async () => {
     let captured;
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async (url, init) => {
         captured = { url, init };
         return createResponse({
           status: 200,
-          jsonData: { ok: true, applied: 2 },
+          jsonData: cloneFixture(protectedNamespacesDraft.response),
           headers: { "content-type": "application/json" },
         });
       },
     });
-    const result = await client.setProtectedNamespaces(["apps", "system"]);
-    assert.deepEqual(result, { ok: true, applied: 2 });
-    assert.equal(captured.url, `${BASE_URL}/v1/gov/protected-namespaces`);
-    assert.equal(captured.init.method, "POST");
-    assert.equal(captured.init.headers["Content-Type"], "application/json");
-    assert.deepEqual(JSON.parse(captured.init.body), {
-      namespaces: ["apps", "system"],
-    });
+    assert.deepEqual(
+      await client.draftProtectedNamespaces(["apps", "system"]),
+      protectedNamespacesDraft.response,
+    );
+    const { url, init } = captured;
+    assert.equal(url, `${BASE_URL}/v1/gov/protected-namespaces`);
+    assert.equal(init.method, "POST");
+    assert.deepEqual(JSON.parse(init.body), protectedNamespacesDraft.request);
+    const headers = new Map(
+      Object.entries(init.headers).map(([name, value]) => [name.toLowerCase(), value]),
+    );
+    assert.equal(headers.get("content-type"), "application/json");
+    for (const name of ["public-key", "timestamp-ms", "nonce", "signature"]) {
+      assert.ok(headers.get(`x-iroha-operator-${name}`), `missing operator ${name} header`);
+    }
   });
 
-  test("setProtectedNamespaces validates namespace inputs", async () => {
+  test("draftProtectedNamespaces refuses a draft for another list", async () => {
+    const client = new ToriiClient(BASE_URL, {
+      fetchImpl: async () =>
+        createResponse({
+          status: 200,
+          jsonData: cloneFixture(protectedNamespacesDraft.response),
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    for (const other of [
+      ["apps", "systen"],
+      ["system", "apps"],
+      ["*", "system"],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(
+        () => client.draftProtectedNamespaces(other),
+        /instruction does not match the requested list/,
+      );
+    }
+  });
+
+  test("draftProtectedNamespaces returns only the requested signable payload for the authority", async () => {
+    const { authority, signable_transaction_b64: pinned } = protectedNamespacesDraft.signable;
+    // The Rust client test pins the fixture payload, which names a network of 32 bytes 0xA5.
+    const foreignNetwork = Buffer.from(pinned, "base64");
+    const exact = Buffer.from(foreignNetwork);
+    assert.deepEqual(exact.subarray(6, 38), Buffer.alloc(32, 0xa5));
+    exact.set(GOVERNANCE_NETWORK_ID.toBytes(), 6);
+    const wireId = exact.indexOf("iroha.set_parameter");
+    const list = exact.indexOf('["apps","system"]');
+    const replaced = (offset, text) => {
+      const copy = Buffer.from(exact);
+      copy.write(text, offset, "ascii");
+      return copy;
+    };
+    const draftFrom = async (payload, requested = authority) => {
+      let body;
+      const response = {
+        ...protectedNamespacesDraft.response,
+        signable_transaction_b64: payload.toString("base64"),
+      };
+      const client = new ToriiClient(BASE_URL, {
+        fetchImpl: async (_url, init) => {
+          body = JSON.parse(init.body);
+          return createResponse({
+            status: 200,
+            jsonData: response,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+      const draft = await client.draftProtectedNamespaces(["apps", "system"], {
+        authority: requested,
+      });
+      assert.deepEqual(draft, response);
+      assert.deepEqual(body, { ...protectedNamespacesDraft.request, authority: requested });
+    };
+
+    await draftFrom(exact);
+    for (const [payload, error, requested] of [
+      [foreignNetwork, /does not match the requested network/],
+      [exact, /one canonical payload for the requested authority/, FIXTURE_ALICE_ID],
+      [replaced(wireId, "iroha.set_parametex"), /does not match the requested instruction/],
+      [replaced(list, '["apps","systen"]'), /does not match the requested instruction/],
+      [exact.subarray(0, -1), /one canonical payload for the requested authority/],
+      [Buffer.concat([exact, Buffer.of(0)]), /one canonical payload for the requested authority/],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(() => draftFrom(payload, requested), error);
+    }
+  });
+
+  test("draftProtectedNamespaces requires an operator signer before dispatch", async () => {
+    const client = new ToriiClient(BASE_URL, {
+      operatorSigningContext: undefined,
+      fetchImpl: async () => {
+        throw new Error("fetch should not run");
+      },
+    });
+    await assert.rejects(
+      () => client.draftProtectedNamespaces(["apps"]),
+      /draftProtectedNamespaces requires an immutable OperatorSigningContext/,
+    );
+  });
+
+  test("draftProtectedNamespaces rejects responses that are not the requested draft", async () => {
+    const draft = protectedNamespacesDraft.response;
+    const [instruction] = draft.tx_instructions;
+    for (const [payload, error] of [
+      [{ ok: true, applied: 2 }, /unsupported fields: applied/],
+      [{ ...draft, applied: 2 }, /unsupported fields: applied/],
+      [{ ...draft, submitted: true }, /must be an unsubmitted draft/],
+      [{ ...draft, namespace_count: 1 }, /namespace_count does not match/],
+      [{ ...draft, tx_instructions: [] }, /exactly one instruction/],
+      [{ ...draft, tx_instructions: [instruction, instruction] }, /exactly one instruction/],
+      [
+        { ...draft, tx_instructions: [{ ...instruction, wire_id: "iroha.mint" }] },
+        /wire_id must be iroha\.set_parameter/,
+      ],
+      [
+        { ...draft, tx_instructions: [{ ...instruction, payload_hex: "00ff" }] },
+        /instruction does not match the requested list/,
+      ],
+      [{ ...draft, signable_transaction_b64: "AA==" }, /exactly when authority is requested/],
+    ]) {
+      const client = new ToriiClient(BASE_URL, {
+        fetchImpl: async () =>
+          createResponse({
+            status: 200,
+            jsonData: cloneFixture(payload),
+            headers: { "content-type": "application/json" },
+          }),
+      });
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(() => client.draftProtectedNamespaces(["apps", "system"]), error);
+    }
+  });
+
+  test("draftProtectedNamespaces validates namespace inputs", async () => {
     let called = false;
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => {
         called = true;
         return createResponse({
           status: 200,
-          jsonData: { ok: true, applied: 0 },
+          jsonData: cloneFixture(protectedNamespacesDraft.response),
           headers: { "content-type": "application/json" },
         });
       },
     });
-    await assert.rejects(() => client.setProtectedNamespaces([]), /must not be empty/);
+    await assert.rejects(() => client.draftProtectedNamespaces([]), /must not be empty/);
     await assert.rejects(
-      () => client.setProtectedNamespaces(["apps", 42]),
+      () => client.draftProtectedNamespaces(["apps", 42]),
       /namespaces\[1\] must be a string/,
     );
     await assert.rejects(
-      () => client.setProtectedNamespaces([" apps"]),
+      () => client.draftProtectedNamespaces([" apps"]),
       /namespaces\[0\] must not contain surrounding whitespace/,
     );
     assert.equal(called, false);

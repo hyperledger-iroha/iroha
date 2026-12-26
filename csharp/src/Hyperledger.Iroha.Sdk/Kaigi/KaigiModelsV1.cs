@@ -53,7 +53,7 @@ public sealed record KaigiParticipantNullifier
     public KaigiAuthorizationScalarV1 Digest { get; }
 }
 
-/// <summary>Complete public authorization artifacts. Proof bytes are supplied by a prover; this SDK does not generate proofs.</summary>
+/// <summary>Complete public authorization artifacts. <see cref="KaigiPrivateCallsV1"/> produces the proof bytes.</summary>
 public sealed class KaigiAuthorizationArtifactsV1
 {
     private readonly byte[] rosterRoot;
@@ -215,15 +215,15 @@ public sealed class NewKaigi
 
 internal static class KaigiValidationV1
 {
-    // Preserve the complete controller, including multisig members, weights and threshold;
-    // network display prefixes are not part of the canonical account identity.
+    // The 50 ID bytes commit to the complete controller, including multisig members, weights
+    // and threshold; network display prefixes are not part of the canonical account identity.
     internal static string AccountIdentity(string account) => AccountAddress.Parse(account).CanonicalHex;
 
     internal const int MaximumProofBytes = 64 * 1024 * 1024;
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     internal static byte[] Hash(ReadOnlySpan<byte> bytes, string name)
     {
-        if (bytes.Length != 32 || (bytes[^1] & 1) != 1) throw new ArgumentException("Kaigi roster root requires an exact canonical 32-byte Iroha Hash.", name);
+        if (bytes.Length != 32 || (bytes[^1] & 1) != 1) throw new ArgumentException($"Kaigi {name} requires an exact canonical 32-byte Iroha Hash.", name);
         return bytes.ToArray();
     }
     internal static byte[] Proof(ReadOnlySpan<byte> bytes)

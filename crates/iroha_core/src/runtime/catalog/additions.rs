@@ -21,12 +21,16 @@
 //! Like the baseline bundle, an addition declares a conservative superset of dependencies: every
 //! storage definition and interface of the baseline and of the additions before it. Additions are
 //! therefore activated in declaration order, except the explicitly independent additions (the
-//! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle and multisig
-//! registration additions)
+//! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle, multisig
+//! registration, Kaigi session, NPoS election, Inrou watermark and citizen referendum additions)
 //! whose dependencies are exactly the baseline. Published dependency
 //! descriptors never change after a selection contains them.
 
 use crate::state::WorldTransaction;
+use iroha_data_model::isi::private_settlement::{
+    ActivatePaddedPrivateSettlementPoolV1, ActivatePrivateSettlementPoolV1,
+    RotatePaddedPrivateSettlementPoolPolicyV1, RotatePrivateSettlementPoolPolicyV1,
+};
 
 /// One native implementation a release adds after the frozen baseline.
 #[derive(Clone, Copy, Debug)]
@@ -104,7 +108,190 @@ pub const ADDITIONS: &[Addition] = &[
     CHILD_ADMIN,
     GENERIC_CARRIER_ARTIFACTS,
     MULTISIG_REGISTRATION,
+    // Independent of every addition before it: its dependencies are exactly the baseline.
+    PRIVATE_SWAP,
+    SORAFS_RELIABILITY,
+    SCCP_RISK,
+    PRIVATE_SETTLEMENT_PADDING,
+    KAGEMUSHA_REDEMPTION,
+    STOCK_REPLAY,
+    // Independent of every addition before it: its dependencies are exactly the baseline.
+    KAIGI_SESSIONS,
+    NPOS_ELECTION,
+    INROU_WATERMARKS,
+    CITIZEN_REFERENDA,
 ];
+
+/// Preserve the latest Inrou advert time beyond expiry so delayed adverts
+/// cannot replace newer ones. The original binding prunes stale capabilities.
+pub const INROU_WATERMARKS: Addition = Addition {
+    module: "iroha.soracloud.inrou_watermarks.v1",
+    instructions: &[],
+    rebinds: &["soracloud::AdvertiseSoracloudInrouHost"],
+    storage: &[],
+};
+
+/// Keep the registered candidate interface and custody checks. Its selected owner
+/// determines the rule for drawing the next committee from eligible candidates.
+pub const NPOS_ELECTION: Addition = Addition {
+    module: "iroha.npos.election.v1",
+    instructions: &[],
+    rebinds: &["iroha.staking.register_public_lane_candidate"],
+    storage: &[],
+};
+
+/// Public referenda that citizens create and in which every citizen can vote
+/// (`specs/governance_pipeline.md`, "Citizen referenda").
+///
+/// The rebound ballot handlers look a selector up in the citizen table first. Every other
+/// selector keeps the baseline rule: a permission that names it exactly.
+pub const CITIZEN_REFERENDA: Addition = Addition {
+    module: "iroha.governance.referenda.v1",
+    instructions: &[iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1::WIRE_ID],
+    rebinds: &[
+        "iroha.instruction.v1::governance::CastPlainBallot",
+        "iroha.instruction.v1::governance::UpdatePlainConviction",
+    ],
+    storage: &[
+        StorageAddition::Table("world.citizen_referenda"),
+        StorageAddition::Table("world.citizen_referendum_proposers"),
+    ],
+};
+
+/// Typed Kaigi calls: bounded headers, paged rosters, per-member media keys and payment for
+/// acknowledged service (`specs/kaigi_sessions.md`).
+///
+/// A call keeps the module that created it. The rebound handlers look a call up in the typed
+/// tables first and leave a call that is still in domain metadata to the baseline rules.
+pub const KAIGI_SESSIONS: Addition = Addition {
+    module: "iroha.kaigi.sessions.v1",
+    instructions: &[
+        iroha_data_model::isi::kaigi_session::SetKaigiMediaKeyV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::PruneKaigiV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::SetKaigiTariffV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::FundKaigiUsageV1::WIRE_ID,
+        iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1::WIRE_ID,
+    ],
+    rebinds: &[
+        "iroha.instruction.v1::kaigi::CreateKaigi",
+        "iroha.instruction.v1::kaigi::EndKaigi",
+        "iroha.instruction.v1::kaigi::JoinKaigi",
+        "iroha.instruction.v1::kaigi::LeaveKaigi",
+        "iroha.instruction.v1::kaigi::RecordKaigiUsage",
+        "iroha.instruction.v1::kaigi::RegisterKaigiRelay",
+        "iroha.instruction.v1::kaigi::ReportKaigiRelayHealth",
+        "iroha.instruction.v1::kaigi::SetKaigiRelayManifest",
+        "iroha.instruction.v1::kaigi::UnregisterKaigiRelay",
+    ],
+    storage: &[
+        StorageAddition::Table("world.kaigi_calls"),
+        StorageAddition::Table("world.kaigi_deposits"),
+        StorageAddition::Table("world.kaigi_roster_pages"),
+        StorageAddition::Table("world.kaigi_seats"),
+    ],
+};
+
+/// Commit a pool's capsule class in new governed instructions and storage. The two
+/// digest-only interfaces move to refusal handlers in the same selection.
+pub const PRIVATE_SETTLEMENT_PADDING: Addition = Addition {
+    module: "iroha.private_settlement.padding.v1",
+    instructions: &[
+        ActivatePaddedPrivateSettlementPoolV1::WIRE_ID,
+        RotatePaddedPrivateSettlementPoolPolicyV1::WIRE_ID,
+    ],
+    rebinds: &[
+        ActivatePrivateSettlementPoolV1::WIRE_ID,
+        RotatePrivateSettlementPoolPolicyV1::WIRE_ID,
+    ],
+    storage: &[StorageAddition::Table("world.private_settlement_padding")],
+};
+
+/// SCCP authenticated claim population and per-revision withdrawal budgets.
+pub const SCCP_RISK: Addition = Addition {
+    module: "iroha.sccp.risk.v1",
+    instructions: &[
+        iroha_data_model::isi::sccp::FundSccpReconciliationV1::WIRE_ID,
+        iroha_data_model::isi::sccp::ProveSccpRotationV1::WIRE_ID,
+    ],
+    rebinds: &[
+        "iroha.instruction.v1::sccp::ProveSccpForgedMintV1",
+        "iroha.instruction.v1::sccp::RecordSccpMessage",
+        "iroha.instruction.v1::sccp::SettleSccpV1",
+        "iroha.instruction.v1::sccp::SubmitSccpInboundMessageV1",
+        "iroha.instruction.v1::sccp::SubmitSccpOutboundVoidV1",
+    ],
+    storage: &[
+        StorageAddition::Table("world.sccp_release_at"),
+        StorageAddition::Table("world.sccp_risk"),
+    ],
+};
+
+/// Atomic SoraFS placement, retention, metering, orderbook custody and buyer-receipt successor.
+/// All interfaces retain their canonical wire encoding and the same storage owners.
+pub const SORAFS_RELIABILITY: Addition = Addition {
+    module: "iroha.sorafs.reliability.v1",
+    instructions: &[],
+    rebinds: &[
+        "iroha.instruction.v1::sorafs::ApprovePinManifest",
+        "iroha.instruction.v1::sorafs::BindManifestAlias",
+        "iroha.instruction.v1::sorafs::CancelSorafsOrderbookOrder",
+        "iroha.instruction.v1::sorafs::CompleteReplicationOrder",
+        "iroha.instruction.v1::sorafs::ExpireReplicationOrder",
+        "iroha.instruction.v1::sorafs::IssueReplicationOrder",
+        "iroha.instruction.v1::sorafs::MaintainSorafsOrderbook",
+        "iroha.instruction.v1::sorafs::MatchSorafsOrderbook",
+        "iroha.instruction.v1::sorafs::RecordCapacityTelemetry",
+        "iroha.instruction.v1::sorafs::RecordSorafsOrderbookSettlementReceipt",
+        "iroha.instruction.v1::sorafs::RegisterCapacityDeclaration",
+        "iroha.instruction.v1::sorafs::RegisterPinManifest",
+        "iroha.instruction.v1::sorafs::RetirePinManifest",
+        "iroha.instruction.v1::sorafs::ReviseReplicationOrderAssignments",
+        "iroha.instruction.v1::sorafs::SubmitSorafsOrderbookOrder",
+        "iroha.instruction.v1::sorafs::SubmitSorafsProofOutcome",
+        "iroha.sorafs.v1.publication.assert",
+    ],
+    storage: &[],
+};
+
+/// Priced private settlement (`crate::private_swap`, `specs/private_swap.md`): payment
+/// versus payment between two currencies at the price of a swap pool, each currency staying in
+/// its issuer's private data space. Five instructions, each a new interface: pool registration
+/// and update by the liquidity provider, registration of a priced Prepare barrier by the intent
+/// sponsor, recording of one Commit certificate by any fee-paying account, and release of an
+/// expired registration by any fee-paying account. Four tables, installed empty: swap pools,
+/// priced bundles, the per-pool exclusion key of a live registration, and every pool
+/// transition.
+///
+/// It rebinds nothing: the three ordinary `AtomicPrivateSettlementV1` carriers keep their
+/// handlers and cannot act on a priced bundle. Priced and ordinary settlements share the
+/// baseline note tables (`world.private_settlement_*`), which the baseline already installs.
+/// A new global root may explicitly select it at signed genesis. Otherwise the instructions
+/// remain inactive and the tables stay empty and outside snapshots until a governed change
+/// set activates the module.
+///
+/// TODO: compose this addition with the selected service families (runtime lifecycle,
+/// deferred consent, native captures, child administration, generic carriers) so that a root
+/// that already selected one of them can activate it, and publish its own selected event
+/// definition for `PrivateSwapEventV1`; today the generic addition builder names the baseline
+/// event and a root activates the addition from the baseline family only.
+pub const PRIVATE_SWAP: Addition = Addition {
+    module: "iroha.private_swap.v1",
+    instructions: &[
+        "iroha.private_swap.register_pool.v1",
+        "iroha.private_swap.update_pool.v1",
+        "iroha.private_swap.register_priced_prepare.v1",
+        "iroha.private_swap.record_priced_commit.v1",
+        "iroha.private_swap.release_expired.v1",
+    ],
+    rebinds: &[],
+    storage: &[
+        StorageAddition::Table("world.private_swap_pools"),
+        StorageAddition::Table("world.priced_settlement_bundles"),
+        StorageAddition::Table("world.private_swap_head_locks"),
+        StorageAddition::Table("world.private_swap_transitions"),
+    ],
+};
 
 /// Multisig registration anchored at the identity its specification derives
 /// ([`crate::runtime::multisig_registration`]).
@@ -159,6 +346,23 @@ fn install_child_admin_initial(
     *world.runtime_child_admin_state.get_mut() = value;
     Ok(())
 }
+
+/// Replay-bearing Stock checkpoints and the separately migrated session table.
+pub const STOCK_REPLAY: Addition = Addition {
+    module: "iroha.game.stock_replay.v1",
+    instructions: &iroha_data_model::runtime::STOCK_REPLAY_WIRE_IDS,
+    rebinds: &[],
+    storage: &[StorageAddition::Table("world.replay_game_sessions")],
+};
+
+/// Ordinary ledger with reserve-attributed payout links and a root-local debt index.
+/// The existing ledger table carries the new tags only under this implementation.
+pub const KAGEMUSHA_REDEMPTION: Addition = Addition {
+    module: "iroha.kagemusha.redemption.v1",
+    instructions: &[],
+    rebinds: &[iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID],
+    storage: &[],
+};
 
 /// Spartan verifier installation, activation and payout. The selected ledger successor keeps the
 /// same segregated reserve from acquiring a second verifier family.

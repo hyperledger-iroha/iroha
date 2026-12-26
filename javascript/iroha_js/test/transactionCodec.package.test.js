@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { npmCommand } from "../scripts/npm-command.mjs";
 import { fileURLToPath } from "node:url";
 import * as browserAggregate from "../dist/browser.js";
 import * as distRoot from "../dist/index.js";
@@ -15,6 +16,7 @@ const EXPECTED_EXPORTS = [
   "BrowserTransactionCodecError",
   "browserSignedTransactionHashHex",
   "browserTransactionCodec",
+  "browserTransactionIntentHashHex",
   "browserTransactionPayloadHashHex",
   "buildBrowserExecutableBatchPayload",
   "buildBrowserTransferPayload",
@@ -118,14 +120,13 @@ test("packed browser declarations compile without ambient Node types", () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "iroha-js-browser-types-"));
   try {
     const packed = spawnSync(
-      "npm",
-      [
+      ...npmCommand([
         "pack",
         "--ignore-scripts",
         "--json",
         "--pack-destination",
         tempRoot,
-      ],
+      ]),
       { cwd: packageRoot, encoding: "utf8" },
     );
     assert.equal(
@@ -134,9 +135,8 @@ test("packed browser declarations compile without ambient Node types", () => {
       `npm pack failed:\n${packed.stdout}\n${packed.stderr}`,
     );
     const packResult = JSON.parse(packed.stdout);
-    const tarball = path.join(tempRoot, packResult[0].filename);
-    const extracted = spawnSync("tar", ["-xzf", tarball, "-C", tempRoot], {
-      encoding: "utf8",
+    const extracted = spawnSync("tar", ["-xzf", packResult[0].filename], {
+      cwd: tempRoot, encoding: "utf8",
     });
     assert.equal(
       extracted.status,
@@ -151,7 +151,7 @@ test("packed browser declarations compile without ambient Node types", () => {
     fs.symlinkSync(
       path.join(packageRoot, "node_modules", "buffer"),
       path.join(nodeModules, "buffer"),
-      "dir",
+      process.platform === "win32" ? "junction" : "dir",
     );
     fs.writeFileSync(
       path.join(tempRoot, "consumer.ts"),

@@ -384,3 +384,67 @@ async fn canceled_file_job_retains_exclusive_slot_until_actual_completion() {
     .unwrap();
     assert_eq!(store.run_blocking((), |_| Ok::<_, ()>(())).await, Ok(()));
 }
+
+#[test]
+fn native_approval_policy_digest_names_the_completion_account() {
+    use iroha_crypto::{Algorithm, KeyPair};
+    let account = |seed: u8| {
+        iroha_data_model::account::AccountController::single(
+            KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .clone(),
+        )
+        .account_id()
+        .expect("fixture controller commits")
+    };
+    let digest = native_provider_attestation_approval_policy_digest_v1(&account(1)).unwrap();
+    assert_ne!(digest, [0; 32]);
+    assert_eq!(
+        native_provider_attestation_approval_policy_digest_v1(&account(1)).unwrap(),
+        digest
+    );
+    assert_ne!(
+        native_provider_attestation_approval_policy_digest_v1(&account(2)).unwrap(),
+        digest
+    );
+    // The digest is over the canonical account identity in its own domain.
+    assert_eq!(
+        crate::provider_attestation_journal::domain_hash_norito(
+            b"sorafs.musubi.provider-attestation.native-approval-policy.v1\0",
+            &account(1),
+        ),
+        Some(digest)
+    );
+    // The pin names the approving account, not a key: a 1-of-1 multisig account over the same
+    // key is another approver, so replacing the completion signer with it changes the pin.
+    let member = KeyPair::try_from_seed(vec![1; 32], Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .clone();
+    let same_key_multisig = iroha_data_model::account::AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![iroha_data_model::account::MultisigMember::new(member, 1).unwrap()],
+        )
+        .unwrap(),
+    );
+    assert_ne!(same_key_multisig, account(1));
+    assert_ne!(
+        native_provider_attestation_approval_policy_digest_v1(&same_key_multisig).unwrap(),
+        digest
+    );
+}
+
+#[test]
+fn native_approval_policy_digest_refuses_an_unencodable_or_zero_digest() {
+    assert_eq!(
+        checked_approval_policy_digest(None),
+        Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification)
+    );
+    assert_eq!(
+        checked_approval_policy_digest(Some([0; 32])),
+        Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification)
+    );
+    assert_eq!(checked_approval_policy_digest(Some([7; 32])), Ok([7; 32]));
+}

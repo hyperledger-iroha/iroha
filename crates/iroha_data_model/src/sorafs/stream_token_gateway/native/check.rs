@@ -226,6 +226,12 @@ fn result_binding(
 
 impl StreamTokenGatewayCheckV1 {
     /// Validate bounded subject relations to the surrounding current-policy request.
+    ///
+    /// The expected operator and observer must be different IDs. This check runs before any
+    /// policy is read and an ID does not yield its controller, so it does not compare their keys
+    /// (`specs/account_id_commitment.md` section 6.2, gateway Check rule): key disjointness is
+    /// carried by the current policy, whose `validate()` refuses a key shared between its
+    /// operators and observers, and Core's `roles()` admits only members of that policy.
     pub(super) fn validate_binding(
         &self,
         gateway: [u8; 32],
@@ -235,12 +241,7 @@ impl StreamTokenGatewayCheckV1 {
         use StreamTokenGatewayCheckSubjectV1 as Subject;
 
         self.floor.validate()?;
-        let operators = std::collections::BTreeSet::from([self.expected_operator.clone()]);
-        let observers = std::collections::BTreeSet::from([self.expected_observer.clone()]);
-        if self.challenge == [0; 32]
-            || self.expected_operator == self.expected_observer
-            || !super::controller_keys(&operators).is_disjoint(&super::controller_keys(&observers))
-        {
+        if self.challenge == [0; 32] || self.expected_operator == self.expected_observer {
             return Err(Error::BindingMismatch);
         }
         match &self.subject {

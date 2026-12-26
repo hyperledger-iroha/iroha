@@ -12,7 +12,7 @@
 //! - [`apply_advance`] checks a permissionless `AdvanceSccpLightClientV1` (including `Backfill`)
 //!   and returns a [`state::SccpLcDeltaV1`]; re-proving stored data yields an empty delta and
 //!   conflicting data an error pointing to `ReportSccpLightClientEquivocationV1`;
-//! - [`verify_proof`] checks an inbound or void proof and returns its normalized source event and
+//! - [`verify_proof`] checks a source proof and returns its normalized event and
 //!   the checkpoints to record;
 //! - [`verify_equivocation`] checks two conflicting quorum-valid records and returns the freeze
 //!   reason.
@@ -125,6 +125,8 @@ pub enum SccpLcError {
     Frozen(SccpNetworkV1),
     /// The params are invalid.
     InvalidParams(SccpLightClientParamsError),
+    /// Rebuilding the retained checkpoint index requires an explicitly frozen replacement.
+    CheckpointStrideChangeRequiresFreeze,
     /// A frame is not a canonical headered Norito frame of its type.
     MalformedFrame(&'static str),
     /// A frame exceeds its byte bound.
@@ -239,6 +241,9 @@ impl fmt::Display for SccpLcError {
                 )
             }
             Self::InvalidParams(error) => write!(formatter, "invalid light-client params: {error}"),
+            Self::CheckpointStrideChangeRequiresFreeze => {
+                formatter.write_str("changing the checkpoint stride requires frozen recovery")
+            }
             Self::MalformedFrame(kind) => write!(formatter, "malformed {kind} frame"),
             Self::FrameTooLarge { kind, len, max } => {
                 write!(
@@ -306,12 +311,12 @@ impl From<EthereumLcError> for SccpLcError {
 
 /// Verifier work of one call in the committed `sccp` limit categories of the ZK validity policy (§4.12.1 step 5).
 ///
-/// `proofs` counts inbound and void proofs only; `proof_bytes` counts every verified frame
+/// `proofs` counts source event proofs only. `proof_bytes` counts every verified frame
 /// (proofs, advances and evidence). Core reserves the estimate per transaction and per block
 /// before running the verifier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SccpVerifierWorkV1 {
-    /// Inbound or void proofs.
+    /// Source event proofs, including committee rotations.
     pub proofs: u32,
     /// Verified frame bytes.
     pub proof_bytes: u64,
@@ -358,7 +363,9 @@ fn ensure_supported(network: SccpNetworkV1) -> Result<(), SccpLcError> {
         | SccpNetworkV1::BscMainnet
         | SccpNetworkV1::TonMainnet
         | SccpNetworkV1::TonTestnet => Ok(()),
-        SccpNetworkV1::SoraTaira => Err(SccpLcError::UnsupportedNetwork(network)),
+        SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
+            Err(SccpLcError::UnsupportedNetwork(network))
+        }
     }
 }
 
@@ -496,17 +503,17 @@ pub fn initialize_light_client<V: SccpLcStateView + ?Sized>(
 }
 
 /// Check an enacted `InitializeLightClient` (§4.14.3) against stored state and return what to
-/// write, including what to delete first.
+/// write and which history must disappear before activation.
 ///
-/// - `expected = Absent`: no light client is installed. Anything stored for the network is
-///   orphaned, so the result purges it ([`SccpLcPurgeV1::DiscardUnvetted`]).
+/// - `expected = Absent`: no light client is installed. Core additionally checks that this
+///   network has no orphaned history before publishing the bootstrap.
 /// - `expected = Unusable` and the installed light client is frozen: its learned sets and
 ///   non-Parliament checkpoints may be forged, so the result purges them
 ///   ([`SccpLcPurgeV1::DiscardUnvetted`]); Parliament checkpoints stay.
 /// - `expected = Unusable` and the installed light client aged beyond its weak-subjectivity
 ///   bound without a freeze: stored sets and checkpoints stay ([`SccpLcPurgeV1::KeepStored`]) so
-///   old burns remain provable, and its newest set is recorded as superseded when its source
-///   period ended, so set retention can prune it.
+///   old burns remain provable. The checkpoint stride must stay unchanged. Its newest set is
+///   recorded as superseded when its source period ended, so set retention can prune it.
 ///
 /// The bootstrap is checked by [`verify_bootstrap_with_profiles`] (fresh at `taira_now_ms`), and
 /// its set and checkpoint must not conflict with a stored record that survives the purge.
@@ -645,7 +652,7 @@ pub fn apply_advance_with_profiles<V: SccpLcStateView + ?Sized>(
     }
 }
 
-/// Verify an inbound or void proof with the newest compiled profiles.
+/// Verify a source event proof with the newest compiled profiles.
 ///
 /// See [`verify_proof_with_profiles`].
 ///
@@ -667,8 +674,12 @@ pub fn verify_proof<V: SccpLcStateView + ?Sized>(
     )
 }
 
-/// Verify an inbound or void proof against stored data (§4.12, §4.16) and return the normalized
+/// Verify a source proof against stored data (§4.10, §4.12, §4.16) and return the normalized
 /// source event and the checkpoints (origin `Proof`) to record.
+///
+/// `route` is the profile whose route the event belongs to. Its light client, chain profile and
+/// proof frame are those of its source chain ([`SccpNetworkV1::source_chain`]); a transfer event
+/// must carry a payload of `route` itself.
 ///
 /// The caller checks the event kind, the emitter against the revision's deployment and the
 /// event fields against the payload.
@@ -679,10 +690,11 @@ pub fn verify_proof<V: SccpLcStateView + ?Sized>(
 pub fn verify_proof_with_profiles<V: SccpLcStateView + ?Sized>(
     profiles: &SccpChainProfilesV1,
     view: &V,
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     proof: &SccpSourceProofBytesV1,
     taira_now_ms: u64,
 ) -> Result<SccpVerifiedProofV1, SccpLcError> {
+    let network = route.source_chain();
     ensure_supported(network)?;
     let light_client = usable_light_client(view, network)?;
     check_frame_len(
@@ -708,6 +720,7 @@ pub fn verify_proof_with_profiles<V: SccpLcStateView + ?Sized>(
                 .ton_for(network)
                 .ok_or(SccpLcError::UnsupportedNetwork(network))?,
             view,
+            route,
             &proof,
             taira_now_ms,
         ),
@@ -809,7 +822,7 @@ pub fn verify_equivocation_with_profiles<V: SccpLcStateView + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`SccpLcError::NotInstalled`] or [`SccpLcError::UnsupportedNetwork`].
+/// Rejects unavailable or mismatched clients and missing or invalid TON signing epochs.
 pub fn is_aged<V: SccpLcStateView + ?Sized>(
     view: &V,
     network: SccpNetworkV1,
@@ -824,43 +837,15 @@ pub fn is_aged<V: SccpLcStateView + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`SccpLcError::NotInstalled`] or [`SccpLcError::UnsupportedNetwork`].
+/// Rejects unavailable or mismatched clients and missing or invalid TON signing epochs.
 pub fn is_aged_with_profiles<V: SccpLcStateView + ?Sized>(
     profiles: &SccpChainProfilesV1,
     view: &V,
     network: SccpNetworkV1,
     taira_now_ms: u64,
 ) -> Result<bool, SccpLcError> {
-    let light_client = view
-        .light_client(network)
-        .ok_or(SccpLcError::NotInstalled(network))?;
-    is_installed_aged(profiles, view, &light_client, network, taira_now_ms)
-}
-
-fn is_installed_aged<V: SccpLcStateView + ?Sized>(
-    profiles: &SccpChainProfilesV1,
-    view: &V,
-    light_client: &SccpLightClientV1,
-    network: SccpNetworkV1,
-    taira_now_ms: u64,
-) -> Result<bool, SccpLcError> {
-    match network {
-        SccpNetworkV1::EthereumMainnet => Ok(ethereum::is_aged(
-            &profiles.ethereum,
-            light_client,
-            taira_now_ms,
-        )),
-        SccpNetworkV1::BscMainnet => Ok(bsc::is_aged(light_client, taira_now_ms)),
-        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => Ok(ton::is_aged(
-            profiles
-                .ton_for(network)
-                .ok_or(SccpLcError::UnsupportedNetwork(network))?,
-            view,
-            light_client,
-            taira_now_ms,
-        )),
-        SccpNetworkV1::SoraTaira => Err(SccpLcError::UnsupportedNetwork(network)),
-    }
+    weak_subjectivity_deadline_ms_with_profiles(profiles, view, network)
+        .map(|deadline| taira_now_ms >= deadline)
 }
 
 /// Weak-subjectivity deadline of the installed light client with the newest compiled profiles.
@@ -869,7 +854,7 @@ fn is_installed_aged<V: SccpLcStateView + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`SccpLcError::NotInstalled`] or [`SccpLcError::UnsupportedNetwork`].
+/// Rejects unavailable or mismatched clients and missing or invalid TON signing epochs.
 pub fn weak_subjectivity_deadline_ms<V: SccpLcStateView + ?Sized>(
     view: &V,
     network: SccpNetworkV1,
@@ -882,73 +867,161 @@ pub fn weak_subjectivity_deadline_ms<V: SccpLcStateView + ?Sized>(
 ///
 /// # Errors
 ///
-/// Returns [`SccpLcError::NotInstalled`] or [`SccpLcError::UnsupportedNetwork`].
+/// Rejects unavailable or mismatched clients and missing or invalid TON signing epochs.
 pub fn weak_subjectivity_deadline_ms_with_profiles<V: SccpLcStateView + ?Sized>(
     profiles: &SccpChainProfilesV1,
     view: &V,
     network: SccpNetworkV1,
 ) -> Result<u64, SccpLcError> {
-    let light_client = view
+    let client = view
         .light_client(network)
         .ok_or(SccpLcError::NotInstalled(network))?;
-    ensure_supported(network)?;
-    Ok(match network {
-        SccpNetworkV1::BscMainnet => bsc::weak_subjectivity_deadline_ms(&light_client),
+    signing_deadline(
+        profiles,
+        || view.consensus_set(network, client.head.latest_set_id),
+        network,
+        &client,
+        &prepared::LcMemory::detached(),
+    )
+    .map_err(|error| detached_attempt(&error))
+}
+
+/// Compute the signing deadline of an installed or staged client using the executing
+/// profile and the original allocation pool for its stored TON epoch (§4.13.2).
+/// The profile support horizon is a separate upper bound.
+///
+/// # Errors
+/// Rejects the wrong network, a missing or invalid TON epoch, or the original
+/// resource refusal. Local refusal cannot establish either freshness or expiry.
+pub fn weak_subjectivity_deadline_ms_admitted<V: SccpLcStateView + ?Sized>(
+    profiles: &SccpChainProfilesV1,
+    view: &V,
+    network: SccpNetworkV1,
+    client: &SccpLightClientV1,
+    budget: &iroha_allocation::AllocationBudget,
+    maximum: usize,
+) -> Result<u64, prepared::SccpLcAttemptErrorV1> {
+    signing_deadline(
+        profiles,
+        || view.consensus_set(network, client.head.latest_set_id),
+        network,
+        client,
+        &prepared::LcMemory::admitted(budget, maximum),
+    )
+}
+
+/// Exact exclusive deadline of a staged replacement (§4.13.1). Both the
+/// original installation and a snapshot recheck use the selected profile
+/// and the same borrowed, unsuperseded signing set.
+///
+/// # Errors
+/// Rejects a missing or inconsistent bootstrap set, unsupported profile,
+/// malformed epoch or refusal by the enclosing allocation pool.
+pub fn recovery_deadline_ms_admitted(
+    profiles: &SccpChainProfilesV1,
+    client: &SccpLightClientV1,
+    set: state::SccpLcConsensusSetRefV1<'_>,
+    budget: &iroha_allocation::AllocationBudget,
+    maximum: usize,
+) -> Result<u64, prepared::SccpLcAttemptErrorV1> {
+    let network = client.params.network;
+    let support = profiles
+        .supported_until_ms(network)
+        .ok_or(SccpLcError::UnsupportedNetwork(network))?;
+    if set.set_id != client.head.latest_set_id || !set.is_current() {
+        return Err(prepared::SccpLcAttemptErrorV1::Invariant(
+            "invalid bootstrap set",
+        ));
+    }
+    let deadline = signing_deadline(
+        profiles,
+        || Some(set),
+        network,
+        client,
+        &prepared::LcMemory::admitted(budget, maximum),
+    )?;
+    Ok(support.min(deadline))
+}
+
+fn signing_deadline<'a>(
+    profiles: &SccpChainProfilesV1,
+    set: impl FnOnce() -> Option<state::SccpLcConsensusSetRefV1<'a>>,
+    network: SccpNetworkV1,
+    client: &SccpLightClientV1,
+    memory: &prepared::LcMemory<'_>,
+) -> Result<u64, prepared::SccpLcAttemptErrorV1> {
+    if client.params.network != network {
+        return Err(SccpLcError::NetworkMismatch {
+            expected: network,
+            found: client.params.network,
+        }
+        .into());
+    }
+    match network {
+        SccpNetworkV1::EthereumMainnet => Ok(ethereum::weak_subjectivity_deadline_ms(
+            &profiles.ethereum,
+            client,
+        )),
+        SccpNetworkV1::BscMainnet => Ok(bsc::weak_subjectivity_deadline_ms(client)),
         SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => {
-            ton::weak_subjectivity_deadline_ms(
+            ton::weak_subjectivity_deadline_ms_native(
                 profiles
                     .ton_for(network)
                     .ok_or(SccpLcError::UnsupportedNetwork(network))?,
-                view,
-                &light_client,
+                set(),
+                client,
+                memory,
             )
         }
-        _ => ethereum::weak_subjectivity_deadline_ms(&profiles.ethereum, &light_client),
-    })
+        SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
+            Err(SccpLcError::UnsupportedNetwork(network).into())
+        }
+    }
 }
 
-/// Check an enacted `InstallTrustedCheckpoint` (§4.14.3) and return the checkpoint to write.
+/// Pin a previously authenticated historical ETH or BSC checkpoint for recovery (§4.14.3).
 ///
-/// TON is refused: its light client reads no checkpoints (old masterchain blocks are reached
-/// through `OldMcBlocksInfo`), so a checkpoint would recover nothing. Otherwise the light client
-/// must be installed (frozen or aged is allowed: the action recovers burns),
-/// the block hash and root must be nonzero, and a stored checkpoint at the same height must
-/// describe the same block ([`state::same_checkpoint_block`]). The result has `origin: Parliament`, so an identical stored checkpoint is
-/// upgraded to a permanent one. The weak-subjectivity bound does not apply.
+/// A submitter must first bring the anchor into the light client with ordinary finality or
+/// verified backfill. Parliament can make it permanent, but cannot supply a block, add a
+/// missing state root or turn a disputed checkpoint into one that would survive a freeze.
+/// No new signature is checked, so a retained checkpoint can be pinned after its set ages.
 ///
 /// # Errors
 ///
-/// Returns [`SccpLcError::CheckpointsUnused`] for TON, [`SccpLcError::NotInstalled`],
-/// [`SccpLcError::MalformedFrame`] for a zero hash or root, or
-/// [`SccpLcError::ConflictsWithStoredData`].
+/// Refuses an absent, frozen or unsupported client, a non-historical anchor, a missing
+/// checkpoint and any difference from the stored data (including optional-root presence).
 pub fn verify_trusted_checkpoint<V: SccpLcStateView + ?Sized>(
     view: &V,
     network: SccpNetworkV1,
     data: &SccpLcCheckpointDataV1,
     taira_now_ms: u64,
 ) -> Result<SccpLcCheckpointV1, SccpLcError> {
-    if !network.is_external() {
-        return Err(SccpLcError::UnsupportedNetwork(network));
-    }
+    ensure_supported(network)?;
     if network.is_ton() {
         return Err(SccpLcError::CheckpointsUnused(network));
     }
-    view.light_client(network)
-        .ok_or(SccpLcError::NotInstalled(network))?;
-    if data.block_hash == [0; 32] || data.receipts_or_tx_root == [0; 32] {
+    let client = usable_light_client(view, network)?;
+    let head = client.head.latest_finalized;
+    if data.block_hash == [0; 32]
+        || data.receipts_or_tx_root == [0; 32]
+        || data.state_root == Some([0; 32])
+        || data.source_height >= head.source_height
+        || data.source_time_ms >= head.source_time_ms
+        || data.source_time_ms > taira_now_ms
+    {
         return Err(SccpLcError::MalformedFrame("trusted checkpoint"));
     }
-    if let Some(stored) = view.checkpoint(network, data.source_height)
-        && !state::same_checkpoint_block(&stored.data, data)
-    {
+    let source_height = data.source_height;
+    let stored = view
+        .checkpoint(network, source_height)
+        .ok_or(SccpLcError::UnknownCheckpoint { source_height })?;
+    if stored.data != *data {
         return Err(SccpLcError::ConflictsWithStoredData(
-            SccpLcConflictV1::Checkpoint {
-                source_height: data.source_height,
-            },
+            SccpLcConflictV1::Checkpoint { source_height },
         ));
     }
     Ok(SccpLcCheckpointV1 {
-        data: *data,
+        data: stored.data,
         recorded_at_taira_ms: taira_now_ms,
         origin: SccpLcCheckpointOriginV1::Parliament,
     })
@@ -982,15 +1055,16 @@ pub fn advance_work(
     .with_frame_bytes(advance.len()))
 }
 
-/// Work estimate of an inbound or void proof, from its frame alone.
+/// Work estimate of a source event proof of `route`, from its frame alone.
 ///
 /// # Errors
 ///
 /// Returns a frame error for an undecodable proof.
 pub fn proof_work(
-    network: SccpNetworkV1,
+    route: SccpNetworkV1,
     proof: &SccpSourceProofBytesV1,
 ) -> Result<SccpVerifierWorkV1, SccpLcError> {
+    let network = route.source_chain();
     ensure_supported(network)?;
     let decoded = SccpSourceProofV1::from_frame(proof.as_bytes())?;
     decoded.expect_network(network)?;
@@ -1142,9 +1216,9 @@ mod tests {
         let head = SccpLcHeadV1 {
             latest_set_id: 1,
             latest_finalized: SccpLcPointV1 {
-                source_height: 10,
-                block_hash: [1; 32],
-                source_time_ms: 3,
+                source_height: 11,
+                block_hash: [3; 32],
+                source_time_ms: 4,
             },
             last_progress_taira_ms: 0,
         };
@@ -1163,7 +1237,35 @@ mod tests {
                 checkpoints: Vec::new(),
             },
         );
-        let installed = verify_trusted_checkpoint(&memory, network, &data, 5).expect("installs");
+        assert_eq!(
+            verify_trusted_checkpoint(&memory, network, &data, 5),
+            Err(SccpLcError::UnknownCheckpoint { source_height: 10 })
+        );
+        memory.record_checkpoints(
+            network,
+            &[SccpLcCheckpointV1 {
+                data,
+                recorded_at_taira_ms: 4,
+                origin: SccpLcCheckpointOriginV1::Backfill,
+            }],
+        );
+        assert!(verify_trusted_checkpoint(&memory, network, &data, 2).is_err());
+        for invalid in [
+            SccpLcCheckpointDataV1 {
+                source_height: 11,
+                ..data
+            },
+            SccpLcCheckpointDataV1 {
+                source_time_ms: 4,
+                ..data
+            },
+        ] {
+            assert_eq!(
+                verify_trusted_checkpoint(&memory, network, &invalid, 5),
+                Err(SccpLcError::MalformedFrame("trusted checkpoint"))
+            );
+        }
+        let installed = verify_trusted_checkpoint(&memory, network, &data, 5).expect("pins");
         assert_eq!(installed.origin, SccpLcCheckpointOriginV1::Parliament);
         assert_eq!(installed.recorded_at_taira_ms, 5);
         memory.record_checkpoints(network, &[installed]);
@@ -1172,7 +1274,11 @@ mod tests {
         conflicting.block_hash = [9; 32];
         let mut other_root = data;
         other_root.receipts_or_tx_root = [8; 32];
-        for conflicting in [conflicting, other_root] {
+        let injected_root = SccpLcCheckpointDataV1 {
+            state_root: Some([5; 32]),
+            ..data
+        };
+        for conflicting in [conflicting, other_root, injected_root] {
             assert_eq!(
                 verify_trusted_checkpoint(&memory, network, &conflicting, 6),
                 Err(SccpLcError::ConflictsWithStoredData(

@@ -32,17 +32,13 @@ pub use asynchronous::{AsyncQueryBuilderExt, QueryStream};
 use eyre::{Report, Result, eyre};
 use http::{StatusCode, header::CONTENT_TYPE};
 use iroha_data_model::query::QueryOutputBatchBoxTuple;
+pub use iroha_payment::query::QueryError;
+use iroha_payment::query::decode_query_failure;
 use iroha_torii_shared::{
     ErrorEnvelope, PipelineTransactionDetailsResponse, route_catalog as torii_routes,
 };
-use iroha_version::codec::EncodeVersioned;
 use norito::{codec::Encode as _, json};
-use std::{
-    collections::HashMap,
-    fmt::Debug,
-    num::NonZeroU64,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, fmt::Debug, num::NonZeroU64, time::Duration};
 pub use transaction_details_candidate::transaction_details_candidate_response_v1;
 use url::Url;
 
@@ -232,43 +228,12 @@ impl ClientQueryRequestHead {
             .body(body)
     }
     fn sign_and_encode(&self, query: QueryRequest) -> Result<Vec<u8>, QueryError> {
-        let creation_time_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| QueryError::Other(eyre!("system clock precedes Unix epoch: {error}")))?
-            .as_millis()
-            .try_into()
-            .map_err(|_| QueryError::Other(eyre!("query creation time exceeds u64")))?;
-        let time_to_live_ms = NonZeroU64::new(
-            crate::config::DEFAULT_QUERY_TIME_TO_LIVE
-                .as_millis()
-                .try_into()
-                .map_err(|_| QueryError::Other(eyre!("query TTL exceeds u64")))?,
-        )
-        .ok_or_else(|| QueryError::Other(eyre!("query TTL must be nonzero")))?;
-        let mut nonce = [0_u8; 32];
-        for _ in 0..16 {
-            rand::rand_core::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut nonce)
-                .map_err(|error| QueryError::Other(eyre!("query nonce OS RNG failed: {error}")))?;
-            if nonce != [0_u8; 32] {
-                break;
-            }
-        }
-        if nonce == [0_u8; 32] {
-            return Err(QueryError::Other(eyre!(
-                "query nonce OS RNG repeatedly returned the forbidden all-zero value"
-            )));
-        }
-        let with_auth = query.with_authority(
+        iroha_payment::query::sign_and_encode(
             self.network_id,
-            self.account_id.clone(),
-            creation_time_ms,
-            time_to_live_ms,
-            nonce,
-        );
-        let query = with_auth
-            .try_sign(&self.key_pair)
-            .map_err(|err| QueryError::Other(eyre!("failed to sign query request: {err}")))?;
-        Ok(query.encode_versioned())
+            &self.account_id,
+            &self.key_pair,
+            query,
+        )
     }
 }
 /// Decode a raw response from the node's query endpoint
@@ -295,88 +260,6 @@ fn decode_query_response(resp: &http::Response<Vec<u8>>) -> QueryResult<QueryRes
             decode_query_response_body(body)
         }
         _ => Err(decode_query_failure(resp)),
-    }
-}
-/// Decode the public Torii failure contract without inventing query-store state.
-/// Only a named absence code with its typed selector reports query absence.
-/// Typed absence details require the matching code and HTTP 404. This observation
-/// does not prove non-execution; generic status codes and diagnostics establish no state.
-fn decode_query_failure(response: &http::Response<Vec<u8>>) -> QueryError {
-    const MAX_ERROR_BYTES: usize = 64 * 1024;
-    let protocol_error = |reason: &str| {
-        QueryError::Other(eyre!("query HTTP {} failure {reason}", response.status()))
-    };
-    let content_type_values = response.headers().get_all(CONTENT_TYPE);
-    let mut content_types = content_type_values.iter();
-    let content_type = content_types.next().map(http::HeaderValue::as_bytes);
-    if content_types.next().is_some() {
-        return protocol_error("requires exactly one Content-Type header");
-    }
-    let body = response.body();
-    if body.is_empty() || body.len() > MAX_ERROR_BYTES {
-        return protocol_error("requires a nonempty error envelope of at most 65536 bytes");
-    }
-    let envelope = match content_type {
-        Some(b"application/x-norito") => {
-            match norito::decode_canonical_with_limits::<ErrorEnvelope>(
-                body,
-                norito::canonical_decode_limits(body.len()),
-            ) {
-                Ok(envelope) => envelope,
-                Err(_) => return protocol_error("is not one canonical Norito ErrorEnvelope"),
-            }
-        }
-        Some(b"application/json") => match json::from_slice::<ErrorEnvelope>(body) {
-            Ok(envelope) => envelope,
-            Err(_) => return protocol_error("is not one JSON ErrorEnvelope"),
-        },
-        _ => return protocol_error("requires application/x-norito or application/json"),
-    };
-    let missing_asset = envelope
-        .details
-        .as_ref()
-        .and_then(|details| details.query_asset_not_found.as_ref());
-    let missing_settlement = envelope
-        .details
-        .as_ref()
-        .and_then(|details| details.query_settlement_receipt_not_found.as_ref());
-    if missing_asset.is_some() && missing_settlement.is_some() {
-        return protocol_error("carries ambiguous query absence selectors");
-    }
-    if envelope.code() == "query_settlement_receipt_not_found" {
-        if response.status() != StatusCode::NOT_FOUND {
-            return protocol_error("claims settlement receipt absence without HTTP 404");
-        }
-        let Some(settlement_id) = missing_settlement else {
-            return protocol_error("claims settlement receipt absence without its typed identity");
-        };
-        return QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
-            crate::data_model::query::error::FindError::SettlementReceipt(settlement_id.clone()),
-        )));
-    }
-    if missing_settlement.is_some() {
-        return protocol_error("carries settlement receipt absence details without its named code");
-    }
-    if envelope.code() == "query_asset_not_found" {
-        if response.status() != StatusCode::NOT_FOUND {
-            return protocol_error("claims asset absence without HTTP 404");
-        }
-        let Some(asset_id) = missing_asset else {
-            return protocol_error("claims asset absence without its typed asset identity");
-        };
-        return QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
-            crate::data_model::query::error::FindError::Asset(Box::new(asset_id.clone())),
-        )));
-    }
-    if missing_asset.is_some() {
-        return protocol_error("carries asset absence details without query_asset_not_found code");
-    }
-    // ErrorEnvelope is the node's public, redacted diagnostic. Never display
-    // unparsed upstream bytes or infer ValidationFail variants from status alone.
-    QueryError::Http {
-        status: response.status(),
-        code: envelope.code().to_owned(),
-        message: envelope.message().to_owned(),
     }
 }
 /// Decode `QueryResponse` from a canonical Norito byte body.
@@ -525,51 +408,6 @@ impl QueryCursor {
             }),
         }
     }
-}
-/// Different errors as a result of query response handling
-#[derive(Debug, thiserror::Error)]
-pub enum QueryError {
-    /// A server rejection decoded from one canonical public error envelope.
-    #[error("query failed; HTTP {status}; {code}: {message}")]
-    Http {
-        /// HTTP status returned by the server.
-        status: StatusCode,
-        /// Machine-readable error code from the validated envelope.
-        code: String,
-        /// Public diagnostic from the validated envelope.
-        message: String,
-    },
-    /// Query validation error
-    #[error("query validation error: {0}")]
-    Validation(#[from] ValidationFail),
-    /// Iterable query response has an invalid batch shape: {0}
-    #[error("iterable query response has an invalid batch shape: {0}")]
-    ResponseShape(#[from] iroha_data_model::query::builder::TypedBatchDowncastError),
-    /// A structured SDK operation failure, including original canonical decoder custody.
-    #[error("{0}")]
-    Sdk(#[from] crate::Error),
-    /// A singular query response carried an output of a different type.
-    #[error("singular query response has an unexpected output type: {0}")]
-    UnexpectedOutput(String),
-    /// The node reported more rows than it returned and offered no continuation cursor.
-    ///
-    /// Torii returns only the first batch of an iterable query in its ephemeral
-    /// cursor mode. Every delivered row was yielded before this error; narrow
-    /// the query, or read the collection through [`crate::collections`].
-    #[error(
-        "the node returned only part of the iterable query result and no continuation cursor{}",
-        remaining_items.map_or_else(String::new, |remaining| format!(" ({remaining} more rows)"))
-    )]
-    Truncated {
-        /// Exact number of undelivered rows, when the node reported it.
-        remaining_items: Option<u64>,
-    },
-    /// Lower-level transport or decoding error, preserving its original diagnostic.
-    ///
-    /// This is an explicit source because transparent forwarding would skip an
-    /// [`eyre::Report`]'s root error when exposing the source chain.
-    #[error("{0}")]
-    Other(#[from] eyre::Error),
 }
 impl From<ResponseReport> for QueryError {
     #[inline]
@@ -1591,6 +1429,7 @@ pub(crate) mod query_errors_handling {
     fn execute_signed_query_raw_sets_accept_header() {
         let (account_id, key_pair) = gen_account_in("wonderland");
         let client = Client {
+            account_multisig_policy: None,
             account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
             chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
             network_id: crate::client::test_network_id(),
@@ -1660,6 +1499,7 @@ pub(crate) mod query_errors_handling {
     fn execute_signed_query_raw_rejects_incompatible_data_model_version_before_query_request() {
         let (account_id, key_pair) = gen_account_in("wonderland");
         let client = Client {
+            account_multisig_policy: None,
             account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
             chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
             network_id: crate::client::test_network_id(),
@@ -1737,6 +1577,7 @@ pub(crate) mod query_errors_handling {
         ] {
             let (account_id, key_pair) = gen_account_in("wonderland");
             let client = Client {
+                account_multisig_policy: None,
                 account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
                 chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
                 network_id: crate::client::test_network_id(),
@@ -1807,6 +1648,7 @@ pub(crate) mod query_errors_handling {
     fn compatible_client_with_conflicting_wire_headers() -> Client {
         let (account_id, key_pair) = gen_account_in("wonderland");
         Client {
+            account_multisig_policy: None,
             account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
             chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
             network_id: crate::client::test_network_id(),

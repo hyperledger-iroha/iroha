@@ -3,6 +3,7 @@
 //! G2"; `specs/live_runtime_upgrades.md` §4, §6, §7.1).
 //!
 //! The typed custom parameters `content_policy_v1` ([`ContentPolicyV1`]),
+//! `deployment_route_policy_v1`,
 //! `settlement_router_policy_v1` ([`SettlementRouterPolicyV1`]) and `nexus_quota_policy_v1`
 //! ([`NexusQuotaPolicyV1`]) are behaviour this release adds after its frozen baseline. A root
 //! recognizes one only while its selection activates the
@@ -47,7 +48,8 @@ use iroha_data_model::{
 use mv::storage::StorageReadOnly as _;
 
 use super::catalog::parameters::{
-    CONTENT_POLICY, NEXUS_QUOTA_POLICY, ParameterAddition, SETTLEMENT_ROUTER_POLICY,
+    CONTENT_POLICY, DEPLOYMENT_ROUTE_POLICY, NEXUS_QUOTA_POLICY, ParameterAddition,
+    SETTLEMENT_ROUTER_POLICY,
 };
 use crate::{
     pipeline_gas_policy::{ParameterIngressError, ParameterRetentionError},
@@ -99,8 +101,28 @@ static SETTLEMENT_ROUTER: LazyLock<Recognized> =
     LazyLock::new(|| Recognized::of(&SETTLEMENT_ROUTER_POLICY));
 static NEXUS_QUOTAS: LazyLock<Recognized> = LazyLock::new(|| Recognized::of(&NEXUS_QUOTA_POLICY));
 
-fn all() -> [&'static Recognized; 3] {
-    [&*CONTENT, &*SETTLEMENT_ROUTER, &*NEXUS_QUOTAS]
+static DEPLOYMENT_ROUTE: LazyLock<Recognized> =
+    LazyLock::new(|| Recognized::of(&DEPLOYMENT_ROUTE_POLICY));
+
+/// Return the committed bytes only after governed activation. The router
+/// retains the original decoder's resource refusal when reading the payload.
+pub(crate) fn deployment_route_parameter<'a>(
+    selection: &RootSelectionV1,
+    parameters: &'a Parameters,
+) -> Option<&'a CustomParameter> {
+    DEPLOYMENT_ROUTE
+        .by(selection)
+        .then(|| DEPLOYMENT_ROUTE.stored(parameters))
+        .flatten()
+}
+
+fn all() -> [&'static Recognized; 4] {
+    [
+        &*CONTENT,
+        &*SETTLEMENT_ROUTER,
+        &*NEXUS_QUOTAS,
+        &*DEPLOYMENT_ROUTE,
+    ]
 }
 
 /// The readers' identities of the typed parameter named `name`, if this release adds it.

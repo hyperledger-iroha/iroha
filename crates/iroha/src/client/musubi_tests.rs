@@ -17,7 +17,6 @@ use iroha_data_model::{
         MusubiReleaseSelectionStateV1, MusubiReleaseYankV1, MusubiResolutionProofV1,
         MusubiResolverReleaseRowV1, MusubiStorageAvailabilityV1, MusubiVerificationLockV1,
         MusubiVerificationNodeV1, MusubiVersionComparatorV1, MusubiVersionReqV1, MusubiVersionV1,
-        validate_musubi_account_id_v1,
     },
 };
 #[test]
@@ -30,36 +29,35 @@ fn transaction_boundary_exact_release_json_fits_the_musubi_query_cap() {
             .parse()
             .expect("maximal fixture name")
     }
-    fn near_limit_account() -> (AccountId, KeyPair) {
+    fn near_limit_controller() -> (AccountId, MultisigPolicy, KeyPair) {
         let members = (0_u16..256)
             .map(|index| {
                 let mut seed = [0xC7; 32];
                 seed[..2].copy_from_slice(&index.to_le_bytes());
                 let keypair = KeyPair::try_from_seed(seed.to_vec(), Algorithm::Ed25519)
-                    .expect("near-limit account keypair");
+                    .expect("near-limit controller keypair");
                 MultisigMember::new(keypair.public_key().clone(), 1)
-                    .expect("near-limit account member")
+                    .expect("near-limit controller member")
             })
             .collect::<Vec<_>>();
         for count in (1..=members.len()).rev() {
-            let account = AccountId::new_multisig(
-                MultisigPolicy::new(1, members[..count].to_vec())
-                    .expect("near-limit account policy"),
-            );
-            let encoded =
-                norito::to_bytes(&account).expect("near-limit account canonical encoding");
+            let policy = MultisigPolicy::new(1, members[..count].to_vec())
+                .expect("near-limit controller policy");
+            let account = AccountId::new_multisig(policy.clone());
+            let encoded = norito::encode_canonical(
+                &iroha_data_model::account::AccountController::Multisig(policy.clone()),
+            )
+            .expect("near-limit controller canonical encoding");
             if encoded.len() <= MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 {
                 assert!(
                     encoded.len() > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 - 256,
-                    "fixture must exercise the account bound"
+                    "fixture must exercise the controller bound"
                 );
-                validate_musubi_account_id_v1(&account)
-                    .expect("near-limit account is legal in Musubi");
                 let mut signer_seed = [0xC7; 32];
                 signer_seed[..2].copy_from_slice(&0_u16.to_le_bytes());
                 let signer = KeyPair::try_from_seed(signer_seed.to_vec(), Algorithm::Ed25519)
-                    .expect("near-limit account signer");
-                return (account, signer);
+                    .expect("near-limit controller signer");
+                return (account, policy, signer);
             }
         }
         panic!("at least one multisig member must fit the Musubi account bound");
@@ -202,7 +200,7 @@ fn transaction_boundary_exact_release_json_fits_the_musubi_query_cap() {
     let network_id = test_network_id();
     let namespace = MusubiNamespaceV1::new(&format!("{root_domain_text}.n"))
         .expect("maximal domain-qualified namespace");
-    let (publisher, publisher_signer) = near_limit_account();
+    let (publisher, publisher_policy, publisher_signer) = near_limit_controller();
     let transaction_frame_len = |dependency_count: usize| {
         let publication = publication_for(dependency_count);
         publication
@@ -217,7 +215,8 @@ fn transaction_boundary_exact_release_json_fits_the_musubi_query_cap() {
         )
         .with_instructions([instruction]);
         builder.set_creation_time(Duration::from_millis(1));
-        let signed = builder.sign_multisig([publisher_signer.private_key()]);
+        let signed =
+            builder.sign_multisig_with_policy(&publisher_policy, [publisher_signer.private_key()]);
         norito::encode_canonical(&signed)
             .expect("canonical signed publication transaction frame")
             .len()

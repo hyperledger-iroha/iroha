@@ -363,6 +363,7 @@ public final class ConnectSession: @unchecked Sendable {
                 appPublicKey: securityBinding.appKeyPair.publicKey,
                 walletCiphertext: approve.walletCiphertext,
                 accountID: approve.accountID,
+                accountPublicKey: approve.accountPublicKey,
                 permissions: approve.permissions,
                 proof: approve.proof,
                 relayAuthHash: relayAuth,

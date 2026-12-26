@@ -72,6 +72,24 @@ function fieldMap(row) {
   return Object.fromEntries(row.fields.map(({ label, value }) => [label, value]));
 }
 
+test("the generic signing prompt refuses settlement even in mixed instruction lists", () => {
+  const { vectors } = JSON.parse(readFileSync(new URL("fixtures/game-v1-codec.json", import.meta.url)));
+  const value = name => vectors.find(row => row.name === name).value;
+  const proof = value("ExecutionProofEnvelopeV1");
+  const session_id = proof.statement.session_id;
+  const settlement = { SettleGameSessionV1: { session_id, proof, outcome: value("GameOutcomeV1") } };
+  const stock = { SettleStockSessionV1: settlement.SettleGameSessionV1 };
+  const claim = { ClaimGamePayoutV1: { ...value("ClaimGamePayoutV1"), destination: ISSUER } };
+  const start = { StartGameSessionV1: { session_id } };
+  for (const instructions of [[settlement], [start, settlement], [stock], [start, stock], [claim]]) {
+    const draft = draftFor(instructions);
+    assert.throws(
+      () => reviewTransactionPayload(draft.payloadBytes, { networkId: NETWORK_ID, authority: ISSUER }),
+      /requires verified wallet settlement review/,
+    );
+  }
+});
+
 baseTest("sanitizeReviewText escapes control, bidi and line-separator characters and bounds text", () => {
   assert.equal(sanitizeReviewText("plain"), "plain");
   assert.equal(

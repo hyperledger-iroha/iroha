@@ -336,7 +336,21 @@ Iroha can group signatures by scheme during block validation and verify them in 
   - BLS: same‑message aggregates plus multi‑message aggregates over distinct payloads; deterministic per‑signature bisection remains the fallback when an aggregate fails.
 
 - Determinism:
-  - The raw ML-DSA batch verifier checks tuples in caller-supplied order and returns on the first failure. It requires no random seed.
+  - Both ML-DSA batch verifiers bind each message, signature and public key
+    by input position. Every tuple must pass its own challenge check. Consecutive
+    byte-identical encoded keys share a matrix and transformed public vector
+    for that run. For recurring signers, `pqc_verify_prepared_batch_deterministic`
+    takes immutable, caller-owned keys for the selected suite. All keys in
+    a batch can be distinct. There is no process-wide key cache.
+  - Both paths schedule windows of up to 128 signatures and 8 MiB of messages.
+    Each window takes the longest prefix that fits both limits. A message
+    larger than 8 MiB runs alone. A failure rejects the batch before any
+    work starts on the next window or run.
+  - With the `rayon` feature, up to eight participants process windows starting
+    at four singleton encoded keys or 16 signatures with prepared keys. Short
+    uniform messages can run individually if pairs would leave workers idle.
+    The verifier respects an enclosing Rayon pool. On macOS it uses synchronous
+    system dispatch outside such a pool. Scheduling never changes the verdict.
   - Block admission can bisect a failed aggregate batch in deterministic order to identify an offending transaction.
 
 - Notes:

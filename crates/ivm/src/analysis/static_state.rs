@@ -19,7 +19,6 @@ pub(super) fn analyze(
     entrypoint: Option<&str>,
     budget: &AllocationBudget,
 ) -> Result<Option<StaticStateAccessAnalysis>, VMError> {
-    let engine = contract.profile_id().engine();
     let Some(roots) = Roots::new(contract, entrypoint) else {
         return Ok(None);
     };
@@ -30,7 +29,7 @@ pub(super) fn analyze(
         return Ok(None);
     }
     let mut workspace = Workspace::new(contract.instructions().len(), budget)?;
-    let mut keys = KeyScratch::new(engine, contract.instructions().iter(), budget)?;
+    let mut keys = KeyScratch::new(contract.instructions().iter(), budget)?;
     let literals = PreparedLiterals::new(contract, budget)?;
     let Some(mut result) = traverse(contract, &roots, &mut workspace, &mut keys, &literals)? else {
         return Ok(None);
@@ -46,8 +45,6 @@ fn traverse(
     keys: &mut KeyScratch,
     literals: &impl LiteralSource,
 ) -> Result<Option<StaticStateAccessAnalysis>, VMError> {
-    // The prepared image's engine decides every operand decoding below.
-    let engine = contract.profile_id().engine();
     let instructions = contract.instructions();
     for root in roots.iter() {
         let Some(index) = instructions.index_of(root) else {
@@ -69,16 +66,14 @@ fn traverse(
             return Ok(None);
         };
         let pc = op.pc;
-        if let Some(key) =
-            transfer_static_state_facts(engine, &op, literals, &mut outgoing, &mut result)
-        {
+        if let Some(key) = transfer_static_state_facts(&op, literals, &mut outgoing, &mut result) {
             keys.record(pc, key, literals)?;
         }
-        if contract.has_indirect_control_flow(pc) && !is_protected_contract_return(engine, &op) {
+        if contract.has_indirect_control_flow(pc) && !is_protected_contract_return(&op) {
             // A general indirect edge has no authenticated target in the
             // prepared control-flow graph. Treat the proof as incomplete even
             // when the visible instruction itself is not a durable-state
-            // syscall: otherwise a JR/JALR target could hide an unaccounted
+            // syscall: otherwise a JALR target could hide an unaccounted
             // state access while the scheduler accepts an exact access set.
             //
             // Prepared contracts are always executed with strict return
@@ -92,7 +87,7 @@ fn traverse(
         let Some(successors) = contract.control_flow_successors(pc) else {
             return Ok(None);
         };
-        let call_edges = direct_call_edges(engine, &op);
+        let call_edges = direct_call_edges(&op);
         // Production Kotodama entrypoints are authenticated two-instruction
         // thunks (`call body; halt`). Crossing that compiler-owned boundary is
         // still direct entrypoint code; calls made by the body remain

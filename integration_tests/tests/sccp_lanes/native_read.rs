@@ -1,18 +1,30 @@
 //! Narrow SCCP State-busy readiness under the original configured HTTP deadline.
 
-use std::time::{Duration, Instant};
+use std::{
+    num::NonZeroU64,
+    time::{Duration, Instant},
+};
 
 use eyre::{Result, ensure, eyre};
-use iroha::blocking::Client;
-use iroha_torii_shared::ErrorEnvelope;
+use iroha::{blocking::Client, client::sccp::SccpFinalityAt};
+use iroha_sccp::api::SccpCertificateV1;
+use iroha_torii_shared::{ErrorEnvelope, route_catalog::sccp};
 
 const BUSY_CODE: &str = "sccp_state_busy";
 const BUSY_MESSAGE: &str = "The SCCP committed state is temporarily busy.";
 
+/// A busy State read can outlast the applied-height fence. Keep the exact
+/// original peer and height across attempts, including the SDK's height check.
+pub(super) fn finality(client: &Client, height: NonZeroU64) -> Result<SccpCertificateV1> {
+    read(client, sccp::FINALITY, |bounded| {
+        bounded.sccp().finality(SccpFinalityAt::Height(height))
+    })
+}
+
 /// Retry only the canonical busy observation, retaining one original HTTP bound.
 pub(super) fn read<T>(
     client: &Client,
-    operation: &'static str,
+    route: iroha_torii_shared::route_catalog::RouteDescriptor,
     mut request: impl FnMut(&Client) -> iroha::Result<T>,
 ) -> Result<T> {
     let timeout = client.client().torii_request_timeout();
@@ -25,7 +37,7 @@ pub(super) fn read<T>(
         .ok_or_else(|| eyre!("SCCP fixture HTTP deadline overflow"))?;
     let bounded = client.with_request_deadline(deadline)?;
     read_before(
-        operation,
+        route.stable_route_id(),
         deadline,
         || request(&bounded),
         Instant::now,
@@ -215,11 +227,55 @@ mod tests {
 
     #[test]
     fn fast_pause_retries_only_its_exact_busy_envelope_within_the_original_deadline() {
-        const FAST_PAUSE: &str = "sccp.fast_pause";
-        let fast_pause_refusal = |code, message| {
+        assert_busy_read_bound(sccp::FAST_PAUSE.stable_route_id());
+    }
+
+    #[test]
+    fn committed_observations_retry_only_the_matching_route_busy_response() {
+        for route in [
+            sccp::CAPABILITIES,
+            sccp::COMMITTEE,
+            sccp::GOVERNANCE_READINESS,
+            sccp::GOVERNANCE_PROPOSALS,
+            sccp::EVIDENCE,
+            sccp::FORGERY_HOLD,
+        ] {
+            assert_busy_read_bound(route.stable_route_id());
+        }
+    }
+
+    #[test]
+    fn finality_retries_only_its_exact_busy_envelope_and_rejects_height_mismatch() {
+        const ROUTE: &str = sccp::FINALITY.stable_route_id();
+        assert_busy_read_bound(ROUTE);
+        let start = Instant::now();
+        let error = read_before::<()>(
+            ROUTE,
+            start + Duration::from_secs(2),
+            || {
+                Err(iroha::Error::ResponseBinding {
+                    operation: ROUTE,
+                    field: "height",
+                })
+            },
+            || start,
+            |_| panic!("a mismatched certificate height must fail immediately"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<iroha::Error>(),
+            Some(iroha::Error::ResponseBinding {
+                operation: ROUTE,
+                field: "height"
+            })
+        ));
+    }
+
+    fn assert_busy_read_bound(route: &'static str) {
+        let route_refusal = |code, message| {
             let mut error = refusal(503, code, message, 1);
             if let iroha::Error::Http { operation, .. } = &mut error {
-                *operation = FAST_PAUSE;
+                *operation = route;
             }
             error
         };
@@ -228,12 +284,12 @@ mod tests {
         let calls = Cell::new(0);
         let deadline = start + Duration::from_secs(2);
         let value = read_before(
-            FAST_PAUSE,
+            route,
             deadline,
             || {
                 calls.set(calls.get() + 1);
                 if calls.get() == 1 {
-                    Err(fast_pause_refusal(BUSY_CODE, BUSY_MESSAGE))
+                    Err(route_refusal(BUSY_CODE, BUSY_MESSAGE))
                 } else {
                     Ok(7)
                 }
@@ -245,23 +301,23 @@ mod tests {
         assert_eq!((value, calls.get()), (7, 2));
         assert_eq!(clock.get(), start + Duration::from_secs(1));
         for refusal in [
-            fast_pause_refusal("sccp_capacity", BUSY_MESSAGE),
-            fast_pause_refusal("sccp_unavailable", BUSY_MESSAGE),
-            fast_pause_refusal(BUSY_CODE, "original State reader is poisoned"),
+            route_refusal("sccp_capacity", BUSY_MESSAGE),
+            route_refusal("sccp_unavailable", BUSY_MESSAGE),
+            route_refusal(BUSY_CODE, "original State reader is poisoned"),
             busy(), // Another operation's busy response cannot authorize this retry.
         ] {
             clock.set(start);
             calls.set(0);
             let mut refusal = Some(refusal);
             let error = read_before::<()>(
-                FAST_PAUSE,
+                route,
                 deadline,
                 || {
                     calls.set(calls.get() + 1);
                     Err(refusal.take().expect("permanent refusal must not retry"))
                 },
                 || clock.get(),
-                |_| panic!("non-busy fast-pause refusal cannot wait"),
+                |_| panic!("non-busy {route} refusal cannot wait"),
             )
             .unwrap_err();
             assert_eq!(calls.get(), 1);
@@ -335,6 +391,57 @@ mod tests {
                 |_| panic!("late refusal cannot retry")
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn anchor_route_timeout_after_busy_stops_inside_the_original_http_budget() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let calls = Cell::new(0);
+        let deadline = start + Duration::from_secs(70);
+        let error = read_before::<()>(
+            OPERATION,
+            deadline,
+            || {
+                calls.set(calls.get() + 1);
+                match calls.get() {
+                    1 => Err(busy()),
+                    2 => {
+                        clock.set(clock.get() + Duration::from_secs(65));
+                        Err(iroha::Error::Http {
+                            operation: OPERATION,
+                            status: 408,
+                            retry_after: None,
+                            body: norito::json::to_vec(&ErrorEnvelope::new(
+                                "request_timeout",
+                                "The request exceeded the route execution deadline.",
+                            ))
+                            .unwrap(),
+                        })
+                    }
+                    _ => panic!("a route execution deadline must not be retried"),
+                }
+            },
+            || clock.get(),
+            |delay| clock.set(clock.get() + delay),
+        )
+        .unwrap_err();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(clock.get(), start + Duration::from_secs(66));
+        assert!(matches!(
+            error.downcast_ref::<iroha::Error>(),
+            Some(iroha::Error::Http {
+                operation: OPERATION,
+                status: 408,
+                ..
+            })
+        ));
+        assert!(error.to_string().contains("request_timeout"));
+        assert!(
+            !error
+                .to_string()
+                .contains("original HTTP deadline exhausted")
         );
     }
 

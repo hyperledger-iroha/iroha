@@ -144,6 +144,206 @@ fn renewal_requires_exact_predecessor_and_follows_governed_council_rotation() {
     );
 }
 #[test]
+fn candidate_scan_skips_only_authenticated_superseded_councils() {
+    let mut f = Fixture::new();
+    f.admit();
+    let old = f.provider();
+    let new = ProviderId::new([0xD1; 32]);
+    let mut policy = f.policy.clone();
+    let mut admitted = f.envelope.clone();
+    admitted.proposal.provider_id = *new.as_bytes();
+    admitted.advert_body.provider_id = *new.as_bytes();
+    for seed in [32, 33] {
+        let signer = key(seed);
+        policy.predecessor_policy_digest = Some(policy.canonical_digest().unwrap());
+        policy.revision += 1;
+        policy.trusted_signers = vec![raw(&signer)];
+        sign_envelope(&mut admitted, &policy, &signer);
+        f.commit(
+            |tx| {
+                assert!(
+                    apply(
+                        &Action::ConfigureCouncil(native::encode(&policy).unwrap()),
+                        tx
+                    )
+                    .unwrap()
+                );
+            },
+            true,
+        );
+    }
+    f.commit(
+        |tx| {
+            let owner = tx.world.provider_owners.get(&old).unwrap().clone();
+            tx.world.provider_owners.insert(new, owner);
+            assert!(apply(&Action::Admit(native::encode(&admitted).unwrap()), tx).unwrap());
+        },
+        true,
+    );
+    let scan = |f: &Fixture| {
+        native::with_finalized_provider_admission_records(&f.state.view(), NOW + 8, |_, lookup| {
+            [lookup(new), lookup(old), lookup(old)]
+        })
+    };
+    assert!(native::read_finalized_provider_admission_v1(&f.state.view(), old, NOW + 8).is_err());
+    let [active, stale, again] = scan(&f).unwrap();
+    assert_eq!(active.unwrap().unwrap().envelope(), &admitted);
+    assert!(stale.unwrap().is_none() && again.unwrap().is_none());
+
+    // The council head and immediate predecessor are intact, but the
+    // provider's actual council must also authenticate before it can be skipped.
+    f.commit(
+        |tx| {
+            tx.world
+                .smart_contract_state
+                .remove(native::path(None, AdmissionHistoryPathV1::Revision(1)));
+        },
+        true,
+    );
+    assert!(scan(&f).is_err());
+}
+
+#[test]
+fn candidate_scan_never_skips_an_invalid_signature_after_council_rotation() {
+    let mut f = Fixture::new();
+    f.admit();
+    let provider = f.provider();
+    let mut policy = f.policy.clone();
+    policy.predecessor_policy_digest = Some(policy.canonical_digest().unwrap());
+    policy.revision += 1;
+    policy.trusted_signers = vec![raw(&key(33))];
+    let mut corrupt = f.envelope.clone();
+    corrupt.council_signatures[0].signature[0] ^= 1;
+    f.commit(
+        |tx| {
+            assert!(
+                apply(
+                    &Action::ConfigureCouncil(native::encode(&policy).unwrap()),
+                    tx
+                )
+                .unwrap()
+            );
+            let mut record = native::read_head(tx.world(), Some(provider))
+                .unwrap()
+                .unwrap();
+            record.material = native::encode(&corrupt).unwrap();
+            for suffix in [
+                AdmissionHistoryPathV1::Head,
+                AdmissionHistoryPathV1::Revision(1),
+            ] {
+                tx.world.smart_contract_state.insert(
+                    native::path(Some(provider), suffix),
+                    native::encode(&record).unwrap(),
+                );
+            }
+        },
+        true,
+    );
+    assert!(
+        native::with_finalized_provider_admission_records(&f.state.view(), NOW + 3, |_, lookup| {
+            let _ = lookup(provider);
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn candidate_scan_checks_retained_owner_evidence_after_governed_rebind_and_removal() {
+    use crate::smartcontracts::isi::sorafs::apply_governed_provider_owner_action;
+    use iroha_data_model::{
+        IntoKeyValue, Registrable,
+        account::{Account, AccountId},
+        isi::sorafs::{
+            RebindSorafsProviderOwnerV1, RemoveSorafsProviderOwnerV1,
+            SorafsProviderGovernanceActionV1 as Change,
+        },
+    };
+
+    let mut f = Fixture::new();
+    f.admit();
+    let provider = f.provider();
+    let original = AccountId::new(key(1).public_key().clone());
+    let successor = AccountId::new(key(78).public_key().clone());
+    let other = ProviderId::new([0xD2; 32]);
+    let mut healthy = f.envelope.clone();
+    healthy.proposal.provider_id = *other.as_bytes();
+    healthy.advert_body.provider_id = *other.as_bytes();
+    sign_envelope(&mut healthy, &f.policy, &f.signer);
+    let check = |f: &Fixture| {
+        assert!(
+            native::read_finalized_provider_admission_v1(&f.state.view(), provider, NOW + 9)
+                .is_err()
+        );
+        native::with_finalized_provider_admission_records(&f.state.view(), NOW + 9, |_, lookup| {
+            [lookup(provider), lookup(other)]
+        })
+    };
+    let rebind = Change::Rebind(RebindSorafsProviderOwnerV1 {
+        provider_id: provider,
+        expected_owner: original.clone(),
+        next_owner: successor.clone(),
+    });
+    f.commit(
+        |tx| {
+            let (id, account) = Account::new(successor.clone())
+                .build(&successor)
+                .into_key_value();
+            tx.world.accounts.insert(id, account);
+            tx.world.provider_owners.insert(other, original.clone());
+            assert!(apply(&Action::Admit(native::encode(&healthy).unwrap()), tx).unwrap());
+            assert!(apply_governed_provider_owner_action(rebind, tx).unwrap());
+        },
+        true,
+    );
+    let [rebound, active] = check(&f).unwrap();
+    assert!(rebound.unwrap().is_none());
+    assert_eq!(active.unwrap().unwrap().envelope(), &healthy);
+
+    let remove = Change::Remove(RemoveSorafsProviderOwnerV1 {
+        provider_id: provider,
+        expected_owner: successor,
+    });
+    f.commit(
+        |tx| {
+            assert!(apply_governed_provider_owner_action(remove, tx).unwrap());
+        },
+        true,
+    );
+    let [removed, active] = check(&f).unwrap();
+    assert!(removed.unwrap().is_none());
+    assert_eq!(active.unwrap().unwrap().envelope(), &healthy);
+
+    // Removal cannot disguise either missing owner evidence or a bad signature.
+    let original_record = native::read_head(f.state.view().world(), Some(provider))
+        .unwrap()
+        .unwrap();
+    assert_eq!(original_record.owner.as_ref(), Some(&original));
+    let mut ownerless = original_record.clone();
+    ownerless.owner = None;
+    let mut invalid = original_record;
+    let mut corrupt = f.envelope.clone();
+    corrupt.council_signatures[0].signature[0] ^= 1;
+    invalid.material = native::encode(&corrupt).unwrap();
+    for substituted in [ownerless, invalid] {
+        f.commit(
+            |tx| {
+                for suffix in [
+                    AdmissionHistoryPathV1::Head,
+                    AdmissionHistoryPathV1::Revision(1),
+                ] {
+                    tx.world.smart_contract_state.insert(
+                        native::path(Some(provider), suffix),
+                        native::encode(&substituted).unwrap(),
+                    );
+                }
+            },
+            true,
+        );
+        assert!(check(&f).is_err());
+    }
+}
+
+#[test]
 fn native_head_needs_durable_qc_and_exact_owner_and_retained_predecessor() {
     let mut f = Fixture::new();
     f.admit();

@@ -13,17 +13,23 @@ A bid is active and its custody account holds exactly the recorded remainder. An
 
 **Proposed fix.** Require `custody balance >= remaining` in the three readers and pay only recorded amounts, or refuse user credits to native escrow custody. Either way, return any surplus at close. Test a one-unit donation before each of match, cancel, expire and receipt.
 
+**Reliability selection.** The readers accept custody that covers the recorded remainder and pay only recorded amounts. A surplus stays in the custody account.
+
 ## Raising a fee ceiling blocks matching of older bids
 
 A bid is admitted while the policy fee ceilings are zero, so it locks exactly price times quantity. A later policy raises the ceilings, and an ask with a one-percent taker fee is admitted. Their trade needs more than the bid locked. The matcher's plan then fails on this pair and refuses the whole instruction. The plan has no rule that skips a pair, so one such bid at the top of the book blocks every other crossing pair. The theorem uses a price of `100·k` nano-XOR, for every positive `k`. [Witness](../Iroha/Isi/SorafsMarket/Book/PlanFacts.lean#L132) · [Plan refusal](../Iroha/Isi/SorafsMarket/Book/PlanFacts.lean#L92) · [Underfunded pair](../Iroha/Isi/SorafsMarket/Book/PlanFacts.lean#L98) · [Bid requirement](../../../crates/sorafs_manifest/src/orderbook.rs#L854) · [Refusal](../../../crates/iroha_core/src/smartcontracts/isi/sorafs_orderbook.rs#L2339)
 
 **Proposed fix.** Bound the fees of a trade by the ceilings recorded at the bid's admission, or exclude a pair whose trade escrow exceeds the bid's remaining custody from the crossing rule and continue with the next pair. Run a policy rotation between the two admissions.
 
+**Reliability selection.** The fees of a trade are fitted to what the bid locked, so a later ceiling cannot block an older bid.
+
 ## A PDP outcome is decided by whoever archives the proof first
 
 The proof is signed by the provider. The archive around it, which carries the decision, is signed by nobody, and neither the challenge issuance nor the proof content is checked. Whenever the genuine accepted archive of a challenge is admissible, any registered account can submit the same proof with the decision rejected as invalid and zero sampled bytes. The challenge identity is then consumed and the genuine archive is refused. Reachable states never replace an outcome, so this is permanent. The theorem assumes that the stored form of the reclassified record passes the record check, whose rules the reclassified archive satisfies in Rust. The same gap lets a provider archive its own acceptance for a challenge that no scheduler issued. [Witness](../Iroha/Isi/SorafsMarket/Outcome/Reachable.lean#L130) · [Preparation](../../../crates/iroha_core/src/smartcontracts/isi/sorafs_proof_outcome.rs#L491) · [Handler](../../../crates/iroha_core/src/smartcontracts/isi/sorafs_proof_outcome.rs#L1217) · [Archive validation](../../../crates/sorafs_manifest/src/pdp.rs#L1109)
 
 **Proposed fix.** Require the provider-scoped recorder permission for every PDP archive, or a governed scheduler signature over the complete archive, and bind the challenge to a stored issuance. Submit a reclassified archive before the genuine one in a test.
+
+**Reliability selection.** Every PDP archive needs the provider-scoped recorder permission. The challenge is still not bound to a stored issuance, so the recorder is trusted for that. Rust test: `sorafs_reliability_only_the_recorder_decides_a_signed_pdp_proof`.
 
 ## A moderation appeal that misses its sortition or activation deadline never ends
 
@@ -51,9 +57,14 @@ The published list is cumulative and its validation bounds it by 4,096 entries. 
 
 ## A decided provider-governance action can never be proposed again
 
-**Not reproduced** for reconsideration of rejected provider admission and renewal. On 2026-12-02, `isi_findings::rejected_provider_admission_and_renewal_can_start_same_content_successors` seeded a rejected committee attempt for each action. An authorized manager created an active successor with the same content, the predecessor stayed rejected, and the retained proposal returned to Proposed. The bonded-citizen test also confirmed the original proposal instruction refused direct resubmission and preserved the rejected record. The model covers resubmission through the original proposal instruction and omits the successor-attempt instruction. The executor test `isi_findings::decided_provider_governance_action_can_start_a_successor_attempt` covers an execution-failed ownership action. The test ran in the shared checkout at `46bf38daa8`. [Run](../../../artifacts/isi-findings-20261201/current-test.log) · [Successor admission](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L9343)
+**Not reproduced** for reconsideration of rejected provider admission and renewal. On 2026-12-02, `isi_findings::rejected_provider_admission_and_renewal_can_start_same_content_successors` seeded a rejected committee attempt for each action. An authorized manager created an active successor with the same content, the predecessor stayed rejected, and the retained proposal returned to Proposed. The bonded-citizen test also confirmed the original proposal instruction refused direct resubmission and preserved the rejected record. The model covers resubmission through the original proposal instruction and omits the successor-attempt instruction. The executor test `isi_findings::decided_provider_governance_action_can_start_a_successor_attempt` covers an execution-failed ownership action. The test ran in the shared checkout at `46bf38daa8`.
 
-The proposal identifier is the fingerprint of the action. Once a proposal with this identifier has left the proposed status, a second proposal of the same action is refused. Production code never removes proposals. The Lean witness establishes refusal through this proposal instruction. A manager can reconsider the retained content through the attempt instruction while the retry budget permits. [Witness](../Iroha/Isi/SorafsMarket/Admission/Propose.lean#L123) · [Handler](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L3512) · [Status rule](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L3733)
+The historical log `../../../artifacts/isi-findings-20261201/current-test.log` is outside the tracked checkout.
+The review cited `world.rs:9343` for [successor admission](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L9330).
+The tracked tests cover [rejected admission and renewal](../../../crates/iroha_core/tests/isi_findings.rs#L1350)
+and [failed ownership execution](../../../crates/iroha_core/tests/isi_findings.rs#L1115).
+
+The proposal identifier is the fingerprint of the action. Once a proposal with this identifier has left the proposed status, a second proposal of the same action is refused. Production code never removes proposals. The Lean witness establishes refusal through this proposal instruction. A manager can reconsider the retained content through the attempt instruction while the retry budget permits. [Witness](../Iroha/Isi/SorafsMarket/Admission/Propose.lean#L123). The original `world.rs:3512` and `world.rs:3733` references correspond to the [proposal handler](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L3526) and [status check](../../../crates/iroha_core/src/smartcontracts/isi/world.rs#L3747).
 
 **Proposed fix.** Derive the identifier from the action and a proposal epoch, or allow a new proposal after a terminal rejection or expiry.
 

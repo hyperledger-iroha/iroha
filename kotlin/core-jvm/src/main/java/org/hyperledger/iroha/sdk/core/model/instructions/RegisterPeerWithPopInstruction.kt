@@ -67,15 +67,9 @@ class RegisterPeerWithPopInstruction private constructor(
 
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): RegisterPeerWithPopInstruction {
-            val peerKey = requireArg(arguments, "peer")
-            val pop = decodeBase64(requireArg(arguments, "pop"))
+            val peerKey = arguments.requiredArgument("peer")
+            val pop = decodeBase64(arguments.requiredArgument("pop"))
             return RegisterPeerWithPopInstruction(peerKey, pop, LinkedHashMap(arguments))
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
 
         private fun decodeBase64(value: String): ByteArray = try {

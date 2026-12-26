@@ -14,6 +14,7 @@ use crate::{
         self, ExprKind, FunctionSignature, Type, TypedBlock, TypedExpr, TypedItem, TypedProgram,
         TypedStatement,
     },
+    session::IterativeSpannedGuard,
     source::{FrontendBudget, SourceFile, SourceId},
     spanned_ast::SpannedProgram,
 };
@@ -375,7 +376,8 @@ struct CachedParsedSource {
     // Retaining the exact source prevents a digest collision from substituting
     // one parsed module for another.
     source: String,
-    program: SpannedProgram,
+    // The last graph owner may release every cached AST on a small caller stack.
+    program: IterativeSpannedGuard,
 }
 #[derive(Default)]
 struct ParsedSourceCache {
@@ -392,7 +394,7 @@ impl ParsedSourceCache {
             .entries
             .remove(index)
             .expect("cache index came from the same deque");
-        let program = entry.program.clone();
+        let program = entry.program.clone().take();
         self.entries.push_back(entry);
         Some(program)
     }
@@ -424,7 +426,7 @@ impl ParsedSourceCache {
         self.entries.push_back(CachedParsedSource {
             digest,
             source,
-            program,
+            program: IterativeSpannedGuard::new(program),
         });
     }
 }

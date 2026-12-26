@@ -5,6 +5,7 @@ use super::*;
 
 #[test]
 fn live_load_finality_accepts_alternate_quorum_only_for_the_same_authenticated_decision() {
+    use iroha_core::sumeragi::test_chain::NativeFinalityFixture;
     use iroha_crypto::{MerkleProof, MerkleTree, bls::consensus};
     use iroha_data_model::{
         events::{
@@ -12,7 +13,6 @@ fn live_load_finality_accepts_alternate_quorum_only_for_the_same_authenticated_d
             data::{DataEvent, kagemusha::KagemushaLoadCommittedV1},
         },
         sumeragi_finality::SumeragiCommitCertificateV1,
-        testing::native_finality::NativeFinalityFixture,
     };
     use iroha_sumeragi::{
         message::Qc,

@@ -944,14 +944,16 @@ fn validate_signing_authority(
     authority: &AccountId,
     private_key: &PrivateKey,
 ) -> Result<(), PrivacyNativeActionErrorV1> {
-    let expected = authority
-        .try_signatory()
-        .ok_or_else(|| PrivacyNativeActionErrorV1::at("multisig-authority"))?;
+    // The key must be the authority's single key (`AccountId::new(key) ==
+    // authority`, `specs/account_id_commitment.md` section 6.2).
     let derived = PublicKey::from(private_key.clone());
-    if expected != &derived {
-        return Err(PrivacyNativeActionErrorV1::at("authority-key-mismatch"));
+    match authority.bind_signer_key(&derived) {
+        Ok(_) => Ok(()),
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            Err(PrivacyNativeActionErrorV1::at("multisig-authority"))
+        }
+        Err(_) => Err(PrivacyNativeActionErrorV1::at("authority-key-mismatch")),
     }
-    Ok(())
 }
 fn transaction_payload(
     context: &PrivacyActionTransactionContextV1,
@@ -3054,6 +3056,21 @@ mod tests {
                 .expect_err("foreign key must fail")
                 .stage(),
             "authority-key-mismatch"
+        );
+    }
+    #[test]
+    fn signing_authority_refuses_a_multisig_account_before_comparing_keys() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let member =
+            MultisigMember::new(PublicKey::from(signing_key()), 1).expect("valid multisig member");
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(1, vec![member]).expect("valid multisig policy"),
+        );
+        assert_eq!(
+            validate_signing_authority(&multisig, &signing_key())
+                .expect_err("a member key does not sign for a multisig authority")
+                .stage(),
+            "multisig-authority"
         );
     }
     #[test]

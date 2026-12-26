@@ -13,6 +13,12 @@ use thiserror::Error;
 use super::lane_state_commitment::SumeragiLaneStateCommitment;
 use crate::sumeragi_lanes::SumeragiLaneState;
 
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate as model;
+#[cfg(any(test, feature = "test-fixtures"))]
+#[path = "test_fixtures/empty_lane.rs"]
+pub(super) mod empty_lane;
+
 /// The one ordinary `StatePath` which commits the complete native lane lane state.
 pub const SUMERAGI_LANE_STATE_WITNESS_KEY: &[u8] = b"iroha:sumeragi:lane-state:v1";
 
@@ -225,20 +231,7 @@ impl NativeLaneStateProof {
     /// This test helper executes no State transition and grants no finality or live authority.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn empty_for_testing(network: NetworkId, height: u64) -> (Self, Hash) {
-        let commitment =
-            SumeragiLaneStateCommitment::from_state(network, height, &SumeragiLaneState::default())
-                .expect("valid empty context fixture");
-        let witness = ExecWitness {
-            writes: vec![crate::block::consensus::ExecKv {
-                key: SUMERAGI_LANE_STATE_WITNESS_KEY.to_vec(),
-                value: norito::encode_canonical(&commitment).expect("fixed fixture commitment"),
-            }],
-            ..ExecWitness::default()
-        };
-        let budget = AllocationBudget::new(2 * std::mem::size_of::<Node>());
-        let proof = Self::from_witness(&witness, &budget).expect("actual funded fixture path");
-        let root = proof.root().expect("valid fixture commitment");
-        (proof, root)
+        empty_lane::build(network, height)
     }
 
     /// Verify the sole fixed `StatePath` against the exact native execution commitment.

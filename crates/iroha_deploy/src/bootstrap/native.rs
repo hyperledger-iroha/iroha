@@ -170,8 +170,10 @@ fn read_parent_checkpoint(
     let mut compact = SumeragiCommitVerifierV1::new(&native)
         .map_err(|_| BootstrapError::Invalid("cannot initialize native bootstrap certificates"))?;
     let tip = read_tip(profile, client, deadline)?;
+    let first_recent = tip.saturating_sub(2).max(1);
     let mut boundary_height = epoch.authorization.last_height;
     let mut last_boundary = None;
+    let mut selection = None;
     while boundary_height < tip {
         let proof = read_proof(profile, client, boundary_height, deadline, &mut budget)?;
         let certificate = SumeragiCommitCertificateV1::from_proof(&proof)
@@ -185,12 +187,22 @@ fn read_parent_checkpoint(
                 "native epoch boundary does not advance authority",
             ));
         }
+        // A complete preparation epoch can outlive the recent proof window.
+        // Preserve the original selecting proof without issuing a duplicate
+        // request or accepting a different witness from the same endpoint.
+        if boundary_height >= first_recent {
+            last_boundary = Some(proof);
+        } else if next >= tip.saturating_sub(1)
+            && compact.checkpoint_selection_height(tip) == Some(boundary_height)
+        {
+            selection = Some(proof);
+        }
         boundary_height = next;
-        last_boundary = Some(proof);
         remaining(deadline)?;
     }
-    let mut proofs = Vec::with_capacity(3);
-    for height in tip.saturating_sub(2).max(1)..=tip {
+    let mut proofs = Vec::with_capacity(4);
+    proofs.extend(selection);
+    for height in first_recent..=tip {
         let proof = if height == 1 {
             genesis_proof.clone()
         } else if last_boundary

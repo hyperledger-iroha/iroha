@@ -6,7 +6,11 @@
 //! kernel's. The host also checks O4 on every run: each `Execute` the core emits is answered
 //! exactly once while the core lives.
 
-use std::{cell::Cell, collections::BTreeSet, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    sync::Arc,
+};
 
 use iroha_sumeragi::{
     Core,
@@ -16,12 +20,13 @@ use iroha_sumeragi::{
         crypto::SimCrypto,
         host::{Backlog, Done, Host, Op as SimOp, Start},
     },
-    types::{Millis, PublicKey},
+    types::{Hash32, Millis, PublicKey},
 };
 use parking_lot::Mutex;
 
 use super::super::{
     Completion, DriverConfig, Kernel, KernelStart, Op, Report,
+    custody::{BodyCapacity, BodyCustody},
     exec::{ExecDone, ExecOp},
     ingress::{Ingress, IngressLimits},
     persist::Write,
@@ -36,11 +41,14 @@ std::thread_local! {
     pub static STARTS: Cell<u64> = const { Cell::new(0) };
     /// Most effects a driver host of this test thread held behind a pending record.
     pub static PEAK_HELD: Cell<usize> = const { Cell::new(0) };
+    /// Optional F40 observation of refusals before a device write or a Core vote.
+    pub(super) static REFUSED_BODIES: RefCell<Option<BTreeSet<(usize, Hash32)>>> = const { RefCell::new(None) };
 }
 
 /// The kernel of one replica, hosted by the simulated world.
 #[derive(Default)]
 pub struct DriverHost {
+    machine: usize,
     kernel: Option<Kernel>,
     /// The write in flight, kept to hand back to the kernel if the device fails it.
     writing: Option<(u64, Write)>,
@@ -52,8 +60,11 @@ pub struct DriverHost {
 }
 
 /// The [`HostFactory`](iroha_sumeragi::sim::host::HostFactory) of the conformance runs.
-pub fn driver_host(_machine: usize, _instance: usize) -> Box<dyn Host> {
-    Box::new(DriverHost::default())
+pub fn driver_host(machine: usize, _instance: usize) -> Box<dyn Host> {
+    Box::new(DriverHost {
+        machine,
+        ..DriverHost::default()
+    })
 }
 
 impl DriverHost {
@@ -110,6 +121,14 @@ impl DriverHost {
                     seq,
                     result: Ok(()),
                 }),
+                Write::Release { height, hashes } => {
+                    out.push(SimOp::Release {
+                        op: seq,
+                        height: *height,
+                        hashes: hashes.clone(),
+                    });
+                    self.writing = Some((seq, write));
+                }
             },
             Op::Exec(ExecOp::Execute {
                 block, certified, ..
@@ -192,13 +211,29 @@ impl Host for DriverHost {
     fn start(&mut self, start: Start) -> Result<Vec<Action>, Box<dyn std::error::Error>> {
         STARTS.with(|s| s.set(s.get() + 1));
         self.now = start.now;
+        let hasher = SimCrypto::new();
+        // The world's body device has a fixed size; the kernel admits bodies within it,
+        // starting from the bodies the device still holds (§7.4).
+        let stored = start
+            .stored_bodies
+            .iter()
+            .map(|body| {
+                let len = crate::sumeragi::body_record::record_len(body).unwrap_or(u64::MAX);
+                (body.header().height, body.hash(&hasher), len)
+            })
+            .collect();
+        let custody = BodyCustody {
+            capacity: BodyCapacity::fixed(start.body_capacity.unwrap_or(u64::MAX)),
+            stored,
+        };
         let (kernel, actions) = Kernel::start(KernelStart {
+            body_custody: custody,
             allocation_budget: start.budget,
             local: start.local,
             init: start.init,
             signers: start.signers,
             crypto: start.crypto,
-            hasher: Box::new(SimCrypto::new()),
+            hasher: Box::new(hasher),
             now: start.now,
             ingress: Arc::new(Mutex::new(Ingress::new(IngressLimits::default()))),
             config: DriverConfig::default(),
@@ -262,7 +297,26 @@ impl Host for DriverHost {
         let Some(kernel) = self.kernel() else {
             return Vec::new();
         };
+        let watched = match &event {
+            Event::BodyAvailable { block } | Event::PayloadAuthored { body: block, .. }
+                if REFUSED_BODIES.with_borrow(Option::is_some) =>
+            {
+                Some((
+                    block.hash(&SimCrypto::new()),
+                    kernel.body_custody().refused(),
+                ))
+            }
+            _ => None,
+        };
         let actions = kernel.handle_observed(now, event);
+        if let Some((hash, before)) = watched
+            && kernel.body_custody().refused() > before
+        {
+            assert!(actions.is_empty());
+            REFUSED_BODIES.with_borrow_mut(|observed| {
+                observed.as_mut().unwrap().insert((self.machine, hash));
+            });
+        }
         for req in requests(&actions) {
             assert!(self.unanswered.insert(req), "request id {req} reused");
         }

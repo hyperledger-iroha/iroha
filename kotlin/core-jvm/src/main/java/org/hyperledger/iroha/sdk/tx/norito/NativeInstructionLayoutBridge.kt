@@ -14,7 +14,7 @@ import org.hyperledger.iroha.sdk.norito.WireLayout
 internal class NativeInstructionLayoutBridge private constructor() {
     companion object {
         private const val LIBRARY_NAME = "connect_norito_bridge"
-        private const val REQUIRED_ABI_VERSION = 33
+        private const val REQUIRED_ABI_VERSION = 34
         private const val LAYOUT_CURRENT = 0
         private const val LAYOUT_DENSE = 1
 

@@ -44,6 +44,7 @@ packages = [
   "mv",
   "norito",
   "norito_derive",
+  "norito_derive_syntax",
 ]
 
 [lanes.execution]
@@ -67,6 +68,7 @@ packages = [
   "iroha_plonk",
   "iroha_plonk_gadgets",
   "iroha_plonk_recursion",
+  "iroha_private_swap_math",
   "iroha_zkp_halo2",
   "iroha_zkp_poseidon",
   "iroha_zkp_vole",
@@ -94,7 +96,9 @@ packages = [
   "iroha_deploy",
   "iroha_futures",
   "iroha_genesis",
+  "iroha_inrou_owner",
   "iroha_kagami",
+  "iroha_kaigi_route",
   "iroha_logger",
   "iroha_managed_ipc",
   "iroha_monitor",
@@ -107,6 +111,7 @@ packages = [
   "iroha_torii",
   "iroha_torii_shared",
   "iroha_wallet",
+  "iroha_world_tables",
   "irohad",
   "irohad_lib",
 ]
@@ -117,7 +122,9 @@ packages = [
   "connect_norito_bridge",
   "iroha_js_codec",
   "iroha_js_host",
+  "iroha_mobile_payment",
   "iroha_musubi_service",
+  "iroha_payment",
   "iroha_private_settlement",
   "iroha_sccp",
   "iroha_sccp_rpc",
@@ -148,6 +155,9 @@ description = "Code generators, developer tools, samples, benchmarks, and Python
 packages = [
   "oss-scanner-build-features",
   "executor_custom_data_model",
+  # One-time checkpoint importer, isolated from every runtime dependency graph.
+  "iroha_adoption_import",
+  "iroha_claim_issuer",
   "iroha_native_source_delivery",
   "iroha_process_bridge",
   "iroha_python_rs",

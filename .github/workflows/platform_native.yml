@@ -7,11 +7,13 @@ on:
     paths:
       - "crates/iroha_fs/**"
       - "crates/iroha/**"
+      - "crates/iroha_payment/**"
       - "crates/iroha_release_bundle/**"
       - "crates/iroha_test_network/**"
       - "integration_tests/**"
       - "crates/iroha_cli/**"
       - "crates/iroha_process_bridge/**"
+      - "crates/iroha_js_host/src/secure_private_fs.rs"
       - "crates/iroha_config_base/**"
       - "crates/iroha_operation_journal/**"
       - "crates/iroha_fhe/**"
@@ -19,6 +21,7 @@ on:
       - "crates/iroha_core_privacy/**"
       - "crates/ivm/**"
       - "crates/iroha_measurement/**"
+      - "IrohaSwift/NoritoBridge.xcframework"
       - "crates/iroha_plonk/build.rs"
       - "crates/iroha_plonk/build_support/**"
       - "crates/iroha_plonk/tests/source_identity.rs"
@@ -31,9 +34,35 @@ on:
       - "scripts/tests/python_native_source_delivery_test.py"
       - "scripts/tests/python_native_delivery_gate_contract_test.py"
       - "scripts/tests/python_wheel_byte_owner_test.py"
+      - "scripts/check_native_sdk_artifact.py"
+      - "scripts/tests/check_native_sdk_artifact_test.py"
       - "scripts/tests/python_source_owner_admission_test.py"
       - "scripts/tests/sorafs_python_native_platform_test.py"
+      - "scripts/sorafs_javascript_*.py"
+      - "scripts/tests/sorafs_javascript_*.py"
+      - "javascript/iroha_js/package.json"
+      - "javascript/iroha_js/package-lock.json"
+      - "javascript/iroha_js/scripts/build-dist.mjs"
       - "scripts/tests/native_bash_fixture.py"
+      - "scripts/package_iroha_cli_release.sh"
+      - "scripts/copy_release_file.py"
+      - "scripts/capture_release_command.py"
+      - "scripts/build_release_tar_gz.py"
+      - "scripts/write_release_checksum.py"
+      - "scripts/release_artifact_contract.py"
+      - "scripts/release_artifact_windows.py"
+      - "scripts/check_sorafs_release_automation.py"
+      - "scripts/check_sorafs_release_version_map.py"
+      - "scripts/sorafs_evidence_json.py"
+      - "scripts/sorafs_evidence_sensitivity.py"
+      - "scripts/sorafs_path_identity.py"
+      - "scripts/tests/check_sorafs_release_version_map_test.py"
+      - "scripts/tests/sorafs_evidence_json_test.py"
+      - "IrohaSwift/VERSION"
+      - "scripts/package_sorafs_cli_candidate.py"
+      - "scripts/tests/package_iroha_cli_windows_test.py"
+      - "scripts/tests/release_artifact_windows_test.py"
+      - "scripts/tests/package_sorafs_cli_candidate_test.py"
       - "scripts/release_entry_owner.py"
       - "scripts/release_bridge_admission.py"
       - "scripts/release_process_bridge.py"
@@ -55,6 +84,12 @@ on:
       - "scripts/workspace_source_keeper_windows.py"
       - "pytests/scripts/workspace_source_manifest_test.py"
       - "pytests/scripts/workspace_source_keeper_test.py"
+      - "scripts/windows_native_consumers.py"
+      - "pytests/scripts/test_windows_native_consumers.py"
+      - "pytests/scripts/devex_native_workflow_test.py"
+      - ".github/workflows/devex_native.yml"
+      - ".github/workflows/devex_renewal.yml"
+      - ".github/workflows/sorafs-cli-release.yml"
       - "python/iroha_native/src/iroha_native/**"
       - "python/iroha_python/tests/conftest.py"
       - "python/iroha_python/requirements-ci.*"
@@ -64,6 +99,11 @@ on:
       - ".cargo/**"
       - ".github/workflows/platform_native.yml"
   workflow_dispatch:
+    inputs:
+      windows_consumer_runner:
+        description: Windows x64 MSVC runner with native symlink support for consumer tests
+        type: string
+        default: windows-latest
 
 permissions:
   contents: read
@@ -101,11 +141,19 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        # Require native checkout links. Limit this override to checkout so
+        # tests can explicitly exercise both values of core.symlinks.
+        env: &native-checkout
+          GIT_CONFIG_COUNT: "3"
+          GIT_CONFIG_KEY_1: core.symlinks
+          GIT_CONFIG_VALUE_1: "true"
+          GIT_CONFIG_KEY_2: core.longpaths
+          GIT_CONFIG_VALUE_2: "true"
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
-          toolchain: 1.99.1
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
           # Test jobs keep normal compiler warnings; explicit Clippy steps stay strict.
           rustflags: ""
           components: clippy
@@ -115,15 +163,17 @@ jobs:
       - name: Require a native host and real link creation
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
-        run: |
+          HOST_LOG_DIR: target/platform-native
+        run: &native-host-check |
           set -euo pipefail
-          mkdir -p target/platform-native
-          python - <<'PY' | tee target/platform-native/host.log
+          mkdir -p "$HOST_LOG_DIR"
+          python - <<'PY' 2>&1 | tee "$HOST_LOG_DIR/host.log"
           import os
           from pathlib import Path
           import platform
           import subprocess
-          import tempfile
+
+          from scripts.windows_native_consumers import check_checkout_link, check_link_creation
 
           version = subprocess.check_output(["rustc", "-vV"], text=True)
           print(version, flush=True)
@@ -131,24 +181,14 @@ jobs:
           host = next(line[6:] for line in version.splitlines() if line.startswith("host: "))
           if host != os.environ["EXPECTED_TARGET"]:
               raise SystemExit("native host differs from the selected target")
-          with tempfile.TemporaryDirectory() as temporary:
-              root = Path(temporary)
-              target = root / "file"
-              target.write_bytes(b"native-link-probe")
-              directory = root / "directory"
-              directory.mkdir()
-              try:
-                  (root / "file-link").symlink_to(target)
-                  (root / "directory-link").symlink_to(directory, target_is_directory=True)
-              except OSError as error:
-                  raise SystemExit("native link tests require symlink privilege or Windows Developer Mode: " + str(error))
-              assert (root / "file-link").is_symlink()
-              assert (root / "directory-link").is_symlink()
+          check_link_creation()
+          check_checkout_link(Path.cwd())
+          print("Verified native file and directory symlinks and the tracked Swift link")
           PY
       - name: Prepare the current-user known folder on hosted Windows
         if: runner.os == 'Windows' && runner.environment == 'github-hosted'
         shell: pwsh
-        run: |
+        run: &prepare-local-data |
           # The image may assign its profile leaf to SYSTEM or Administrators.
           # The filesystem tests require a real, current-user-owned local data directory.
           $folder = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
@@ -166,6 +206,19 @@ jobs:
           if ((Get-Acl -LiteralPath $folder).GetOwner($sidType).Value -ne $user.Value) {
             throw 'The local data folder owner differs from the current user'
           }
+      - name: Keep other accounts from changing the hosted Windows checkout
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          # The release custody checks refuse a source tree that another account can change.
+          # Folders below the hosted data drive inherit such a grant. Replace it on the
+          # checkout; its files inherit the new list. Other accounts keep read access.
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls.exe $env:GITHUB_WORKSPACE /inheritance:r /grant:r `
+            "*${user}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+          if ($LASTEXITCODE -ne 0) { throw 'The checkout access list could not be replaced' }
+          icacls.exe (Join-Path $env:GITHUB_WORKSPACE 'scripts/check_sorafs_release_automation.py')
+          if ($LASTEXITCODE -ne 0) { throw 'The access list of a checked-out file could not be read' }
       - name: Exercise native filesystem custody and documentation contracts
         run: |
           set -euo pipefail
@@ -210,9 +263,17 @@ jobs:
         # Intel Mac runners retain their AVX2/scalar scope; SHA-NI is not assumed.
         run: |
           set -euo pipefail
+          unset IVM_REQUIRED_NATIVE_SHA256 IROHA_GAS_POLICY_TEST_CHILD
           cargo test --locked -p ivm --lib vector::sha256_cpu::tests::required_x86_sha_ni_executes_production_path_and_matches_scalar -- --ignored --exact --nocapture 2>&1 | tee target/platform-native/sha-ni.log
           grep -Eq '^IVM_NATIVE_SHA256_RECEIPT architecture=x86_64 completed_blocks=[1-9][0-9]*$' target/platform-native/sha-ni.log
-          cargo test --locked -p ivm --test ivm_group_03 gas_bench_policy:: -- --test-threads=1 2>&1 | tee target/platform-native/gas-bench-policy.log
+          cargo test --locked -p ivm --test ivm_group_03 gas_bench_policy:: -- --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-native/gas-bench-policy.log
+          python - <<'PYTHON'
+          from pathlib import Path
+          from scripts.windows_native_consumers import GAS_BENCH_POLICY, verify_result
+
+          log = Path("target/platform-native/gas-bench-policy.log")
+          verify_result(GAS_BENCH_POLICY, log.read_text(encoding="utf-8", errors="replace"))
+          PYTHON
       - name: Require production DIF execution and feature-off refusal
         # All three native x86-64 AVX2 runners execute CPU controls, not GPU work.
         # Keep the warm test profile and dependency settings; optimize only this
@@ -326,7 +387,8 @@ jobs:
           else
             python -m pip install --require-hashes --only-binary=:all: -r python/iroha_python/requirements-ci.lock
           fi
-          export IROHA_NATIVE_SOURCE_DELIVERY_TEST_HELPER="$(python -c 'import os; from pathlib import Path; print(Path("target/debug/iroha_native_source_delivery" + (".exe" if os.name == "nt" else "")).resolve(), end="")')"
+          delivery_helper="$(python -c 'import os; from pathlib import Path; print(Path("target/debug/iroha_native_source_delivery" + (".exe" if os.name == "nt" else "")).resolve(), end="")')"
+          export IROHA_NATIVE_SOURCE_DELIVERY_TEST_HELPER="$delivery_helper"
           python -m pytest -q \
             scripts/tests/python_native_source_delivery_test.py \
             scripts/tests/python_native_delivery_gate_contract_test.py \
@@ -335,7 +397,34 @@ jobs:
             scripts/tests/sorafs_python_native_platform_test.py \
             pytests/scripts/workspace_source_manifest_test.py \
             pytests/scripts/workspace_source_keeper_test.py \
+            pytests/scripts/devex_native_workflow_test.py \
+            pytests/scripts/test_windows_native_consumers.py \
             2>&1 | tee target/platform-native/source-delivery-python.log
+      - name: Exercise native CLI packaging, replay and NTFS custody
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          python scripts/check_sorafs_release_automation.py
+          python scripts/check_sorafs_release_version_map.py
+          python -m pytest -q \
+            scripts/tests/check_sorafs_release_version_map_test.py \
+            scripts/tests/sorafs_evidence_json_test.py \
+            scripts/tests/release_artifact_windows_test.py \
+            scripts/tests/package_iroha_cli_windows_test.py \
+            scripts/tests/package_sorafs_cli_candidate_test.py \
+            2>&1 | tee target/platform-native/windows-cli-packaging.log
+      - name: Verify Windows SDK exports and JavaScript package inputs
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          python -m pytest -q \
+            scripts/tests/check_native_sdk_artifact_test.py \
+            scripts/tests/sorafs_javascript_archive_test.py \
+            scripts/tests/sorafs_javascript_archive_bounds_test.py \
+            scripts/tests/sorafs_javascript_dependencies_test.py \
+            scripts/tests/sorafs_javascript_package_source_test.py \
+            scripts/tests/sorafs_javascript_package_bounds_test.py \
+            2>&1 | tee target/platform-native/javascript-package-source.log
       - name: Exercise producer admission and synchronous original-session supervision
         if: runner.os != 'macOS'
         # The preceding Python delivery step installs the hashed pytest dependencies.
@@ -343,11 +432,20 @@ jobs:
           set -euo pipefail
           # Give fixture callers a valid explicit compiler environment; refusal tests inject overrides.
           # The hosted setup actions export developer Cargo settings and Python library paths.
-          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN RUST_BACKTRACE
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTUP_TOOLCHAIN RUST_BACKTRACE RUST_LOG
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Fixture builds must still use MSVC after removing the rustup override.
+            compiler="$(rustup which --toolchain 1.99.1-x86_64-pc-windows-msvc rustc)"
+            compiler="$(cygpath -u "$compiler")"
+            export PATH="${compiler%/*}:$PATH"
+            rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
+          fi
           unset PKG_CONFIG_PATH LD_LIBRARY_PATH CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
           unset CARGO_UNSTABLE_SPARSE_REGISTRY CARGO_REGISTRIES_CRATES_IO_PROTOCOL
-          export IROHA_TEST_PROCESS_BRIDGE_LIBRARY="$(python -c 'import os; from pathlib import Path; print((Path("target/debug") / ("iroha_process_bridge.dll" if os.name == "nt" else "libiroha_process_bridge.so")).resolve(), end="")')"
-          export IROHA_TEST_PROVENANCE_EMITTER="$(python -c 'import os; from pathlib import Path; print(Path("target/debug/examples/provenance_fixture" + (".exe" if os.name == "nt" else "")).resolve(), end="")')"
+          bridge_library="$(python -c 'import os; from pathlib import Path; print((Path("target/debug") / ("iroha_process_bridge.dll" if os.name == "nt" else "libiroha_process_bridge.so")).resolve(), end="")')"
+          export IROHA_TEST_PROCESS_BRIDGE_LIBRARY="$bridge_library"
+          provenance_emitter="$(python -c 'import os; from pathlib import Path; print(Path("target/debug/examples/provenance_fixture" + (".exe" if os.name == "nt" else "")).resolve(), end="")')"
+          export IROHA_TEST_PROVENANCE_EMITTER="$provenance_emitter"
           python -m pytest -q --junitxml=target/platform-native/release-process-python.xml \
             pytests/scripts/test_release_entry_owner.py \
             pytests/scripts/test_release_bridge_admission.py \
@@ -396,58 +494,39 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env: *native-checkout
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
-          toolchain: 1.99.1
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
           # Test jobs keep normal compiler warnings; explicit Clippy steps stay strict.
           rustflags: ""
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.12"
-      - name: Require the selected native compiler
+      - name: Require a native host and real link creation
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
+          HOST_LOG_DIR: target/platform-workflow
+        run: *native-host-check
+      - name: Execute the actual Rust SDK workflow and private-key suites
+        # These component tests use real host custody and locking. Engine
+        # reconstruction alone cannot establish a process restart.
         run: |
           set -euo pipefail
-          mkdir -p target/platform-workflow
-          python - <<'PYTHON' | tee target/platform-workflow/host.log
-          import os
-          import platform
-          import subprocess
-
-          version = subprocess.check_output(["rustc", "-vV"], text=True)
-          print(version, flush=True)
-          print(platform.platform(), flush=True)
-          host = next(line[6:] for line in version.splitlines() if line.startswith("host: "))
-          if host != os.environ["EXPECTED_TARGET"]:
-              raise SystemExit("workflow tests require the selected native compiler")
-          PYTHON
-      - name: Execute the actual Rust SDK storage and engine suites
-        # File storage uses real host custody and locking. These are SDK component
-        # tests; an engine reconstruction test does not establish a process restart.
-        run: |
-          set -euo pipefail
-          for suite in storage engine_tests; do
-            cargo test --locked -p iroha --lib "workflow::$suite" -- --test-threads=1 \
-              2>&1 | tee "target/platform-workflow/$suite.log"
-          done
+          cargo test --locked -p iroha --lib -- config::private_key_file::tests:: \
+            --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/iroha.log
+          cargo test --locked -p iroha_payment --lib -- workflow:: \
+            --test-threads=1 --format=pretty --color=never 2>&1 | tee target/platform-workflow/iroha_payment.log
           python - <<'PYTHON'
           from pathlib import Path
-          import re
+          import sys
+          from scripts.windows_native_consumers import sdk_suites, verify_result
 
-          for suite in ("storage", "engine_tests"):
-              text = Path(f"target/platform-workflow/{suite}.log").read_text(errors="replace")
-              results = re.findall(
-                  r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;",
-                  text,
-              )
-              if not results:
-                  raise SystemExit(f"{suite}: missing terminal test result")
-              passed, failed, ignored = map(int, results[-1])
-              if passed == 0 or failed != 0 or ignored != 0:
-                  raise SystemExit(f"{suite}: require nonempty, passing, unignored actual tests")
+          for suite in sdk_suites(windows=sys.platform == "win32"):
+              log = Path("target/platform-workflow") / f"{suite.package}.log"
+              verify_result(suite, log.read_text(encoding="utf-8", errors="replace"))
           PYTHON
       - name: Retain actual SDK runtime results
         if: always()
@@ -472,28 +551,21 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env: *native-checkout
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
         with:
-          toolchain: 1.99.1
+          toolchain: 1.99.1-x86_64-pc-windows-msvc
           rustflags: ""
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.12"
-      - name: Require the native Windows compiler
-        run: |
-          set -euo pipefail
-          mkdir -p target/platform-consumers
-          python - <<'PYTHON' | tee target/platform-consumers/host.log
-          import subprocess
-
-          version = subprocess.check_output(["rustc", "-vV"], text=True)
-          print(version, flush=True)
-          host = next(line[6:] for line in version.splitlines() if line.startswith("host: "))
-          if host != "x86_64-pc-windows-msvc":
-              raise SystemExit("consumer checks require native Windows MSVC")
-          PYTHON
+      - name: Require native Windows and real link creation
+        env:
+          EXPECTED_TARGET: x86_64-pc-windows-msvc
+          HOST_LOG_DIR: target/platform-consumers
+        run: *native-host-check
       - name: Execute native process CPU timing and proof parity tests
         run: |
           set -euo pipefail
@@ -506,7 +578,7 @@ jobs:
         # remain separate. The cold-settlement feature keeps its consumer compiled.
         run: |
           set -euo pipefail
-          cargo check --locked --tests -p iroha_test_network -p integration_tests -p iroha_cli --features integration_tests/atomic-private-settlement-smoke \
+          cargo check --locked --tests -p iroha_test_network -p integration_tests -p iroha_cli -p iroha_cli_lib --features integration_tests/atomic-private-settlement-smoke \
             2>&1 | tee target/platform-consumers/check.log
       - name: Retain native consumer compilation results
         if: always()
@@ -514,5 +586,83 @@ jobs:
         with:
           name: platform-consumers-x86_64-pc-windows-msvc-${{ github.run_id }}
           path: target/platform-consumers
+          if-no-files-found: error
+          retention-days: 14
+
+  # Keep the PR compilation job independent of these full, cold native runs.
+  # Each consumer group retains its logs even when another group fails.
+  windows-consumer-runtime:
+    if: github.event_name == 'workflow_dispatch'
+    name: Native Windows ${{ matrix.group }} consumers
+    runs-on: ${{ inputs.windows_consumer_runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [core, cli, network, services, sccp, sdk, sorafs]
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        env: *native-checkout
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659
+        with:
+          toolchain: 1.99.1-x86_64-pc-windows-msvc
+          rustflags: ""
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - name: Require native Windows and real link creation
+        shell: bash
+        env:
+          EXPECTED_TARGET: x86_64-pc-windows-msvc
+          HOST_LOG_DIR: target/platform-native
+        run: *native-host-check
+      - name: Prepare the hosted Windows port lease directory owner
+        if: matrix.group == 'network' && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: *prepare-local-data
+      - name: Execute native Windows tests and verify required passes
+        run: python scripts/windows_native_consumers.py --group ${{ matrix.group }} --log-dir target/platform-consumers
+      - name: Check real Kubo publication, restart and tamper handling
+        if: matrix.group == 'sorafs'
+        shell: bash
+        env:
+          CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+          KUBO_VERSION: v0.42.0
+          KUBO_WINDOWS_AMD64_SHA256: f24e4d24445c8abf7bd26bd034cb9f14dac77e30452731a617d2e8e2f2ceb150
+          SORAFS_RUN_KUBO_INTEGRATION: "1"
+        run: |
+          set -euo pipefail
+          install_dir=$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/sorafs-kubo.XXXXXXXX")
+          archive="kubo_${KUBO_VERSION}_windows-amd64.zip"
+          (
+            cd "$install_dir"
+            curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
+              --output "$archive" "https://github.com/ipfs/kubo/releases/download/${KUBO_VERSION}/${archive}"
+            printf '%s  %s\n' "$KUBO_WINDOWS_AMD64_SHA256" "$archive" | sha256sum --check --strict
+            python -m zipfile -e "$archive" .
+            test "$(./kubo/ipfs.exe version --number | tr -d '\r')" = "${KUBO_VERSION#v}"
+          )
+          kubo_bin="$(cygpath -w "$install_dir/kubo/ipfs.exe")"
+          export SORAFS_KUBO_BIN="$kubo_bin"
+          log=target/platform-consumers/sorafs_node-kubo.log
+          cargo test --locked --color=never -p sorafs_node --lib -- --ignored --exact --test-threads=1 \
+            governance_service::tests::real_kubo_publication_ipns_restart_and_tamper_lane \
+            governance_service::tests::real_kubo_publication_signed_head_restart_and_tamper_lane \
+            2>&1 | tee "$log"
+          grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$log"
+      - name: Retain native consumer runtime results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: platform-consumers-${{ matrix.group }}-x86_64-pc-windows-msvc-${{ github.run_id }}
+          path: |
+            target/platform-native/host.log
+            target/platform-consumers
           if-no-files-found: error
           retention-days: 14

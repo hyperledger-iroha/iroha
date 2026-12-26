@@ -1,6 +1,6 @@
 //! Export the local observer's public bootstrap profile and its separately protected identity key.
 #[path = "makoto_peer/bootstrap.rs"]
-mod bootstrap;
+pub(crate) mod bootstrap;
 
 use bootstrap::Result;
 use iroha_config::parameters::actual::RelayMode;
@@ -32,7 +32,7 @@ fn destination(path: &Path) -> io::Result<PathBuf> {
     let dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     let target = fs::canonicalize(dir)?.join(name);
     match target.symlink_metadata() {
         Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
@@ -84,6 +84,22 @@ fn main() -> Result<()> {
     let config = bootstrap::load(Path::new(&config))?;
     let genesis = bootstrap::read_genesis(Path::new(&genesis), &config.genesis)?;
     let (source, _, caps) = bootstrap::prepare(&config, &genesis, source.parse()?)?;
+    export(
+        &config,
+        &source,
+        caps,
+        Path::new(&profile),
+        Path::new(&secret),
+    )
+}
+
+pub(crate) fn export(
+    config: &iroha_config::parameters::actual::Root,
+    source: &iroha_model_base::peer::Peer,
+    caps: HandshakeCapabilities,
+    profile: &Path,
+    secret: &Path,
+) -> Result<()> {
     let net = &config.network;
     let policy = &net.soranet_handshake;
     if policy.descriptor_commit.value() != &handshake::DEFAULT_DESCRIPTOR_COMMIT
@@ -161,7 +177,7 @@ fn main() -> Result<()> {
     if algorithm != Algorithm::BlsNormal || raw.len() != 32 {
         return Err("expected dedicated BLS-normal observer private key".into());
     }
-    export_files(Path::new(&profile), Path::new(&secret), &out, &raw)?;
+    export_files(profile, secret, &out, &raw)?;
     Ok(())
 }
 
@@ -182,7 +198,7 @@ mod tests {
                 consensus_fingerprint: [2; 32],
                 config: ConsensusConfigCaps {
                     host_profiles: HostProfileSet::new([[3; 32]]).unwrap(),
-                    execution_policy_hash: [0; 32],
+                    execution_policy_hash: [7; 32],
                     nexus_policy_digest: [4; 32],
                     native_config_fingerprint: [5; 32],
                 },
@@ -205,6 +221,7 @@ mod tests {
         let consensus = caps.consensus.unwrap();
         assert!(consensus.config.host_profiles.as_slice().is_empty());
         assert_eq!(consensus.consensus_fingerprint, [2; 32]);
+        assert_eq!(consensus.config.execution_policy_hash, [7; 32]);
         let confidential = caps.confidential.unwrap();
         assert!(!confidential.enabled && confidential.assume_valid);
         let crypto = caps.crypto.unwrap();

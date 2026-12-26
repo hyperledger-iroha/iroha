@@ -9,23 +9,29 @@ or settlement readiness.
 ## Authority and finality
 
 The minter has no owner, admin, upgrade path or authority setter. Its canonical
-initial data binds the TON network (`global_id`), the Taira NetworkId, consensus
+initial data binds the SCCP profile (`profile_tag`), the Taira NetworkId, consensus
 instance, route revision, supply cap, initial native committee pin and
-wallet/bucket code. Initialization checks the TON network, the complete
+wallet/bucket code. Initialization checks the profile and its TON network, the complete
 canonical initial state, a supply cap below `2^96` (the bound `RegisterRoute`
 applies), sorted native BLS keys, committee geometry/root and validity horizon.
 
-One minter code serves `ton-mainnet` and `ton-testnet`. `minter_config.global_id`
-is the `GLOBALID` the deployment is bound to (−239 or −3; `sccp_init` refuses
-any other value with `BadConfig`), and every entry point that changes bridge
-state first requires the chain to report exactly that id (`WrongChain`). The
-bound id selects the profile of `contracts/sccp-profile.tolk`, a closed
-two-row table compiled into the code: the lane tag, the SCCP payload domain and
-the route id; the identity word is the two's-complement `int256` of the id. A
-payload, message id or control leaf of one TON network therefore proves nothing
-on a minter of the other. Taira recomputes the minter address from the
-canonical initial data, so the bound network is part of the registered
-address: the same pin and code give different addresses on the two networks.
+One minter code serves `ton-mainnet`, `ton-testnet` and `ton-testnet-kusd`.
+`minter_config.profile_tag` is the lane tag of the profile the deployment is
+bound to (`0x44`, `0x45` or `0x46`; `sccp_init` refuses any other value with
+`BadConfig`). It selects a row of `contracts/sccp-profile.tolk`, a closed
+three-row table compiled into the code: the `GLOBALID` (−239 or −3), the SCCP
+payload domain, the route id, the asset id, and the jetton name and symbol; the
+identity word is the two's-complement `int256` of the `GLOBALID`. Every entry
+point that changes bridge state first requires the chain to report exactly the
+profile's `GLOBALID` (`WrongChain`).
+
+`ton-testnet` (XOR) and `ton-testnet-kusd` (KUSD) share a chain, a Taira
+committee and this code, so `GLOBALID` cannot separate them. The tag is in every
+lane, message id and control leaf, and the domain, route id and asset id are in
+every payload, so a payload, message id or control leaf of one profile proves
+nothing on a minter of another. Taira recomputes the minter address from the
+canonical initial data, so the profile is part of the registered address: the
+same pin and code give a different address for each profile.
 
 Every new certificate authenticates the complete 221-byte finality header `X`
 and the original result-body digest through the native Commit preimage. The
@@ -39,6 +45,11 @@ already retained height cannot inherit its authority. Conflicting authenticated
 certificates latch equivocation. Inline use that would require a latch reverts;
 `sccp_checkpoint` records it and emits `sccp_latched`. Rotations advance native generation state
 under the current certificate and validate successor keys when the root changes.
+Every installation emits the exact handoff height and `keccak256(X)` in
+`sccp_checkpointed` immediately before `sccp_committee_rotated`. When an inline
+call already stored that handoff, this repeats its authenticated binding without
+inserting a second slot, publishing an unchecked certificate or repeating the
+inline effect. Readers verify both messages in the same successful minter transaction.
 The committee deadline uses the specified destination progress bound.
 
 ## Controls and proof binding
@@ -119,12 +130,55 @@ and accepts notifications only from the owner's canonical wallet. A rejected
 burn restores the wallet balance. Frozen-range voids consume their bounded range
 atomically without minting.
 
+A wallet forwards the whole value of a burn or transfer, and no wallet step
+releases TON the wallet holds. When the minter refuses a burn or a peer wallet
+refuses a transfer, the bounce therefore carries the owner's unspent TON back,
+and the wallet's bounce handler sends it on to the owner: 256 bounced bits
+cannot carry the request's response address, and the owner is the only sender
+a wallet accepts either request from. The handler commits the restored tokens
+before it builds the return, and the return ignores send errors, so custody
+never depends on it. It first reserves the greater of the wallet's balance
+before the bounce and its five-year storage minimum, so a bounce pays out only
+value it carried. Validators clear the bounced flag of every outgoing message,
+so a bounce reaches a wallet only for a message that wallet sent; the reserve
+holds even without that. A bounced ACK is still kept (see above).
+
 ## Value and validation
 
 The fee model computes verification, callback, forwarding and storage allowances
 from the current TON price configuration before starting work. Minter entry
 operations fund the step and any floor deficit; burns and bucket replies retain
-the prior balance without charging that deficit. `raw_reserve` mode 2 retains
+the prior balance without charging that deficit. `burn_required_value` has a
+line for the wallet's 6,000-gas bounce step, so a burn the minter refuses can
+always restore its tokens: a refusal costs the minter at most its 48,000-gas
+step and sends neither the event nor the excess, whose forward fees cover the
+bounce and the return (one lump price each). That holds at any price
+configuration that does not change in flight; an accepted burn returns the
+line with the excess. Prices can change between the steps of a burn, and each
+step is paid from its message's value. The minter therefore refuses a burn
+notification that does not carry its own lines of the quote at the prices of
+the moment before it does anything else (about 1,400 gas), and the wallet's
+bounce step raises its gas limit to its line first and pays what the bounce
+no longer buys from the wallet's balance. A burn of the minimal value then
+keeps its tokens through a gas price rise of 25 times, or a rise of gas and
+forwarding prices of 20 times, between the wallet's step and the minter's
+(twice, before), and through a 50-fold gas rise before the bounce; with the
+web app's 0.05 TON margin, through a 200-fold rise of both. Larger rises lose
+the tokens, as does a transfer at a 30-fold rise: no contract rule removes
+that bound (specs/sccp.md §5.3.5 "Prices in flight").
+
+The sender's wallet sets a message's bounce flag, whatever a dApp asked for.
+When the minter or wallet refuses a non-bounceable message during dispatch,
+it restores the data it found, drops its actions and returns the value above
+its prior balance (for the wallet, above a bounce return's reserve) to the
+sender as non-bounceable `excesses`. It uses the message's query id or zero
+if the header is incomplete, commits the return and ends with the refusal's
+exit code. A refused `excesses` is kept to prevent a loop. The minter checks
+`burn_notification` funding before dispatch, so it also keeps the remaining
+value of an underfunded notification that cannot bounce. Out-of-gas and
+action-phase failures return nothing (§5.3.5 "Bounce flags").
+
+`raw_reserve` mode 2 retains
 the minter's funded `MINTER_FLOOR` and prior balance within the admitted step budget;
 buckets reserve the greater of `BUCKET_FLOOR` and their prior balance. Quotes
 include seven days of storage grace. Maximum custody is prepaid for 100 years
@@ -134,14 +188,16 @@ capacity; native tests enforce both upper bounds and at most 5% headroom.
 Capacity is checked before effects, with no eviction or unbounded retry map.
 A mid-flight price change can require a newly funded retry, preserving the
 operation and receipt across failed deliveries.
-Current measured gas belongs in `gas-baseline.json` and must be regenerated with
-the pinned Acton toolchain after contract changes.
+After contract changes, the pinned Acton suite writes measurements to
+`gas-current.json` and compares them with the reviewed `gas-baseline.json`.
+Keep the original regression threshold unless the baseline is reviewed again.
 
 The emulator suite covers native BLS verification and rotation, checkpoint
 retention/latching, controls, deadline/cap boundaries (including duplicates in
 flight at the cap and a consume the cap undoes), canonical cells, replay,
 stranger dispatch/confirmation/deletion at both destinations, bounces, value
-returned by racing retries and bounces, retry accounting, burns and required
+returned by racing retries and bounces, the value of a refused burn or
+transfer returned to the wallet's owner, retry accounting, burns and required
 value. The Rust pure verification and wallet suites exercise the same
 certificate/proof relations and exact contract encodings.
 

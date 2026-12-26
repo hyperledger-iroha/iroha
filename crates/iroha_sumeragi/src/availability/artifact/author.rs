@@ -8,7 +8,7 @@ use crate::{
     bytes::ByteAdmissionError,
     crypto::{Crypto, Signer},
     message::BlockHeader,
-    types::{Hash32, HeightConfig, SIGNATURE_LEN},
+    types::{Hash32, HeightConfig},
 };
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_primitives::erasure::rs16::compact::{CodecAllocationError, Encoded, encode_funded};
@@ -140,10 +140,11 @@ impl PayloadAuthoring {
         if encoded.shape() != shape || !encoded.belongs_to(budget) {
             return Err(invalid(AvailabilityError::Source));
         }
+        let signature_len = signer.public_key().signature_len();
         if self.pending.is_none() && self.frame.is_none() {
             let count = shape.chunk_count();
             let mut bytes =
-                ChargedBuffer::new(4 + SIGNATURE_LEN + count * (32 + SIGNATURE_LEN), budget)
+                ChargedBuffer::new(4 + signature_len + count * (32 + signature_len), budget)
                     .map_err(|e| AuthoringError::Bytes(ByteAdmissionError::Buffer(e)))?;
             bytes
                 .append(
@@ -152,19 +153,27 @@ impl PayloadAuthoring {
                         .to_be_bytes(),
                 )
                 .expect("exact table backing");
-            for index in 0..count {
-                let range = shape.chunk_range(index).expect("bounded row index");
-                bytes
-                    .append(row_digest(crypto, &encoded.codeword()[range]).as_bytes())
-                    .expect("exact table backing");
-            }
+            let codeword = encoded.codeword();
+            super::ordered_rows(
+                crypto,
+                count,
+                codeword.len() >= crate::availability::MAX_DA_CHUNK_SIZE_BYTES as usize,
+                |index, crypto| {
+                    let range = shape.chunk_range(index).expect("bounded row index");
+                    row_digest(crypto, &codeword[range])
+                },
+                |hash| {
+                    bytes.append(hash.as_bytes()).expect("exact table backing");
+                    Ok::<(), AuthoringError>(())
+                },
+            )?;
             self.header.availability_digest = content_digest(crypto, bytes.as_slice());
             self.pending = Some(bytes);
         }
         if let Some(bytes) = self.pending.as_mut() {
             let count = shape.chunk_count();
             let digest_bytes = 4 + count * 32;
-            let signatures_written = (bytes.as_slice().len() - digest_bytes) / SIGNATURE_LEN;
+            let signatures_written = (bytes.as_slice().len() - digest_bytes) / signature_len;
             let bh = self.header.hash(crypto);
             for position in signatures_written..=count {
                 let (kind, row) = if position == 0 {
@@ -196,7 +205,7 @@ impl PayloadAuthoring {
                         #[cfg(sumeragi_mutation = "MS59")]
                         {
                             let _ = (kind, error);
-                            crate::types::Signature([0; SIGNATURE_LEN])
+                            crate::types::Signature([0; crate::types::SIGNATURE_LEN])
                         }
                         #[cfg(not(sumeragi_mutation = "MS59"))]
                         return Err(AuthoringError::SigningFailed {
@@ -207,7 +216,12 @@ impl PayloadAuthoring {
                         });
                     }
                 };
-                bytes.append(&signature.0).expect("exact table backing");
+                if signature.as_bytes().len() != signature_len {
+                    return Err(invalid(AvailabilityError::Signature));
+                }
+                bytes
+                    .append(signature.as_bytes())
+                    .expect("exact table backing");
             }
         }
         if let Some(bytes) = self.pending.take() {

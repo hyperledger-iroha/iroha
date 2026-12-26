@@ -23,7 +23,7 @@ use iroha_data_model::{
         },
     },
     sumeragi_finality::{
-        VerifiedSumeragiBlock, WorldStateElementKindV1, WorldStateSnapshotEntryV1,
+        FinalityError, VerifiedSumeragiBlock, WorldStateElementKindV1, WorldStateSnapshotEntryV1,
         WorldStateSnapshotV1, test_fixtures::NativeFinalityFixture, world_state_value_hash_v1,
     },
 };
@@ -268,6 +268,18 @@ fn rebuild(proof: &mut ProviderDiscoveryProofV1, provider: ProviderId) {
             ));
         }
     }
+    let head = AdmissionHistoryRecordV1::decode_frame(&proof.council.head).unwrap();
+    for (older, revision) in proof
+        .council_history
+        .iter()
+        .zip((1..head.revision.saturating_sub(1)).rev())
+    {
+        entries.push(row(
+            "world.smart_contract_state",
+            &admission_history_path(None, AdmissionHistoryPathV1::Revision(revision)),
+            older,
+        ));
+    }
     if let Some(token) = &proof.stream_token {
         use iroha_data_model::sorafs::stream_token_custody::history::{
             StreamTokenCustodyControlIndexV1, head_key, height_key, record_key,
@@ -416,6 +428,7 @@ impl NativeProvider {
                     .unwrap(),
                 predecessor: None,
             },
+            council_history: Vec::new(),
             provider: ProviderAdmissionHeadProofV1 {
                 head: encode_history_value(&head(
                     norito::encode_canonical(&envelope).unwrap(),
@@ -541,19 +554,128 @@ impl NativeProvider {
         }
     }
     fn authenticate(&self) -> AuthenticatedGeneratedLocalProviderTransportV1 {
-        let current = self
-            .proof
-            .verify_account_read(
-                self.native.chain_id(),
-                self.native.network_id(),
-                provider(),
-                self.proof.world.schema_hash,
-                &self.block,
-                self.now,
-            )
-            .unwrap();
+        self.discover().unwrap()
+    }
+    /// Join the generated transport to the provider state in the latest certified block.
+    fn discover(&self) -> Result<AuthenticatedGeneratedLocalProviderTransportV1, FinalityError> {
+        let current = self.proof.verify_account_read(
+            self.native.chain_id(),
+            self.native.network_id(),
+            provider(),
+            self.proof.world.schema_hash,
+            &self.block,
+            self.now,
+        )?;
         assert_eq!(current.token_public_key(), self.token_key.public_key());
-        self.selected.authenticate_current(&current).unwrap()
+        Ok(self.selected.authenticate_current(&current).unwrap())
+    }
+    /// Certify a new block for the changed state.
+    fn commit(&mut self) {
+        rebuild(&mut self.proof, provider());
+        self.block = certify(&mut self.native, &self.proof, self.now);
+        self.now = self.now.max(self.block.header().creation_time_ms);
+    }
+    /// Certify the next council policy revision, which only pauses or resumes the council.
+    fn set_council_paused(&mut self, paused: bool) {
+        let previous = AdmissionHistoryRecordV1::decode_frame(&self.proof.council.head).unwrap();
+        let previous_policy: ProviderAdmissionCouncilPolicyV1 =
+            norito::decode_canonical(&previous.material).unwrap();
+        let policy = ProviderAdmissionCouncilPolicyV1 {
+            revision: previous.revision + 1,
+            predecessor_policy_digest: Some(previous_policy.canonical_digest().unwrap()),
+            paused,
+            ..previous_policy.clone()
+        };
+        policy.validate_successor(&previous_policy).unwrap();
+        let record = AdmissionHistoryRecordV1 {
+            revision: policy.revision,
+            predecessor: Some(previous.canonical_digest().unwrap()),
+            material: norito::encode_canonical(&policy).unwrap(),
+            height: self.native.next_header().height().get(),
+            recorded_at_unix_ms: self.now,
+            genesis_origin: None,
+            ..previous
+        };
+        let council = &mut self.proof.council;
+        let head = std::mem::replace(&mut council.head, encode_history_value(&record).unwrap());
+        if let Some(older) = council.predecessor.replace(head) {
+            self.proof.council_history.insert(0, older);
+        }
+        self.commit();
+    }
+    fn revoke_provider(&mut self) {
+        let previous = AdmissionHistoryRecordV1::decode_frame(&self.proof.provider.head).unwrap();
+        let record = AdmissionHistoryRecordV1 {
+            revision: previous.revision + 1,
+            predecessor: Some(previous.canonical_digest().unwrap()),
+            height: self.native.next_header().height().get(),
+            recorded_at_unix_ms: self.now,
+            genesis_origin: None,
+            revoked: true,
+            ..previous
+        };
+        let head = &mut self.proof.provider;
+        head.predecessor = Some(std::mem::replace(
+            &mut head.head,
+            encode_history_value(&record).unwrap(),
+        ));
+        self.commit();
+    }
+    /// Open a gateway for `published` with a token of the provider's enrolled key.
+    fn open(
+        &self,
+        selected: &AuthenticatedGeneratedLocalProviderTransportV1,
+        published: &Published,
+    ) -> GatewayFetchContext {
+        let now = self.now / 1000;
+        let token = StreamTokenV1::sign(
+            StreamTokenBodyV1 {
+                token_id: "generated-native-gateway-test".into(),
+                manifest_cid: published.manifest.root_cid.clone(),
+                provider_id: *provider().as_bytes(),
+                profile_handle: "sorafs.sf1@1.0.0".into(),
+                max_streams: 1,
+                ttl_epoch: now + 60,
+                rate_limit_bytes: 8 * 1024 * 1024,
+                issued_at: now,
+                requests_per_minute: 60,
+                token_pk_version: 7,
+            },
+            &ed25519_dalek::SigningKey::from_bytes(
+                &self
+                    .token_key
+                    .private_key()
+                    .to_bytes()
+                    .1
+                    .try_into()
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        GatewayFetchContext::new_with_generated_local_transport(
+            GatewayFetchConfig {
+                manifest_id_hex: published.manifest_id.clone(),
+                chunker_handle: "sorafs.sf1@1.0.0".into(),
+                manifest_envelope_b64: None,
+                client_id: Some("native-fixture".into()),
+                expected_manifest_cid_hex: Some(hex::encode(&published.manifest.root_cid)),
+                blinded_cid_b64: None,
+                salt_epoch: None,
+                expected_cache_version: None,
+            },
+            GatewayProviderInput {
+                name: "alpha".into(),
+                provider_id_hex: hex::encode(provider().as_bytes()),
+                gateway_public_key_hex: hex::encode(raw(&self.token_key)),
+                base_url: selected.base_url().as_str().into(),
+                stream_token_b64: STANDARD.encode(norito::encode_canonical(&token).unwrap()),
+                privacy_events_url: None,
+            },
+            WAIT,
+            WAIT,
+            selected,
+        )
+        .unwrap()
     }
 }
 fn install(proof: &mut ProviderDiscoveryProofV1, record: &StreamTokenCustodyControlRecordV1) {
@@ -575,18 +697,25 @@ fn install(proof: &mut ProviderDiscoveryProofV1, record: &StreamTokenCustodyCont
 struct Server {
     port: u16,
     stop: Option<oneshot::Sender<()>>,
+    /// Connections the server has taken up, whether or not they ever say anything.
+    accepted: tokio::sync::watch::Receiver<usize>,
     task: Option<tokio::task::JoinHandle<(usize, usize)>>,
 }
 impl Server {
-    fn start(identity: &Identity, responses: BTreeMap<String, Vec<u8>>) -> Self {
+    /// Serve every planned response exactly `rounds` times.
+    fn start(identity: &Identity, rounds: usize, responses: BTreeMap<String, Vec<u8>>) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         let acceptor = TlsAcceptor::from(identity.server());
         let (stop, mut stopped) = oneshot::channel();
+        let (taken_up, accepted) = tokio::sync::watch::channel(0);
         let task = tokio::spawn(async move {
-            let mut responses = responses;
+            let mut responses: BTreeMap<_, _> = responses
+                .into_iter()
+                .map(|(path, body)| (path, (rounds, body)))
+                .collect();
             let mut requested_count = 0;
             loop {
                 let accepted = tokio::select! {
@@ -595,6 +724,7 @@ impl Server {
                     accepted = listener.accept() => accepted,
                 };
                 let (stream, _) = accepted.unwrap();
+                taken_up.send_modify(|count| *count += 1);
                 let exchange = async {
                     let mut tls = acceptor.accept(stream).await.unwrap();
                     let mut request = Vec::new();
@@ -616,9 +746,12 @@ impl Server {
                         .split_whitespace()
                         .nth(1)
                         .unwrap();
-                    let body = responses
-                        .remove(path)
+                    let (left, body) = responses
+                        .get_mut(path)
                         .expect("exact planned manifest/chunk route");
+                    *left = left
+                        .checked_sub(1)
+                        .expect("no route is read twice per fetch");
                     // Count matched requests before cancellable response I/O. The
                     // caller verifies every body and the complete CAR independently;
                     // HTTP completion need not wait for TLS close_notify to finish.
@@ -628,7 +761,7 @@ impl Server {
                         body.len()
                     );
                     tls.write_all(header.as_bytes()).await.unwrap();
-                    tls.write_all(&body).await.unwrap();
+                    tls.write_all(body).await.unwrap();
                     tls.shutdown().await.unwrap();
                 };
                 tokio::select! {
@@ -637,11 +770,13 @@ impl Server {
                     result = tokio::time::timeout(WAIT, exchange) => result.expect("bounded TLS request"),
                 }
             }
-            (requested_count, responses.len())
+            let unread = responses.values().map(|(left, _)| left).sum();
+            (requested_count, unread)
         });
         Self {
             port,
             stop: Some(stop),
+            accepted,
             task: Some(task),
         }
     }
@@ -660,7 +795,7 @@ impl Drop for Server {
     }
 }
 
-fn payload_manifest(payload: &[u8], plan: &CarBuildPlan) -> ManifestV1 {
+pub(super) fn payload_manifest(payload: &[u8], plan: &CarBuildPlan) -> ManifestV1 {
     let stats = CarWriter::new(plan, payload)
         .unwrap()
         .write_to(std::io::sink())
@@ -693,130 +828,130 @@ fn payload_manifest(payload: &[u8], plan: &CarBuildPlan) -> ManifestV1 {
     manifest
 }
 
+/// Three files of several chunks each, and the gateway responses that publish them.
+struct Published {
+    plan: CarBuildPlan,
+    payload: Vec<u8>,
+    manifest: ManifestV1,
+    manifest_id: String,
+    responses: BTreeMap<String, Vec<u8>>,
+}
+impl Published {
+    fn new() -> Self {
+        let (plan, payload) = CarBuildPlan::from_files(
+            (0..3)
+                .map(|file| sorafs_car::FileEntry {
+                    path: vec![format!("chunk-{file}.bin")],
+                    data: (0..8 * 1024)
+                        .map(|index| ((index + file) % 251) as u8)
+                        .collect(),
+                })
+                .collect(),
+        )
+        .unwrap();
+        assert!(
+            plan.chunks.len() > 1,
+            "exercise actual multi-chunk streaming"
+        );
+        let manifest = payload_manifest(&payload, &plan);
+        let manifest_id = hex::encode(manifest.digest().unwrap().as_bytes());
+        assert_ne!(manifest_id, hex::encode(plan.payload_digest.as_bytes()));
+        let mut response = norito::json::Map::new();
+        for (name, value) in [
+            (
+                "manifest_b64",
+                norito::json::Value::from(STANDARD.encode(manifest.encode().unwrap())),
+            ),
+            (
+                "manifest_digest_hex",
+                norito::json::Value::from(manifest_id.clone()),
+            ),
+            (
+                "payload_digest_hex",
+                norito::json::Value::from(hex::encode(plan.payload_digest.as_bytes())),
+            ),
+            (
+                "content_length",
+                norito::json::Value::from(plan.content_length),
+            ),
+            (
+                "chunk_count",
+                norito::json::Value::from(plan.chunks.len() as u64),
+            ),
+            (
+                "chunk_profile_handle",
+                norito::json::Value::from("sorafs.sf1@1.0.0"),
+            ),
+        ] {
+            response.insert(name.into(), value);
+        }
+        let mut responses = BTreeMap::new();
+        responses.insert(
+            format!("/v1/sorafs/storage/manifest/{manifest_id}"),
+            norito::json::to_vec(&norito::json::Value::Object(response)).unwrap(),
+        );
+        for spec in plan.try_chunk_fetch_specs().unwrap() {
+            responses.insert(
+                format!(
+                    "/v1/sorafs/storage/chunk/{manifest_id}/{}",
+                    hex::encode(spec.digest)
+                ),
+                payload[spec.offset as usize..spec.offset as usize + spec.length as usize].to_vec(),
+            );
+        }
+        Self {
+            plan,
+            payload,
+            manifest,
+            manifest_id,
+            responses,
+        }
+    }
+    /// Read every chunk over TLS and verify the complete CAR against the manifest.
+    async fn fetch(&self, context: GatewayFetchContext) {
+        let mut config = OrchestratorConfig::default();
+        config.fetch.per_chunk_retry_limit = Some(2);
+        let session = fetch_via_gateway_with_context(config, &self.plan, context, None, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            session.outcome.chunks.len(),
+            self.plan.try_chunk_fetch_specs().unwrap().len()
+        );
+        assert_eq!(session.outcome.chunks.concat(), self.payload);
+        assert!(session.car_verification.is_some());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fetch_via_gateway_streams_chunks() {
-    let (plan, payload) = CarBuildPlan::from_files(
-        (0..3)
-            .map(|file| sorafs_car::FileEntry {
-                path: vec![format!("chunk-{file}.bin")],
-                data: (0..8 * 1024)
-                    .map(|index| ((index + file) % 251) as u8)
-                    .collect(),
-            })
-            .collect(),
-    )
-    .unwrap();
-    assert!(
-        plan.chunks.len() > 1,
-        "exercise actual multi-chunk streaming"
-    );
-    let manifest = payload_manifest(&payload, &plan);
-    let manifest_id = hex::encode(manifest.digest().unwrap().as_bytes());
-    assert_ne!(manifest_id, hex::encode(plan.payload_digest.as_bytes()));
-    let mut response = norito::json::Map::new();
-    response.insert(
-        "manifest_b64".into(),
-        norito::json::Value::from(STANDARD.encode(manifest.encode().unwrap())),
-    );
-    response.insert(
-        "manifest_digest_hex".into(),
-        norito::json::Value::from(manifest_id.clone()),
-    );
-    response.insert(
-        "payload_digest_hex".into(),
-        norito::json::Value::from(hex::encode(plan.payload_digest.as_bytes())),
-    );
-    response.insert(
-        "content_length".into(),
-        norito::json::Value::from(plan.content_length),
-    );
-    response.insert(
-        "chunk_count".into(),
-        norito::json::Value::from(plan.chunks.len() as u64),
-    );
-    response.insert(
-        "chunk_profile_handle".into(),
-        norito::json::Value::from("sorafs.sf1@1.0.0"),
-    );
-    let mut responses = BTreeMap::new();
-    responses.insert(
-        format!("/v1/sorafs/storage/manifest/{manifest_id}"),
-        norito::json::to_vec(&norito::json::Value::Object(response)).unwrap(),
-    );
-    for spec in plan.try_chunk_fetch_specs().unwrap() {
-        responses.insert(
-            format!(
-                "/v1/sorafs/storage/chunk/{manifest_id}/{}",
-                hex::encode(spec.digest)
-            ),
-            payload[spec.offset as usize..spec.offset as usize + spec.length as usize].to_vec(),
-        );
-    }
-    let expected_requests = responses.len();
+    let published = Published::new();
+    let plan = &published.plan;
+    let expected_requests = published.responses.len();
     let identity = Identity::new(&host());
-    let server = Server::start(&identity, responses);
+    let server = Server::start(&identity, 1, published.responses.clone());
     let now = now_ms();
     let native = NativeProvider::new(&material(&identity, server.port, now), now);
-    let selected = native.authenticate();
-    let token = StreamTokenV1::sign(
-        StreamTokenBodyV1 {
-            token_id: "generated-native-gateway-test".into(),
-            manifest_cid: manifest.root_cid.clone(),
-            provider_id: *provider().as_bytes(),
-            profile_handle: "sorafs.sf1@1.0.0".into(),
-            max_streams: 1,
-            ttl_epoch: now / 1000 + 60,
-            rate_limit_bytes: 8 * 1024 * 1024,
-            issued_at: now / 1000,
-            requests_per_minute: 60,
-            token_pk_version: 7,
-        },
-        &ed25519_dalek::SigningKey::from_bytes(
-            &native
-                .token_key
-                .private_key()
-                .to_bytes()
-                .1
-                .try_into()
-                .unwrap(),
-        ),
-    )
-    .unwrap();
-    let context = GatewayFetchContext::new_with_generated_local_transport(
-        GatewayFetchConfig {
-            manifest_id_hex: manifest_id,
-            chunker_handle: "sorafs.sf1@1.0.0".into(),
-            manifest_envelope_b64: None,
-            client_id: Some("native-fixture".into()),
-            expected_manifest_cid_hex: Some(hex::encode(&manifest.root_cid)),
-            blinded_cid_b64: None,
-            salt_epoch: None,
-            expected_cache_version: None,
-        },
-        GatewayProviderInput {
-            name: "alpha".into(),
-            provider_id_hex: hex::encode(provider().as_bytes()),
-            gateway_public_key_hex: hex::encode(raw(&native.token_key)),
-            base_url: selected.base_url().as_str().into(),
-            stream_token_b64: STANDARD.encode(norito::encode_canonical(&token).unwrap()),
-            privacy_events_url: None,
-        },
-        WAIT,
-        WAIT,
-        &selected,
-    )
-    .unwrap();
+    let context = native.open(&native.authenticate(), &published);
     // The context-taking facade must retain every guard before any HTTP request.
+    let strict =
+        OrchestratorConfig::default().with_transport_policy(super::TransportPolicy::SoranetStrict);
+    assert!(matches!(
+        fetch_via_gateway_with_context(strict, plan, context.clone(), None, None).await,
+        Err(super::GatewayOrchestratorError::Orchestrator(
+            super::OrchestratorError::EstablishedRouteRequired
+        ))
+    ));
     let mut disabled = OrchestratorConfig::default();
     disabled.fetch.verify_digests = false;
     assert!(matches!(
-        fetch_via_gateway_with_context(disabled, &plan, context.clone(), None, None).await,
+        fetch_via_gateway_with_context(disabled, plan, context.clone(), None, None).await,
         Err(super::GatewayOrchestratorError::IntegrityVerificationDisabled)
     ));
     let mut unbounded = OrchestratorConfig::default();
     unbounded.fetch.session_timeout = Duration::ZERO;
     assert!(matches!(
-        fetch_via_gateway_with_context(unbounded, &plan, context.clone(), None, None).await,
+        fetch_via_gateway_with_context(unbounded, plan, context.clone(), None, None).await,
         Err(super::GatewayOrchestratorError::Orchestrator(
             super::OrchestratorError::UnsafeResourceConfig(_)
         ))
@@ -824,32 +959,71 @@ async fn fetch_via_gateway_streams_chunks() {
     let mut too_small = OrchestratorConfig::default();
     too_small.fetch.max_payload_bytes = plan.content_length - 1;
     assert!(
-        fetch_via_gateway_with_context(too_small, &plan, context.clone(), None, None)
+        fetch_via_gateway_with_context(too_small, plan, context.clone(), None, None)
             .await
             .is_err()
     );
-    let mut config = OrchestratorConfig::default();
-    config.fetch.per_chunk_retry_limit = Some(2);
-    let session = fetch_via_gateway_with_context(config, &plan, context, None, Some(2))
-        .await
-        .unwrap();
-    assert_eq!(
-        session.outcome.chunks.len(),
-        plan.try_chunk_fetch_specs().unwrap().len()
-    );
-    assert_eq!(session.outcome.chunks.concat(), payload);
-    assert!(session.car_verification.is_some());
+    published.fetch(context).await;
     assert_eq!(server.finish().await, (expected_requests, 0));
+}
+
+/// A pause stops new admissions only. Each round proves the provider from its own certified
+/// block, opens a new connection context and reads all chunks over TLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_and_retrieval_continue_through_a_council_pause_and_resume() {
+    let published = Published::new();
+    let per_fetch = published.responses.len();
+    let identity = Identity::new(&host());
+    let server = Server::start(&identity, 3, published.responses.clone());
+    let now = now_ms();
+    let mut native = NativeProvider::new(&material(&identity, server.port, now), now);
+    let mut heights = vec![native.block.height()];
+    published
+        .fetch(native.open(&native.authenticate(), &published))
+        .await;
+    for paused in [true, false] {
+        native.set_council_paused(paused);
+        heights.push(native.block.height());
+        published
+            .fetch(native.open(&native.authenticate(), &published))
+            .await;
+    }
+    assert!(heights.is_sorted_by(|earlier, later| earlier < later));
+
+    // A pause must not hide a revocation: the next certified block ends discovery, so no
+    // transport exists that could reach the server again.
+    native.set_council_paused(true);
+    native.authenticate();
+    native.revoke_provider();
+    for resumed in [false, true] {
+        if resumed {
+            native.set_council_paused(false);
+        }
+        let refusal = native.discover().expect_err("a revoked provider");
+        assert!(refusal.0.contains("revoked"), "{refusal}");
+    }
+    assert_eq!(server.finish().await, (3 * per_fetch, 0));
 }
 
 #[tokio::test]
 async fn generated_tls_server_shutdown_is_bounded_without_consuming_responses() {
     let identity = Identity::new(&host());
-    let server = Server::start(
+    let mut server = Server::start(
         &identity,
+        1,
         BTreeMap::from([("/never-requested".into(), vec![1])]),
     );
+    // A client that connects and never speaks must not hold the server open. The server is
+    // stopped only once it waits for this client, not while it still waits for a connection.
+    let silent = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, server.port))
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, server.accepted.wait_for(|count| *count == 1))
+        .await
+        .expect("the server takes up the silent client")
+        .unwrap();
     assert_eq!(server.finish().await, (0, 1));
+    drop(silent);
 }
 
 #[test]

@@ -280,7 +280,7 @@ public enum ConnectQueueError: Error, LocalizedError, Sendable {
         case let .invalidCount(count):
             return "Connect queue pop count must be positive (got \(count))."
         case .overflow(let limit):
-            return "Connect queue exceeded its limit (\(limit) frames)."
+            return "Connect queue exceeded its configured limit (\(limit))."
         case .expired:
             return "Connect queue expired because the session was offline for too long."
         case .corrupted:

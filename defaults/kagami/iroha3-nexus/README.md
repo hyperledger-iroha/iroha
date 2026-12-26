@@ -24,5 +24,8 @@ Runtime keys are deliberately absent. A regenerated deployable bundle fails clos
 
 Wallet loads are ordinary transactions authenticated by finalized blocks.
 
-Regenerate:
-- cargo xtask kagami-profiles --profile iroha3-nexus --nexus-xor-asset-definition-id <BASE58>
+Regenerate outside the checkout with `iroha3-nexus.json` in the allocations
+directory and an explicit nonzero genesis creation time in milliseconds.
+The allocation file must use the operator's canonical Nexus XOR identity.
+
+`cargo xtask kagami-profiles --profile iroha3-nexus --nexus-xor-asset-definition-id <BASE58> --xor-allocations-dir <DIR> --genesis-creation-time-ms <MILLISECONDS> --out <PRIVATE_OUTPUT_DIR>`

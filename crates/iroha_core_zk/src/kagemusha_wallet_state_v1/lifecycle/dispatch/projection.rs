@@ -178,6 +178,7 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
                 .capsule_commitment
                 .ok_or(Error::WitnessLost("Receive commitment mapping"))?,
             &step.operation,
+            BoundRead::Delivery,
         )?;
         if completion == Some(Completion::Archived) && !step.collected {
             return Err(Error::WitnessLost("unselected Receive collection"));

@@ -178,7 +178,7 @@ pub struct ServerCapabilities {
     pub signatures: Vec<SignatureAdvertisement>,
     /// Padding cell size enforced by the relay.
     pub padding: u16,
-    /// Optional transcript commit the relay expects to see.
+    /// Descriptor commitment that the relay states in its answer.
     pub descriptor_commit: Option<[u8; 32]>,
     /// Role bits advertised by the relay (entry/middle/exit).
     pub role_bits: u8,
@@ -282,8 +282,6 @@ pub enum CapabilityError {
     ConstantRateUnsupportedCellSize { advertised: u16, expected: u16 },
     #[error("snnet.transcript_commit mismatch")]
     TranscriptCommitMismatch,
-    #[error("missing snnet.transcript_commit in client advertisement")]
-    TranscriptCommitMissing,
     #[error("capability TLV {ty:#06x} value length {length} exceeds u16::MAX")]
     CapabilityValueTooLarge { ty: u16, length: usize },
 }
@@ -449,12 +447,12 @@ pub fn negotiate_capabilities(
     client: &ClientAdvertisement,
     server: &ServerCapabilities,
 ) -> Result<NegotiatedCapabilities, CapabilityError> {
-    if let Some(expected) = server.descriptor_commit {
-        match client.transcript_commit {
-            Some(commit) if commit == expected => {}
-            Some(_) => return Err(CapabilityError::TranscriptCommitMismatch),
-            None => return Err(CapabilityError::TranscriptCommitMissing),
-        }
+    // The commitment is the relay's statement. The client compares it with the certified
+    // directory, so a client need not repeat it, but it must not name another relay.
+    if let (Some(expected), Some(commit)) = (server.descriptor_commit, client.transcript_commit)
+        && commit != expected
+    {
+        return Err(CapabilityError::TranscriptCommitMismatch);
     }
     for required in client.kem.iter().filter(|entry| entry.required) {
         if !server
@@ -967,6 +965,22 @@ mod tests {
                     REQUIRED_FLAG,
                 ]
         }));
+    }
+    /// No SoraNet client sends the commitment, and every certified relay has one.
+    #[test]
+    fn default_client_negotiates_with_a_certified_relay() {
+        let client = parse_client_advertisement(
+            &iroha_crypto::soranet::handshake::DEFAULT_CLIENT_CAPABILITIES,
+        )
+        .expect("parse default client vector");
+        assert_eq!(client.transcript_commit, None);
+        let server = ServerCapabilities {
+            constant_rate: None,
+            ..sample_server_caps()
+        };
+        let negotiated =
+            negotiate_capabilities(&client, &server).expect("a default client must be accepted");
+        assert_eq!(negotiated.descriptor_commit, Some([0xAA; 32]));
     }
     #[test]
     fn transcript_commit_mismatch_detected() {

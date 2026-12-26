@@ -1,4 +1,29 @@
 // Durable block publication and atomic sidecar persistence primitives.
+/// A synchronous borrow through one quota check and its canonical writer.
+/// Only the ordinary canonical encoder can supply the optional complete frame.
+struct AppendProposal<'a> {
+    compared: &'a ComparedProposal<'a>,
+    budgeted: Option<iroha_data_model::block::SignedBlockWire>,
+}
+
+/// Never retain a frame behind a busy writer, resident index or journal.
+/// The proposal borrow survives and the ordinary encoder runs at the write.
+fn acquire_for_append<G>(
+    proposal: &mut Option<AppendProposal<'_>>,
+    try_lock: impl FnOnce() -> Option<G>,
+    lock: impl FnOnce() -> G,
+) -> G {
+    if let Some(proposal) = proposal
+        && proposal.budgeted.is_some()
+    {
+        if let Some(guard) = try_lock() {
+            return guard;
+        }
+        proposal.budgeted = None;
+    }
+    lock()
+}
+
 impl Kura {
     fn blocks_root_debug_file_bytes(root: &Path) -> Result<u64> {
         let path = root.join("blocks.jsonl");
@@ -117,9 +142,23 @@ impl Kura {
         };
         let Some(expected) = Self::regular_sidecar_metadata_for(&self.store_root, path, parent)?
         else {
-            if !Self::progress_mutation_namespace_unchanged(&namespace)
-                || !self.write_atomic_synced_noclobber(path, bytes)?
-            {
+            #[cfg(windows)]
+            let published = {
+                // Every subsequent append admits a protected owner-only original.
+                // A generic tempfile inherits the store DACL and cannot be admitted.
+                self.durable_mutation_authorized()?;
+                let owner = Self::native_evidence_parent(&namespace, path)?;
+                let name = path.file_name().expect("native parent validated the leaf");
+                match owner.write_private_atomic(name, bytes, iroha_fs::PublishMode::CreateNew) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+                    Err(error) => return Err(Error::IO(error, path.to_path_buf())),
+                }
+            };
+            #[cfg(not(windows))]
+            let published = Self::progress_mutation_namespace_unchanged(&namespace)
+                && self.write_atomic_synced_noclobber(path, bytes)?;
+            if !published {
                 return Err(Error::IO(
                     std::io::Error::new(
                         ErrorKind::AlreadyExists,
@@ -190,13 +229,14 @@ impl Kura {
         height: u64,
     ) -> Result<()> {
         let write_guard = self.lock_block_store_for_write();
-        self.persist_block_at_height_while_locked(block, height, &write_guard)
+        self.persist_block_at_height_while_locked(block, height, &write_guard, None)
     }
     fn persist_block_at_height_while_locked(
         &self,
         block: &iroha_data_model::block::SharedSignedBlock,
         height: u64,
         _write_guard: &parking_lot::MutexGuard<'_, ()>,
+        mut proposal: Option<AppendProposal<'_>>,
     ) -> Result<()> {
         self.ensure_canonical_storage_not_poisoned()?;
         #[cfg(test)]
@@ -208,7 +248,11 @@ impl Kura {
         }
         let start_height = height.saturating_sub(1);
         self.ensure_no_retired_rollback_intents()?;
-        let mut block_store = self.block_store.lock();
+        let mut block_store = acquire_for_append(
+            &mut proposal,
+            || self.block_store.try_lock(),
+            || self.block_store.lock(),
+        );
         let block_store_before = match Self::block_store_tracked_bytes(&mut block_store) {
             Ok(bytes) => Some(bytes),
             Err(err) => {
@@ -241,6 +285,7 @@ impl Kura {
             start_height,
             std::slice::from_ref(block),
             self.max_disk_usage_bytes,
+            proposal,
         ) {
             if matches!(error, Error::DaBlockRewriteCommitStateUnknown { .. }) {
                 self.poison_canonical_storage("ambiguous DA block rewrite publication", &error);
@@ -311,6 +356,7 @@ impl Kura {
     fn store_block_durable(
         &self,
         block: &iroha_data_model::block::SharedSignedBlock,
+        witness: Option<PreparedIndexWitness<'_>>,
     ) -> Result<()> {
         // The complete publication owns notifications, including those emitted
         // by debug output while its physical writer and outer fences are retained.
@@ -360,7 +406,12 @@ impl Kura {
 
                 self.set_block_height_index_entry(actual_height_usize, block_hash);
 
-                self.set_transaction_entrypoint_index_entry(actual_height_usize, block, chain_len);
+                self.set_transaction_entrypoint_index_entry(
+                    actual_height_usize,
+                    block,
+                    chain_len,
+                    witness,
+                );
 
                 debug!(
                     height = actual_height,
@@ -371,11 +422,28 @@ impl Kura {
             }
         }
 
-        self.check_storage_budget(block)?;
+        // The quota encoder may hand its exact allocation to an uncontended
+        // writer. Both sides check the live graph, registry and codec scope.
+        let mut proposal = witness
+            .as_ref()
+            .and_then(|checked| checked.proposal)
+            .map(|compared| AppendProposal {
+                compared,
+                budgeted: None,
+            });
+        self.check_storage_budget(block, proposal.as_mut())?;
 
         // Canonical mutation retains the original physical writer and block-data order.
-        let write_guard = self.lock_block_store_for_write();
-        let mut block_data = self.block_data.lock();
+        let write_guard = acquire_for_append(
+            &mut proposal,
+            || self.block_store_write_lock.try_lock(),
+            || self.lock_block_store_for_write(),
+        );
+        let mut block_data = acquire_for_append(
+            &mut proposal,
+            || self.block_data.try_lock(),
+            || self.block_data.lock(),
+        );
         self.ensure_prune_recovery_not_required()?;
         let complete_entries =
             block_data
@@ -392,6 +460,7 @@ impl Kura {
         if actual_height <= u64::try_from(block_data.len())? {
             let chain_len = block_data.len();
             drop(block_data);
+            drop(proposal);
             self.ensure_existing_block_wire_matches(block, actual_height, block_hash)?;
 
             // The canonical-chain guard still excludes another block mutation.
@@ -400,7 +469,12 @@ impl Kura {
             drop(write_guard);
             self.set_block_height_index_entry(actual_height_usize, block_hash);
 
-            self.set_transaction_entrypoint_index_entry(actual_height_usize, block, chain_len);
+            self.set_transaction_entrypoint_index_entry(
+                actual_height_usize,
+                block,
+                chain_len,
+                witness,
+            );
 
             debug!(
                 height = actual_height,
@@ -410,7 +484,7 @@ impl Kura {
             return Ok(());
         }
         if let Err(err) =
-            self.persist_block_at_height_while_locked(block, actual_height, &write_guard)
+            self.persist_block_at_height_while_locked(block, actual_height, &write_guard, proposal)
         {
             if matches!(
                 err,
@@ -439,7 +513,7 @@ impl Kura {
         // The append owner retains this exact durable body. Publish only its
         // complete canonical Network projection; retired merge carriers stay
         // incomplete regardless of separate physical sidecar publication.
-        self.set_transaction_entrypoint_index_entry(actual_height_usize, block, new_len);
+        self.set_transaction_entrypoint_index_entry(actual_height_usize, block, new_len, witness);
         drop(block_data);
 
         self.append_debug_block_dump(block, &mut geometry_releases, &mut sidecar_releases);
@@ -493,6 +567,7 @@ impl Kura {
             Err(err) => Err(Error::IO(err, path.to_path_buf())),
         }
     }
+    #[cfg(any(not(windows), test))]
     fn write_atomic_synced_noclobber(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
         self.write_atomic_synced_impl(path, bytes, false)
     }

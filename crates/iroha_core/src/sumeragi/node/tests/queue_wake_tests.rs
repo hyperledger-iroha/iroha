@@ -13,50 +13,18 @@ fn accepted_log(
     state: &State,
     message: &str,
 ) -> AcceptedTransaction<'static> {
-    let network = NetworkId::from_genesis_hash(chain.genesis.hash());
-    let instruction = InstructionBox::from(Log::new(Level::INFO, message.to_owned()));
-    let fees = state
-        .view()
-        .world()
-        .parameters()
-        .root_fees()
-        .expect("original signed queue fixture fee policy")
-        .clone();
-    assert!(fees.per_byte_fee.is_zero(), "fixed fixture has no byte fee");
-    let gas = crate::gas::meter_instruction(&instruction, &crate::gas::DEFAULT_ZK_GAS)
-        .expect("complete Log gas quote");
-    let fee = crate::executor::compute_nexus_fee_amount(&fees, 0, 1, gas)
-        .expect("exact signed Log charge");
     assert!(
-        !fee.is_zero(),
-        "ordinary queue progress pays its committed fee"
+        state
+            .view()
+            .world()
+            .parameters()
+            .root_fees()
+            .expect("original signed queue fixture fee policy")
+            .per_byte_fee
+            .is_zero(),
+        "fixed fixture has no byte fee"
     );
-    let signed = TransactionBuilder::new(
-        network,
-        ALICE_ID.clone(),
-        FeePaymentIntent::authority(
-            vec![FeeChargeLimit::new(
-                FeeChargeKind::Nexus,
-                fees.fee_asset_id,
-                fee,
-            )],
-            None,
-        ),
-    )
-    .with_instructions([instruction])
-    .sign(ALICE_KEYPAIR.private_key());
-    AcceptedTransaction::accept(
-        signed,
-        &network,
-        Duration::from_secs(10),
-        TransactionParameters::default(),
-        &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
-            iroha_crypto::Algorithm::Ed25519,
-            iroha_crypto::Algorithm::Secp256k1,
-        ])
-        .expect("this stateless fixture explicitly selects Ed25519 and Secp256k1"),
-    )
-    .expect("original accepted native input")
+    accepted_log_as(chain, state, &ALICE_KEYPAIR, message)
 }
 
 fn enqueue_only(
@@ -197,6 +165,7 @@ fn duplicate_prepared_start(
         key_pair,
         beacon_signer: None,
         config: NodeConfig {
+            role: iroha_config::parameters::actual::NodeRole::Validator,
             records_dir: disk.dir.path().join("records"),
             installation_log: disk.dir.path().join("keys").join("installation.log"),
             bodies_dir: disk.dir.path().join("bodies"),
@@ -466,6 +435,7 @@ fn native_queue_admission_before_start_retains_original_prepared_state_and_commi
                 key_pair,
                 beacon_signer: None,
                 config: NodeConfig {
+                    role: iroha_config::parameters::actual::NodeRole::Validator,
                     records_dir: disk.dir.path().join("records"),
                     installation_log: disk.dir.path().join("keys").join("installation.log"),
                     bodies_dir: disk.dir.path().join("bodies"),

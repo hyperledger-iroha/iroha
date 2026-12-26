@@ -61,10 +61,11 @@ pub mod kagemusha_wallet_registration_v1;
 pub mod kagemusha_wallet_state_v1;
 /// Native suffix Unload verification: complete step-by-step checks from a genuine anchor.
 pub mod kagemusha_wallet_suffix_unload_v1;
-/// Client-side construction of final Kaigi authorization and usage artifacts.
 pub mod kaigi_client_v1;
 /// Exact native PIPA-R built-in relations and their canonical proof containers.
 pub mod native_pipa_r;
+#[cfg(all(test, windows))]
+mod windows_custody_test;
 // TODO: Qualify the complete private RAM-LFE relation before admitting a circuit.
 // These internal experiments have no production verifier entry point.
 #[cfg(test)]

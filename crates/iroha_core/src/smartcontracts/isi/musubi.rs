@@ -4283,6 +4283,8 @@ fn emit_musubi_event(event: MusubiEvent, state_transaction: &mut StateTransactio
 }
 #[cfg(test)]
 mod rejection_allocation_tests;
+#[cfg(test)]
+pub(super) use tests::archive_replay_genesis_at;
 
 #[cfg(test)]
 mod tests {

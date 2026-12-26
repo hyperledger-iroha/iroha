@@ -351,7 +351,9 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    options.mode(0o600).custom_flags(no_follow_flag());
+    options
+        .mode(0o600)
+        .custom_flags(iroha_primitives::fs::secure_no_follow_nonblocking_flags());
     let mut file = options
         .open(path)
         .wrap_err_with(|| format!("failed to create `{}`", path.display()))?;
@@ -373,26 +375,6 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
-}
-#[cfg(unix)]
-const fn no_follow_flag() -> i32 {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        0x20_000
-    }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        0x0100
-    }
-    #[cfg(any(
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
 }
 fn run_directory_verify(
     bundle_root: PathBuf,

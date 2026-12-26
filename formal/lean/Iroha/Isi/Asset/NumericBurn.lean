@@ -2,7 +2,9 @@ import Iroha.Isi.Asset.NumericState
 
 /-! Supply retirement for the initial executor and its shared checked debit. Ordinary burn
 accepts a zero amount, requires a stored source row, and removes a stored zero row.
-The checked admission-fee burn additionally consumes outbound capacity. -/
+The checked admission-fee burn additionally consumes outbound capacity.
+The native frame projection reuses only a digest of an identical ordinary burn.
+All policy, checked debit, supply, and event steps below still run per invocation. -/
 namespace Iroha.Isi.Asset.Numeric
 
 def routedSupply (w : W) (k : AssetKey) : Except Err AssetKey := do
@@ -140,6 +142,7 @@ theorem Burn.zero_supply {a k w v} (h : (Burn.exec a k 0).run w = .ok ((),v)) :
 
 isi "iroha.burn" / "Asset" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/asset.rs::impl Execute for Burn<Quantity, Asset>",
+    "crates/iroha_core/src/state.rs::fn stored_asset_definition<'world>(",
     "crates/iroha_core/src/state.rs::pub(crate) fn asset_quantity_fields<'world>(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_burn_asset_initial(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
@@ -147,6 +150,10 @@ isi "iroha.burn" / "Asset" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_debit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_prechecked_numeric_asset_debit_exact(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn apply_with_supply_quantity_candidate<T>(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn supply_frame_digest(",
+    "crates/iroha_core/src/fastpq/transfer_digest_plan/accounts.rs::pub(crate) fn burn_frame(",
+    "crates/iroha_core/src/fastpq/transfer_digest_plan/accounts.rs::fn find(",
+    "crates/iroha_core/src/smartcontracts/isi/asset/quantity_authorization.rs::pub(super) fn supply_context(",
     "crates/iroha_core/src/state.rs::pub(crate) fn precheck_asset_total_amount_change(",
     "crates/iroha_core/src/retail_fee.rs::fn settle_balance_until(",
     "crates/iroha_core/src/retail_fee.rs::pub(crate) fn observe_balance(",
@@ -155,6 +162,7 @@ isi "iroha.burn" / "Asset" where
     "crates/iroha_core/src/state.rs::pub fn numeric_spec_for(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn ensure_numeric_asset_transfer_availability(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn active_control_record(",
+    "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
     "crates/iroha_core/src/retail_fee.rs::fn registry(",
     "crates/iroha_core/src/retail_fee.rs::fn project(",
     "crates/iroha_core/src/retail_fee.rs::fn funds_available(",

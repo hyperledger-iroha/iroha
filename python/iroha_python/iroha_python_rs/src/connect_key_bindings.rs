@@ -1,8 +1,10 @@
 //! Python bindings for Connect key and exact-network session derivation.
 use super::{
     PyNetworkId, fixed_array, parse_exact_i105_account_id, parse_permissions, parse_sign_in_proof,
-    require_non_blank_unpadded, require_single_signatory,
+    require_non_blank_unpadded,
 };
+use iroha_crypto::PublicKey;
+use iroha_data_model::account::AccountId;
 use iroha_torii_shared::connect::{Constraints, WalletSignatureV1};
 use iroha_torii_shared::connect_sdk;
 use pyo3::{
@@ -102,6 +104,23 @@ fn decapsulate_connect_keys_py(
         PyBytes::new(py, &wallet).unbind(),
     ))
 }
+/// Decode the wallet's account key, one canonical Norito `PublicKey` frame, and
+/// bind it to the single-key approval account before any preimage is built or
+/// any signature is read (`specs/account_id_commitment.md` section 6.4).
+pub(super) fn bound_connect_account_key(
+    account: &AccountId,
+    account_public_key: &[u8],
+) -> PyResult<PublicKey> {
+    let key = norito::decode_canonical::<PublicKey>(account_public_key).map_err(|_| {
+        PyValueError::new_err("account_public_key must be one canonical Norito PublicKey frame")
+    })?;
+    account.bind_signer_key(&key).map_err(|err| {
+        PyValueError::new_err(format!(
+            "account_public_key does not control the Connect approval account: {err}"
+        ))
+    })?;
+    Ok(key)
+}
 #[pyo3::pyfunction]
 #[pyo3(name = "build_connect_approve_preimage")]
 /// Build the canonical approval preimage for wallet signatures.
@@ -117,6 +136,7 @@ fn build_connect_approve_preimage_py(
     nonce: &[u8],
     wallet_ciphertext: &[u8],
     account_id: &str,
+    account_public_key: &[u8],
     permissions: Option<&Bound<'_, PyAny>>,
     proof: Option<&Bound<'_, PyAny>>,
     relay_auth: &[u8],
@@ -150,7 +170,7 @@ fn build_connect_approve_preimage_py(
             "account_id must be an exact canonical I105 account id",
         ));
     }
-    require_single_signatory(&account, "Connect approval")?;
+    let account_public_key = bound_connect_account_key(&account, account_public_key)?;
     let permissions_parsed = parse_permissions(permissions.cloned(), "permissions")?;
     let proof_parsed = parse_sign_in_proof(proof.cloned())?;
     let preimage = connect_sdk::build_approve_preimage(
@@ -161,6 +181,7 @@ fn build_connect_approve_preimage_py(
         &app_pk,
         &wallet_ct,
         account_id,
+        &account_public_key,
         permissions_parsed.as_ref(),
         proof_parsed.as_ref(),
         &relay_auth,
@@ -194,6 +215,7 @@ fn verify_connect_approval_signature_py(
     nonce: &[u8],
     wallet_ciphertext: &[u8],
     account_id: &str,
+    account_public_key: &[u8],
     permissions: Option<&Bound<'_, PyAny>>,
     proof: Option<&Bound<'_, PyAny>>,
     relay_token: &str,
@@ -230,7 +252,7 @@ fn verify_connect_approval_signature_py(
             "account_id must be an exact canonical I105 account id",
         ));
     }
-    let account_signatory = require_single_signatory(&account, "Connect approval")?;
+    let account_public_key = bound_connect_account_key(&account, account_public_key)?;
     let permissions = parse_permissions(permissions.cloned(), "permissions")?;
     let proof = parse_sign_in_proof(proof.cloned())?;
     require_non_blank_unpadded(relay_token, "relay_token")?;
@@ -238,7 +260,7 @@ fn verify_connect_approval_signature_py(
     let signature = WalletSignatureV1::from_algorithm_bytes(algorithm, signature)
         .ok_or_else(|| PyValueError::new_err("invalid Connect approval signature"))?;
     Ok(connect_sdk::verify_wallet_approval_signature(
-        account_signatory,
+        &account_public_key,
         &Constraints {
             network_id: *network_id.as_inner(),
         },
@@ -252,4 +274,28 @@ fn verify_connect_approval_signature_py(
         &signature,
     )
     .is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    #[test]
+    fn connect_account_key_is_canonical_and_bound_before_any_signature() {
+        let owner = KeyPair::try_from_seed(vec![0x64; 32], Algorithm::Ed25519).expect("seed");
+        let other = KeyPair::try_from_seed(vec![0x73; 32], Algorithm::Ed25519).expect("seed");
+        let account = AccountId::new(owner.public_key().clone());
+        let own = norito::encode_canonical(owner.public_key()).expect("canonical key");
+        assert_eq!(
+            &bound_connect_account_key(&account, &own).expect("bound key"),
+            owner.public_key()
+        );
+        let foreign = norito::encode_canonical(other.public_key()).expect("canonical key");
+        assert!(bound_connect_account_key(&account, &foreign).is_err());
+        let mut trailing = own.clone();
+        trailing.push(0);
+        assert!(bound_connect_account_key(&account, &trailing).is_err());
+        assert!(bound_connect_account_key(&account, &[]).is_err());
+    }
 }

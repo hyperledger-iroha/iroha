@@ -1,5 +1,6 @@
 //! Persisted AMX proofs from actual native execution, finality, pruning and certified replay.
 
+use crate::unit_test_support::archive::NamespaceChange;
 use std::{fs, path::PathBuf};
 
 use iroha_data_model::{
@@ -236,12 +237,15 @@ fn persisted_amx_proof_rejects_missing_corrupt_and_substituted_archives() {
             .complete()
             .is_err()
     );
-    fs::remove_file(&path).unwrap();
+    // Hide the record without discarding its protected native file permissions.
+    let hidden = path.with_extension("missing-original");
+    fs::rename(&path, &hidden).unwrap();
     assert!(
         amx_record_proof(&chain.state().view(), 2, AmxRecordKind::Begin, tx)
             .complete()
             .is_err()
     );
+    fs::rename(&hidden, &path).unwrap();
     fs::write(&path, original).unwrap();
     assert!(
         amx_record_proof(&chain.state().view(), 2, AmxRecordKind::Begin, tx)
@@ -282,6 +286,44 @@ fn persisted_amx_proof_refuses_original_pool_exhaustion_and_unverified_certifica
             .complete()
             .is_err()
     );
+}
+
+// Unix can substitute the name while the original descriptor stays open. Windows
+// instead pins both the name and contents until the original reader is dropped.
+fn challenge_pinned_archive<'a>(
+    archive: &'a std::path::Path,
+    original: &'a [u8],
+    replacement: &[u8],
+) -> impl FnOnce() + use<'a> {
+    let retained_path = archive.with_extension("original-retained-test");
+    #[cfg(not(windows))]
+    {
+        fs::rename(archive, &retained_path).unwrap();
+        fs::write(archive, replacement).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            fs::rename(archive, &retained_path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(
+            fs::write(archive, replacement).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        assert!(!retained_path.try_exists().unwrap());
+        assert_eq!(fs::read(archive).unwrap(), original);
+    }
+    move || {
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(archive).unwrap();
+            fs::rename(&retained_path, archive).unwrap();
+        }
+        assert_eq!(fs::read(archive).unwrap(), original);
+    }
 }
 
 #[test]
@@ -333,14 +375,11 @@ fn persisted_amx_original_read_retains_acquired_inode_and_exact_pool_through_dec
     );
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(registration.poll_wait(&release, &mut context).is_pending());
-    // The read owns the original descriptor and complete prefix, not this now replaced name.
-    let retained_path = archive.with_extension("original-retained-test");
-    fs::rename(&archive, &retained_path).unwrap();
-    fs::write(
+    let restore = challenge_pinned_archive(
         &archive,
+        &original_file,
         b"replacement inode must never be selected by a retry",
-    )
-    .unwrap();
+    );
     drop(pressure);
     assert!(registration.poll_wait(&release, &mut context).is_ready());
     assert_eq!(budget.reserved_bytes(), baseline);
@@ -371,9 +410,7 @@ fn persisted_amx_original_read_retains_acquired_inode_and_exact_pool_through_dec
         read.complete().is_err(),
         "completion transfers the proof exactly once"
     );
-    fs::remove_file(&archive).unwrap();
-    fs::rename(&retained_path, &archive).unwrap();
-    assert_eq!(fs::read(&archive).unwrap(), original_file);
+    restore();
     let retained = budget.reserved_bytes();
     let proof_bytes = proof.allocation_bytes().unwrap();
     drop(proof);
@@ -386,50 +423,6 @@ fn persisted_amx_original_read_retains_acquired_inode_and_exact_pool_through_dec
     drop(read);
     // All job fields and their actual charges are destroyed with the original job; the State
     // view and authenticated history remain independent owners until their own normal drops.
-}
-
-// Replace only the name of the archive directory. The reader still owns its original
-// descriptor and original file; restoration installs that exact inode, never a copy.
-struct ReplacedAmxArchiveNamespace {
-    original: PathBuf,
-    retained: PathBuf,
-    replaced: std::cell::Cell<bool>,
-}
-impl ReplacedAmxArchiveNamespace {
-    fn new(chain: &CertifiedTestChain) -> Self {
-        let original = chain.kura().store_root().join("native-contexts");
-        let retained = chain
-            .kura()
-            .store_root()
-            .join("native-contexts-original-test");
-        assert!(!retained.exists());
-        Self {
-            original,
-            retained,
-            replaced: std::cell::Cell::new(false),
-        }
-    }
-    fn replace(&self) {
-        assert!(!self.replaced.get());
-        fs::rename(&self.original, &self.retained).unwrap();
-        self.replaced.set(true);
-        fs::create_dir(&self.original).unwrap();
-    }
-    fn restore(&self) {
-        assert!(self.replaced.get());
-        fs::remove_dir(&self.original).unwrap();
-        fs::rename(&self.retained, &self.original).unwrap();
-        self.replaced.set(false);
-    }
-}
-impl Drop for ReplacedAmxArchiveNamespace {
-    fn drop(&mut self) {
-        if self.replaced.get() {
-            // Best-effort fixture cleanup also runs when a causal assertion unwinds.
-            let _ = fs::remove_dir(&self.original);
-            let _ = fs::rename(&self.retained, &self.original);
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,7 +468,7 @@ fn persisted_amx_completed_proof_retains_exact_graph_through_final_namespace_ref
     // reclamation must not appear to refund this operation's original custody.
     let _retirement_pin = crossbeam_epoch::pin();
     let (chain, tx) = chain();
-    let replacement = ReplacedAmxArchiveNamespace::new(&chain);
+    let replacement = NamespaceChange::new(&chain);
     #[cfg(unix)]
     let original_directory_identity = {
         use std::os::unix::fs::MetadataExt as _;
@@ -502,8 +495,7 @@ fn persisted_amx_completed_proof_retains_exact_graph_through_final_namespace_ref
     let NativeAmxRecordProofErrorV1::Archive(NativeContextArchiveError::Io(error)) = refusal else {
         panic!("final original archive namespace refusal: {refusal:?}");
     };
-    assert_eq!(error.kind(), std::io::ErrorKind::Other);
-    assert_eq!(error.to_string(), "native context record identity changed");
+    assert!(NamespaceChange::refused(&error), "{error:?}");
     drop(error);
     let original = observed_backing
         .get()
@@ -539,13 +531,15 @@ fn persisted_amx_completed_proof_retains_exact_graph_through_final_namespace_ref
     assert!(registration.poll_wait(&release, &mut context).is_pending());
     let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
     let mut retry = None;
+    let namespace = read.namespace_check_allocations();
     let allocations = norito::with_decode_limits_scope(limits, || {
         crate::test_allocations::allocations_during(|| retry = Some(read.complete()))
     });
     let proof = retry.unwrap().unwrap().unwrap();
     assert_eq!(
-        allocations, 0,
-        "same completed graph retry allocates nothing"
+        allocations,
+        3 * namespace,
+        "delivery allocates only for the three namespace checks"
     );
     assert!(proof.belongs_to(&budget));
     assert_eq!(amx_proof_backing_identity(&proof), original);
@@ -590,7 +584,7 @@ fn persisted_amx_authenticated_absence_retains_final_guard_and_one_shot_delivery
     // reclamation must not appear to refund this operation's original custody.
     let _retirement_pin = crossbeam_epoch::pin();
     let (chain, tx) = chain();
-    let replacement = ReplacedAmxArchiveNamespace::new(&chain);
+    let replacement = NamespaceChange::new(&chain);
     let view = chain.state().view();
     let budget = chain.state().ivm_execution_budget();
     let observed = Cell::new(0);
@@ -617,11 +611,16 @@ fn persisted_amx_authenticated_absence_retains_final_guard_and_one_shot_delivery
     replacement.restore();
     let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
     let mut retry = None;
+    let namespace = read.namespace_check_allocations();
     let allocations = norito::with_decode_limits_scope(limits, || {
         crate::test_allocations::allocations_during(|| retry = Some(read.complete()))
     });
     assert!(retry.unwrap().unwrap().is_none());
-    assert_eq!(allocations, 0);
+    assert_eq!(
+        allocations,
+        3 * namespace,
+        "delivery allocates only for the three namespace checks"
+    );
     assert_eq!(
         observed.get(),
         1,
@@ -693,9 +692,11 @@ fn persisted_amx_detached_source_keeps_original_frame_pool_and_retry_after_view_
     );
     assert_eq!(owned.acquired_frame().unwrap().as_ptr(), original_pointer);
     assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
-    let retained_path = archive.with_extension("detached-original");
-    fs::rename(&archive, &retained_path).unwrap();
-    fs::write(&archive, b"replacement must not become the original source").unwrap();
+    let restore = challenge_pinned_archive(
+        &archive,
+        &original_file,
+        b"replacement must not become the original source",
+    );
     drop(pressure);
     assert_eq!(budget.reserved_bytes(), baseline);
     let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
@@ -724,9 +725,7 @@ fn persisted_amx_detached_source_keeps_original_frame_pool_and_retry_after_view_
     drop(proof);
     assert_eq!(budget.reserved_bytes(), before_drop - proof_bytes);
     drop(owned);
-    fs::remove_file(&archive).unwrap();
-    fs::rename(&retained_path, &archive).unwrap();
-    assert_eq!(fs::read(&archive).unwrap(), original_file);
+    restore();
 }
 
 #[test]
@@ -752,9 +751,7 @@ fn persisted_amx_detach_pins_partial_inode_and_continues_without_original_view()
     drop(read);
     drop(view);
     let reserved = budget.reserved_bytes();
-    let retained_path = archive.with_extension("partial-original");
-    fs::rename(&archive, &retained_path).unwrap();
-    fs::write(&archive, vec![0; original_file.len()]).unwrap();
+    let restore = challenge_pinned_archive(&archive, &original_file, &vec![0; original_file.len()]);
     while owned.acquired_frame().unwrap().len() < original_file.len() {
         assert!(matches!(
             owned.poll().unwrap(),
@@ -777,8 +774,7 @@ fn persisted_amx_detach_pins_partial_inode_and_continues_without_original_view()
     .unwrap();
     tracker.verify_record(proof.canonical()).unwrap();
     assert!(owned.complete().is_err());
-    fs::remove_file(&archive).unwrap();
-    fs::rename(&retained_path, &archive).unwrap();
+    restore();
 }
 
 #[test]
@@ -792,7 +788,7 @@ fn persisted_amx_detach_namespace_refusal_preserves_original_reader_for_retry() 
     let mut read = amx_record_proof(&view, 2, AmxRecordKind::Begin, tx);
     read.poll().unwrap();
     let original_pointer = read.acquired_frame().unwrap().as_ptr();
-    let replacement = ReplacedAmxArchiveNamespace::new(&chain);
+    let replacement = NamespaceChange::new(&chain);
     replacement.replace();
     assert!(matches!(
         read.try_detach(),
@@ -819,7 +815,7 @@ fn persisted_amx_detach_after_final_guard_refusal_moves_completed_graph_without_
     let (chain, tx) = chain();
     let view = chain.state().view();
     let budget = chain.state().ivm_execution_budget();
-    let replacement = ReplacedAmxArchiveNamespace::new(&chain);
+    let replacement = NamespaceChange::new(&chain);
     let observed = Cell::new(None);
     let mut read = amx_record_proof(&view, 2, AmxRecordKind::Begin, tx);
     read.probe_portable_prepared_once(|proof| {
@@ -840,12 +836,14 @@ fn persisted_amx_detach_after_final_guard_refusal_moves_completed_graph_without_
     let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
     let before_detach = budget.reserved_bytes();
     let mut detached = None;
+    let namespace = read.namespace_check_allocations();
     let allocations = norito::with_decode_limits_scope(limits, || {
         crate::test_allocations::allocations_during(|| detached = Some(read.try_detach()))
     });
     assert_eq!(
-        allocations, 0,
-        "detach moves completed original owners without allocation"
+        allocations,
+        2 * namespace,
+        "detach allocates only for its two namespace checks"
     );
     let mut owned = detached.unwrap().unwrap();
     assert_eq!(budget.reserved_bytes(), before_detach);
@@ -858,7 +856,7 @@ fn persisted_amx_detach_after_final_guard_refusal_moves_completed_graph_without_
     let allocations = norito::with_decode_limits_scope(limits, || {
         crate::test_allocations::allocations_during(|| completed = Some(owned.complete()))
     });
-    assert_eq!(allocations, 0);
+    assert_eq!(allocations, 3 * namespace, "only the three delivery checks");
     let proof = completed.unwrap().unwrap().unwrap();
     assert_eq!(amx_proof_backing_identity(&proof), original);
     assert!(proof.belongs_to(&budget));
@@ -879,7 +877,7 @@ fn persisted_amx_detach_preserves_borrowed_probe_and_authenticated_absence() {
     let (chain, tx) = chain();
     let view = chain.state().view();
     let called = Cell::new(0);
-    let replacement = ReplacedAmxArchiveNamespace::new(&chain);
+    let replacement = NamespaceChange::new(&chain);
     let mut read = amx_record_proof(&view, 2, AmxRecordKind::Decision, tx);
     read.probe_portable_prepared_once(|proof| {
         assert!(proof.is_none());
@@ -934,12 +932,26 @@ fn persisted_amx_detached_source_rejects_substituted_uncertified_archive_fields(
         ),
         "detach cannot authenticate caller-replaced archive fields"
     );
+    #[cfg(not(windows))]
     fs::write(&archive, original).unwrap();
-    // Restoration cannot make the already acquired foreign frame a different original source.
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            fs::write(&archive, &original).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(fs::read(&archive).unwrap(), owned.acquired_frame().unwrap());
+    }
+    // The attempt to restore cannot change the already acquired foreign frame.
     assert!(matches!(
         owned.complete(),
         Err(NativeAmxRecordProofErrorV1::Source(
             "archive differs from the certified carrier or original pool"
         ))
     ));
+    #[cfg(windows)]
+    {
+        drop(owned);
+        fs::write(&archive, original).unwrap();
+    }
 }

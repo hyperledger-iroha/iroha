@@ -230,6 +230,25 @@ impl Attempt {
     pub(in crate::managed) fn wallet_path(&self) -> std::path::PathBuf {
         self.directory.path().join("transaction")
     }
+    fn owns_wallet_path(&self, receipt: &std::path::Path) -> bool {
+        let expected = self.wallet_path();
+        if receipt.as_os_str() == expected.as_os_str() {
+            return true;
+        }
+        // Path-based journals canonicalize the parent. Windows adds the verbatim drive
+        // prefix, whereas a journal opened from the retained parent keeps its spelling.
+        // Compare every other native character exactly, without resolving aliases.
+        #[cfg(windows)]
+        if let Some(std::path::Component::Prefix(prefix)) = expected.components().next()
+            && matches!(prefix.kind(), std::path::Prefix::Disk(_))
+            && expected.is_absolute()
+        {
+            let mut verbatim = std::ffi::OsString::from(r"\\?\");
+            verbatim.push(expected.as_os_str());
+            return receipt.as_os_str() == verbatim;
+        }
+        false
+    }
     pub(in crate::managed) fn require_selected(&self) -> Result<()> {
         if self.commit.is_none() || self.retirement.is_some() {
             return Err(ManagedBootstrapFailure::TransitionPending.into());
@@ -2061,7 +2080,8 @@ pub(in crate::managed) fn retire_request(
     successor: &Attempt,
     receipt: &RetiredNativeRequest,
 ) -> Result<()> {
-    if receipt.journal_path() != previous.wallet_path() || !valid_sha256(receipt.request_sha256()) {
+    if !previous.owns_wallet_path(receipt.journal_path()) || !valid_sha256(receipt.request_sha256())
+    {
         return Err(invalid(
             "wallet retirement receipt selected another original request",
         ));

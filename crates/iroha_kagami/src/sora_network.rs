@@ -1,11 +1,11 @@
 //! CLI syntax for Sora network bundles: Nexus, the public Taira chain and the private dataspace
 //! presets. Developer networks come from `kagami localnet`.
-use crate::{Outcome, RunArgs};
+use crate::{Outcome, RunArgs, genesis::RuntimeFoundationArg};
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, eyre};
 use iroha_deploy::sora_network::{
-    DEFAULT_BIND_HOST, DEFAULT_CHAIN_ID, DEFAULT_PUBLIC_HOST, NetworkOptions, SoraProfile,
-    generate_network_with_chain, validate_beacon_launch,
+    DEFAULT_BIND_HOST, DEFAULT_CHAIN_ID, DEFAULT_PUBLIC_HOST, FaucetSigner, NetworkOptions,
+    SoraProfile, generate_network_with_faucet, validate_beacon_launch,
 };
 use std::{
     io::{BufWriter, Write},
@@ -77,8 +77,6 @@ pub enum PrivateDataspaceArg {
     Sbp,
     /// Central Bank of the UAE dataspace (id 12, lane 4).
     Cbuae,
-    /// Bank of Papua New Guinea local dataspace (id 8648377547929788715, lane 5).
-    Bpng,
 }
 fn resolve_sora_profile(
     profile: SoraProfileArg,
@@ -90,9 +88,6 @@ fn resolve_sora_profile(
         (SoraProfileArg::Dataspace, Some(PrivateDataspaceArg::Sbp)) => Ok(SoraProfile::PrivateSbp),
         (SoraProfileArg::Dataspace, Some(PrivateDataspaceArg::Cbuae)) => {
             Ok(SoraProfile::PrivateCbuae)
-        }
-        (SoraProfileArg::Dataspace, Some(PrivateDataspaceArg::Bpng)) => {
-            Ok(SoraProfile::PrivateBpng)
         }
         (SoraProfileArg::Nexus, Some(_)) => Err(eyre!(
             "`--private-dataspace` requires `--profile dataspace`"
@@ -110,9 +105,16 @@ pub struct Args {
     /// Select an exact restricted dataspace preset for the `dataspace` profile.
     #[arg(long, value_enum, value_name = "DATASPACE")]
     private_dataspace: Option<PrivateDataspaceArg>,
+    /// Use Ed25519 for the shared ledger client and faucet signer on a disposable Nexus network.
+    #[arg(long)]
+    ed25519_faucet: bool,
     /// Number of validators to generate (an exact `3f + 1` committee, minimum four).
     #[arg(long, short, value_name = "COUNT", default_value_t = NonZeroU16::new(4).unwrap())]
     peers: NonZeroU16,
+    /// Sign a future global election ceiling for fresh Taira genesis (4, 7, …, 31).
+    /// Taira still starts with four validators. Defaults to four.
+    #[arg(long, value_name = "COUNT")]
+    taira_max_validators: Option<NonZeroU16>,
     /// Optional UTF-8 seed for deterministic keys.
     ///
     /// Omit this option to generate independent keys from operating-system entropy.
@@ -144,13 +146,19 @@ pub struct Args {
     /// Leave unset to use the one-second default cadence.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_cadence_ms: Option<u64>,
+    /// Found the network on one compiled runtime addition instead of the plain baseline.
+    /// Inrou guests run on the plain baseline.
+    #[arg(long, value_enum, value_name = "FOUNDATION")]
+    runtime_foundation: Option<RuntimeFoundationArg>,
 }
 impl<T: Write> RunArgs<T> for Args {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
         let Self {
             profile,
             private_dataspace,
+            ed25519_faucet,
             peers,
+            taira_max_validators,
             seed,
             chain_id,
             chain_discriminant,
@@ -160,6 +168,7 @@ impl<T: Write> RunArgs<T> for Args {
             base_p2p_port,
             out_dir,
             block_cadence_ms,
+            runtime_foundation,
         } = self;
         // Own the CLI seed in a zeroizing guard before any fallible request
         // validation. Once validation succeeds, `NetworkOptions` takes over
@@ -177,7 +186,23 @@ impl<T: Write> RunArgs<T> for Args {
             out_dir,
             block_cadence_ms,
         };
-        generate_network_with_chain(&opts, writer, Some(&chain_id), chain_discriminant)
+        let signer = if ed25519_faucet {
+            FaucetSigner::Ed25519
+        } else {
+            FaucetSigner::NetworkDefault
+        };
+        let foundation = runtime_foundation
+            .map(RuntimeFoundationArg::parameter)
+            .transpose()?;
+        generate_network_with_faucet(
+            &opts,
+            writer,
+            Some(&chain_id),
+            chain_discriminant,
+            signer,
+            foundation,
+            taira_max_validators,
+        )
     }
 }
 
@@ -236,7 +261,6 @@ mod tests {
         for (name, expected) in [
             ("sbp", SoraProfile::PrivateSbp),
             ("cbuae", SoraProfile::PrivateCbuae),
-            ("bpng", SoraProfile::PrivateBpng),
         ] {
             let parsed = TestArgs::try_parse_from([
                 "kagami-sora-network-test",
@@ -318,6 +342,215 @@ mod tests {
                 "Sora networks reject developer-only option {}",
                 developer_only[0]
             );
+        }
+    }
+
+    #[test]
+    fn ed25519_faucet_uses_the_funded_client_on_every_disposable_peer() {
+        use iroha_crypto::{Algorithm, PublicKey};
+        use iroha_data_model::account::AccountId;
+
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("network");
+        let args = [
+            "kagami-sora-network-test",
+            "--out-dir",
+            output.to_str().unwrap(),
+            "--profile",
+            "nexus",
+            "--chain-discriminant",
+            "369",
+            "--bind-host",
+            "127.0.0.1",
+            "--public-host",
+            "127.0.0.1",
+            "--seed",
+            "nexus-local-faucet",
+        ];
+        assert!(
+            !TestArgs::try_parse_from(args)
+                .unwrap()
+                .generate
+                .ed25519_faucet
+        );
+        let parsed = TestArgs::try_parse_from(args.into_iter().chain(["--ed25519-faucet"]))
+            .expect("parse explicit Ed25519 faucet");
+        parsed
+            .generate
+            .run(&mut BufWriter::new(Vec::new()))
+            .unwrap();
+        let read_config = |name: &str| {
+            toml::from_str::<toml::Table>(&std::fs::read_to_string(output.join(name)).unwrap())
+                .unwrap()
+        };
+        let client = read_config("client.toml");
+        let key: PublicKey = client["account"]["public_key"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        let authority = AccountId::new(key).to_i105_for_discriminant(369).unwrap();
+        for index in 0..4 {
+            let config = read_config(&format!("peer{index}.toml"));
+            let torii = &config["torii"];
+            assert_eq!(
+                torii["faucet"]["authority"].as_str(),
+                Some(authority.as_str())
+            );
+            assert_ne!(
+                torii["account_onboarding"]["authority"].as_str(),
+                Some(authority.as_str())
+            );
+        }
+    }
+
+    /// Execute the signed genesis of a bundle as a starting node does, and tell whether the
+    /// network selects citizen referenda.
+    fn starts_with_citizen_referenda(bundle: std::path::PathBuf) -> bool {
+        use iroha_config::node_config::{NodeConfigOptions, NodeFile, open_node_config};
+        use iroha_core::{
+            runtime::citizen_referenda_enabled, state::WorldReadOnly as _,
+            sumeragi::startup::apply_genesis,
+        };
+        use iroha_data_model::parameter::system::ConsensusMode;
+        use iroha_deploy::genesis::staging::{
+            configured_initial_genesis_state, staged_genesis_chain_discriminant,
+        };
+        use iroha_genesis::{
+            GenesisBlock, RawGenesisTransaction, validate_prepared_genesis_bundle,
+        };
+
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let manifest = RawGenesisTransaction::from_path(bundle.join("genesis.json"))
+                    .expect("generated manifest");
+                let _discriminant = staged_genesis_chain_discriminant(&manifest);
+                let peer = NodeFile::Path(bundle.join("peer0.toml"));
+                let (user, _) = open_node_config(peer, NodeConfigOptions::default())
+                    .expect("open the generated peer config")
+                    .read()
+                    .expect("read the generated peer config");
+                let config = user.parse().expect("generated peer config");
+                let validated = validate_prepared_genesis_bundle(
+                    &std::fs::read(bundle.join("genesis.signed.nrt")).expect("signed genesis"),
+                    &manifest,
+                    &config.genesis.public_key,
+                    config.genesis.expected_hash,
+                )
+                .expect("the signed genesis matches its manifest");
+                let genesis = GenesisBlock(validated.block().clone());
+                let (state, _storage, authority) =
+                    configured_initial_genesis_state(&manifest, Some(&config), &genesis)
+                        .expect("the State of a new node");
+                apply_genesis(&state, genesis.0, &authority, ConsensusMode::Npos, None)
+                    .expect("the node applies its genesis");
+                citizen_referenda_enabled(state.view().world().runtime_selection())
+                    .expect("a complete selection")
+            })
+            .expect("spawn")
+            .join()
+            .expect("genesis execution")
+    }
+
+    #[test]
+    fn a_network_selects_citizen_referenda_only_with_the_option() {
+        let parent = tempfile::tempdir().unwrap();
+        for option in [None, Some("citizen-referenda")] {
+            let output = parent.path().join(option.unwrap_or("plain"));
+            let mut args = vec![
+                "kagami-sora-network-test",
+                "--out-dir",
+                output.to_str().unwrap(),
+                "--profile",
+                "nexus",
+                "--bind-host",
+                "127.0.0.1",
+                "--public-host",
+                "127.0.0.1",
+                "--seed",
+                "citizen-referenda-foundation",
+            ];
+            if let Some(foundation) = option {
+                args.extend(["--runtime-foundation", foundation]);
+            }
+            TestArgs::try_parse_from(args)
+                .expect("parse the foundation option")
+                .generate
+                .run(&mut BufWriter::new(Vec::new()))
+                .expect("generate the network");
+            assert_eq!(starts_with_citizen_referenda(output), option.is_some());
+        }
+    }
+
+    #[test]
+    fn ed25519_faucet_rejects_public_chains_and_data_space_profiles_before_output() {
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("network");
+        for (profile, chain) in [
+            ("nexus", PUBLIC_TAIRA_CHAIN_ID),
+            ("nexus", PUBLIC_NEXUS_CHAIN_ID),
+            ("dataspace", DEFAULT_CHAIN_ID),
+        ] {
+            let parsed = TestArgs::try_parse_from([
+                "kagami-sora-network-test",
+                "--out-dir",
+                output.to_str().unwrap(),
+                "--profile",
+                profile,
+                "--chain-id",
+                chain,
+                "--ed25519-faucet",
+            ])
+            .unwrap();
+            assert!(
+                parsed
+                    .generate
+                    .run(&mut BufWriter::new(Vec::new()))
+                    .is_err()
+            );
+            assert!(!output.exists());
+        }
+    }
+
+    #[test]
+    fn taira_election_ceiling_is_explicit_and_scoped_to_taira() {
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("network");
+        let args = [
+            "kagami-sora-network-test",
+            "--out-dir",
+            output.to_str().unwrap(),
+            "--profile",
+            "nexus",
+        ];
+        assert!(
+            TestArgs::try_parse_from(args)
+                .unwrap()
+                .generate
+                .taira_max_validators
+                .is_none()
+        );
+        for (chain, cap) in [
+            (DEFAULT_CHAIN_ID, "7"),
+            (PUBLIC_TAIRA_CHAIN_ID, "1"),
+            (PUBLIC_TAIRA_CHAIN_ID, "5"),
+            (PUBLIC_TAIRA_CHAIN_ID, "34"),
+        ] {
+            let parsed = TestArgs::try_parse_from(args.into_iter().chain([
+                "--chain-id",
+                chain,
+                "--taira-max-validators",
+                cap,
+            ]))
+            .unwrap();
+            let error = parsed
+                .generate
+                .run(&mut BufWriter::new(Vec::new()))
+                .unwrap_err();
+            assert!(error.to_string().contains("--taira-max-validators"));
+            assert!(!output.exists());
         }
     }
 

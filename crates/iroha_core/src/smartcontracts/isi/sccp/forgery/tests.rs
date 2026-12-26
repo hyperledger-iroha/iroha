@@ -104,8 +104,35 @@ fn configured_chain_with_output(
     max_transactions: Option<NonZeroU64>,
     penalty_delay: Option<u64>,
 ) -> (CertifiedTestChain, Vec<KeyPair>, KeyPair) {
+    initialized_chain(
+        register_members,
+        output,
+        max_transactions,
+        penalty_delay,
+        None,
+    )
+}
+
+/// Start with the recovery addition already installed and signed into the fixture genesis.
+pub(in crate::smartcontracts::isi::sccp) fn recovery_chain(
+    genesis_time: u64,
+) -> CertifiedTestChain {
+    initialized_chain(4, None, None, None, Some(genesis_time)).0
+}
+
+fn initialized_chain(
+    register_members: usize,
+    output: Option<(
+        iroha_data_model::parameter::ExecutionOutputPolicyV1,
+        Option<usize>,
+    )>,
+    max_transactions: Option<NonZeroU64>,
+    penalty_delay: Option<u64>,
+    recovery_start: Option<u64>,
+) -> (CertifiedTestChain, Vec<KeyPair>, KeyPair) {
     let keys = keys();
-    let mut config = TestChainConfig::new(World::new(), 1_000);
+    let start = recovery_start.unwrap_or(1_000);
+    let mut config = TestChainConfig::new(World::new(), start);
     config.validator_keys = Some(keys.clone());
     config.consensus_mode = iroha_data_model::parameter::system::SumeragiConsensusMode::Npos;
     config.genesis_block_cadence_ms = NonZeroU64::new(1_000).unwrap();
@@ -132,6 +159,12 @@ fn configured_chain_with_output(
     replace_original_staking_parameter(&mut config, &staking);
     if register_members != 0 {
         register_genesis_members(&mut config, &keys[..register_members], &staking);
+    }
+    // register_genesis_members builds a new World containing the original stake.
+    // Install the selection on that exact World before signing the fixture.
+    if recovery_start.is_some() {
+        crate::runtime::activate_additions_for_testing(&config.world, "iroha.sccp.risk.v1")
+            .unwrap();
     }
     if let Some(maximum) = max_transactions {
         config.genesis_parameters.push(Parameter::Block(
@@ -212,7 +245,7 @@ fn configured_chain_with_output(
         &iroha_data_model::account::AccountId::new(ordinary_signer.public_key().clone()),
         "retain the actual signed-genesis ordinary account custody"
     );
-    chain.commit_at(2_000, Vec::new());
+    chain.commit_at(start + 1_000, Vec::new());
     {
         let view = chain.state().view();
         assert_eq!(

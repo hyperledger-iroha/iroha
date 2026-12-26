@@ -4,15 +4,19 @@
 
 use std::num::NonZeroU64;
 
+use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     block::BlockHeader,
     governance::{
         anonymous_ballot::{
-            BallotOutcomeV1, ParliamentCandidateTestingPolicyV1, ParliamentCredentialRecordV1,
+            BallotOutcomeV1, CredentialCommitmentV1, ParliamentCandidateTestingPolicyV1,
+            ParliamentCredentialRecordV1, ParliamentCredentialSourceV1,
+            RegistrationAuthorizationV1,
         },
         types::AssignmentId,
     },
     parameter::Parameter,
+    transaction::TransactionEntrypoint,
 };
 use iroha_model_base::chain::ChainId;
 
@@ -22,9 +26,12 @@ use crate::{
         AnonymousAttemptRejectionV1, AnonymousElectionCredentialsV1, AnonymousItemOutcomeV1,
         AnonymousParliamentAttemptStateV1,
         credentials_tests::{
-            JURY, answer_public_bodies, close_invitations, drawn_small_jury, jury_effect, register,
+            JURY, answer_public_bodies, close_invitations, drawn_small_jury,
+            drawn_small_jury_about, jury_effect, jury_invitations, register,
         },
-        test_driver::{CREATED_HEIGHT, CREATED_MS, Driver, network, public_bodies, pulse},
+        test_driver::{
+            CREATED_HEIGHT, CREATED_MS, Driver, deployment, network, public_bodies, pulse,
+        },
     },
     runtime::catalog::additions::PARLIAMENT_ANONYMOUS,
     state::{State, World, parliament_anonymous_tables::validate_cut},
@@ -296,9 +303,23 @@ fn sealed_in_world() -> (
     let mut driver = drawn_small_jury();
     let mut records = Vec::new();
     register(&mut driver, &mut records, 0..3);
+    seal_in_world(driver, &records)
+}
+
+/// Seat the public bodies of `driver`, whose jury accepted the seats of `records`, and seal
+/// every body in World.
+fn seal_in_world(
+    mut driver: Driver,
+    records: &AnonymousElectionCredentialsV1,
+) -> (
+    Rows,
+    Driver,
+    AnonymousPassReportV1,
+    Vec<AnonymousItemOutcomeV1>,
+) {
     answer_public_bodies(&mut driver);
-    let mut rows = Rows::of(&driver, &records);
-    let outcomes = close_invitations(&mut driver, &records);
+    let mut rows = Rows::of(&driver, records);
+    let outcomes = close_invitations(&mut driver, records);
     let report = rows.block(driver.height, driver.now_ms);
     (rows, driver, report, outcomes)
 }
@@ -307,7 +328,45 @@ fn sealed_in_world() -> (
 /// of the last block. The public bodies conclude through recorded endorsements, which are
 /// transactions: the reducer records them here.
 pub(in crate::governance::parliament_anonymous) fn jury_in_deliberation() -> (Rows, u64) {
-    let (mut rows, mut driver, _, _) = sealed_in_world();
+    let (rows, driver, _, _) = sealed_in_world();
+    deliberate_in_world(rows, driver)
+}
+
+/// Rows of an attempt about the deployment of code `code` like [`jury_in_deliberation`],
+/// with every block `delay_ms` later. Its credential records are invented: World keeps no
+/// registration proof, so a seal and a restore read them as they read verified ones.
+fn delayed_jury_in_deliberation(code: u8, delay_ms: u64) -> (Rows, u64) {
+    let mut driver = drawn_small_jury_about(deployment(code), delay_ms);
+    let (election, invited) = jury_invitations(&driver);
+    let id = driver.id();
+    let mut records = Vec::new();
+    for (index, (_, member)) in (0_u8..3).zip(&invited) {
+        let assignment = driver
+            .state
+            .accept_binding_seat(id, election, JURY, member, driver.now_ms)
+            .expect("accept the seat");
+        records.push((
+            assignment,
+            ParliamentCredentialRecordV1 {
+                commitment: CredentialCommitmentV1::new([0x10 + index; 128]),
+                authorization: RegistrationAuthorizationV1::new([0x20 + index; 64]),
+                source: ParliamentCredentialSourceV1 {
+                    height: driver.height,
+                    input_index: (u64::from(code) << 8) | u64::from(index),
+                    instruction_index: 0,
+                    entrypoint_hash: HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
+                        Hash::prehashed([code; Hash::LENGTH]),
+                    ),
+                },
+            },
+        ));
+    }
+    let (rows, driver, _, _) = seal_in_world(driver, &records);
+    deliberate_in_world(rows, driver)
+}
+
+/// Conclude the public bodies of the sealed `rows` and take their jury to Deliberation.
+fn deliberate_in_world(mut rows: Rows, mut driver: Driver) -> (Rows, u64) {
     assert_eq!(rows.attempt(), &driver.state);
     for body in public_bodies() {
         driver.conclude_public(body);
@@ -480,6 +539,127 @@ fn a_carried_pulse_draws_its_generation_once_and_a_missing_pulse_is_not_due() {
     assert_eq!(again.processed, 0);
     assert_eq!(rows.attempt(), &driver.state);
     rows.assert_next_due_agreed();
+}
+
+#[test]
+fn sccp_rank_three_uses_the_exact_budget_and_positions_left_after_a_draw() {
+    use crate::smartcontracts::isi::sccp::{
+        governance_clock::SccpPassOwnerV1, keepalive, reconciliation_store,
+    };
+    use iroha_data_model::{
+        bridge::SccpNetworkV1,
+        parameter::{CustomParameter, GovernanceClockParametersV1},
+        sccp::reconciliation::SccpReconciliationStateV1,
+    };
+
+    #[derive(Default)]
+    struct Observed {
+        owner: SccpPassOwnerV1<()>,
+        positions: Vec<u32>,
+    }
+    impl ForeignPassOwnerV1 for Observed {
+        type Error = crate::state::StateBlockStartError<()>;
+        fn has_due_work(&self, state: &StateBlock<'_>) -> bool {
+            self.owner.has_due_work(state)
+        }
+        fn g2a_items(
+            &mut self,
+            state: &StateBlock<'_>,
+            limit: usize,
+        ) -> Result<Vec<GovernancePassItemV1>, Self::Error> {
+            assert_eq!(limit, 43 - 32);
+            self.owner.g2a_items(state, limit)
+        }
+        fn g3_items(
+            &mut self,
+            _: &StateBlock<'_>,
+        ) -> Result<Vec<GovernancePassItemV1>, Self::Error> {
+            panic!("the original budget was exhausted")
+        }
+        fn is_live(
+            &self,
+            state: &StateBlock<'_>,
+            item: GovernancePassItemV1,
+        ) -> Result<bool, Self::Error> {
+            self.owner.is_live(state, item)
+        }
+        fn apply(
+            &mut self,
+            state: &mut StateBlock<'_>,
+            item: GovernancePassItemV1,
+            at: GovernanceAnchorV1,
+        ) -> Result<(), Self::Error> {
+            self.owner.apply(state, item, at)?;
+            self.positions.push(at.position);
+            Ok(())
+        }
+    }
+    let mut driver = Driver::new(RiskTierV1::Standard, 40);
+    driver.qualify();
+    driver.register_initial();
+    let slot = driver.state.awaiting_slots()[0];
+    let now = driver.now_ms + 1_000;
+    let state = Rows::of(&driver, &Vec::new()).state_on_global_root();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+    let mut block = state.block(header(slot, now));
+    let clock = GovernanceClockParametersV1 {
+        governance_block_start_work_units: 43,
+        ..Default::default()
+    };
+    block
+        .world
+        .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+            GovernanceClockParametersV1::parameter_id().clone(),
+            iroha_primitives::json::Json::try_new(&clock).unwrap(),
+        )))
+        .unwrap();
+    assert_eq!(keepalive::clock_parameters(&block.world), Ok(clock));
+    let network = SccpNetworkV1::EthereumMainnet;
+    let mut tx = block.transaction();
+    for revision in 1..=12 {
+        reconciliation_store::put(
+            &mut tx,
+            (network, revision),
+            SccpReconciliationStateV1 {
+                opened_at_ms: 1,
+                closes_at_ms: now,
+                forged_supply: 0,
+                settled_face: 0,
+                rho: None,
+            },
+        )
+        .unwrap();
+    }
+    tx.apply();
+    let mut foreign = Observed::default();
+    let mut unpositioned = 0;
+    let report = run_governance_pass(
+        &mut block,
+        Some(ParliamentPassInputsV1 {
+            pulse_at: |wanted| (wanted == slot).then(|| pulse(slot)),
+            parent_time_ms: None,
+        }),
+        &mut foreign,
+        |_| {
+            unpositioned += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(unpositioned, 1);
+    assert_eq!(report.processed, 12);
+    assert_eq!(foreign.positions, (1..=11).collect::<Vec<_>>());
+    assert_eq!(pass_anchor(&report.receipts()[0]).position, 0);
+    // Without source finality each reached close reschedules. The next deadline is
+    // still due at its original time and is the only occurrence left for this block.
+    assert_eq!(
+        foreign.owner.g2a_items(&block, 11).unwrap(),
+        vec![GovernancePassItemV1::Reconciliation {
+            due_ms: now,
+            network,
+            revision: 12
+        }]
+    );
 }
 
 #[test]
@@ -699,6 +879,117 @@ fn a_full_casting_set_defers_the_opening_without_a_position() {
 }
 
 #[test]
+fn a_closure_frees_its_slot_for_the_oldest_deferred_opening_in_the_same_pass() {
+    // The older deferred ballot has the larger attempt identifier, so the order below is
+    // the order of the opening times and not that of the tables.
+    let id = |code| Driver::for_proposal(deployment(code), RiskTierV1::Standard).id();
+    let (older, newer) = if id(0xd1) > id(0xd2) {
+        (0xd1, 0xd2)
+    } else {
+        (0xd2, 0xd1)
+    };
+    let (mut rows, mut height) = delayed_jury_in_deliberation(0xd0, 0);
+    let first = rows.attempts[0].0;
+    for (code, delay_ms) in [(older, 1), (newer, 2)] {
+        let (other, reached) = delayed_jury_in_deliberation(code, delay_ms);
+        assert_eq!(reached, height, "every attempt runs the same heights");
+        rows.attempts.extend(other.attempts);
+        rows.registrations.extend(other.registrations);
+        rows.boards.extend(other.boards);
+    }
+    let (older, newer) = (id(older), id(newer));
+    assert!(older > newer);
+    // One casting window may be open. Admission and restore keep `K` at the number of live
+    // attempts or above, so these rows are no cut restore accepts: the pass still decides.
+    rows.limit = Some(1);
+    let pass = |rows: &mut Rows, height, now_ms| {
+        rows.run(height, now_ms, no_pulse, false).expect("the pass")
+    };
+    let board = |rows: &Rows, id: GovernanceAttemptId| {
+        rows.boards
+            .iter()
+            .find(|(_, board)| board.context.body_context.governance_attempt_id == id)
+            .cloned()
+            .expect("the jury's board")
+    };
+
+    // Every jury reaches Reflection, which schedules its opening.
+    let mut now_ms = 0;
+    for delay_ms in 0..3 {
+        height += 1;
+        let due_ms = rows
+            .attempts
+            .iter()
+            .filter_map(|(_, attempt)| {
+                Some(attempt.lifecycle_items().expect("items").first()?.due_ms)
+            })
+            .min()
+            .expect("a jury in Deliberation");
+        assert!(delay_ms == 0 || due_ms == now_ms + 1);
+        now_ms = due_ms;
+        pass(&mut rows, height, now_ms);
+    }
+    let opening = |rows: &Rows, id| board(rows, id).1.opening_at_ms.expect("scheduled");
+    assert_eq!(opening(&rows, older), opening(&rows, first) + 1);
+    assert_eq!(opening(&rows, newer), opening(&rows, first) + 2);
+
+    // The first ballot takes the only slot, and the other two fall due without one.
+    assert!(now_ms < opening(&rows, first));
+    height += 1;
+    let due_ms = opening(&rows, first);
+    pass(&mut rows, height, due_ms);
+    height += 1;
+    let due_ms = opening(&rows, newer);
+    let waiting = pass(&mut rows, height, due_ms);
+    assert_eq!((waiting.clocks, waiting.processed), (1, 0));
+    let clocked = board(&rows, first).1;
+    let closing_ms = clocked.casting_clock.expect("a clock").timestamp_ms
+        + clocked.context.policy.binding.casting_window_ms;
+    height += 1;
+    assert!(!pass(&mut rows, height, closing_ms - 1).governance_due_applied());
+    assert_eq!(rows.open_windows(), 1);
+
+    // One pass closes the first ballot and gives its slot to the older of the two.
+    height += 1;
+    let report = pass(&mut rows, height, closing_ms);
+    assert_eq!(report.processed, 2);
+    let outputs = report.outputs();
+    let [closed, opened] = outputs.as_slice() else {
+        panic!("a closure and an opening: {outputs:?}")
+    };
+    let GovernanceBlockStartEventV1::BallotClosed(closure) = &closed.event else {
+        panic!("a closure: {closed:?}")
+    };
+    let GovernanceBlockStartEventV1::CastingOpened(event) = &opened.event else {
+        panic!("an opening: {opened:?}")
+    };
+    assert_eq!(closure.governance_attempt_id, first);
+    let (scope, taken) = board(&rows, older);
+    assert_eq!(event.scope, scope);
+    let at = |position| GovernanceAnchorV1 {
+        height,
+        position,
+        timestamp_ms: closing_ms,
+    };
+    assert_eq!((pass_anchor(closed), pass_anchor(opened)), (at(0), at(1)));
+    assert_eq!(taken.opening, Some(at(1)), "s0 is the actual opening");
+    assert_eq!(
+        taken.opening_at_ms,
+        Some(opening(&rows, first) + 1),
+        "the scheduled time stays"
+    );
+
+    // The newer one keeps waiting.
+    assert_eq!(board(&rows, newer).1.opening, None);
+    assert_eq!(rows.open_windows(), 1);
+    height += 1;
+    let after = pass(&mut rows, height, closing_ms + 1);
+    assert_eq!((after.clocks, after.processed), (1, 0));
+    assert_eq!(board(&rows, newer).1.opening, None);
+    rows.assert_next_due_agreed();
+}
+
+#[test]
 fn the_casting_limit_is_the_committed_parameter_or_its_default() {
     let default = usize::from(ParliamentBallotParametersV1::default().max_nonterminal_attempts);
     let limit = |rows: Rows| {
@@ -742,7 +1033,7 @@ fn eligible_citizens_meet_the_frozen_bond_in_account_order() {
         governance::parliament_anonymous::test_driver::citizens, state::CitizenshipRecord,
     };
 
-    let accounts = citizens(4);
+    let accounts = citizens(5);
     let world = World::new();
     let mut block = world.block();
     for (bond, account) in [7_u64, 5, 4, 5].into_iter().zip(&accounts) {
@@ -751,6 +1042,11 @@ fn eligible_citizens_meet_the_frozen_bond_in_account_order() {
             CitizenshipRecord::new(account.clone(), Quantity::from(bond), 1),
         );
     }
+    // Another owner's funded record cannot qualify this registry key.
+    block.citizens.insert(
+        accounts[4].clone(),
+        CitizenshipRecord::new(accounts[0].clone(), Quantity::from(8_u64), 1),
+    );
     block.commit();
     let state = State::new_with_chain_and_network_id_for_testing(
         world,

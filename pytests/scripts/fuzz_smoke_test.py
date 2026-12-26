@@ -229,6 +229,7 @@ class FuzzSmokeTests(unittest.TestCase):
             '"crates/iroha_derive/src/**"',
             '"crates/iroha_data_model_derive/src/**"',
             '"crates/iroha_schema_derive/src/**"',
+            '"crates/norito_derive_syntax/src/**"',
             '"crates/kotodama_lang/src/**"',
             '"crates/kotodama_lang/tests/**"',
             '"crates/ivm/fuzz/**"',

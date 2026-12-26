@@ -14,6 +14,67 @@ CODEC = "crates/iroha_core/src/execution_attempt.rs"
 CHECKED = "crates/iroha_data_model/src/runtime/lifecycle/checked.rs"
 
 RULES = {
+    "window_check": (CORE, None, 'pub(super) fn checked_support_window(', """
+pub(super) fn checked_support_window(
+    change: &ChangeSetV1,
+    width: NonZeroU64,
+) -> Result<NonZeroU64, Error> {
+    change
+        .effective_height
+        .checked_add(width.get())
+        .ok_or_else(|| {
+            Error::InvariantViolation("the runtime support window exceeds the height range".into())
+        })?;
+    Ok(width)
+}"""),
+    "cutover": (CORE, None, 'fn spartan_cutover(', """
+fn spartan_cutover(
+    previous: &RootSelectionV1,
+    applied: &AppliedChangeSet,
+    published: &impl DefinitionLookup,
+) -> bool {
+    use iroha_data_model::{
+        isi::kagemusha_wallet::KagemushaWalletLedgerV1, runtime::definition::ImplementationCodeV1,
+    };
+
+    let owner = |selection: &RootSelectionV1| {
+        selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == KagemushaWalletLedgerV1::WIRE_ID)
+            .map(|binding| binding.implementation)
+    };
+    let Some(next) = owner(&applied.selection) else {
+        return false;
+    };
+    if owner(previous) == Some(next) {
+        return false;
+    }
+    let Some(DefinitionDescriptorV1::Implementation(implementation)) = applied
+        .published
+        .get(&next)
+        .or_else(|| published.definition(&next))
+    else {
+        return false;
+    };
+    matches!(
+        &implementation.code,
+        ImplementationCodeV1::Native { module, .. }
+            if module == super::catalog::additions::KAGEMUSHA_SPARTAN.module
+    )
+}"""),
+    "policy_owner": (NATIVE, None, 'pub(super) fn upgrade_policy(', """
+pub(super) fn upgrade_policy(state: &StateTransaction<'_, '_>) -> Attempt<RuntimeUpgradePolicyV1> {
+    let custom = state.world.parameters().custom();
+    let notice: RuntimeUpgradePolicyV1 = policy(
+        custom
+            .get(RuntimeUpgradePolicyV1::parameter_id())
+            .ok_or_else(|| invalid("the runtime upgrade policy is not committed"))?,
+        RuntimeUpgradePolicyV1::MAX_PAYLOAD_BYTES,
+    )?;
+    notice.validate().map_err(invalid)?;
+    Ok(notice)
+}"""),
     "global": (NATIVE, None, 'pub(crate) fn require_global(', """
         pub(crate) fn require_global(state: &StateTransaction<'_, '_>) -> Attempt<()> {
             let scope = crate::sumeragi::lanes::routing::read_routing_root_scope(&*state.world)
@@ -92,7 +153,7 @@ RULES = {
             change: &ChangeSetV1,
             notice: RuntimeNoticeV1,
             state: &StateTransaction<'_, '_>,
-        ) -> Attempt<ChangeSetId> {
+        ) -> Attempt<(ChangeSetId, bool)> {
             if change.network != state.network_id || change.root != RootScopeV1::Universal {
                 return Err(invalid("runtime proposal names another network or non-universal root").into());
             }
@@ -180,7 +241,7 @@ RULES = {
                 )
                 .map_err(invalid)?;
             }
-            Ok(identity)
+            Ok((identity, spartan_cutover(&meets, &applied, &lookup)))
         }"""),
     "enact": (NATIVE, None, 'pub(crate) fn enact(', """
         pub(crate) fn enact(
@@ -195,13 +256,21 @@ RULES = {
             let now_ms = block_ms(state);
             let event = match &proposal.action {
                 RuntimeUpgradeActionV1::Schedule(change) => {
-                    let id = admit(
+                    let (id, spartan) = admit(
                         change,
                         RuntimeNoticeV1 {
                             blocks: $blocks:literal,
                             ..proposal.notice
                         },
                         state,
+                    )?;
+                    let support_window_blocks = checked_support_window(
+                        change,
+                        if spartan {
+                            NonZeroU64::MIN
+                        } else {
+                            upgrade_policy(state)?.support_window_blocks
+                        },
                     )?;
                     if state.world.runtime_change_sets.get(&id).$used:ident() {
                         return Err(invalid("change set already recorded").into());
@@ -215,6 +284,7 @@ RULES = {
                             approved_height: height,
                             approved_ms: now_ms,
                             notice: proposal.notice,
+                            support_window_blocks,
                             attestations: Vec::new(),
                         },
                     );
@@ -239,13 +309,48 @@ RULES = {
             error: norito::core::DecodeAttemptError,
             rejected: impl FnOnce(norito::core::DecodeAttemptError) -> E,
         ) -> ExecutionAttemptError<E> {
+            match canonical_decode_deferral(&error) {
+                Some(original) => ExecutionAttemptError::Deferred(original),
+                None => ExecutionAttemptError::Rejected(rejected(error)),
+            }
+        }"""),
+    "decode_deferral": (CODEC, None, 'pub(crate) fn canonical_decode_deferral(', """
+        pub(crate) fn canonical_decode_deferral(
+            error: &norito::core::DecodeAttemptError,
+        ) -> Option<ExecutionDeferred> {
+            classify_canonical_decode_deferral(error, crypto_public_key_decode_deferred)
+        }"""),
+    "classify": (CODEC, None, 'fn classify_canonical_decode_deferral(', """
+        fn classify_canonical_decode_deferral(
+            error: &norito::core::DecodeAttemptError,
+            key_parser_unavailable: impl FnOnce(&norito::Error) -> Option<ExecutionDeferred>,
+        ) -> Option<ExecutionDeferred> {
             if cfg!(all(test, sumeragi_core_mutation = "HC32")) {
-                return ExecutionAttemptError::Rejected(rejected(error));
+                return None;
             }
-            match error.into_local_refusal() {
-                Ok(original) => ExecutionAttemptError::Deferred(original.into()),
-                Err(error) => ExecutionAttemptError::Rejected(rejected(error)),
-            }
+            error.local_refusal().map(Into::into)
+                .or_else(|| key_parser_unavailable(error.error()))
+        }"""),
+    "missing_parser": (CODEC, None, '#[must_use] pub fn crypto_public_key_decode_deferred(', """
+        #[must_use]
+        pub fn crypto_public_key_decode_deferred(error: &norito::Error) -> Option<ExecutionDeferred> {
+            iroha_crypto::UnsupportedImplementation::from_public_key_decode_error(error)
+                .map(|original| ExecutionDeferral::CryptoImplementationUnavailable(original).into())
+        }"""),
+    "parser_error": ("crates/iroha_crypto/src/implementation.rs", "UnsupportedImplementation",
+                     '#[must_use] pub fn from_public_key_decode_error(', """
+        #[must_use]
+        pub fn from_public_key_decode_error(error: &norito::Error) -> Option<Self> {
+            let norito::Error::UnsupportedFeature(name) = error else {
+                return None;
+            };
+            let algorithm = Algorithm::ALL
+                .iter()
+                .copied()
+                .find(|algorithm| algorithm.as_static_str() == *name)?;
+            algorithm
+                .require_implementation(CryptoOperation::ParsePublicKey)
+                .err()
         }"""),
     "native": (CORE, None, 'fn check_transition_support_after_keyed(', """
         fn check_transition_support_after_keyed(
@@ -375,7 +480,8 @@ def generate(items=None):
     compare = {"<": "<", "<=": "≤", ">": ">", ">=": "≥"}
     equality = {"==": "==", "!=": "!="}
     option = {"is_some": "isSome", "is_none": "isNone"}
-    anchors = "\n".join(f"-- Rust: {path}::{decl}" for path, _, decl, _ in RULES.values())
+    anchors = "\n".join(f"-- Rust: {path}::{decl.removeprefix('#[must_use] ')}"
+                        for path, _, decl, _ in RULES.values())
     blocks = int(result["blocks"])
     integer = f"({blocks} : Nat)"
     return f'''import ParliamentUpgrade.G3Rust
@@ -383,7 +489,8 @@ import ParliamentUpgrade.ActivationRust
 
 /-! Generated from G3's actual schedule admission, staged native transition validation
 and row/event writes. An identity on successful encoding projects to the ID of its
-canonical bytes. The private failure projection carries the original local refusal. -/
+canonical bytes. The private failure projection preserves a captured resource refusal first,
+then a missing parser for a recognized public-key algorithm. Other failures reject. -/
 {anchors}
 
 namespace ParliamentUpgrade.ScheduleAdmission
@@ -404,6 +511,8 @@ abbrev Row := Nat × Record
 structure Host where
   records : List Row
   current : Store
+  /-- Committed policy read at enactment, including the original lookup refusal. -/
+  policyWindow : Attempt Nat
   /-- Checked canonical change ID, or its original semantic/local error. -/
   identify : ChangeSet → Attempt Unit
   pointerMax : Nat
@@ -458,6 +567,13 @@ def replay (h : Host) (prev : Store) : List Row → Attempt Store
 
 /-- `Staged` overlays the prior successful rows, then `Added` overlays the proposed row.
 A verified final step is used only as an admission witness. Its selection stays uninstalled. -/
+def readWindow (h : Host) (cs : ChangeSet) : Attempt Nat :=
+  if cs.spartan then .ok 1 else h.policyWindow
+
+/-- The value is installed only on a successful checked read. -/
+def projectedWindow (h : Host) (cs : ChangeSet) : Nat :=
+  (readWindow h cs).toOption.getD 0
+
 def check (h : Host) (cs : ChangeSet) : Attempt Unit := do
   h.identify cs
   let rows := timeline h cs
@@ -468,7 +584,8 @@ def check (h : Host) (cs : ChangeSet) : Attempt Unit := do
   let meets ← replay h h.current rows
   let next ← step h meets cs
   guardOk (h.ironwoodEnabled meets && !h.ironwoodValid next.selection next.definitions)
-  return ()
+  let width ← readWindow h cs
+  guardOk (!validWindow cs.effective width)
 
 def envelope (c : Context) (cs : ChangeSet) : Bool :=
   !(cs.network != c.network || cs.root != .universal) &&
@@ -492,7 +609,7 @@ def schedule (h : Host) (scope : Attempt Bool) (c : Context) (cs : ChangeSet)
   guardOk (!envelope c cs)
   check h cs
   guardOk ((findRow h cs.id).{option[result["used"]]})
-  return ⟨cs.id, ⟨cs, .scheduled, proposed, c.atPass.height, c.atPass.time, notice, []⟩,
+  return ⟨cs.id, ⟨cs, .scheduled, proposed, c.atPass.height, c.atPass.time, notice, projectedWindow h cs, []⟩,
     (cs.id, cs, c.atPass.height), (cs.id, cs.effective)⟩
 
 end ParliamentUpgrade.ScheduleAdmission

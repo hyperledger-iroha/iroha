@@ -93,7 +93,7 @@ impl RetireValidatorConfig {
     }
 }
 
-/// Remove only the retired table. Every other TOML value is preserved exactly.
+/// Remove retired settings without changing any other TOML value.
 #[cfg(any(target_os = "linux", test))]
 fn project(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool)> {
     ensure!(
@@ -109,7 +109,7 @@ fn project(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool)> {
             !table.contains_key("extends") && !table.contains_key("profile"),
             "config retirement forbids inherited configuration"
         );
-        let changed = match table.get_mut("zk") {
+        let mut changed = match table.get_mut("zk") {
             Some(value) => {
                 let zk = value
                     .as_table_mut()
@@ -126,6 +126,27 @@ fn project(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool)> {
             }
             None => false,
         };
+        if let Some(runtime) = table.get_mut("soracloud_runtime") {
+            let runtime = runtime
+                .as_table_mut()
+                .ok_or_else(|| eyre!("config retirement soracloud_runtime is not a table"))?;
+            if let Some(egress) = runtime.get("egress") {
+                // Only the unused, deny-by-default table shipped on Taira can be
+                // retired automatically. Refuse operator policy or unknown fields.
+                let shipped = toml::toml! {
+                    default_allow = false
+                    allowed_hosts = []
+                    rate_per_minute = 600
+                    max_bytes_per_minute = 104857600
+                };
+                ensure!(
+                    egress.as_table() == Some(&shipped),
+                    "retired soracloud_runtime.egress differs from the Taira defaults"
+                );
+                runtime.remove("egress");
+                changed = true;
+            }
+        }
         let output = if changed {
             let rendered = Zeroizing::new(
                 toml::to_string(&table).map_err(|_| eyre!("cannot encode retired config"))?,
@@ -175,7 +196,6 @@ fn config_paths(plan: &json::Value, role: &str) -> Result<(PathBuf, PathBuf, Pat
 
 #[cfg(target_os = "linux")]
 fn stamp(path: &Path) -> Result<json::Value> {
-    use std::os::unix::fs::MetadataExt as _;
     require_root_no_symlink_ancestors(path, "retirement config")?;
     let m = fs::symlink_metadata(path)?;
     ensure!(m.is_file(), "retirement config is not a regular file");

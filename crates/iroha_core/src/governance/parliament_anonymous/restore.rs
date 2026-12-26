@@ -12,11 +12,11 @@ use iroha_data_model::{
         GovernanceAnchorV1,
         anonymous_ballot::{
             AnonymousBodyResultV1, AnonymousClosePhaseEarlyV1, AnonymousParliamentBodyBindingV1,
-            BallotClosureRecordV1, MIN_SEALED_SEATS_V1,
+            BallotClosureRecordV1, MIN_SEALED_SEATS_V1, checked_anonymous_governance_attempt_id_v1,
         },
         types::{
             AssignmentId, BeaconSessionId, BodyElectionAttemptId, DeliberationPhaseV1,
-            GovernanceAttemptStatusV1, GovernanceStageV1, ParliamentBody,
+            GovernanceAttemptId, GovernanceAttemptStatusV1, GovernanceStageV1, ParliamentBody,
             checked_parliament_candidate_root_v1, parliament_quorum_seats_v1,
         },
     },
@@ -68,6 +68,55 @@ fn no_roster_height(
 }
 
 impl AnonymousParliamentAttemptStateV1 {
+    /// Check the retry against its exact predecessor in this cut. Each row needs only one
+    /// lookup because the same check runs on every row and the sequence strictly decreases.
+    ///
+    /// # Errors
+    /// Refuses a broken lineage or an unavailable identifier derivation.
+    pub(crate) fn validate_restored_retry_v1<'a>(
+        &self,
+        lookup: impl FnOnce(&GovernanceAttemptId) -> Option<&'a Self>,
+    ) -> Result<(), Error> {
+        let Some(sequence) = self.attempt.sequence.checked_sub(1) else {
+            return Ok(()); // validate_bindings already required a zero prefix.
+        };
+        let id =
+            checked_anonymous_governance_attempt_id_v1(self.attempt.proposal_content_id, sequence)?;
+        let previous = lookup(&id).ok_or(Error::RedrawLineage)?;
+        let ended = match (previous.attempt.status, &previous.rejection) {
+            (GovernanceAttemptStatusV1::Rejected, Some(reason)) => match reason {
+                AnonymousAttemptRejectionV1::Ballot(record)
+                | AnonymousAttemptRejectionV1::ConfirmationCapacityUnavailable(record) => {
+                    record.closure_anchor
+                }
+                AnonymousAttemptRejectionV1::PublicFinding(failure) => failure.at,
+                AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion) => exhaustion.at,
+            },
+            (
+                GovernanceAttemptStatusV1::Superseded | GovernanceAttemptStatusV1::ExecutionFailed,
+                None,
+            ) => previous.execution.ok_or(Error::RedrawLineage)?.at,
+            _ => return Err(Error::RedrawLineage),
+        };
+        // A transaction may create the retry after the predecessor's terminal pass in
+        // that same block. The retry's first pass must be in a later block.
+        if previous.attempt.id != id
+            || previous.purpose != self.purpose
+            || previous.proposal != self.proposal
+            || self.policy.sortition_policy.max_randomness_redraws
+                > previous.policy.sortition_policy.max_randomness_redraws
+            || previous.randomness_redraws_used()? != self.randomness_redraws_before_attempt
+            || self.qualification.created_at_ms < ended.timestamp_ms
+            || self
+                .qualification
+                .started
+                .is_some_and(|at| at.height <= ended.height)
+        {
+            return Err(Error::RedrawLineage);
+        }
+        Ok(())
+    }
+
     /// Refuse realized lifecycle facts above a restored committed cut.
     ///
     /// Pending pulse slots and governance-clock deadlines may remain in the future. A
@@ -149,6 +198,7 @@ impl AnonymousParliamentAttemptStateV1 {
 
     /// Check the lifecycle records against each other and the frozen policy.
     pub(super) fn validate_lifecycle(&self, network_id: &NetworkId) -> Result<(), Error> {
+        self.validate_attempt_capacity()?;
         self.validate_restored_anchors()?;
         self.validate_restored_qualification()?;
         self.validate_restored_generations(network_id)?;
@@ -164,12 +214,10 @@ impl AnonymousParliamentAttemptStateV1 {
         // An active attempt is exhausted only while `RejectExhausted` awaits its pass.
         if self.attempt.status == GovernanceAttemptStatusV1::Active
             && self.pending_exhaustion()?.is_none()
+            && let Some(sequence) = self.no_roster_bodies().into_values().max()
+            && sequence >= self.exhaustion_sequence(None)?
         {
-            for sequence in self.no_roster_bodies().into_values() {
-                if self.exhausted_after(sequence)? {
-                    return Err(restore("generations"));
-                }
-            }
+            return Err(restore("generations"));
         }
         Ok(())
     }
@@ -212,30 +260,56 @@ impl AnonymousParliamentAttemptStateV1 {
             .values()
             .filter_map(|binding| binding.ballot().map(|ballot| &ballot.closure))
             .collect();
-        match &self.rejection {
+        let terminal = match &self.rejection {
             Some(
                 AnonymousAttemptRejectionV1::Ballot(closure)
                 | AnonymousAttemptRejectionV1::ConfirmationCapacityUnavailable(closure),
-            ) => closures.push(&**closure),
-            Some(AnonymousAttemptRejectionV1::PublicFinding(failure)) => checked.push(failure.at),
+            ) => {
+                closures.push(&**closure);
+                Some(closure.closure_anchor)
+            }
+            Some(AnonymousAttemptRejectionV1::PublicFinding(failure)) => {
+                checked.push(failure.at);
+                Some(failure.at)
+            }
             Some(AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion)) => {
                 checked.push(exhaustion.at);
+                Some(exhaustion.at)
             }
-            None => {}
-        }
+            None => None,
+        };
         checked.extend(closures.iter().map(|closure| closure.closure_anchor));
+        // Rejection lapses every later pass item, including the rest of that block.
+        // Signed registrations follow the pass. Automatic Confirmation is registered
+        // only by a successful Policy closure and cannot itself fail in that block.
+        if let Some(end) = terminal
+            && (checked.iter().any(|at| follows(*at, end))
+                || self
+                    .generations
+                    .iter()
+                    .any(|g| g.request_height >= end.height))
+        {
+            return Err(restore("anchors"));
+        }
         if checked
             .iter()
             .any(|anchor| self.check_anchor(*anchor).is_err())
         {
             return Err(restore("anchors"));
         }
-        // The opening, the casting clock and the execution set no deadline the reducer
-        // checks; their block times still lie on the chain.
+        // Capacity evidence is recorded by a transaction, which sets no pass deadline.
+        // Its time must still agree with its block, as must the opening, clock and execution.
         let mut times: Vec<(u64, u64)> = checked
             .iter()
             .map(|anchor| (anchor.height, anchor.timestamp_ms))
             .collect();
+        for generation in &self.generations {
+            if let AnonymousGenerationStatusV1::CapacityEvidence { recorded_at_ms } =
+                generation.status
+            {
+                times.push((generation.request_height, recorded_at_ms));
+            }
+        }
         for closure in &closures {
             times.push((
                 closure.opening_anchor.height,
@@ -311,7 +385,12 @@ impl AnonymousParliamentAttemptStateV1 {
                 Some(previous) => delayed.max(previous.checked_add(1).ok_or(Error::Schedule)?),
                 None => delayed,
             };
+            // The registration transaction can follow EndQualification in the same block.
             if generation.request_height == 0
+                || self
+                    .qualification
+                    .ended
+                    .is_none_or(|ended| generation.request_height < ended.height)
                 || aligned_sortition_pulse_height_v1(earliest, sortition.pulse_cadence_blocks)
                     != Some(generation.slot)
             {
@@ -505,8 +584,11 @@ impl AnonymousParliamentAttemptStateV1 {
             .get(&ParliamentBody::PolicyJury)
             .filter(|_| self.confirmation_required())
             .ok_or(Error::ConfirmationNotRequired)?;
-        let in_time = if sequence == 0 {
+        // A first request below the anonymity floor was never registered. The Policy
+        // closure would have rejected the attempt. Only a retry may record that evidence.
+        let admissible = if sequence == 0 {
             generation.request_height == policy.result_height
+                && generation.candidates.len() >= usize::from(MIN_SEALED_SEATS_V1)
         } else {
             generation.request_height > policy.result_height
         };
@@ -518,7 +600,7 @@ impl AnonymousParliamentAttemptStateV1 {
             .iter()
             .map(|seat| &seat.member)
             .collect();
-        if !in_time
+        if !admissible
             || generation
                 .candidates
                 .iter()
@@ -920,8 +1002,9 @@ impl AnonymousParliamentAttemptStateV1 {
             return Err(restore("rejection"));
         }
         let mut exhausted_bodies = Vec::new();
+        let limit = self.exhaustion_sequence(None)?;
         for entry in &generation.elections {
-            if self.exhausted_after(entry.sequence)? {
+            if entry.sequence >= limit {
                 exhausted_bodies.push(entry.body());
             }
         }
@@ -945,6 +1028,25 @@ impl AnonymousParliamentAttemptStateV1 {
                 AnonymousGenerationStatusV1::Drawn(_),
                 AnonymousNoRosterKindV1::EmptyRoster | AnonymousNoRosterKindV1::InsufficientRoster,
             ) => {
+                // An invitation failure rejects immediately, one body per item. The
+                // final redraw/space limit applies only after the last registration.
+                // Earlier failures may have been retried in that very block.
+                let last = self
+                    .generations
+                    .last()
+                    .ok_or_else(|| restore("generations"))?;
+                for entry in self.generations.iter().flat_map(|g| &g.elections) {
+                    let Some(closed) = entry.closed else { continue };
+                    if entry.id() == election.id() {
+                        continue;
+                    }
+                    let spent = entry.sequence
+                        >= self.policy.sortition_policy.max_sortition_retries
+                        || (closed.at.height > last.request_height && entry.sequence >= limit);
+                    if closed.at == exhaustion.at || (closed.no_roster.is_some() && spent) {
+                        return Err(restore("rejection"));
+                    }
+                }
                 election.closed.map(|closed| closed.at) == Some(exhaustion.at)
                     && exhausted_bodies.contains(&exhaustion.body)
             }

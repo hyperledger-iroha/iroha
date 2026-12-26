@@ -53,6 +53,9 @@ structure Network where
   /-- Pre-state route, replay and stateless admission, at the proposed global block. -/
   admits : List Value → Value → Instance → Nat → Bool
   work : Nat → Nat
+  /-- Whether the frame's input-slot cost fits one global block at the global height
+  (§4.2, `MergeBudget::slots`). A fresh frame that fits none is merged without effect. -/
+  fits : Nat → Instance → Value → Bool
 
 /-- A ghost frontier per incarnation; retired entries can be retained in the proof
 since future references are checked against the parent's live record. -/
@@ -102,17 +105,23 @@ theorem advanceMonotone {n past h f m r frames} (ok : Read n past h f m r frames
     omega
   · simp [advance, same]
 
-/-- Stale or undecodable frames contribute zero candidates even as their frontier advances. -/
+/-- Stale, oversized or undecodable frames contribute zero candidates even as their
+frontier advances. -/
 def candidates (n : Network) (h : Nat) (k : Instance) (r : Record) (x : Value) :
     List (Instance × Nat) :=
   match n.batch k x with
   | none => []
   | some b =>
-    if b.anchor + r.freshness < h then [] else b.inputs.map (fun tx => (k, tx))
+    if b.anchor + r.freshness < h then []
+    else if n.fits h k x then b.inputs.map (fun tx => (k, tx)) else []
 
 theorem staleHasNoInputs {n h k r x b} (opened : n.batch k x = some b)
     (stale : b.anchor + r.freshness < h) : candidates n h k r x = [] := by
   simp [candidates, opened, stale]
+
+theorem oversizedHasNoInputs {n h k r x} (oversized : n.fits h k x = false) :
+    candidates n h k r x = [] := by
+  cases opened : n.batch k x <;> simp [candidates, opened, oversized]
 
 /-- Read in wire order, with frames and transaction positions preserved. -/
 inductive Load (n : Network) (past : List Value) (h : Nat) :

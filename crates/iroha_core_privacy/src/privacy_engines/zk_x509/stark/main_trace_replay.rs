@@ -630,6 +630,7 @@ impl MainTracePolynomialSetV1 {
         expected_root: PrivacyOuterDigestV1,
         assembly_payload: usize,
         sources: &MainTraceReplaySourcesV1<'_, '_>,
+        #[cfg(test)] observation: aggregate::commitment_observation::ContextV1,
     ) -> Result<aggregate::StreamingRowCommitmentResultV1, ZkX509StarkErrorV1> {
         let plan = self.joined_plan_v1(layout, kind)?;
         let native_policy =
@@ -658,7 +659,7 @@ impl MainTracePolynomialSetV1 {
                 )
             },
             #[cfg(test)]
-            Default::default(),
+            observation,
         )?;
         if retained.is_some() {
             return Err(ZkX509StarkErrorV1::InternalInvariant);

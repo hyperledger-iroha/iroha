@@ -210,6 +210,20 @@ fn call_resume_never_resubmits_after_ambiguous_dispatch() -> Result<()> {
     Ok(())
 }
 #[test]
+fn call_plan_requires_the_single_key_of_its_authority() -> Result<()> {
+    let (config, prepared, _) = fixture()?;
+    validate_plan(&prepared, &config)?;
+    let mut other_key = config.clone();
+    other_key.key_pair = KeyPair::from_seed(vec![0x79; 32], iroha_crypto::Algorithm::Ed25519);
+    assert_eq!(
+        validate_plan(&prepared, &other_key)
+            .unwrap_err()
+            .to_string(),
+        "call journal belongs to a different network, authority, or address profile"
+    );
+    Ok(())
+}
+#[test]
 fn call_signed_plan_and_transaction_reject_substitution() -> Result<()> {
     let (config, prepared, step) = fixture()?;
     validate_plan(&prepared, &config)?;

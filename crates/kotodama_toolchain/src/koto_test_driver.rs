@@ -72,7 +72,10 @@ pub use source_set::{
     discover_declared_test_names_source_set_with_sources_v1,
     run_tests_structured_source_set_with_modules_v1,
 };
-const DEFAULT_CALLER: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+/// Public key of the default test caller: the published sample key `ALICE`
+/// (`iroha_test_samples::ALICE_KEYPAIR`).
+const DEFAULT_CALLER_PUBLIC_KEY: &str =
+    "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
 const TEST_SYSCALL_ACTOR_ACCOUNT: u32 = ivm::syscalls::SYSCALL_KOTO_TEST_ACTOR_ACCOUNT;
 const TEST_SYSCALL_ACTOR_PUBLIC_KEY: u32 = ivm::syscalls::SYSCALL_KOTO_TEST_ACTOR_PUBLIC_KEY;
 const TEST_SYSCALL_ACTOR_SIGN: u32 = ivm::syscalls::SYSCALL_KOTO_TEST_ACTOR_SIGN;
@@ -117,7 +120,7 @@ pub enum KotoTestReportFormat {
 /// Complete `koto test` invocation after command-line parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KotoTestCliOptions {
-    /// Deployment profile of the contract. The local test harness uses the same engine.
+    /// Deployment profile of the contract. The test harness uses the standard C10 host policy.
     pub host_profile: ivm::IvmProfileId,
     /// Selected action.
     pub action: KotoTestAction,
@@ -150,7 +153,7 @@ impl KotoTestCliOptions {
     #[must_use]
     pub fn new(action: KotoTestAction, chain_discriminant: u16) -> Self {
         Self {
-            host_profile: ivm::IvmProfileId::BASELINE_ABI_V1,
+            host_profile: ivm::IvmProfileId::C10_ABI_V1,
             action,
             source: None,
             source_root: None,
@@ -600,16 +603,14 @@ impl SourceFiles {
 }
 /// Display a path relative to the working directory when it lies inside it.
 fn display_path(path: &Path) -> String {
-    std::env::current_dir()
+    let relative = std::env::current_dir()
         .ok()
         .and_then(|cwd| {
             let cwd = cwd.canonicalize().unwrap_or(cwd);
-            path.strip_prefix(&cwd).ok().map(Path::to_path_buf)
+            path.strip_prefix(&cwd).ok()
         })
-        .filter(|relative| !relative.as_os_str().is_empty())
-        .unwrap_or_else(|| path.to_path_buf())
-        .display()
-        .to_string()
+        .filter(|relative| !relative.as_os_str().is_empty());
+    crate::diagnostics::source_path_text(relative.unwrap_or(path))
 }
 /// One deterministic request for the non-printing Kotodama V1 test runner.
 ///
@@ -617,7 +618,7 @@ fn display_path(path: &Path) -> String {
 /// of rendering, which lets them produce one structured output document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KotoTestRunRequestV1 {
-    /// Deployment profile of the contract. The local test harness uses the same engine.
+    /// Deployment profile of the contract. The test harness uses the standard C10 host policy.
     pub host_profile: ivm::IvmProfileId,
     /// Target contract or standalone test module to discover and run.
     pub target: PathBuf,
@@ -639,7 +640,7 @@ impl KotoTestRunRequestV1 {
     #[must_use]
     pub fn new(target: impl Into<PathBuf>, chain_discriminant: u16) -> Self {
         Self {
-            host_profile: ivm::IvmProfileId::BASELINE_ABI_V1,
+            host_profile: ivm::IvmProfileId::C10_ABI_V1,
             target: target.into(),
             filter: None,
             exact: false,
@@ -1193,7 +1194,7 @@ pub fn check_test_module_v1(
         &suite,
         zk_enabled,
         chain_discriminant,
-        ivm::IvmProfileId::BASELINE_ABI_V1,
+        ivm::IvmProfileId::C10_ABI_V1,
     )
     .map_err(|error| localize_suite_diagnostics(&suite, error))
     {
@@ -1803,7 +1804,7 @@ fn compile_suite(suite: &DiscoveredSuite, zk_enabled: bool) -> Result<CompiledSu
         suite,
         zk_enabled,
         iroha_data_model::account::address::chain_discriminant(),
-        ivm::IvmProfileId::BASELINE_ABI_V1,
+        ivm::IvmProfileId::C10_ABI_V1,
     )
 }
 fn compile_suite_for_chain(
@@ -1827,7 +1828,6 @@ fn compile_suite_for_chain(
     }
     let source_name = suite.target_path.display().to_string();
     let test_opts = CompilerOptions {
-        engine: profile.engine(),
         host_policy: profile.policy(),
         force_zk: zk_enabled,
         chain_discriminant,
@@ -1934,7 +1934,6 @@ fn compile_suite_with_modules_for_chain(
             },
             &test_units,
             CompilerOptions {
-                engine: profile.engine(),
                 host_policy: profile.policy(),
                 force_zk: zk_enabled,
                 chain_discriminant,
@@ -1952,14 +1951,12 @@ fn compile_suite_with_modules_for_chain(
         &modules.artifacts,
     )
 }
-/// Prepare a locally compiled contract under the profile its header declares: the default
-/// (baseline) target or an explicit C10 build. An undeclared header is refused by the interface
-/// profile's parser.
+/// Prepare a local contract under its authenticated C10 host policy.
 fn prepare_declared_contract(
     artifact: Arc<[u8]>,
 ) -> Result<ivm::PreparedContract, ivm::ContractArtifactError> {
     let profile = ivm::IvmProfileId::declared(&artifact)
-        .unwrap_or_else(|| ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        .ok_or_else(|| ivm::ContractArtifactError::invalid("unrecognized C10 contract profile"))?;
     ivm::prepare_contract_for_profile(artifact, profile)
 }
 fn prepare_compiled_suite(
@@ -2564,14 +2561,25 @@ fn apply_fixture_action(
             Ok(())
         }
         "grant_seiyaku_transfer_effect_permission" => {
-            expect_arg_count(action, 3)?;
+            if !(2..=3).contains(&action.args.len()) {
+                return Err(format!(
+                    "fixture action `{}` expects 2 or 3 arguments, got {}",
+                    action.name,
+                    action.args.len()
+                ));
+            }
             let source = eval_fixture_account_or_actor(&action.args[0], host)?;
             let asset_definition = eval_asset_definition_expr(&action.args[1])?;
-            let dataspace = DataSpaceId::new(eval_u64_expr(&action.args[2], environment)?);
+            let scope = match action.args.get(2) {
+                None => AssetBalanceScope::Global,
+                Some(id) => {
+                    AssetBalanceScope::Dataspace(DataSpaceId::new(eval_u64_expr(id, environment)?))
+                }
+            };
             let permission = PermissionToken::TransferAssetBucket(AssetId::with_scope(
                 asset_definition,
                 source,
-                AssetBalanceScope::Dataspace(dataspace),
+                scope,
             ));
             let contract_subject = host.contract_subject();
             host.inner_mut()
@@ -5113,9 +5121,14 @@ fn parse_account_literal(raw: &str) -> Result<AccountId, String> {
         .or_else(|_| raw.parse::<iroha_crypto::PublicKey>().map(AccountId::new))
         .map_err(|_| format!("invalid account id `{raw}`"))
 }
+/// The default test caller: the single-key account of
+/// [`DEFAULT_CALLER_PUBLIC_KEY`], built from the key so that it takes the
+/// account ID layout of the build.
 fn default_caller_account() -> Result<AccountId, String> {
-    let _chain_discriminant = ChainDiscriminantGuard::enter(753);
-    parse_account_literal(DEFAULT_CALLER)
+    DEFAULT_CALLER_PUBLIC_KEY
+        .parse::<iroha_crypto::PublicKey>()
+        .map(AccountId::new)
+        .map_err(|_| format!("invalid account id `{DEFAULT_CALLER_PUBLIC_KEY}`"))
 }
 fn parse_domain_literal(raw: &str) -> Result<DomainId, String> {
     if raw.contains('.') {

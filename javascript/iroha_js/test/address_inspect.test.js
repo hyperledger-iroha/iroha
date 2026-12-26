@@ -15,7 +15,7 @@ const SAMPLE_KEY = Buffer.from(
   "hex",
 );
 const SAMPLE_CANONICAL_I105 =
-  "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+  "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
 
 function buildAccount() {
   const address = AccountAddress.fromAccount({

@@ -6,7 +6,7 @@ use soranet_relay::{
     error::RelayError,
     runtime::RelayRuntime,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 use tracing::info;
 #[derive(Parser, Debug)]
 #[command(
@@ -40,14 +40,23 @@ struct Args {
     #[arg(long, value_name = "PROFILE")]
     constant_rate_profile: Option<ConstantRateProfileName>,
 }
-#[tokio::main]
-async fn main() {
-    if let Err(error) = try_main().await {
+/// Wait for blocking work after the relay has written its last records.
+const BLOCKING_WORK_GRACE: Duration = Duration::from_secs(2);
+
+fn main() {
+    if let Err(error) = try_main() {
         eprintln!("soranet-relay error: {error}");
         std::process::exit(1);
     }
 }
-async fn try_main() -> Result<(), RelayError> {
+fn try_main() -> Result<(), RelayError> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // Dropping the runtime would wait without a limit for a thread that hangs on a dead disk.
+    runtime.shutdown_timeout(BLOCKING_WORK_GRACE);
+    result
+}
+async fn run() -> Result<(), RelayError> {
     let args = Args::parse();
     init_tracing(&args.log_level)?;
     let mut config = RelayConfig::load(&args.config)?;
@@ -93,9 +102,12 @@ async fn try_main() -> Result<(), RelayError> {
     let metrics = runtime.metrics();
     runtime.run().await?;
     let snapshot = metrics.snapshot();
+    let lifecycle = metrics.lifecycle().snapshot();
     info!(
         success = snapshot.success,
         failure = snapshot.failure,
+        late_circuits = lifecycle.late_circuits,
+        unfinished_circuits = lifecycle.unfinished_circuits,
         "relay shutdown complete"
     );
     Ok(())

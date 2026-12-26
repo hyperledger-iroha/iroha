@@ -1,7 +1,7 @@
 // Same-scope regression coverage extracted to keep the parent source budget bounded.
 #[test]
 fn checked_keypair_helpers_preserve_requested_algorithm() {
-    assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     assert_eq!(
         checked_keypair_with_algorithm(Algorithm::Ed25519).algorithm(),
         Algorithm::Ed25519
@@ -190,12 +190,32 @@ pub fn register_peer_for_account(
     seed_validator_consensus_key(stx, &peer, ConsensusKeyStatus::Active);
     peer
 }
+/// Register an independent lane peer from the key held by its fixture owner.
+pub(crate) fn register_participant_peer_for_key(
+    stx: &mut StateTransaction<'_, '_>,
+    owner: &AccountId,
+    key: &KeyPair,
+) -> PeerId {
+    let public_key = owner
+        .bind_signer_key(key.public_key())
+        .expect("participant key must belong to the fixture account");
+    let peer = PeerId::new(public_key.clone());
+    assert!(
+        stx.world
+            .consensus_keys_by_pk
+            .get(&public_key.to_string())
+            .is_none(),
+        "participant must use a fresh consensus key"
+    );
+    let _ = stx.world.peers.push(peer.clone());
+    seed_participant_consensus_key(stx, &peer);
+    peer
+}
+/// Resolve a sample validator's peer from the key that made its account.
 fn validator_peer_id(account: &AccountId) -> iroha_model_base::peer::PeerId {
     iroha_model_base::peer::PeerId::from(
-        account
-            .try_signatory()
-            .expect("test accounts are single-signatory")
-            .clone(),
+        iroha_test_samples::sample_account_key(account)
+            .expect("staking test validators are sample accounts"),
     )
 }
 fn seed_validator_consensus_key(

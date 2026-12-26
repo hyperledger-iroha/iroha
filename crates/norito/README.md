@@ -1,7 +1,7 @@
 # Norito
 
-This crate bundles the Norito serialization core along with optional
-procedural macros. Norito includes a CRC64-XZ integrity checksum with
+This crate bundles the Norito serialization core and re-exports the
+procedural macros from `norito_derive`. Norito includes a CRC64-XZ integrity checksum with
 portable and hardware-accelerated implementations (x86_64 CLMUL, aarch64 PMULL).
 
 Fixed-width numeric I/O uses stack buffers, `read_exact`, and the standard
@@ -18,17 +18,14 @@ pure macro packages; they cannot also expose normal library items. For that
 reason `norito_derive` must remain separate and the macros cannot live directly
 inside `norito`.
 
-`norito` always re-exports its derive macros. By default, it enables
-`compression`, `columnar`, `json`, and `json-std-io`. Panic containment is
-always enabled for fallible decoders. If you disable default features, add back
-only the runtime facilities you need, e.g.:
+The default `node-codec` feature includes `base-codec`, compression, columnar
+encoding, JSON I/O and CPU acceleration. When disabling default features,
+select at least `base-codec`, which includes the required JSON helpers.
+For a sibling crate in this workspace, use the local package.
 
 ```toml
 [dependencies]
-# Derive macros remain available without default runtime facilities.
-norito = { version = "*", default-features = false }
-# Or enable compression explicitly.
-# norito = { version = "*", default-features = false, features = ["compression"] }
+norito = { path = "../norito", default-features = false, features = ["base-codec"] }
 ```
 
 The payload traits are independent of typed frames. `SerializePayload` owns
@@ -86,7 +83,9 @@ The supported field-level attributes are:
 Container-level options are `rename_all`,
 `deny_unknown_fields`, `decode_from_slice`, `reuse_archived`, `validate`,
 `no_fast_from_json`, `tag`, and `content`. Enum variants support only
-`#[norito(rename = "other")]`.
+`#[norito(rename = "other")]`. On an enum, `rename_all` names the variants. The
+fields of a struct variant keep their Rust names unless they have their own
+`rename`.
 
 `#[norito(validate = "path::to::function")]` applies fallible validation after
 binary reconstruction. The function consumes the owner and returns
@@ -122,7 +121,7 @@ compression, and columnar-layout micro-benchmarks.
   text or byte fields at 8, 64 and 1,024 rows.
 - `cargo bench -p iroha_data_model --features norito/node-codec --bench chain_wire -- history_archive`
   prints compressed archive sizes and measures adaptive encoding for the signed RPC
-  transactions, the pinned three-block history, and the archived Taira genesis.
+  transactions and the pinned three-block history.
   The benchmark also measures batching records into an ordinary Norito vector and
   checks each restored record against its original versioned wire. A batch is
   read as a unit. Kura persists the canonical `SignedBlockWire` for each block.
@@ -130,7 +129,7 @@ compression, and columnar-layout micro-benchmarks.
   The `_storage_read` and `_individual_read` cases each decode one record per
   iteration from the storage and adaptive frames respectively.
   The same benchmark accepts the filters `rpc_versioned_decode` and
-  `taira_genesis_wire_decode` for end-to-end canonical decoding.
+  `first_release_genesis_wire_decode` for end-to-end canonical decoding.
 
 `examples/codec_cpu_profile.rs` reports binary encode, decode and
 `decode_canonical` cost per operation in thread CPU time, which stays
@@ -153,21 +152,21 @@ platform helpers or can produce a different compressed representation.
 - `simd-accel`: Enable SIMD-accelerated CRC64 selection when the CPU supports it (deterministic; same output across hardware).
 - `json`: Enable the native JSON parser/writer (`norito::json::{to_json, to_json_fast, from_json, from_json_fast}`), typed derives, DOM helpers, and streaming IO adapters.
 - `json-std-io`: Add std::io streaming helpers (`norito::json::{to_writer, from_reader}`) on top of the native JSON stack.
-- `metal-stage1`: Enable experimental Metal Stage‑1 JSON structural indexer (macOS/aarch64 only). Norito falls back to scalar if the helper reports unavailable or fails validation.
-- `metal-stage2`: Enable experimental Metal Stage‑2 classifier (macOS/aarch64 only). Annotates the structural tape with cached character kinds via the optional `libjsonstage2_metal.dylib` helper and falls back to scalar metadata when unavailable.
-- `cuda-stage1`: Enable experimental CUDA Stage‑1 JSON structural indexer (attempts to load on Windows/macOS/Linux). Norito falls back to scalar if the helper reports unavailable or fails validation.
-- `metal-crc64` / `cuda-crc64`: Offload CRC64 to Metal/CUDA when payloads exceed the GPU cutoff (default 192 KiB, override with `NORITO_GPU_CRC64_MIN_BYTES`), falling back to SIMD/CPU deterministically.
-- `stage1-validate`: Debug-only validator for Stage‑1 accelerated backends. When enabled in debug builds, compares accelerated tapes against the scalar reference for inputs up to 256 KiB and falls back on mismatch. Adds a small overhead in debug builds only.
+- `metal-stage1` and `cuda-stage1` enable optional JSON structural indexing
+  on Apple silicon and CUDA hosts respectively.
+- `metal-crc64` and `cuda-crc64` enable optional GPU checksums.
+- `codec-gpu-metal` and `codec-gpu-cuda` enable both operations for one
+  backend. `codec-gpu` enables both backends.
+- `stage1-validate` compares SIMD and GPU indexes with the scalar reference
+  for inputs up to 256 KiB in debug builds and uses the reference on mismatch.
 
 ## V1 layout selection
 
-Norito uses explicit header flags for layout selection. Header-framed helpers
-validate the header (major/minor) and apply the header flag byte as the
-authoritative layout selection; unknown bits are rejected. Bare decoders
-(`codec::Decode`) are internal-only for hashing/bench scenarios and always use
-the v1 default layout (`COMPACT_LEN`, `0x02`) with no heuristics. Use
-`norito::core::DecodeFlagsGuard::enter(0)` only when encoding or decoding
-the explicit fixed-width V1 length-prefix layout.
+Framed decoders select the layout from the header's minor version **and**
+flag byte. [`WireLayout::from_header`](src/core.rs) rejects unknown combinations.
+Bare payloads have no header. `codec::Encode` and `codec::Decode` use the
+compact layout. Where an enclosing protocol explicitly selects a layout,
+use `codec::encode_bare_with_layout` and `codec::decode_bare_with_layout`.
 
 Decoding details:
 - `from_compressed_bytes` returns an owning `ArchivedBox<T>` so archived payload
@@ -183,16 +182,15 @@ Decoding details:
 Norito auto-detects available hardware and applies heuristics to pick the best
 path while keeping outputs deterministic:
 
-- `to_bytes_auto(&T) -> Vec<u8>`: adaptively selects compression (None/CPU zstd/GPU zstd)
+- `to_bytes_auto(&T) -> Result<Vec<u8>, Error>`: adaptively selects compression (None/CPU zstd/GPU zstd)
   based on payload size and hardware availability. After a compression attempt,
-  it emits zstd only if the complete frame is smaller, counting plain-frame padding. Layout flags remain the
-  compact v1 default (`COMPACT_LEN`, `0x02`) unless explicitly set and framed
-  by the caller.
+  it emits zstd only if the complete frame is smaller, counting plain-frame
+  padding. Compression preserves the selected payload layout.
 - `norito::to_storage_bytes(&value)?` writes one dense, self-contained archive
   for point reads. Read it with `norito::decode_from_bytes::<T>(&record)?`.
   Each frame includes its layout, schema and checksum. Compression-enabled
-  builds try level-6 CPU zstd and keep the plain payload when it costs less
-  or the same.
+  builds try level-6 CPU zstd for payloads of at least 32 bytes and keep the
+  plain payload when it costs less or the same.
 - For indexed block exports, pass the original signed wires to
   `norito::wire_archive::write`. Open the file with
   `norito::wire_archive::WireArchive::open` and use
@@ -230,64 +228,84 @@ path while keeping outputs deterministic:
   `cargo run --release -p iroha_data_model --features norito/node-codec --example block_archive -- fixtures/core/first_release_history`.
 - Headerless (bare) codec: `norito::codec::encode_adaptive(&T) -> Vec<u8>` and
   `norito::codec::decode_adaptive::<T>(&[u8])` use the compact sequential v1
-  layout (`flags = 0x02`). Use `encode_with_header_flags` and
-  `norito::core::frame_bare_with_header_flags` when you must preserve explicit
-  layout flags alongside bare payloads.
+  layout. Pass the layout code returned by `codec::encode_with_header_flags`
+  to `norito::core::frame_bare_with_header_flags` when framing the payload.
+  The dense layout code is internal and must never be written as a flag byte.
 - CPU SIMD: CRC64 uses CLMUL (x86_64) or PMULL (aarch64) when available; JSON string escaping uses AVX2/NEON fast paths when supported, with safe scalar fallbacks.
-- GPU CRC64: with `metal-crc64`/`cuda-crc64`, `hardware_crc64` attempts the GPU helper for payloads above the configured cutoff (default 192 KiB via `NORITO_GPU_CRC64_MIN_BYTES`, helper path override via `NORITO_CRC64_GPU_LIB`), then falls back to SIMD/CPU when the helper is unavailable or returns an error. The Metal and CUDA helpers report unavailable or backend errors instead of silently computing CRC64 on the CPU when their GPU backend cannot run.
-- GPU compression: with the `gpu-compression` feature, zstd is offloaded to Metal (macOS/aarch64) or CUDA (other platforms) when a backend is present and the payload exceeds the GPU cutoff (defaults to 16 MiB); falls back to CPU otherwise. GPU helper loading is lazy: CPU/SIMD capability detection and daemon startup do not initialize the helper, so the first large compression request performs backend discovery if GPU offload is still allowed. Sampled GPU output must be a single zstd frame, then is CPU-decoded and compared with the original payload before use; a mismatch disables the backend and falls back to CPU compression. On Apple Silicon builds in this workspace, `gpuzstd_metal` is linked as a target dependency and built automatically while compiling `norito`. On Unix/Windows non-macOS paths, the workspace ships a dedicated `gpuzstd_cuda` helper crate, so `cargo build -p gpuzstd_cuda` produces `libgpuzstd_cuda.so` / `gpuzstd_cuda.dll` in-tree; Norito loads only the CUDA-named helper for CUDA mode, and the helper must pass a real compression self-test before the backend is registered. CUDA detection is helper-driven, so Norito does not require `nvidia-smi` before loading the helper. On Windows the loader locks DLL resolution down to `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` and then calls `LoadLibraryExW`. Place a trusted helper DLL alongside the Norito binaries or in `%SystemRoot%\\System32` (or add an explicit directory via `AddDllDirectory`) so it is picked up by the restricted search path. Failures to load a GPU helper emit a warning on stderr and automatically fall back to the CPU backend.
-  - Metal helper behavior: `gpuzstd_metal` runs GPU match-finding/sequence generation and uses the shared `gpuzstd_codec` deterministic zstd frame encoder (Huffman/FSE + frame assembly) on the host; decode uses the shared frame decoder with a CPU zstd fallback for unsupported frames until GPU block decode is wired in. The Rust-only codec owns no backend C exports, so CUDA can share it without linking the Metal implementation.
-  - CUDA helper behavior: `gpuzstd_cuda` runs CUDA match-finding/sequence generation and uses the same deterministic zstd frame encoder as the Metal helper. If the CUDA kernels are not built or no CUDA device is present, compression returns `gpu_unavailable` so Norito selects the CPU backend instead of treating a CPU-only helper as GPU acceleration. CUDA or frame-assembly errors are returned to Norito; the CUDA helper does not CPU-encode zstd frames internally.
-- Stage‑2 metadata: enabling `metal-stage2` attempts to load `libjsonstage2_metal.dylib` (falling back to scalar metadata if missing) to cache structural character kinds alongside the Stage‑1 tape.
-- Stage‑1 GPU threshold: Stage‑1 builders (Metal/CUDA) are gated by a 192 KiB default cutoff to amortize launch overhead; override with `NORITO_STAGE1_GPU_MIN_BYTES`. The Metal and CUDA Stage‑1 helpers classify quotes, backslashes, and structural characters on GPU, finalize the tape with quote-parity handling on the host, report the required tape length on no-space, and report unavailable when their GPU backend cannot run. Scalar/CPU SIMD paths remain the Norito-owned fallback and produce identical tapes.
-- Heuristics (defaults): skip compression for payloads < 256 bytes; prefer GPU for >= 16 MiB; use zstd level 1 for 256 bytes-32 KiB and level 3 for larger CPU payloads. The GPU cutoff is intentionally above the current CUDA benchmark window because the 2026-04-25 RTX 3080 Laptop/WSL run showed CUDA zstd slower than CPU through 8 MiB.
+- For payloads of at least 192 KiB, `hardware_crc64` tries the enabled GPU
+  helpers, preferring Metal. Discovery runs once. A helper must pass startup
+  checks against portable CRC64-XZ. Norito checks its first four successful
+  results and every 257th result. A mismatch switches this and all later
+  calls to CPU. A helper error uses CPU for that call alone.
+- With `gpu-compression`, Norito tries GPU encoding for payloads of at least
+  16 MiB when policy permits. Only a qualifying write or an explicit
+  availability check initializes the helper. Reading a compressed archive
+  uses a bounded CPU decoder and requires exactly one frame of the declared
+  length with the correct CRC64.
+  - Apple silicon builds link `gpuzstd_metal` directly. Other supported
+    targets load the dedicated CUDA helper built by `cargo build -p gpuzstd_cuda`.
+    Detection requires a working helper and does not invoke `nvidia-smi`.
+  - Unix searches for `libgpuzstd_cuda.so` beside the executable, in its
+    parent and nearby library directories, then via the system loader.
+    Intel macOS also searches for `libgpuzstd_cuda.dylib`. Windows uses
+    `SetDefaultDllDirectories` and `LoadLibraryExW` with
+    `LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`.
+    Place a trusted `gpuzstd_cuda.dll` beside the executable, in
+    `%SystemRoot%\System32`, or in a directory added via `AddDllDirectory`.
+  - Metal and CUDA find matches and generate sequences on the device. The
+    shared `gpuzstd_codec` checks them against the input and assembles the
+    frame on the host. Both plugins expose a capacity-bounded CPU decoder
+    for one dictionary-free frame.
+  - Registration tests both plugin operations against the CPU implementation.
+    Norito checks the first four successful encodes and every 257th thereafter
+    by decoding the frame and comparing the original payload. A mismatch
+    disables the helper. Unavailable hardware and encoding failures fall
+    back to CPU compression.
+- Metal and CUDA Stage-1 helpers identify quotes, backslashes and punctuation
+  on the GPU. The host uses those masks to determine string boundaries.
+- Heuristics (defaults): skip compression for payloads < 256 bytes; prefer GPU for >= 16 MiB; use CPU zstd level 1 from 256 bytes up to 32 KiB (exclusive) and level 3 from 32 KiB onward. The GPU cutoff is intentionally above the current CUDA benchmark window because the 2026-04-25 RTX 3080 Laptop/WSL run showed CUDA zstd slower than CPU through 8 MiB.
 
 Determinism: CRC64 and JSON Stage-1 accelerated paths produce bit-for-bit identical results to their portable counterparts. GPU zstd helpers emit single standard zstd frames that decode to identical payload bytes; compressed frame bytes may differ from the CPU zstd encoder because match finding is backend-specific. Do not use public Norito compressed bytes as consensus-canonical hash/signature input unless the callsite explicitly fixes its own compression implementation, as the query projection DA path does with `zstd::bulk::compress`. Hardware differences only affect performance and compressed representation, never decoded content.
 
 ## Header Format
 
-Every Norito payload begins with a compact header followed by the archived payload bytes. The header layout is:
+A Norito frame begins with the following 40-byte header. Bare payloads omit it.
 
 - magic: 4 bytes, ASCII `NRT0`
-- version: 1 byte major, 1 byte minor (current: 0.0; v1 minor is fixed to 0x00)
+- version: 1 byte major (`0`), 1 byte minor (`0` or `1`)
 - schema_hash: 16 bytes (fixed digest of the declared `NoritoSchema` root identity)
 - compression: 1 byte (`0 = None`, `1 = Zstd`)
 - length: 8 bytes little-endian (uncompressed payload length in bytes)
 - checksum: 8 bytes little-endian (CRC64-XZ of the uncompressed payload)
 - flags: 1 byte (feature/layout flags)
 
-Header size is 40 bytes. After header validation, decoders verify the checksum and reconstruct the value.
+Uncompressed minor-0 frames include the zero padding required for the
+payload type's alignment. Dense and compressed frames have no padding.
 
 ## Decode Flags and Feature Bits
 
-The trailing header byte encodes feature/layout flags for the payload and is applied to the decoder context for the duration of decoding.
+| Layout | Minor | Flags | Per-value lengths | Sequence and map counts |
+| --- | --- | --- | --- | --- |
+| Fixed | 0 | `0x00` | Little-endian `u64` | Little-endian `u64` |
+| Compact | 0 | `0x02` (`COMPACT_LEN`) | Varint | Little-endian `u64` |
+| Dense | 1 | `0x00` | Varint | Varint |
 
-- `COMPACT_LEN (0x02)`: Per-value length prefixes (fields, string-like values, element payloads, blobs) are varint-encoded instead of fixed `u64` prefixes.
-- Every other bit (`0x01`, `0x04`, `0x08`, `0x10`, `0x20`, `0x40`, `0x80`) is reserved and rejected.
-
-Sequences are `[len:u64]` followed by one `[len][payload]` entry per element
-(`Vec<u8>` is `[len:u64][raw bytes]`). Derived records encode each field as
-`[len][payload]` in declaration order.
-
-Flags are set explicitly by the encoder and recorded in the header. The
-default v1 helpers (`to_bytes`, `to_compressed_bytes`, `to_bytes_auto`) emit
-`flags = 0x02` (`COMPACT_LEN`) unless you opt into the fixed-width layout
-(`flags = 0x00`) and frame those bytes with the corresponding header flags. The
-minor version remains `0x00`; the header flag byte advertises compact length
-prefixes.
+Minor-0 encoders default to compact lengths. A frame records `COMPACT_LEN`
+only if the writer emitted a compact prefix. For example, a standalone
+fixed-width scalar has no length prefix and its frame carries zero flags.
+Dense frames use the minor byte to select their layout. See the
+[wire specification](../../norito.md#dense-layout-header-minor-1) for
+byte arrays, enum tags and other dense rules.
 
 Every length-framed field is bounded by its active payload context. A nested
 decoder cannot widen that context to an outer/root frame, and enum fields cannot
 consume sibling bytes beyond their declared length.
 
-Flag scoping: `COMPACT_LEN` affects per-value length prefixes only; sequence and
-map entry counts stay fixed `u64`.
-
 ## Error Mapping
 
 Decode helpers return structured errors instead of panicking in common malformed cases:
 
-- `InvalidMagic`, `UnsupportedVersion`, `UnsupportedCompression` — header validation
+- `InvalidMagic`, `UnsupportedVersion`, `UnsupportedMinorVersion`, `UnsupportedFeature`, `UnsupportedCompression` — header validation
 - `LengthMismatch` — premature EOF or inconsistent length accounting
 - `ChecksumMismatch` — CRC64 does not match payload
 - `SchemaMismatch` — schema hash differs from the expected type
@@ -305,7 +323,7 @@ which to derive the byte-slice default.
 
 ## CRC64-XZ (ECMA-182)
 
-Norito computes a CRC64-XZ checksum of each payload using the ECMA-182
+Norito computes a CRC64-XZ checksum of each framed payload using the ECMA-182
 polynomial `0x42F0_E1EB_A9EA_3693` in reflected form with init/xor all ones.
 The implementation lives in `norito::core::simd_crc64`; every entry point
 returns identical values on all platforms.
@@ -330,31 +348,20 @@ returns identical values on all platforms.
 Parity tests in `crates/norito/tests` ensure the accelerated paths exactly
 match the fallback across random windows and known vectors.
 
-Tip: to force-enable the intrinsics locally when benchmarking, pass
-`RUSTFLAGS`, for example:
-
-```bash
-# x86_64
-RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo bench -p norito -- benches::bench_crc64
-# aarch64
-RUSTFLAGS='-C target-feature=+neon,+aes' cargo bench -p norito -- benches::bench_crc64
-```
-
-
 ## Parity Tests and Benches
+
+From the workspace root, run `python3 scripts/check_norito_codec_contracts.py`
+to check layout selection, frame writing and derive code. Run
+`python3 scripts/tests/norito_codec_contracts_test.py` to verify that the
+checker rejects incorrect changes. Use `cargo test -p norito` for wire
+fixtures, round trips and allocation checks.
 
 - Parity tests: see `crates/norito/tests/crc64.rs` and `crates/norito/tests/crc64_prop.rs`.
   Run with `cargo test -p norito`.
 
-- Benchmarks: `crates/norito/benches/crc64.rs` via `cargo bench -p norito -- benches::bench_crc64`.
-
-  - Run portable: `cargo test -p norito`
-  - x86_64 CLMUL: `RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo test -p norito`
-  - aarch64 PMULL: `RUSTFLAGS='-C target-feature=+neon,+aes' cargo test -p norito`
-
-- Benchmarks: `crates/norito/benches/crc64.rs`
-  - x86_64: `RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo bench -p norito -- benches::bench_crc64`
-  - aarch64: `RUSTFLAGS='-C target-feature=+neon,+aes' cargo bench -p norito -- benches::bench_crc64`
+- Run `cargo bench -p norito --bench crc64` to compare the portable reference,
+  automatic selection and target-specific variants. The default features
+  include `simd-accel`. CPU support is checked at runtime.
 
 Benches produce an optional size/throughput summary when `NORITO_BENCH_SUMMARY=1` is set. For example:
 
@@ -441,16 +448,18 @@ so hostile input cannot recurse without bound during construction or drop.
 
 Norito exposes lightweight counters for columnar layout decisions and compression choices.
 
-- Columnar adaptive (small-N two-pass AoS vs NCB):
-  - Snapshot: `norito::columnar::adaptive_metrics_snapshot()`
-  - JSON: `norito::columnar::adaptive_metrics_json_string()` (feature `json`)
-  - Optional per-pass times: enable `adaptive-telemetry` feature
-  - Optional decision logs: enable `adaptive-telemetry-log` (and `adaptive-telemetry` for times)
+- `norito::telemetry::columnar`: small-N two-pass AoS vs NCB choices and rank caches
+- `norito::telemetry::compression`: headered compression
+  (`core::to_bytes_auto`, `to_storage_bytes` and `to_compressed_bytes`)
 
-- Headered compression (`core::to_bytes_auto` / `to_compressed_bytes`):
-  - Snapshot/JSON: `norito::core::{compression_metrics_snapshot, compression_metrics_json_string}`
+Each module has `snapshot()`, `reset()`, `json_value()` and `delta_json(prev, curr)`.
+`norito::telemetry` itself exports both sets together (`snapshot_json_value`,
+`snapshot_json_string`, `snapshot_delta_json`, `reset_all`).
 
-Example to print snapshots:
+The `adaptive-telemetry` feature adds time counters, and `adaptive-telemetry-log`
+also logs each two-pass decision.
+
+Example to print a snapshot:
 
 ```
 cargo run -p norito --example telemetry_dump
@@ -462,11 +471,11 @@ With per-pass timings in snapshots and decision logs:
 cargo run -p norito --example telemetry_dump --features adaptive-telemetry,adaptive-telemetry-log
 ```
 
-Benchmarks comparing Norito JSON encode/decode strategies live in
-`benches/json.rs`. Run:
+Benchmarks in `benches/json.rs` cover typed encoding and decoding, bounded
+strings and native `Value` parsing at different nesting depths and row counts.
 
 ```
-cargo bench -p norito --features json --bench json
+cargo bench -p norito --features bench-internal --bench json
 ```
 
 
@@ -474,16 +483,18 @@ cargo bench -p norito --features json --bench json
 
 For hot typed decoding paths, Norito provides a structural‑tape powered fast path that avoids building a DOM and minimizes string work.
 
-- Derive `FastJson` and `FastJsonWrite` on your types.
+- Derive `FastJson` on structs with named fields, and `FastJsonWrite` on any type. `JsonDeserialize` provides the fast-path reader for enums and tuple structs.
 - Decode with `norito::json::from_json_fast::<T>(input)` and encode with `T::write_json(&mut String)` or the `JsonSerialize` bridge.
-- Field dispatch uses a precomputed 64‑bit key hash and `TapeWalker::read_key_hash()`; on collision, `last_key()` guards with a constant‑time string check for correctness.
+- `TapeWalker::read_field_hash()` hashes the decoded key and consumes the colon. Generated code confirms each hash hit with `last_key_matches()`, so colliding fields remain distinct and escaped spellings select the same field. `last_key()` retains the original spelling for diagnostics.
+- Each field's storage also tracks whether the field occurred, including explicit `null`. The decoder rejects duplicate known fields, missing or trailing separators, and fractional or exponent suffixes on integers.
 
 Example:
 
 ```rust
 use norito::json::{from_json_fast, JsonSerialize};
 
-#[derive(norito::derive::FastJson, norito::derive::FastJsonWrite, PartialEq, Debug)]
+#[derive(norito::derive::FastJson, norito::derive::FastJsonWrite, norito::derive::JsonDeserialize, PartialEq, Debug)]
+#[norito(no_fast_from_json)]
 struct Item { id: u64, name: String, tags: Vec<String> }
 
 let input = r#"{"id":7,"name":"alice","tags":["a","b"]}"#;
@@ -491,14 +502,20 @@ let v: Item = from_json_fast(input)?; // fast typed decode
 
 let mut out = String::new();
 JsonSerialize::json_serialize(&v, &mut out); // fast typed encode
+assert_eq!(out, input);
 ```
 
-Enable feature `crc-key-hash` to use CRC32C for key hashing on supported CPUs; a portable software fallback ensures determinism across hardware.
+Both compile-time and runtime key hashes use decoded UTF-8 bytes. The default
+`node-codec` feature selects CRC32C via `crc-key-hash`, with identical results
+from software and hardware. Builds without `crc-key-hash` use FNV-1a.
 
 
 ### Reader & Tokens (zero-copy)
 
-Norito includes a lightweight structural tape and a token `Reader` for fast, zero‑copy JSON scanning. It yields tokens that borrow from the input slice. Strings are not unescaped automatically; use the helper below if you need an owned, unescaped string.
+`Reader` scans the input directly with a bounded stack of closing delimiters.
+String and number tokens borrow their original spelling, including escapes.
+The iterator stops after its first error. Use a typed decoder or `from_str`
+for full document validation. Use `unescape_json_string` for owned string text.
 
 ```rust
 use norito::json::{Reader, Token, unescape_json_string};
@@ -509,18 +526,16 @@ while let Some(tok) = rdr.next().unwrap() {
     match tok {
         Token::KeyBorrowed(k) => {
             let key = unescape_json_string(k).unwrap();
-            // use key
+            assert!(matches!(key.as_str(), "name" | "tags"));
         }
         Token::StringBorrowed(s) => {
             let val = unescape_json_string(s).unwrap();
-            // use val
+            assert!(matches!(val.as_str(), "alice" | "a" | "b"));
         }
         _ => {}
     }
 }
 ```
-
-Key hashing utilities (`read_key_hash`) operate on the logical characters of keys (including `\uXXXX` sequences and surrogate pairs), hashing the resulting UTF‑8 bytes with FNV‑1a for stable map key matching.
 
 #### Supported Escapes
 
@@ -541,13 +556,20 @@ Error cases returned by the helpers include invalid hex digits, unexpected low s
 
 ### Stage‑1 Backend Selection (JSON)
 
-When building a structural index for JSON (`norito::json::build_struct_index`), Norito opportunistically uses the fastest available backend and falls back to a portable scalar implementation:
+`norito::json::build_struct_index` scans inputs under 4 KiB on the CPU using
+the scalar implementation. For larger inputs it tries the enabled paths in order.
 
-- `metal-stage1` (macOS/aarch64): dynamic Metal helper if present.
-- `cuda-stage1` (Windows/macOS/Linux): dynamic CUDA helper if present.
-- `simd-accel` + `aarch64`: NEON backend (with runtime detection); scalar fallback.
-- `x86_64`: AVX2 backend with runtime detection; scalar fallback when AVX2 is not available.
-- Scalar reference (always available and used for correctness validation in debug builds when `stage1-validate` is enabled).
+1. Parallel indexing for inputs of at least 1 MiB by default. Workers borrow
+   the input. Chunks grow to cover the full document within the worker limit.
+2. Compile-time NEON on aarch64 with `simd-accel`, or AVX2 on x86_64.
+3. GPU indexing for inputs of at least 192 KiB, with Metal tried before CUDA.
+4. Runtime-detected AVX2 or NEON, then the scalar scanner.
+
+GPU registration compares offsets with the scalar scanner. Every SIMD and
+GPU index is checked for ordered, in-bounds offsets pointing to quotes or
+structural punctuation. Invalid indexes are rebuilt with the scalar scanner.
+`norito::json::reset_stage1_backends()` releases the loaded JSON helpers and
+clears cached discovery failures. The next eligible call checks again.
 
 ### Typed Auto Fast‑Path
 
@@ -577,22 +599,22 @@ Current behavior:
 
 Note: This initial API requires `T` to implement both `FastFromJson` and `JsonDeserialize` to keep the selection stable on stable Rust without specialization.
 
-Debug builds print the selected backend to stderr (e.g., `norito/json: stage1 backend = cuda`). Enable `stage1-validate` to verify accelerated results against scalar for inputs up to 256 KiB in debug builds.
+### Accelerator Troubleshooting
 
-When `stage1-validate` is active in debug builds, Norito emits a one-time banner to stderr indicating that validation is enabled to reduce log noise.
+Build `jsonstage1_metal` or `jsonstage1_cuda` and put the trusted library beside
+the executable or in `../lib` relative to its directory. Use
+`libjsonstage1_metal.dylib` on Apple silicon, `libjsonstage1_cuda.so` on Linux
+or `jsonstage1_cuda.dll` on Windows. On macOS the CUDA loader tries
+`.dylib` before `.so`. CRC64 checks for a dedicated `norito_crc64_metal` or
+`norito_crc64_cuda` library before the corresponding JSON library. Restart the
+process to repeat CRC64 discovery.
 
-#### Accelerator Troubleshooting
-
-- Make sure the helper library is discoverable by the dynamic loader:
-  - The CUDA and Metal stage-1 helpers are built from the sources in
-    `crates/norito/accelerators/jsonstage1_cuda` and
-    `crates/norito/accelerators/jsonstage1_metal`.
-  - Linux: add the folder to `LD_LIBRARY_PATH` (e.g., `export LD_LIBRARY_PATH=$PWD:$LD_LIBRARY_PATH`) and use `libjsonstage1_cuda.so`.
-  - macOS: add the folder to `DYLD_LIBRARY_PATH` (e.g., `export DYLD_LIBRARY_PATH=$PWD:$DYLD_LIBRARY_PATH`). CUDA tries `.dylib` first, then `.so`. Metal looks for `libjsonstage1_metal.dylib` and, when `metal-stage2` is enabled, `libjsonstage2_metal.dylib`.
-  - Windows: ensure `jsonstage1_cuda.dll` is on `PATH` or alongside the binary.
-- In debug builds, Norito prints which backend was selected (e.g., `norito/json: stage1 backend = cuda`). If it always says `scalar`, the helper library likely wasn’t found or declined the input.
-- To cross-check accelerator correctness during development, enable validation: `--features stage1-validate` and build with debug assertions (`RUSTFLAGS='-C debug-assertions=yes'`).
-- To make CUDA helper tests fail instead of skipping when CUDA is unavailable, set `GPUZSTD_CUDA_REQUIRE=1` for `gpuzstd_cuda` and `JSONSTAGE1_CUDA_REQUIRE=1` for `jsonstage1_cuda`.
+- In debug builds, `NORITO_TRACE=1` reports Stage-1 selections. The debug and
+  test overrides `NORITO_STAGE1_GPU_MIN_BYTES`, `NORITO_PAR_STAGE1_MIN` and
+  `NORITO_GPU_CRC64_MIN_BYTES` set cutoffs in bytes. `NORITO_CRC64_GPU_LIB`
+  selects a trusted CRC64 library for testing. Set these before first use.
+- To require CUDA in the corresponding tests, set `GPUZSTD_CUDA_REQUIRE=1`,
+  `JSONSTAGE1_CUDA_REQUIRE=1` or `NORITO_CRC64_CUDA_REQUIRE=1`.
 
 ## Encoded Length Hints
 

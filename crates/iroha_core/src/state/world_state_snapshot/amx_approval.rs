@@ -123,24 +123,16 @@ fn require_exact_amx_permission(
     permissions: &Permissions,
     budget: &AllocationBudget,
 ) -> Result<(), WorldStateSnapshotError> {
-    // The original pool funds the exact checked account writer's sole scratch
-    // allocation. Comparisons run serially, so one live scratch suffices; the
-    // owned decoder counter admits their checked cumulative work independently.
-    // Neither a replacement permission nor a parsed JSON graph is constructed.
-    let scratch_bytes = approval
-        .permission_match_scratch_bytes()
-        .map_err(WorldStateSnapshotError::Amx)?;
-    let cumulative_bytes = scratch_bytes
-        .checked_mul(permissions.len())
-        .ok_or("AMX debit approval comparison geometry overflow")?;
-    let _scratch = budget.try_reserve_bytes(scratch_bytes)?;
+    // Validate before reserving the decoder context. The comparator streams
+    // the fixed-size account ID and requires no temporary allocation.
+    approval.validate().map_err(WorldStateSnapshotError::Amx)?;
     let mut counters = budget.try_reserve(norito::core::DecodeBudgetContext::allocation_layout())?;
     let context = norito::core::DecodeBudgetContext::from_reservation(
         norito::DecodeLimits::new(
             MAX_AMX_DEBIT_APPROVAL_PERMISSIONS_V1,
             MAX_AMX_DEBIT_APPROVAL_PERMISSION_BYTES_V1,
             MAX_AMX_DEBIT_APPROVAL_PERMISSIONS_V1,
-            cumulative_bytes,
+            0,
             64,
         ),
         &mut counters,
@@ -166,7 +158,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn amx_permission_scratch_and_counter_keep_original_pool_refusals() {
+    fn amx_permission_counter_keeps_original_pool_refusals() {
         use iroha_allocation::AllocationRefusal;
         let (chain, approval, signer) =
             crate::sumeragi::test_chain::native_amx_approval_route_fixture();
@@ -185,10 +177,9 @@ mod tests {
         assert_eq!(capture_budget.reserved_bytes(), 0);
         let execution = chain.state().ivm_execution_budget();
         let world = chain.state().world.try_block(&execution).unwrap();
-        let scratch = approval.permission_match_scratch_bytes().unwrap();
         let control = norito::core::DecodeBudgetContext::allocation_layout().size();
-        assert!(scratch > 0 && control > 0);
-        for available in [0, scratch] {
+        assert!(control > 0);
+        for available in [0, control - 1] {
             let request = AllocationBudget::new(32 * 1024 * 1024);
             let occupied = request
                 .try_reserve_bytes(request.limit_bytes() - available)
@@ -206,11 +197,8 @@ mod tests {
             else {
                 panic!("permission request pool refusal was erased: {error}");
             };
-            assert_eq!(
-                requested_bytes,
-                if available == 0 { scratch } else { control }
-            );
-            assert_eq!(reserved_bytes, request.limit_bytes());
+            assert_eq!(requested_bytes, control);
+            assert_eq!(reserved_bytes, request.limit_bytes() - available);
             assert_eq!(limit_bytes, request.limit_bytes());
             drop(occupied);
             assert_eq!(request.reserved_bytes(), 0);
@@ -289,31 +277,54 @@ mod tests {
         assert_eq!(request.reserved_bytes(), 0);
     }
     #[test]
-    fn checked_permission_comparator_retains_its_own_original_decoder_refusal() {
+    fn exact_permission_comparison_streams_under_zero_decoder_allocation() {
+        use iroha_allocation::AllocationRefusal;
+
         let (chain, approval, signer) =
             crate::sumeragi::test_chain::native_amx_approval_route_fixture();
         let relay = AccountId::new(signer.public_key().clone());
-        let request = AllocationBudget::new(32 * 1024 * 1024);
+        let control = norito::core::DecodeBudgetContext::allocation_layout().size();
+        let request = AllocationBudget::new(control);
         let execution = chain.state().ivm_execution_budget();
         let world = chain.state().world.try_block(&execution).unwrap();
         let permissions = world.account_permissions().get(&relay).unwrap();
-        let outer = norito::core::DecodeBudgetContext::new(norito::DecodeLimits::new(
-            usize::MAX,
-            usize::MAX,
-            usize::MAX,
-            0,
-            64,
+        // The request pool still owns the decoder counters. The borrowed
+        // comparison itself streams even the account ID without scratch.
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        // Isolate the comparator from the earlier root metadata read. With one
+        // byte occupied, it must report the original counter reservation failure.
+        let occupied = request.try_reserve_bytes(1).unwrap();
+        let (result, usage) = norito::core::with_decode_limits_measured(limits, || {
+            require_exact_amx_permission(&approval, permissions, &request)
+        });
+        assert!(matches!(
+            result,
+            Err(WorldStateSnapshotError::Allocation(AllocationRefusal::Capacity {
+                requested_bytes,
+                reserved_bytes: 1,
+                limit_bytes,
+                ..
+            })) if requested_bytes == control && limit_bytes == control
         ));
-        let error = outer
-            .with(|| require_exact_amx_permission(&approval, permissions, &request))
-            .unwrap_err();
-        let WorldStateSnapshotError::Amx(iroha_data_model::sumeragi_amx::AmxError::Resource(cause)) =
-            error
-        else {
-            panic!("checked comparator refused without its original cause: {error}");
-        };
-        assert!(cause.local_refusal().is_some());
+        assert_eq!(usage.total_allocated_bytes(), 0);
+        assert_eq!(request.reserved_bytes(), 1);
+        drop(occupied);
         assert_eq!(request.reserved_bytes(), 0);
+
+        let mut changed = approval.clone();
+        changed.transaction_id[0] ^= 1;
+        for (candidate, exact) in [(&approval, true), (&changed, false)] {
+            let (result, usage) = norito::core::with_decode_limits_measured(limits, || {
+                require_exact_amx_permission(candidate, permissions, &request)
+            });
+            if exact {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(WorldStateSnapshotError::Invalid(_))));
+            }
+            assert_eq!(usage.total_allocated_bytes(), 0);
+            assert_eq!(request.reserved_bytes(), 0);
+        }
         require_exact_amx_permission(&approval, permissions, &request).unwrap();
         assert_eq!(request.reserved_bytes(), 0);
     }

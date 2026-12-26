@@ -20,6 +20,7 @@ pub mod native_escrow;
 /// Destination-reserved native game transfers and original completion custody.
 pub mod native_game;
 pub mod obligation;
+pub mod parliament_candidate_activation;
 /// Certified retirement statements and bounded ordinary-write inclusion checks.
 pub mod retirement;
 /// Explicit one-time SoraFS successor authorization and certificate.
@@ -52,6 +53,30 @@ pub const KAGEMUSHA_SPARTAN_WIRE_IDS: [&str; 3] = [
     crate::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1::WIRE_ID,
 ];
 
+/// Smart contract and trigger registration under the C10 IVM profile.
+pub const C10_WIRE_IDS: [&str; 2] = [
+    crate::ivm_c10::RegisterSmartContractCodeC10V1::WIRE_ID,
+    crate::ivm_c10::RegisterTriggerC10V1::WIRE_ID,
+];
+
+/// The kernel's obligation and authenticated startup boundary operations.
+pub const RUNTIME_LIFECYCLE_WIRE_IDS: [&str; 4] = [
+    crate::isi::runtime_obligation::RegisterRuntimeObligationV1::WIRE_ID,
+    crate::isi::runtime_obligation::CompleteRuntimeObligationV1::WIRE_ID,
+    crate::isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1::WIRE_ID,
+    crate::isi::runtime_boundary::RaiseRuntimeStartupFloorV1::WIRE_ID,
+];
+
+/// Executing-contract bridge to the kernel obligation registry.
+pub const CONTRACT_LIFECYCLE_WIRE_IDS: [&str; 1] =
+    [crate::isi::runtime_obligation::RegisterContractRuntimeObligationV1::WIRE_ID];
+
+/// Stock checkpoint and settlement interfaces installed together at the session storage cutover.
+pub const STOCK_REPLAY_WIRE_IDS: [&str; 2] = [
+    crate::isi::game::CommitStockCheckpointV1::WIRE_ID,
+    crate::isi::game::SettleStockSessionV1::WIRE_ID,
+];
+
 /// Owners of the complete binding groups supported by the compact lifecycle witness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LifecycleBindingOwners {
@@ -61,6 +86,14 @@ pub struct LifecycleBindingOwners {
     pub parliament: Option<definition::DefinitionId>,
     /// Owner of the three Spartan interfaces and rebound wallet ledger after enactment.
     pub spartan: Option<definition::DefinitionId>,
+    /// Owner of both C10 registration interfaces.
+    pub c10: Option<definition::DefinitionId>,
+    /// Owner of the four kernel lifecycle interfaces.
+    pub kernel: Option<definition::DefinitionId>,
+    /// Owner of the executing-contract bridge, which requires the kernel lifecycle.
+    pub contract: Option<definition::DefinitionId>,
+    /// Owner of the Stock replay interfaces, which require the kernel lifecycle.
+    pub stock: Option<definition::DefinitionId>,
 }
 
 /// Classify every binding in constant space. Callers authenticate these owners against
@@ -74,6 +107,10 @@ pub fn lifecycle_binding_owners(
     let mut ledger = None;
     let mut parliament = [None; PARLIAMENT_ANONYMOUS_WIRE_IDS.len()];
     let mut spartan = [None; KAGEMUSHA_SPARTAN_WIRE_IDS.len()];
+    let mut c10 = [None; C10_WIRE_IDS.len()];
+    let mut kernel = [None; RUNTIME_LIFECYCLE_WIRE_IDS.len()];
+    let mut contract = [None; CONTRACT_LIFECYCLE_WIRE_IDS.len()];
+    let mut stock = [None; STOCK_REPLAY_WIRE_IDS.len()];
     for binding in &selection.bindings {
         let slot = if binding.wire_id == KagemushaWalletLedgerV1::WIRE_ID {
             &mut ledger
@@ -87,6 +124,26 @@ pub fn lifecycle_binding_owners(
             .position(|wire| *wire == binding.wire_id)
         {
             &mut spartan[i]
+        } else if let Some(i) = C10_WIRE_IDS
+            .iter()
+            .position(|wire| *wire == binding.wire_id)
+        {
+            &mut c10[i]
+        } else if let Some(i) = RUNTIME_LIFECYCLE_WIRE_IDS
+            .iter()
+            .position(|wire| *wire == binding.wire_id)
+        {
+            &mut kernel[i]
+        } else if let Some(i) = CONTRACT_LIFECYCLE_WIRE_IDS
+            .iter()
+            .position(|wire| *wire == binding.wire_id)
+        {
+            &mut contract[i]
+        } else if let Some(i) = STOCK_REPLAY_WIRE_IDS
+            .iter()
+            .position(|wire| *wire == binding.wire_id)
+        {
+            &mut stock[i]
         } else {
             if *lifecycle.get_or_insert(binding.implementation) != binding.implementation {
                 return None;
@@ -99,34 +156,56 @@ pub fn lifecycle_binding_owners(
     }
     let lifecycle = lifecycle.or(ledger)?;
     // Each fixed group is entirely absent or entirely present under one owner.
-    if !parliament.iter().all(|id| *id == parliament[0])
-        || !spartan.iter().all(|id| *id == spartan[0])
-    {
-        return None;
+    for group in [&parliament[..], &spartan, &c10, &kernel, &contract, &stock] {
+        if !group.iter().all(|id| *id == group[0]) {
+            return None;
+        }
     }
     let parliament = parliament[0];
     let spartan = spartan[0];
-    if spartan.is_some() && (parliament.is_none() || spartan == parliament || ledger != spartan)
+    let c10 = c10[0];
+    let kernel = kernel[0];
+    let contract = contract[0];
+    let stock = stock[0];
+    if spartan.is_some() && (parliament.is_none() || ledger != spartan)
         || ledger.is_some_and(|owner| owner != spartan.unwrap_or(lifecycle))
-        || [parliament, spartan].contains(&Some(lifecycle))
-        || [Some(lifecycle), parliament, spartan]
-            .into_iter()
-            .flatten()
-            .any(|id| selection.active.binary_search(&id).is_err())
+        || (contract.is_some() || stock.is_some()) && kernel.is_none()
     {
         return None;
+    }
+    let owners = [
+        Some(lifecycle),
+        parliament,
+        spartan,
+        c10,
+        kernel,
+        contract,
+        stock,
+    ];
+    for (index, owner) in owners.iter().enumerate() {
+        if let Some(id) = owner
+            && (owners[..index].contains(owner) || selection.active.binary_search(id).is_err())
+        {
+            return None;
+        }
     }
     Some(LifecycleBindingOwners {
         lifecycle,
         parliament,
         spartan,
+        c10,
+        kernel,
+        contract,
+        stock,
     })
 }
 
 #[cfg(test)]
 mod lifecycle_owner_tests {
     use super::{
-        KAGEMUSHA_SPARTAN_WIRE_IDS, LifecycleBindingOwners, PARLIAMENT_ANONYMOUS_WIRE_IDS,
+        C10_WIRE_IDS, CONTRACT_LIFECYCLE_WIRE_IDS, KAGEMUSHA_SPARTAN_WIRE_IDS,
+        LifecycleBindingOwners, PARLIAMENT_ANONYMOUS_WIRE_IDS, RUNTIME_LIFECYCLE_WIRE_IDS,
+        STOCK_REPLAY_WIRE_IDS,
         definition::{BindingV1, DefinitionId, RootSelectionV1},
         lifecycle_binding_owners,
     };
@@ -165,7 +244,11 @@ mod lifecycle_owner_tests {
             Some(LifecycleBindingOwners {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: None,
-                spartan: None
+                spartan: None,
+                c10: None,
+                kernel: None,
+                contract: None,
+                stock: None,
             })
         );
         // The activated family: all four wires, one other owner.
@@ -180,7 +263,11 @@ mod lifecycle_owner_tests {
             Some(LifecycleBindingOwners {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: Some(DefinitionId([9; 32])),
-                spartan: None
+                spartan: None,
+                c10: None,
+                kernel: None,
+                contract: None,
+                stock: None,
             })
         );
         let mut inactive = selection(activated.clone());
@@ -237,7 +324,11 @@ mod lifecycle_owner_tests {
             Some(LifecycleBindingOwners {
                 lifecycle: DefinitionId([7; 32]),
                 parliament: Some(DefinitionId([9; 32])),
-                spartan: Some(DefinitionId([11; 32]))
+                spartan: Some(DefinitionId([11; 32])),
+                c10: None,
+                kernel: None,
+                contract: None,
+                stock: None,
             })
         );
         for wire in KAGEMUSHA_SPARTAN_WIRE_IDS.into_iter().chain([ledger]) {
@@ -257,5 +348,116 @@ mod lifecycle_owner_tests {
         let mut inactive = valid;
         inactive.active.retain(|id| *id != DefinitionId([11; 32]));
         assert_eq!(lifecycle_binding_owners(&inactive), None);
+    }
+
+    #[test]
+    fn c10_is_independent_and_the_contract_bridge_requires_the_kernel() {
+        for c10 in [false, true] {
+            for kernel in [false, true] {
+                for contract in [false, true] {
+                    let mut root = vec![binding("iroha.log", 7)];
+                    if c10 {
+                        root.extend(C10_WIRE_IDS.map(|wire| binding(wire, 12)));
+                    }
+                    if kernel {
+                        root.extend(RUNTIME_LIFECYCLE_WIRE_IDS.map(|wire| binding(wire, 13)));
+                    }
+                    if contract {
+                        root.extend(CONTRACT_LIFECYCLE_WIRE_IDS.map(|wire| binding(wire, 14)));
+                    }
+                    let expected = (!contract || kernel).then_some(LifecycleBindingOwners {
+                        lifecycle: DefinitionId([7; 32]),
+                        parliament: None,
+                        spartan: None,
+                        c10: c10.then_some(DefinitionId([12; 32])),
+                        kernel: kernel.then_some(DefinitionId([13; 32])),
+                        contract: contract.then_some(DefinitionId([14; 32])),
+                        stock: None,
+                    });
+                    assert_eq!(lifecycle_binding_owners(&selection(root)), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stock_requires_the_kernel_and_its_own_active_owner() {
+        let mut root = vec![binding(
+            "iroha.instruction.v1::game::CommitGameCheckpointV1",
+            7,
+        )];
+        root.extend(STOCK_REPLAY_WIRE_IDS.map(|wire| binding(wire, 16)));
+        assert_eq!(lifecycle_binding_owners(&selection(root.clone())), None);
+        root.extend(RUNTIME_LIFECYCLE_WIRE_IDS.map(|wire| binding(wire, 13)));
+        let owners = lifecycle_binding_owners(&selection(root.clone())).unwrap();
+        assert_eq!(owners.lifecycle, DefinitionId([7; 32]));
+        assert_eq!(owners.kernel, Some(DefinitionId([13; 32])));
+        assert_eq!(owners.stock, Some(DefinitionId([16; 32])));
+        let mut wrong_wire = root;
+        wrong_wire[1].wire_id.push_str(".unknown");
+        assert_eq!(lifecycle_binding_owners(&selection(wrong_wire)), None);
+    }
+
+    #[test]
+    fn composed_lifecycle_groups_require_exact_wires_and_distinct_active_owners() {
+        use crate::isi::kagemusha_wallet::KagemushaWalletLedgerV1;
+        let mut root = vec![
+            binding("iroha.log", 7),
+            binding(KagemushaWalletLedgerV1::WIRE_ID, 11),
+        ];
+        root.extend(PARLIAMENT_ANONYMOUS_WIRE_IDS.map(|wire| binding(wire, 9)));
+        root.extend(KAGEMUSHA_SPARTAN_WIRE_IDS.map(|wire| binding(wire, 11)));
+        let groups = [
+            (&C10_WIRE_IDS[..], 12),
+            (&RUNTIME_LIFECYCLE_WIRE_IDS[..], 13),
+            (&CONTRACT_LIFECYCLE_WIRE_IDS[..], 14),
+            (&STOCK_REPLAY_WIRE_IDS[..], 16),
+        ];
+        for (wires, owner) in groups {
+            root.extend(wires.iter().map(|wire| binding(wire, owner)));
+        }
+        assert_eq!(
+            lifecycle_binding_owners(&selection(root.clone())),
+            Some(LifecycleBindingOwners {
+                lifecycle: DefinitionId([7; 32]),
+                parliament: Some(DefinitionId([9; 32])),
+                spartan: Some(DefinitionId([11; 32])),
+                c10: Some(DefinitionId([12; 32])),
+                kernel: Some(DefinitionId([13; 32])),
+                contract: Some(DefinitionId([14; 32])),
+                stock: Some(DefinitionId([16; 32])),
+            })
+        );
+        for (wires, owner) in groups {
+            for &wire in wires {
+                let mut duplicate = root.clone();
+                duplicate.push(binding(wire, owner));
+                assert_eq!(lifecycle_binding_owners(&selection(duplicate)), None);
+                if wires.len() > 1 {
+                    let mut partial = root.clone();
+                    partial.retain(|b| b.wire_id != wire);
+                    assert_eq!(lifecycle_binding_owners(&selection(partial.clone())), None);
+                    partial.push(binding(wire, 15));
+                    assert_eq!(lifecycle_binding_owners(&selection(partial)), None);
+                }
+            }
+            let mut inactive = selection(root.clone());
+            inactive
+                .active
+                .retain(|id| *id != DefinitionId([owner; 32]));
+            assert_eq!(lifecycle_binding_owners(&inactive), None);
+            for other in [7, 9, 11, 12, 13, 14, 16] {
+                if other == owner {
+                    continue;
+                }
+                let mut shared = root.clone();
+                for binding in &mut shared {
+                    if binding.implementation == DefinitionId([owner; 32]) {
+                        binding.implementation = DefinitionId([other; 32]);
+                    }
+                }
+                assert_eq!(lifecycle_binding_owners(&selection(shared)), None);
+            }
+        }
     }
 }

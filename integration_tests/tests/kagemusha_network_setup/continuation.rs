@@ -24,6 +24,15 @@ use std::{collections::BTreeSet, io::Read as _, path::PathBuf};
 const JSON_MAX: usize = 16 << 20;
 const ORIGINAL_MAX: usize = 16 << 20;
 
+#[cfg(test)]
+fn absolute_fixture_path(path: &str) -> String {
+    std::path::absolute(path)
+        .expect("absolute fixture path")
+        .into_os_string()
+        .into_string()
+        .expect("UTF-8 fixture path")
+}
+
 fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }

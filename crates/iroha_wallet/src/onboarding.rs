@@ -16,13 +16,14 @@ use iroha::{
     config::Config,
     data_model::{
         NetworkId,
-        account::{AccountId, address::ChainDiscriminantGuard},
+        account::{AccountClass, AccountId, address::ChainDiscriminantGuard},
         alias_setup::AccountAliasName,
         asset::AssetDefinitionId,
         prelude::SignedTransaction,
         transaction::FeePaymentIntent,
     },
 };
+use iroha_crypto::PublicKey;
 use iroha_operation_journal::Journal;
 use iroha_primitives::numeric::Quantity;
 use norito::json::{self, JsonDeserialize, JsonSerialize, Value};
@@ -72,6 +73,9 @@ pub struct OnboardingRequest {
 pub struct FaucetRequest {
     /// Independently trusted faucet issuer.
     pub issuer: AccountId,
+    /// The issuer's key, from the retained faucet advertisement or the same trusted input as
+    /// `issuer`; the faucet policy binds it to `issuer` before any preparation.
+    pub issuer_public_key: PublicKey,
     /// Exact native asset definition issued by the faucet.
     pub asset_definition: AssetDefinitionId,
     /// Exact positive quantity authorized for one claim.
@@ -346,6 +350,7 @@ enum OnboardingResponseV1 {
 struct FaucetV1 {
     requested_fee: FeePaymentIntent,
     issuer: AccountId,
+    issuer_public_key: PublicKey,
     asset_definition: AssetDefinitionId,
     amount: Quantity,
     claim: AccountFaucetClaimV1,
@@ -356,6 +361,7 @@ impl FaucetV1 {
     fn policy(&self) -> Result<AccountFaucetPolicyV1> {
         AccountFaucetPolicyV1::try_new(
             self.issuer.clone(),
+            self.issuer_public_key.clone(),
             self.asset_definition.clone(),
             self.amount.clone(),
         )
@@ -450,7 +456,7 @@ fn prepare_onboarding(
 ) -> Result<OperationReport> {
     budget.ensure_active()?;
     let issuer = args.issuer.clone();
-    if issuer.try_signatory().is_none() {
+    if issuer.class() != AccountClass::SingleKey {
         eyre::bail!("onboarding issuer must be single-signatory");
     }
     let request = AccountOnboardingPlanRequestV1::try_new(
@@ -526,10 +532,15 @@ fn prepare_faucet(
 ) -> Result<OperationReport> {
     budget.ensure_active()?;
     let issuer = args.issuer.clone();
+    let issuer_public_key = args.issuer_public_key.clone();
     let asset_definition = args.asset_definition.clone();
     let amount = args.amount.clone();
-    let policy =
-        AccountFaucetPolicyV1::try_new(issuer.clone(), asset_definition.clone(), amount.clone())?;
+    let policy = AccountFaucetPolicyV1::try_new(
+        issuer.clone(),
+        issuer_public_key.clone(),
+        asset_definition.clone(),
+        amount.clone(),
+    )?;
     let requested_fee = args.fee_payment.clone();
     requested_fee.validate()?;
     let (request_id, expires_at) = options.identity(current_unix_ms()?)?;
@@ -555,6 +566,7 @@ fn prepare_faucet(
         OperationV1::Faucet(Box::new(FaucetV1 {
             requested_fee,
             issuer,
+            issuer_public_key,
             asset_definition,
             amount,
             claim,
@@ -603,6 +615,7 @@ impl OperationJournalV1 {
         };
         let matches_requested_fee = faucet.requested_fee == request.fee_payment;
         if faucet.issuer != request.issuer
+            || faucet.issuer_public_key != request.issuer_public_key
             || faucet.asset_definition != request.asset_definition
             || faucet.amount != request.amount
             || !matches_requested_fee
@@ -986,7 +999,7 @@ mod tests;
 pub fn canonical_issuer(value: &str) -> Result<AccountId> {
     let issuer =
         AccountId::parse_encoded(value).wrap_err("issuer must be a canonical account ID")?;
-    if issuer.to_string() != value || issuer.try_signatory().is_none() {
+    if issuer.to_string() != value || issuer.class() != AccountClass::SingleKey {
         eyre::bail!("issuer must be an exact canonical single-signatory account ID");
     }
     Ok(issuer)

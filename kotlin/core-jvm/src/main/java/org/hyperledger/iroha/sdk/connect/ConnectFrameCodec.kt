@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Optional
+import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
@@ -67,10 +68,6 @@ private val RAW_BYTES: TypeAdapter<ByteArray> = NoritoAdapters.rawByteVecAdapter
 private val BYTE_VECTOR: TypeAdapter<ByteArray> = NoritoAdapters.byteVecAdapter()
 private val OPTIONAL_PLACEHOLDER: TypeAdapter<Optional<ByteArray>> = NoritoAdapters.option(RAW_BYTES)
 
-private class WalletSignature(val algorithm: Int, signature: ByteArray) {
-    val signature: ByteArray = signature.copyOf()
-}
-
 private class Constraints(val networkId: NetworkId)
 
 private val DIRECTION_ADAPTER: TypeAdapter<ConnectDirection> =
@@ -83,21 +80,6 @@ private val DIRECTION_ADAPTER: TypeAdapter<ConnectDirection> =
         override fun decode(decoder: NoritoDecoder): ConnectDirection {
             val tag = UINT32.decode(decoder).toInt()
             return ConnectDirection.fromTag(tag)
-        }
-    }
-
-private val ROLE_ADAPTER: TypeAdapter<ConnectRole> =
-    object : TypeAdapter<ConnectRole> {
-        override fun encode(encoder: NoritoEncoder, value: ConnectRole) {
-            val tag = if (value == ConnectRole.WALLET) 1L else 0L
-            UINT32.encode(encoder, tag)
-        }
-
-        override fun decode(decoder: NoritoDecoder): ConnectRole {
-            val tag = UINT32.decode(decoder).toInt()
-            if (tag == 0) return ConnectRole.APP
-            if (tag == 1) return ConnectRole.WALLET
-            throw IllegalArgumentException("Unknown Connect role tag: $tag")
         }
     }
 
@@ -120,98 +102,16 @@ private val CONSTRAINTS_ADAPTER: TypeAdapter<Constraints> =
         }
     }
 
-private val WALLET_SIGNATURE_ADAPTER: TypeAdapter<WalletSignature> =
-    object : TypeAdapter<WalletSignature> {
-        override fun encode(encoder: NoritoEncoder, value: WalletSignature) {
-            val algorithmField: ByteArray
-            run {
-                val child = encoder.childEncoder()
-                UINT32.encode(child, value.algorithm.toLong())
-                algorithmField = child.toByteArray()
-            }
-            val signatureField: ByteArray
-            run {
-                val child = encoder.childEncoder()
-                BYTE_VECTOR.encode(child, value.signature)
-                signatureField = child.toByteArray()
-            }
-            val compactLen = (encoder.flags and NoritoHeader.COMPACT_LEN) != 0
-            encoder.writeLength(algorithmField.size.toLong(), compactLen)
-            encoder.writeBytes(algorithmField)
-            encoder.writeLength(signatureField.size.toLong(), compactLen)
-            encoder.writeBytes(signatureField)
-        }
-
-        override fun decode(decoder: NoritoDecoder): WalletSignature {
-            val compactLen = decoder.compactLenActive()
-
-            val algorithmLength = decoder.readLength(compactLen)
-            val algorithmBytes = decoder.readBytes(algorithmLength.toInt())
-            val algorithmDecoder = NoritoDecoder(algorithmBytes, decoder.flags)
-            val algorithm = UINT32.decode(algorithmDecoder).toInt()
-            if (algorithmDecoder.remaining() != 0) {
-                throw IllegalArgumentException(
-                    "wallet_signature.algorithm trailing bytes: ${algorithmDecoder.remaining()}",
-                )
-            }
-
-            val signatureLength = decoder.readLength(compactLen)
-            val signatureBytes = decoder.readBytes(signatureLength.toInt())
-            val signatureDecoder = NoritoDecoder(signatureBytes, decoder.flags)
-            val signature = BYTE_VECTOR.decode(signatureDecoder)
-            if (signatureDecoder.remaining() != 0) {
-                throw IllegalArgumentException(
-                    "wallet_signature.signature trailing bytes: ${signatureDecoder.remaining()}",
-                )
-            }
-            return WalletSignature(algorithm, signature)
-        }
-    }
-
 private val CIPHERTEXT_ADAPTER: TypeAdapter<ConnectCiphertext> =
     object : TypeAdapter<ConnectCiphertext> {
         override fun encode(encoder: NoritoEncoder, value: ConnectCiphertext) {
-            val directionField: ByteArray
-            run {
-                val child = encoder.childEncoder()
-                DIRECTION_ADAPTER.encode(child, value.direction)
-                directionField = child.toByteArray()
-            }
-            val aeadField: ByteArray
-            run {
-                val child = encoder.childEncoder()
-                RAW_BYTES.encode(child, value.aead())
-                aeadField = child.toByteArray()
-            }
-            val compactLen = (encoder.flags and NoritoHeader.COMPACT_LEN) != 0
-            encoder.writeLength(directionField.size.toLong(), compactLen)
-            encoder.writeBytes(directionField)
-            encoder.writeLength(aeadField.size.toLong(), compactLen)
-            encoder.writeBytes(aeadField)
+            writeField(encoder, DIRECTION_ADAPTER, value.direction)
+            writeField(encoder, RAW_BYTES, value.aead())
         }
 
         override fun decode(decoder: NoritoDecoder): ConnectCiphertext {
-            val compactLen = decoder.compactLenActive()
-
-            val directionLength = decoder.readLength(compactLen)
-            val directionBytes = decoder.readBytes(directionLength.toInt())
-            val directionDecoder = NoritoDecoder(directionBytes, decoder.flags)
-            val direction = DIRECTION_ADAPTER.decode(directionDecoder)
-            if (directionDecoder.remaining() != 0) {
-                throw IllegalArgumentException(
-                    "ciphertext.direction trailing bytes: ${directionDecoder.remaining()}",
-                )
-            }
-
-            val aeadLength = decoder.readLength(compactLen)
-            val aeadBytes = decoder.readBytes(aeadLength.toInt())
-            val aeadDecoder = NoritoDecoder(aeadBytes, decoder.flags)
-            val aead = RAW_BYTES.decode(aeadDecoder)
-            if (aeadDecoder.remaining() != 0) {
-                throw IllegalArgumentException(
-                    "ciphertext.aead trailing bytes: ${aeadDecoder.remaining()}",
-                )
-            }
+            val direction = decodeField(decoder, DIRECTION_ADAPTER, "ciphertext.direction")
+            val aead = decodeField(decoder, RAW_BYTES, "ciphertext.aead")
             return ConnectCiphertext(direction, aead)
         }
     }
@@ -227,13 +127,13 @@ object ConnectFrameCodec {
         appPublicKey: ByteArray,
         networkId: NetworkId,
     ): ByteArray {
-        ConnectCrypto.parseAppPublicKey(appPublicKey)
+        val appKey = ConnectCrypto.parseAppPublicKey(appPublicKey)
         val appMetaField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "open.app_meta")
         val constraintsField = encodeField(Constraints(networkId), CONSTRAINTS_ADAPTER, "open.constraints")
         val permissionsField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "open.permissions")
 
         val body = ByteArrayOutputStream()
-        writeLengthPrefixed(body, appPublicKey)
+        writeLengthPrefixed(body, appKey)
         writeLengthPrefixed(body, appMetaField)
         writeLengthPrefixed(body, constraintsField)
         writeLengthPrefixed(body, permissionsField)
@@ -286,6 +186,12 @@ object ConnectFrameCodec {
         }
     }
 
+    /**
+     * Encodes an `Approve` control frame. [accountPublicKey] is the approving account's key as one
+     * canonical Norito `PublicKey` frame ([ConnectCrypto.accountPublicKeyFrame]); a key that does
+     * not build [accountId] is refused before any frame is produced, and the signature carries
+     * the key's algorithm (`specs/account_id_commitment.md` section 6.4).
+     */
     @JvmStatic
     @Throws(ConnectProtocolException::class)
     fun encodeApproveFrame(
@@ -293,6 +199,7 @@ object ConnectFrameCodec {
         sequence: Long,
         walletCiphertext: ByteArray,
         accountId: String,
+        accountPublicKey: ByteArray,
         walletSignature: ByteArray,
     ): ByteArray {
         if (accountId.isBlank()) {
@@ -301,20 +208,22 @@ object ConnectFrameCodec {
         if (walletCiphertext.size != ConnectCrypto.WALLET_CT_BYTES || walletCiphertext.all { it == 0.toByte() }) {
             throw ConnectProtocolException("Invalid ML-KEM-768 wallet ciphertext")
         }
+        val approvalKey = ConnectCrypto.boundApprovalKey(accountId, accountPublicKey)
         val accountField = encodeField(accountId, STRING, "account_id")
+        val keyField = encodeField(
+            compactPublicKeyPayload(approvalKey.key.curveId, approvalKey.key.keyBytes),
+            BYTE_VECTOR,
+            "account_public_key",
+        )
         val permissionsField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "permissions")
         val proofField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "proof")
-        val controller = org.hyperledger.iroha.sdk.address.AccountAddress.fromI105(accountId, null)
-            .singleKeyPayload() ?: throw ConnectProtocolException("Approval requires a single-key account")
-        val algorithm = org.hyperledger.iroha.sdk.address.algorithmForCurveId(controller.curveId)
-        val suite = org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.entries.firstOrNull { it.wireName == algorithm }
-            ?: throw ConnectProtocolException("Unknown approval account algorithm")
-        val signature = WalletSignature(suite.bridgeCode, walletSignature)
-        val signatureField = encodeField(signature, WALLET_SIGNATURE_ADAPTER, "wallet_signature")
+        val signature = WalletSignature(approvalKey.algorithm.bridgeCode, walletSignature)
+        val signatureField = encodeField(signature, WalletSignature.Adapter, "wallet_signature")
 
         val body = ByteArrayOutputStream()
         writeLengthPrefixed(body, walletCiphertext)
         writeLengthPrefixed(body, accountField)
+        writeLengthPrefixed(body, keyField)
         writeLengthPrefixed(body, permissionsField)
         writeLengthPrefixed(body, proofField)
         writeLengthPrefixed(body, signatureField)
@@ -371,8 +280,7 @@ object ConnectFrameCodec {
         if (cursor.readU64() != ConnectCrypto.APP_KEY_BYTES.toLong()) {
             throw ConnectProtocolException("Invalid open.app_pk length")
         }
-        val appPk = cursor.readBytes(ConnectCrypto.APP_KEY_BYTES)
-        ConnectCrypto.parseAppPublicKey(appPk)
+        val appPk = ConnectCrypto.parseAppPublicKey(cursor.readBytes(ConnectCrypto.APP_KEY_BYTES))
         skipLengthPrefixedField(cursor, "open.app_meta")
         val constraints = decodeLengthPrefixedField(cursor, CONSTRAINTS_ADAPTER, "open.constraints")
         skipLengthPrefixedField(cursor, "open.permissions")

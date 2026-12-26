@@ -361,8 +361,7 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
         "--offline",
         "--jobs 1",
         '--target-dir "${PRIVATE_CARGO_TARGET_DIR}"',
-        '"${VENV_DIR}/bin/maturin" build',
-        'printf \'%s\\n\' metadata tree rustc | cmp -s - "${PRIVATE_CARGO_AUDIT_PATH}"',
+        "-I -m maturin build",
         '--out "${PRIVATE_WHEEL_DIR}"',
         '"${VENV_DIR}/bin/python" -I -B -m pip',
         "--no-compile",
@@ -373,7 +372,8 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
         "verify_privacy_python_wheel.py",
         '"${VENV_DIR}/bin/python" -I -B',
         '"${VENV_DIR}/bin/python" -I -B -m pytest -q',
-        '"${ROOT_DIR}/python/norito_py" "${ROOT_DIR}/python/iroha_torii_client"',
+        '"${ROOT_DIR}/python/norito_py/src"',
+        '"${ROOT_DIR}/python/iroha_torii_client"',
         "checkout_native_artifact_state",
         "assert_checkout_native_artifacts_unchanged",
         'native_endings = (".so", ".dylib", ".pyd")',
@@ -460,8 +460,7 @@ def test_privacy_gate_enforces_the_ci_lock_and_native_build_policy() -> None:
         '[str(otool), "-L", str(native_path)]',
     ):
         assert marker in wheel_verifier
-    assert "maturin develop" not in gate
-    assert '/bin/maturin" develop' not in gate
+    assert "-m maturin develop" not in gate
     for rejected_environment_name in (
         "CARGO_BUILD_TARGET",
         "CARGO_BUILD_RUSTC",

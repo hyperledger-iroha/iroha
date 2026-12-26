@@ -10,6 +10,7 @@ use crate::{
     q_signature::{QSignatureCircuit, SignatureSlot, SignatureWitness},
 };
 use iroha_plonk::{
+    cs::{Column, Instance},
     frontend::synthesize,
     keys::{KeygenConfigV2, keygen_pk_v2},
 };

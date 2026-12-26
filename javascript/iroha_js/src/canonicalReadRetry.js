@@ -1,6 +1,8 @@
 // Copyright 2026 Hyperledger Iroha Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+import { awaitWithSignal } from "./transportGuards.js";
+
 // These are read-only routes in iroha_torii_shared::route_catalog. Keep the
 // allowlist explicit: a POST suffix or a caller-supplied method cannot establish
 // that repeating a request is safe.
@@ -29,10 +31,7 @@ const READ_GET_PATTERNS = [
   /^\/v1\/explorer\/transactions\/[0-9a-fA-F]{64}(?:\/proof)?$/u,
 ];
 const RETRYABLE_CODES = new Set([
-  "query_validation_failed",
   "query_capacity_exceeded",
-  "capacity_limit",
-  "authority_quota_exceeded",
   "request_rate_limited",
   "preauth_rate_limited",
   "rate_limited",
@@ -133,31 +132,38 @@ export async function withCanonicalReadRetry({ method, path, signal, operation }
   const onAbort = () => controller.abort(signal.reason);
   signal?.addEventListener("abort", onAbort, { once: true });
   if (signal?.aborted) onAbort();
-  const deadline = Date.now() + CANONICAL_READ_TOTAL_TIMEOUT_MS;
-  const timer = setTimeout(() => {
+  const deadline = performance.now() + CANONICAL_READ_TOTAL_TIMEOUT_MS;
+  const expire = () => {
     controller.abort(new DOMException("The canonical read deadline expired", "AbortError"));
-  }, CANONICAL_READ_TOTAL_TIMEOUT_MS);
+  };
+  const checkDeadline = () => {
+    // Synchronous work and promise callbacks can finish before an overdue timer.
+    if (performance.now() >= deadline) expire();
+    checkAbort(controller.signal);
+  };
+  const timer = setTimeout(expire, CANONICAL_READ_TOTAL_TIMEOUT_MS);
   try {
     for (let attempt = 0; ; attempt += 1) {
-      checkAbort(controller.signal);
+      checkDeadline();
       try {
-        const result = await operation(attempt, {
+        const pending = operation(attempt, {
           signal: controller.signal,
-          timeoutMs: Math.min(CANONICAL_READ_ATTEMPT_TIMEOUT_MS, Math.max(0, deadline - Date.now())),
+          timeoutMs: CANONICAL_READ_ATTEMPT_TIMEOUT_MS,
         });
-        checkAbort(controller.signal);
+        const result = await awaitWithSignal(pending, controller.signal);
+        checkDeadline();
         return result;
       } catch (error) {
-        checkAbort(controller.signal);
+        checkDeadline();
         if (attempt >= MAX_RETRIES || error?.status !== 429 ||
             typeof error.code !== "string" || !RETRYABLE_CODES.has(error.code.toLowerCase())) {
           throw error;
         }
-        const delayMs = Math.max(INITIAL_RETRY_WAIT_MS * 2 ** attempt, retryAfterMs(error) ?? 0);
+        const delayMs = Math.max(INITIAL_RETRY_WAIT_MS * 2 ** attempt, Math.ceil(retryAfterMs(error) ?? 0));
         if (!Number.isFinite(delayMs) ||
-            delayMs + CANONICAL_READ_ATTEMPT_TIMEOUT_MS > deadline - Date.now()) throw error;
+            delayMs + CANONICAL_READ_ATTEMPT_TIMEOUT_MS > deadline - performance.now()) throw error;
         await waitForRetry(delayMs, controller.signal);
-        if (CANONICAL_READ_ATTEMPT_TIMEOUT_MS > deadline - Date.now()) throw error;
+        if (CANONICAL_READ_ATTEMPT_TIMEOUT_MS > deadline - performance.now()) throw error;
       }
     }
   } finally {

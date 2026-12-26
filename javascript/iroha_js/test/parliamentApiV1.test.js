@@ -46,8 +46,12 @@ const ROOT = Object.freeze(Array(32).fill(0x55));
 const ID = (byte) => byte.toString(16).padStart(2, "0").repeat(32);
 const CONTRACT_ADDRESS =
   "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw";
-const RUST_INVALID_ZERO_KEY_ACCOUNT =
-  ["sora", "uﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"].join("");
+// A literal of the retired controller layout (committed negative vector N7,
+// specs/account_id_commitment.md section 10): the 2.3 parser refuses its
+// normalization version.
+const RETIRED_LAYOUT_ACCOUNT = JSON.parse(readFileSync(
+  new URL("../../../fixtures/account/id_commitment_vectors.json", import.meta.url), "utf8",
+)).negative.find(({ case_id: caseId }) => caseId === "N7").input;
 const NETWORK_ID = NetworkId.fromBytes(Uint8Array.from([
   ...Array(31).fill(0),
   1,
@@ -557,16 +561,16 @@ test("attempt drafts reject malformed nested fields and open proposal shapes", (
     () => buildParliamentAttemptDraftRequestV1(wrapped, 0),
     /unsupported fields/u,
   );
-  const zeroKeyOwner = structuredClone(parliamentProposalFixtures()[6]);
-  zeroKeyOwner.payload.action.value.owner = RUST_INVALID_ZERO_KEY_ACCOUNT;
+  const retiredOwner = structuredClone(parliamentProposalFixtures()[6]);
+  retiredOwner.payload.action.value.owner = RETIRED_LAYOUT_ACCOUNT;
   assert.throws(
-    () => buildParliamentAttemptDraftRequestV1(zeroKeyOwner, 0),
+    () => buildParliamentAttemptDraftRequestV1(retiredOwner, 0),
     (error) => {
       assert.equal(error.name, "ValidationError");
       assert.equal(error.code, "ERR_INVALID_ACCOUNT_ID");
       assert.equal(error.path, "proposal.payload.action.value.owner");
       assert.ok(error.cause instanceof AccountAddressError);
-      assert.equal(error.cause.code, AccountAddressErrorCode.INVALID_PUBLIC_KEY);
+      assert.equal(error.cause.code, AccountAddressErrorCode.INVALID_NORM_VERSION);
       return true;
     },
   );

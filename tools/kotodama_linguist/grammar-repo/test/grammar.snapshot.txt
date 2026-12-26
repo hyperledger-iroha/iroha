@@ -461,7 +461,7 @@ repeats	meta.trigger.kotodama keyword.other.trigger.kotodama
 ;	meta.trigger.kotodama punctuation.terminator.statement.kotodama
 authority	meta.trigger.kotodama keyword.other.trigger.kotodama
 "	meta.trigger.kotodama string.quoted.double.kotodama punctuation.definition.string.begin.kotodama
-sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV	meta.trigger.kotodama string.quoted.double.kotodama
+soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ	meta.trigger.kotodama string.quoted.double.kotodama
 "	meta.trigger.kotodama string.quoted.double.kotodama punctuation.definition.string.end.kotodama
 ;	meta.trigger.kotodama punctuation.terminator.statement.kotodama
 metadata	meta.trigger.kotodama keyword.other.trigger.kotodama

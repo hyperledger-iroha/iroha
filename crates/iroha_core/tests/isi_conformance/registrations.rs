@@ -212,10 +212,9 @@ pub(super) fn configure_genesis(config: &mut TestChainConfig, case: &Value, appl
             vec![0xc0, u8::try_from(signer).unwrap()],
             Algorithm::Ed25519,
         );
-        assert_eq!(
-            config.genesis_key.public_key(),
-            account(signer).try_signatory().unwrap()
-        );
+        account(signer)
+            .bind_signer_key(config.genesis_key.public_key())
+            .expect("the vector's authority is the genesis key's account");
         if apply_call {
             config.genesis_instructions.push(super::instruction(call));
         }

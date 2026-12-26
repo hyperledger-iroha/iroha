@@ -69,13 +69,15 @@ pub(super) fn validate_plan_context(
 }
 
 /// Compare every signed movement and custody direction with its freshly resolved operation.
+/// Match the signed fields by reference so verification never has to duplicate
+/// an admitted exposure or the original peer key.
 pub(super) fn verify_transfer_plan(
     state_transaction: &StateTransaction<'_, '_>,
     plan: &PublicLaneMonetaryPlanV1,
     source_asset: &AssetId,
     destination_asset: &AssetId,
     amount: &Quantity,
-    precondition: &PublicLaneMonetaryPreconditionV1,
+    matches_precondition: impl FnOnce(&PublicLaneMonetaryPreconditionV1) -> bool,
 ) -> Result<(), Attempt<Error>> {
     validate_plan_context(
         state_transaction,
@@ -86,7 +88,7 @@ pub(super) fn verify_transfer_plan(
         || &plan.source_asset != source_asset
         || &plan.destination_asset != destination_asset
         || &plan.amount != amount
-        || &plan.precondition != precondition
+        || !matches_precondition(&plan.precondition)
     {
         return Err((Error::InvariantViolation(
             "staking monetary plan does not match its exact current transfer and custody state"

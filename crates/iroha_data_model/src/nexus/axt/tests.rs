@@ -18,6 +18,184 @@ fn ordered_set_entry(seed: u8) -> TransactionEntrypoint {
     TransactionEntrypoint::External(builder.try_sign(signer.private_key()).expect("sign entry"))
 }
 
+fn ordered_transfer(seed: u8, count: usize) -> TransactionEntrypoint {
+    use crate::{
+        AccountId, AssetId,
+        isi::Transfer,
+        transaction::{FeePaymentIntent, TransactionBuilder},
+    };
+
+    let signer = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+    let recipient = KeyPair::from_seed(vec![0xEF; 32], Algorithm::Ed25519);
+    let authority = AccountId::new(signer.public_key().clone());
+    let instruction = Transfer::asset_quantity(
+        AssetId::of(test_asset_definition_id(), authority.clone()),
+        7_u32,
+        AccountId::new(recipient.public_key().clone()),
+    );
+    let mut builder = TransactionBuilder::new(
+        test_network_id(b"ordered-axt-set"),
+        authority,
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions(std::iter::repeat_n(instruction, count));
+    builder.set_creation_time(std::time::Duration::from_millis(1_000));
+    TransactionEntrypoint::External(
+        builder
+            .try_sign(signer.private_key())
+            .expect("sign transfer"),
+    )
+}
+
+#[test]
+fn transfer_intent_hash_matches_independent_projection_in_every_layout() {
+    for layout in [
+        norito::core::WireLayout::Dense,
+        norito::core::WireLayout::Fixed,
+        norito::core::WireLayout::Compact,
+    ] {
+        let _layout = norito::core::WireLayoutGuard::enter(layout);
+        for count in [1, 2, 24] {
+            let TransactionEntrypoint::External(tx) = ordered_transfer(66, count) else {
+                unreachable!()
+            };
+            // Independent side uses the ordinary streaming projection under
+            // a decode scope, with a separate, still cold transaction.
+            let reference = tx.clone();
+            let expected = norito::core::with_decode_limits_scope(
+                norito::canonical_decode_limits(65536),
+                || reference.try_hash_as_entrypoint().unwrap(),
+            );
+            assert_eq!(tx.try_hash_as_entrypoint().unwrap(), expected);
+            assert_eq!(norito::core::effective_layout(), layout);
+        }
+    }
+}
+
+#[test]
+fn axt_ordered_transaction_slice_matches_each_exact_transfer_wire_and_cap() {
+    let first = ordered_transfer(68, 1);
+    let entries = [first.clone(), ordered_transfer(69, 2), first];
+    for count in 0..=entries.len() {
+        let prefix = &entries[..count];
+        let mut preimage = AXT_ORDERED_TRANSACTION_SET_DOMAIN_V1.to_vec();
+        preimage.extend_from_slice(&(count as u64).to_le_bytes());
+        let mut bytes = 0;
+        for entry in prefix {
+            let wire = entry.encode_wire_v1().unwrap();
+            bytes += wire.len() as u64;
+            preimage.extend_from_slice(&(wire.len() as u64).to_le_bytes());
+            preimage.extend_from_slice(&wire);
+        }
+        let expected = Hash::new(preimage);
+        let _alternate = norito::core::DecodeFlagsGuard::enter(
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN,
+        );
+        assert_eq!(try_axt_transfer_digest(prefix, bytes), Some(expected));
+        if bytes > 0 {
+            assert_eq!(try_axt_transfer_digest(prefix, bytes - 1), None);
+        }
+        assert_eq!(
+            axt_ordered_transaction_slice_digest_v1(prefix).unwrap(),
+            expected
+        );
+        assert_eq!(
+            axt_ordered_transaction_set_digest_v1(prefix).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn axt_ordered_transaction_slice_discards_partial_hash_on_oversize_transfer() {
+    let entries = [
+        ordered_transfer(70, 1),
+        ordered_transfer(71, 32),
+        ordered_transfer(72, 1),
+    ];
+    assert!(entries[1].encode_wire_v1().unwrap().len() > 2048);
+    assert_eq!(try_axt_transfer_digest(&entries, u64::MAX), None);
+    assert_eq!(
+        axt_ordered_transaction_slice_digest_v1(&entries).unwrap(),
+        axt_ordered_transaction_set_digest_v1(&entries).unwrap()
+    );
+}
+
+#[test]
+fn axt_ordered_transaction_slice_uses_original_passes_for_mixed_inputs() {
+    use crate::{
+        AccountId, Level,
+        prelude::Log,
+        transaction::{FeePaymentIntent, TransactionBuilder},
+    };
+
+    let signer = KeyPair::from_seed(vec![74; 32], Algorithm::Ed25519);
+    let mut builder = TransactionBuilder::new(
+        test_network_id(b"ordered-axt-set"),
+        AccountId::new(signer.public_key().clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "mixed".into())]);
+    builder.set_creation_time(std::time::Duration::from_millis(1_000));
+    let mut entries = [
+        ordered_transfer(75, 1),
+        TransactionEntrypoint::External(builder.try_sign(signer.private_key()).unwrap()),
+    ];
+    for _ in 0..2 {
+        assert_eq!(try_axt_transfer_digest(&entries, u64::MAX), None);
+        assert_eq!(
+            axt_ordered_transaction_slice_digest_v1(&entries).unwrap(),
+            axt_ordered_transaction_set_digest_v1(&entries).unwrap(),
+        );
+        entries.reverse();
+    }
+}
+
+#[test]
+fn axt_ordered_transaction_slice_preserves_metered_traversals() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+
+    let entries = [ordered_transfer(73, 1)];
+    let measure = |slice: bool| {
+        let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 128,
+        };
+        let digest = with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(limits, || {
+                assert_eq!(try_axt_transfer_digest(&entries, u64::MAX), None);
+                Ok(if slice {
+                    axt_ordered_transaction_slice_digest_v1(&entries).unwrap()
+                } else {
+                    axt_ordered_transaction_set_digest_v1(&entries).unwrap()
+                })
+            })
+        })
+        .unwrap()
+        .unwrap();
+        (
+            digest,
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    let original = measure(false);
+    assert!(original.1 < usize::MAX && original.2 < usize::MAX);
+    assert_eq!(measure(true), original);
+    norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+        assert_eq!(try_axt_transfer_digest(&entries, u64::MAX), None);
+        assert_eq!(
+            axt_ordered_transaction_slice_digest_v1(&entries).unwrap(),
+            original.0
+        );
+    });
+}
+
 #[test]
 fn axt_ordered_transaction_set_matches_exact_wires_and_order() {
     let entries = [ordered_set_entry(61), ordered_set_entry(62)];
@@ -55,8 +233,14 @@ fn axt_ordered_transaction_set_retains_authorization_proofs() {
         unreachable!()
     };
     let signer = KeyPair::from_seed(vec![64; 32], Algorithm::Ed25519);
+    let policy = crate::account::MultisigPolicy::new(
+        1,
+        vec![crate::account::MultisigMember::new(signer.public_key().clone(), 1).unwrap()],
+    )
+    .unwrap();
     let signatures = crate::transaction::signed::MultisigSignatures::from_signers(
         transaction.payload(),
+        &policy,
         [signer.private_key()],
     )
     .expect("additional authorization proof");
@@ -65,9 +249,16 @@ fn axt_ordered_transaction_set_retains_authorization_proofs() {
         original.execution_call_hash(),
         changed.execution_call_hash()
     );
-    assert_ne!(
-        axt_ordered_transaction_set_digest_v1([&original]).unwrap(),
-        axt_ordered_transaction_set_digest_v1([&changed]).unwrap(),
+    let original_digest = axt_ordered_transaction_set_digest_v1([&original]).unwrap();
+    let changed_digest = axt_ordered_transaction_set_digest_v1([&changed]).unwrap();
+    assert_ne!(original_digest, changed_digest);
+    assert_eq!(
+        axt_ordered_transaction_slice_digest_v1(&[original]).unwrap(),
+        original_digest
+    );
+    assert_eq!(
+        axt_ordered_transaction_slice_digest_v1(&[changed]).unwrap(),
+        changed_digest
     );
 }
 
@@ -203,7 +394,8 @@ fn sample_asset_handle_draft() -> AssetHandleDraft {
         asset_definition_id: test_asset_definition_id(),
         scope: vec!["transfer".into()],
         subject: HandleSubject {
-            account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
+            account: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+                .into(),
             origin_dsid: Some(DataSpaceId::new(7)),
         },
         budget: HandleBudget {
@@ -249,8 +441,8 @@ fn sample_finalized_spend_anchor(
         )),
         quorum_certificate_digest: Hash::new(b"axt-finalized-anchor-commit-qc"),
         committee_digest: Hash::new(b"axt-finalized-anchor-committee"),
-        pre_state_root: Hash::new(b"axt-finalized-anchor-pre-state"),
-        post_state_root: Hash::new(b"axt-finalized-anchor-post-state"),
+        pre_state_root: Hash::new(b"axt-finalized-anchor-pre-state").into(),
+        post_state_root: Hash::new(b"axt-finalized-anchor-post-state").into(),
         transaction_set_digest: Hash::new(b"axt-finalized-anchor-transaction-set"),
         da_manifest_digest: Hash::new(b"axt-finalized-anchor-da-manifest"),
     }
@@ -264,8 +456,9 @@ fn sample_anchored_spend_draft(
         op: SpendOp {
             asset_definition_id: handle.asset_definition_id.clone(),
             kind: "transfer".to_owned(),
-            from: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".to_owned(),
-            to: "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76".to_owned(),
+            from: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+                .to_owned(),
+            to: "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P".to_owned(),
             amount: Some(Quantity::from(5_u64)),
         },
     };
@@ -579,6 +772,45 @@ fn unsigned_draft_cannot_decode_as_admission_handle() {
     );
 }
 #[test]
+fn finalized_spend_anchor_preserves_every_certified_state_root_bit() {
+    let marked = sample_finalized_spend_anchor(
+        test_network_id(b"finalized-anchor-network"),
+        DataSpaceId::new(7),
+        LaneId::new(2),
+    );
+    let raw = AxtFinalizedSpendAnchorV1 {
+        pre_state_root: [0x10; 32].into(),
+        post_state_root: [0xfe; 32].into(),
+        ..marked
+    };
+    let mut low_bit = [0; 32];
+    low_bit[31] = 1;
+    let single_bit = AxtFinalizedSpendAnchorV1 {
+        pre_state_root: low_bit.into(),
+        post_state_root: low_bit.into(),
+        ..marked
+    };
+    for anchor in [marked, raw, single_bit] {
+        anchor.validate().expect("all three root pairs are present");
+        let wire = to_bytes(&anchor).unwrap();
+        let decoded: AxtFinalizedSpendAnchorV1 = norito::decode_canonical(&wire).unwrap();
+        assert_eq!(decoded, anchor);
+        assert_eq!(decoded.digest_v1(), anchor.digest_v1());
+        let json = norito::json::to_json(&anchor).unwrap();
+        assert_eq!(
+            norito::json::from_str::<AxtFinalizedSpendAnchorV1>(&json).unwrap(),
+            anchor
+        );
+    }
+    let mut changed = raw;
+    changed.pre_state_root.0[31] ^= 1;
+    assert_ne!(changed.digest_v1(), raw.digest_v1());
+    changed = raw;
+    changed.post_state_root.0[31] ^= 1;
+    assert_ne!(changed.digest_v1(), raw.digest_v1());
+}
+
+#[test]
 fn finalized_spend_anchor_and_nonce_reject_every_absence_sentinel() {
     let network = test_network_id(b"finalized-anchor-network");
     let anchor = sample_finalized_spend_anchor(network, DataSpaceId::new(7), LaneId::new(2));
@@ -631,12 +863,12 @@ fn finalized_spend_anchor_and_nonce_reject_every_absence_sentinel() {
         }),
         (AxtFinalizedSpendAnchorFieldV1::PreStateRoot, {
             let mut value = anchor;
-            value.pre_state_root = Hash::prehashed([0; Hash::LENGTH]);
+            value.pre_state_root = KeyedStateRoot::default();
             value
         }),
         (AxtFinalizedSpendAnchorFieldV1::PostStateRoot, {
             let mut value = anchor;
-            value.post_state_root = Hash::prehashed([0; Hash::LENGTH]);
+            value.post_state_root = KeyedStateRoot::default();
             value
         }),
         (AxtFinalizedSpendAnchorFieldV1::TransactionSet, {
@@ -1074,7 +1306,7 @@ fn anchored_spend_requires_issuer_signed_transfer_scope_and_source_subject() {
 
     let mut wrong_subject = sample_asset_handle_draft();
     wrong_subject.subject.account =
-        "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76".to_owned();
+        "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P".to_owned();
     check(wrong_subject, AxtAnchoredSpendValidationErrorV1::Subject);
 
     let mut wrong_origin = sample_asset_handle_draft();
@@ -1293,17 +1525,24 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
         DomainId::try_new("axt", "universal").expect("domain"),
         "rose".parse().expect("asset name"),
     );
+    let from = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+    let to = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P";
+    for literal in [from, to] {
+        let (network, id) = crate::account::AccountIdBytes::from_i105(literal)
+            .expect("remote-spend fixture uses a committed account ID");
+        assert_eq!(id.to_i105(network), literal);
+    }
     let expected = compute_remote_spend_intent_commitment_v1(
         replay_key,
         &asset_definition,
         "transfer",
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+        from,
+        to,
         &amount,
     );
     assert_eq!(
         hex::encode(expected),
-        "95d9bb334cb47eab805b80f1b18c94747c49b1d6bb51ec1e01c6cde688cca281",
+        "ed0363f4a1fa5c55eda20051470207419f05879c6d96b497a2940ace720a3dc1",
         "V1 remote-spend commitment wire preimage changed"
     );
     assert_eq!(
@@ -1312,8 +1551,8 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
             replay_key,
             &asset_definition,
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &amount,
         )
     );
@@ -1322,8 +1561,8 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
             AxtHandleReplayKey::from_parts(dsid, incarnation, [0xA4; 32], 11, 12, LaneId::new(3)),
             &asset_definition,
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
@@ -1337,8 +1576,8 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
             ),
             &asset_definition,
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
@@ -1352,32 +1591,32 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
             ),
             &asset_definition,
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             AxtHandleReplayKey::from_parts(dsid, incarnation, [0xA5; 32], 10, 12, LaneId::new(3)),
             &asset_definition,
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             AxtHandleReplayKey::from_parts(dsid, incarnation, [0xA5; 32], 11, 13, LaneId::new(3)),
             &asset_definition,
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             AxtHandleReplayKey::from_parts(dsid, incarnation, [0xA5; 32], 11, 12, LaneId::new(4)),
             &asset_definition,
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
@@ -1387,40 +1626,40 @@ fn remote_spend_intent_commitment_binds_every_runtime_field() {
                 "iris".parse().expect("asset name"),
             ),
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             replay_key,
             &asset_definition,
             "mint",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             replay_key,
             &asset_definition,
             "transfer",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            to,
+            to,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             replay_key,
             &asset_definition,
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            from,
+            from,
             &amount,
         ),
         compute_remote_spend_intent_commitment_v1(
             replay_key,
             &asset_definition,
             "transfer",
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-            "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+            from,
+            to,
             &Quantity::from(6_u64),
         ),
     ];
@@ -1448,8 +1687,8 @@ fn remote_spend_claim_roundtrips_and_matches_component_commitment() {
         replay_key,
         asset_definition,
         "transfer",
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-        "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
         Quantity::from(5_u64),
     );
     let encoded = to_bytes(&claim).expect("encode remote-spend claim");

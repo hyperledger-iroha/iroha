@@ -44,10 +44,38 @@ impl PendingPayloadLease {
 }
 
 impl Queue {
+    /// Nonblocking final check after asynchronous authoring. A busy writer cannot
+    /// lend custody, and equal signed bytes cannot revive a retired incarnation.
+    /// Core already binds the parent and height, so this needs no State read.
+    pub(crate) fn admits_first_proposal(&self, lease: &PendingPayloadLease) -> bool {
+        let Some(_guard) = self.push_remove_lock.try_lock() else {
+            return false;
+        };
+        lease.queue_address == std::ptr::from_ref(self).addr()
+            && !self.admission_faulted()
+            && !lease.admissions.as_slice().is_empty()
+            && lease.admissions.as_slice().iter().all(|admission| {
+                matches!(
+                    self.txs.try_get(&admission.hash),
+                    dashmap::try_result::TryResult::Present(row)
+                        if row.incarnation() == admission.incarnation
+                )
+            })
+            && self.time_source.get_unix_time() < lease.expires_at
+    }
+
     /// Probe the exact paid selected-admission row layout in native refusal controls.
     #[cfg(test)]
     pub(crate) fn pending_payload_lease_layout_for_test(count: usize) -> std::alloc::Layout {
         std::alloc::Layout::array::<PendingPayloadAdmission>(count).unwrap()
+    }
+
+    /// Exercise nonblocking proposal admission while the real mutation fence is busy.
+    #[cfg(test)]
+    pub(crate) fn hold_payload_mutation_fence_for_test(
+        &self,
+    ) -> crate::publication_lock::PublicationGuard<'_> {
+        self.push_remove_lock.lock()
     }
 
     /// Probe the actual Queue mutation fence from an original-pool test waker.
@@ -113,24 +141,20 @@ impl Queue {
     /// Capture exact rows admitted no later than the original pre-selection high-water.
     /// No queue or accepted-input graph is retained or cloned by this lease.
     ///
-    /// `selected` may hold shared queue handles or owned copies. Each row is matched to its
-    /// resident admission by canonical entrypoint bytes: copies taken from the queue share the
-    /// resident frame, so the comparison is a pointer check and never re-encodes or walks the
-    /// instruction graph under the mutation fence.
+    /// The resident shell identifies the actual admission. Readmission can reuse both
+    /// the same signed bytes and their backing allocation. Comparing the shells under
+    /// the mutation fence also rejects an old handle paired with a fresh selection.
     ///
     /// # Errors
     /// Keeps the original physical pool/allocator refusal before any payload is constructed.
-    pub(crate) fn capture_pending_payload_lease<T>(
+    pub(crate) fn capture_pending_payload_lease(
         &self,
         state: &State,
         selection: PendingPayloadSelection,
         view: &StateView<'_>,
-        selected: &[T],
+        selected: &[QueuedTransaction],
         budget: &AllocationBudget,
-    ) -> Result<Option<PendingPayloadLease>, ChargedBufferError>
-    where
-        T: std::borrow::Borrow<AcceptedTransaction<'static>>,
-    {
+    ) -> Result<Option<PendingPayloadLease>, ChargedBufferError> {
         if selected.is_empty() || selected.len() > crate::sumeragi::payload::MAX_QUEUE_SCAN.get() {
             return Ok(None);
         }
@@ -156,15 +180,16 @@ impl Queue {
             }
             let now = self.time_source.get_unix_time();
             let mut expires_at = None::<Duration>;
-            for original in selected {
-                let original: &AcceptedTransaction<'static> = std::borrow::Borrow::borrow(original);
+            for handle in selected {
+                let original = handle.as_accepted();
                 let hash = original.hash_as_entrypoint();
                 let Some(tracked) = self.txs.get(&hash) else {
                     return Ok(None);
                 };
                 if (!cfg!(all(test, sumeragi_core_mutation = "HC141"))
                     && tracked.incarnation() > selection.admission_high_water)
-                    || tracked.as_accepted().entrypoint_bytes() != original.entrypoint_bytes()
+                    || (!cfg!(all(test, sumeragi_core_mutation = "HC872"))
+                        && !QueuedTransaction::ptr_eq(tracked.value(), handle))
                     || tracked.is_in_blockchain(view)
                     || self.anonymous_ballot_decided(&hash, view)
                     || self.is_expired_at(tracked.as_accepted(), now)
@@ -334,7 +359,20 @@ mod tests {
         else {
             return Ok(None);
         };
-        queue.capture_pending_payload_lease(state, selection, view, selected, budget)
+        // These tests ask for a new selection of currently resident inputs.
+        let handles = selected
+            .iter()
+            .map(|tx| {
+                queue
+                    .txs
+                    .get(&tx.hash_as_entrypoint())
+                    .map(|row| row.value().clone())
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(handles) = handles else {
+            return Ok(None);
+        };
+        queue.capture_pending_payload_lease(state, selection, view, &handles, budget)
     }
 
     fn signed_work(
@@ -376,6 +414,12 @@ mod tests {
         };
         let original = accept(2_000);
         queue.push(original.clone(), chain.state().view()).unwrap();
+        let handle = queue
+            .txs
+            .get(&original.hash_as_entrypoint())
+            .unwrap()
+            .value()
+            .clone();
         let selection = queue
             .begin_pending_payload_selection(chain.state(), chain.state().state_view_generation())
             .unwrap();
@@ -392,7 +436,7 @@ mod tests {
                 chain.state(),
                 selection,
                 &view,
-                std::slice::from_ref(&original),
+                std::slice::from_ref(&handle),
                 &budget,
             )
             .unwrap();
@@ -441,10 +485,7 @@ mod tests {
             .unwrap()
             .expect("shared handles identify their exact resident admissions");
         assert!(queue.pending_payload_lease_is_current(chain.state(), &view, &lease));
-        let copies = handles
-            .iter()
-            .map(|tx| tx.as_accepted().clone())
-            .collect::<Vec<_>>();
+        let copies = handles.clone();
         drop(handles);
         assert!(
             Arc::ptr_eq(
@@ -455,16 +496,19 @@ mod tests {
                     .unwrap()
                     .entrypoint_bytes()
             ),
-            "copies share the resident canonical frame, so matching them is a pointer check"
+            "cloned handles share the resident canonical frame"
         );
         assert!(
-            capture_current(&queue, chain.state(), &view, &copies, &budget)
+            queue
+                .capture_pending_payload_lease(chain.state(), selection, &view, &copies, &budget)
                 .unwrap()
                 .is_some()
         );
     }
     #[test]
     fn pending_payload_lease_keeps_exact_original_custody_across_unrelated_admissions() {
+        // Pin the epoch so deferred State setup refunds cannot change the measured queue balance.
+        let _fixture_retirement = crossbeam_epoch::pin();
         let config = TestChainConfig::new(World::new(), 1_000);
         let key = config.genesis_key.clone();
         let chain = CertifiedTestChain::start(config).unwrap();
@@ -501,6 +545,7 @@ mod tests {
         .unwrap();
         let backing = retained.admissions.as_slice().as_ptr();
         let funded = budget.reserved_bytes();
+        crate::unit_test_support::exercise_fixture_reclamation();
         let original_wait = queue.pending_payload_lease_expiry_wait(chain.state(), &retained);
         for created in 2_001..=2_016 {
             let unrelated = accept(created);
@@ -535,6 +580,7 @@ mod tests {
 
     #[test]
     fn pending_payload_lease_prefix_keeps_original_backing_and_conservative_expiry() {
+        let _fixture_retirement = crossbeam_epoch::pin();
         let config = TestChainConfig::new(World::new(), 1_000);
         let key = config.genesis_key.clone();
         let chain = CertifiedTestChain::start(config).unwrap();
@@ -586,11 +632,13 @@ mod tests {
         assert!(!queue.is_expired_at(&selected[0], time.now()));
         assert!(!queue.pending_payload_lease_is_current(chain.state(), &view, &lease));
         drop(lease);
+        crate::unit_test_support::exercise_fixture_reclamation();
         assert_eq!(budget.reserved_bytes(), before);
     }
 
     #[test]
     fn pending_payload_admission_exhaustion_refuses_before_input_publication() {
+        let _fixture_retirement = crossbeam_epoch::pin();
         let config = TestChainConfig::new(World::new(), 1_000);
         let key = config.genesis_key.clone();
         let chain = CertifiedTestChain::start(config).unwrap();
@@ -634,6 +682,7 @@ mod tests {
     #[test]
     fn pending_payload_lease_uses_original_backing_and_retires_on_expiry_withdrawal_or_foreign_queue()
      {
+        let _fixture_retirement = crossbeam_epoch::pin();
         let configuration = TestChainConfig::new(World::new(), 1_000);
         let key = configuration.genesis_key.clone();
         let chain = CertifiedTestChain::start(configuration).unwrap();
@@ -689,7 +738,15 @@ mod tests {
         );
         assert!(queue.pending_payload_lease_is_current(chain.state(), &view, &original));
         assert!(!foreign.pending_payload_lease_is_current(chain.state(), &view, &original));
+        assert!(queue.admits_first_proposal(&original));
+        assert!(!foreign.admits_first_proposal(&original));
+        {
+            let _busy = queue.push_remove_lock.lock();
+            assert!(!queue.admits_first_proposal(&original));
+        }
+        assert!(queue.admits_first_proposal(&original));
         clock.advance(queue.tx_time_to_live + Duration::from_secs(1));
+        assert!(!queue.admits_first_proposal(&original));
         assert!(!queue.pending_payload_lease_is_current(chain.state(), &view, &original));
         queue.cull_expired_entries_if_due();
         assert!(
@@ -698,6 +755,7 @@ mod tests {
         );
         clock.set(Duration::from_millis(2_001));
         queue.push(accepted.clone(), chain.state().view()).unwrap();
+        assert!(!queue.admits_first_proposal(&original));
         assert!(
             !queue.pending_payload_lease_is_current(chain.state(), &view, &original),
             "same hash cannot revive withdrawn original custody"
@@ -729,6 +787,7 @@ mod tests {
         assert!(queue.pending_payload_lease_is_current(chain.state(), &view, &replacement));
         drop(replacement);
         drop(original);
+        crate::unit_test_support::exercise_fixture_reclamation();
         assert_eq!(
             budget.reserved_bytes(),
             baseline + shell_bytes,
@@ -752,6 +811,7 @@ mod tests {
 
     #[test]
     fn pending_payload_selection_cannot_adopt_clear_and_readmission_during_selection() {
+        let _fixture_retirement = crossbeam_epoch::pin();
         let configuration = TestChainConfig::new(World::new(), 1_000);
         let key = configuration.genesis_key.clone();
         let chain = CertifiedTestChain::start(configuration).unwrap();
@@ -771,6 +831,7 @@ mod tests {
         )
         .unwrap();
         let hash = accepted.hash_as_entrypoint();
+        let canonical = accepted.entrypoint_bytes();
         queue.push(accepted.clone(), chain.state().view()).unwrap();
         let timestamp = *queue.tx_enqueued_at_ms.get(&hash).unwrap();
         let view = chain.state().view();
@@ -778,7 +839,7 @@ mod tests {
             .begin_pending_payload_selection(chain.state(), chain.state().state_view_generation())
             .unwrap();
         let selected = queue
-            .bounded_pending_snapshot(&view, crate::sumeragi::payload::MAX_QUEUE_SCAN)
+            .bounded_pending_inputs(&view, crate::sumeragi::payload::MAX_QUEUE_SCAN)
             .unwrap();
         assert_eq!(selected.len(), 1);
         queue.clear_all();
@@ -802,15 +863,35 @@ mod tests {
         );
         let budget = chain.state().ivm_execution_budget();
         let before = budget.reserved_bytes();
+        let replacement = queue
+            .bounded_pending_inputs(&view, crate::sumeragi::payload::MAX_QUEUE_SCAN)
+            .unwrap();
+        assert_eq!(replacement.len(), 1);
+        assert!(!QueuedTransaction::ptr_eq(&selected[0], &replacement[0]));
+        assert!(Arc::ptr_eq(&canonical, &selected[0].entrypoint_bytes()));
+        assert!(Arc::ptr_eq(
+            &selected[0].entrypoint_bytes(),
+            &replacement[0].entrypoint_bytes()
+        ));
+        let fresh = queue
+            .begin_pending_payload_selection(chain.state(), chain.state().state_view_generation())
+            .unwrap();
+        for (cut, handles) in [
+            (selection, &selected),
+            (selection, &replacement),
+            (fresh, &selected),
+        ] {
+            assert!(
+                queue
+                    .capture_pending_payload_lease(chain.state(), cut, &view, handles, &budget)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(budget.reserved_bytes(), before);
+        }
         assert!(
             queue
-                .capture_pending_payload_lease(chain.state(), selection, &view, &selected, &budget)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(budget.reserved_bytes(), before);
-        assert!(
-            capture_current(&queue, chain.state(), &view, &selected, &budget)
+                .capture_pending_payload_lease(chain.state(), fresh, &view, &replacement, &budget)
                 .unwrap()
                 .is_some()
         );

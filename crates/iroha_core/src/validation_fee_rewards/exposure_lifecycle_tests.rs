@@ -4,19 +4,21 @@ use super::*;
 use crate::{
     smartcontracts::isi::staking::tests::{
         fixture_bond_plan, fixture_registration_plan, fixture_slash_plan, fixture_unbond_plan,
-        rebind_for_test, register_peer_for_account, staking_test_lane_catalog,
+        rebind_for_test, register_participant_peer_for_key, staking_test_lane_catalog,
     },
     state::State,
     validation_fee_rewards::tests::{account, fund_test_conversion, signed_claim_all},
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
+    account::{Account, AccountController},
     block::{
         BlockHeader,
         consensus::{PublicLaneStakingPolicy, RootFeePolicy},
     },
     isi::{
-        Log, Mint,
+        Log, Mint, Register,
+        account_recovery::ReplaceAccountController,
         staking::{
             ActivatePublicLaneValidator, BondPublicLaneStake, ExitPublicLaneValidator,
             FinalizePublicLaneUnbond, RegisterPublicLaneValidator, SchedulePublicLaneUnbond,
@@ -62,16 +64,27 @@ fn run_historical_reward_lifecycle() {
     const NOW: u64 = 1_735_650_000_000;
     const XOR: u128 = 1_000_000_000;
     let lane = LaneId::new(13);
-    let validator = account(2);
+    // Keep the same genesis identities and retain the public keys needed by
+    // the staking fixture to register both peers and check replacement consent.
+    let validator_key = KeyPair::try_from_seed(vec![2; 32], Algorithm::Ed25519).unwrap();
+    let replacement_key = KeyPair::try_from_seed(vec![5; 32], Algorithm::Ed25519).unwrap();
+    let validator = iroha_test_samples::sample_account_of(validator_key.public_key());
     let nominator = account(3);
     let late_nominator = account(4);
-    let replacement = account(5);
+    let replacement = iroha_test_samples::sample_account_of(replacement_key.public_key());
     let escrow = account(7);
-    let slash_sink = account(8);
+    // Account 8 is the funded reward pool in the signed payout fixture.
+    let slash_sink = account(9);
     let fee_sink = account(6);
     let deployer = account(55);
     let genesis_policy = SumeragiNposParameters::default();
     let mut nexus = iroha_config::parameters::actual::Nexus::default();
+    // Deliberately disagree with the paid H1 below. Neither preparing the two
+    // deployments nor charging the prefix may infer exemption from local rates.
+    nexus.fees.base_fee = Quantity::zero();
+    nexus.fees.per_byte_fee = Quantity::zero();
+    nexus.fees.per_instruction_fee = Quantity::zero();
+    nexus.fees.per_gas_unit_fee = Quantity::zero();
     nexus.lane_catalog = staking_test_lane_catalog();
     nexus.lane_config =
         iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
@@ -294,8 +307,11 @@ fn run_historical_reward_lifecycle() {
         },
     };
     crate::validation_fee::tests::install_policy_registry_fixture(&registry, &mut stx);
-    let peer = register_peer_for_account(&mut stx, &validator);
-    let replacement_peer = register_peer_for_account(&mut stx, &replacement);
+    let validator_key = KeyPair::try_from_seed(vec![2; 32], Algorithm::Ed25519).unwrap();
+    let replacement_key = KeyPair::try_from_seed(vec![5; 32], Algorithm::Ed25519).unwrap();
+    let peer = register_participant_peer_for_key(&mut stx, &validator, &validator_key);
+    let replacement_peer =
+        register_participant_peer_for_key(&mut stx, &replacement, &replacement_key);
     for staker in [&validator, &nominator, &late_nominator] {
         Mint::asset_quantity(
             Quantity::from(10_000_u32),
@@ -311,7 +327,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         stake_account: validator.clone(),
         initial_stake: Quantity::from(1_000_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&validator, &mut stx)
     .unwrap();
@@ -327,7 +343,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         staker: nominator.clone(),
         amount: Quantity::from(500_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&nominator, &mut stx)
     .unwrap();
@@ -556,7 +572,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         stake_account: validator.clone(),
         initial_stake: Quantity::from(1_000_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&validator, &mut stx)
     .unwrap();
@@ -566,17 +582,31 @@ fn run_historical_reward_lifecycle() {
             lane,
             &validator,
             &late_nominator,
-            Quantity::from(1_000_u32),
+            Quantity::from(900_u32),
         ),
         lane_id: lane,
         validator: validator.clone(),
         staker: late_nominator.clone(),
-        amount: Quantity::from(1_000_u32),
-        metadata: Metadata::default(),
+        amount: Quantity::from(900_u32),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&late_nominator, &mut stx)
     .unwrap();
-    let replacement_key = KeyPair::try_from_seed(vec![5; 32], Algorithm::Ed25519).unwrap();
+    let rejected = rebind_for_test(&stx, lane, &validator, &replacement_peer, &validator_key)
+        .execute(&validator, &mut stx)
+        .expect_err("the operator cannot consent on behalf of the replacement peer");
+    assert!(
+        rejected.to_string().contains("replacement peer signature"),
+        "unexpected refusal: {rejected}"
+    );
+    assert_eq!(
+        stx.world
+            .public_lane_validators
+            .get(&identity)
+            .unwrap()
+            .peer_id,
+        peer
+    );
     rebind_for_test(&stx, lane, &validator, &replacement_peer, &replacement_key)
         .execute(&validator, &mut stx)
         .unwrap();
@@ -607,6 +637,13 @@ fn run_historical_reward_lifecycle() {
     let mut stx = funding.transaction_for_callback_testing();
     let custody_asset = AssetId::new(binding.xor_asset_id.clone(), escrow);
     let sink_asset = AssetId::new(binding.xor_asset_id.clone(), slash_sink);
+    let pool_asset = AssetId::new(
+        binding.xor_asset_id.clone(),
+        binding.reward_pool_account_id.clone(),
+    );
+    assert_ne!(pool_asset, custody_asset);
+    assert_ne!(pool_asset, sink_asset);
+    assert!(stx.world.assets.get(&pool_asset).is_none());
     let custody_before = stx
         .world
         .assets
@@ -615,11 +652,15 @@ fn run_historical_reward_lifecycle() {
         .as_ref()
         .clone();
     let sink_before = stx.world.assets.get(&sink_asset).unwrap().as_ref().clone();
-    assert_eq!(custody_before, Quantity::from(2_000_u32));
+    assert_eq!(custody_before, Quantity::from(1_900_u32));
     assert_eq!(sink_before, Quantity::from(400_u32));
     // This component supplies exactly the XOR receipt of the independently
     // authenticated conversion suite; reserve/accrual/claims all run unchanged.
     let offer = fund_test_conversion(&mut stx, &binding, period, 150 * XOR);
+    assert_eq!(
+        stx.world.assets.get(&pool_asset).unwrap().as_ref(),
+        &Quantity::from(150_u32)
+    );
     assert!(reserve_conversion(&mut stx, &binding, &offer, 150 * XOR).is_err());
     assert!(settlement::accrue_next_page(&mut stx, &binding).unwrap());
     assert!(!settlement::accrue_next_page(&mut stx, &binding).unwrap());
@@ -655,6 +696,13 @@ fn run_historical_reward_lifecycle() {
         stx.world.assets.get(&sink_asset).unwrap().as_ref(),
         &sink_before
     );
+    assert!(
+        stx.world
+            .assets
+            .get(&pool_asset)
+            .is_none_or(|value| value.as_ref().is_zero()),
+        "the two historical claims spend only the funded conversion"
+    );
     let rewards = read_state(&stx, &binding).unwrap();
     assert_eq!(
         (
@@ -664,6 +712,52 @@ fn run_historical_reward_lifecycle() {
         ),
         (0, 1, 2)
     );
+    reconciliation::validate(&stx.world, &binding).unwrap();
+
+    // A recovered identity can be registered again, but its new stake would earn
+    // for the successor. Only the successor may bond.
+    let successor_key = KeyPair::try_from_seed(vec![60; 32], Algorithm::Ed25519).unwrap();
+    let successor = iroha_test_samples::sample_account_of(successor_key.public_key());
+    let bond = |stx: &StateTransaction<'_, '_>, staker: &AccountId| BondPublicLaneStake {
+        monetary_plan: fixture_bond_plan(stx, lane, &validator, staker, Quantity::from(100_u32)),
+        lane_id: lane,
+        validator: validator.clone(),
+        staker: staker.clone(),
+        amount: Quantity::from(100_u32),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
+    };
+    let retired_bond = bond(&stx, &nominator);
+    ReplaceAccountController {
+        account: nominator.clone(),
+        new_controller: AccountController::single(successor_key.public_key().clone()),
+    }
+    .execute(&nominator, &mut stx)
+    .unwrap();
+    Register::account(Account::new(nominator.clone()))
+        .execute(&deployer, &mut stx)
+        .expect("the retired identity may open an unrelated account lifecycle");
+    Mint::asset_quantity(
+        Quantity::from(100_u32),
+        AssetId::new(binding.xor_asset_id.clone(), nominator.clone()),
+    )
+    .execute(&deployer, &mut stx)
+    .unwrap();
+    let refused = retired_bond
+        .execute(&nominator, &mut stx)
+        .expect_err("a recovered reward identity cannot accept new stake");
+    assert!(
+        refused.to_string().contains("was recovered by"),
+        "unexpected refusal: {refused}"
+    );
+    assert!(
+        stx.world
+            .public_lane_stake_shares
+            .get(&(lane, validator.clone(), nominator.clone()))
+            .is_none()
+    );
+    bond(&stx, &successor)
+        .execute(&successor, &mut stx)
+        .expect("the current reward owner keeps its ordinary staking rights");
     reconciliation::validate(&stx.world, &binding).unwrap();
     stx.apply();
     funding.commit_world_overlay_for_testing().unwrap();

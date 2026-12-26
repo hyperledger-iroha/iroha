@@ -7,7 +7,7 @@ mod archive_tests;
 #[path = "exposure_budget_tests.rs"]
 mod budget_tests;
 #[path = "exposure_ranges.rs"]
-mod ranges;
+pub(super) mod ranges;
 #[cfg(test)]
 #[path = "exposure_restart_tests.rs"]
 mod restart_tests;
@@ -23,28 +23,8 @@ use iroha_data_model::validation_fee_rewards::{
     MAX_REWARD_EXPOSURE_BYTES, MAX_REWARD_EXPOSURE_COHORTS, MAX_REWARD_EXPOSURE_ENTRIES,
     MAX_REWARD_RECIPIENTS, MAX_REWARD_VALIDATORS, ValidationFeeExposureArchive,
     ValidationFeeExposureArchiveRef, ValidationFeeExposureHead, ValidationFeeExposurePage,
-    ValidationFeeRewardExposure, validate_reward_identity,
+    ValidationFeeRewardExposure,
 };
-
-/// Validate optional staking and reward recovery before creating historical obligations.
-pub fn ensure_reward_identity(account: &AccountId) -> Result<(), Error> {
-    validate_reward_identity(account).map_err(fail)
-}
-
-/// Admission audit before enabling funded reward service on existing stake.
-pub fn ensure_existing_reward_identities(world: &impl WorldReadOnly) -> Result<(), Error> {
-    for ((_, validator), row) in world.public_lane_validators().iter() {
-        ensure_reward_identity(validator)?;
-        ensure_reward_identity(&row.validator)?;
-    }
-    for ((_, validator, staker), row) in world.public_lane_stake_shares().iter() {
-        ensure_reward_identity(validator)?;
-        ensure_reward_identity(staker)?;
-        ensure_reward_identity(&row.validator)?;
-        ensure_reward_identity(&row.staker)?;
-    }
-    Ok(())
-}
 
 /// Parent-block bonded stake keyed by its canonical staking owner and validator.
 pub type HistoricalStake = BTreeMap<(LaneId, AccountId), BTreeMap<AccountId, Quantity>>;
@@ -455,10 +435,22 @@ fn ensure_roster_bound(roster: &BTreeSet<AccountId>) -> Result<(), Error> {
 
 /// Append in chronological order; only adjacent identical snapshots coalesce.
 /// Returning false requests a fresh page and leaves the previous page untouched.
+#[cfg(test)]
 fn append(
     page: &mut ValidationFeeExposurePage,
     stakes: &BTreeMap<AccountId, Quantity>,
 ) -> Result<bool, Error> {
+    append_service(page, stakes, 0)
+}
+
+fn append_service(
+    page: &mut ValidationFeeExposurePage,
+    stakes: &BTreeMap<AccountId, Quantity>,
+    commission_bps: u16,
+) -> Result<bool, Error> {
+    if commission_bps > 10_000 {
+        return Err(fail("invalid operator commission"));
+    }
     if stakes.is_empty()
         || stakes.values().any(Quantity::is_zero)
         || stakes.len() > MAX_REWARD_RECIPIENTS
@@ -467,11 +459,9 @@ fn append(
             "reward exposure requires bounded positive eligible stakes",
         ));
     }
-    for account in stakes.keys() {
-        ensure_reward_identity(account)?;
-    }
     if let Some(last) = page.exposure.last_mut()
         && last.stakes == *stakes
+        && last.commission_bps == commission_bps
     {
         last.service_blocks = last
             .service_blocks
@@ -486,12 +476,15 @@ fn append(
             count.checked_add(cohort.stakes.len())
         })
         .ok_or_else(|| fail("reward exposure entry count overflow"))?;
-    let recipients: BTreeSet<_> = page
+    let mut recipients: BTreeSet<_> = page
         .exposure
         .iter()
         .flat_map(|cohort| cohort.stakes.keys())
         .chain(stakes.keys())
         .collect();
+    if commission_bps > 0 || page.exposure.iter().any(|c| c.commission_bps > 0) {
+        recipients.insert(&page.validator);
+    }
     if page.exposure.len() >= MAX_REWARD_EXPOSURE_COHORTS
         || entries > MAX_REWARD_EXPOSURE_ENTRIES
         || recipients.len() > MAX_REWARD_RECIPIENTS
@@ -499,6 +492,7 @@ fn append(
         return Ok(false);
     }
     page.exposure.push(ValidationFeeRewardExposure {
+        commission_bps,
         service_blocks: 1,
         stakes: stakes.clone(),
     });
@@ -514,14 +508,52 @@ fn append(
 
 /// Persist one service's exact distribution. Full pages roll over so mandatory
 /// penalties and committee retention never depend on an optional mutation budget.
+#[cfg(test)]
 pub(super) fn record_service(
     stx: &mut StateTransaction<'_, '_>,
     binding: &ValidationFeeTreasuryPayoutBindingV1,
     period: u64,
     validator: &AccountId,
-    mut stakes: BTreeMap<AccountId, Quantity>,
+    stakes: BTreeMap<AccountId, Quantity>,
 ) -> Result<(), Error> {
-    ensure_reward_identity(validator)?;
+    record_priced_service(stx, binding, period, validator, stakes, 0)
+}
+
+/// Recovery moves the live self position, while the archive and operator
+/// commission use the original beneficiary. Count that beneficiary only once.
+/// Deposits refuse a recovered identity, but mandatory service must still account
+/// for both positions if one exists: they belong to the same beneficiary.
+pub(super) fn operator_stake_identity(
+    stakes: &mut BTreeMap<AccountId, Quantity>,
+    current: &AccountId,
+    original: &AccountId,
+) -> Result<(), Error> {
+    if current == original {
+        return Ok(());
+    }
+    let Some(live) = stakes.get(current) else {
+        return Ok(());
+    };
+    let combined = match stakes.get(original) {
+        Some(earlier) => earlier
+            .checked_add(live)
+            .map_err(|error| fail(format!("operator stake exposure overflow: {error}")))?,
+        None => live.clone(),
+    };
+    stakes.remove(current);
+    stakes.insert(original.clone(), combined);
+    Ok(())
+}
+
+/// Retain the exact signed operator rate alongside each historical cohort.
+pub(super) fn record_priced_service(
+    stx: &mut StateTransaction<'_, '_>,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    period: u64,
+    validator: &AccountId,
+    mut stakes: BTreeMap<AccountId, Quantity>,
+    commission_bps: u16,
+) -> Result<(), Error> {
     // A retained committee member can still supply service after every bonded
     // unit was unbonded or slashed. Its zero-stake gross remains its own reward.
     if stakes.is_empty() {
@@ -538,7 +570,7 @@ pub(super) fn record_service(
         {
             return Err(fail("reward exposure head differs from its current tail"));
         }
-        if append(&mut archive.page, &stakes)? {
+        if append_service(&mut archive.page, &stakes, commission_bps)? {
             return persist_tail(stx, binding, &(archive), head.latest.service_start);
         }
         // The previous block already archived the exact sealed predecessor. There
@@ -554,7 +586,7 @@ pub(super) fn record_service(
             page_index: head.page_count,
             exposure: Vec::new(),
         };
-        if !append(&mut page, &stakes)? {
+        if !append_service(&mut page, &stakes, commission_bps)? {
             return Err(fail("single reward exposure exceeds page capacity"));
         }
         let old_page = page_key(binding, period, validator, head.latest.page_index)?;
@@ -578,7 +610,7 @@ pub(super) fn record_service(
         page_index: 0,
         exposure: Vec::new(),
     };
-    if !append(&mut page, &stakes)? {
+    if !append_service(&mut page, &stakes, commission_bps)? {
         return Err(fail("single reward exposure exceeds page capacity"));
     }
     persist_tail(
@@ -607,6 +639,7 @@ pub(super) fn seed_page_for_testing(
         validator: validator.clone(),
         page_index: 0,
         exposure: vec![ValidationFeeRewardExposure {
+            commission_bps: 0,
             service_blocks,
             stakes,
         }],
@@ -662,9 +695,7 @@ mod tests {
 
     #[test]
     fn encoded_byte_capacity_rolls_over_before_entry_capacity() {
-        let member_count = (1..16)
-            .rfind(|count| ensure_reward_identity(&multisig(0, *count)).is_ok())
-            .unwrap();
+        let member_count = 16;
         let mut stakes = (0..MAX_REWARD_RECIPIENTS)
             .map(|index| {
                 (
@@ -742,6 +773,7 @@ mod tests {
                     validator: ALICE_ID.clone(),
                     page_index: 1,
                     exposure: vec![ValidationFeeRewardExposure {
+                        commission_bps: 0,
                         service_blocks: 1,
                         stakes: BTreeMap::from([(ALICE_ID.clone(), Quantity::one())]),
                     }],
@@ -763,31 +795,62 @@ mod tests {
     }
 
     #[test]
-    fn oversized_reward_identities_are_refused_before_activation_or_recovery() {
-        let oversized = multisig(99, 16);
-        assert!(ensure_reward_identity(&oversized).is_err());
+    fn multisig_beneficiary_recovery_preserves_lineage_and_refuses_reuse() {
+        let multisig = multisig(99, 16);
         crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, _| {
-            ensure_existing_reward_identities(&stx.world).unwrap();
-            assert!(beneficiary::rekey_beneficiary(stx, &ALICE_ID, &oversized).is_err());
-            assert!(beneficiary::rekey_beneficiary(stx, &oversized, &ALICE_ID).is_err());
             let binding = active_bindings(stx).unwrap().remove(0);
-            assert_eq!(binding.invariant_error(), None);
-            let mut oversized_binding = binding.clone();
-            oversized_binding.reward_pool_account_id = oversized.clone();
-            assert!(oversized_binding.invariant_error().is_some());
-            let lane = binding.validator_lane_id;
-            stx.world.public_lane_stake_shares.insert(
-                (lane, ALICE_ID.clone(), oversized.clone()),
-                PublicLaneStakeShare {
-                    lane_id: lane,
-                    validator: ALICE_ID.clone(),
-                    staker: oversized,
-                    bonded: Quantity::one(),
-                    pending_unbonds: BTreeMap::new(),
-                    metadata: iroha_model_base::metadata::Metadata::default(),
-                },
+            beneficiary::rekey_beneficiary(stx, &ALICE_ID, &multisig).unwrap();
+            assert_eq!(
+                beneficiary::root(stx, &binding, &multisig).unwrap(),
+                *ALICE_ID
             );
-            assert!(ensure_existing_reward_identities(&stx.world).is_err());
+            let owner = beneficiary::owner(stx, &binding, &ALICE_ID)
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner.account_id, multisig);
+            assert_eq!(owner.previous_account_id.as_ref(), Some(&*ALICE_ID));
+            assert!(beneficiary::rekey_beneficiary(stx, &multisig, &ALICE_ID).is_err());
+        });
+    }
+
+    #[test]
+    fn restart_rejects_orphan_aliases_and_inconsistent_beneficiary_predecessors() {
+        use iroha_data_model::validation_fee_rewards::{
+            ValidationFeeRewardBeneficiaryAlias, ValidationFeeRewardBeneficiaryRevision,
+            validation_fee_beneficiary_alias_key, validation_fee_beneficiary_revision_key,
+        };
+        crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, _| {
+            let binding = active_bindings(stx).unwrap().remove(0);
+            let unrelated = multisig(99, 16);
+            let alias_key = validation_fee_beneficiary_alias_key(&binding, &ALICE_ID).unwrap();
+            write(
+                stx,
+                alias_key.clone(),
+                &ValidationFeeRewardBeneficiaryAlias {
+                    account_id: ALICE_ID.clone(),
+                    beneficiary_id: unrelated.clone(),
+                },
+            )
+            .unwrap();
+            assert!(reconciliation::validate(&stx.world, &binding).is_err());
+            assert!(beneficiary::ensure(stx, &binding, &ALICE_ID).is_err());
+            stx.world.smart_contract_state.remove(alias_key);
+            beneficiary::rekey_beneficiary(stx, &ALICE_ID, &BOB_ID).unwrap();
+            reconciliation::validate(&stx.world, &binding).unwrap();
+            let revision = ValidationFeeRewardBeneficiaryRevision {
+                beneficiary_id: ALICE_ID.clone(),
+                revision: 1,
+                account_id: BOB_ID.clone(),
+                previous_account_id: Some(unrelated),
+                authorized_at_height: stx.block_height(),
+            };
+            write(
+                stx,
+                validation_fee_beneficiary_revision_key(&binding, &ALICE_ID, 1).unwrap(),
+                &revision,
+            )
+            .unwrap();
+            assert!(reconciliation::validate(&stx.world, &binding).is_err());
         });
     }
 
@@ -797,35 +860,84 @@ mod tests {
             ValidationFeeRewardBeneficiaryAlias, ValidationFeeRewardBeneficiaryRevision,
             validation_fee_beneficiary_alias_key, validation_fee_beneficiary_revision_key,
         };
-        crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, _| {
-            let binding = active_bindings(stx).unwrap().remove(0);
-            let oversized = multisig(99, 16);
-            let alias_key = validation_fee_beneficiary_alias_key(&binding, &ALICE_ID).unwrap();
-            write(
-                stx,
-                alias_key.clone(),
-                &ValidationFeeRewardBeneficiaryAlias {
-                    account_id: ALICE_ID.clone(),
-                    beneficiary_id: oversized.clone(),
+        // Multisig membership does not change the 50-byte ID. Model a corrupt
+        // stored record by extending just the counted identity, keeping the
+        // real schema, field order, framing, and checksum. Check both payload
+        // projections against their canonical records before changing the ID.
+        #[derive(norito::SerializePayload)]
+        struct AliasFields(AccountId, Vec<u8>);
+        #[derive(norito::SerializePayload)]
+        struct RevisionFields(AccountId, u64, AccountId, Option<Vec<u8>>, u64);
+
+        fn frame<T: norito::core::NoritoSerialize>(
+            fields: &impl norito::SerializePayload,
+        ) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            norito::core::write_canonical_payload_bounded::<T, _, _, _>(
+                fields,
+                &mut bytes,
+                norito::core::EncodeWorkLimits {
+                    max_frame_bytes: 1024,
+                    max_byte_visits: 1 << 16,
+                    max_operations: 1 << 16,
+                    max_depth: 32,
                 },
+                |_, _| Ok(()),
             )
             .unwrap();
-            assert!(reconciliation::validate(&stx.world, &binding).is_err());
-            assert!(beneficiary::ensure(stx, &binding, &ALICE_ID).is_err());
-            stx.world.smart_contract_state.remove(alias_key);
+            bytes
+        }
+
+        crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, _| {
+            let binding = active_bindings(stx).unwrap().remove(0);
+            let beneficiary = multisig(99, 16);
+            let mut bytes = beneficiary.id_bytes().as_bytes().to_vec();
+            let alias = ValidationFeeRewardBeneficiaryAlias {
+                account_id: ALICE_ID.clone(),
+                beneficiary_id: beneficiary.clone(),
+            };
             let revision = ValidationFeeRewardBeneficiaryRevision {
                 beneficiary_id: ALICE_ID.clone(),
                 revision: 1,
                 account_id: ALICE_ID.clone(),
-                previous_account_id: Some(oversized),
+                previous_account_id: Some(beneficiary),
                 authorized_at_height: stx.block_height(),
             };
-            write(
-                stx,
+            let alias_frame = |id| {
+                frame::<ValidationFeeRewardBeneficiaryAlias>(&AliasFields(
+                    alias.account_id.clone(),
+                    id,
+                ))
+            };
+            let revision_frame = |id| {
+                frame::<ValidationFeeRewardBeneficiaryRevision>(&RevisionFields(
+                    revision.beneficiary_id.clone(),
+                    revision.revision,
+                    revision.account_id.clone(),
+                    Some(id),
+                    revision.authorized_at_height,
+                ))
+            };
+            assert_eq!(
+                alias_frame(bytes.clone()),
+                norito::to_bytes(&alias).unwrap()
+            );
+            assert_eq!(
+                revision_frame(bytes.clone()),
+                norito::to_bytes(&revision).unwrap()
+            );
+            bytes.resize(257, 0);
+            let alias_key = validation_fee_beneficiary_alias_key(&binding, &ALICE_ID).unwrap();
+            stx.world
+                .smart_contract_state
+                .insert(alias_key.clone(), alias_frame(bytes.clone()));
+            assert!(reconciliation::validate(&stx.world, &binding).is_err());
+            assert!(beneficiary::ensure(stx, &binding, &ALICE_ID).is_err());
+            stx.world.smart_contract_state.remove(alias_key);
+            stx.world.smart_contract_state.insert(
                 validation_fee_beneficiary_revision_key(&binding, &ALICE_ID, 1).unwrap(),
-                &revision,
-            )
-            .unwrap();
+                revision_frame(bytes),
+            );
             assert!(reconciliation::validate(&stx.world, &binding).is_err());
         });
     }
@@ -944,24 +1056,32 @@ mod tests {
             parameter::{Parameter, system::SumeragiNposParameters},
         };
         let lane = LaneId::SINGLE;
+        let npos = SumeragiNposParameters::default();
+        let terms = crate::smartcontracts::isi::staking::tests::delegation_fixture_terms();
         let make_share = |staker: AccountId, amount| PublicLaneStakeShare {
             lane_id: lane,
             validator: ALICE_ID.clone(),
             staker,
+            lots: [(1, Quantity::from(amount))].into(),
             bonded: Quantity::from(amount),
             pending_unbonds: BTreeMap::new(),
-            metadata: iroha_model_base::metadata::Metadata::default(),
+            metadata: terms.clone(),
         };
         let mut validator = make_share(ALICE_ID.clone(), 20u32);
         let request_id = Hash::new("historical-unbond");
+        let slashable_through_height = 100_u64;
         validator.pending_unbonds.insert(
             request_id,
             PublicLaneUnbonding {
                 request_id,
+                lots: [(1, Quantity::from(80u32))].into(),
                 amount: Quantity::from(80u32),
                 release_at_ms: 50,
-                slashable_through_height: 100,
-                liability_release_height: 200,
+                slashable_through_height,
+                liability_release_height: slashable_through_height
+                    .checked_add(npos.evidence_horizon_blocks())
+                    .and_then(|height| height.checked_add(npos.slashing_delay_blocks()))
+                    .unwrap(),
             },
         );
         let world = crate::state::World::with(
@@ -972,7 +1092,6 @@ mod tests {
             ],
             [],
         );
-        let npos = SumeragiNposParameters::default();
         let asset = AssetId::new(npos.xor_asset_definition_id.clone(), ALICE_ID.clone());
         {
             let mut parameters = crate::state::parameter_cell_block_for_testing(&world).unwrap();
@@ -1018,12 +1137,12 @@ mod tests {
                     lane_id: lane,
                     validator: ALICE_ID.clone(),
                     peer_id: iroha_model_base::peer::PeerId::new(
-                        ALICE_ID.expect_single_signatory().clone(),
+                        iroha_test_samples::ALICE_KEYPAIR.public_key().clone(),
                     ),
                     stake_account: ALICE_ID.clone(),
                     total_stake: Quantity::from(50u32),
                     self_stake: Quantity::from(20u32),
-                    metadata: iroha_model_base::metadata::Metadata::default(),
+                    metadata: terms.clone(),
                     status: PublicLaneValidatorStatus::Active,
                     activation_height: 1,
                     election_exit_height: None,
@@ -1069,6 +1188,7 @@ mod tests {
         {
             let mut stx = block.transaction();
             validator.bonded = Quantity::from(1u32);
+            validator.lots = [(1, validator.bonded.clone())].into();
             stx.world
                 .public_lane_stake_shares
                 .insert(self_key, validator);
@@ -1082,4 +1202,73 @@ mod tests {
         }
         assert_eq!(before_block(&block, &selected).unwrap(), expected);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn historical_operator_payment_changes_start_a_new_cohort() {
+    let operator = super::tests::account(2);
+    let stakes = BTreeMap::from([(super::tests::account(3), Quantity::one())]);
+    let mut page = ValidationFeeExposurePage {
+        earning_period_start_ms: 0,
+        validator: operator.clone(),
+        page_index: 0,
+        exposure: vec![],
+    };
+    for rate in [500, 500, 1_000] {
+        assert!(append_service(&mut page, &stakes, rate).unwrap());
+    }
+    assert_eq!(page.exposure.len(), 2);
+    assert_eq!(page.exposure[0].service_blocks, 2);
+    let credits =
+        iroha_data_model::validation_fee_rewards::allocate_page(300, 3, 0, &page).unwrap();
+    assert_eq!(credits[&operator], 20);
+    assert_eq!(credits.values().sum::<u128>(), 300);
+
+    assert!(append_service(&mut page, &stakes, 10_000).unwrap());
+    assert!(append_service(&mut page, &stakes, 10_001).is_err());
+    let credits =
+        iroha_data_model::validation_fee_rewards::allocate_page(400, 4, 0, &page).unwrap();
+    assert_eq!(credits[&operator], 120);
+    assert_eq!(credits.values().sum::<u128>(), 400);
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_operator_and_commission_share_one_beneficiary() {
+    let original = iroha_test_samples::BOB_ID.clone();
+    let current = super::tests::account(1);
+    let mut stakes = (1..=u8::MAX)
+        .map(|i| (super::tests::account(i), Quantity::one()))
+        .collect::<BTreeMap<_, _>>();
+    stakes.insert(iroha_test_samples::ALICE_ID.clone(), Quantity::one());
+    assert_eq!(stakes.len(), MAX_REWARD_RECIPIENTS);
+    assert!(!stakes.contains_key(&original));
+    assert!(stakes.contains_key(&current));
+    let mut page = ValidationFeeExposurePage {
+        earning_period_start_ms: 0,
+        validator: original.clone(),
+        page_index: 0,
+        exposure: vec![],
+    };
+    // Counting the old and new operator keys separately would block service
+    // at the admissible stake limit, even though there is only one payee.
+    assert!(!append_service(&mut page, &stakes, 500).unwrap());
+    assert!(page.exposure.is_empty());
+    operator_stake_identity(&mut stakes, &current, &original).unwrap();
+    assert!(!stakes.contains_key(&current));
+    assert_eq!(stakes.get(&original), Some(&Quantity::one()));
+    assert!(append_service(&mut page, &stakes, 500).unwrap());
+    let gross = 20 * MAX_REWARD_RECIPIENTS as u128;
+    let credits =
+        iroha_data_model::validation_fee_rewards::allocate_page(gross, 1, 0, &page).unwrap();
+    assert_eq!(credits.len(), MAX_REWARD_RECIPIENTS);
+    assert_eq!(credits[&original], gross / 20 + 19);
+    assert_eq!(credits.values().sum::<u128>(), gross);
+    // Both positions belong to the one beneficiary; neither may stop service.
+    stakes.insert(current.clone(), Quantity::from(2u32));
+    operator_stake_identity(&mut stakes, &current, &original).unwrap();
+    assert!(!stakes.contains_key(&current));
+    assert_eq!(stakes.get(&original), Some(&Quantity::from(3u32)));
+    assert_eq!(stakes.len(), MAX_REWARD_RECIPIENTS);
 }

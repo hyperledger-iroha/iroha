@@ -1,5 +1,9 @@
 //! Canonical private-note witness and deterministic execution relation.
-use super::{codec::encode_private_program_v1, wallet::validate_ivm_private_encrypted_output_v1};
+use super::{
+    codec::encode_private_program_v1,
+    hybrid_wallet::validate_ivm_private_hybrid_encrypted_output_v1,
+    wallet::validate_ivm_private_encrypted_output_v1,
+};
 use iroha_data_model::privacy::{
     IrohaIvmPrivateNoteStarkStatementV1, PrivacyCommitmentV1, PrivacyNamespaceScopeV1,
     PrivacyNullifierV1, PrivacyPoolProgramNamespaceV1, PrivacyProgramIdV1, PrivacyRootV1,
@@ -24,10 +28,10 @@ pub const PRIVATE_PROGRAM_INSTRUCTION_COUNT_V1: usize = 16;
 pub const PRIVATE_PROGRAM_INSTRUCTION_BYTES_V1: usize = 8;
 /// Number of checked 128-bit VM registers.
 pub const PRIVATE_PROGRAM_REGISTER_COUNT_V1: usize = 8;
-pub(super) const HASH_FRAME_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:hash-frame:v1";
+pub(crate) const HASH_FRAME_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:hash-frame:v1";
 pub(super) const PROGRAM_ID_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:program-id:v1";
 pub(super) const NOTE_AUTHORITY_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:authority:v1";
-pub(super) const NOTE_COMMITMENT_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:commitment:v1";
+pub(crate) const NOTE_COMMITMENT_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:commitment:v1";
 pub(super) const NOTE_NULLIFIER_DOMAIN_V1: &[u8] = b"iroha:privacy:ivm-private-note:nullifier:v1";
 pub(super) const ACCUMULATOR_LEAF_DOMAIN_V1: &[u8] =
     b"iroha.privacy.proof-managed-note-tree.leaf.v1";
@@ -54,6 +58,8 @@ pub enum PrivateNoteRelationProfileV1 {
         output_memo_digests: [[u8; 32]; PRIVATE_NOTE_THREE_OUTPUT_COUNT_V1],
         /// Hiding commitment to the exact two private input openings.
         audit_input_commitment: [u8; 32],
+        /// External first input commitment and verifier-derived retired first output authority.
+        account_principal: Option<([u8; 32], [u8; 32])>,
     },
 }
 impl PrivateNoteRelationProfileV1 {
@@ -68,6 +74,37 @@ impl PrivateNoteRelationProfileV1 {
         Self::ExactThreeOutputBalanced {
             output_memo_digests,
             audit_input_commitment,
+            account_principal: None,
+        }
+    }
+
+    /// Bind an account-bridge principal: the external first input commitment and the
+    /// verifier-derived retired first output authority.
+    ///
+    /// Only the exact three-output balanced profile carries a principal. The IVM
+    /// private-note profile has none and returns `None`, so a caller cannot mistake an
+    /// unbound principal for a bound one; settlement maps that refusal to an error.
+    pub(crate) fn for_account_principal(self, input: [u8; 32], retired: [u8; 32]) -> Option<Self> {
+        match self {
+            Self::ExactThreeOutputBalanced {
+                output_memo_digests,
+                audit_input_commitment,
+                ..
+            } => Some(Self::ExactThreeOutputBalanced {
+                output_memo_digests,
+                audit_input_commitment,
+                account_principal: Some((input, retired)),
+            }),
+            Self::IvmPrivateNote => None,
+        }
+    }
+
+    pub(super) fn account_principal(&self) -> Option<([u8; 32], [u8; 32])> {
+        match self {
+            Self::ExactThreeOutputBalanced {
+                account_principal, ..
+            } => *account_principal,
+            Self::IvmPrivateNote => None,
         }
     }
 
@@ -1252,14 +1289,21 @@ pub fn validate_statement_with_profile_v1(
         .iter()
         .zip(&statement.output_commitments)
     {
-        if validate_ivm_private_encrypted_output_v1(
-            statement.pool_id,
-            statement.program_id,
-            *commitment,
-            encrypted,
-        )
-        .is_err()
-        {
+        // Settlement outputs carry the hybrid `IPH1` codec; ordinary notes keep `IPNE`.
+        let shape = match profile {
+            PrivateNoteRelationProfileV1::ExactThreeOutputBalanced { .. } => {
+                validate_ivm_private_hybrid_encrypted_output_v1(*commitment, encrypted)
+            }
+            PrivateNoteRelationProfileV1::IvmPrivateNote => {
+                validate_ivm_private_encrypted_output_v1(
+                    statement.pool_id,
+                    statement.program_id,
+                    *commitment,
+                    encrypted,
+                )
+            }
+        };
+        if shape.is_err() {
             return Err(IvmPrivateNoteRelationErrorV1::InvalidStatement);
         }
     }
@@ -1437,6 +1481,17 @@ pub(super) fn validate_private_note_relation_with_profile_v1(
             ],
         )?;
         let commitment = PrivacyCommitmentV1::new(commitment_invocation.digest);
+        if index == 0
+            && let Some((funded, retired)) = profile.account_principal()
+        {
+            if commitment.as_bytes() != &funded
+                || input.note.value == 0
+                || witness.outputs[0].note.value != input.note.value
+                || witness.outputs[0].note.spending_authority != retired
+            {
+                return Err(IvmPrivateNoteRelationErrorV1::CommitmentMismatch);
+            }
+        }
         if !seen_input_commitments.insert(commitment) || !seen_positions.insert(input.leaf_position)
         {
             return Err(IvmPrivateNoteRelationErrorV1::Duplicate);

@@ -107,10 +107,9 @@ public struct FeeChargeLimit: Codable, Sendable, Equatable {
 /// Exact immutable sponsor-program identifier.
 ///
 /// The sponsor remains in the canonical I105 form supplied by the caller,
-/// including that literal's own chain discriminant. Norito carries the
-/// domainless account controller, so the discriminant is validated at the
-/// JSON/API boundary and is not rewritten into the controller payload.
-/// Equality and hashing use that universal controller identity plus the name.
+/// including that literal's own chain discriminant. The JSON/API boundary
+/// validates the discriminant. Norito carries only the domainless account ID
+/// for the sponsor. Equality and hashing use that ID and the program name.
 public struct FeeSponsorProgramId: Codable, Sendable, Equatable, Hashable, CustomStringConvertible {
     public let sponsor: String
     public let name: String
@@ -1045,7 +1044,7 @@ private func encodeSponsor(
 private func encodeProgramId(_ value: FeeSponsorProgramId, layout: NoritoWireLayout) throws -> Data {
     let address = try canonicalFeeSponsorAddress(value.sponsor)
     var writer = NoritoLayoutWriter(layout: layout)
-    writer.writeField(try address.noritoAccountControllerPayload(layout: layout))
+    writer.writeField(AccountIdCodec.encode(address, layout: layout))
     writer.writeField(NoritoLayoutCodec.encodeString(value.name, layout: layout))
     return writer.data
 }
@@ -1060,7 +1059,7 @@ private func canonicalFeeSponsorAddress(_ value: String) throws -> AccountAddres
     }
     do {
         let prefix = try AccountAddress.inspectI105NetworkPrefix(value).chainDiscriminant
-        let address = try AccountAddress.parseCanonicalI105(value, expectedPrefix: prefix)
+        let address = try AccountAddress.fromI105(value, expectedPrefix: prefix)
         guard try address.toI105(networkPrefix: prefix) == value else {
             throw FeePaymentIntentError.invalidSponsorAccount(value)
         }

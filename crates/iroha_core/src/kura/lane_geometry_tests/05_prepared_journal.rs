@@ -359,7 +359,7 @@ fn prepared_geometry_journal_rejects_same_bytes_pending_temp_replacement() {
     let original_temp = secure_file_metadata::from_path(&temporary).unwrap();
     let displaced = temp.path().join("retained-pending-temporary");
     fs::rename(&temporary, &displaced).unwrap();
-    fs::write(&temporary, &intended).unwrap();
+    seed_geometry_file(&temporary, &intended);
     let occupant = secure_file_metadata::from_path(&temporary).unwrap();
     assert!(!Kura::sidecar_metadata_same_object(
         &original_temp,
@@ -398,7 +398,7 @@ fn prepared_geometry_journal_rejects_same_bytes_predecessor_replacement() {
 
     let displaced = temp.path().join("original-journal");
     fs::rename(&path, &displaced).unwrap();
-    fs::write(&path, &prior).unwrap();
+    seed_geometry_file(&path, &prior);
     let replacement_metadata = secure_file_metadata::from_path(&path).unwrap();
     assert!(!Kura::sidecar_metadata_same_object(
         &original_metadata,
@@ -489,7 +489,7 @@ fn prepared_geometry_journal_rejects_occupied_captured_absence() {
     let mut writer =
         super::retained_journal::RetainedGeometryJournal::capture(&kura, intended.len()).unwrap();
 
-    fs::write(&path, &intended).unwrap();
+    seed_geometry_file(&path, &intended);
     let occupant_metadata = secure_file_metadata::from_path(&path).unwrap();
     let before = native_observation_tree(&root);
     writer

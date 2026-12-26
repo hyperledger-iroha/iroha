@@ -21,12 +21,12 @@ use super::{
 };
 use crate::state::{State, StateBlock};
 
-/// Mandatory policies and optional child foundation from one authenticated signed source.
+/// Mandatory policies and optional runtime foundation from one authenticated signed source.
 #[derive(Debug)]
 pub(crate) struct GenesisPolicies {
     crypto: GenesisCryptoPolicy,
     staking: GenesisStakingPolicy,
-    child_runtime: Option<super::genesis_child_runtime::GenesisChildRuntime>,
+    foundation: Option<super::genesis_child_runtime::GenesisRuntimeFoundation>,
 }
 
 impl AuthenticatedGenesisOutputSource {
@@ -55,18 +55,17 @@ impl AuthenticatedGenesisOutputSource {
         Ok(Some(GenesisPolicies {
             crypto: self.initial_crypto_policy(block)?,
             staking: self.initial_staking_policy(block)?,
-            child_runtime: self.initial_child_runtime(block)?,
+            foundation: self.initial_runtime_foundation(block)?,
         }))
     }
 }
 
-/// Whether an original instruction assigns either mandatory policy or a child foundation.
+/// Whether an original instruction assigns either mandatory policy or an
+/// explicit founding recipe (a runtime foundation or the keyed State recipe).
+/// None of these can accompany configured legacy policies.
 fn signs_policy(block: &SignedBlock) -> bool {
     let crypto = CryptoAdmissionPolicyV1::parameter_id();
     let staking = PublicLaneStakingPolicy::parameter_id();
-    let child =
-        iroha_data_model::runtime::child_admin::foundation::ChildRuntimeFoundationV1::parameter_id(
-        );
     block.external_transactions().any(|transaction| {
         let Executable::Instructions(instructions) = transaction.instructions() else {
             return false;
@@ -77,7 +76,9 @@ fn signs_policy(block: &SignedBlock) -> bool {
                 .downcast_ref::<SetParameter>()
                 .is_some_and(|set| {
                     matches!(set.inner(), Parameter::Custom(custom)
-                        if custom.id() == &crypto || custom.id() == &staking || custom.id() == child)
+                        if custom.id() == &crypto || custom.id() == &staking
+                            || crate::runtime::catalog::has_foundation_form(custom.id())
+                            || custom.id().name().as_ref() == crate::runtime::keyed_state::genesis::PARAMETER)
                 })
         })
     })
@@ -98,7 +99,7 @@ impl GenesisPolicies {
         };
         if overlay.genesis_crypto_policy.is_some()
             || overlay.genesis_staking_policy.is_some()
-            || overlay.genesis_child_runtime.is_some()
+            || overlay.genesis_runtime_foundation.is_some()
         {
             return Err(invalid(
                 "genesis overlay already retains an initial policy capability",
@@ -115,10 +116,10 @@ impl GenesisPolicies {
         selected
             .staking
             .validate_installation(block, overlay, state, generation)?;
-        let child_runtime = selected
-            .child_runtime
+        let foundation = selected
+            .foundation
             .as_ref()
-            .map(|child| child.prepare_installation(block, overlay, state, generation))
+            .map(|runtime| runtime.prepare_installation(block, overlay, state, generation))
             .transpose()?;
         let predecessor = overlay.world.parameters.get().clone();
         let budget = overlay.world.sccp_committee_generations.allocation_budget();
@@ -144,15 +145,15 @@ impl GenesisPolicies {
         // No fallible decoder or source check follows the first overlay write.
         // All retained source owners move with their exact validated projections.
         *overlay.world.parameters.get_mut() = candidate;
-        if let Some(child) = child_runtime {
-            child.install(overlay);
+        if let Some(runtime) = foundation {
+            runtime.install(overlay);
         }
         let selected = original
             .take()
             .expect("checked original combined capability");
         overlay.genesis_crypto_policy = Some(selected.crypto);
         overlay.genesis_staking_policy = Some(selected.staking);
-        overlay.genesis_child_runtime = selected.child_runtime;
+        overlay.genesis_runtime_foundation = selected.foundation;
         Ok(())
     }
 }

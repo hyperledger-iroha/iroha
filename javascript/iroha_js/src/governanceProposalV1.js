@@ -3,8 +3,19 @@
 import { Buffer } from "buffer";
 
 import { AccountAddress } from "./address.js";
+import { isSingleKeyAccountId } from "./accountId.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
 import { NetworkId } from "./networkId.js";
+import {
+  COMPACT_LEN_FLAG,
+  encodeNoritoField,
+  encodeNoritoStringValue,
+  frameNoritoPayload,
+  schemaHashForTypeName,
+  u32ToLittleEndianBuffer,
+  u64ToLittleEndianBuffer,
+  withNoritoWireLayout,
+} from "./noritoValueCodecs.js";
 import {
   ensureCanonicalAccountId,
   normalizeAssetDefinitionId,
@@ -13,6 +24,49 @@ import { NumericV1, NumericV1Error } from "./numericV1.js";
 import { strictDecodeBase64 } from "./toriiClientEncoding.js";
 
 const MAX_UINT64_BIGINT = (1n << 64n) - 1n;
+
+/**
+ * @internal Encode the `SetParameter` that replaces `gov_protected_namespaces` with this list.
+ *
+ * Every name is a printable-ASCII token, for which JavaScript JSON and Norito JSON are the same
+ * text.
+ * @param {ReadonlyArray<string>} namespaces
+ * @returns {{instructionFrame: Buffer, executableArchive: Buffer}} the framed instruction, and the
+ *   executable of a transaction that contains only this instruction
+ */
+export function encodeSetProtectedNamespacesV1(namespaces) {
+  return withNoritoWireLayout("current", () => {
+    const newtype = (text) => encodeNoritoField(encodeNoritoField(encodeNoritoStringValue(text)));
+    const custom = Buffer.concat([
+      newtype("gov_protected_namespaces"),
+      newtype(JSON.stringify(namespaces)),
+    ]);
+    const parameter = Buffer.concat([u32ToLittleEndianBuffer(5), encodeNoritoField(custom)]);
+    const instructionFrame = Buffer.from(
+      frameNoritoPayload(
+        encodeNoritoField(parameter),
+        schemaHashForTypeName("iroha_data_model::isi::transparent::SetParameter"),
+        COMPACT_LEN_FLAG,
+        0,
+        "current",
+      ),
+    );
+    const boxed = Buffer.concat([
+      encodeNoritoField(encodeNoritoStringValue("iroha.set_parameter")),
+      encodeNoritoField(
+        Buffer.concat([u64ToLittleEndianBuffer(instructionFrame.length), instructionFrame]),
+      ),
+    ]);
+    const instructions = Buffer.concat([u64ToLittleEndianBuffer(1), encodeNoritoField(boxed)]);
+    return {
+      instructionFrame,
+      executableArchive: Buffer.concat([
+        u32ToLittleEndianBuffer(0),
+        encodeNoritoField(instructions),
+      ]),
+    };
+  });
+}
 
 /**
  * Validate and rebuild one exact canonical GovernanceProposalKind V1 JSON value.
@@ -205,7 +259,7 @@ export function normalizeRuntimeChangeSetEndorsementsV1(value, context = "proven
     const itemContext = `${context}[${index}]`;
     const endorsement = exactRecord(item, ["change_set", "signer", "signature"], itemContext);
     const signature = nonEmptyString(endorsement.signature, `${itemContext}.signature`);
-    if (!/^(?:[0-9A-F]{2})+$/u.test(signature)) {
+    if (!/^(?:[0-9A-F]{2})+$/.test(signature)) {
       throw new TypeError(`${itemContext}.signature must be uppercase byte-aligned hexadecimal`);
     }
     return {
@@ -269,10 +323,13 @@ const SCCP_SUBJECTS = Object.freeze([
   "route", "route_control", "light_client", "parameters", "forgery_hold",
   "fast_hold", "fast_pause_control",
 ]);
-const isTonNetwork = (network) => network === "ton_mainnet" || network === "ton_testnet";
+const isTonNetwork = (network) =>
+  network === "ton_mainnet" || network === "ton_testnet" || network === "ton_testnet_kusd";
 const SCCP_EXTERNAL_NETWORKS = Object.freeze([
-  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet",
+  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "ton_testnet_kusd",
 ]);
+// The light client of ton_testnet verifies this route, which has none of its own.
+const hasLightClient = (network) => network !== "ton_testnet_kusd";
 const SCCP_ACTION_SUBJECTS = Object.freeze({
   register_route: "route",
   activate_revision: "route",
@@ -321,7 +378,7 @@ const SCCP_PARAMETER_INTEGER_BOUNDS = Object.freeze({
   committee_heartbeat_ms: [3_600_000, Number.MAX_SAFE_INTEGER],
   forgery_evidence_grace_ms: [86_400_000, 2_592_000_000],
   destination_progress_cap_ms: [0, 2_592_000_000],
-  outbound_ttl_ms: [86_400_000, 7_776_000_000],
+  outbound_ttl_ms: [86_400_000, 2_502_000_000],
   max_exempt_transactions_per_block: [8, 1024],
   fast_pause_panel_seats: [5, 9],
   fast_pause_panel_term_ms: [3_600_000, Number.MAX_SAFE_INTEGER],
@@ -377,6 +434,9 @@ export function normalizeSccpRoute(value, context) {
     const key = tag === "parameters"
       ? null
       : normalizeSccpNetwork(entry.payload.network, `${label}.payload.network`);
+    if (tag === "light_client" && !hasLightClient(key.network)) {
+      throw new TypeError(`${label}.payload.network must name a network with its own light client`);
+    }
     actionSubjects.add(sccpSubjectOrder({ subject: tag, key }));
     const payload = normalizeSccpActionPayload(action, entry.payload, key, `${label}.payload`);
     if (action === "register_route") {
@@ -554,6 +614,9 @@ function normalizeSccpLightClientParams(value, network, context) {
       throw new TypeError(`${context}.${field} must be zero for TON`);
     }
   }
+  if (result.set_retention_ms < result.ws_bound_ms) {
+    throw new TypeError(`${context}.set_retention_ms must be at least ws_bound_ms`);
+  }
   for (const field of uint32Fields) result[field] = sccpUint32(record[field], `${context}.${field}`);
   return result;
 }
@@ -604,6 +667,10 @@ function normalizeSccpParameters(value, context) {
   // BigInt keeps sums and doubled values exact even at the JSON-safe input maximum.
   const validityFloor = BigInt(result.fast_pause_hold_ms)
     + 2n * BigInt(result.committee_heartbeat_ms) + 86_400_000n;
+  const sendHorizon = BigInt(result.outbound_ttl_ms) + BigInt(result.committee_heartbeat_ms) + 86_400_000n;
+  if (sendHorizon > BigInt(result.committee_validity_ms)) {
+    throw new TypeError(`${context}.outbound_ttl_ms must leave one heartbeat and the pin margin`);
+  }
   if (BigInt(result.committee_validity_ms) < validityFloor) {
     throw new TypeError(`${context}.committee_validity_ms is below the hold, heartbeat and pin margin`);
   }
@@ -879,8 +946,12 @@ export function normalizeValidationFeePayoutBinding(payload, context) {
     rejectFeeType(`${context} requires five distinct reference providers`);
   }
   const providerKeys = result.reference_provider_accounts.map((account) => {
+    // Rust admits every single-key account (`AccountClass::SingleKey`), whatever
+    // its curve or key width; the owner reads the class from the header.
     const bytes = AccountAddress.parseEncoded(account).address.canonicalBytes();
-    if (bytes[1] !== 0) throw new TypeError(`${context} reference providers must have single-signature controllers`);
+    if (!isSingleKeyAccountId(bytes)) {
+      throw new TypeError(`${context} reference providers must have single-signature controllers`);
+    }
     return Buffer.from(bytes).toString("hex");
   });
   if (new Set(providerKeys).size !== 5) throw new TypeError(`${context} reference providers must have independent signing keys`);
@@ -1508,16 +1579,6 @@ function canonicalAccountId(value, context) {
   const canonical = ensureCanonicalAccountId(literal, context);
   if (canonical !== literal) {
     throw new TypeError(`${context} must use the canonical account literal`);
-  }
-  const canonicalBytes = AccountAddress.parseEncoded(literal).address.canonicalBytes();
-  const isSingleKey = canonicalBytes[1] === 0;
-  const keyLength = canonicalBytes[3];
-  if (
-    isSingleKey &&
-    canonicalBytes.length === 4 + keyLength &&
-    canonicalBytes.slice(4).every((byte) => byte === 0)
-  ) {
-    throw new TypeError(`${context} must not contain a Rust-invalid all-zero public key`);
   }
   return literal;
 }

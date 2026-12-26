@@ -38,14 +38,15 @@ ADVANCE_TO = "::advance_to(_1: &mut Core, _2: u64, _3: bool)"
 ON_QC = "::on_qc(_1: &mut Core, _2: Qc, _3: PqcVia)"
 ON_VERIFIED_TC = "::on_verified_tc(_1: &mut Core, _2: TimeoutCert, _3: bool)"
 TIMEOUT_INSERT = "::timeout_insert(_1: &mut Core, _2: TimeoutVote)"
-SIGNED_DEFECT = "::signed_defect(_1: &mut Core, _2: Proposal, _3: Defect)"
+SIGNED_DEFECT = "::signed_defect(_1: &mut Core, _2: message::Proposal, _3: Defect)"
 ON_TICK = "::on_tick(_1: &mut Core)"
 RETRANSMIT_TICK = "::retransmit_tick(_1: &mut Core)"
-ON_STATUS = "::on_status(_1: &mut Core, _2: &PublicKey, _3: Status)"
+ON_STATUS = "::on_status(_1: &mut Core, _2: &types::PublicKey, _3: Status)"
 PRUNE_BODIES = "::prune_bodies(_1: &mut Core)"
 ENTER_HEIGHT = "::enter_height(_1: &mut Core, _2: u64, _3: bool)"
 SELECT_KEYS = "::select_keys(_1: &mut Core)"
-FRESH = "safety.rs:105:1: 105:18>::fresh("
+FRESH = ">::fresh(_1: Hash32, _2: EpochId, _3: types::PublicKey, _4: u64, _5: std::option::Option<Qc>) -> SafetyRecord"
+RETAIN = "::retain_first_prepare(_1: &Core, _2: &mut SafetyRecord)"
 
 
 def test_regenerates(gate, reducer_mir):
@@ -121,7 +122,11 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, be
     (SELECT_KEYS, "((*_1).32: std::option::Option<safety::SafetyRecord>) = move _29;\n        _32",
      "((*_1).32: std::option::Option<safety::SafetyRecord>) = move _47;\n        _32", "select_keys"),
     # SafetyRecord::fresh starts with a timeout reservation.
-    (FRESH, "timeout: move _10,", "timeout: move _5,", "not None"),
+    (FRESH, "timeout: move _11,", "timeout: move _5,", "not None"),
+    # Fresh records have no supplemental vote. Dispatch can only update that field.
+    (FRESH, "first_prepare: move _10", "first_prepare: move _5", "not None"),
+    (RETAIN, "((*_2).12: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>) = move _53;\n        goto",
+     "((*_2).8: std::option::Option<types::signatures::IndividualWire>) = move _53;\n        goto", "replay dispatch effects"),
 ])
 def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header, old, new, message):
     mutated = replace_in_item(reducer_mir, header, old, new)
@@ -149,3 +154,23 @@ def test_unknown_instruction_is_unsupported(gate, reducer_mir):
     mutated = replace_in_item(reducer_mir, ADVANCE_TO, "    bb1: {\n", "    bb1: {\n        nonsense;\n")
     with pytest.raises(gate.Unsupported):
         gate.generate(mutated)
+
+
+def test_writer_inventory_follows_parameter_after_callback(gate):
+    mir = """fn construct(_1: u64) -> Core {
+    bb0: {
+        _0 = Core { view: copy _1 };
+        return;
+    }
+}
+fn callback_writer(_1: impl Fn((u8, u8)) -> bool, _2: &mut Core) -> () {
+    let _3: &mut u64;
+    bb0: {
+        _3 = &mut ((*_2).0: u64);
+        return;
+    }
+}
+"""
+    assert gate.inventory(mir) == {"callback_writer": {"loan Core.view"}}
+    with pytest.raises(gate.Unsupported, match="undeclared MIR local in writer inventory: _4"):
+        gate.inventory(mir.replace("(*_2)", "(*_4)"))

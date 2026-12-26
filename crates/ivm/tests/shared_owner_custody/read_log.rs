@@ -78,14 +78,15 @@ fn stop() -> usize {
 
 #[test]
 fn read_rows_reserve_before_allocating_and_free_before_original_and_retention_refunds() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock();
     let _observation = Observation;
     let row = std::mem::size_of::<ivm::AccessRange>();
     let budget = AllocationBudget::new(256 * 1024 * 1024);
     BUDGET
         .set(budget.clone())
         .expect("one read allocator observer");
-    let vm = ivm::IVM::try_new_with_memory_budget(257, &budget).unwrap();
+    let mut vm = ivm::IVM::try_new_with_memory_budget(257, &budget).unwrap();
+    vm.attach_access_logs();
     let base = budget.reserved_bytes();
     let gas = vm.remaining_gas();
     let mut output = [0xa5; 2];

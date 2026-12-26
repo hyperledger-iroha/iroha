@@ -1,5 +1,7 @@
 # Experimental native backend
 
+> The [historical output index](LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 The experimental catalog has four recursive pairs. Bootstrap, Send and Receive
 each have one pair. Control shares one pair across Load, RefreshTimeAnchor and
 Unload. All use the future 532-byte credential body and the 30-field monetary Core. It is distinct from the installed
@@ -229,7 +231,7 @@ On restart Native requires the original manifest before restoring the private wi
 An in-memory verified head records the same manifest. Fresh preparation uses
 that head after checking its scope and custody. Reopening a retained head verifies
 the original proof bytes again. The scheme identity commits to its root key,
-network, relation and provider contract. [Head and capsule review](output/production-20261119/final-head-and-capsule-fable.json) · [Scheme transcript](../../crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/identity.rs)
+network, relation and provider contract. [Head and capsule review](LOCAL_ARTIFACTS.md#run-production-20261119-final-head-and-capsule-fable-json) · [Scheme transcript](../../crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/identity.rs)
 For Receive, each fresh preparation or cold restore derives the candidate pair from
 the exact frozen Payment. Finalization consumes that in-memory pair after checking
 the selected hardware receipt and verifies the folded result before release.
@@ -318,7 +320,7 @@ used 2,320 of 4,090 available rows at k12. Its descriptor and those for Send mas
 46.8 ms. The same proof failed verification against the ordinary Core29 statement
 and against a revised prior root. A successor still needs authorized keys, a lineage
 verifier for the ordinary step and hardware measurements of the complete operation.
-[Five selector layouts](output/production-20261119/successor-ordinary-core30-five-selectors.log) · [Core30 proof and public-input checks](output/production-20261119/successor-ordinary-core30-receive-proof.log)
+[Five selector layouts](LOCAL_ARTIFACTS.md#run-production-20261119-successor-ordinary-core30-five-selectors-log) · [Core30 proof and public-input checks](LOCAL_ARTIFACTS.md#run-production-20261119-successor-ordinary-core30-receive-proof-log)
 
 The lean Receive lineage schedule proves the recipient's transition inline in A1.
 A2 verifies Q0, which checks the incoming Send under its selected key. A3 checks
@@ -331,12 +333,12 @@ cells, one more cell than Core29. The strict checker accepted the two matching
 Core30 heads and refused a changed root and either Core29 head. A witnessed
 candidate without its root failed to synthesize. The complete A1 stage and the
 remaining lineage stages still need matching authenticated keys and proofs.
-[Witnessed A1 transition and step proofs](output/production-20261119/successor-witnessed-inline-a1-and-sigma.log) · [Receive stage plan](../../crates/iroha_kagemusha_proof/src/a_relation/receive/stage.rs)
+[Witnessed A1 transition and step proofs](LOCAL_ARTIFACTS.md#run-production-20261119-successor-witnessed-inline-a1-and-sigma-log) · [Receive stage plan](../../crates/iroha_kagemusha_proof/src/a_relation/receive/stage.rs)
 
 A separate two-slot Q benchmark consumed a genuine Core29 k12 Receive and k14
 Send. Synthesis, proving and self-verification produced a 10,720-byte intermediate
 proof in 42.197 seconds. The complete test reached 1,162,936,320 bytes RSS,
-including key setup. [Two-slot Q measurement](output/production-20261119/successor-canonical-two-sigma-consumer.log)
+including key setup. [Two-slot Q measurement](LOCAL_ARTIFACTS.md#run-production-20261119-successor-canonical-two-sigma-consumer-log)
 
 The lean schedule's incoming-only Q0 used a candidate Core30 Send with selector 5.
 On four Mac workers, preparation took 5.353 seconds and proving with self-verification
@@ -346,7 +348,7 @@ statement. With the shared step witness, a second run took 11.374 seconds to pro
 and self-verify Q0, then 148 ms to verify on a fresh owner. This measures the
 incoming Send check consumed by A2. The wallet still has
 to prove and link the rest of Receive before the recipient can spend the credit.
-[Fresh-owner Q0 verification](output/production-20261119/successor-lean-incoming-q-fresh-owner.log) · [Shared-witness measurement](output/production-20261119/successor-witnessed-inline-a1-and-sigma.log)
+[Fresh-owner Q0 verification](LOCAL_ARTIFACTS.md#run-production-20261119-successor-lean-incoming-q-fresh-owner-log) · [Shared-witness measurement](LOCAL_ARTIFACTS.md#run-production-20261119-successor-witnessed-inline-a1-and-sigma-log)
 
 On the shared Mac, 20 four-thread ordinary Receive proofs using locally generated
 k12 keys had a median proving time of 1.277 seconds and a p95 of 1.652 seconds.
@@ -355,7 +357,7 @@ and verified one sample reached 63,193,088 bytes RSS. These measurements cover t
 29-field step alone. In the standalone Spartan relation harness the accepted fixture
 produced a 2,240-byte unlinked proof in 59.265 seconds under load. That harness exposes
 the incoming-verifier result as a public input. Neither benchmark measures a
-spendable Receive through the installed wallet. [Ordinary step samples](output/production-20261119/successor-ordinary-step-receive.log) · [Memory measurement](output/production-20261119/successor-ordinary-step-footprint.log) · [Standalone Spartan relation](output/production-20261119/successor-spartan-standalone-cost.log)
+spendable Receive through the installed wallet. [Ordinary step samples](LOCAL_ARTIFACTS.md#run-production-20261119-successor-ordinary-step-receive-log) · [Memory measurement](LOCAL_ARTIFACTS.md#run-production-20261119-successor-ordinary-step-footprint-log) · [Standalone Spartan relation](LOCAL_ARTIFACTS.md#run-production-20261119-successor-spartan-standalone-cost-log)
 
 Experimental Payment peer schema 3 uses a bounded-width Send statement and the
 installed circuits' ordered generator-claim late slots. Each coordinate limb
@@ -376,7 +378,7 @@ Both paths replay the same first-phase entropy schedule.
 
 The prover fills lookup inverses in batches of at most 16,384 slots. It clears transient denominators and inverses after each batch. The memory planner charges the in-flight slots for that stage. A private helper cell created as a zero by the builder is materialized when the prover fills it. Wiring-supplied values retain their original handling.
 
-A prepared operation recovered and verified by a live engine can be reused at selection only with that engine, the same authenticated installation and the exact capsule. Selection still checks available memory, hardware debit approval and operation-specific admission. A fresh engine or installation performs full recovery. The Mac control preserved both original Payments across process restarts. [Control measurements](output/production-20261119/signed-v4-cold-control-and-restart.json)
+A prepared operation recovered and verified by a live engine can be reused at selection only with that engine, the same authenticated installation and the exact capsule. Selection still checks available memory, hardware debit approval and operation-specific admission. A fresh engine or installation performs full recovery. The Mac control preserved both original Payments across process restarts. [Control measurements](LOCAL_ARTIFACTS.md#run-production-20261119-signed-v4-cold-control-and-restart-json)
 
 ## Scope and validation
 
@@ -507,6 +509,6 @@ device admission. The current device runner uses a software-key counterparty and
 physical wallet's return Receive in a fresh process. The signed Pixel 6 and
 iPhone fixture packages have matching authenticated programs. Measurements on
 physical devices still require their holders for hardware admission and payment
-confirmation. The refreshed Mac process measured 82.943765 s and 2,311,028,736 bytes peak RSS for a complete Receive. Launch three recovered both exact Payments. [Two-wallet Mac result](output/takeover-20261118/control-native-v3/mac-two-wallet/result.json) · [Charged Unload review and retained claim](output/takeover-20261118/control-native-v3/charged/test.log)
+confirmation. The refreshed Mac process measured 82.943765 s and 2,311,028,736 bytes peak RSS for a complete Receive. Launch three recovered both exact Payments. [Two-wallet Mac result](LOCAL_ARTIFACTS.md#run-takeover-20261118-control-native-v3-mac-two-wallet-result-json) · [Charged Unload review and retained claim](LOCAL_ARTIFACTS.md#run-takeover-20261118-control-native-v3-charged-test-log)
 
-The signed manifest-v3 fixture exercised 19 funded transitions and the zero-balance Bootstrap refusal. It also verified exact retained Payment bytes through both Refresh→Receive→Send and Receive→Refresh→Send. Reproduce the latter from this checkout with `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` set to the signed native-device bundle directory and `KAGEMUSHA_SPARTAN_RETAINED_PAYMENT` set to the associated wallet-A fixture’s `complete-payment.bin`. Run `cargo iroha-fast -- test --offline --locked --release --manifest-path experiments/kagemusha-spartan/Cargo.toml --target-dir experiments/kagemusha-spartan/target --lib native::device_fixture::control_lifecycle::refresh_around_a_joined_payment_and_immediate_send -- --exact --ignored --nocapture`. [Input hashes and command](output/takeover-20261118/control-native-v3/joined/invocation.json) · [Acceptance results](output/takeover-20261118/control-native-v3/result.json)
+The signed manifest-v3 fixture exercised 19 funded transitions and the zero-balance Bootstrap refusal. It also verified exact retained Payment bytes through both Refresh→Receive→Send and Receive→Refresh→Send. Reproduce the latter from this checkout with `KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS` set to the signed native-device bundle directory and `KAGEMUSHA_SPARTAN_RETAINED_PAYMENT` set to the associated wallet-A fixture’s `complete-payment.bin`. Run `scripts/cargo_fast.sh -- test --offline --locked --release --manifest-path experiments/kagemusha-spartan/Cargo.toml --target-dir experiments/kagemusha-spartan/target --lib native::device_fixture::control_lifecycle::refresh_around_a_joined_payment_and_immediate_send -- --exact --ignored --nocapture`. [Input hashes and command](LOCAL_ARTIFACTS.md#run-takeover-20261118-control-native-v3-joined-invocation-json) · [Acceptance results](LOCAL_ARTIFACTS.md#run-takeover-20261118-control-native-v3-result-json)

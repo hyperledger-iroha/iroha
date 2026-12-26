@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 const MAX_INT: &str = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047";
 const MIN_INT: &str = "-6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042048";
 fn compile(source: &str) -> Vec<u8> {
-    Compiler::new_c10()
+    Compiler::new()
         .compile_source(source)
         .expect("compile arithmetic contract")
 }
@@ -254,7 +254,7 @@ fn assert_numeric_fold_runtime_parity(
     );
     let payload = Json::from_str_norito(runtime_payload).expect("valid numeric argument JSON");
     let runtime = execute_numeric_program(&runtime_program, Some(&payload), kind);
-    let folded = match Compiler::new_c10().compile_source(folded_source) {
+    let folded = match Compiler::new().compile_source(folded_source) {
         Ok(program) => {
             let contains = contains_extended_syscall(&program, syscall);
             match folded_syscall {
@@ -298,7 +298,7 @@ fn folded_outcome(expression: &str) -> ArithmeticOutcome {
     let source = format!(
         "seiyaku FoldedArithmetic {{ view fn run() authorize(anyone) -> int {{ return {expression}; }} }}"
     );
-    let program = match Compiler::new_c10().compile_source(&source) {
+    let program = match Compiler::new().compile_source(&source) {
         Ok(program) => program,
         Err(error) if error.contains("E_INT_OVERFLOW") => {
             return ArithmeticOutcome::MantissaOverflow;
@@ -724,6 +724,7 @@ fn quantity_arithmetic_folding_matches_parameterized_vm_execution() {
 }
 #[test]
 fn dex_samples_floor_input_and_payout_at_each_declared_precision() {
+    const QUOTE_GAS: u64 = 1_000_000;
     for (sample_name, sample) in [
         (
             "dex_simple",
@@ -748,6 +749,10 @@ fn dex_samples_floor_input_and_payout_at_each_declared_precision() {
             &runtime_program,
             syscalls::SYSCALL_QUANTITY_MUL_DIV_ROUND,
         ));
+        let prepared = ivm::prepare_contract(std::sync::Arc::from(runtime_program.as_slice()))
+            .expect("prepare DEX sample");
+        let entry = entrypoint_pc(&runtime_program);
+        assert_eq!(prepared.entrypoint_pc("run"), Some(entry), "{sample_name}");
         for (reserve_in, reserve_out, amount_in, effective, payout) in [
             // With integer attounits x: effective=floor(x*997/1000), then
             // payout=floor(reserve_out*effective/(reserve_in+effective)).
@@ -769,17 +774,38 @@ fn dex_samples_floor_input_and_payout_at_each_declared_precision() {
                 "amount_in": amount_in,
             }))
             .expect("exact decimal quantity arguments");
-            let runtime = execute_numeric_program(
-                &runtime_program,
-                Some(&payload),
-                NumericReturnKind::Quantity,
-            );
+            let quote = |vm: &mut IVM| {
+                vm.set_program_counter(entry)
+                    .expect("select quote entrypoint");
+                vm.set_host(argument_host(&runtime_program, &payload).expect("encode quote"));
+                vm.run().expect("execute quote");
+                NumericOutcome::Value(decode_numeric_return(vm, NumericReturnKind::Quantity))
+            };
+            let mut raw = IVM::new(QUOTE_GAS);
+            raw.load_program(&runtime_program)
+                .expect("load raw DEX sample");
+            let runtime = quote(&mut raw);
             let expected = NumericOutcome::Value(NumericValue::Quantity(
                 payout
                     .parse()
                     .expect("independently calculated two-floor payout"),
             ));
             assert_eq!(runtime, expected, "{sample_name}, input {amount_in}");
+            let mut warm = IVM::new(QUOTE_GAS);
+            warm.load_prepared(&prepared)
+                .expect("load prepared DEX sample");
+            assert_eq!(
+                quote(&mut warm),
+                expected,
+                "{sample_name}, input {amount_in}"
+            );
+            let gas_used = QUOTE_GAS - raw.remaining_gas();
+            assert!(gas_used > 0, "{sample_name}, input {amount_in}");
+            assert_eq!(
+                QUOTE_GAS - warm.remaining_gas(),
+                gas_used,
+                "{sample_name}, input {amount_in}",
+            );
             let folded_effective_expression = "AMOUNT_IN.mul_div_round(multiplier: 997, divisor: 1000, scale: 18, mode: Rounding::floor)";
             let folded_payout_expression = format!(
                 "RESERVE_OUT.mul_div_round(multiplier: decimal::from_quantity({folded_effective_expression}), divisor: decimal::from_quantity(RESERVE_IN + {folded_effective_expression}), scale: 18, mode: Rounding::floor)"
@@ -833,7 +859,7 @@ fn constant_quantity_exact_division_rejects_each_failure_class_at_compile_time()
         let source = format!(
             "seiyaku InvalidConstantQuantityDivision {{\nconst quantity VALUE = {value};\nconst decimal DIVISOR = {divisor};\nview fn run() authorize(anyone) -> quantity {{ return VALUE / DIVISOR; }}\n}}"
         );
-        let error = Compiler::new_c10()
+        let error = Compiler::new()
             .compile_source(&source)
             .expect_err("invalid constant Quantity division must be rejected before bytecode");
         assert!(
@@ -1033,7 +1059,7 @@ fn constant_folding_uses_checked_signed_512_bit_rules() {
         "seiyaku OverflowAdd { view fn run() authorize(anyone) -> int { return 6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047 + 1; } }",
         "seiyaku OverflowNeg { view fn run() authorize(anyone) -> int { return -(-6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042048); } }",
     ] {
-        let error = Compiler::new_c10()
+        let error = Compiler::new()
             .compile_source(source)
             .expect_err("constant overflow must fail compilation");
         assert!(
@@ -1141,7 +1167,7 @@ fn full_width_math_helpers_match_constant_folding_and_runtime() {
             "E_INT_OVERFLOW",
         ),
     ] {
-        let error = Compiler::new_c10()
+        let error = Compiler::new()
             .compile_source(&format!(
                 "seiyaku Math {{ view fn run() authorize(anyone) -> int {{ return {expression}; }} }}"
             ))
@@ -1153,7 +1179,7 @@ fn full_width_math_helpers_match_constant_folding_and_runtime() {
 #[test]
 fn rematerialized_literal_call_pressure_keeps_runtime_values_and_overflow() {
     let source = include_str!("../../kotodama_lang/src/compiler/fixtures/v1/literal_homes.ko");
-    let (program, _, report) = Compiler::new_c10()
+    let (program, _, report) = Compiler::new()
         .compile_source_with_manifest_and_report(source)
         .expect("compile pressure fixture");
     let frame_sum = report

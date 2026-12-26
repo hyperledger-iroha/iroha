@@ -82,6 +82,17 @@ pub struct WorldStateTransition {
     pub event_commitment: Option<MerkleTreeCommitment<EventBox>>,
 }
 
+/// Encode one immutable event into the caller's reusable buffer. The publication
+/// digest frames these bytes as a vector element. Each Merkle leaf hashes just
+/// the bare event. A miss leaves both callers on their ordinary codec path.
+pub(crate) fn small_event_bytes<'a>(event: &EventBox, scratch: &'a mut [u8]) -> Option<&'a [u8]> {
+    if !matches!(event, EventBox::Data(_) | EventBox::Time(_)) {
+        return None;
+    }
+    let len = norito::codec::encode_adaptive_into_scratch(event, scratch).ok()??;
+    Some(&scratch[..len])
+}
+
 /// The event commitment of a block's emitted events, in emission order: the Merkle root over
 /// the hashes of their canonical Norito encodings and their count; `None` without events.
 ///
@@ -95,9 +106,80 @@ pub fn event_commitment(
     let Some(count) = core::num::NonZeroU64::new(count) else {
         return Ok(None);
     };
-    let root = MerkleTree::<EventBox>::root_from_typed_leaves(events.iter().map(HashOf::new))
+    let mut scratch = [0; 2048];
+    let leaves = events.iter().map(|event| {
+        if let Some(bytes) = small_event_bytes(event, &mut scratch) {
+            HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(bytes))
+        } else {
+            HashOf::new(event)
+        }
+    });
+    let root = MerkleTree::<EventBox>::root_from_typed_leaves(leaves)
         .ok_or_else(|| CommitmentError::Encoding("event Merkle root overflow".into()))?;
     Ok(Some(MerkleTreeCommitment::new(root, count)))
+}
+
+// Amortize dispatch on large emitted event lists. These are local scheduling
+// thresholds only. A worker never handles a mutable State or recorder.
+const PARALLEL_EVENT_COUNT: usize = 2048;
+
+/// Build the ordinary ordered event root on the existing execution pool.
+/// If any field requires the general serializer, or the caller or a worker
+/// has an active meter, discard the incomplete work and use the original
+/// serial traversal. No per-event backing or second tree is retained.
+pub(crate) fn event_commitment_on_pool(
+    events: &[EventBox],
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<Option<MerkleTreeCommitment<EventBox>>, CommitmentError> {
+    if events.len() >= PARALLEL_EVENT_COUNT
+        && let Some(pool) = pool
+        && pool.current_num_threads() > 1
+        && norito::core::unmetered_encode_root()
+    {
+        let profile = iroha_data_model::account::address::chain_discriminant();
+        let grain = (events.len() / pool.current_num_threads() / 4).max(512);
+        if let Some(root) = pool.install(|| event_subtree(events, grain, profile)) {
+            return Ok(Some(root));
+        }
+    }
+    event_commitment(events)
+}
+
+fn event_subtree(
+    events: &[EventBox],
+    grain: usize,
+    profile: u16,
+) -> Option<MerkleTreeCommitment<EventBox>> {
+    if events.len() > grain {
+        // The largest power of two strictly below n leaves a perfect
+        // left child. Only the right edge can require promotion, which
+        // preserves its hash. Completion order never determines a pair.
+        let (left, right) = events.split_at(1usize << (events.len() - 1).ilog2());
+        let (left, right) = rayon::join(
+            || event_subtree(left, grain, profile),
+            || event_subtree(right, grain, profile),
+        );
+        return left?.join_application_subtrees(right?);
+    }
+    if !norito::core::unmetered_encode_root() {
+        return None;
+    }
+    let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(profile);
+    let mut scratch = [0; 2048];
+    let mut seen = 0usize;
+    let leaves = events.iter().map_while(|event| {
+        let bytes = small_event_bytes(event, &mut scratch)?;
+        seen += 1;
+        Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+            bytes,
+        )))
+    });
+    let root = MerkleTree::<EventBox>::root_from_typed_leaves(leaves)?;
+    if seen != events.len() {
+        return None;
+    }
+    let count = core::num::NonZeroU64::new(u64::try_from(seen).ok()?)?;
+    Some(MerkleTreeCommitment::new(root, count))
 }
 
 /// The execution commitment of `executed` (the result-bearing block, without a certificate)
@@ -168,6 +250,19 @@ fn build_execution_commitment(
         witnessed_root
     };
     let parent_state_root = parent_state_from_witness(witness);
+    // Both the checked seal and validate_output_merkle_cache bind the proposal
+    // root to this immutable input slice. Keep codec charges on metered calls.
+    let input_commitment = || {
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return executed.network_input_merkle_commitment();
+        }
+        let count =
+            core::num::NonZeroU64::new(u64::try_from(executed.network_entrypoint_count()).ok()?)?;
+        Some(MerkleTreeCommitment::new(
+            executed.header().merkle_root()?,
+            count,
+        ))
+    };
     Ok(ExecutionCommitment {
         parent_state_root,
         post_state_root: witnessed_root,
@@ -177,7 +272,7 @@ fn build_execution_commitment(
         event_commitment: transition.event_commitment,
         executed_block_wire_len,
         executed_block_wire_hash,
-        transaction_input_commitment: executed.network_input_merkle_commitment(),
+        transaction_input_commitment: input_commitment(),
         transaction_output_commitment: executed.output_merkle_commitment(),
     })
 }
@@ -820,10 +915,8 @@ mod tests {
             Err(CommitmentError::PreimageLength(actual))
                 if actual == MAX_RESULT_PREIMAGE_BYTES + 1
         ));
-        let mut wide = valid.clone();
-        wide.schedule.current.committee = vec![valid.schedule.current.committee[0].clone(); 97];
-        // Keep the omitted epochs equal to their source so these probes reach decoder limits,
-        // rather than the projection's earlier contradictory-graph rejection.
+        // Keep the omitted epochs equal to their source so the canonical
+        // projection can encode each malformed schedule.
         let repeat_current = |value: &mut ExecutionResultCommitment| {
             for slot in [&mut value.schedule.next, &mut value.schedule.after_next] {
                 let ScheduledSlot::Ready(config) = slot else {
@@ -832,17 +925,37 @@ mod tests {
                 config.epoch = value.schedule.current.clone();
             }
         };
-        repeat_current(&mut wide);
-        let frame = norito::encode_canonical(&wide).unwrap();
-        assert!(frame.len() < MAX_RESULT_PREIMAGE_BYTES);
-        assert!(matches!(
-            ExecutionResultCommitment::decode(&frame),
-            Err(CommitmentError::Encoding(_))
-        ));
+        // The result reader has a fixed roster destination. It must reject
+        // excess seats during decoding, even below the credential byte limit.
+        for seats in [iroha_data_model::sumeragi::epoch::MAX_VALIDATORS + 1, 97] {
+            let mut wide = valid.clone();
+            wide.schedule.current.committee =
+                vec![valid.schedule.current.committee[0].clone(); seats];
+            repeat_current(&mut wide);
+            let frame = norito::encode_canonical(&wide).unwrap();
+            assert!(frame.len() < MAX_RESULT_PREIMAGE_BYTES);
+            assert!(matches!(
+                ExecutionResultCommitment::decode(&frame),
+                Err(CommitmentError::Encoding(_))
+            ));
+            assert!(matches!(wide.validate(), Err(CommitmentError::Schedule(_))));
+        }
+        // A 97-byte BLS proof fits the ML-DSA sequence limit. Only schedule
+        // validation knows it is invalid for this validator's key type.
         let mut long = valid.clone();
         long.schedule.current.committee[0]
             .proof_of_possession
             .push(0);
+        repeat_current(&mut long);
+        assert!(matches!(
+            ExecutionResultCommitment::decode(&norito::encode_canonical(&long).unwrap()),
+            Err(CommitmentError::Schedule(_))
+        ));
+        // The first byte beyond the largest supported proof must still be
+        // refused by decoding before any schedule is accepted for validation.
+        long.schedule.current.committee[0]
+            .proof_of_possession
+            .resize(iroha_crypto::ML_DSA_65_SIGNATURE_BYTES + 1, 0);
         repeat_current(&mut long);
         assert!(matches!(
             ExecutionResultCommitment::decode(&norito::encode_canonical(&long).unwrap()),
@@ -1505,6 +1618,72 @@ mod tests {
             result_preimage_length(usize::MAX),
             Err(ResultPreimageError::PreimageLength(_))
         ));
+    }
+
+    #[test]
+    fn parallel_event_commitment_preserves_ragged_order_and_falls_back_on_a_miss() {
+        use iroha_data_model::events::data::prelude::{DataEvent, DomainEvent, MetadataChanged};
+        use iroha_data_model::events::time::{TimeEvent, TimeInterval};
+        let data_event = |flag: &str| {
+            EventBox::Data(
+                DataEvent::Domain(DomainEvent::MetadataInserted(MetadataChanged {
+                    target: iroha_model_base::domain::DomainId::try_new("wonderland", "universal")
+                        .expect("domain id"),
+                    key: "flag".parse().expect("metadata key"),
+                    value: iroha_primitives::json::Json::from(norito::json!(flag)),
+                }))
+                .into(),
+            )
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut events: Vec<_> = (0..4097)
+            .map(|since_ms| {
+                EventBox::Time(TimeEvent {
+                    interval: TimeInterval {
+                        since_ms,
+                        length_ms: 1,
+                    },
+                })
+            })
+            .collect();
+        events[2] = data_event("small");
+        for n in [
+            0, 1, 3, 5, 7, 15, 16, 17, 511, 512, 513, 2047, 2048, 2049, 3073, 4096, 4097,
+        ] {
+            let slice = &events[..n];
+            let expected = event_commitment(slice).unwrap();
+            let grain = if n < 20 { 1 } else { 256 };
+            assert_eq!(
+                pool.install(|| event_subtree(slice, grain, 27)),
+                expected,
+                "{n}"
+            );
+            assert_eq!(
+                event_commitment_on_pool(slice, Some(&pool)).unwrap(),
+                expected
+            );
+        }
+        let expected = event_commitment(&events).unwrap();
+        events.swap(2047, 2048);
+        let reordered = event_commitment_on_pool(&events, Some(&pool)).unwrap();
+        assert_ne!(reordered, expected);
+        assert_eq!(reordered, event_commitment_on_pool(&events, None).unwrap());
+        norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 24), || {
+            assert_eq!(event_subtree(&events[..2], 512, 27), None);
+            assert_eq!(
+                event_commitment_on_pool(&events, Some(&pool)).unwrap(),
+                reordered
+            );
+        });
+        events[4096] = data_event(&"x".repeat(4096));
+        assert!(pool.install(|| event_subtree(&events, 512, 27)).is_none());
+        assert_eq!(
+            event_commitment_on_pool(&events, Some(&pool)).unwrap(),
+            event_commitment(&events).unwrap(),
+        );
     }
 
     #[test]

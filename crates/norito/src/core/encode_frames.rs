@@ -5,7 +5,7 @@ use std::io::Write;
 use super::{
     DecodeFlagsGuard, EncodeContextGuard, Encoder, Error, ExactLengthWriter, ExactSliceWriter,
     FramedPayloadWriter, Header, NoritoSerialize, SerializePayload, compact_len_used, crc64,
-    current_decode_flags_effective, default_encode_flags, encode_writers::LengthCountingWriter,
+    default_encode_flags, effective_layout_flags, encode_writers::LengthCountingWriter,
     encoded_frame_len, finalized_encode_flags, payload_padding_for, validate_layout_code,
 };
 
@@ -13,7 +13,8 @@ use super::{
 ///
 /// The callback receives the frame length measured by this codec invocation; it
 /// supplies no lengths back to the codec. A length-only destination visits the
-/// payload once. A byte buffer also serializes the payload once: it appends the
+/// payload once. A byte buffer or unmetered immutable scratch without a
+/// length table also serializes the payload once: it appends the
 /// payload, computes its checksum and layout flags from those bytes, and then
 /// places the prefix, header and padding in front of it. A streaming destination
 /// measures checksum and layout flags, then emits a checked second pass. No path
@@ -39,9 +40,9 @@ where
     T: NoritoSerialize,
     F: for<'w> FnOnce(&mut Encoder<'w>, usize) -> Result<(), Error>,
 {
-    let flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
+    let flags = effective_layout_flags();
     validate_layout_code(flags)?;
-    if writer.in_place_buffer().is_some() {
+    if writer.in_place_frame_bytes().is_some() {
         return append_frame_in_place(value, writer, flags, prefix);
     }
     if writer.compares_in_place() {
@@ -57,7 +58,7 @@ where
             .then_some(())
             .ok_or_else(|| Error::NonCanonicalEncoding);
     }
-    write_frame_to_writer_with_prefix(value, writer, flags, prefix)
+    write_typed_payload_frame_with_prefix::<T, T, _, _>(value, writer, flags, prefix)
 }
 
 /// Append `value`'s frame, preceded by `prefix`, to the encoder's own buffer.
@@ -79,7 +80,7 @@ where
 {
     let _work = super::encode_work::ValueGuard::enter()?;
     let start = writer
-        .in_place_buffer()
+        .in_place_frame_bytes()
         .ok_or_else(|| Error::LengthMismatch)?
         .len();
     let payload_guard = EncodeContextGuard::enter();
@@ -91,7 +92,7 @@ where
     drop(payload_guard);
     // An overrun or a newly entered bound means the bytes cannot be trusted.
     let buffer = writer
-        .in_place_buffer()
+        .in_place_frame_bytes()
         .ok_or_else(|| Error::LengthMismatch)?;
     let payload = buffer.get(start..).ok_or_else(|| Error::LengthMismatch)?;
     let payload_len = payload.len();
@@ -111,22 +112,7 @@ where
         checksum,
     );
     header.set_layout_code(flags);
-    // A prefix that swapped the destination or entered a bound leaves bytes
-    // this frame cannot place; the caller discards the partial output.
-    let buffer = writer
-        .in_place_buffer()
-        .ok_or_else(|| Error::NonCanonicalEncoding)?;
-    header.write(&mut *buffer)?;
-    buffer.resize(
-        buffer
-            .len()
-            .checked_add(padding)
-            .ok_or_else(|| Error::LengthMismatch)?,
-        0,
-    );
-    let head_len = buffer.len() - payload_end;
-    buffer[start..].rotate_right(head_len);
-    Ok(())
+    writer.finish_in_place_frame(start, payload_end, &header, padding)
 }
 
 /// Compare `value`'s frame, preceded by `prefix`, with the encoder's expected bytes.
@@ -145,30 +131,22 @@ where
     T: NoritoSerialize,
     F: for<'w> FnOnce(&mut Encoder<'w>, usize) -> Result<(), Error>,
 {
-    let _work = super::encode_work::ValueGuard::enter()?;
-    let (payload_len, first_flags) = counted_payload(value, base_flags)?;
     let padding = payload_padding_for::<T>(base_flags);
-    let header_len = Header::SIZE
-        .checked_add(padding)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let frame_len = header_len
-        .checked_add(payload_len)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    prefix(writer, frame_len)?;
-    let Some(expected_payload) = writer.compare_upcoming(header_len, payload_len) else {
+    let (_work, expected, first_flags) =
+        compare_prefix(value, writer, base_flags, padding, prefix)?;
+    let Some(expected_payload) = expected else {
         // The expected bytes end before this frame's payload would.
         writer.mark_compare_mismatch();
         return Err(Error::NonCanonicalEncoding);
     };
+    let payload_len = expected_payload.len();
     let mut header = Header::new(
         crate::schema::identity::frame_hash::<T>(),
         u64::try_from(payload_len).map_err(|_| Error::LengthMismatch)?,
         crc64(expected_payload),
     );
     header.set_layout_code(first_flags);
-    header.write(&mut *writer)?;
-    const ZEROS: [u8; 64] = [0; 64];
-    writer.write_all(&ZEROS[..padding])?;
+    header.write_padded(writer, padding)?;
     let second_guard = EncodeContextGuard::enter();
     let result = {
         let _flags = DecodeFlagsGuard::enter(base_flags);
@@ -181,6 +159,35 @@ where
         return Err(Error::NonCanonicalEncoding);
     }
     Ok(())
+}
+
+// The existing counting pass takes a borrowed payload. Keep the prefix and
+// checked window calculation at that same boundary so they compile once per
+// prefix, while the second pass still calls the concrete serializer directly.
+fn compare_prefix<'a, F>(
+    value: &dyn SerializePayload,
+    writer: &'a mut Encoder<'_>,
+    base_flags: u8,
+    padding: usize,
+    prefix: F,
+) -> Result<(super::encode_work::ValueGuard, Option<&'a [u8]>, u8), Error>
+where
+    F: for<'w> FnOnce(&mut Encoder<'w>, usize) -> Result<(), Error>,
+{
+    let work = super::encode_work::ValueGuard::enter()?;
+    let (payload_len, first_flags) = counted_payload(value, base_flags)?;
+    let header_len = Header::SIZE
+        .checked_add(padding)
+        .ok_or_else(|| Error::LengthMismatch)?;
+    let frame_len = header_len
+        .checked_add(payload_len)
+        .ok_or_else(|| Error::LengthMismatch)?;
+    prefix(writer, frame_len)?;
+    Ok((
+        work,
+        writer.compare_upcoming(header_len, payload_len),
+        first_flags,
+    ))
 }
 
 /// Count `value`'s payload once under `base_flags`, returning its length and
@@ -215,6 +222,21 @@ where
     T: NoritoSerialize,
     P: SerializePayload + ?Sized,
 {
+    compare_typed_frame_with_payload::<T, P>(value, expected, base_flags, None)
+}
+
+/// Compare the entire canonical frame as usual. A prepared decoder can
+/// supply the checksum of its still-borrowed, independently verified payload.
+pub(super) fn compare_typed_frame_with_payload<'e, T, P>(
+    value: &P,
+    expected: &'e [u8],
+    base_flags: u8,
+    checked: Option<super::prepared_scope::CheckedPayload<'_>>,
+) -> (Result<(), Error>, ExactSliceWriter<'e>)
+where
+    T: NoritoSerialize,
+    P: SerializePayload + ?Sized,
+{
     let mut exact = ExactSliceWriter::new(expected);
     if super::encode_work::thread_accounting_active() {
         let result = write_typed_payload_frame::<T, P, _>(value, &mut exact, base_flags);
@@ -244,18 +266,21 @@ where
     let Ok(header_payload_len) = u64::try_from(payload_len) else {
         return (Err(Error::LengthMismatch), exact);
     };
+    // Every byte in this range has just matched the serializer. A shorter
+    // encoding or a different padding offset cannot inherit the original CRC.
+    let matched = &expected_payload[..payload_len];
+    let checksum = checked
+        .and_then(|payload| payload.checksum_for(matched))
+        .unwrap_or_else(|| crc64(matched));
     let mut header = Header::new(
         crate::schema::identity::frame_hash::<T>(),
         header_payload_len,
-        crc64(&expected_payload[..payload_len]),
+        checksum,
     );
     header.set_layout_code(flags);
-    // Header and padding, on the stack: verification allocates nothing.
-    let mut head = [0_u8; Header::SIZE + 64];
-    if let Err(error) = header.write(&mut head[..Header::SIZE]) {
+    if let Err(error) = header.write_padded(&mut exact, padding) {
         return (Err(error), exact);
     }
-    exact.compare(&head[..header_len]);
     exact.skip_matched(payload_len);
     (Ok(()), exact)
 }
@@ -301,53 +326,32 @@ where
     if super::encode_work::thread_accounting_active() {
         let size = preflight()?;
         writer.write_all(prefix)?;
-        write_frame_to_writer_with_flags(value, writer, flags)?;
+        write_typed_payload_frame::<T, T, _>(value, writer, flags)?;
         return Ok(size);
     }
     let mut measured = false;
     let mut size = 0;
-    let result = write_frame_to_writer_with_prefix(value, writer, flags, |writer, frame_len| {
-        measured = true;
-        size = check_size(
-            frame_len
-                .checked_sub(header_len)
-                .ok_or(Error::LengthMismatch)?,
-        )?;
-        writer.write_all(prefix)?;
-        Ok(())
-    });
+    let result = write_typed_payload_frame_with_prefix::<T, T, _, _>(
+        value,
+        writer,
+        flags,
+        |writer, frame_len| {
+            measured = true;
+            size = check_size(
+                frame_len
+                    .checked_sub(header_len)
+                    .ok_or(Error::LengthMismatch)?,
+            )?;
+            writer.write_all(prefix)?;
+            Ok(())
+        },
+    );
     if result.is_err() && !measured {
         // A serializer can fail only on a byte destination. Preserve an earlier
         // length-only refusal in that case, before reporting the checksum-pass error.
         preflight()?;
     }
     result.map(|()| size)
-}
-
-pub(super) fn write_frame_to_writer_with_flags<T, W>(
-    value: &T,
-    writer: &mut W,
-    base_flags: u8,
-) -> Result<(), Error>
-where
-    T: NoritoSerialize,
-    W: Write + ?Sized,
-{
-    write_frame_to_writer_with_prefix(value, writer, base_flags, |_, _| Ok(()))
-}
-
-fn write_frame_to_writer_with_prefix<T, W, F>(
-    value: &T,
-    writer: &mut W,
-    base_flags: u8,
-    prefix: F,
-) -> Result<(), Error>
-where
-    T: NoritoSerialize,
-    W: Write + ?Sized,
-    F: FnOnce(&mut W, usize) -> Result<(), Error>,
-{
-    write_typed_payload_frame_with_prefix::<T, T, _, _>(value, writer, base_flags, prefix)
 }
 
 /// The nominal type supplies only its original frame identity and alignment;
@@ -362,7 +366,12 @@ where
     P: super::SerializePayload + ?Sized,
     W: Write + ?Sized,
 {
-    write_typed_payload_frame_with_prefix::<T, P, _, _>(value, writer, base_flags, |_, _| Ok(()))
+    write_typed_payload_frame_with_prefix::<T, P, _, _>(value, writer, base_flags, no_prefix)
+}
+
+// A single function item per destination, independent of nominal and payload types.
+fn no_prefix<W: Write + ?Sized>(_: &mut W, _: usize) -> Result<(), Error> {
+    Ok(())
 }
 
 pub(super) fn write_typed_payload_frame_with_prefix<T, P, W, F>(
@@ -419,7 +428,7 @@ where
         writer,
         default_encode_flags(),
         Some(identity),
-        |_, _| Ok(()),
+        no_prefix,
     )
 }
 
@@ -436,14 +445,84 @@ where
     W: Write + ?Sized,
     F: FnOnce(&mut W, usize) -> Result<(), Error>,
 {
-    let _work = super::encode_work::ValueGuard::enter()?;
+    // Keep the work guard around both passes and the caller's prefix. The
+    // prefix can consume captured state and need not be repeatable.
+    let padding = payload_padding_for::<T>(base_flags);
+    let (_work, measured) = measure_prefixed_frame(
+        &value,
+        writer,
+        base_flags,
+        identity,
+        T::static_frame_name,
+        padding,
+        prefix,
+    )?;
+
+    // Only an unbounded, successfully prefixed frame may compute a dynamic identity.
+    let schema = measured
+        .bounded_schema
+        .unwrap_or_else(crate::schema::identity::frame_hash::<T>);
+    write_measured_frame(writer, &value, base_flags, measured, schema, padding)
+}
+
+fn measure_prefixed_frame<W: Write + ?Sized, F>(
+    payload: &dyn PayloadPass,
+    writer: &mut W,
+    base_flags: u8,
+    identity: Option<&'static str>,
+    static_name: fn() -> Option<&'static str>,
+    padding: usize,
+    prefix: F,
+) -> Result<(super::encode_work::ValueGuard, MeasuredFrame), Error>
+where
+    F: FnOnce(&mut W, usize) -> Result<(), Error>,
+{
+    // If measurement fails, retire this depth before the uncalled prefix
+    // drops its captures. On success the caller retains it through emission.
+    let work = super::encode_work::ValueGuard::enter()?;
+    let measured = measure_payload(payload, base_flags, identity, static_name)?;
+    let frame_len = Header::SIZE
+        .checked_add(padding)
+        .and_then(|size| size.checked_add(measured.payload_len))
+        .ok_or_else(|| Error::LengthMismatch)?;
+    prefix(writer, frame_len)?;
+    Ok((work, measured))
+}
+
+// Borrow a reference so even an unsized P can supply one shared entry point
+// per payload type. Prefix closures, nominal types and destination types then
+// share the same measurement code. Writes remain specialized in W.
+trait PayloadPass {
+    fn write_pass(&self, encoder: &mut Encoder<'_>) -> Result<(), Error>;
+}
+
+impl<P: SerializePayload + ?Sized> PayloadPass for &P {
+    fn write_pass(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+        (*self).serialize(encoder)
+    }
+}
+
+struct MeasuredFrame {
+    bounded_schema: Option<[u8; 16]>,
+    payload_len: usize,
+    wire_len: u64,
+    checksum: u64,
+    flags: u8,
+}
+
+fn measure_payload(
+    payload: &dyn PayloadPass,
+    base_flags: u8,
+    identity: Option<&'static str>,
+    static_name: fn() -> Option<&'static str>,
+) -> Result<MeasuredFrame, Error> {
     validate_layout_code(base_flags)?;
     // A bounded frame may not trigger dynamic identity construction, even when
     // an unrelated operation warmed the memo. Prepay literal hashing before
     // source serialization or output allocation; the digest uses fixed scratch.
     let bounded_schema = if super::charge_encode_prewrite(0)? {
         let name = identity
-            .or_else(T::static_frame_name)
+            .or_else(static_name)
             .ok_or_else(super::refuse_encode_source)?;
         super::charge_encode_prewrite(
             name.len()
@@ -460,35 +539,34 @@ where
     {
         let _flags = DecodeFlagsGuard::enter(base_flags);
         let mut encoder = Encoder::new(&mut first_payload);
-        value.serialize(&mut encoder)?;
+        payload.write_pass(&mut encoder)?;
     }
     let payload_len = first_payload.len;
     let payload_len_u64 = u64::try_from(payload_len).map_err(|_| Error::LengthMismatch)?;
     let first_checksum = first_payload.digest.sum64();
     let first_flags = finalized_encode_flags(base_flags, compact_len_used());
     drop(first_guard);
+    Ok(MeasuredFrame {
+        bounded_schema,
+        payload_len,
+        wire_len: payload_len_u64,
+        checksum: first_checksum,
+        flags: first_flags,
+    })
+}
 
-    let padding = payload_padding_for::<T>(base_flags);
-    let frame_len = Header::SIZE
-        .checked_add(padding)
-        .and_then(|size| size.checked_add(payload_len))
-        .ok_or_else(|| Error::LengthMismatch)?;
-    prefix(writer, frame_len)?;
-
-    let mut header = Header::new(
-        bounded_schema.unwrap_or_else(crate::schema::identity::frame_hash::<T>),
-        payload_len_u64,
-        first_checksum,
-    );
-    header.set_layout_code(first_flags);
-    header.write(&mut *writer)?;
-    let mut padding = padding;
-    const ZEROS: [u8; 64] = [0; 64];
-    while padding != 0 {
-        let chunk = padding.min(ZEROS.len());
-        writer.write_all(&ZEROS[..chunk])?;
-        padding -= chunk;
-    }
+fn write_measured_frame<W: Write + ?Sized>(
+    writer: &mut W,
+    payload: &dyn PayloadPass,
+    base_flags: u8,
+    measured: MeasuredFrame,
+    schema: [u8; 16],
+    padding: usize,
+) -> Result<(), Error> {
+    let payload_len = measured.payload_len;
+    let mut header = Header::new(schema, measured.wire_len, measured.checksum);
+    header.set_layout_code(measured.flags);
+    header.write_padded(writer, padding)?;
 
     let second_guard = EncodeContextGuard::enter();
     let mut second_payload = FramedPayloadWriter::new(writer);
@@ -497,7 +575,7 @@ where
         let result = {
             let _flags = DecodeFlagsGuard::enter(base_flags);
             let mut encoder = Encoder::new(&mut exact);
-            value.serialize(&mut encoder)
+            payload.write_pass(&mut encoder)
         };
         (result, exact.written_len(), exact.rejected_write())
     };
@@ -511,10 +589,10 @@ where
     if written_len != payload_len || second_payload.len != payload_len {
         return Err(Error::LengthMismatch);
     }
-    if second_checksum != first_checksum {
+    if second_checksum != measured.checksum {
         return Err(Error::ChecksumMismatch);
     }
-    if second_flags != first_flags {
+    if second_flags != measured.flags {
         return Err(Error::NonCanonicalEncoding);
     }
     Ok(())
@@ -573,6 +651,145 @@ mod tests {
     }
 
     #[test]
+    fn measurement_error_releases_depth_before_dropping_an_uncalled_prefix() {
+        use crate::core::{BoundedEncodeWorkError, EncodeWorkLimits, with_bounded_encode_work};
+        struct Probe<'a>(&'a Cell<bool>);
+        impl Drop for Probe<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .set(super::super::encode_work::ValueGuard::enter().is_ok());
+            }
+        }
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 4096,
+            max_byte_visits: 4096,
+            max_operations: 4096,
+            max_depth: 1,
+        };
+        let dropped = Cell::new(false);
+        let mut bytes = Vec::new();
+        let result = with_bounded_encode_work(limits, || {
+            let probe = Probe(&dropped);
+            write_typed_payload_frame_with_prefix::<u8, _, _, _>(
+                &1_u8,
+                &mut bytes,
+                u8::MAX,
+                move |_, _| {
+                    drop(probe);
+                    panic!("invalid layout must precede the prefix")
+                },
+            )
+        });
+        assert!(matches!(result, Err(BoundedEncodeWorkError::Codec(_))));
+        assert!(dropped.get());
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn shared_prefix_checks_the_complete_comparison_window_before_replay() {
+        for flags in layouts() {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            let visits = Cell::new(0);
+            let value = Leaf(&visits);
+            let mut frame = Vec::new();
+            write_typed_payload_frame::<Leaf<'_>, _, _>(&value, &mut frame, flags).unwrap();
+            assert_eq!(visits.get(), 2);
+            let mut expected = frame.len().to_le_bytes().to_vec();
+            expected.extend_from_slice(&frame);
+            for truncated in [true, false] {
+                visits.set(0);
+                let end = expected.len() - usize::from(truncated);
+                let (result, exact) = Encoder::compare_against(&expected[..end], |writer| {
+                    write_frame_with_prefix(&value, writer, |writer, length| {
+                        assert_eq!(visits.get(), 1);
+                        assert_eq!(length, frame.len());
+                        writer.write_all(&length.to_le_bytes())?;
+                        Ok(())
+                    })
+                });
+                if truncated {
+                    assert!(matches!(result, Err(Error::NonCanonicalEncoding)));
+                    assert!(exact.mismatched());
+                    assert_eq!(visits.get(), 1);
+                } else {
+                    result.unwrap();
+                    assert!(exact.is_complete());
+                    assert_eq!(visits.get(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_frame_preserves_nominal_identity_and_prefix_order_for_erased_io() {
+        for flags in layouts() {
+            let visits = Cell::new(0);
+            let leaf = Leaf(&visits);
+            let payload: &dyn SerializePayload = &leaf;
+            let mut bytes = Vec::new();
+            let writer: &mut dyn Write = &mut bytes;
+            let expected =
+                frame_bare_with_header_flags::<u8>(&[0xab], finalized_encode_flags(flags, false))
+                    .unwrap();
+            let prefix = Box::new([0x1a, 0x2b]);
+            write_typed_payload_frame_with_prefix::<u8, _, _, _>(
+                payload,
+                writer,
+                flags,
+                |writer, length| {
+                    assert_eq!(visits.get(), 1);
+                    assert_eq!(length, expected.len());
+                    writer.write_all(prefix.as_slice())?;
+                    drop(prefix);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(visits.get(), 2);
+            assert_eq!(&bytes[..2], &[0x1a, 0x2b]);
+            assert_eq!(&bytes[2..], expected);
+        }
+    }
+
+    #[test]
+    fn streamed_frame_refuses_bounded_identity_work_before_visiting_the_source() {
+        use crate::core::{
+            BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+        };
+
+        let visits = Cell::new(0);
+        let mut bytes = Vec::new();
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 4096,
+            max_byte_visits: 1,
+            max_operations: 4096,
+            max_depth: 16,
+        };
+        // A primitive declares a nominal name but no literal frame name.
+        // Without an explicit identity, refusal precedes the hash-work check.
+        for (identity, expected) in [
+            (None, EncodeWorkRefusal::Source),
+            (Some("u8"), EncodeWorkRefusal::ByteVisits),
+        ] {
+            let result = with_bounded_encode_work(limits, || {
+                write_typed_payload_frame_with_identity_and_prefix::<u8, _, _, _>(
+                    &Leaf(&visits),
+                    &mut bytes,
+                    default_encode_flags(),
+                    identity,
+                    |_, _| panic!("a refused identity must precede the prefix"),
+                )
+            });
+            assert!(matches!(
+                result,
+                Err(BoundedEncodeWorkError::Refused(actual)) if actual == expected
+            ));
+            assert_eq!(visits.get(), 0);
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
     fn nested_prefixed_frames_measure_each_leaf_once_and_preserve_wire_bytes() {
         for flags in layouts() {
             let _flags = DecodeFlagsGuard::enter(flags);
@@ -624,6 +841,66 @@ mod tests {
                 "each streamed frame retains its two checked passes"
             );
         }
+    }
+
+    #[test]
+    fn scratch_frames_visit_once_without_consuming_immutable_stream_slots() {
+        use crate::core::{write_fixed_len_prefixed, write_len_prefixed};
+
+        #[derive(crate::NoritoSchema)]
+        #[norito_schema(name = "norito.test.core.encode_frames.Inside")]
+        struct Inside<'a>(&'a Cell<usize>);
+        impl SerializePayload for Inside<'_> {
+            fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+                self.0.set(self.0.get() + 1);
+                write_len_prefixed(writer, &7_u32)
+            }
+        }
+        struct Row<'a>(Framed<Inside<'a>>);
+        impl SerializePayload for Row<'_> {
+            fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+                self.0.serialize(writer)?;
+                // The table records this one-byte sibling, never the four-byte
+                // field inside the independently framed value above.
+                write_len_prefixed(writer, &9_u8)
+            }
+        }
+        struct Record<'a>(Row<'a>);
+        impl SerializePayload for Record<'_> {
+            fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+                write_fixed_len_prefixed(writer, &self.0)
+            }
+        }
+        let _flags = DecodeFlagsGuard::enter(default_encode_flags());
+        let visits = Cell::new(0);
+        let record = Record(Row(Framed(Inside(&visits))));
+        let mut expected = Vec::new();
+        crate::core::serialize_to_writer(&record, &mut expected).unwrap();
+        let len = expected.len();
+        let mut bytes = vec![0xa5; len + 1];
+        for cap in [0, len - 4, len - 1, len, len + 1] {
+            visits.set(0);
+            bytes.fill(0xa5);
+            let used =
+                crate::codec::encode_adaptive_into_scratch(&record, &mut bytes[..cap]).unwrap();
+            assert_eq!(used, (cap >= len).then_some(len));
+            if used.is_some() {
+                assert_eq!(visits.get(), 1);
+                assert_eq!(&bytes[..len], expected);
+                assert_eq!(bytes[len], 0xa5);
+            }
+        }
+        visits.set(0);
+        let mut streamed = Vec::new();
+        Encoder::new(&mut streamed)
+            .write_immutable_payload(&record)
+            .unwrap();
+        assert_eq!(streamed, expected);
+        assert_eq!(
+            visits.get(),
+            3,
+            "one measurement and two streamed frame visits"
+        );
     }
 
     #[test]

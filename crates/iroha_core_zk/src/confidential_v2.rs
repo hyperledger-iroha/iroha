@@ -1250,7 +1250,25 @@ fn validate_confidential_tree_len_v3(commitments: &[[u8; 32]]) -> Result<(), Str
     Ok(())
 }
 fn merkle_parent_v3(left: Scalar, right: Scalar) -> Scalar {
+    #[cfg(test)]
+    CONFIDENTIAL_MERKLE_PARENT_HASH_CALLS_V3.with(|calls| {
+        calls.set(calls.get().saturating_add(1));
+    });
     confidential_poseidon_hash_v3(CONFIDENTIAL_POSEIDON_MERKLE_NODE_DOMAIN_V3, &[left, right])
+}
+#[cfg(test)]
+std::thread_local! {
+    #[cfg(test)]
+    static CONFIDENTIAL_MERKLE_PARENT_HASH_CALLS_V3: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn reset_confidential_merkle_parent_hash_calls_v3() {
+    CONFIDENTIAL_MERKLE_PARENT_HASH_CALLS_V3.with(|calls| calls.set(0));
+}
+#[cfg(test)]
+fn confidential_merkle_parent_hash_calls_v3() -> usize {
+    CONFIDENTIAL_MERKLE_PARENT_HASH_CALLS_V3.with(std::cell::Cell::get)
 }
 fn confidential_empty_subtree_roots_v3() -> [Scalar; CONFIDENTIAL_TREE_DEPTH_V2 + 1] {
     static ROOTS: std::sync::OnceLock<[Scalar; CONFIDENTIAL_TREE_DEPTH_V2 + 1]> =
@@ -1330,14 +1348,104 @@ fn confidential_subtree_root_v3(
 }
 /// Compute the fixed-tree root using V3 leaf and internal-node domains.
 ///
+/// The result is the last root of [`compute_confidential_prefix_roots_v2`] (the
+/// canonical empty root for no commitments), computed in linear time: every
+/// commitment but the last only updates the incremental frontier, and the last
+/// one is appended across every level to produce the root.
+///
 /// # Errors
 ///
 /// Returns an error if the commitment prefix exceeds the fixed tree capacity,
 /// contains a zero or noncanonical commitment, or its incremental frontier
 /// cannot be constructed.
 pub fn compute_confidential_root_v3(commitments: &[[u8; 32]]) -> Result<[u8; 32], String> {
-    let roots = compute_confidential_prefix_roots_v3(commitments)?;
-    Ok(roots.last().copied().unwrap_or_else(poseidon_empty_root_v2))
+    validate_confidential_tree_len_v3(commitments)?;
+    let Some((last, earlier)) = commitments.split_last() else {
+        return Ok(poseidon_empty_root_v2());
+    };
+    let empty_roots = confidential_empty_subtree_roots_v3();
+    let mut frontier = [None; CONFIDENTIAL_TREE_DEPTH_V2];
+    for (leaf_index, commitment) in earlier.iter().copied().enumerate() {
+        let node = confidential_commitment_leaf_v3(commitment, leaf_index)?;
+        push_confidential_tree_leaf_v3(leaf_index, node, &mut frontier)?;
+    }
+    let last_index = earlier.len();
+    let node = confidential_commitment_leaf_v3(*last, last_index)?;
+    let root = append_confidential_tree_leaf_v3(last_index, node, &mut frontier, &empty_roots)?;
+    Ok(scalar_to_repr_bytes(root))
+}
+/// Fold one leaf into the incremental frontier without computing its prefix root.
+///
+/// This makes exactly the frontier updates and frontier check of
+/// `append_confidential_tree_leaf_v3` at the same position: while the leaf's
+/// subtree is a right child it merges with the stored left sibling and clears
+/// that slot, then stores the subtree at the first level where it is a left
+/// child. The hashes above that level only produce the prefix root, which the
+/// append returns and this fold omits.
+fn push_confidential_tree_leaf_v3(
+    mut position: usize,
+    mut node: Scalar,
+    frontier: &mut [Option<Scalar>; CONFIDENTIAL_TREE_DEPTH_V2],
+) -> Result<(), String> {
+    for (level, slot) in frontier.iter_mut().enumerate() {
+        if position & 1 == 0 {
+            *slot = Some(node);
+            return Ok(());
+        }
+        let left = slot
+            .take()
+            .ok_or_else(|| format!("missing confidential tree frontier at level {level}"))?;
+        node = merkle_parent_v3(left, node);
+        position >>= 1;
+    }
+    Ok(())
+}
+/// Compute the canonical root after each requested non-empty commitment prefix.
+///
+/// `prefix_lengths` must be strictly increasing and within the commitment
+/// count. Entry `i` of the result is entry `prefix_lengths[i] - 1` of
+/// [`compute_confidential_prefix_roots_v2`]. Every commitment is validated and
+/// folded into the incremental frontier once, and only a requested prefix walks
+/// every level to produce its root, so the work is linear in the commitment
+/// count plus the fixed depth per requested root.
+///
+/// # Errors
+///
+/// Returns an error if the commitment prefix exceeds the fixed tree capacity,
+/// the requested lengths are not strictly increasing within the commitment
+/// count, or any commitment (requested or not) is zero or noncanonical.
+/// Capacity and commitment errors are those of
+/// [`compute_confidential_prefix_roots_v2`].
+pub fn compute_confidential_prefix_roots_at_v2(
+    commitments: &[[u8; 32]],
+    prefix_lengths: &[usize],
+) -> Result<Vec<[u8; 32]>, String> {
+    validate_confidential_tree_len_v3(commitments)?;
+    let mut previous = 0;
+    for &length in prefix_lengths {
+        if length <= previous || length > commitments.len() {
+            return Err(format!(
+                "confidential prefix lengths must be strictly increasing within 1..={}",
+                commitments.len()
+            ));
+        }
+        previous = length;
+    }
+    let empty_roots = confidential_empty_subtree_roots_v3();
+    let mut frontier = [None; CONFIDENTIAL_TREE_DEPTH_V2];
+    let mut requested = prefix_lengths.iter().copied().peekable();
+    let mut roots = Vec::with_capacity(prefix_lengths.len());
+    for (leaf_index, commitment) in commitments.iter().copied().enumerate() {
+        let node = confidential_commitment_leaf_v3(commitment, leaf_index)?;
+        if requested.next_if_eq(&(leaf_index + 1)).is_some() {
+            let root =
+                append_confidential_tree_leaf_v3(leaf_index, node, &mut frontier, &empty_roots)?;
+            roots.push(scalar_to_repr_bytes(root));
+        } else {
+            push_confidential_tree_leaf_v3(leaf_index, node, &mut frontier)?;
+        }
+    }
+    Ok(roots)
 }
 fn append_confidential_tree_leaf_v3(
     mut position: usize,

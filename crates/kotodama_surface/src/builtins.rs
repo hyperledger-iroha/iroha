@@ -473,7 +473,8 @@ pub enum Builtin {
     SetAssetTransferDailyLimit,
     /// Set or remove an account asset's holding limit.
     SetAssetHoldingLimit,
-    /// Propose an alias account-recovery replacement for a request generation.
+    /// Propose an alias account-recovery replacement controller (canonical Norito
+    /// `AccountController` bytes) for a request generation.
     AccountRecoveryPropose,
     /// Approve an alias account-recovery request generation.
     AccountRecoveryApprove,
@@ -2457,9 +2458,8 @@ impl Builtin {
             }
             Self::QueryPageDomains => S::new(&["int", "int"], "QueryPage<DomainView>"),
             Self::QueryPageNfts => S::new(&["int", "int"], "QueryPage<NftView>"),
-            Self::QueryGetParameter | Self::QueryGetContractInstance => {
-                S::new(&["Name|bytes"], "bytes")
-            }
+            Self::QueryGetParameter => S::new(&["Name"], "bytes"),
+            Self::QueryGetContractInstance => S::new(&["Name|bytes"], "bytes"),
             Self::BuildSubmitBallotInline => S::new(
                 &["string", "bytes", "bytes", "string", "bytes", "bytes"],
                 "bytes",
@@ -2529,7 +2529,7 @@ impl Builtin {
                 &["AccountId", "AssetDefinitionId", "Option<quantity>"],
                 "()",
             ),
-            Self::AccountRecoveryPropose => S::new(&["string", "AccountId", "int"], "()"),
+            Self::AccountRecoveryPropose => S::new(&["string", "bytes", "int"], "()"),
             Self::AccountRecoveryApprove
             | Self::AccountRecoveryCancel
             | Self::AccountRecoveryFinalize => S::new(&["string", "int"], "()"),
@@ -3607,7 +3607,7 @@ mod tests {
                 "account_recovery_propose",
                 "ledger::account::recovery::propose",
                 s::SYSCALL_ACCOUNT_RECOVERY_PROPOSE,
-                &["string", "AccountId", "int"][..],
+                &["string", "bytes", "int"][..],
                 &["alias", "replacement", "request_generation"][..],
             ),
             (
@@ -3809,6 +3809,11 @@ mod tests {
     }
     #[test]
     fn projected_core_query_registry_is_typed_and_pages_are_named_only() {
+        assert_eq!(Builtin::QueryGetParameter.signature().parameters, &["Name"]);
+        assert_eq!(
+            Builtin::QueryGetContractInstance.signature().parameters,
+            &["Name|bytes"]
+        );
         for (singular, plural, id, view) in [
             (
                 Builtin::QueryGetAccount,

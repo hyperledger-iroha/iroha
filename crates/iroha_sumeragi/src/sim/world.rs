@@ -318,6 +318,10 @@ pub struct Stats {
     pub evidence: u64,
     /// Proposals broadcast by honest leaders.
     pub proposals: u64,
+    /// Body writes refused because the body-store device was full (`Profile::body_capacity`).
+    pub capacity_refusals: u64,
+    /// Stored bodies a host dropped in the lock-superseded release (§7.4 body durability).
+    pub released_bodies: u64,
 }
 
 /// Submitted transactions of an instance: id → (submitted at, poison, committed at).
@@ -976,6 +980,25 @@ impl World {
         let is_tick = matches!(event, Event::Tick);
         let clock_refusal = self.clock_guard_failure(r, &event);
         let rep = &mut self.replicas[r];
+        // F37 must get past transport and ingress while an honest Core is still at
+        // the attacked height. A stale copy after the exact QC committed is insufficient.
+        #[cfg(test)]
+        if !byz
+            && self.adv.over_received.is_none()
+            && let Event::Message {
+                msg: WireMessage::Qc(qc),
+                ..
+            } = &event
+            && qc.kind == crate::message::VoteKind::Commit
+            && qc.height == rep.height
+            && qc.signers.count_ones() == self.instances[rep.inst].committee(qc.height).q() + 1
+            && rep
+                .host
+                .core()
+                .is_some_and(|core| core.status().committed_height < qc.height)
+        {
+            self.adv.over_received = Some(qc.clone());
+        }
         let before = rep.crypto.pairings();
         let actions = rep.host.handle(local_now, event);
         let after_wake = core_wakeup(&*rep.host);
@@ -1423,7 +1446,7 @@ impl World {
         for peer in peers {
             self.net_send(r, peer, Rc::clone(&manifest), at);
         }
-        for index in 0..shape.chunk_count() {
+        for index in std::iter::successors(Some(0), |&i| shape.next_interleaved_chunk(i)) {
             let range = shape.chunk_range(index).unwrap();
             let mut bytes =
                 crate::availability::RowBytes::from_untrusted(encoded.codeword()[range].to_vec())
@@ -2182,6 +2205,14 @@ impl World {
                     self.replicas[r].bodies.insert(bh, *block);
                 }
             }
+            OwnedWrite::Release(height, hashes) => {
+                let before = self.replicas[r].bodies.len();
+                self.replicas[r]
+                    .bodies
+                    .retain(|bh, body| body.header().height != height || !hashes.contains(bh));
+                let released = before - self.replicas[r].bodies.len();
+                self.stats.released_bodies += u64::try_from(released).unwrap_or(u64::MAX);
+            }
             OwnedWrite::Append(entry) => {
                 let height = entry.0.header().height;
                 let stored = u64::try_from(self.replicas[r].store.len()).unwrap_or(u64::MAX);
@@ -2200,6 +2231,35 @@ impl World {
             }
         }
         true
+    }
+
+    /// Whether the body-store device of replica `r` has room for `block` beside the durable
+    /// bodies of its unapplied heights (a body already stored always fits). A refusal is
+    /// counted and reported to the host like any failed write.
+    fn body_fits(&mut self, r: usize, block: &AvailableBody) -> bool {
+        let m = self.replicas[r].machine;
+        let Some(capacity) = self.machines[m].profile.body_capacity else {
+            return true;
+        };
+        let rep = &self.replicas[r];
+        if rep.bodies.contains_key(&block.hash(&self.hasher)) {
+            return true;
+        }
+        let size = |body: &AvailableBody| {
+            u64::try_from(body.payload().as_slice().len()).unwrap_or(u64::MAX)
+        };
+        let applied = rep.applied.0;
+        let held: u64 = rep
+            .bodies
+            .values()
+            .filter(|body| body.header().height > applied)
+            .map(size)
+            .sum();
+        let fits = held.saturating_add(size(block)) <= capacity;
+        if !fits {
+            self.stats.capacity_refusals += 1;
+        }
+        fits
     }
 
     /// A write of the device: its latency, and whether it succeeds (F27 failures are reported
@@ -2241,6 +2301,7 @@ impl World {
             }
             Op::WriteBody { op, block } => {
                 let (latency, ok) = self.owned_write(m, 0);
+                let ok = ok && self.body_fits(r, &block);
                 let write = OwnedWrite::Body(block);
                 let (id, when) =
                     self.replicas[r]
@@ -2356,6 +2417,15 @@ impl World {
                     exec_budget_ms,
                     at,
                 );
+            }
+            Op::Release { op, height, hashes } => {
+                let (latency, ok) = self.owned_write(m, 0);
+                let write = OwnedWrite::Release(height, hashes);
+                let (id, when) =
+                    self.replicas[r]
+                        .io
+                        .write(at, latency, Write::Owned { op, ok, write });
+                self.schedule(when, Ev::IoDone { r, epoch, id });
             }
             Op::Reject { block_hash } => {
                 self.replicas[r].exec.prepared = None;
@@ -2518,6 +2588,19 @@ impl World {
                 now: local_now,
                 fifo_ingress: self.machines[m].profile.fifo_ingress
                     || cfg!(sumeragi_mutation = "ML12"),
+                body_capacity: self.machines[m].profile.body_capacity,
+                stored_bodies: {
+                    let rep = &self.replicas[r];
+                    let applied = rep
+                        .store
+                        .last()
+                        .map_or(0, |(block, _)| block.header().height);
+                    rep.bodies
+                        .values()
+                        .filter(|body| body.header().height > applied)
+                        .cloned()
+                        .collect()
+                },
             };
             let started = self.replicas[r].host.start(start);
             match started {
@@ -2762,6 +2845,13 @@ impl World {
                     for durable in self.replicas[r].records.values_mut() {
                         if let Some(qc) = durable.record.parent_commit_qc.as_mut() {
                             qc.block_hash = Hash32([0x66; 32]);
+                            // Model the durable proposal reservation before successful
+                            // signing. A completed signature binds the original parent,
+                            // so keeping it here would exercise R1 corruption before R5.
+                            #[cfg(not(sumeragi_mutation = "MS32f"))]
+                            {
+                                durable.record.proposal_signature = None;
+                            }
                             if let Ok(bytes) = durable.record.encode(&hasher) {
                                 durable.bytes = bytes;
                             }
@@ -2798,7 +2888,11 @@ impl World {
             .iter()
             .map(|k| SimSigner::new(k.clone(), None, std::sync::Arc::clone(&self.log)))
             .collect();
-        let chain = super::oracle::build_chain(&inst, &signers, len, &self.hasher);
+        let certifiers: Vec<PublicKey> = holders
+            .iter()
+            .flat_map(|&m| self.machines[m].keys.iter().cloned())
+            .collect();
+        let chain = super::oracle::build_chain(&inst, &signers, &certifiers, len, &self.hasher);
         // The pre-built history was exposed long ago.
         for (_, qc) in &chain {
             let msg = qc.preimage();
@@ -2879,6 +2973,7 @@ fn describe_op(op: &Op) -> String {
         Op::Append { op, block, .. } => format!("append#{op} h{}", block.header().height),
         Op::Commit { op, block, .. } => format!("commit#{op} h{}", block.header().height),
         Op::Build { req, .. } => format!("build req{req}"),
+        Op::Release { op, height, hashes } => format!("release#{op} h{height} x{}", hashes.len()),
         Op::Reject { .. } => "reject".to_owned(),
         Op::Effect(effect) => summarize(std::slice::from_ref(&**effect)),
     }

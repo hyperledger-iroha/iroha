@@ -6,7 +6,8 @@ import { API } from "typescript/unstable/sync";
 
 const files = new Map();
 const snapshots = [];
-const api = new API({ fs: { readFile: (name) => files.get(name) } });
+// TypeScript requests slash-separated paths even for native Windows projects.
+const api = new API({ fs: { readFile: (name) => files.get(path.normalize(name)) } });
 let nextProject = 0;
 
 after(() => {

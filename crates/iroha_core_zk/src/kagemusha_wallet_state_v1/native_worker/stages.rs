@@ -53,7 +53,7 @@ pub(super) enum SessionSourceV1 {
 // macro shares the scheduler only; every proof/restore dispatch remains static.
 macro_rules! chain {
     ($worker:expr, $route:expr, $owner:expr, $session:expr, $restored:expr, $checkpoints:expr,
-     $cancel:expr, $public:expr, $order:ident, $family:ident) => {{
+     $cancel:expr, $public:expr, $family:ident) => {{
         let owner = $owner;
         #[cfg(test)]
         eprintln!(
@@ -205,8 +205,13 @@ macro_rules! chain {
                 $cancel.check()?;
                 fold_metrics::enter(FoldPhaseV1::Prove);
                 let source = a.as_ref().ok_or(Error::Proof("native A source"))?;
-                let next = proof(call_wrapper!(
-                    $order, session, source, key, fold, config, $cancel
+                let next = proof(session.wrapper(
+                    &key,
+                    source,
+                    fresh_fold_tape::<Eq>($cancel.prover_token())?,
+                    &fold,
+                    ProverRandomness::os(),
+                    config,
                 ))?;
                 proof(session.encode_wrapper_checkpoint_cancellable(
                     &next,
@@ -227,8 +232,13 @@ macro_rules! chain {
                 $cancel.check()?;
                 fold_metrics::enter(FoldPhaseV1::Prove);
                 let source = w.as_ref().ok_or(Error::Proof("native W source"))?;
-                let next = proof(call_advance!(
-                    $order, session, source, key, fold, config, $cancel
+                let next = proof(session.advance(
+                    &key,
+                    source,
+                    fresh_fold_tape::<Ep>($cancel.prover_token())?,
+                    &fold,
+                    ProverRandomness::os(),
+                    config,
                 ))?;
                 proof(session.encode_a_checkpoint_cancellable(
                     &next,
@@ -254,50 +264,6 @@ macro_rules! chain {
             )
         }
     }};
-}
-macro_rules! call_wrapper {
-    (source_first,$session:ident,$source:ident,$key:ident,$fold:ident,$config:ident,$cancel:expr) => {
-        $session.wrapper(
-            $source,
-            &$key,
-            fresh_fold_tape::<Eq>($cancel.prover_token())?,
-            &$fold,
-            ProverRandomness::os(),
-            $config,
-        )
-    };
-    (key_first,$session:ident,$source:ident,$key:ident,$fold:ident,$config:ident,$cancel:expr) => {
-        $session.wrapper(
-            &$key,
-            $source,
-            fresh_fold_tape::<Eq>($cancel.prover_token())?,
-            &$fold,
-            ProverRandomness::os(),
-            $config,
-        )
-    };
-}
-macro_rules! call_advance {
-    (source_first,$session:ident,$source:ident,$key:ident,$fold:ident,$config:ident,$cancel:expr) => {
-        $session.advance(
-            $source,
-            &$key,
-            fresh_fold_tape::<Ep>($cancel.prover_token())?,
-            &$fold,
-            ProverRandomness::os(),
-            $config,
-        )
-    };
-    (key_first,$session:ident,$source:ident,$key:ident,$fold:ident,$config:ident,$cancel:expr) => {
-        $session.advance(
-            &$key,
-            $source,
-            fresh_fold_tape::<Ep>($cancel.prover_token())?,
-            &$fold,
-            ProverRandomness::os(),
-            $config,
-        )
-    };
 }
 
 // Bootstrap's terminal forwards its single Q opening; Load, Unload and Retiring fold their
@@ -481,7 +447,6 @@ impl NativeFoldWorkerV1 {
                 checkpoints,
                 cancellation,
                 public,
-                source_first,
                 Send
             ),
             QualifiedOperationOwnerV1::Receive(owner) => chain!(
@@ -493,7 +458,6 @@ impl NativeFoldWorkerV1 {
                 checkpoints,
                 cancellation,
                 public,
-                key_first,
                 Receive
             ),
             QualifiedOperationOwnerV1::Archive(owner) => chain!(
@@ -505,7 +469,6 @@ impl NativeFoldWorkerV1 {
                 checkpoints,
                 cancellation,
                 public,
-                key_first,
                 Archive
             ),
             QualifiedOperationOwnerV1::Consuming(owner) => single!(
@@ -531,7 +494,6 @@ impl NativeFoldWorkerV1 {
                 checkpoints,
                 cancellation,
                 public,
-                source_first,
                 Refresh
             ),
         })

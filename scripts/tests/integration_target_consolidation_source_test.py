@@ -35,7 +35,6 @@ class WaveTwoTarget:
 XTASK_MODULES = tuple(
     (name, f"{name}.rs")
     for name in (
-        "address_vectors",
         "android_dashboard_parity_cli",
         "codec_rans_tables",
         "da_proof_bench",
@@ -62,8 +61,6 @@ XTASK_MODULES = tuple(
 XTASK_TESTS = tuple(
     line.strip()
     for line in """
-address_vectors::address_vectors_verify_defaults
-address_vectors::address_vectors_write_custom_path
 android_dashboard_parity_cli::dashboard_parity_cli_respects_cli_overrides
 codec_rans_tables::rans_tables_generation_is_deterministic
 codec_rans_tables::verify_tables_detects_tampering
@@ -89,6 +86,8 @@ soradns_cli::soradns_acme_plan_supports_taira_mon_pretty_suffix
 sorafs_fetch_fixture::sorafs_fetch_fixture_copies_and_verifies_local_files
 soranet_bug_bounty::bug_bounty_pack_is_emitted
 soranet_chaos::soranet_chaos_kit_and_report_round_trip
+soranet_chaos::a_dry_run_changes_nothing_and_records_nothing
+soranet_chaos::an_interrupted_drill_ends_its_fault_and_reports_no_detection
 soranet_gateway_billing::soranet_gateway_billing_runs_end_to_end
 soranet_gateway_m0::soranet_gateway_m0_pack_is_deterministic
 soranet_gateway_m1::soranet_gateway_m1_bundle_is_emitted
@@ -149,6 +148,8 @@ schema_json::test_enum_with_norito_rename_all
 schema_json::test_enum_codec_attr
 struct_with_generic_bounds::check_generic
 struct_with_named_fields::named_fields
+struct_with_named_fields::derived_field_descriptors_preserve_identifiers_and_generic_types
+struct_with_named_fields::explicit_field_names_match_norito_json_in_either_attribute_order
 struct_with_unnamed_fields::unnamed
 transparent_types::transparent_types
 """.splitlines()
@@ -253,6 +254,7 @@ WAVE_TWO_TARGETS = (
         target="kat_vectors",
         root="kat_vectors.rs",
         modules=(("pq_kat", "pq_kat.rs"),),
+        required_features=("pqc",),
     ),
     WaveTwoTarget(
         package="mochi/mochi-core",

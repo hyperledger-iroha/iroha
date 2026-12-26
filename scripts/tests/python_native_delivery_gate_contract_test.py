@@ -1,8 +1,7 @@
-"""Actual maintained source-pin dispatch controls; no build/native evidence.
+"""Exercise the privacy gate's distribution inventory and source-pin dispatch.
 
-The privacy corridor already has an explicitly inert interpreter harness. These
-controls exercise that added command only; its sentinel is deliberately not a
-production source identity or ABI claim.
+These controls use distribution metadata and an inert interpreter harness.
+They do not qualify a native build.
 """
 
 from __future__ import annotations
@@ -10,6 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 from native_bash_fixture import bash_executable
@@ -19,6 +19,60 @@ ROOT = Path(__file__).resolve().parents[2]
 PRIVACY = ROOT / "ci/check_privacy_python_sdk.sh"
 HARNESS = ROOT / "ci/privacy_sdk_cargo_lockfile_test.sh"
 BASH = bash_executable()
+
+
+def check_distributions(tmp_path, lock, names, *, include_sdk=False):
+    """Run the production shell function without installing or importing a wheel."""
+    site = tmp_path / "venv/site-packages"
+    site.mkdir(parents=True)
+    for name in names:
+        metadata = site / f"{name}-1.dist-info/METADATA"
+        metadata.parent.mkdir()
+        metadata.write_text(f"Name: {name}\nVersion: 1\n")
+    source = PRIVACY.read_text()
+    start = source.index("assert_expected_venv_distributions() {")
+    end = source.index("\nPY\n}", start) + len("\nPY\n}")
+    command = source[start:end] + f"\nassert_expected_venv_distributions {int(include_sdk)}\n"
+    return subprocess.run(
+        [BASH, "-eu", "-c", command], capture_output=True, text=True, timeout=15,
+        env=dict(os.environ, PYTHON_BIN=Path(sys.executable).as_posix(),
+                 VENV_DIR=site.parent.as_posix(), REQUIREMENTS_LOCKFILE=lock.as_posix(),
+                 BOOTSTRAP_VENV_DISTRIBUTIONS='["pip"]'),
+    )
+
+
+@pytest.mark.parametrize("include_sdk", [False, True])
+def test_privacy_distribution_inventory_matches_the_platform_lock(tmp_path, include_sdk):
+    lock = ROOT / "python/iroha_python/requirements-ci.lock"
+    names = {line.split("==", 1)[0] for line in lock.read_text().splitlines()
+             if line and line[0].isalnum()}
+    if sys.platform != "win32":
+        names.remove("colorama")
+    if include_sdk:
+        names.update(("iroha_native", "iroha_python"))
+    result = check_distributions(tmp_path, lock, names | {"pip"}, include_sdk=include_sdk)
+    assert result.returncode == 0, result.stderr
+
+
+def test_privacy_distribution_inventory_rejects_wrong_platform_set(tmp_path):
+    lock = tmp_path / "requirements.lock"
+    lock.write_text('wheel==1\ncolorama==0.4.6 ; sys_platform == "win32"\n')
+    names = ["pip", "wheel"]
+    if sys.platform != "win32":
+        names.append("colorama")
+    result = check_distributions(tmp_path, lock, names)
+    assert result.returncode != 0
+    field = "missing" if sys.platform == "win32" else "extra"
+    assert f"{field}=['colorama']" in result.stderr
+
+
+@pytest.mark.parametrize("marker", ['python_version >= "3.12"', 'sys_platform == "win32" or extra == "x"'])
+def test_privacy_distribution_inventory_rejects_unsupported_markers(tmp_path, marker):
+    lock = tmp_path / "requirements.lock"
+    lock.write_text(f"wheel==1\ncolorama==0.4.6 ; {marker}\n")
+    result = check_distributions(tmp_path, lock, ["pip", "wheel", "colorama"])
+    assert result.returncode != 0
+    assert "unsupported requirement or environment marker" in result.stderr
 
 
 def dispatch_script() -> str:
@@ -120,7 +174,7 @@ def test_production_pin_is_unconditional_and_original_privacy_transcript_asserti
         "Python SDK gate call inventory/order drifted", "Maturin Python transcript drifted",
         "pure SDK offline wheel build transcript drifted", "pure SDK preflight transcript drifted",
         "private wheel installation transcript drifted", "installed wheel verification transcript drifted",
-        "ABI33 record transcript drifted", "ABI33 verification transcript drifted",
+        "native ABI record transcript drifted", "native ABI verification transcript drifted",
         "installed-package pytest transcript drifted",
     ):
         assert assertion in harness

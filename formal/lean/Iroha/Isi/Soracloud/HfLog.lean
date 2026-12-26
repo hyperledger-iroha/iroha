@@ -80,7 +80,7 @@ theorem rebound_log {a x p m} {w w' : W} (hl : LogOk w.fam) (h : Rebound a x p m
 
 theorem boughtIn_log {a x p o} {w w' : W} (hl : LogOk w.fam) (h : BoughtIn a x p o w w') :
     LogOk w'.fam := by
-  obtain ⟨_, plan, _, v, hv, paid, _, _, _, n, hn, rfl⟩ := h
+  obtain ⟨_, _, _, plan, _, v, hv, paid, _, _, _, n, hn, rfl⟩ := h
   obtain ⟨e1, e2⟩ := refunded_log hv
   have hlv : LogOk v.fam := hl.same e1 e2
   exact hlv.log (s' := (v.fam.putMember _).putPool _) rfl rfl hn

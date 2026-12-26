@@ -22,7 +22,6 @@ from .address import (
     AccountAddressError,
     CurveId,
     MultisigMember,
-    MultisigControllerPayload,
 )
 from .numeric_v1 import (
     INT_MAX,
@@ -84,6 +83,32 @@ from .kaigi import (
     encode_report_kaigi_relay_health_instruction_v1,
     encode_set_kaigi_relay_manifest_instruction_v1,
 )
+from .kaigi_participation import KaigiCallViewV1, KaigiDepositV1, KaigiParticipationV1
+from .kaigi_private import (
+    KAIGI_STALE_ROSTER_ROOT_ERROR_V1,
+    KAIGI_STALE_USAGE_CONTEXT_ERROR_V1,
+    KaigiBlindingV1,
+    KaigiCallStateV1,
+    KaigiPrivateCallsV1,
+    KaigiProofArtifactsV1,
+    KaigiProofErrorCodeV1,
+    KaigiProofErrorV1,
+    KaigiProofOutputsV1,
+    KaigiProofsV1,
+    KaigiStaleStateV1,
+    KaigiStatementV1,
+)
+from .kaigi_session import (
+    KAIGI_CLAIM_WINDOW_MAX_MS_V1,
+    KAIGI_CLAIM_WINDOW_MIN_MS_V1,
+    KaigiCallInstanceV1,
+    KaigiMediaKeyIdV1,
+    KaigiSessionCallsV1,
+    KaigiTariffV1,
+    KaigiUsageVoucherBodyV1,
+    KaigiUsageVoucherV1,
+    KaigiVoucherKeyV1,
+)
 from .privacy_wallet_worker import (
     IronwoodRecipientV1,
     PRIVACY_WORKER_OPERATION_SCHEMAS_V1,
@@ -100,6 +125,9 @@ from .privacy_wallet_worker import (
     PRIVACY_WALLET_WORKER_PROTOCOL_VERSION_V1,
     PrivateSettlementPreparedProofV1,
     PrivateSettlementWalletLeaseV1,
+    PrivacyWalletRoleVaultLockedV1,
+    PrivacyWalletRoleVaultOpenV1,
+    PrivacyWalletRoleVaultStatusV1,
     PrivacyWalletSignedActionV1,
     PrivacyWalletWitnessBindingV1,
     PrivacyWalletWitnessHandleV1,
@@ -245,6 +273,7 @@ if _TYPE_CHECKING:
         GovernanceReferendumResult,
         GovernanceTally,
         GovernanceProposalDraft,
+        ProtectedNamespacesDraft,
         GovernanceCanonicalObject,
         GovernanceContractEmergencyHoldRecord,
         GovernanceContractLifecycleRecord,
@@ -460,6 +489,8 @@ from .connect import (
     encapsulate_connect_keys,
     decapsulate_connect_keys,
     build_connect_approve_preimage,
+    encode_connect_account_public_key,
+    decode_connect_account_public_key,
     create_connect_session_preview,
     bootstrap_connect_preview_session,
     parse_connect_uri,
@@ -564,7 +595,6 @@ _BASE_EXPORTS = [
     "AccountAddressError",
     "CurveId",
     "MultisigMember",
-    "MultisigControllerPayload",
     "CREATE_KAIGI_WIRE_ID_V1",
     "END_KAIGI_WIRE_ID_V1",
     "JOIN_KAIGI_WIRE_ID_V1",
@@ -604,6 +634,30 @@ _BASE_EXPORTS = [
     "encode_unregister_kaigi_relay_instruction_v1",
     "encode_report_kaigi_relay_health_instruction_v1",
     "encode_set_kaigi_relay_manifest_instruction_v1",
+    "KAIGI_STALE_ROSTER_ROOT_ERROR_V1",
+    "KAIGI_STALE_USAGE_CONTEXT_ERROR_V1",
+    "KaigiBlindingV1",
+    "KaigiCallStateV1",
+    "KaigiCallViewV1",
+    "KaigiDepositV1",
+    "KaigiParticipationV1",
+    "KaigiPrivateCallsV1",
+    "KaigiProofArtifactsV1",
+    "KaigiProofErrorCodeV1",
+    "KaigiProofErrorV1",
+    "KaigiProofOutputsV1",
+    "KaigiProofsV1",
+    "KaigiStaleStateV1",
+    "KaigiStatementV1",
+    "KAIGI_CLAIM_WINDOW_MAX_MS_V1",
+    "KAIGI_CLAIM_WINDOW_MIN_MS_V1",
+    "KaigiCallInstanceV1",
+    "KaigiMediaKeyIdV1",
+    "KaigiSessionCallsV1",
+    "KaigiTariffV1",
+    "KaigiUsageVoucherBodyV1",
+    "KaigiUsageVoucherV1",
+    "KaigiVoucherKeyV1",
     "AccountOnboardingCurrentStateV1",
     "ToriiClient",
     "SorafsOrderbookSubmissionAmbiguousError",
@@ -765,6 +819,7 @@ _BASE_EXPORTS = [
     "GovernanceReferendumResult",
     "GovernanceTally",
     "GovernanceProposalDraft",
+    "ProtectedNamespacesDraft",
     "GovernanceCanonicalObject",
     "GovernanceContractEmergencyHoldRecord",
     "GovernanceContractLifecycleRecord",
@@ -925,6 +980,8 @@ _BASE_EXPORTS = [
     "encapsulate_connect_keys",
     "decapsulate_connect_keys",
     "build_connect_approve_preimage",
+    "encode_connect_account_public_key",
+    "decode_connect_account_public_key",
     "ConnectKeyPair",
     "PrivacyMode",
     "PrivacyHandshakeFailureReason",
@@ -959,6 +1016,9 @@ _BASE_EXPORTS = [
     "PRIVACY_WALLET_WORKER_PROTOCOL_VERSION_V1",
     "PrivateSettlementPreparedProofV1",
     "PrivateSettlementWalletLeaseV1",
+    "PrivacyWalletRoleVaultLockedV1",
+    "PrivacyWalletRoleVaultOpenV1",
+    "PrivacyWalletRoleVaultStatusV1",
     "PrivacyWalletSignedActionV1",
     "PrivacyWalletWitnessBindingV1",
     "PrivacyWalletWitnessHandleV1",
@@ -1175,6 +1235,8 @@ _CRYPTO_EXPORTS: List[str] = [
     "verify_ironwood_world_replay_v1",
     "StateProofSchemaV1",
     "verify_state_rows_v1",
+    "orchard_bootstrap_rows_v1",
+    "verify_orchard_bootstrap_rows_v1",
     "IronwoodPoolContext",
     "verify_ironwood_state_rows_v1",
     "verify_ironwood_payment_effect_from_rows_v1",
@@ -1410,6 +1472,8 @@ from .crypto import (
     verify_ironwood_world_replay_v1,
     StateProofSchemaV1,
     verify_state_rows_v1,
+    orchard_bootstrap_rows_v1,
+    verify_orchard_bootstrap_rows_v1,
     verify_ironwood_state_rows_v1,
     verify_ironwood_payment_effect_from_rows_v1,
     ironwood_pool_bootstrap_instruction_json_v1,
@@ -1517,10 +1581,11 @@ from .validator_staking import (
     StakingRewardClaimPlanV1,
     StakingValidatorGenerationV1,
     StakingInstalledBeaconV1,
+    StakingPqBeaconV1,
     StakingEpochAuthorizationV1,
 )
 
-__all__ += ['StakingScopeV1', 'StakingAssetScopeV1', 'StakingAssetIdV1', 'StakingPeerIdV1', 'StakingMonetaryRegistrationV1', 'StakingMonetaryBondV1', 'StakingMonetaryUnbondV1', 'StakingMonetarySlashV1', 'StakingMonetaryPreconditionV1', 'StakingMonetaryPlanV1', 'StakingFeeRewardClaimV1', 'StakingRewardClaimPlanV1', 'StakingValidatorGenerationV1', 'StakingInstalledBeaconV1', 'StakingEpochAuthorizationV1']
+__all__ += ['StakingScopeV1', 'StakingAssetScopeV1', 'StakingAssetIdV1', 'StakingPeerIdV1', 'StakingMonetaryRegistrationV1', 'StakingMonetaryBondV1', 'StakingMonetaryUnbondV1', 'StakingMonetarySlashV1', 'StakingMonetaryPreconditionV1', 'StakingMonetaryPlanV1', 'StakingFeeRewardClaimV1', 'StakingRewardClaimPlanV1', 'StakingValidatorGenerationV1', 'StakingInstalledBeaconV1', 'StakingPqBeaconV1', 'StakingEpochAuthorizationV1']
 
 from .validator_staking import (
     StakingPrepareRegistrationV1, StakingPrepareBondV1, StakingPrepareUnbondV1,
@@ -1533,6 +1598,19 @@ __all__ += ["StakingPrepareRegistrationV1", "StakingPrepareBondV1", "StakingPrep
     "StakingPrepareClaimV1", "StakingPreparationOperationV1", "StakingPreparationRequestV1",
     "StakingPreparationBalanceV1", "StakingPreparationV1", "encode_staking_preparation_frame_v1",
     "decode_staking_preparation_frame_v1", "validate_staking_preparation_v1"]
+
+from .staking_instructions import (
+    StakingDelegationTermsV1, StakingInstructionV1,
+    build_bond_public_lane_stake_instruction,
+    build_claim_public_lane_rewards_instruction,
+    build_finalize_public_lane_unbond_instruction,
+    build_register_public_lane_validator_instruction,
+)
+__all__ += ["StakingDelegationTermsV1", "StakingInstructionV1",
+    "build_bond_public_lane_stake_instruction",
+    "build_claim_public_lane_rewards_instruction",
+    "build_finalize_public_lane_unbond_instruction",
+    "build_register_public_lane_validator_instruction"]
 
 # Keep named and star imports compatible while loading each Torii owner on first use.
 _TYPED_TORII_OWNERS = {

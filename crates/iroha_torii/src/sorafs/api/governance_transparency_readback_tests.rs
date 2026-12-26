@@ -829,6 +829,12 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
         .canonicalize()
         .expect("canonicalize Governance DAG service temp dir");
     let governance_dir = temp_root.join("governance");
+    let state_dir = temp_root.join("governance-service-state");
+    // The node retains read handles on shared Windows ancestors. Provision
+    // the private sibling before that namespace is pinned.
+    #[cfg(windows)]
+    sorafs_node::create_private_local_storage_directory(&state_dir)
+        .expect("create private Governance DAG service directory");
     let (mut node, signer, checkpoint_store) = node_with_test_governance_publisher_and_store(
         StorageConfig::builder()
             .enabled(true)
@@ -866,7 +872,7 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
     let signed_head_url = format!("{publication_base}/head");
     let service = SorafsGovernanceDagService {
         enabled: true,
-        state_dir: Some(temp_root.join("governance-service-state")),
+        state_dir: Some(state_dir),
         ipfs_api_url: Some(publication_base.clone()),
         signed_head_url: Some(signed_head_url.clone()),
         ipfs_authenticator_handle: Some(IPFS_AUTH_HANDLE.to_owned()),

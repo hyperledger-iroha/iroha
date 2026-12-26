@@ -39,7 +39,7 @@ pub use norito_derive::{
 /// executable batch that atomically interleaves native instructions and deployed-contract calls.
 /// Version 4 requires validation-fee policy and payout-lifecycle proposals to use the canonical
 /// certificate-only Parliament lifecycle and its retained proposal records.
-pub const DATA_MODEL_VERSION: u32 = 4;
+pub const DATA_MODEL_VERSION: u32 = 5;
 #[macro_use]
 mod id_macros;
 pub mod account;
@@ -47,6 +47,8 @@ pub mod account;
 pub mod alias;
 /// Declarative alias/SNS setup names, intents, plans, and diagnostics.
 pub mod alias_setup;
+/// Arena application payloads independent of the installed game interfaces.
+pub mod arena;
 /// Asset definitions, instances, and utilities.
 pub mod asset;
 mod base58;
@@ -75,6 +77,8 @@ pub mod content_policy;
 pub mod contract_state_proof;
 /// Data availability ingest, manifest, and governance types.
 pub mod da;
+/// Governed owner-scoped physical route for deployment to a restricted data space.
+pub mod deployment_route_policy;
 /// Domain metadata and registration structures.
 pub mod domain;
 /// Common error types surfaced by the data model.
@@ -288,6 +292,24 @@ pub use errors::{
 };
 pub use executor::ValidationFail;
 pub use id::{IdBox, NetworkId};
+
+/// Whether the execution chain is the Taira testnet.
+///
+/// Admission must use the chain from State. Signatures still bind the exact
+/// genesis-derived [`NetworkId`], even for different deployments of Taira.
+#[must_use]
+pub fn is_taira_testnet(chain_id: &iroha_model_base::chain::ChainId) -> bool {
+    chain_id.as_str() == iroha_primitives::chain_id::TAIRA_CHAIN_ID
+}
+
+#[test]
+fn taira_testnet_requires_the_exact_reserved_label() {
+    let label = iroha_primitives::chain_id::TAIRA_CHAIN_ID;
+    assert!(is_taira_testnet(&label.into()));
+    for other in ["taira", "369", "mainnet", &label.to_ascii_uppercase()] {
+        assert!(!is_taira_testnet(&other.parse().unwrap()));
+    }
+}
 pub use level::Level;
 /// Uniquely identifiable entity ([`domain::Domain`], [`account::Account`], etc.).
 /// This trait should always be derived with `IdEqOrdHash`.

@@ -2,6 +2,12 @@
 //! HTTP handlers for `SoraFS` discovery endpoints.
 mod stream_token_body;
 mod stream_token_enforcement;
+use super::gateway_errors::{
+    compliance_denied as gateway_compliance_denial_http_response,
+    compliance_unavailable as gateway_compliance_unavailable_response,
+    policy_violation as gateway_policy_violation_response,
+    provider_admission_missing as provider_admission_missing_response,
+};
 use axum::{
     body::{Body, Bytes},
     extract::{
@@ -32,7 +38,7 @@ use iroha_core::{
     tx::external_entrypoint_hash_from_signed_hash as external_hash,
 };
 use iroha_crypto::{
-    Algorithm, Hash, HashOf, PublicKey,
+    Algorithm, Hash, HashOf,
     sorafs::proof_token::{
         ModerationAction as ProofTokenModerationAction, ProofToken, ProofTokenDigestKey,
     },
@@ -243,8 +249,8 @@ use crate::{
         gateway::{
             CanonicalHost, ClientFingerprint, GatewayComplianceController,
             GatewayComplianceDecision, GatewayComplianceDecisionSource,
-            GatewayComplianceDisposition, GatewayComplianceError, PolicyDecision, PolicyViolation,
-            RateLimitError, RegionCode, RequestContext, SORA_TLS_STATE_HEADER,
+            GatewayComplianceDisposition, GatewayComplianceError, PolicyDecision, RegionCode,
+            RequestContext, SORA_TLS_STATE_HEADER,
         },
         registry::{
             CapacitySnapshot, GovernanceSummary, ManifestLineageSummary, PinRegistryError,
@@ -304,8 +310,10 @@ const HEADER_SORA_REQUEST_ID: &str = "x-sorafs-request-id";
 const HEADER_SORA_POTR_REQUEST: &str = "sora-potr-request";
 const HEADER_SORA_POTR_RECEIPT: &str = "sora-potr-receipt";
 const HEADER_SORA_POTR_STATUS: &str = "sora-potr-status";
-const MODERATION_QUARANTINE_OBJECT_PAYLOAD_VARY: &str =
-    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness";
+const MODERATION_QUARANTINE_OBJECT_PAYLOAD_VARY: &str = concat!(
+    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, ",
+    "X-Iroha-Witness, X-Iroha-Public-Key"
+);
 #[cfg(test)]
 const APP_STATIC_SITE_CONFIG_NAME: &str = super::site::APP_STATIC_SITE_CONFIG_NAME;
 #[cfg(test)]
@@ -2180,8 +2188,10 @@ const MAX_CAR_RANGE_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const REMOTE_HYDRATION_CAPABILITY_REQUIRED: &str = "remote SoraFS hydration requires a request-bound CAR/chunk stream capability; unsigned legacy storage fetch is retired";
 const REPUTATION_CACHE_CONTROL: &str = "private, max-age=30, must-revalidate";
 const REPUTATION_STREAM_CACHE_CONTROL: &str = "private, no-store";
-const REPUTATION_CACHE_VARY: &str =
-    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness";
+const REPUTATION_CACHE_VARY: &str = concat!(
+    "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, ",
+    "X-Iroha-Witness, X-Iroha-Public-Key"
+);
 const REPUTATION_FRAMEWORK_BAD_REQUEST_ERROR: &str = "invalid SoraFS reputation request";
 const REPUTATION_FRAMEWORK_METHOD_NOT_ALLOWED_ERROR: &str =
     "SoraFS reputation routes accept GET only";
@@ -3765,7 +3775,12 @@ pub(crate) async fn handle_get_sorafs_providers(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
-    let pruned = cache_guard.prune_stale(now);
+    let Ok(pruned) = cache_guard.prune_stale(now) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider admission unavailable",
+        );
+    };
     if pruned > 0 {
         warn!(removed = pruned, "pruned stale SoraFS provider adverts");
     }
@@ -9312,7 +9327,7 @@ fn load_verified_transparency_publication(
         .and_then(Value::as_str)
         .map(|path| {
             validate_governance_dag_relative_path(path, "json_path")?;
-            Ok(path.to_owned())
+            Ok::<_, Response>(path.to_owned())
         })
         .transpose()?;
     let encoded_blake3 =
@@ -11836,6 +11851,12 @@ fn validate_moderation_signed_transaction(
     transaction: &SignedTransaction,
     route: ModerationCommandRouteV1,
 ) -> Result<(), Response> {
+    // Live admission comes first (`specs/account_id_commitment.md` section 5.3; review F5
+    // and F6): ordinary admission's checks before step S, then the signature, then this
+    // route's own restrictions. A foreign network is admission's envelope refusal and a
+    // witness that does not bind is `AuthorityWitnessMismatch`, whatever the route checks.
+    crate::routing::submission_pre_signature_checks(&state.state, transaction)
+        .map_err(IntoResponse::into_response)?;
     if transaction.network_id() != Some(state.state.network_id_ref()) {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
@@ -13209,9 +13230,7 @@ async fn submit_repair_signed_transaction(
     if !repair_api_enabled(&state) {
         return feature_disabled("sorafs repair API is not enabled on this node");
     }
-    if let Err(response) =
-        validate_repair_signed_transaction(state.state.network_id_ref(), &transaction, route)
-    {
+    if let Err(response) = validate_repair_signed_transaction(&state.state, &transaction, route) {
         return response;
     }
     match crate::submit_signed_transaction_for_ingress(state, headers, accept, transaction).await {
@@ -13220,11 +13239,15 @@ async fn submit_repair_signed_transaction(
     }
 }
 fn validate_repair_signed_transaction(
-    expected_network: &NetworkId,
+    state: &iroha_core::state::State,
     transaction: &SignedTransaction,
     route: RepairCommandRouteV1,
 ) -> Result<(), Response> {
-    if transaction.network_id() != Some(expected_network) {
+    // Live admission comes first (review F5 and F6): ordinary admission's checks before
+    // step S, then the signature, then this route's own restrictions.
+    crate::routing::submission_pre_signature_checks(state, transaction)
+        .map_err(IntoResponse::into_response)?;
+    if transaction.network_id() != Some(state.network_id_ref()) {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
             "SoraFS repair transaction network does not match this peer",
@@ -13335,6 +13358,17 @@ fn validate_orderbook_signed_transaction(
     transaction: &SignedTransaction,
     route: OrderbookCommandRouteV1,
 ) -> Result<(), Response> {
+    // Live admission comes first (review F5 and F6): ordinary admission's checks before
+    // step S, then the signature, and only then the route validator's own restrictions
+    // (its network, its canonical-byte ceiling, the instruction and embedded payloads), so
+    // none of them masks an admission refusal. The validator verifies the signature again.
+    crate::routing::submission_pre_signature_checks(&state.state, transaction)
+        .map_err(IntoResponse::into_response)?;
+    transaction.verify_signature().map_err(|_| {
+        orderbook_submission_validation_error_response(
+            SorafsOrderbookSubmissionValidationError::InvalidTransactionSignature,
+        )
+    })?;
     let validated = validate_sorafs_orderbook_submission_transaction_v1(
         transaction,
         route,
@@ -13368,9 +13402,33 @@ fn validate_orderbook_signed_transaction(
             ensure_orderbook_signature_matches_authority(
                 &channel.provider,
                 &receipt.settlement_signature,
+            )?;
+            ensure_orderbook_receipt_authority(
+                state_view.world().runtime_selection(),
+                transaction.authority(),
+                &channel.buyer,
             )
         }
     }
+}
+fn ensure_orderbook_receipt_authority(
+    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+    authority: &AccountId,
+    buyer: &AccountId,
+) -> Result<(), Response> {
+    let selected = iroha_core::runtime::sorafs_reliability_enabled(selection).map_err(|_| {
+        json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SoraFS settlement selection is unavailable",
+        )
+    })?;
+    if selected && authority != buyer {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "SoraFS delivery acknowledgement requires the finalized channel buyer's signature",
+        ));
+    }
+    Ok(())
 }
 fn orderbook_submission_validation_error_response(
     error: SorafsOrderbookSubmissionValidationError,
@@ -13407,25 +13465,109 @@ fn ensure_orderbook_signature_matches_authority(
             "SoraFS orderbook payload signer must use Ed25519",
         ));
     }
-    let public_key = authority.try_signatory().ok_or_else(|| {
-        json_error(
+    // The payload carries its signer's key: it signs for the authority when
+    // `AccountId::new(key) == authority` (`specs/account_id_commitment.md`
+    // section 6.2).
+    let signer = iroha_data_model::account::AuthorityWitnessRef::Single {
+        algorithm: Algorithm::Ed25519,
+        key: &signature.public_key,
+    };
+    match authority.bind_signer_witness(signer) {
+        Ok(_) => Ok(()),
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => Err(json_error(
             StatusCode::FORBIDDEN,
             "SoraFS V1 orderbook payloads require a single-signatory authority",
-        )
-    })?;
-    let (algorithm, bytes) = public_key.try_to_bytes().map_err(|_| {
-        json_error(
-            StatusCode::FORBIDDEN,
-            "SoraFS orderbook transaction authority has an invalid public key",
-        )
-    })?;
-    if algorithm == Algorithm::Ed25519 && bytes == signature.public_key.as_slice() {
-        Ok(())
-    } else {
-        Err(json_error(
+        )),
+        Err(
+            iroha_data_model::account::SignerKeyError::MalformedKey
+            | iroha_data_model::account::SignerKeyError::KeyMismatch,
+        ) => Err(json_error(
             StatusCode::FORBIDDEN,
             "SoraFS orderbook payload signer does not match transaction authority",
-        ))
+        )),
+    }
+}
+#[cfg(test)]
+mod orderbook_signature_authority_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use iroha_crypto::KeyPair;
+
+    #[test]
+    fn settlement_route_checks_buyer_only_after_governed_activation() {
+        let world = iroha_core::state::World::new();
+        let buyer = &*iroha_test_samples::ALICE_ID;
+        let relay = &*iroha_test_samples::BOB_ID;
+        ensure_orderbook_receipt_authority(world.view().runtime_selection(), relay, buyer)
+            .expect("the predecessor accepts a provider-signed receipt through a relayer");
+        iroha_core::runtime::activate_additions_for_testing(&world, "iroha.sorafs.reliability.v1")
+            .unwrap();
+        let view = world.view();
+        ensure_orderbook_receipt_authority(view.runtime_selection(), buyer, buyer).unwrap();
+        let denial = ensure_orderbook_receipt_authority(view.runtime_selection(), relay, buyer)
+            .expect_err("a relay cannot attest to receipt of the buyer's bytes");
+        assert_eq!(denial.status(), StatusCode::FORBIDDEN);
+    }
+    fn refusal_message(response: Response) -> (StatusCode, String) {
+        let status = response.status();
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let body: Value = runtime.block_on(async {
+            let bytes = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("collect response body");
+            norito::json::from_slice(&bytes).expect("decode response json")
+        });
+        (
+            status,
+            body["error"].as_str().expect("error message").to_owned(),
+        )
+    }
+    #[test]
+    fn orderbook_payload_signer_must_be_the_authority_key() {
+        let signer = KeyPair::try_from_seed(vec![0x63; 32], Algorithm::Ed25519)
+            .expect("orderbook authority fixture key");
+        let foreign = KeyPair::try_from_seed(vec![0x64; 32], Algorithm::Ed25519)
+            .expect("orderbook foreign fixture key");
+        let signature = OrderbookSignatureV1 {
+            algorithm: sorafs_manifest::provider_advert::SignatureAlgorithm::Ed25519,
+            public_key: signer.public_key().to_bytes().1.to_vec(),
+            signature: vec![1; 64],
+        };
+        let authority = AccountId::new(signer.public_key().clone());
+        assert!(ensure_orderbook_signature_matches_authority(&authority, &signature).is_ok());
+        let mismatch = ensure_orderbook_signature_matches_authority(
+            &AccountId::new(foreign.public_key().clone()),
+            &signature,
+        )
+        .err()
+        .expect("a foreign authority is refused");
+        assert_eq!(
+            refusal_message(mismatch),
+            (
+                StatusCode::FORBIDDEN,
+                "SoraFS orderbook payload signer does not match transaction authority".to_owned()
+            )
+        );
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(signer.public_key().clone(), 1)
+                        .expect("multisig member"),
+                ],
+            )
+            .expect("multisig policy"),
+        );
+        let not_single = ensure_orderbook_signature_matches_authority(&multisig, &signature)
+            .err()
+            .expect("a multisig authority is refused");
+        assert_eq!(
+            refusal_message(not_single),
+            (
+                StatusCode::FORBIDDEN,
+                "SoraFS V1 orderbook payloads require a single-signatory authority".to_owned()
+            )
+        );
     }
 }
 fn orderbook_finalized_query_error_response(error: &QueryExecutionFail) -> Response {
@@ -15487,7 +15629,9 @@ async fn sign_sorafs_appeal_finance_delivery(
     .with_instructions([InstructionBox::from(request.operation.clone())]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(signer.public_key()).ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let signer = signer.clone();
     let transaction = crate::panic_recovery::join_recoverable(
@@ -15544,13 +15688,14 @@ async fn submit_sorafs_appeal_finance_delivery(
     else {
         return AppealFinanceDeliverySubmitOutcomeV1::Deferred;
     };
-    let accepted = match crate::routing::accept_transaction_for_ingress(
-        &(state.state),
-        transaction.clone(),
-        &state.telemetry,
-    ) {
-        Ok(accepted) => accepted,
-        Err(_) => {
+    let accepted = match super::admit_forwarded_transaction(state, transaction.clone()) {
+        super::ForwardedAdmission::Accepted(accepted) => accepted,
+        super::ForwardedAdmission::Deferred => {
+            return AppealFinanceDeliverySubmitOutcomeV1::Deferred;
+        }
+        super::ForwardedAdmission::Rejected => {
+            #[cfg(test)]
+            super::note_forwarded_rejection_for_test(state, operation_id);
             return match mark_appeal_finance_transaction_rejected(
                 submitter,
                 operation_id,
@@ -16339,7 +16484,10 @@ async fn sign_sorafs_proof_outcome_delivery(
     ))]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(&signer.public_key().ok()?)
+            .ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let transaction = crate::panic_recovery::join_recoverable(
         crate::panic_recovery::spawn_blocking_recoverable(move || signer.sign(payload)),
@@ -16391,7 +16539,11 @@ mod native_signer_returned_transaction_tests {
         let forged_signature =
             Signature::try_new(other.private_key(), &forged_builder.payload_hash_bytes())
                 .expect("sign payload hash with substituted key");
-        let forged = forged_builder.build_with_signature(forged_signature);
+        // The witness stays the authority's own key: the substituted signature
+        // must still reach verification and fail there.
+        let forged = forged_builder
+            .try_build_with_signature(forged_signature, signer.public_key())
+            .expect("the authority key controls the authority");
         assert!(forged.verify_signature().is_err());
         assert!(!native_signer_returned_exact_transaction(
             &forged, &payload, &authority
@@ -16418,30 +16570,30 @@ async fn submit_sorafs_proof_outcome_delivery(
     operation_id: [u8; 32],
     transaction: SignedTransaction,
 ) -> bool {
-    let accepted = if let Ok(accepted) = crate::routing::accept_transaction_for_ingress(
-        &(state.state),
-        transaction.clone(),
-        &state.telemetry,
-    ) {
-        accepted
-    } else {
-        let finalized_cursor = {
-            let view = state.state.query_view();
-            u64::try_from(view.block_hashes.len())
-                .ok()
-                .zip(view.block_hashes.last())
-                .map(|(height, hash)| ProofOutcomeFinalizedCursorV1 {
-                    height,
-                    block_hash: *hash.as_ref(),
-                })
-                .filter(|cursor| cursor.height != 0 && cursor.block_hash != [0; 32])
-        };
-        if let Some(finalized_cursor) = finalized_cursor {
-            let _ = state
-                .sorafs_node
-                .mark_proof_outcome_transaction_rejected(operation_id, finalized_cursor);
+    let accepted = match super::admit_forwarded_transaction(state, transaction.clone()) {
+        super::ForwardedAdmission::Accepted(accepted) => accepted,
+        super::ForwardedAdmission::Deferred => return false,
+        super::ForwardedAdmission::Rejected => {
+            #[cfg(test)]
+            super::note_forwarded_rejection_for_test(state, operation_id);
+            let finalized_cursor = {
+                let view = state.state.query_view();
+                u64::try_from(view.block_hashes.len())
+                    .ok()
+                    .zip(view.block_hashes.last())
+                    .map(|(height, hash)| ProofOutcomeFinalizedCursorV1 {
+                        height,
+                        block_hash: *hash.as_ref(),
+                    })
+                    .filter(|cursor| cursor.height != 0 && cursor.block_hash != [0; 32])
+            };
+            if let Some(finalized_cursor) = finalized_cursor {
+                let _ = state
+                    .sorafs_node
+                    .mark_proof_outcome_transaction_rejected(operation_id, finalized_cursor);
+            }
+            return false;
         }
-        return false;
     };
     let routing_plan = match state
         .queue
@@ -18149,7 +18301,10 @@ async fn sign_sorafs_repair_transaction(
     .with_instructions([InstructionBox::from(request.operation.clone())]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(&signer.public_key().ok()?)
+            .ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let transaction = crate::panic_recovery::join_recoverable(
         crate::panic_recovery::spawn_blocking_recoverable(move || signer.sign(payload)),
@@ -18205,31 +18360,31 @@ async fn submit_sorafs_repair_transaction(
     if transaction.network_id() != Some(state.state.network_id_ref()) {
         return false;
     }
-    let accepted = if let Ok(accepted) = crate::routing::accept_transaction_for_ingress(
-        &(state.state),
-        transaction.clone(),
-        &state.telemetry,
-    ) {
-        accepted
-    } else {
-        let exact_transaction_bytes = state
-            .sorafs_node
-            .begin_repair_transaction_submission(operation_id);
-        if exact_transaction_bytes
-            .as_ref()
-            .is_ok_and(|exact| exact == &transaction_bytes)
-        {
-            if let Some(finalized_cursor) = current_sorafs_repair_finalized_cursor(state) {
+    let accepted = match super::admit_forwarded_transaction(state, transaction.clone()) {
+        super::ForwardedAdmission::Accepted(accepted) => accepted,
+        super::ForwardedAdmission::Deferred => return false,
+        super::ForwardedAdmission::Rejected => {
+            #[cfg(test)]
+            super::note_forwarded_rejection_for_test(state, operation_id);
+            let exact_transaction_bytes = state
+                .sorafs_node
+                .begin_repair_transaction_submission(operation_id);
+            if exact_transaction_bytes
+                .as_ref()
+                .is_ok_and(|exact| exact == &transaction_bytes)
+            {
+                if let Some(finalized_cursor) = current_sorafs_repair_finalized_cursor(state) {
+                    let _ = state
+                        .sorafs_node
+                        .mark_repair_transaction_rejected(operation_id, finalized_cursor);
+                }
+            } else if exact_transaction_bytes.is_ok() {
                 let _ = state
                     .sorafs_node
-                    .mark_repair_transaction_rejected(operation_id, finalized_cursor);
+                    .mark_repair_transaction_not_submitted(operation_id);
             }
-        } else if exact_transaction_bytes.is_ok() {
-            let _ = state
-                .sorafs_node
-                .mark_repair_transaction_not_submitted(operation_id);
+            return false;
         }
-        return false;
     };
     let routing_plan = match state
         .queue
@@ -23821,6 +23976,12 @@ fn provider_advert_error_response(
     advert_provider_id: &[u8; 32],
 ) -> Response {
     warn!(?error, "failed to ingest provider advert");
+    if matches!(error, AdvertError::AdmissionUnavailable) {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider admission unavailable",
+        );
+    }
     let reason = admission_error_reason(&error);
     telemetry.with_metrics(|metrics| metrics.inc_torii_sorafs_admission("rejected", reason));
     match error {
@@ -23841,6 +24002,9 @@ fn provider_advert_error_response(
                 TELEMETRY_ENDPOINT_PROVIDER_ADVERT,
                 [("capabilities", Value::Array(capability_labels))],
             )
+        }
+        AdvertError::AdmissionMissing { provider_id } => {
+            provider_admission_missing_response(provider_id)
         }
         other => json_error(StatusCode::BAD_REQUEST, format_advert_error(other)),
     }
@@ -24675,8 +24839,7 @@ pub(crate) fn request_host_selects_sorafs_site(
     {
         return true;
     }
-    let state_view = state.state.view();
-    super::site::has_authoritative_public_site_host(state_view.world(), &host)
+    super::site::has_authoritative_public_site_host(&state.state, &host)
 }
 fn decode_canonical_content_cid(cid: &str) -> Option<Vec<u8>> {
     let decoded = decode_content_cid(cid)?;
@@ -24860,10 +25023,10 @@ pub(crate) fn resolve_site_manifest_by_cid_unchecked(
         return Ok(stored);
     }
     enforce_governed_gateway_compliance_for_cid(state, &cid_bytes)?;
-    Err(json_error(
+    Err(super::public_gateway::missing_local_content(json_error(
         StatusCode::SERVICE_UNAVAILABLE,
         REMOTE_HYDRATION_CAPABILITY_REQUIRED,
-    ))
+    )))
 }
 fn resolve_site_manifest_by_cid(
     state: &SharedAppState,
@@ -24965,6 +25128,21 @@ async fn enforce_local_gateway_pre_read(
             "requested SoraFS provider is not the local admitted provider",
         ));
     }
+    // Public reads authenticate the local manifest and consume no client evidence.
+    // Token-bearing requests may additionally assert a specific council approval.
+    // Invalid or duplicate assertions must never be masked by local validation.
+    if requested_provider_id.is_some() && headers.contains_key(HEADER_SORA_MANIFEST_ENVELOPE) {
+        let view = state.state.view();
+        let record = view
+            .world()
+            .pin_manifests()
+            .get(&ManifestDigest::new(*stored.manifest_digest()));
+        if !manifest_envelope_valid(headers, record) {
+            return Err(gateway_policy_violation_response(
+                crate::sorafs::gateway::PolicyViolation::ManifestEnvelopeMissing,
+            ));
+        }
+    }
     enforce_gateway_policy_for_request(state, headers, stored, Some(provider_id), remote, true)
 }
 #[cfg(test)]
@@ -24999,10 +25177,9 @@ fn attach_cid_gateway_headers(response: &mut Response, stored: &StoredManifest) 
         HeaderValue::from_str(&encode_content_cid(stored.manifest_cid()))
             .unwrap_or_else(|_| HeaderValue::from_static("invalid")),
     );
-    response.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
-    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
 }
 
 fn authoritative_inrou_public_discovery_etag(document_bytes: &[u8]) -> Option<HeaderValue> {
@@ -25556,7 +25733,11 @@ pub(crate) async fn handle_get_sorafs_site_path(
     {
         path = index_document_path(&resolved.index_document);
     }
-    build_site_file_response(&state, &resolved.stored, &path, &headers).await
+    let mut response = build_site_file_response(&state, &resolved.stored, &path, &headers).await;
+    if response.status().is_success() {
+        attach_cid_gateway_headers(&mut response, &resolved.stored);
+    }
+    response
 }
 #[cfg(feature = "app_api")]
 pub(crate) async fn handle_get_sorafs_cid_lookup(
@@ -25732,92 +25913,26 @@ fn manifest_envelope_valid(headers: &HeaderMap, record: Option<&PinManifestRecor
     else {
         return false;
     };
-    let Some(envelope_b64) = envelope_header
-        .to_str()
-        .ok()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let (Some(record), Ok(encoded)) = (record, envelope_header.to_str()) else {
         return false;
     };
-    let Some(record) = record else {
-        return false;
-    };
-    let Ok(envelope) = BASE64_STANDARD.decode(envelope_b64.as_bytes()) else {
+    let Ok(envelope) = sorafs_car::gateway::decode_manifest_approval_base64(encoded) else {
         return false;
     };
     validate_manifest_envelope_bytes(record, &envelope)
 }
 fn validate_manifest_envelope_bytes(record: &PinManifestRecord, envelope: &[u8]) -> bool {
-    let parsed: Value = match json::from_slice(envelope) {
-        Ok(value) => value,
-        Err(_) => return false,
-    };
-    let Some(obj) = parsed.as_object() else {
-        return false;
-    };
-    let expected_manifest_hex = hex::encode(record.digest.as_bytes());
-    if obj.get("manifest_blake3").and_then(Value::as_str) != Some(expected_manifest_hex.as_str()) {
-        return false;
-    }
-    let expected_chunk_hex = hex::encode(record.chunk_digest_sha3_256);
-    if obj.get("chunk_digest_sha3_256").and_then(Value::as_str) != Some(expected_chunk_hex.as_str())
-    {
-        return false;
-    }
-    let canonical_profile = record.chunker.to_handle();
-    if obj.get("profile").and_then(Value::as_str) != Some(canonical_profile.as_str()) {
-        return false;
-    }
-    if let Some(stored_digest) = record.council_envelope_digest
-        && blake3_hash(envelope).as_bytes() != &stored_digest
-    {
-        return false;
-    }
-    let Some(signatures) = obj.get("signatures").and_then(Value::as_array) else {
-        return false;
-    };
-    if signatures.is_empty() {
-        return false;
-    }
-    signatures
-        .iter()
-        .all(|entry| validate_manifest_envelope_signature(entry, record.digest.as_bytes()))
-}
-fn validate_manifest_envelope_signature(entry: &Value, message: &[u8]) -> bool {
-    let Some(algorithm) = entry.get("algorithm").and_then(Value::as_str) else {
-        return false;
-    };
-    if !algorithm.eq_ignore_ascii_case("ed25519") {
-        return false;
-    }
-    let Some(signer_hex) = entry.get("signer").and_then(Value::as_str) else {
-        return false;
-    };
-    let Ok(signer_bytes) = hex::decode(signer_hex) else {
-        return false;
-    };
-    let Ok(public_key) = PublicKey::from_bytes(Algorithm::Ed25519, &signer_bytes) else {
-        return false;
-    };
-    if let Some(multihash) = entry.get("signer_multihash").and_then(Value::as_str)
-        && multihash != public_key.to_string()
-    {
-        return false;
-    }
-    let Some(signature_hex) = entry.get("signature").and_then(Value::as_str) else {
-        return false;
-    };
-    let Ok(signature_bytes) = hex::decode(signature_hex) else {
-        return false;
-    };
-    if signature_bytes.len() != 64 {
-        return false;
-    }
-    let Ok(signature) = iroha_crypto::ed25519_parse_signature(&signature_bytes) else {
-        return false;
-    };
-    signature.verify(&public_key, message).is_ok()
+    // Verify native approval of these exact bytes before checking the signatures. An
+    // automatically approved pin without a council digest grants no header authority.
+    record.status.is_active()
+        && record.council_envelope_digest.as_ref() == Some(blake3_hash(envelope).as_bytes())
+        && sorafs_car::gateway::validate_manifest_approval_envelope(
+            envelope,
+            record.digest.as_bytes(),
+            &record.chunk_digest_sha3_256,
+            &record.chunker.to_handle(),
+        )
+        .is_ok()
 }
 fn parse_cache_control_max_age(value: &str) -> Option<u64> {
     value.split(',').find_map(|directive| {
@@ -26099,19 +26214,10 @@ fn enforce_gateway_policy_for_request(
     let fingerprint = gateway_client_fingerprint(remote, headers, &state.trusted_proxy_nets);
     let now = SystemTime::now();
     let monotonic_now = Instant::now();
-    let pin_record = state
-        .state
-        .view()
-        .world()
-        .pin_manifests()
-        .get(&ManifestDigest::new(*manifest.manifest_digest()))
-        .cloned();
     let mut context = RequestContext::new(&fingerprint, now, monotonic_now)
         .with_manifest_digest(manifest.manifest_digest())
         .with_content_cid(manifest.manifest_cid())
-        .with_manifest_envelope(
-            local_manifest_validated || manifest_envelope_valid(headers, pin_record.as_ref()),
-        )
+        .with_manifest_envelope(local_manifest_validated)
         .with_remote_addr(remote);
     if let Some(host) = headers
         .get(header::HOST)
@@ -26371,37 +26477,6 @@ fn canonical_gateway_compliance_denial(
         (GatewayComplianceDisposition::Deny, _) => Err("deny_with_allow_source"),
     }
 }
-fn gateway_compliance_denial_http_response(source: &str, catalog_digest: [u8; 32]) -> Response {
-    let body = json_object(vec![
-        json_entry("error", &(Value::from("gateway_compliance_denied"))),
-        json_entry("source", &(Value::from(source))),
-        json_entry(
-            "catalog_digest_hex",
-            &(Value::from(hex::encode(catalog_digest))),
-        ),
-    ]);
-    let mut response = (StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, JsonBody(body)).into_response();
-    response.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store, max-age=0"),
-    );
-    response
-}
-fn gateway_compliance_unavailable_response() -> Response {
-    let body = json_object(vec![
-        json_entry("error", &(Value::from("gateway_compliance_unavailable"))),
-        json_entry(
-            "message",
-            &(Value::from("the governed gateway compliance serving policy is unavailable")),
-        ),
-    ]);
-    let mut response = (StatusCode::SERVICE_UNAVAILABLE, JsonBody(body)).into_response();
-    response.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store, max-age=0"),
-    );
-    response
-}
 fn canonical_lower_base32_cid(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut encoded = String::with_capacity(1 + bytes.len().saturating_mul(8).div_ceil(5));
@@ -26428,85 +26503,10 @@ fn canonical_lower_base32_cid(bytes: &[u8]) -> String {
     }
     encoded
 }
-fn gateway_policy_violation_response(violation: PolicyViolation) -> Response {
-    match violation {
-        PolicyViolation::ManifestEnvelopeMissing => {
-            let body = json_object(vec![
-                json_entry("error", &(Value::from("manifest_envelope_required"))),
-                json_entry(
-                    "message",
-                    &(Value::from("manifest envelope must be attached to the request")),
-                ),
-            ]);
-            (StatusCode::PRECONDITION_REQUIRED, JsonBody(body)).into_response()
-        }
-        PolicyViolation::MissingProviderId => {
-            let body = json_object(vec![
-                json_entry("error", &(Value::from("provider_id_missing"))),
-                json_entry(
-                    "message",
-                    &(Value::from("stream token provider identifier is required")),
-                ),
-            ]);
-            (StatusCode::PRECONDITION_REQUIRED, JsonBody(body)).into_response()
-        }
-        PolicyViolation::AdmissionUnavailable => {
-            let body = json_object(vec![
-                json_entry("error", &(Value::from("admission_unavailable"))),
-                json_entry(
-                    "message",
-                    &(Value::from("gateway admission registry is unavailable")),
-                ),
-            ]);
-            (StatusCode::PRECONDITION_FAILED, JsonBody(body)).into_response()
-        }
-        PolicyViolation::ProviderNotAdmitted { provider_id } => {
-            let body = json_object(vec![
-                json_entry("error", &(Value::from("provider_not_admitted"))),
-                json_entry("provider_id_hex", &(Value::from(hex::encode(provider_id)))),
-                json_entry(
-                    "message",
-                    &(Value::from("provider is not admitted according to governance records")),
-                ),
-            ]);
-            (StatusCode::PRECONDITION_FAILED, JsonBody(body)).into_response()
-        }
-        PolicyViolation::RateLimited(error) => {
-            let mut headers = HeaderMap::new();
-            let (status, code, retry_after) = match error {
-                RateLimitError::Limited { retry_after } => (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limited",
-                    Some(retry_after),
-                ),
-                RateLimitError::Banned { retry_after } => (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "temporarily_banned",
-                    retry_after,
-                ),
-            };
-            if let Some(duration) = retry_after {
-                let seconds = duration.as_secs().max(1);
-                headers.insert(
-                    RETRY_AFTER,
-                    HeaderValue::from_str(&seconds.to_string())
-                        .unwrap_or_else(|_| HeaderValue::from_static("1")),
-                );
-            }
-            let body = json_object(vec![
-                json_entry("error", &(Value::from(code))),
-                json_entry(
-                    "message",
-                    &(Value::from("gateway rejected the request due to rate limiting")),
-                ),
-            ]);
-            (status, headers, JsonBody(body)).into_response()
-        }
-    }
-}
 #[cfg(test)]
 mod gateway_policy_violation_tests {
     use super::*;
+    use crate::sorafs::gateway::PolicyViolation;
     use axum::body::to_bytes;
     use std::{collections::HashMap, fs, path::PathBuf};
     use tokio::runtime::Runtime;
@@ -26543,7 +26543,7 @@ mod gateway_policy_violation_tests {
         let private =
             iroha_crypto::PrivateKey::from_bytes(Algorithm::Ed25519, &[key_byte; 32]).expect("key");
         let keypair = iroha_crypto::KeyPair::from_private_key(private).expect("keypair");
-        let record = PinManifestRecord::new(
+        let mut record = PinManifestRecord::new(
             ManifestDigest::new([manifest_byte; 32]),
             canonical_fixture_manifest_root_cid(),
             iroha_data_model::sorafs::pin_registry::ChunkerProfileHandle {
@@ -26587,6 +26587,9 @@ mod gateway_policy_violation_tests {
             "signatures".into(),
             Value::Array(vec![Value::Object(signature_entry)]),
         );
+        let encoded =
+            norito::json::to_vec(&Value::Object(envelope.clone())).expect("envelope JSON");
+        record.approve(6, Some(*blake3_hash(&encoded).as_bytes()));
         (record, envelope, signature)
     }
     #[test]
@@ -26661,15 +26664,19 @@ mod gateway_policy_violation_tests {
             );
             let body = response_json(response);
             assert_eq!(
-                body.get("error").and_then(Value::as_str),
+                body.get("code").and_then(Value::as_str),
                 Some("gateway_compliance_denied")
             );
             assert_eq!(
-                body.get("source").and_then(Value::as_str),
+                body.get("details")
+                    .and_then(|details| details.get("reject_code"))
+                    .and_then(Value::as_str),
                 Some(expected_source)
             );
             assert_eq!(
-                body.get("catalog_digest_hex").and_then(Value::as_str),
+                body.get("details")
+                    .and_then(|details| details.get("actual"))
+                    .and_then(Value::as_str),
                 Some("abababababababababababababababababababababababababababababababab")
             );
         }
@@ -26723,7 +26730,7 @@ mod gateway_policy_violation_tests {
         let body = response_json(response);
         assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
         assert_eq!(
-            body.get("error").and_then(Value::as_str),
+            body.get("code").and_then(Value::as_str),
             Some("manifest_envelope_required")
         );
         let response = gateway_policy_violation_response(PolicyViolation::MissingProviderId);
@@ -26731,15 +26738,15 @@ mod gateway_policy_violation_tests {
         let body = response_json(response);
         assert_eq!(status, StatusCode::PRECONDITION_REQUIRED);
         assert_eq!(
-            body.get("error").and_then(Value::as_str),
+            body.get("code").and_then(Value::as_str),
             Some("provider_id_missing")
         );
         let response = gateway_policy_violation_response(PolicyViolation::AdmissionUnavailable);
         let status = response.status();
         let body = response_json(response);
-        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            body.get("error").and_then(Value::as_str),
+            body.get("code").and_then(Value::as_str),
             Some("admission_unavailable")
         );
     }
@@ -26774,7 +26781,7 @@ mod gateway_policy_violation_tests {
             |id: &str, response: Response, entries: &HashMap<String, (u16, Option<String>)>| {
                 let status = response.status().as_u16();
                 let body = response_json(response);
-                let error = body.get("error").and_then(Value::as_str).map(str::to_owned);
+                let error = body.get("code").and_then(Value::as_str).map(str::to_owned);
                 let Some((expected_status, expected_error)) = entries.get(id) else {
                     panic!("policy matrix entry {id} missing");
                 };
@@ -26827,6 +26834,10 @@ mod gateway_policy_violation_tests {
         let inert_signature_encoded =
             norito::json::to_vec(&Value::Object(inert_signature_envelope)).expect("json");
         assert!(
+            sorafs_car::gateway::verify_manifest_approval_envelope(&inert_signature_encoded)
+                .is_err()
+        );
+        assert!(
             !validate_manifest_envelope_bytes(&record, &inert_signature_encoded),
             "all-zero envelope signatures must fail before backend verification"
         );
@@ -26848,6 +26859,9 @@ mod gateway_policy_violation_tests {
             signature_entry.insert("signer".into(), Value::from(hex::encode(signer_bytes)));
             let malformed_encoded =
                 norito::json::to_vec(&Value::Object(malformed_envelope)).expect("json");
+            assert!(
+                sorafs_car::gateway::verify_manifest_approval_envelope(&malformed_encoded).is_err()
+            );
             assert!(
                 !validate_manifest_envelope_bytes(&record, &malformed_encoded),
                 "{label} envelope signer key must fail before backend verification"
@@ -26875,6 +26889,9 @@ mod gateway_policy_violation_tests {
             let malformed_encoded =
                 norito::json::to_vec(&Value::Object(malformed_envelope)).expect("json");
             assert!(
+                sorafs_car::gateway::verify_manifest_approval_envelope(&malformed_encoded).is_err()
+            );
+            assert!(
                 !validate_manifest_envelope_bytes(&record, &malformed_encoded),
                 "{label} envelope signature R must fail before backend verification"
             );
@@ -26885,6 +26902,27 @@ mod gateway_policy_violation_tests {
         );
         let mismatched = norito::json::to_vec(&Value::Object(envelope)).expect("json");
         assert!(!validate_manifest_envelope_bytes(&record, &mismatched));
+    }
+    #[test]
+    fn manifest_envelope_rejects_valid_self_selected_signature_without_retained_approval() {
+        let (mut record, envelope, _) = manifest_envelope_fixture(0x14, 0x51, 0x52, 0x53);
+        let encoded = norito::json::to_vec(&Value::Object(envelope)).expect("envelope JSON");
+        assert!(validate_manifest_envelope_bytes(&record, &encoded));
+        assert!(sorafs_car::gateway::verify_manifest_approval_envelope(&encoded).is_ok());
+        record.council_envelope_digest = None;
+        assert!(
+            !validate_manifest_envelope_bytes(&record, &encoded),
+            "an auto-approved pin has no retained council authority for a header-selected signer"
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(HEADER_SORA_MANIFEST_ENVELOPE),
+            header_value(
+                &BASE64_STANDARD.encode(&encoded),
+                HEADER_SORA_MANIFEST_ENVELOPE,
+            ),
+        );
+        assert!(!manifest_envelope_valid(&headers, Some(&record)));
     }
     #[test]
     fn manifest_envelope_adapter_rejects_alias_or_malformed_envelope_substitution() {
@@ -26956,6 +26994,9 @@ mod gateway_policy_violation_tests {
         let (record, envelope, _) = manifest_envelope_fixture(0x13, 0x41, 0x42, 0x43);
         let encoded = norito::json::to_vec(&Value::Object(envelope)).expect("json");
         assert!(validate_manifest_envelope_bytes(&record, &encoded));
+        let mut retired = record.clone();
+        retired.retire(7, None);
+        assert!(!validate_manifest_envelope_bytes(&retired, &encoded));
         let mut rotated_chunk_record = record.clone();
         rotated_chunk_record.chunk_digest_sha3_256 = [0x43; 32];
         assert!(
@@ -27585,12 +27626,9 @@ const DIGEST_MISMATCH_REASON: &str =
         header::HeaderName::from_static(HEADER_SORA_NONCE),
         nonce_header,
     );
-    if let Some(token) = headers.get(HEADER_SORA_STREAM_TOKEN) {
-        response_headers.insert(
-            header::HeaderName::from_static(HEADER_SORA_STREAM_TOKEN),
-            token.clone(),
-        );
-    }
+    // The request credential is never a response header. Require fresh authorization
+    // and accounting even for another request for these immutable bytes.
+    response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     if let Some(snapshot) = state.current_tls_snapshot() {
         response_headers.insert(
             HeaderName::from_static(SORA_TLS_STATE_HEADER),
@@ -27884,12 +27922,9 @@ pub(crate) async fn handle_get_sorafs_storage_chunk(
         header::HeaderName::from_static(HEADER_SORA_NONCE),
         nonce_header,
     );
-    if let Some(token) = headers.get(HEADER_SORA_STREAM_TOKEN) {
-        response_headers.insert(
-            header::HeaderName::from_static(HEADER_SORA_STREAM_TOKEN),
-            token.clone(),
-        );
-    }
+    // The request credential is never a response header. Require fresh authorization
+    // and accounting even for another request for these immutable bytes.
+    response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     if let Some(snapshot) = state.current_tls_snapshot() {
         response_headers.insert(
             HeaderName::from_static(SORA_TLS_STATE_HEADER),
@@ -28555,6 +28590,21 @@ fn render_finalized_proof_stream_response(
         .unwrap()
 }
 #[cfg(feature = "app_api")]
+fn pdp_admission(
+    registry: Option<&AdmissionRegistry>,
+    provider: &[u8; 32],
+) -> Result<Option<std::sync::Arc<sorafs_manifest::AdmissionRecord>>, Response> {
+    // Only a completed negative answer can authorize the irreversible reject_revoked handoff.
+    match registry.map(|registry| registry.entry(provider)) {
+        Some(Ok(current)) => Ok(current),
+        _ => Err(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PDP provider admission unavailable",
+        )),
+    }
+}
+
+#[cfg(feature = "app_api")]
 pub(crate) async fn handle_post_sorafs_pdp_challenge(
     State(state): State<SharedAppState>,
     JsonOnly(req): JsonOnly<PdpChallengeEnqueueRequestDto>,
@@ -28573,13 +28623,10 @@ pub(crate) async fn handle_post_sorafs_pdp_challenge(
         Ok(challenge) => challenge,
         Err(response) => return response,
     };
-    let admission = match state
-        .sorafs_admission
-        .as_ref()
-        .and_then(|registry| registry.entry(&challenge.provider_id))
-    {
-        Some(admission) => admission,
-        None => {
+    let admission = match pdp_admission(state.sorafs_admission.as_deref(), &challenge.provider_id) {
+        Ok(Some(admission)) => admission,
+        Err(response) => return response,
+        Ok(None) => {
             return json_error(
                 StatusCode::FORBIDDEN,
                 "PDP provider has no active council admission",
@@ -28633,16 +28680,15 @@ pub(crate) async fn handle_post_sorafs_pdp_next(
         Ok(provider_id) => provider_id,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
     };
-    if state
-        .sorafs_admission
-        .as_ref()
-        .and_then(|registry| registry.entry(&provider_id))
-        .is_none()
-    {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "PDP provider has no active council admission",
-        );
+    match pdp_admission(state.sorafs_admission.as_deref(), &provider_id) {
+        Ok(Some(_)) => {}
+        Err(response) => return response,
+        Ok(None) => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "PDP provider has no active council admission",
+            );
+        }
     }
     let Some(protocol) = state.sorafs_node.pdp_provider_protocol() else {
         return json_error(
@@ -28710,13 +28756,13 @@ pub(crate) async fn handle_post_sorafs_pdp_proof(
         Err(response) => return response,
     };
     let repair_handoff = SoraFsRepairTransactionHandoff::new(&state);
-    let admission = match state
-        .sorafs_admission
-        .as_ref()
-        .and_then(|registry| registry.entry(&challenge_status.provider_id))
-    {
-        Some(admission) => admission,
-        None => {
+    let admission = match pdp_admission(
+        state.sorafs_admission.as_deref(),
+        &challenge_status.provider_id,
+    ) {
+        Ok(Some(admission)) => admission,
+        Err(response) => return response,
+        Ok(None) => {
             return match protocol.reject_revoked(challenge_id, now_unix, &repair_handoff) {
                 Ok(_) => match protocol.challenge_status(&challenge_id) {
                     Ok(Some(status)) => {
@@ -30470,6 +30516,19 @@ fn storage_backend_error(err: StorageBackendError) -> Response {
                 "storage capacity exceeded (required {required} bytes, available {available} bytes)"
             ),
         ),
+        StorageBackendError::DiskSpaceExhausted {
+            required,
+            available,
+        } => {
+            error!(
+                required,
+                available, "SoraFS storage refused a payload because its filesystem is full"
+            );
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage filesystem has no room for the payload",
+            )
+        }
         StorageBackendError::PinLimitReached { limit } => json_error(
             StatusCode::BAD_REQUEST,
             format!("storage pin limit of {limit} manifests reached"),
@@ -30479,14 +30538,7 @@ fn storage_backend_error(err: StorageBackendError) -> Response {
             format!("manifest {manifest_id} not found"),
         ),
         StorageBackendError::PayloadUnavailable { .. } => {
-            crate::utils::respond_with_status_and_format(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &iroha_torii_shared::ErrorEnvelope::new(
-                    "sorafs_payload_quarantined",
-                    "manifest payload is quarantined pending verified repair",
-                ),
-                crate::utils::current_response_format(),
-            )
+            super::gateway_errors::payload_quarantined()
         }
         StorageBackendError::ManifestRetirementInProgress { manifest_id } => json_error(
             StatusCode::CONFLICT,
@@ -30795,6 +30847,12 @@ mod storage_backend_error_tests {
             reason: "tampered".to_owned(),
         });
         assert_eq!(corrupt.status(), super::StatusCode::INTERNAL_SERVER_ERROR);
+        let full = storage_backend_error(StorageBackendError::DiskSpaceExhausted {
+            required: 2,
+            available: 1,
+        });
+        assert_eq!(full.status(), super::StatusCode::SERVICE_UNAVAILABLE);
+
         let in_use = storage_backend_error(StorageBackendError::StorageDirectoryInUse {
             path: "/secret/storage/.storage.lock".to_owned(),
         });
@@ -31276,6 +31334,7 @@ fn admission_error_reason(err: &AdvertError) -> &'static str {
         AdvertError::NonMonotonicIssuedAt { .. } => "non_monotonic_issued_at",
         AdvertError::ReplayCheckpoint(_) => "replay_checkpoint",
         AdvertError::UnknownCapabilities { .. } => "unknown_capabilities",
+        AdvertError::AdmissionUnavailable => "admission_unavailable",
         AdvertError::AdmissionMissing { .. } => "admission_missing",
         AdvertError::AdmissionFailed { error, .. } => match error.as_ref() {
             Admission::NetworkMismatch { .. } => "network_mismatch",
@@ -34579,6 +34638,108 @@ mod advert_tests {
             .sign(signer.keypair.private_key())
     }
     #[test]
+    fn orderbook_submission_admits_before_the_route_validator() {
+        // Review F5/F6: the orderbook route admits the transaction (ordinary admission's
+        // checks before step S, then the signature) before its validator's own restrictions,
+        // so none of them masks an admission refusal:
+        // - the forgery input (another key's witness with that key's valid signature over the
+        //   final payload) is refused at W4, not as the validator's signature failure;
+        // - a foreign network is admission's envelope refusal, not the validator's;
+        // - a transaction above the route's canonical-byte ceiling but within the governed
+        //   envelope length (step L) is refused at S when its signature is invalid, and by
+        //   the ceiling only when it is authentic.
+        let (app, _dir, auth) = sorafs_app_state_with_orderbook_auth();
+        let log = |message: String| -> InstructionBox {
+            iroha_data_model::isi::Log::new(iroha_data_model::level::Level::INFO, message).into()
+        };
+        let transaction = signed_moderation_transaction(
+            &app,
+            &auth.provider,
+            log("orderbook witness".to_owned()),
+        );
+        let forged = crate::forged_witness_transaction_for_test(&transaction, &auth.buyer.keypair);
+        let response = validate_orderbook_signed_transaction(
+            &app,
+            &forged,
+            OrderbookCommandRouteV1::SubmitOrder,
+        )
+        .expect_err("the carried witness does not bind the authority");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()
+        );
+
+        let mut foreign_builder = TransactionBuilder::new(
+            NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+                Hash::prehashed([0xFD; Hash::LENGTH]),
+            )),
+            auth.provider.account.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
+        foreign_builder.set_ttl(Duration::from_millis(
+            sorafs_node::moderation_orchestrator::MODERATION_TRANSACTION_TTL_MS_V1,
+        ));
+        let foreign = foreign_builder
+            .with_instructions([log("orderbook foreign network".to_owned())])
+            .sign(auth.provider.keypair.private_key());
+        let response = validate_orderbook_signed_transaction(
+            &app,
+            &foreign,
+            OrderbookCommandRouteV1::SubmitOrder,
+        )
+        .expect_err("a foreign network is refused");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            "transaction_rejected"
+        );
+
+        let oversized = signed_moderation_transaction(
+            &app,
+            &auth.provider,
+            log("x".repeat(
+                iroha_data_model::sorafs::orderbook_submission::ORDERBOOK_TRANSACTION_MAX_CANONICAL_BYTES_V1
+                    + 1024,
+            )),
+        );
+        let encoded = norito::to_bytes(&oversized).expect("encode the oversized transaction");
+        assert!(
+            encoded.len()
+                > iroha_data_model::sorafs::orderbook_submission::ORDERBOOK_TRANSACTION_MAX_CANONICAL_BYTES_V1
+        );
+        let governed = app
+            .state
+            .view()
+            .world()
+            .parameters()
+            .transaction()
+            .max_tx_bytes()
+            .get();
+        assert!(
+            u64::try_from(encoded.len()).expect("length fits") < governed,
+            "the fixture stays within the governed envelope length (step L)"
+        );
+        let mut resigned = oversized.clone();
+        resigned.set_signature(iroha_data_model::transaction::TransactionSignature(
+            iroha_crypto::SignatureOf::new(auth.buyer.keypair.private_key(), resigned.payload()),
+        ));
+        let response = validate_orderbook_signed_transaction(
+            &app,
+            &resigned,
+            OrderbookCommandRouteV1::SubmitOrder,
+        )
+        .expect_err("an invalid signature is refused");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = validate_orderbook_signed_transaction(
+            &app,
+            &oversized,
+            OrderbookCommandRouteV1::SubmitOrder,
+        )
+        .expect_err("an authentic transaction above the route ceiling is refused");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    #[test]
     fn moderation_command_contract_requires_exact_network_signature_route_and_one_instruction() {
         let (app, _dir, auth) = sorafs_app_state_with_orderbook_auth();
         let assignment: InstructionBox = AcceptSorafsModerationJurorAssignment::new(
@@ -34642,17 +34803,28 @@ mod advert_tests {
             ModerationCommandRouteV1::AcceptAssignment,
         )
         .expect_err("cross-network moderation transaction must fail before ingress");
+        // Live admission precedes the route's own checks (review F5): the foreign network
+        // is admission's envelope refusal.
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let substituted = transaction
-            .clone()
-            .with_authority(auth.buyer.account.clone());
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            "transaction_rejected"
+        );
+        // The forgery input: another key's witness with that key's valid signature over the
+        // final payload, refused at W4 before any signature is verified (review F6).
+        let substituted =
+            crate::forged_witness_transaction_for_test(&transaction, &auth.buyer.keypair);
         let response = validate_moderation_signed_transaction(
             &app,
             &substituted,
             ModerationCommandRouteV1::AcceptAssignment,
         )
         .expect_err("authority substitution must invalidate the signed envelope");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()
+        );
         let exact_instruction = || {
             AcceptSorafsModerationJurorAssignment::new(
                 "case-route-1".to_owned(),
@@ -34721,6 +34893,122 @@ mod advert_tests {
         )
         .expect_err("metadata variation must fail the exact signed-envelope policy");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    #[tokio::test]
+    async fn api_forwarders_mark_nothing_rejected_while_admission_is_deferred() {
+        // Review round 3B, F1: the appeal-finance, proof-outcome and repair forwarders reach
+        // their rejection branch only on Core's completed verdict.
+        let mut fixture = crate::sorafs::ForwardedAdmissionFixture::new(0xB3);
+        let noted = crate::sorafs::forwarded_rejection_noted_for_test;
+        let roots = tempfile::tempdir().expect("appeal forwarder roots");
+        let signer = orderbook_account(0xB4);
+        for (app, root) in [
+            (&mut fixture.pristine, roots.path().join("pristine")),
+            (&mut fixture.ready, roots.path().join("ready")),
+        ] {
+            std::fs::create_dir_all(&root).expect("appeal forwarder root");
+            configure_appeal_finance_settlement_submitter(app, &signer, &root);
+        }
+        let cursor =
+            sorafs_node::appeal_finance_transaction_forwarder::AppealFinanceFinalizedCursorV1 {
+                height: 1,
+                block_hash: [0xB3; 32],
+            };
+        let cases = [
+            (&fixture.pristine, &fixture.deferred, false),
+            (&fixture.ready, &fixture.refused, true),
+        ];
+        for (index, (app, transaction, rejected)) in cases.into_iter().enumerate() {
+            let family = |tag: u8| {
+                let mut operation_id = [tag; 32];
+                operation_id[0] = u8::try_from(index).expect("two cases");
+                operation_id
+            };
+            let bytes = norito::to_bytes(transaction).expect("encode forwarded transaction");
+            let appeal = submit_sorafs_appeal_finance_delivery(
+                app,
+                app.sorafs_appeal_settlement_submitter
+                    .as_ref()
+                    .expect("appeal submitter"),
+                family(0xA3),
+                &bytes,
+                app.state.network_id_ref(),
+                cursor,
+            )
+            .await;
+            let proof =
+                submit_sorafs_proof_outcome_delivery(app, family(0xA4), transaction.clone()).await;
+            let repair =
+                submit_sorafs_repair_transaction(app, family(0xA5), bytes, transaction.clone())
+                    .await;
+            assert!(!proof && !repair);
+            if !rejected {
+                assert!(matches!(
+                    appeal,
+                    AppealFinanceDeliverySubmitOutcomeV1::Deferred
+                ));
+            }
+            for tag in [0xA3, 0xA4, 0xA5] {
+                assert_eq!(noted(app, family(tag)), rejected, "forwarder {tag:#x}");
+            }
+        }
+    }
+    #[tokio::test]
+    async fn moderation_http_route_refuses_a_forged_witness_before_local_custody() {
+        // Review round 3B, F2: the forgery input (another key's witness with that key's valid
+        // signature over the final payload) sent through the real moderation HTTP handler,
+        // not only its validator, is refused at W4 with the admission reject code and leaves
+        // the queue empty. The honest assignment through the same handler passes admission
+        // and the route's own checks.
+        use iroha_version::codec::EncodeVersioned as _;
+        let (app, _dir, auth) = sorafs_app_state_with_orderbook_auth();
+        let honest = signed_moderation_transaction(
+            &app,
+            &auth.provider,
+            AcceptSorafsModerationJurorAssignment::new(
+                "case-http-1".to_owned(),
+                "round-1".to_owned(),
+                [0x52; 32],
+            )
+            .into(),
+        );
+        let forged = crate::forged_witness_transaction_for_test(&honest, &auth.buyer.keypair);
+        let post = |transaction: &SignedTransaction| {
+            axum::Router::new()
+                .route(
+                    "/moderation/assignment",
+                    axum::routing::post(handle_post_sorafs_moderation_ballot_assignment_accept),
+                )
+                .with_state(app.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/moderation/assignment")
+                        .header(
+                            axum::http::header::CONTENT_TYPE,
+                            crate::utils::NORITO_MIME_TYPE,
+                        )
+                        .body(axum::body::Body::from(transaction.encode_versioned()))
+                        .expect("moderation request"),
+                )
+        };
+        let response = post(&forged).await.expect("the real handler answers");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()
+        );
+        assert_eq!(app.queue.active_len(), 0);
+        let response = post(&honest).await.expect("the real handler answers");
+        assert!(
+            !matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+            ),
+            "the honest assignment passes admission and the route's checks: {:?} {:?}",
+            response.status(),
+            response.headers().get("x-iroha-reject-code")
+        );
     }
     #[test]
     fn moderation_command_contract_rejects_appellant_juror_and_noncanonical_payload_substitution() {
@@ -34856,12 +35144,9 @@ mod advert_tests {
         )
         .with_instructions([report.clone(), report])
         .sign(auth.provider.keypair.private_key());
-        let response = validate_repair_signed_transaction(
-            app.state.network_id_ref(),
-            &multiple,
-            RepairCommandRouteV1::Report,
-        )
-        .expect_err("multiple repair instructions must be rejected before ingress");
+        let response =
+            validate_repair_signed_transaction(&app.state, &multiple, RepairCommandRouteV1::Report)
+                .expect_err("multiple repair instructions must be rejected before ingress");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let claim: InstructionBox = ApplySorafsRepairTaskAction::new(
             "REP-ROUTE-1".to_owned(),
@@ -34879,14 +35164,10 @@ mod advert_tests {
         )
         .with_instructions([claim])
         .sign(auth.provider.keypair.private_key());
-        validate_repair_signed_transaction(
-            app.state.network_id_ref(),
-            &transaction,
-            RepairCommandRouteV1::Claim,
-        )
-        .expect("matching claim route must pass pre-ingress contract validation");
+        validate_repair_signed_transaction(&app.state, &transaction, RepairCommandRouteV1::Claim)
+            .expect("matching claim route must pass pre-ingress contract validation");
         let response = validate_repair_signed_transaction(
-            app.state.network_id_ref(),
+            &app.state,
             &transaction,
             RepairCommandRouteV1::Fail,
         )
@@ -34909,22 +35190,33 @@ mod advert_tests {
         )])
         .sign(auth.provider.keypair.private_key());
         let response = validate_repair_signed_transaction(
-            app.state.network_id_ref(),
+            &app.state,
             &wrong_network,
             RepairCommandRouteV1::Claim,
         )
         .expect_err("cross-network repair transaction must fail before ingress");
+        // Live admission precedes the route's own checks (review F5): the foreign network
+        // is admission's envelope refusal.
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let substituted = transaction
-            .clone()
-            .with_authority(auth.buyer.account.clone());
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            "transaction_rejected"
+        );
+        // The forgery input: another key's witness with that key's valid signature over the
+        // final payload, refused at W4 before any signature is verified (review F6).
+        let substituted =
+            crate::forged_witness_transaction_for_test(&transaction, &auth.buyer.keypair);
         let response = validate_repair_signed_transaction(
-            app.state.network_id_ref(),
+            &app.state,
             &substituted,
             RepairCommandRouteV1::Claim,
         )
         .expect_err("authority substitution must invalidate the repair envelope");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()["x-iroha-reject-code"],
+            iroha_core::tx::SignatureRejectionCode::AuthorityWitnessMismatch.as_str()
+        );
     }
     #[test]
     fn orderbook_submission_validation_preserves_http_error_classes() {
@@ -35493,6 +35785,7 @@ mod advert_tests {
         assert!(vary.contains("X-Iroha-Account"));
         assert!(vary.contains("X-Iroha-Signature"));
         assert!(vary.contains("X-Iroha-Witness"));
+        assert!(vary.contains("X-Iroha-Public-Key"));
         let value = api_test_response_json(response).await;
         assert_json_fields!(value; json_str ["schema"] => Some("sorafs.moderation.quarantine.object.payload.v1"), json_str ["status"] => Some("read"));
         let payload_b64 = value.json_str(&["payload_b64"]).expect("payload b64");
@@ -38275,11 +38568,6 @@ mod advert_tests {
         insert_api_test_header(&mut headers, HEADER_SORA_CHUNKER, chunker_handle);
         insert_api_test_header(&mut headers, HEADER_SORA_NONCE, nonce);
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, token_base64);
-        insert_static_api_test_header(
-            &mut headers,
-            HEADER_SORA_MANIFEST_ENVELOPE,
-            "dummy-envelope",
-        );
         headers
     }
     fn alias_bound_car_range_headers(
@@ -38315,11 +38603,6 @@ mod advert_tests {
         insert_api_test_header(&mut headers, HEADER_SORA_CHUNKER, chunker_handle);
         insert_api_test_header(&mut headers, HEADER_SORA_NONCE, nonce);
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, token_base64);
-        insert_static_api_test_header(
-            &mut headers,
-            HEADER_SORA_MANIFEST_ENVELOPE,
-            "dummy-envelope",
-        );
         insert_api_test_header(&mut headers, HEADER_SORA_CHUNK_DIGEST, chunk_digest_hex);
         headers
     }
@@ -38704,6 +38987,44 @@ mod advert_tests {
         let value = api_test_response_json_with_status(response, StatusCode::OK).await;
         assert_json_fields!(value; json_u64 ["count"] => Some(2), json_u64 ["returned_count"] => Some(1), json_u64 ["limit"] => Some(1), json_bool ["truncated"] => Some(true), json_len ["providers"] => Some(1));
     }
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn provider_admission_refusal_is_not_a_pdp_revocation_or_bad_advert() {
+        use iroha_core::smartcontracts::isi::sorafs_provider_admission::test_fixture::ProviderAdmissionTestFixtureV1;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut native = ProviderAdmissionTestFixtureV1::new_at(now.saturating_sub(10));
+        native.admit();
+        let registry = AdmissionRegistry::from_state(std::sync::Arc::clone(native.state()));
+        let provider = *native.provider().as_bytes();
+        let tiny = norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 0, 128);
+        let result =
+            norito::with_decode_limits_scope(tiny, || pdp_admission(Some(&registry), &provider));
+        assert!(
+            matches!(result, Err(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert!(matches!(
+            pdp_admission(Some(&registry), &provider),
+            Ok(Some(_))
+        ));
+        native.revoke();
+        assert!(matches!(
+            pdp_admission(Some(&registry), &provider),
+            Ok(None)
+        ));
+        let (app, _storage) = app_state_with_cache(&make_signed_advert());
+        let response = provider_advert_error_response(
+            &app,
+            &app.telemetry,
+            AdvertError::AdmissionUnavailable,
+            "profile",
+            &provider,
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[tokio::test]
     async fn post_provider_advert_accepts_valid_payload() {
         let fixture = make_signed_advert();
@@ -39121,6 +39442,11 @@ mod advert_tests {
             root_response.headers().get(header::CONTENT_TYPE),
             Some(&HeaderValue::from_static("text/html; charset=utf-8"))
         );
+        assert_eq!(
+            root_response.headers()[HEADER_SORA_CONTENT_CID],
+            content_cid.as_str()
+        );
+        assert_eq!(root_response.headers()[CACHE_CONTROL], "private, no-store");
         let root_body = api_test_response_body(root_response).await;
         assert_eq!(root_body, &index_bytes[..]);
         let mut manifest_headers = HeaderMap::new();
@@ -39194,9 +39520,7 @@ mod advert_tests {
         );
         assert_eq!(
             cid_asset.headers().get(CACHE_CONTROL),
-            Some(&HeaderValue::from_static(
-                "public, max-age=31536000, immutable"
-            ))
+            Some(&HeaderValue::from_static("private, no-store"))
         );
     }
     #[tokio::test]
@@ -39246,7 +39570,7 @@ mod advert_tests {
         let site_value =
             api_test_response_json_with_status(site_response, StatusCode::PRECONDITION_FAILED)
                 .await;
-        assert_json_fields!(site_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(site_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
 
         let cid_response = crate::sorafs::public_gateway::handle_get_sorafs_cid_lookup(
             State(context.app.clone()),
@@ -39257,7 +39581,7 @@ mod advert_tests {
         .await;
         let cid_value =
             api_test_response_json_with_status(cid_response, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(cid_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(cid_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
 
         let mut cid_headers = HeaderMap::new();
         cid_headers.insert(header::HOST, HeaderValue::from_static("taira.sora.org"));
@@ -39273,7 +39597,7 @@ mod advert_tests {
         .await;
         let cid_root_value =
             api_test_response_json_with_status(cid_root, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(cid_root_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(cid_root_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
 
         let mut cid_host_headers = HeaderMap::new();
         cid_host_headers.insert(
@@ -39289,7 +39613,7 @@ mod advert_tests {
         .await;
         let cid_host_value =
             api_test_response_json_with_status(cid_host, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(cid_host_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(cid_host_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
 
         cid_headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
         let cid_range = crate::sorafs::public_gateway::handle_get_sorafs_cid_path(
@@ -39303,7 +39627,7 @@ mod advert_tests {
         .await;
         let cid_range_value =
             api_test_response_json_with_status(cid_range, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(cid_range_value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())));
+        assert_json_fields!(cid_range_value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())));
     }
     #[derive(Clone, Copy)]
     enum AuthoritativeSiteBindingCase {
@@ -39440,6 +39764,14 @@ mod advert_tests {
         inner.sorafs_node = node;
         inner.sorafs_site_bindings = Some(site_bindings);
         let state = Arc::new(inner);
+        assert!(crate::sorafs::site::has_authoritative_public_site_host(
+            &state.state,
+            "taira.sora.org",
+        ));
+        assert!(!crate::sorafs::site::has_authoritative_public_site_host(
+            &state.state,
+            "unbound.example",
+        ));
         let mut root_headers = HeaderMap::new();
         root_headers.insert(header::HOST, HeaderValue::from_static("taira.sora.org"));
         let root_response = api_test_route!(get_site_root; State(state.clone()); root_headers);
@@ -40193,6 +40525,10 @@ mod advert_tests {
         )
         .await;
         assert_eq!(manifest_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            manifest_response.headers()["x-sorafs-origin-availability"],
+            "missing"
+        );
         let refusal = api_test_response_json(manifest_response).await;
         assert_json_fields!(refusal; json_str ["error"] => Some(REMOTE_HYDRATION_CAPABILITY_REQUIRED));
         assert_eq!(manifest_requests.load(Ordering::SeqCst), 0);
@@ -40794,6 +41130,9 @@ mod advert_tests {
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         let (parts, _) = response.into_parts();
         let headers = parts.headers;
+        assert!(!headers.contains_key(HEADER_SORA_STREAM_TOKEN));
+        assert_eq!(headers[CACHE_CONTROL], "private, no-store");
+        assert_eq!(headers[HEADER_SORA_NONCE], "nonce-download");
         let tls_state = headers
             .get(HeaderName::from_static(SORA_TLS_STATE_HEADER))
             .and_then(|value| value.to_str().ok())
@@ -40858,6 +41197,23 @@ mod advert_tests {
         );
     }
     #[tokio::test]
+    async fn car_range_refuses_invalid_supplied_approval_even_with_valid_local_manifest() {
+        let context = token_test_context();
+        let manifest = context.manifest();
+        let token = issue_token_base64(&context, TokenOverrides::default()).await;
+        let mut headers = car_range_headers(
+            manifest.chunk_profile_handle(),
+            manifest.content_length(),
+            &token,
+            "nonce-download",
+        );
+        insert_static_api_test_header(&mut headers, HEADER_SORA_MANIFEST_ENVELOPE, "invalid");
+        let response = context.car_range(headers, 8085).await;
+        let value =
+            api_test_response_json_with_status(response, StatusCode::PRECONDITION_REQUIRED).await;
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("manifest_envelope_required".into())));
+    }
+    #[tokio::test]
     async fn car_range_validated_local_manifest_satisfies_envelope_policy() {
         let mut context = token_test_context();
         let mut app_inner = Arc::try_unwrap(context.app)
@@ -40883,7 +41239,7 @@ mod advert_tests {
         insert_static_api_test_header(&mut headers, HEADER_SORA_NONCE, "nonce-download");
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, &token_base64);
 
-        // Without a validated local manifest or signed envelope, policy still refuses.
+        // Without a validated local manifest, policy still refuses.
         let denied = enforce_gateway_policy_for_request(
             &context.app,
             &headers,
@@ -40895,7 +41251,7 @@ mod advert_tests {
         .expect_err("unvalidated manifest authority must be refused");
         let value =
             api_test_response_json_with_status(denied, StatusCode::PRECONDITION_REQUIRED).await;
-        assert_json_fields!(value; json_at ["error"] => Some(&Value::String("manifest_envelope_required".into())));
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("manifest_envelope_required".into())));
         // The serving path authenticates its retained local manifest before policy evaluation.
         let response = context.car_range(headers, 8085).await;
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
@@ -40922,7 +41278,7 @@ mod advert_tests {
         app_inner.sorafs_gateway_config.require_manifest_envelope = true;
         refresh_api_test_gateway_security(&mut app_inner);
         context.app = Arc::new(app_inner);
-        // Without a validated local manifest or signed envelope, policy still refuses.
+        // Without a validated local manifest, policy still refuses.
         let denied = enforce_gateway_policy_for_request(
             &context.app,
             &headers,
@@ -40934,7 +41290,7 @@ mod advert_tests {
         .expect_err("unvalidated manifest authority must be refused");
         let value =
             api_test_response_json_with_status(denied, StatusCode::PRECONDITION_REQUIRED).await;
-        assert_json_fields!(value; json_at ["error"] => Some(&Value::String("manifest_envelope_required".into())));
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("manifest_envelope_required".into())));
         // The serving path authenticates its retained local manifest before policy evaluation.
         let response = api_test_route!(get_storage_chunk; State(context.app.clone()); Path((context.manifest_id_hex.clone(), chunk_digest_hex)); headers; ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8096))));
         assert_eq!(response.status(), StatusCode::OK);
@@ -41044,7 +41400,9 @@ mod advert_tests {
             let mut guard = cache
                 .try_write()
                 .expect("expire cached provider advert entry");
-            guard.prune_stale(fixture.expires_at().saturating_add(TTL_SECS));
+            guard
+                .prune_stale(fixture.expires_at().saturating_add(TTL_SECS))
+                .unwrap();
         }
         let (unknown_nonce, unknown_port) = match kind {
             CapabilityRangeKind::Car => ("capability-car-unknown", 8090),
@@ -41103,12 +41461,11 @@ mod advert_tests {
         );
         insert_static_api_test_header(&mut headers, HEADER_SORA_NONCE, "nonce-admission");
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, &token_base64);
-        insert_static_api_test_header(&mut headers, HEADER_SORA_MANIFEST_ENVELOPE, "dummy");
 
         let response = context.car_range(headers, 8087).await;
         let value =
             api_test_response_json_with_status(response, StatusCode::PRECONDITION_FAILED).await;
-        assert_json_fields!(value; json_at ["error"] => Some(&Value::String("provider_not_admitted".into())), json_at ["provider_id_hex"] => Some(&Value::String(context.provider_id_hex.clone())));
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("provider_not_admitted".into())), json_at ["details", "field"] => Some(&Value::String("provider_id_hex".into())), json_at ["details", "actual"] => Some(&Value::String(context.provider_id_hex.clone())));
     }
     #[tokio::test]
     async fn car_range_rate_limits_repeated_clients() {
@@ -41139,7 +41496,6 @@ mod advert_tests {
         );
         insert_static_api_test_header(&mut headers, HEADER_SORA_NONCE, "nonce-rate-0");
         insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, &token_base64);
-        insert_static_api_test_header(&mut headers, HEADER_SORA_MANIFEST_ENVELOPE, "dummy");
         insert_static_api_test_header(&mut headers, HEADER_SORA_CLIENT, "gateway-alpha");
 
         let success_response = context.car_range(headers.clone(), 8092).await;
@@ -41159,7 +41515,7 @@ mod advert_tests {
         let throttled = context.car_range(throttled_headers, 8092).await;
         assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
         let value = api_test_response_json(throttled).await;
-        assert_json_fields!(value; json_at ["error"] => Some(&Value::String("rate_limited".into())));
+        assert_json_fields!(value; json_at ["code"] => Some(&Value::String("rate_limited".into())));
     }
     #[tokio::test]
     async fn car_range_rate_limit_uses_forwarded_client_ip_from_trusted_proxy() {
@@ -41221,7 +41577,6 @@ mod advert_tests {
                     HeaderValue::from_static(nonce),
                 );
                 insert_api_test_header(&mut headers, HEADER_SORA_STREAM_TOKEN, token_base64);
-                insert_static_api_test_header(&mut headers, HEADER_SORA_MANIFEST_ENVELOPE, "dummy");
                 insert_static_api_test_header(&mut headers, HEADER_SORA_CLIENT, "gateway-alpha");
                 insert_static_api_test_header(
                     &mut headers,
@@ -41468,6 +41823,9 @@ mod advert_tests {
         let response = api_test_route!(get_storage_chunk; State(context.app.clone()); Path((context.manifest_id_hex.clone(), chunk_digest_hex)); headers; ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8082))));
         let (parts, response_body) = response.into_parts();
         assert_eq!(parts.status, StatusCode::OK);
+        assert!(!parts.headers.contains_key(HEADER_SORA_STREAM_TOKEN));
+        assert_eq!(parts.headers[CACHE_CONTROL], "private, no-store");
+        assert_eq!(parts.headers[HEADER_SORA_NONCE], "nonce-chunk");
         assert_eq!(admission.active_leases(), 1);
         assert_eq!(admission.outcomes()[0].status, CustodyStatus::Accepted);
         let tls_state = parts

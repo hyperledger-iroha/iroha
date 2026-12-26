@@ -29,8 +29,8 @@ pub struct Heuristics {
     pub large_threshold: usize,
     /// Small-N threshold for AoS vs NCB adaptive selection in `columnar` helpers.
     ///
-    /// For row counts `<= aos_ncb_small_n`, adaptive encoders will do a two-pass
-    /// size probe (encode both AoS and NCB and pick the smaller). For row counts
+    /// For row counts `<= aos_ncb_small_n`, adaptive encoders compare body sizes
+    /// and write the smaller layout, choosing AoS on ties. For row counts
     /// `> aos_ncb_small_n`, most shapes choose NCB directly. Four-column byte
     /// rows compare the exact body lengths and retain NCB on ties. Defaults to 64.
     pub aos_ncb_small_n: usize,
@@ -206,19 +206,8 @@ pub(super) fn compress_auto_with_padding(
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct GpuPolicyGuard(bool);
-    impl GpuPolicyGuard {
-        fn set(allowed: bool) -> Self {
-            let previous = hw::gpu_policy_allowed();
-            hw::set_gpu_compression_allowed(allowed);
-            Self(previous)
-        }
-    }
-    impl Drop for GpuPolicyGuard {
-        fn drop(&mut self) {
-            hw::set_gpu_compression_allowed(self.0);
-        }
-    }
+    use hw::GpuPolicyGuard;
+
     #[cfg(feature = "compression")]
     #[test]
     fn cpu_archive_roundtrips_at_parser_and_block_boundaries() {

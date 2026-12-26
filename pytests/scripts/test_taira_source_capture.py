@@ -1,7 +1,8 @@
-"""Real small Git/GPG source-artifact regressions; no Cargo, SSH or operator keys."""
+"""Git source-artifact regressions with ephemeral OpenPGP and SSH signing fixtures."""
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import importlib.util
@@ -110,6 +111,131 @@ class BufferedSourceReaderTests(unittest.TestCase):
             with mock.patch.object(source, "CHUNK", 17), \
                  self.assertRaisesRegex(source.SourceCaptureError, "checksum differs"):
                 source._validate_pack(pack.fileno(), manifest)
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"), "Git and OpenSSH are required")
+class SshSourceCaptureTests(unittest.TestCase):
+    def setUp(self):
+        test_dir = tempfile.TemporaryDirectory(prefix=".taira-source-ssh-", dir=Path.home())
+        self.addCleanup(test_dir.cleanup)
+        self.case = Path(test_dir.name).resolve()
+        self.repo = self.case / "checkout"
+        self.repo.mkdir(mode=0o700)
+        self.env = dict(HOME=str(self.case), PATH=os.environ["PATH"], LC_ALL="C",
+                        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+        fixture = self.case / "ephemeral"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(fixture)],
+                       check=True, env=self.env, timeout=30)
+        public = fixture.with_suffix(".pub")
+        self.key = b" ".join(public.read_bytes().split()[:2])
+        self.pin = subprocess.check_output(["ssh-keygen", "-lf", str(public)], env=self.env,
+                                           timeout=30).decode().split()[1]
+        self.git("init", "-b", "optimizations", "--template=")
+        (self.repo / "source").write_bytes(b"Signed source\n")
+        self.git("add", "source")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(fixture),
+                 "commit", "-S", "-m", "signed fixture")
+        fixture.unlink()
+        public.unlink()
+        self.commit = self.git("rev-parse", "HEAD").decode().strip()
+        self.tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
+        self.capture = self.case / "capture"
+
+    def git(self, *args, payload=None):
+        return subprocess.run(["git", *args], input=payload, cwd=self.repo, capture_output=True,
+                              timeout=30, check=True, env=self.env, umask=0o077).stdout
+
+    def linked(self):
+        sibling = self.case / "linked checkout"
+        self.git("branch", "-m", "fixture")
+        self.git("worktree", "add", "-b", "optimizations", str(sibling))
+        return sibling
+
+    def test_linked_checkout_round_trip_needs_only_an_independent_fingerprint(self):
+        sibling = self.linked()
+        (sibling / "source").write_bytes(b"Unrelated changes")
+        self.git("config", "gpg.ssh.allowedSignersFile", str(self.case / "absent"))
+        self.git("config", "gpg.ssh.program", "/usr/bin/false")
+        config = self.repo / ".git/config"
+        before = config.read_bytes()
+        original = source._tool
+        with mock.patch.object(source, "_tool", side_effect=lambda name: self.fail("GPG consulted")
+                               if name == "gpg" else original(name)):
+            result = source.export_source(sibling, self.commit, self.tree, self.pin, self.capture)
+            manifest = source.load_json_object(Path(result["manifest_path"]).read_bytes(), "test source")
+            self.assertEqual(base64.b64decode(manifest["public_key_base64"]), self.key)
+            destination = self.case / "received"
+            facts = source.import_source(Path(result["pack_path"]), Path(result["manifest_path"]),
+                                         self.commit, self.tree, self.pin, destination)
+        self.assertTrue(facts["signature_verified"])
+        self.assertEqual(facts["signer_fingerprint"], self.pin)
+        self.assertEqual((destination / "source").read_bytes(), b"Signed source\n")
+        self.assertEqual((sibling / "source").read_bytes(), b"Unrelated changes")
+        self.assertEqual(config.read_bytes(), before)
+
+    def test_source_pins_reject_other_signers_and_signature_substitution(self):
+        self.assertTrue(source.valid_signer(self.pin))
+        self.assertTrue(source.valid_signer("A" * 40))
+        for pin in (None, "", "sha256:" + "x" * 43, self.pin + "=", self.pin[:-1], self.pin + "\n",
+                    "SHA256:" + "A" * 42 + "B"):
+            with self.subTest(pin=pin):
+                self.assertFalse(source.valid_signer(pin))
+        with self.assertRaisesRegex(source.SourceCaptureError, "expected signing fingerprint"):
+            source.verify_ssh_commit(self.repo, self.commit, "SHA256:" + "A" * 43)
+        raw = self.git("cat-file", "commit", self.commit)
+        altered = self.git("hash-object", "-w", "-t", "commit", "--stdin",
+                           payload=raw + b"altered message\n").decode().strip()
+        with self.assertRaisesRegex(source.SourceCaptureError, "source command failed"):
+            source.verify_ssh_commit(self.repo, altered, self.pin)
+        with self.assertRaisesRegex(source.SourceCaptureError, "captured SSH public key differs"):
+            source._verify_signature(self.repo, self.commit, self.pin, self.key + b" extra principal")
+
+    def test_ssh_signature_namespace_and_armor_are_checked_before_verification(self):
+        raw = self.git("cat-file", "commit", self.commit)
+        begin = b"gpgsig -----BEGIN SSH SIGNATURE-----\n"
+        end = b"\n -----END SSH SIGNATURE-----"
+        armor = raw.split(begin)[1].split(end)[0]
+        packet = base64.b64decode(armor)
+        different = packet.replace(b"\0\0\0\3git", b"\0\0\0\3tag")
+        for bad, message in ((raw.replace(armor, b" " + base64.b64encode(different)), "git namespace"),
+                             (raw.replace(armor, b" invalid!"), "encoding"),
+                             (raw.replace(end, b""), "incomplete"),
+                             (raw.replace(begin, begin + begin), "exactly one")):
+            with self.subTest(message=message), mock.patch.object(source, "_git", return_value=bad), \
+                 self.assertRaisesRegex(source.SourceCaptureError, message):
+                source.verify_ssh_commit(self.repo, self.commit, self.pin)
+
+    def test_public_key_substitution_and_extra_principals_fail_manifest_admission(self):
+        source.export_source(self.repo, self.commit, self.tree, self.pin, self.capture)
+        path = self.capture / "source-capture.json"
+        manifest = source.load_json_object(path.read_bytes(), "test source")
+        path.chmod(0o600)
+        for key in (self.key + b"\nmalicious", self.key.replace(b"ssh-ed25519", b"ssh-rsa"),
+                    b"ssh-ed25519 " + base64.b64encode(b"unrelated wire key")):
+            with self.subTest(key=key[:12]):
+                manifest["public_key_base64"] = base64.b64encode(key).decode()
+                path.write_bytes(source.canonical_json_bytes(manifest))
+                with self.assertRaises(source.SourceCaptureError):
+                    source._manifest(path, self.commit, self.tree, self.pin)
+
+    def test_linked_checkout_rejects_repointed_or_shared_metadata(self):
+        linked = self.linked()
+        marker = linked / ".git"
+        gitdir = Path(marker.read_text().strip().removeprefix("gitdir: "))
+        for path, replacement in ((gitdir / "commondir", b"../other\n"),
+                                  (gitdir / "gitdir", os.fsencode(self.repo / ".git") + b"\n"),
+                                  (marker, b"gitdir: ../other\n")):
+            with self.subTest(pointer=path.name):
+                before = path.read_bytes()
+                path.write_bytes(replacement)
+                with self.assertRaises(source.SourceCaptureError):
+                    source.export_source(linked, self.commit, self.tree, self.pin, self.capture)
+                path.write_bytes(before)
+        marker.chmod(0o666)
+        with self.assertRaises(source.ReleaseArtifactError):
+            source.export_source(linked, self.commit, self.tree, self.pin, self.capture)
+        self.assertFalse(self.capture.exists())
 
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "Git and GnuPG are required")

@@ -32,6 +32,7 @@ def base {R : Type} (r : R) : State R where
   votingAsset := ⟨1⟩
   assets := fun _ => some ⟨true, some 2⟩
   xorAsset := fun d => decide (d = ⟨2⟩)
+  stakingLane := fun l => l == 4
   fees := some (some ⟨some 777, none⟩)
   runtime := r
 
@@ -80,7 +81,13 @@ witness "iroha.instruction.v1::governance::ProposeValidationFeePolicy" := feePol
 
 theorem feePayout_succeeds :
     (ProposeValidationFeePayoutLifecycle.exec codec alice
-      ⟨true, true, ⟨3⟩, ⟨2⟩, bob, bob, alice, 9, 123, 777, 32⟩).succeeds w = true := by
+      ⟨true, true, ⟨3⟩, ⟨2⟩, 4, bob, bob, alice, 9, 123, 777, 32⟩).succeeds w = true := by
+  decide +kernel
+
+/-- The same proposal over a lane that no stake-elected committee owns is refused. -/
+theorem feePayout_unowned_lane_refused :
+    (ProposeValidationFeePayoutLifecycle.exec codec alice
+      ⟨true, true, ⟨3⟩, ⟨2⟩, 5, bob, bob, alice, 9, 123, 777, 32⟩).succeeds w = false := by
   decide +kernel
 witness "iroha.instruction.v1::governance::ProposeValidationFeePayoutLifecycle" := feePayout_succeeds
 
@@ -89,8 +96,8 @@ witness "iroha.instruction.v1::governance::ProposeValidationFeePayoutLifecycle" 
 def changeSet : ChangeSet := ⟨some 55, 1, true, 200, false, [], []⟩
 
 def rt : RT :=
-  ⟨some (⟨10, 0⟩, ⟨20, 0⟩), some (some ([1, 2, 3], 2)), fun _ => false, fun _ => true, fun _ => [],
-   fun _ => none, 5000⟩
+  ⟨some (⟨10, 0⟩, ⟨20, 0⟩), some (some ([1, 2, 3], 2)), fun _ => false, fun _ => true,
+   10800, fun _ => false, fun _ => [], fun _ => none, 5000⟩
 
 def rc : RuntimeCodec := ⟨fun _ => 1, fun _ => 2⟩
 
@@ -101,6 +108,14 @@ theorem runtime_succeeds :
     (ProposeRuntimeUpgradeProposal.exec codec rc alice (.schedule changeSet)).succeeds wr = true := by
   decide +kernel
 witness "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal" := runtime_succeeds
+
+/-- The last eligible height can be the penultimate u64 even on a one-block cutover. -/
+theorem runtime_window_end :
+    let last := { changeSet with effective := 18446744073709551614 }
+    validProposalWindow rt last = false ∧
+    validProposalWindow { rt with spartan := fun _ => true } last = true ∧
+    validProposalWindow { rt with spartan := fun _ => true }
+      { last with effective := 18446744073709551615 } = false := by decide +kernel
 
 /-- Two of the three trusted signers endorse the change set. -/
 theorem endorsed_succeeds :
@@ -113,6 +128,7 @@ encoded here as table action 7. The ledger and its captured route value remain u
 def pauseEnv : ProposeSccpRouteGovernance.Env where
   validPayload := fun i => i.bases == [(1, 0)] && i.actions == [.updateTables 7]
   subject := fun _ => 1
+  sourceChain := id
   fingerprint := fun _ => 17
   operatorCertificate := fun _ _ _ => 29
   timestampMs := 5000
@@ -137,5 +153,41 @@ witness "iroha.instruction.v1::governance::ProposeSccpRouteGovernance" := sccp_o
 theorem sccp_citizen_closed :
     (ProposeSccpRouteGovernance.exec pauseEnv alice pauseRoute).run operatorWorld =
       .error .closed := rfl
+
+/-- Both table kernels succeed individually. The two distinct subjects are the light client of
+network `n` and the forgery hold of route 2. Routes 2 and 5 share the source chain 2. -/
+def progressEnv : ProposeSccpRouteGovernance.Env :=
+  { pauseEnv with
+    validPayload := fun _ => true
+    subject := fun
+      | .changeClient n _ => n
+      | .attestProgress n _ => 10 + n
+      | _ => 0
+    sourceChain := fun n => if n = 5 then 2 else n
+    tableAction := fun _ _ tables _ => some (tables + 1) }
+
+def progressBatch (n : Nat) : ProposeSccpRouteGovernance.Input :=
+  ⟨1, [(n, 0), (12, 0)], [.changeClient n 1, .attestProgress 2 7]⟩
+
+example :
+    let p := progressBatch 2
+    (ProposeSccpRouteGovernance.exec progressEnv bob p).run operatorWorld = .error .policy ∧
+    (ProposeSccpRouteGovernance.exec progressEnv bob
+      { p with actions := p.actions.reverse }).run operatorWorld = .error .policy := by
+  exact ⟨rfl, rfl⟩
+
+example : (ProposeSccpRouteGovernance.exec progressEnv bob (progressBatch 3)).succeeds
+    operatorWorld = true := by decide +kernel
+
+/-- A progress attestation of route 5 cannot join a change to the client it shares with route 2,
+but can join one to an unrelated client. -/
+def sharedClientBatch (n : Nat) : ProposeSccpRouteGovernance.Input :=
+  ⟨1, [(n, 0), (15, 0)], [.changeClient n 1, .attestProgress 5 7]⟩
+
+example :
+    (ProposeSccpRouteGovernance.exec progressEnv bob (sharedClientBatch 2)).run operatorWorld =
+      .error .policy ∧
+    (ProposeSccpRouteGovernance.exec progressEnv bob (sharedClientBatch 3)).succeeds
+      operatorWorld = true := ⟨rfl, by decide +kernel⟩
 
 end Iroha.Isi.Witness.GovernanceProposals

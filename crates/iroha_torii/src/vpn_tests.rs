@@ -65,6 +65,13 @@ fn signed_app_headers_for_network(
             .expect("signature header"),
     );
     headers.insert(
+        crate::HEADER_PUBLIC_KEY,
+        crate::app_auth::canonical_public_key_header_value(key_pair.public_key())
+            .expect("encode valid public key header")
+            .parse()
+            .expect("public key header"),
+    );
+    headers.insert(
         crate::HEADER_TIMESTAMP_MS,
         timestamp_ms.to_string().parse().expect("timestamp header"),
     );
@@ -277,7 +284,7 @@ fn vpn_receipt_rejects_outer_sealed_reveal_hash_substitution() {
         session_id,
         quote_id,
         payment_tx_hash: *outer_hash.as_ref(),
-        account_hash: account_hash(&account_id),
+        account_hash: account_hash(&account_id, &session_id),
         relay_id: record.relay_id,
         ingress_bytes: 0,
         egress_bytes: 0,
@@ -484,6 +491,10 @@ async fn create_quote_for_account(
         .expect("quote")
         .into_response();
     assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "private, no-store"
+    );
     let quote = read_json(response).await;
     (quote, metering_keys)
 }
@@ -572,6 +583,10 @@ async fn create_session_for_quote(
         .expect("session")
         .into_response();
     assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "private, no-store"
+    );
     read_json(response).await
 }
 fn sample_session_record(account_id: &AccountId) -> VpnSessionRecord {
@@ -620,11 +635,15 @@ fn sample_session_record(account_id: &AccountId) -> VpnSessionRecord {
         dns_servers: vec!["1.1.1.1".to_owned()],
         tunnel_addresses: derive_vpn_address_plan_v1(address_slot).client_tunnel_addresses,
         mtu_bytes: u64::from(VPN_DEFAULT_TUNNEL_MTU_BYTES),
-        helper_ticket_hex: String::new(),
         bytes_in: 0,
         bytes_out: 0,
     }
 }
+/// Settlement period that a node with the default configuration signs into its quotes.
+///
+/// A lease keeps the quote that opened it, so a fixture that rebuilds a quote needs the same period.
+const SETTLEMENT_GRACE_MS: u64 =
+    iroha_config::parameters::defaults::soranet::vpn::SETTLEMENT_GRACE_SECS * 1_000;
 fn sample_quote_record(
     account_id: &AccountId,
     quote_id: String,
@@ -681,7 +700,7 @@ fn sample_quote_record(
             policy,
             valid_after_ms: 0,
             expires_at_ms: quote_expires_at_ms,
-            settlement_grace_ms: 60_000,
+            settlement_grace_ms: SETTLEMENT_GRACE_MS,
         },
         operator.private_key(),
     )
@@ -702,7 +721,7 @@ fn sample_quote_record(
         operator_account_id: session.operator_account_id,
         lease_fee: session.lease_fee,
         tariff: session.tariff,
-        settlement_grace_ms: 60_000,
+        settlement_grace_ms: SETTLEMENT_GRACE_MS,
         metering_public_key: session.metering_public_key,
         route_pushes: session.route_pushes,
         excluded_routes: session.excluded_routes,
@@ -828,7 +847,7 @@ fn lease_record_from_session_record(
                 .expires_at_ms
                 .saturating_sub(record.lease_secs.saturating_mul(1_000)),
             expires_at_ms: record.expires_at_ms,
-            settlement_grace_ms: 60_000,
+            settlement_grace_ms: SETTLEMENT_GRACE_MS,
         },
         operator.private_key(),
     )
@@ -852,7 +871,7 @@ fn lease_record_from_session_record(
         status,
         opened_at_ms: record.connected_at_ms,
         expires_at_ms: record.expires_at_ms,
-        settlement_grace_ms: 60_000,
+        settlement_grace_ms: SETTLEMENT_GRACE_MS,
         settled_at_ms: (status == VpnLeaseStatusV1::Settled).then(|| {
             relay_receipt
                 .as_ref()
@@ -860,7 +879,7 @@ fn lease_record_from_session_record(
                 .expect("settled fixture receipt")
         }),
         refunded_at_ms: (status == VpnLeaseStatusV1::Refunded)
-            .then(|| record.expires_at_ms.saturating_add(60_000)),
+            .then(|| record.expires_at_ms.saturating_add(SETTLEMENT_GRACE_MS)),
         highest_voucher_sequence: relay_receipt
             .as_ref()
             .map(|receipt| receipt.receipt.highest_voucher_sequence)
@@ -917,7 +936,7 @@ fn settled_lease_for_account(account: &AccountId, ordinal: u16) -> VpnLeaseRecor
         session_id: parse_vpn_session_id_hex(&session.session_id).expect("fixture session id"),
         quote_id,
         payment_tx_hash: decode_hex_32(&session.payment_tx_hash, "payment").expect("payment"),
-        account_hash: account_hash(account),
+        account_hash: account_hash(account, &voucher.body.session_id),
         relay_id: session.relay_id,
         ingress_bytes: voucher.body.ingress_bytes,
         egress_bytes: voucher.body.egress_bytes,
@@ -987,7 +1006,7 @@ fn pending_receipt_projection_reports_the_relay_service_interval() {
         session_id,
         quote_id,
         payment_tx_hash: decode_hex_32(&session.payment_tx_hash, "payment").expect("payment hash"),
-        account_hash: account_hash(&account),
+        account_hash: account_hash(&account, &session_id),
         relay_id: session.relay_id,
         ingress_bytes: 0,
         egress_bytes: 0,
@@ -1070,7 +1089,7 @@ fn receipt_fixture_for_session(
         session_id: relay_session_id,
         quote_id,
         payment_tx_hash: decode_hex_32(&session.payment_tx_hash, "payment").expect("payment"),
-        account_hash: account_hash(account),
+        account_hash: account_hash(account, &relay_session_id),
         relay_id,
         ingress_bytes: 1_024,
         egress_bytes: 2_048,
@@ -1382,7 +1401,10 @@ fn helper_ticket_is_signed_by_the_vpn_operator() {
         decode_hex_32(&record.payment_tx_hash, "payment").unwrap(),
         parsed.payment_tx_hash
     );
-    assert_eq!(account_hash(&record.account_id), parsed.account_hash);
+    assert_eq!(
+        account_hash(&record.account_id, &parsed.session_id),
+        parsed.account_hash
+    );
     assert_eq!(record.relay_id, parsed.relay_id);
     assert_eq!(record.metering_public_key, parsed.metering_public_key);
     assert_eq!(record.tariff, parsed.tariff);
@@ -1495,6 +1517,10 @@ async fn submit_vpn_receipt_canonicalizes_explicit_lease_id() {
         .await
         .expect("uppercase explicit lease id should be accepted")
         .into_response();
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "private, no-store"
+    );
     let receipt: VpnReceiptResponseDto = read_json(response).await;
     assert_eq!(receipt.lease_id_hex, canonical_lease_id);
     assert_ne!(receipt.lease_id_hex, submitted_lease_id);
@@ -1827,7 +1853,16 @@ async fn create_and_get_vpn_session_preserve_the_active_lease() {
     assert_eq!(session.status, "active");
     assert_eq!(session.quote_id, quote.quote_id);
     assert_eq!(session.payment_tx_hash, quote.quote_id);
-    assert!(!session.helper_ticket_hex.is_empty());
+    // The relay copies the class into the receipt, and consensus compares it with the quote.
+    let ticket = iroha_data_model::soranet::vpn::VpnHelperTicketV1::parse_at_any_time(
+        &hex::decode(&session.helper_ticket_hex).expect("ticket hex"),
+        app.vpn_operator_signer
+            .as_ref()
+            .expect("operator signer")
+            .public_key(),
+    )
+    .expect("operator-signed ticket");
+    assert_eq!(ticket.exit_class, VpnExitClassV1::LowLatency);
     assert_eq!(session.tunnel_addresses.len(), 2);
     assert_eq!(app.vpn_sessions.len(), 1);
     let get_method = Method::GET;
@@ -1845,12 +1880,59 @@ async fn create_and_get_vpn_session_preserve_the_active_lease() {
     .await
     .expect("active")
     .into_response();
+    assert_eq!(
+        active.headers()[axum::http::header::CACHE_CONTROL],
+        "private, no-store"
+    );
     let active_body: VpnSessionResponseDto = read_json(active).await;
     assert_eq!(active_body.session_id, session.session_id);
     assert_eq!(active_body.connected_at_ms, session.connected_at_ms);
     assert_eq!(active_body.helper_ticket_hex, session.helper_ticket_hex);
     assert_eq!(app.vpn_sessions.len(), 1);
 }
+#[tokio::test]
+async fn vpn_private_session_response_rebuilds_exact_ticket_without_trusting_cache() {
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let key = checked_vpn_ed25519_keypair(0xCD);
+    let owner = account_id_for(&key);
+    let app = vpn_enabled_app_with_operator(world_with_account(&owner), &owner);
+    let (quote, metering) = create_quote_for_account(app.clone(), &owner, &key, "standard").await;
+    let session = create_session_for_quote(app.clone(), &owner, &key, &quote, &metering).await;
+    assert_eq!(format!("{session:#?}"), "VpnSessionResponseDto([REDACTED])");
+    assert_eq!(format!("{quote:?}"), "VpnQuoteResponseDto([REDACTED])");
+    assert_eq!(
+        format!("{:?}", quote.open_lease_instruction),
+        "VpnTxInstructionDto([REDACTED])"
+    );
+    {
+        let mut cached = app
+            .vpn_sessions
+            .get_mut(&session.session_id)
+            .expect("cached projection");
+        assert_eq!(format!("{:?}", &*cached), "VpnSessionRecord([REDACTED])");
+        cached.payment_tx_hash = "FF".repeat(32);
+        cached.relay_endpoint = "untrusted.example".to_owned();
+        cached.bytes_in = 20;
+    }
+    let method = Method::GET;
+    let uri: Uri = format!("/v1/vpn/sessions/{}", session.session_id)
+        .parse()
+        .expect("session URI");
+    let headers = signed_app_headers(&owner, &key, &method, &uri, &[]);
+    let response = handle_get_vpn_session(app, &method, &uri, &headers, &session.session_id)
+        .await
+        .expect("owner projection");
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    let recovered: VpnSessionResponseDto = read_json(response).await;
+    assert_eq!(recovered.helper_ticket_hex, session.helper_ticket_hex);
+    assert_eq!(recovered.relay_endpoint, session.relay_endpoint);
+    assert_eq!(recovered.payment_tx_hash, session.payment_tx_hash);
+    assert_eq!(recovered.bytes_in, 20);
+}
+
 #[tokio::test]
 async fn get_vpn_session_cache_hit_does_not_mask_settled_wsv_lease() {
     let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
@@ -2180,7 +2262,7 @@ async fn list_vpn_receipts_reconstructs_settled_records_from_wsv() {
         session_id: parse_vpn_session_id_hex(&record.session_id).expect("fixture session id"),
         quote_id: decode_hex_32(&record.quote_id, "quote").expect("quote"),
         payment_tx_hash: decode_hex_32(&record.payment_tx_hash, "payment").expect("payment"),
-        account_hash: account_hash(&account),
+        account_hash: account_hash(&account, &voucher.body.session_id),
         relay_id: record.relay_id,
         ingress_bytes: 128,
         egress_bytes: 256,
@@ -2215,6 +2297,10 @@ async fn list_vpn_receipts_reconstructs_settled_records_from_wsv() {
         .await
         .expect("receipts")
         .into_response();
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "private, no-store"
+    );
     let body: VpnReceiptListResponseDto = read_json(response).await;
     assert_eq!(body.total, 1);
     assert_eq!(body.items[0].receipt_source, "wsv");
@@ -2342,6 +2428,64 @@ fn vpn_runtime_rejects_a_valid_quote_from_a_different_exact_network() {
     let error = validate_quote_record_projection(&quote, app.state.network_id_ref())
         .expect_err("foreign-network VPN quote must fail before runtime caching");
     assert!(format!("{error:?}").contains("different exact network"));
+}
+/// The block that opens the lease can have an earlier time than this node.
+#[tokio::test]
+async fn a_quote_is_already_valid_for_a_slower_clock() {
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let key_pair = checked_vpn_ed25519_keypair(0xEB);
+    let account = account_id_for(&key_pair);
+    let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+    let before_ms = now_ms();
+    let (quote, _) = create_quote_for_account(app, &account, &key_pair, "standard").await;
+    let after_ms = now_ms();
+    let body = signed_quote_from_response(&quote).body;
+    let allowed =
+        before_ms - VPN_QUOTE_CLOCK_ALLOWANCE_MS..=after_ms - VPN_QUOTE_CLOCK_ALLOWANCE_MS;
+    assert!(allowed.contains(&body.valid_after_ms), "{body:?}");
+    assert_eq!(
+        body.expires_at_ms - body.valid_after_ms,
+        body.policy.lease_secs * 1_000,
+        "the ledger requires the exact lease duration"
+    );
+}
+/// The ledger would refuse the opening, and the client would still pay the network fee.
+#[tokio::test]
+async fn no_quote_is_sold_that_the_ledger_would_refuse() {
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let key_pair = checked_vpn_ed25519_keypair(0xEC);
+    let account = account_id_for(&key_pair);
+    let app = vpn_enabled_app_with_operator(world_with_account(&account), &account);
+    let (quote, metering_keys) =
+        create_quote_for_account(app.clone(), &account, &key_pair, "standard").await;
+    let lease = install_active_lease_for_quote(&app, &quote);
+
+    let method = Method::POST;
+    let uri: Uri = "/v1/vpn/quotes".parse().expect("quote uri");
+    let request = norito::json::to_vec(&VpnQuoteCreateRequestDto {
+        exit_class: "standard".to_owned(),
+        metering_public_key_hex: metering_public_key_hex(&metering_keys),
+    })
+    .expect("quote body");
+    let headers = signed_app_headers(&account, &key_pair, &method, &uri, request.as_ref());
+    let error = handle_create_vpn_quote(app.clone(), &method, &uri, &headers, request.as_ref())
+        .await
+        .map(|_| ())
+        .expect_err("the account cannot open a second lease");
+    assert!(format!("{error:?}").contains("already has an active lease"));
+
+    // Another account whose first quote id leads to the occupied slot gets the next id.
+    let world = app.state.world_view();
+    let other = checked_vpn_account(0xED);
+    let grace_end_ms = lease.refund_available_at_ms();
+    let chosen = usable_quote_id(&world, &other, lease.quote_id, grace_end_ms - 1)
+        .expect("another address slot");
+    assert_ne!(derive_vpn_address_slot_v1(chosen), lease.address_slot);
+    // From then on the opening releases the old lease itself.
+    for client in [&other, &account] {
+        let chosen = usable_quote_id(&world, client, lease.quote_id, grace_end_ms);
+        assert_eq!(chosen.expect("a released claim"), lease.quote_id);
+    }
 }
 #[tokio::test]
 async fn unpaid_quotes_are_stateless_and_do_not_grow_runtime_indexes() {

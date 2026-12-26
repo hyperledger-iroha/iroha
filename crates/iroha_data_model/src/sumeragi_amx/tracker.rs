@@ -324,18 +324,24 @@ impl AmxForeignInstanceV1 {
             .map(|(outcome, _)| outcome)
     }
 
-    /// Move the evicted authenticated context to its participant's obligation archive.
-    pub(super) fn apply_handoff_retaining_evicted(
-        &mut self,
+    /// Authenticate the complete boundary before classifying a handoff. Return
+    /// the next context to install, or `None` for a replay into the current context.
+    ///
+    /// # Errors
+    /// Reject untracked or uncertified blocks, non-boundaries and replays that
+    /// disagree with the already authenticated successor.
+    pub fn verify_handoff(
+        &self,
         proof: &AmxHandoffProofV1,
-    ) -> Result<(AmxHandoffOutcome, Option<ValidatorEpochContextV1>), AmxError> {
+    ) -> Result<Option<ValidatorEpochContextV1>, AmxError> {
         let verified = self.verify_block(&proof.block)?;
-        if verified.epoch != self.epoch() {
-            // Verified under `C_{e−1}`: the handoff into `e`, which the tracker already holds.
-            return Ok((AmxHandoffOutcome::Stale, None));
+        let stale = verified.epoch != self.epoch();
+        if cfg!(all(test, sumeragi_model_mutation = "DM62")) && stale {
+            return Ok(None);
         }
+        let source = self.context(verified.epoch)?;
         need(
-            verified.height == self.current.authorization.last_height,
+            verified.height == source.authorization.last_height,
             "a handoff is the last block of its epoch",
         )?;
         let (_, commitment) = verified.certified_result.into_parts();
@@ -343,12 +349,28 @@ impl AmxForeignInstanceV1 {
             .schedule
             .boundary
             .ok_or_else(|| proof_error("the boundary block carries no boundary decision"))?;
-        boundary
-            .validate_against(&self.current)
-            .map_err(proof_error)?;
+        boundary.validate_against(source).map_err(proof_error)?;
+        if stale {
+            need(
+                boundary.next == self.current,
+                "the handoff does not reproduce the installed successor",
+            )?;
+            return Ok(None);
+        }
+        Ok(Some(boundary.next))
+    }
+
+    /// Move the evicted authenticated context to its participant's obligation archive.
+    pub(super) fn apply_handoff_retaining_evicted(
+        &mut self,
+        proof: &AmxHandoffProofV1,
+    ) -> Result<(AmxHandoffOutcome, Option<ValidatorEpochContextV1>), AmxError> {
+        let Some(next) = self.verify_handoff(proof)? else {
+            return Ok((AmxHandoffOutcome::Stale, None));
+        };
         let evicted = self
             .previous
-            .replace(std::mem::replace(&mut self.current, boundary.next));
+            .replace(std::mem::replace(&mut self.current, next));
         Ok((
             AmxHandoffOutcome::Advanced {
                 epoch: self.epoch(),

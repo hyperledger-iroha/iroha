@@ -126,6 +126,25 @@ EXPECTED_ENVIRONMENT_PROFILES = {
 EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_bridge_abi_version",
     "connect_norito_zk_x509_prepare_ownership_signing_v1",
+    "connect_norito_parliament_wallet_revision_v1",
+    "connect_norito_parliament_wallet_register_v1",
+    "connect_norito_parliament_wallet_registration_frame_v1",
+    "connect_norito_parliament_wallet_disclosure_v1",
+    "connect_norito_parliament_wallet_vote_v1",
+    "connect_norito_parliament_wallet_finish_v1",
+    "connect_norito_parliament_wallet_cancel_v1",
+    "connect_norito_parliament_wallet_close_v1",
+    "connect_norito_kaigi_proof_revision_v1",
+    "connect_norito_kaigi_blinding_generate_v1",
+    "connect_norito_kaigi_verifying_key_hashes_v1",
+    "connect_norito_kaigi_derive_v1",
+    "connect_norito_kaigi_prove_v1",
+    "connect_norito_kaigi_verify_v1",
+    "connect_norito_kaigi_media_key_id_v1",
+    "connect_norito_kaigi_voucher_key_v1",
+    "connect_norito_kaigi_voucher_digest_v1",
+    "connect_norito_kaigi_voucher_sign_v1",
+    "connect_norito_kaigi_voucher_verify_v1",
     "connect_norito_domain_id_validate_v1",
     "connect_norito_name_validate_v1",
     "soranet_mldsa_parameters",
@@ -165,13 +184,16 @@ EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_retail_fee_assessment_marker_v1",
     "connect_norito_retail_fee_assessment_decode_v1",
     "connect_norito_private_settlement_committee_proof_response_verify_v1",
+    "connect_norito_private_settlement_retained_proof_response_verify_v1",
+    "connect_norito_private_settlement_retained_capsule_response_verify_v1",
     "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
     "connect_norito_private_settlement_audit_approval_response_verify_v1",
+    "connect_norito_private_settlement_audit_approval_signature_domain_v1",
     "connect_norito_sorafs_reference_validate_appeal_finance_cancel_asset_lock_json",
     "connect_norito_kagemusha_wallet_revision_v1",
     "connect_norito_kagemusha_spartan_install_v1",
-    "connect_norito_kagemusha_spartan_begin_account_v1",
-    "connect_norito_kagemusha_spartan_authorize_account_v1",
+    "connect_norito_kagemusha_spartan_begin_account_with_account_key_v1",
+    "connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1",
     "connect_norito_kagemusha_spartan_prepare_v1",
     "connect_norito_kagemusha_spartan_credit_status_v1",
     "connect_norito_kagemusha_spartan_epoch_v1",
@@ -186,8 +208,8 @@ EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_kagemusha_spartan_output_v1",
     "connect_norito_kagemusha_spartan_verify_payment_v1",
     "connect_norito_kagemusha_spartan_discard_v1",
-    "connect_norito_kagemusha_wallet_open_begin_v1",
-    "connect_norito_kagemusha_wallet_open_finish_v1",
+    "connect_norito_kagemusha_wallet_open_begin_with_account_key_v1",
+    "connect_norito_kagemusha_wallet_open_finish_with_account_key_v1",
     "connect_norito_kagemusha_wallet_open_cancel_v1",
     "connect_norito_kagemusha_wallet_close_v1",
     "connect_norito_kagemusha_wallet_activity_v1",
@@ -220,7 +242,7 @@ EXPECTED_REQUIRED_SYMBOLS = [
     "connect_norito_kagemusha_wallet_observe_v1",
     "connect_norito_kagemusha_wallet_account_original_v1",
     "connect_norito_kagemusha_wallet_account_display_v1",
-    "connect_norito_kagemusha_wallet_enrollment_v1",
+    "connect_norito_kagemusha_wallet_enrollment_with_account_key_v1",
     "connect_norito_kagemusha_wallet_enrollment_refusal_v1",
 ]
 EXPECTED_FORBIDDEN_SYMBOLS = [
@@ -361,7 +383,7 @@ def _validate_build_environment(root: Path, environment: object) -> None:
             f"(missing={sorted(EXPECTED_BUILD_ENVIRONMENT_FIELDS - actual)}, "
             f"unexpected={sorted(actual - EXPECTED_BUILD_ENVIRONMENT_FIELDS)})"
         )
-    if not isinstance(environment["wallet_runtime_authority"], str) or environment["wallet_runtime_authority"] not in {"bpng-taira-v7", "boi-taira-v1", "cbsi-release-v1", "application-release-v1"}:
+    if not isinstance(environment["wallet_runtime_authority"], str) or environment["wallet_runtime_authority"] not in {"boi-taira-v1", "cbsi-release-v1", "application-release-v1"}:
         raise ValidationError("artifact Native runtime authority is not exact")
     public_root = environment["wallet_runtime_trust_ed25519_hex"]
     if not isinstance(public_root, str) or SHA256.fullmatch(public_root) is None or public_root == "0" * 64:
@@ -468,8 +490,8 @@ def _validate_root_identity(
         header.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-    if header_abis != ["33"]:
-        raise ValidationError("authoritative NoritoBridge header ABI is not exact 33")
+    if header_abis != ["34"]:
+        raise ValidationError("authoritative NoritoBridge header ABI is not exact 34")
 
     bridge_source = root / "crates/connect_norito_bridge/src/lib.rs"
     _regular_file(bridge_source, "authoritative NoritoBridge source")
@@ -490,8 +512,8 @@ def _validate_root_identity(
         protocol.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-    if protocol_abis != ["33"]:
-        raise ValidationError("authoritative privacy bridge ABI is not exact 33")
+    if protocol_abis != ["34"]:
+        raise ValidationError("authoritative privacy bridge ABI is not exact 34")
 
 
 def _load_manifest(manifest_path: Path, root: Path, lockfile: Path, *, local_integration: bool = False) -> dict[str, object]:
@@ -518,8 +540,8 @@ def _load_manifest(manifest_path: Path, root: Path, lockfile: Path, *, local_int
         or SEMVER.fullmatch(payload["version"]) is None
     ):
         raise ValidationError("artifact version is not canonical")
-    if payload["native_bridge_abi_version"] != 33:
-        raise ValidationError("artifact does not bind exact native bridge ABI 33")
+    if payload["native_bridge_abi_version"] != 34:
+        raise ValidationError("artifact does not bind exact native bridge ABI 34")
     if payload["privacy_production_enabled"] is not True:
         raise ValidationError("artifact must include mandatory privacy support")
     expected_features = ["privacy-production-enabled"]
@@ -834,6 +856,9 @@ def validate(
     root = root.resolve(strict=True)
     source_seal = _load_swift_pin_owner(root)
     try:
+        # Dirty-source and local-integration artifacts are never release evidence.
+        if verify_repository_provenance and not (allow_dirty_source or local_integration):
+            source_seal.refuse_demo_source_drift("release artifact validation")
         lockfile = source_seal.selected_lockfile_path(root, lockfile_path)
         lock_identity = source_seal.lockfile_identity(lockfile)
     except RuntimeError as error:

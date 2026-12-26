@@ -227,9 +227,6 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         LocalDeferral: [AllocationDeferred],
         OutsideInvocation: [DecodeError, ExceededMaxCycles, PermissionDenied],
     ),
-    // The C10 header policy of the pre-execution gate. The restored baseline wire enum has no
-    // `MaxCyclesWithoutZk`, so the rejection carries the VM's own text (phase 5 gives C10 its
-    // own admission family).
     producer!(
         "crates/iroha_core/src/pipeline/overlay.rs",
         PrepareRejection: [MaxCyclesWithoutZk],
@@ -310,6 +307,11 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         SyscallTrap: [NoritoInvalid, PermissionDenied],
         LocalDeferral: [AllocationDeferred, AllocatorDeferred],
         OutsideInvocation: [NoritoInvalid, PermissionDenied],
+    ),
+    producer!(
+        "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
+        SyscallTrap: [NoritoInvalid, PermissionDenied],
+        LocalDeferral: [VerificationDeferred],
     ),
     producer!(
         "crates/iroha_core/src/smartcontracts/ivm/host/linked_fi.rs",
@@ -559,24 +561,9 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         ],
         LocalDeferral: [AllocationDeferred, ExecutionDeferred],
     ),
-    // The frozen baseline engine: the anchor interpreter loop, its shared cycle allowance and
-    // its direct-crypto and vector helpers. Only an explicitly constructed baseline profile runs it.
-    producer!(
-        "crates/ivm/src/ivm/baseline.rs",
-        InitializationTrap: [ExceededMaxCycles],
-        InterpreterTrap: [
-            AssertionFailed, DecodeError, ExceededMaxCycles, GasCostOverflow, InvalidMetadata,
-            InvalidOpcode, InvalidVectorLength, MemoryAccessViolation, MisalignedAccess,
-            MissingHalt, OutOfGas, PrivacyViolation, RegisterOutOfBounds, VectorExtensionDisabled,
-            ZkExtensionDisabled,
-        ],
-        SyscallTrap: [UnknownSyscall],
-        HostInvariant: [HostUnavailable],
-        LocalDeferral: [ExecutionDeferred],
-    ),
     producer!(
         "crates/ivm/src/ivm/program_load.rs",
-        PrepareRejection: [InvalidMetadata, UnknownSyscall],
+        PrepareRejection: [InvalidMetadata],
     ),
     // Stale or detached register-logger custody is a violated host lifecycle contract.
     producer!(
@@ -598,14 +585,10 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     ),
     producer!(
         "crates/ivm/src/ivm/trace_logging.rs",
-        LocalDeferral: [AllocationDeferred, ExecutionDeferred],
+        LocalDeferral: [AllocationDeferred],
     ),
     producer!(
         "crates/ivm/src/ivm/trace_logging/change_counts.rs",
-        InterpreterTrap: [InvalidOpcode],
-    ),
-    producer!(
-        "crates/ivm/src/ivm/trace_logging/change_counts/baseline.rs",
         InterpreterTrap: [InvalidOpcode],
     ),
     producer!(
@@ -619,6 +602,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/ivm/src/json.rs",
         SyscallTrap: [DecodeError, NoritoInvalid, UnknownSyscall],
+        LocalDeferral: [DecodeDeferred],
     ),
     producer!(
         "crates/ivm/src/list.rs",
@@ -743,7 +727,6 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/ivm/src/state_value.rs",
         SyscallTrap: [DecodeError, NoritoInvalid, OutOfMemory],
-        LocalDeferral: [ExecutionDeferred],
     ),
     producer!(
         "crates/ivm/src/sum.rs",
@@ -820,9 +803,12 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         "crates/ivm/src/zk/trace_storage.rs",
         LocalDeferral: [AllocationDeferred, ExecutionDeferred],
     ),
+    // Argument preparation distinguishes malformed JSON from an unfinished
+    // read whose original enclosing codec refusal belongs to the local retry.
     producer!(
         "crates/ivm_abi/src/arguments.rs",
         PrepareRejection: [DecodeError, NoritoInvalid],
+        LocalDeferral: [DecodeDeferred],
     ),
     producer!(
         "crates/ivm_abi/src/axt.rs",
@@ -860,7 +846,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
         "crates/ivm_abi/src/metadata/program_header.rs",
         PrepareRejection: [
             ArtifactAbiHashMismatch, InvalidMetadata, MaxCyclesWithoutZk, MissingMaxCycles,
-            ProgramVectorLengthTooLarge, UnsupportedProgramAbiVersion,
+            UnsupportedProgramAbiVersion,
             UnsupportedProgramFeatureBits, UnsupportedProgramVersion,
         ],
     ),
@@ -985,7 +971,7 @@ const fn error(
 }
 
 /// Number of distinct error payload variants.
-pub const VM_ERROR_COUNT: usize = 50;
+pub const VM_ERROR_COUNT: usize = 46;
 
 /// Every error payload, preserving the declaration order within each family.
 pub const VM_ERRORS: &[VmErrorEntry; VM_ERROR_COUNT] = &[
@@ -1144,11 +1130,6 @@ pub const VM_ERRORS: &[VmErrorEntry; VM_ERROR_COUNT] = &[
     ),
     error(
         VmErrorFamily::Trap,
-        "ProgramVectorLengthTooLarge",
-        Some(VmTrapKind::ProgramVectorLengthTooLarge),
-    ),
-    error(
-        VmErrorFamily::Trap,
         "ArtifactAbiHashMismatch",
         Some(VmTrapKind::ArtifactAbiHashMismatch),
     ),
@@ -1159,23 +1140,8 @@ pub const VM_ERRORS: &[VmErrorEntry; VM_ERROR_COUNT] = &[
     ),
     error(
         VmErrorFamily::Trap,
-        "InvalidVectorLength",
-        Some(VmTrapKind::InvalidVectorLength),
-    ),
-    error(
-        VmErrorFamily::Trap,
         "MissingHalt",
         Some(VmTrapKind::MissingHalt),
-    ),
-    error(
-        VmErrorFamily::Trap,
-        "VectorExtensionDisabled",
-        Some(VmTrapKind::PermissionDenied),
-    ),
-    error(
-        VmErrorFamily::Trap,
-        "ZkExtensionDisabled",
-        Some(VmTrapKind::PermissionDenied),
     ),
     // No file in the producer scope constructs this variant; the
     // `vm_error_without_producer` open semantic tracks it.
@@ -1281,13 +1247,9 @@ pub const fn vm_error_variant_name(error: &VMError) -> &'static str {
         }
         VMError::Trap(VmTrap::MissingMaxCycles) => "MissingMaxCycles",
         VMError::Trap(VmTrap::MaxCyclesWithoutZk { .. }) => "MaxCyclesWithoutZk",
-        VMError::Trap(VmTrap::ProgramVectorLengthTooLarge { .. }) => "ProgramVectorLengthTooLarge",
         VMError::Trap(VmTrap::ArtifactAbiHashMismatch { .. }) => "ArtifactAbiHashMismatch",
         VMError::Trap(VmTrap::GenericSyscallNotAllowed { .. }) => "GenericSyscallNotAllowed",
-        VMError::Trap(VmTrap::InvalidVectorLength { .. }) => "InvalidVectorLength",
         VMError::Trap(VmTrap::MissingHalt) => "MissingHalt",
-        VMError::Trap(VmTrap::VectorExtensionDisabled) => "VectorExtensionDisabled",
-        VMError::Trap(VmTrap::ZkExtensionDisabled) => "ZkExtensionDisabled",
         VMError::Trap(VmTrap::NullifierAlreadyUsed) => "NullifierAlreadyUsed",
         VMError::Trap(VmTrap::PermissionDenied) => "PermissionDenied",
         VMError::Trap(VmTrap::ReentrantCall) => "ReentrantCall",
@@ -1330,10 +1292,8 @@ pub const fn trap_kind_name(kind: VmTrapKind) -> &'static str {
         VmTrapKind::UnsupportedProgramAbiVersion => "UnsupportedProgramAbiVersion",
         VmTrapKind::MissingMaxCycles => "MissingMaxCycles",
         VmTrapKind::MaxCyclesWithoutZk => "MaxCyclesWithoutZk",
-        VmTrapKind::ProgramVectorLengthTooLarge => "ProgramVectorLengthTooLarge",
         VmTrapKind::ArtifactAbiHashMismatch => "ArtifactAbiHashMismatch",
         VmTrapKind::GenericSyscallNotAllowed => "GenericSyscallNotAllowed",
-        VmTrapKind::InvalidVectorLength => "InvalidVectorLength",
         VmTrapKind::MissingHalt => "MissingHalt",
         VmTrapKind::PermissionDenied => "PermissionDenied",
         VmTrapKind::ReentrantCall => "ReentrantCall",
@@ -1401,7 +1361,7 @@ const fn kind(kind: VmTrapKind) -> TrapKindEntry {
 }
 
 /// Number of [`VmTrapKind`] variants.
-pub const TRAP_KIND_COUNT: usize = 37;
+pub const TRAP_KIND_COUNT: usize = 35;
 
 /// Every [`VmTrapKind`] in declaration order.
 pub const TRAP_KINDS: &[TrapKindEntry; TRAP_KIND_COUNT] = &[
@@ -1426,10 +1386,8 @@ pub const TRAP_KINDS: &[TrapKindEntry; TRAP_KIND_COUNT] = &[
     kind(VmTrapKind::UnsupportedProgramAbiVersion),
     kind(VmTrapKind::MissingMaxCycles),
     kind(VmTrapKind::MaxCyclesWithoutZk),
-    kind(VmTrapKind::ProgramVectorLengthTooLarge),
     kind(VmTrapKind::ArtifactAbiHashMismatch),
     kind(VmTrapKind::GenericSyscallNotAllowed),
-    kind(VmTrapKind::InvalidVectorLength),
     kind(VmTrapKind::MissingHalt),
     kind(VmTrapKind::PermissionDenied),
     kind(VmTrapKind::ReentrantCall),

@@ -65,12 +65,16 @@ mod tests {
 }
 /// Incentive and payout scaffolding for SoraNet relays.
 pub mod incentives;
+pub mod kaigi_route;
 /// Aggregated privacy-preserving telemetry buckets and summaries.
 pub mod privacy_metrics;
 /// Privacy ticket payloads and envelopes.
 pub mod ticket;
 /// VPN cell/control-plane payloads for the native SoraNet tunnel.
 pub mod vpn;
+/// IP packets that may cross a paid VPN tunnel.
+pub mod vpn_packet;
+pub mod vpn_session;
 /// Re-export commonly used `SoraNet` types.
 pub mod prelude {
     pub use super::{

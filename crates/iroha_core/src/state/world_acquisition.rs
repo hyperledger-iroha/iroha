@@ -8,6 +8,7 @@ use super::{
     WorldBlock,
     block_field::{BlockField, OriginalPublicationBlock},
 };
+use iroha_world_tables::world_field_operation;
 use mv::storage::AdmittedStorageError;
 use mv::{BlockAcquisition, BlockMode, BlockRetirement};
 
@@ -46,6 +47,26 @@ impl<A: BlockAcquisition> WorldFieldAcquisition for OrdinaryAcquisition<A> {
         self.0.into_block()
     }
 }
+// The World still owns every slot, including partially initialized pairs.
+// Resolve ordinary model tables at compile time. Prepaid maps, Cells, trigger
+// sets and Core-specific tables keep their original acquisition policy.
+pub(super) trait InitializeField<const MODEL: bool>: WorldFieldAcquisition {
+    fn initialize_field(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError>;
+}
+
+impl<A: WorldFieldAcquisition> InitializeField<false> for A {
+    fn initialize_field(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError> {
+        self.try_initialize(mode)
+    }
+}
+
+impl<A: iroha_world_tables::AcquireTable> InitializeField<true> for OrdinaryAcquisition<A> {
+    fn initialize_field(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError> {
+        self.0.initialize_table(mode);
+        Ok(())
+    }
+}
+
 /// Cells retain their original partial pair on nonblocking acquisition refusal.
 pub(super) struct CellAcquisition<
     'a,
@@ -127,7 +148,7 @@ impl IntoWorldField for super::TriggerSetBlock<'_> {
     }
 }
 
-// Only the admitted table needs a scope argument. The entire aggregate retains
+// Admitted tables need a scope argument. The entire aggregate retains
 // that original scope until every ordinary and prepaid sibling has released.
 macro_rules! install_frozen_world_field {
     ($fields:ident, $target:ident, $scope:expr, runtime_generic_artifacts) => {
@@ -180,6 +201,11 @@ macro_rules! install_frozen_world_field {
             .sccp_forgery_offences
             .install_frozen_publication_owned(&$target.sccp_forgery_offences, $scope)
     };
+    ($fields:ident, $target:ident, $scope:expr, consensus_evidence) => {
+        $fields
+            .consensus_evidence
+            .install_frozen_publication_owned(&$target.consensus_evidence, $scope)
+    };
     ($fields:ident, $target:ident, $scope:expr, $field:ident) => {
         $fields.$field.install_frozen_publication(&$target.$field)
     };
@@ -209,10 +235,21 @@ macro_rules! declare_world_acquisition {
                 $(if let Some(field) = self.$suffix.as_mut() { field.release(); })*
             }
 
-            pub(super) fn try_initialize(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError> {
-                $(self.$prefix.as_mut().expect("original field acquisition").try_initialize(mode)?;)*
-                $(self.$privacy.as_mut().expect("original field acquisition").try_initialize(mode)?;)*
-                $(self.$suffix.as_mut().expect("original field acquisition").try_initialize(mode)?;)*
+            pub(super) fn try_initialize(&mut self, mode: BlockMode) -> Result<(), AdmittedStorageError>
+            where
+                $($prefix: InitializeField<{ iroha_world_tables::is_model_table!($prefix) }>,)*
+                $($privacy: InitializeField<{ iroha_world_tables::is_model_table!($privacy) }>,)*
+                $($suffix: InitializeField<{ iroha_world_tables::is_model_table!($suffix) }>,)*
+            {
+                $(InitializeField::<{ iroha_world_tables::is_model_table!($prefix) }>::initialize_field(
+                    self.$prefix.as_mut().expect("original field acquisition"), mode,
+                )?;)*
+                $(InitializeField::<{ iroha_world_tables::is_model_table!($privacy) }>::initialize_field(
+                    self.$privacy.as_mut().expect("original field acquisition"), mode,
+                )?;)*
+                $(InitializeField::<{ iroha_world_tables::is_model_table!($suffix) }>::initialize_field(
+                    self.$suffix.as_mut().expect("original field acquisition"), mode,
+                )?;)*
                 Ok(())
             }
         }
@@ -261,9 +298,9 @@ macro_rules! declare_world_acquisition {
             }
             pub(super) fn try_resume(&mut self) -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.try_resume()?;)*
-                $(fields.$privacy.try_resume()?;)*
-                $(fields.$suffix.try_resume()?;)*
+                $(world_field_operation!(fields.$prefix, try_resume_table, try_resume)?;)*
+                $(world_field_operation!(fields.$privacy, try_resume_table, try_resume)?;)*
+                $(world_field_operation!(fields.$suffix, try_resume_table, try_resume)?;)*
                 Ok(())
             }
             pub(super) fn finish_resumption(&mut self) {
@@ -314,17 +351,17 @@ macro_rules! declare_world_acquisition {
             pub(super) fn try_prepare_frozen_publication(&mut self)
                 -> Result<(), mv::PublicationPreparationError<core::convert::Infallible>> {
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.try_prepare_frozen_publication()?;)*
-                $(fields.$privacy.try_prepare_frozen_publication()?;)*
-                $(fields.$suffix.try_prepare_frozen_publication()?;)*
+                $(world_field_operation!(fields.$prefix, try_prepare_frozen_table, try_prepare_frozen_publication)?;)*
+                $(world_field_operation!(fields.$privacy, try_prepare_frozen_table, try_prepare_frozen_publication)?;)*
+                $(world_field_operation!(fields.$suffix, try_prepare_frozen_table, try_prepare_frozen_publication)?;)*
                 self.publication.finish_reacquisition();
                 Ok(())
             }
             pub(super) fn recover_installed_frozen_publication(&mut self) {
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.recover_installed_frozen_publication();)*
-                $(fields.$privacy.recover_installed_frozen_publication();)*
-                $(fields.$suffix.recover_installed_frozen_publication();)*
+                $(world_field_operation!(fields.$prefix, recover_installed_table, recover_installed_frozen_publication);)*
+                $(world_field_operation!(fields.$privacy, recover_installed_table, recover_installed_frozen_publication);)*
+                $(world_field_operation!(fields.$suffix, recover_installed_table, recover_installed_frozen_publication);)*
                 self.publication.recover_reacquisition();
             }
             /// Call only after all State participants and fences are unlocked.
@@ -338,17 +375,17 @@ macro_rules! declare_world_acquisition {
             pub(super) fn prepare_publication(&mut self) {
                 self.publication.begin_preparation();
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.prepare_publication();)*
-                $(fields.$privacy.prepare_publication();)*
-                $(fields.$suffix.prepare_publication();)*
+                $(world_field_operation!(fields.$prefix, prepare_attached_table, prepare_publication);)*
+                $(world_field_operation!(fields.$privacy, prepare_attached_table, prepare_publication);)*
+                $(world_field_operation!(fields.$suffix, prepare_attached_table, prepare_publication);)*
                 self.publication.finish_preparation();
             }
             pub(super) fn publish_prepared(&mut self) {
                 self.publication.begin_publication();
                 let fields = self.fields.as_mut().expect("original World block fields");
-                $(fields.$prefix.publish_prepared();)*
-                $(fields.$privacy.publish_prepared();)*
-                $(fields.$suffix.publish_prepared();)*
+                $(world_field_operation!(fields.$prefix, publish_table, publish_prepared);)*
+                $(world_field_operation!(fields.$privacy, publish_table, publish_prepared);)*
+                $(world_field_operation!(fields.$suffix, publish_table, publish_prepared);)*
                 self.publication.finish_publication();
             }
         }
@@ -481,6 +518,7 @@ macro_rules! build_world_block_from_fields {
             initialization.finish();
         });
         Ok(WorldBlock {
+            quantity_scratch: Default::default(),
             uid_binding_run: None,
             policy_decode_controls: None,
             publication: block_field::AggregatePublication::Executing,
@@ -560,3 +598,7 @@ pub(super) fn validate_world_original_pools(
 #[cfg(test)]
 #[path = "world_acquisition/pool_identity_tests.rs"]
 mod pool_identity_tests;
+
+#[cfg(test)]
+#[path = "world_acquisition/model_tests.rs"]
+mod model_tests;

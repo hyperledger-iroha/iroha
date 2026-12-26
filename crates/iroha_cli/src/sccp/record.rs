@@ -6,7 +6,7 @@ use iroha::data_model::sccp::{
     deployment::SccpDeploymentV1, generation::SccpCommitteeGenerationV1, params::SccpParametersV1,
     registry::SccpRouteRevisionV1,
 };
-use iroha_sccp::v1::{committee::CommitteeStateV1, proof::DestinationV1};
+use iroha_sccp::v1::{committee::CommitteeStateV1, finality::rotation_cause, proof::DestinationV1};
 use iroha_sccp_wallet::{
     flow::SccpFlowActionV1 as Action,
     journal::{SccpEvidenceItemV1, SccpFlowKindV1},
@@ -131,23 +131,12 @@ pub(super) fn preflight(
     let mut steps = Vec::new();
     let mut cursor = from;
     while cursor < current {
-        let page = client.sccp().rotations(
-            cursor,
-            iroha_sccp::v1::destination::MAX_CERTIFICATES_PER_CALL,
-        )?;
-        ensure!(!page.is_empty(), "original rotation history is unavailable");
+        let target = sync_target(cursor, current)?;
+        let page = reconcile::rotation_page(client, original, cursor, target)?;
         for step in page {
-            if cursor == current {
-                break;
-            }
-            step.check_shape()?;
             let header =
                 iroha_sccp::v1::finality::SccpFinalityHeaderV1::parse(&step.certificate.header)
                     .map_err(|error| eyre!("rotation header: {error}"))?;
-            ensure!(
-                header.generation() == cursor,
-                "rotation page skips or repeats a generation"
-            );
             cursor = cursor
                 .checked_add(1)
                 .ok_or_else(|| eyre!("generation overflows"))?;
@@ -165,7 +154,11 @@ pub(super) fn preflight(
             let successor = original.verify_generation(cursor, successor)?;
             ensure!(
                 header.next_committee_root() == successor.committee_root
-                    && header.height().checked_add(1) == Some(successor.start_height),
+                    && header.height().checked_add(1) == Some(successor.start_height)
+                    && header.timestamp_ms() == successor.start_timestamp_ms
+                    && header.validity_ms() == successor.validity_ms
+                    && successor.cause
+                        == rotation_cause(header.committee_root(), header.next_committee_root()),
                 "rotation successor differs from original World history"
             );
             native = successor;
@@ -235,7 +228,7 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
     let amount: Numeric = args
         .amount
         .parse()
-        .map_err(|_| eyre!("invalid decimal XOR amount"))?;
+        .map_err(|_| eyre!("invalid decimal amount"))?;
     let units = iroha_sccp::v1::amount::taira_units(&amount)?;
     let intent = flows::intent(&norito::json::to_vec(&RecordIntent {
         sender: &context.config().account,
@@ -341,32 +334,16 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
             )?
         }
         SccpDeploymentV1::Ton(deployment) => {
-            let keys = original.verify_pin_generation(
-                client
-                    .sccp()
-                    .committee(revision.initial_committee.generation)?,
-                &revision.initial_committee,
-            )?;
-            let init = iroha_sccp::v1::ton_cell::TonMinterInitV1 {
-                network,
-                taira_network_id: original.network,
-                consensus_instance: original.instance,
-                route_revision: revision.revision,
-                max_supply: revision.max_wrapped_supply,
-                pin: revision.initial_committee,
-                keys,
-                wallet_code: deployment.wallet_code,
-                bucket_code: deployment.bucket_code,
-            };
-            ensure!(
-                iroha_sccp::v1::ton_cell::minter_account_id(&init, deployment.minter_code)?
-                    == deployment.master_account,
-                "registered minter differs from its canonical StateInit"
-            );
+            original.verify_registered_ton_minter(network, revision, |height| {
+                client.client().get_sumeragi_finality_proof(
+                    height,
+                    iroha::data_model::block::consensus::SumeragiRootScope::Global,
+                )
+            })?;
             ton::TonDestination::connect(
                 &context.sccp_config()?,
                 &args.rpc_url,
-                deployment.master_account,
+                &deployment,
                 destination,
             )?
             .record_preflight(

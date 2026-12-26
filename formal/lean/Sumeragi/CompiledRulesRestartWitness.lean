@@ -45,6 +45,7 @@ def xR : SafetyRecord where
   timeout := some ⟨0, some rawQc⟩
   lock := some rawQc
   highTc := some rawTc
+  firstPrepare := none
 
 /-- The checks that accept every key and certificate. -/
 def chkAll : Checks := ⟨fun _ => true, fun _ => true, fun _ => true⟩

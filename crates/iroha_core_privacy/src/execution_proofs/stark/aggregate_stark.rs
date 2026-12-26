@@ -2898,63 +2898,17 @@ pub fn maximum_multiproof_frontier_len_v1(
     leaf_count: usize,
     maximum_opened_leaves: usize,
 ) -> Result<usize, AggregateStarkErrorV1> {
-    if leaf_count == 0
-        || !leaf_count.is_power_of_two()
-        || maximum_opened_leaves == 0
-        || maximum_opened_leaves > leaf_count
-    {
-        return Err(AggregateStarkErrorV1::InvalidLayout);
-    }
-    let height =
-        usize::try_from(leaf_count.ilog2()).map_err(|_| AggregateStarkErrorV1::InvalidLayout)?;
-    let mut previous = vec![None; maximum_opened_leaves + 1];
-    previous[1] = Some(0_usize);
-    let mut maximum = 0_usize;
-    for current_height in 1..=height {
-        let half_capacity = 1_usize
-            .checked_shl(
-                u32::try_from(current_height - 1)
-                    .map_err(|_| AggregateStarkErrorV1::InvalidLayout)?,
-            )
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        let capacity = half_capacity
-            .checked_mul(2)
-            .ok_or(AggregateStarkErrorV1::InvalidLayout)?;
-        let row_limit = maximum_opened_leaves.min(capacity);
-        let mut current = vec![None; maximum_opened_leaves + 1];
-        let mut row_maximum = 0_usize;
-        for (opened, destination) in current.iter_mut().enumerate().take(row_limit + 1).skip(1) {
-            let minimum_left = opened.saturating_sub(half_capacity);
-            let maximum_left = opened.min(half_capacity);
-            let mut best = None;
-            for left in minimum_left..=maximum_left {
-                let right = opened - left;
-                let candidate = match (left, right) {
-                    (0, right) => previous
-                        .get(right)
-                        .and_then(|value| *value)
-                        .and_then(|value| value.checked_add(1)),
-                    (left, 0) => previous
-                        .get(left)
-                        .and_then(|value| *value)
-                        .and_then(|value| value.checked_add(1)),
-                    (left, right) => previous
-                        .get(left)
-                        .and_then(|value| *value)
-                        .zip(previous.get(right).and_then(|value| *value))
-                        .and_then(|(left, right)| left.checked_add(right)),
-                };
-                if let Some(candidate) = candidate {
-                    best = Some(best.map_or(candidate, |prior: usize| prior.max(candidate)));
-                }
-            }
-            *destination = best;
-            row_maximum = row_maximum.max(best.ok_or(AggregateStarkErrorV1::InternalInvariant)?);
-        }
-        previous = current;
-        maximum = row_maximum;
-    }
-    Ok(maximum)
+    crate::merkle_frontier::maximum_len(leaf_count, maximum_opened_leaves)
+        .ok_or(AggregateStarkErrorV1::InvalidLayout)
+}
+#[test]
+fn merkle_frontier_bound_matches_execution_layout() {
+    assert_eq!(maximum_multiproof_frontier_len_v1(8, 3), Ok(4));
+    assert_eq!(maximum_multiproof_frontier_len_v1(8, 8), Ok(4));
+    assert_eq!(
+        maximum_multiproof_frontier_len_v1(8, 9),
+        Err(AggregateStarkErrorV1::InvalidLayout)
+    );
 }
 /// Validate the entire statement-derived proof shape and canonical frontier sizes.
 pub fn validate_proof_shape_v1(

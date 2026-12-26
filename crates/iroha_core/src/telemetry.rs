@@ -21,7 +21,7 @@ use crate::{
     state::{State, WorldReadOnly},
     status::{self, SettlementOutcomeKind},
 };
-use http::StatusCode;
+use http::{Method, StatusCode};
 use iroha_crypto::HashOf;
 #[cfg_attr(not(feature = "telemetry"), allow(unused_imports))]
 use iroha_data_model::da::types::DaRentQuote;
@@ -369,6 +369,88 @@ pub struct LaneTeuGaugeUpdate {
     pub starvation_bound_slots: u64,
 }
 const NEXUS_HEADROOM_WARN_PCT: u64 = 15;
+/// Complete input to the headroom warning encoder, including the current lane snapshot.
+/// Build the JSON solely from these fields so equality covers the entire emitted document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaneHeadroomEvent {
+    floor: u64,
+    headroom: u64,
+    must_serve: u64,
+    circuit_breaker: u64,
+    cap_exceeded: u64,
+    envelope_limit: u64,
+    quota: u64,
+    deferred_circuit_breaker: u64,
+    lane_id: u32,
+    capacity: u64,
+    committed: u64,
+    headroom_pct: u64,
+    trigger_level: u64,
+    starvation_bound_slots: u64,
+    must_serve_truncations: u64,
+}
+
+impl LaneHeadroomEvent {
+    fn payload(&self) -> norito::json::Value {
+        use norito::json::{Map, Value};
+        let mut buckets = Map::new();
+        buckets.insert("floor".into(), Value::from(self.floor));
+        buckets.insert("headroom".into(), Value::from(self.headroom));
+        buckets.insert("must_serve".into(), Value::from(self.must_serve));
+        buckets.insert("circuit_breaker".into(), Value::from(self.circuit_breaker));
+        let mut deferrals = Map::new();
+        deferrals.insert("cap_exceeded".into(), Value::from(self.cap_exceeded));
+        deferrals.insert("envelope_limit".into(), Value::from(self.envelope_limit));
+        deferrals.insert("quota".into(), Value::from(self.quota));
+        deferrals.insert(
+            "circuit_breaker".into(),
+            Value::from(self.deferred_circuit_breaker),
+        );
+        let mut payload = Map::new();
+        payload.insert("lane_id".into(), Value::from(self.lane_id));
+        payload.insert("capacity".into(), Value::from(self.capacity));
+        payload.insert("committed".into(), Value::from(self.committed));
+        payload.insert("headroom_teu".into(), Value::from(self.headroom));
+        payload.insert("headroom_pct".into(), Value::from(self.headroom_pct));
+        payload.insert("trigger_level".into(), Value::from(self.trigger_level));
+        payload.insert(
+            "starvation_bound_slots".into(),
+            Value::from(self.starvation_bound_slots),
+        );
+        payload.insert("buckets".into(), Value::Object(buckets));
+        payload.insert("deferrals".into(), Value::Object(deferrals));
+        payload.insert(
+            "must_serve_truncations".into(),
+            Value::from(self.must_serve_truncations),
+        );
+        Value::Object(payload)
+    }
+}
+
+/// At most one successful encoding per queue removal batch is retained at a time.
+/// Saturated lanes often emit identical warnings until the backlog falls below capacity.
+#[derive(Default)]
+pub(crate) struct LaneHeadroomCache(Option<(LaneHeadroomEvent, Json)>);
+
+impl LaneHeadroomCache {
+    fn encode(&mut self, event: LaneHeadroomEvent) -> Result<Json, norito::Error> {
+        // Keep every resource charge and refusal in bounded and nested codec operations.
+        let reusable =
+            norito::core::unmetered_encode_root() && !norito::core::prepaid_validation_active();
+        if reusable
+            && let Some((previous, json)) = &self.0
+            && previous == &event
+        {
+            return Ok(json.clone());
+        }
+        let json = Json::try_new(event.payload())?;
+        if reusable {
+            self.0 = Some((event, json.clone()));
+        }
+        Ok(json)
+    }
+}
+
 /// Gauge update for per-dataspace TEU metrics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DataspaceTeuGaugeUpdate {
@@ -469,6 +551,21 @@ pub struct ConfidentialTreeStats {
     pub root_evictions: u64,
     /// How many times the frontier evicted entries.
     pub frontier_evictions: u64,
+}
+/// The metric label of an HTTP method. Methods outside the standard set share `other`.
+fn http_method_label(method: &Method) -> &str {
+    match *method {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS
+        | Method::CONNECT
+        | Method::TRACE => method.as_str(),
+        _ => "other",
+    }
 }
 fn proof_status_label(status: ProofStatus) -> &'static str {
     use ProofStatus as PS;
@@ -1327,6 +1424,7 @@ impl StateTelemetry {
         match status {
             PublicLaneValidatorStatus::PendingActivation(_) => "pending",
             PublicLaneValidatorStatus::Active => "active",
+            PublicLaneValidatorStatus::AwaitingReadiness(_) => "awaiting_readiness",
             PublicLaneValidatorStatus::Exiting(_) => "exiting",
             PublicLaneValidatorStatus::Exited => "exited",
             PublicLaneValidatorStatus::Slashed(_) => "slashed",
@@ -2330,70 +2428,42 @@ impl StateTelemetry {
         snapshot: &NexusLaneTeuStatus,
         update: &LaneTeuGaugeUpdate,
         headroom_pct: u64,
-    ) -> Option<norito::json::Value> {
+        cache: &mut LaneHeadroomCache,
+    ) -> Option<Json> {
         if !self.is_enabled() {
             return None;
         }
-        let payload = Self::build_lane_headroom_payload(lane_id, snapshot, update, headroom_pct);
-        match Json::try_new(payload.clone()) {
+        let event = LaneHeadroomEvent {
+            floor: update.buckets.floor,
+            headroom: update.buckets.headroom,
+            must_serve: update.buckets.must_serve,
+            circuit_breaker: update.buckets.circuit_breaker,
+            cap_exceeded: snapshot.deferrals.cap_exceeded,
+            envelope_limit: snapshot.deferrals.envelope_limit,
+            quota: snapshot.deferrals.quota,
+            deferred_circuit_breaker: snapshot.deferrals.circuit_breaker,
+            lane_id: lane_id.as_u32(),
+            capacity: update.capacity,
+            committed: update.committed,
+            headroom_pct,
+            trigger_level: update.trigger_level,
+            starvation_bound_slots: update.starvation_bound_slots,
+            must_serve_truncations: snapshot.must_serve_truncations,
+        };
+        match cache.encode(event) {
             Ok(json) => {
-                iroha_logger::telemetry!(msg = "nexus.scheduler.headroom", event = %json)
+                iroha_logger::telemetry!(msg = "nexus.scheduler.headroom", event = %json);
+                Some(json)
             }
-            Err(err) => iroha_logger::warn!(
-                ?err,
-                lane = lane_id.as_u32(),
-                "failed to encode lane headroom telemetry"
-            ),
+            Err(err) => {
+                iroha_logger::warn!(
+                    ?err,
+                    lane = lane_id.as_u32(),
+                    "failed to encode lane headroom telemetry"
+                );
+                None
+            }
         }
-        Some(payload)
-    }
-    fn build_lane_headroom_payload(
-        lane_id: LaneId,
-        snapshot: &NexusLaneTeuStatus,
-        update: &LaneTeuGaugeUpdate,
-        headroom_pct: u64,
-    ) -> norito::json::Value {
-        use norito::json::{Map, Value};
-        let mut buckets = Map::new();
-        buckets.insert("floor".into(), Value::from(update.buckets.floor));
-        buckets.insert("headroom".into(), Value::from(update.buckets.headroom));
-        buckets.insert("must_serve".into(), Value::from(update.buckets.must_serve));
-        buckets.insert(
-            "circuit_breaker".into(),
-            Value::from(update.buckets.circuit_breaker),
-        );
-        let mut deferrals = Map::new();
-        deferrals.insert(
-            "cap_exceeded".into(),
-            Value::from(snapshot.deferrals.cap_exceeded),
-        );
-        deferrals.insert(
-            "envelope_limit".into(),
-            Value::from(snapshot.deferrals.envelope_limit),
-        );
-        deferrals.insert("quota".into(), Value::from(snapshot.deferrals.quota));
-        deferrals.insert(
-            "circuit_breaker".into(),
-            Value::from(snapshot.deferrals.circuit_breaker),
-        );
-        let mut payload = Map::new();
-        payload.insert("lane_id".into(), Value::from(lane_id.as_u32()));
-        payload.insert("capacity".into(), Value::from(update.capacity));
-        payload.insert("committed".into(), Value::from(update.committed));
-        payload.insert("headroom_teu".into(), Value::from(update.buckets.headroom));
-        payload.insert("headroom_pct".into(), Value::from(headroom_pct));
-        payload.insert("trigger_level".into(), Value::from(update.trigger_level));
-        payload.insert(
-            "starvation_bound_slots".into(),
-            Value::from(update.starvation_bound_slots),
-        );
-        payload.insert("buckets".into(), Value::Object(buckets));
-        payload.insert("deferrals".into(), Value::Object(deferrals));
-        payload.insert(
-            "must_serve_truncations".into(),
-            Value::from(snapshot.must_serve_truncations),
-        );
-        Value::Object(payload)
     }
     #[cfg(test)]
     #[cfg(feature = "telemetry")]
@@ -2981,6 +3051,20 @@ impl StateTelemetry {
     }
     /// Record per-lane TEU metrics for the latest scheduler envelope.
     pub fn record_nexus_scheduler_lane_teu(&self, lane_id: LaneId, update: LaneTeuGaugeUpdate) {
+        self.record_nexus_scheduler_lane_teu_cached(
+            lane_id,
+            update,
+            &mut LaneHeadroomCache::default(),
+        );
+    }
+
+    /// Refresh every observer on each update. Only the canonical warning text can be reused.
+    pub(crate) fn record_nexus_scheduler_lane_teu_cached(
+        &self,
+        lane_id: LaneId,
+        update: LaneTeuGaugeUpdate,
+        cache: &mut LaneHeadroomCache,
+    ) {
         if self.is_enabled() {
             let lane_label = lane_id.as_u32().to_string();
             self.metrics
@@ -3020,7 +3104,13 @@ impl StateTelemetry {
                 snapshot.trigger_level = update.trigger_level;
                 snapshot.starvation_bound_slots = update.starvation_bound_slots;
                 if emit_headroom_event {
-                    let _ = self.emit_lane_headroom_event(lane_id, snapshot, &update, headroom_pct);
+                    let _ = self.emit_lane_headroom_event(
+                        lane_id,
+                        snapshot,
+                        &update,
+                        headroom_pct,
+                        cache,
+                    );
                 }
             });
         }
@@ -3289,21 +3379,6 @@ impl StateTelemetry {
     state_telemetry_enabled_metric_methods! {
     /// Commit an observation of amounts used in transactions
     [observe_tx_amount(value: f64) => .tx_amounts.observe(value);]
-    }
-    #[cfg(test)]
-    /// Set DAG vertices/edges for the latest validated block.
-    pub fn set_pipeline_dag(&self, vertices: u64, edges: u64) {
-        if self.is_enabled() {
-            self.metrics.pipeline_dag_vertices.set(vertices);
-            self.metrics.pipeline_dag_edges.set(edges);
-        }
-    }
-    #[cfg(test)]
-    /// Set DAG conflict rate in basis points for the latest validated block.
-    pub fn set_pipeline_conflict_rate_bps(&self, bps: u64) {
-        if self.is_enabled() {
-            self.metrics.pipeline_conflict_rate_bps.set(bps);
-        }
     }
     #[cfg(test)]
     /// Increment the access-set source counter by `count`.
@@ -4870,13 +4945,16 @@ impl Telemetry {
     [record_sorafs_alias_cache(result: &str, reason: &str, age_secs: f64);]
     }
     /// Record cardinality-safe HTTP request metrics for Torii.
+    ///
+    /// Clients can invent methods, and unmatched and gateway routes see every method. All methods
+    /// outside the standard set therefore share the label `other`.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_torii_http_request(
         &self,
         route_id: &str,
         route_template: &str,
         surface: &str,
-        method: &str,
+        method: &Method,
         status: StatusCode,
         content_type: &str,
         representation: &str,
@@ -4886,6 +4964,7 @@ impl Telemetry {
         response_bytes: Option<u64>,
     ) {
         if self.enabled {
+            let method = http_method_label(method);
             let status_label = status.as_u16().to_string();
             let content_label = if content_type.is_empty() {
                 String::from("unknown")
@@ -5423,62 +5502,87 @@ struct Actor {
 }
 impl Actor {
     async fn run(mut self) {
-        while let Some(message) = self.handle.recv().await {
-            match message {
-                #[cfg(test)]
-                Message::TestInspectStatusRefusal { inspect, reply } => {
-                    inspect(
-                        self.status_read_refusal
-                            .as_ref()
-                            .map(|(_, original)| original),
-                    );
-                    let _ = reply.send(());
+        // Drain only messages already queued, without waiting to fill the batch.
+        // Adjacent status requests can share one classification begun after all
+        // were admitted. No snapshot survives a sync, a barrier or a new drain.
+        const BATCH_LIMIT: usize = 16;
+        let mut batch = Vec::new();
+        loop {
+            let received = self.handle.recv_many(&mut batch, BATCH_LIMIT).await;
+            if received == 0 {
+                break;
+            }
+            #[cfg(feature = "telemetry")]
+            let mut classified = None;
+            for message in batch.drain(..received) {
+                #[cfg(feature = "telemetry")]
+                if !matches!(message, Message::Status { .. }) {
+                    classified = None;
                 }
-                #[cfg(test)]
-                Message::TestBarrier { entered, resume } => {
-                    let _ = entered.send(());
-                    let _ = resume.await;
-                }
-                #[cfg(test)]
-                Message::TestChunkBarrier { entered, resume } => {
-                    self.status_chunk_barrier = Some((entered, resume));
-                }
-                Message::Sync { reply } => {
-                    let result = self.sync().await.map(|_| ());
-                    self.sync_requested.store(false, Ordering::Release);
-                    if let Some(reply) = reply {
+                match message {
+                    #[cfg(test)]
+                    Message::TestInspectStatusRefusal { inspect, reply } => {
+                        inspect(
+                            self.status_read_refusal
+                                .as_ref()
+                                .map(|(_, original)| original),
+                        );
+                        let _ = reply.send(());
+                    }
+                    #[cfg(test)]
+                    Message::TestBarrier { entered, resume } => {
+                        let _ = entered.send(());
+                        let _ = resume.await;
+                    }
+                    #[cfg(test)]
+                    Message::TestChunkBarrier { entered, resume } => {
+                        self.status_chunk_barrier = Some((entered, resume));
+                    }
+                    Message::Sync { reply } => {
+                        let result = self.sync(true).await.map(|_| ());
+                        self.sync_requested.store(false, Ordering::Release);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(result);
+                        }
+                    }
+                    #[cfg(feature = "telemetry")]
+                    Message::Status {
+                        build,
+                        deadline,
+                        reply,
+                    } => {
+                        if reply.is_closed() || tokio::time::Instant::now() >= deadline {
+                            let _ = reply.send(Err(StatusSnapshotError::DeadlineElapsed));
+                            continue;
+                        }
+                        // Work remains actor-owned through finite chunked catch-up.
+                        // Expiration retires only the response, never verified progress.
+                        let target = if let Some(target) = &classified {
+                            Ok(target)
+                        } else {
+                            match self.sync(false).await {
+                                Ok(target) => Ok(&*classified.insert(target)),
+                                Err(error) => Err(error),
+                            }
+                        };
+                        // Each caller keeps its own build identity and absolute
+                        // deadline. A failed sampling attempt is never cached.
+                        let result = target.and_then(|target| self.owned_status(target, &build));
+                        let result = if tokio::time::Instant::now() >= deadline {
+                            Err(StatusSnapshotError::DeadlineElapsed)
+                        } else {
+                            result
+                        };
                         let _ = reply.send(result);
                     }
-                }
-                #[cfg(feature = "telemetry")]
-                Message::Status {
-                    build,
-                    deadline,
-                    reply,
-                } => {
-                    if reply.is_closed() || tokio::time::Instant::now() >= deadline {
-                        let _ = reply.send(Err(StatusSnapshotError::DeadlineElapsed));
-                        continue;
-                    }
-                    // Work remains actor-owned through finite chunked catch-up.
-                    // Expiration retires only the response, never verified progress.
-                    let result = match self.sync().await {
-                        Ok(target) => self.owned_status(&(target), &build),
-                        Err(error) => Err(error),
-                    };
-                    self.sync_requested.store(false, Ordering::Release);
-                    let result = if tokio::time::Instant::now() >= deadline {
-                        Err(StatusSnapshotError::DeadlineElapsed)
-                    } else {
-                        result
-                    };
-                    let _ = reply.send(result);
                 }
             }
         }
     }
-    #[allow(clippy::too_many_lines)]
-    async fn sync(&mut self) -> Result<crate::state::TelemetryStatusTarget, StatusSnapshotError> {
+    async fn sync(
+        &mut self,
+        include_network_counters: bool,
+    ) -> Result<crate::state::TelemetryStatusTarget, StatusSnapshotError> {
         // Disabled profiles skip recording/updating all metrics.
         if !self.enabled {
             return Err(StatusSnapshotError::Disabled);
@@ -5487,6 +5591,7 @@ impl Actor {
             // Release this exact view before any actor await or history read.
             let view = status_state_view(&self.state)?;
             refresh_sumeragi_mode(&self.metrics, &view);
+            refresh_global_input_slots(&self.metrics, view.world());
             refresh_ivm_execution_budget_metrics(&self.metrics, &self.state.ivm_execution_budget());
             !view
                 .world()
@@ -5574,6 +5679,82 @@ impl Actor {
         self.metrics
             .sumeragi_tx_queue_oldest_queued_age_ms
             .set(pressure.oldest_queued_tx_age_ms);
+        // These gauges are only exported by metrics. Sampling all network
+        // topics and taking the time-service lock adds work to every status
+        // read without contributing to the returned document.
+        if include_network_counters {
+            self.refresh_network_counters();
+        }
+        // Capture routing and applied journal together; no State guard survives.
+        let target = self
+            .state
+            .telemetry_status_target()
+            .map_err(StatusSnapshotError::from)?;
+        self.classify_status_target(&target).await?;
+        #[allow(clippy::cast_possible_truncation)]
+        if self.state.committed_height() > 0 {
+            let index = NonZeroUsize::MIN;
+            let genesis_timestamp = if self.genesis_creation_time.is_some()
+                || self.kura.is_canonical_body_missing(index)
+            {
+                self.genesis_creation_time
+            } else {
+                let timestamp = self
+                    .read_status_block(index)?
+                    .map(|genesis_block| genesis_block.header().creation_time());
+                self.genesis_creation_time = timestamp;
+                timestamp
+            };
+            if let Some(timestamp) = genesis_timestamp {
+                let curr_time = self.time_source.get_unix_time();
+                // this will overflow in 584,942,417 years
+                let uptime = curr_time.checked_sub(timestamp).unwrap_or(Duration::ZERO);
+                self.metrics.uptime_since_genesis_ms.set(
+                    uptime
+                        .as_millis()
+                        .try_into()
+                        .expect("Timestamp should fit into u64"),
+                );
+            } else if !self.kura.is_canonical_body_missing(
+                NonZeroUsize::new(1).expect("genesis height is non-zero"),
+            ) {
+                iroha_logger::error!("Failed to get genesis block from Kura.");
+            }
+        }
+        let view = status_state_view(&self.state)?;
+        let world_view = view.world();
+        // These metrics may briefly lead "latest block" when the world snapshot is ahead;
+        // that observation window should remain very narrow.
+        self.metrics.domains.set(world_view.domains().len() as u64);
+        // Domains are registered by users: export a bounded label set, and
+        // count each domain from the account-scope index instead of visiting
+        // its accounts.
+        for domain in world_view.domains_iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
+            match self
+                .metrics
+                .accounts
+                .get_metric_with_label_values(&[domain.id().name().as_ref()])
+            {
+                Err(err) => {
+                    #[cfg(debug_assertions)]
+                    panic!("BUG: Failed to compose domains: {err}");
+                    #[cfg(not(debug_assertions))]
+                    iroha_logger::error!(?err, "Failed to compose domains")
+                }
+                Ok(metrics) => {
+                    metrics.set(domain_account_count(world_view, domain.id()) as u64);
+                }
+            }
+        }
+        // Runtime: export the fixed v1 ABI version used by this release.
+        self.metrics
+            .runtime_abi_version
+            .set(u64::from(world_view.abi_version()));
+        refresh_ivm_cache_metrics(&self.metrics);
+        Ok(target)
+    }
+    #[allow(clippy::too_many_lines)]
+    fn refresh_network_counters(&self) {
         // P2P counters (gauges): sample from p2p module
         self.metrics
             .p2p_dropped_posts
@@ -5863,73 +6044,6 @@ impl Actor {
         caps.with_label_values(&["Other"])
             .set(iroha_p2p::network::cap_violations_other());
         // Reconnect-success export remains pending a dedicated metrics counter.
-        // Capture routing and applied journal together; no State guard survives.
-        let target = self
-            .state
-            .telemetry_status_target()
-            .map_err(StatusSnapshotError::from)?;
-        self.classify_status_target(&target).await?;
-        #[allow(clippy::cast_possible_truncation)]
-        if self.state.committed_height() > 0 {
-            let index = NonZeroUsize::MIN;
-            let genesis_timestamp = if self.genesis_creation_time.is_some()
-                || self.kura.is_canonical_body_missing(index)
-            {
-                self.genesis_creation_time
-            } else {
-                let timestamp = self
-                    .read_status_block(index)?
-                    .map(|genesis_block| genesis_block.header().creation_time());
-                self.genesis_creation_time = timestamp;
-                timestamp
-            };
-            if let Some(timestamp) = genesis_timestamp {
-                let curr_time = self.time_source.get_unix_time();
-                // this will overflow in 584,942,417 years
-                let uptime = curr_time.checked_sub(timestamp).unwrap_or(Duration::ZERO);
-                self.metrics.uptime_since_genesis_ms.set(
-                    uptime
-                        .as_millis()
-                        .try_into()
-                        .expect("Timestamp should fit into u64"),
-                );
-            } else if !self.kura.is_canonical_body_missing(
-                NonZeroUsize::new(1).expect("genesis height is non-zero"),
-            ) {
-                iroha_logger::error!("Failed to get genesis block from Kura.");
-            }
-        }
-        let view = status_state_view(&self.state)?;
-        let world_view = view.world();
-        // These metrics may briefly lead "latest block" when the world snapshot is ahead;
-        // that observation window should remain very narrow.
-        self.metrics.domains.set(world_view.domains().len() as u64);
-        // Domains are registered by users: export a bounded label set, and
-        // count each domain from the account-scope index instead of visiting
-        // its accounts.
-        for domain in world_view.domains_iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
-            match self
-                .metrics
-                .accounts
-                .get_metric_with_label_values(&[domain.id().name().as_ref()])
-            {
-                Err(err) => {
-                    #[cfg(debug_assertions)]
-                    panic!("BUG: Failed to compose domains: {err}");
-                    #[cfg(not(debug_assertions))]
-                    iroha_logger::error!(?err, "Failed to compose domains")
-                }
-                Ok(metrics) => {
-                    metrics.set(domain_account_count(world_view, domain.id()) as u64);
-                }
-            }
-        }
-        // Runtime: export the fixed v1 ABI version used by this release.
-        self.metrics
-            .runtime_abi_version
-            .set(u64::from(world_view.abi_version()));
-        refresh_ivm_cache_metrics(&self.metrics);
-        Ok(target)
     }
 }
 /// Most domains exported with a per-domain `accounts` gauge, in domain-id order.
@@ -6133,6 +6247,34 @@ fn status_state_view(state: &State) -> Result<crate::state::StateView<'_>, Statu
     }
 }
 
+/// Sample the committed global block capacity even when no new block has been classified.
+pub(crate) fn refresh_global_input_slots(metrics: &Metrics, world: &impl WorldReadOnly) {
+    metrics
+        .sumeragi_global_work_input_slots
+        .set(u64::try_from(crate::sumeragi::lanes::work::input_slots(world)).unwrap_or(u64::MAX));
+}
+
+/// Publish per-lane counts for a verified Kura chunk and the input count of its last block.
+pub(crate) fn record_global_work(
+    metrics: &Metrics,
+    work: &crate::sumeragi::lanes::work::GlobalBlockWork,
+    latest_inputs: u64,
+) {
+    for (lane, inputs) in &work.inputs {
+        metrics
+            .sumeragi_global_work_inputs_total
+            .with_label_values(&[&lane.as_u32().to_string()])
+            .inc_by(*inputs);
+    }
+    for (lane, frames) in &work.merged_frames {
+        metrics
+            .sumeragi_global_work_merged_frames_total
+            .with_label_values(&[&lane.as_u32().to_string()])
+            .inc_by(*frames);
+    }
+    metrics.sumeragi_global_work_block_inputs.set(latest_inputs);
+}
+
 /// Project the next height's authenticated mode from the status sample's admitted view.
 /// Missing, pending or malformed authority clears a stale mode instead of using configuration.
 fn refresh_sumeragi_mode(metrics: &Metrics, view: &impl crate::state::StateReadOnly) {
@@ -6214,8 +6356,11 @@ mod tests {
         time::Duration,
     };
     use tokio::task::spawn_blocking;
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("telemetry fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("telemetry fixture key generation should succeed")
     }
     fn checked_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm)
@@ -6232,7 +6377,7 @@ mod tests {
             "ledger.executed_block_wire",
             "/v1/ledger/block/{height}",
             "public",
-            "GET",
+            &Method::GET,
             StatusCode::NOT_FOUND,
             "application/json",
             "json",
@@ -6294,8 +6439,56 @@ mod tests {
         assert!(!exposition.contains("cursor=eyJzbmFwc2hvdCI6"));
     }
     #[test]
+    fn invented_http_methods_share_one_torii_series() {
+        let metrics = Arc::new(Metrics::default());
+        let telemetry = Telemetry::new(Arc::clone(&metrics), true);
+        let invented = |name: &[u8]| Method::from_bytes(name).expect("a valid method token");
+        for method in [
+            Method::OPTIONS,
+            invented(b"BREW"),
+            invented(b"A-METHOD-NAME-TOO-LONG-TO-BE-STORED-INLINE"),
+        ] {
+            telemetry.observe_torii_http_request(
+                "http.route_not_found",
+                "unmatched",
+                "unmatched",
+                &method,
+                StatusCode::NOT_FOUND,
+                "application/json",
+                "json",
+                "route_not_found",
+                Duration::from_millis(3),
+                Some(1),
+                Some(1),
+            );
+        }
+        let requests = |method: &str| {
+            metrics
+                .torii_http_requests_total
+                .with_label_values(&[
+                    "http.route_not_found",
+                    "unmatched",
+                    "unmatched",
+                    "json",
+                    "route_not_found",
+                    "application/json",
+                    method,
+                    "404",
+                ])
+                .get()
+        };
+        assert_eq!(requests("OPTIONS"), 1);
+        assert_eq!(requests("other"), 2);
+        let exposition = metrics.try_to_string().expect("encode metrics");
+        assert!(!exposition.contains("BREW"));
+        assert!(!exposition.contains("A-METHOD-NAME"));
+    }
+    #[test]
     fn checked_keypair_helpers_preserve_requested_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        assert_eq!(
+            checked_keypair().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
         assert_eq!(
             checked_keypair_with_algorithm(Algorithm::BlsNormal).algorithm(),
             Algorithm::BlsNormal
@@ -7777,12 +7970,106 @@ mod tests {
             starvation_bound_slots: 24,
         };
         let payload = telemetry
-            .emit_lane_headroom_event(LaneId::new(2), &snapshot, &update, 5)
+            .emit_lane_headroom_event(
+                LaneId::new(2),
+                &snapshot,
+                &update,
+                5,
+                &mut LaneHeadroomCache::default(),
+            )
             .expect("headroom payload");
-        let json = norito::json::to_string(&payload).expect("serialize headroom payload");
+        let json = payload.as_ref();
         assert!(json.contains("\"lane_id\":2"));
         assert!(json.contains("\"headroom_pct\":5"));
         assert!(json.contains("\"cap_exceeded\":3"));
+    }
+    #[test]
+    fn lane_headroom_cache_reuses_only_identical_unmetered_documents() {
+        let metrics = Arc::new(Metrics::default());
+        let telemetry = StateTelemetry::new(metrics.clone(), true);
+        let lane = LaneId::new(3);
+        let update = LaneTeuGaugeUpdate {
+            capacity: 400,
+            committed: 380,
+            buckets: NexusLaneTeuBuckets {
+                floor: 2,
+                headroom: 20,
+                must_serve: 8,
+                circuit_breaker: 7,
+            },
+            trigger_level: 6,
+            starvation_bound_slots: 31,
+        };
+        let mut cache = LaneHeadroomCache::default();
+        let record = |lane, cache: &mut LaneHeadroomCache| {
+            telemetry.record_nexus_scheduler_lane_teu_cached(lane, update, cache);
+            cache.0.as_ref().expect("encoded warning").1.clone()
+        };
+        let first = record(lane, &mut cache);
+        let repeated = record(lane, &mut cache);
+        assert!(first.ptr_eq(&repeated));
+        assert_eq!(
+            metrics
+                .nexus_scheduler_lane_headroom_events_total
+                .with_label_values(&["3"])
+                .get(),
+            2
+        );
+        let other = record(LaneId::new(4), &mut cache);
+        assert!(other.as_ref().contains(r#""lane_id":4"#));
+        assert_eq!(record(lane, &mut cache), first);
+
+        // A different publisher can change the snapshot without changing the queue backlog.
+        telemetry.inc_nexus_scheduler_lane_teu_deferral(lane, "cap_exceeded", 11);
+        telemetry.inc_nexus_scheduler_lane_teu_deferral(lane, "quota", 12);
+        telemetry.inc_nexus_scheduler_lane_teu_deferral(lane, "envelope_limit", 13);
+        telemetry.inc_nexus_scheduler_lane_teu_deferral(lane, "circuit_breaker", 14);
+        telemetry.inc_nexus_scheduler_must_serve_truncations(lane, 15);
+        let current = record(lane, &mut cache);
+        assert_eq!(
+            current.as_ref(),
+            concat!(
+                r#"{"buckets":{"circuit_breaker":7,"floor":2,"headroom":20,"must_serve":8},"#,
+                r#""capacity":400,"committed":380,"deferrals":{"cap_exceeded":11,"#,
+                r#""circuit_breaker":14,"envelope_limit":13,"quota":12},"#,
+                r#""headroom_pct":5,"headroom_teu":20,"lane_id":3,"must_serve_truncations":15,"#,
+                r#""starvation_bound_slots":31,"trigger_level":6}"#,
+            )
+        );
+
+        let event = cache.0.as_ref().unwrap().0;
+        let zero = norito::core::DecodeLimits::new(0, 0, 0, 0, 0);
+        norito::core::with_decode_limits_scope(zero, || {
+            assert!(
+                cache.encode(event).is_err(),
+                "a warm warning must still pay the budget"
+            );
+            let mut cold = LaneHeadroomCache::default();
+            assert!(cold.encode(event).is_err());
+            assert!(cold.0.is_none());
+        });
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: 8_192,
+            max_byte_visits: 65_536,
+            max_operations: 8_192,
+            max_depth: 32,
+        };
+        let metered = norito::core::with_bounded_encode_work(limits, || cache.encode(event))
+            .expect("metered warning");
+        assert_eq!(metered, current);
+        assert!(!metered.ptr_eq(&current));
+        assert!(
+            cache
+                .encode(event)
+                .expect("unmetered retry")
+                .ptr_eq(&current)
+        );
+        let changed = LaneTeuGaugeUpdate {
+            committed: 379,
+            ..update
+        };
+        telemetry.record_nexus_scheduler_lane_teu_cached(lane, changed, &mut cache);
+        assert!(cache.0.unwrap().1.as_ref().contains(r#""committed":379"#));
     }
     #[test]
     fn lane_headroom_event_triggers_below_threshold() {
@@ -8145,20 +8432,11 @@ mod tests {
         );
     }
     #[test]
-    fn state_telemetry_pipeline_dag_emits() {
-        let metrics = Arc::new(Metrics::default());
-        let st = StateTelemetry::new(metrics.clone(), true);
-        st.set_pipeline_dag(7, 3);
-        assert_eq!(metrics.pipeline_dag_vertices.get(), 7);
-        assert_eq!(metrics.pipeline_dag_edges.get(), 3);
-    }
-    #[test]
-    fn state_telemetry_pipeline_access_sources_and_conflict_rate_set() {
+    fn state_telemetry_pipeline_access_sources_set() {
         let metrics = Arc::new(Metrics::default());
         let st = StateTelemetry::new(metrics.clone(), true);
         st.inc_pipeline_access_set_source(AccessSetSource::ManifestHints, 2);
         st.inc_pipeline_access_set_source(AccessSetSource::PrepassMerge, 1);
-        st.set_pipeline_conflict_rate_bps(250);
         assert_eq!(
             metrics
                 .pipeline_access_set_source_total
@@ -8173,7 +8451,6 @@ mod tests {
                 .get(),
             1
         );
-        assert_eq!(metrics.pipeline_conflict_rate_bps.get(), 250);
     }
     #[test]
     fn pipeline_sig_bls_result_totals_are_selected_by_exact_lane() {
@@ -10565,6 +10842,12 @@ mod tests {
     #[test]
     #[cfg(feature = "telemetry")]
     fn public_lane_metrics_track_validator_and_amounts() {
+        assert_eq!(
+            StateTelemetry::validator_status_label(&PublicLaneValidatorStatus::AwaitingReadiness(
+                7
+            )),
+            "awaiting_readiness"
+        );
         let metrics = Arc::new(Metrics::default());
         let telemetry = StateTelemetry::new(metrics.clone(), true);
         let lane = LaneId::new(5);

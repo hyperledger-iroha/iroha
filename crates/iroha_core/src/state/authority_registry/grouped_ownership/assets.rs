@@ -150,9 +150,10 @@ impl<'world> CheckedAssets<'world> {
     }
 }
 
-/// One Global/Single Ed25519/domain126 row and its four singleton indexes and one count over
-/// both images. This local scheduling reference is not a validity/gas/row limit.
-pub(in crate::state) const ASSET_BALANCE_WORK_PER_ROW: u64 = 3566;
+/// One global balance with a 126-byte domain and its singleton indexes.
+/// Each image covers definition groups, references, domain, holder, nonzero
+/// holder and asset count. This local reference does not limit valid balances.
+pub(in crate::state) const ASSET_BALANCE_WORK_PER_ROW: u64 = 2 * (336 + 943 + 422 + 134 + 135 + 69);
 
 struct AssetBalanceWork(u64);
 impl AssetBalanceWork {

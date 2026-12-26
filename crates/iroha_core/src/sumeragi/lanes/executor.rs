@@ -33,17 +33,35 @@ use crate::sumeragi::driver::{
     SharedCrypto,
     acquisition::{StoredAcquisition, StoredProgress},
     payload_build::PayloadBuild,
-    traits::{BlockStore, Executor, PublicationError},
+    traits::{BlockStore, Executor, PublicationDeferral, PublicationError},
 };
 use iroha_allocation::{AllocationBudget, ChargedShared};
 
 /// The global chain as a lane executor sees it: anchors, and a way to wait for one.
 pub trait AnchorSource: AnchorView + Send + Sync {
+    /// Check the applied hash and the original incarnation's lifetime together.
+    /// An unapplied anchor has no verdict yet.
+    ///
+    /// # Errors
+    /// Preserve publication refusals or a retired worker's lost authority for local retry.
+    fn admits_applied_anchor(
+        &self,
+        record: &SumeragiLaneRecord,
+        height: u64,
+        expected: HashOf<BlockHeader>,
+    ) -> Result<Option<bool>, PublicationError>;
     /// Block until the node has applied global height `height` or `timeout` passes; whether it
     /// has.
     fn wait_for(&self, height: u64, timeout: Duration) -> bool;
-    /// The applied global tip: its height and block hash.
-    fn tip(&self) -> (u64, HashOf<BlockHeader>);
+    /// The applied global anchor, if this incarnation has room for a fresh frame.
+    ///
+    /// # Errors
+    /// Preserve the original publication refusal while reading the merge frontier.
+    fn proposal_tip(
+        &self,
+        record: &SumeragiLaneRecord,
+        lane_height: u64,
+    ) -> Result<Option<(u64, HashOf<BlockHeader>)>, PublicationError>;
 }
 
 /// Local reasons why a lane must retry selection instead of reporting an empty queue.
@@ -63,10 +81,23 @@ pub enum LaneSelectionError {
     Publication(#[from] PublicationError),
 }
 
+/// Original lane selection retained through the first proposal signature.
+pub trait LaneLease: Send + Sync + 'static {
+    /// Recheck the exact source without waiting on a Queue writer or a publication.
+    fn admits_first_proposal(&self) -> bool;
+}
+
+#[cfg(test)]
+impl LaneLease for () {
+    fn admits_first_proposal(&self) -> bool {
+        true
+    }
+}
+
 /// Transactions the lane's payload builder may propose.
 pub trait LaneTransactions: Send + Sync {
     /// Move-only original admission retained beside the selected payload.
-    type Lease: Send;
+    type Lease: LaneLease;
 
     /// Observe only the completed actual EMPTY selection in native unit controls.
     #[cfg(test)]
@@ -150,7 +181,7 @@ struct Executed {
     height: u64,
     parent: Hash32,
     result: Hash32,
-    admission: ExecutionAdmission,
+    admission: ChargedShared<LanePrepareAdmission>,
     state: ChainState,
 }
 
@@ -159,6 +190,8 @@ struct Executed {
 // The concrete owner itself remains charged to that original lane's execution pool.
 #[derive(Debug)]
 struct LanePrepareAdmission {
+    // Retain the original applied anchor in the same charged allocation as the verdict.
+    anchor_hash: HashOf<BlockHeader>,
     instance: Hash32,
     epoch: EpochId,
     height: u64,
@@ -243,6 +276,24 @@ struct LaneProposalRecovery {
     admission: Option<ProposalAdmission>,
 }
 
+/// The builder retains the selected rows on a failed reservation. After sizing,
+/// the signer and builder share that one table until both owners finish.
+enum LaneLeaseStorage<L> {
+    Selected(L),
+    Shared(ChargedShared<L>),
+}
+
+impl<L> std::ops::Deref for LaneLeaseStorage<L> {
+    type Target = L;
+
+    fn deref(&self) -> &L {
+        match self {
+            Self::Selected(lease) => lease,
+            Self::Shared(lease) => lease,
+        }
+    }
+}
+
 /// The selected source, original admission and funded encoding remain one local owner.
 /// The lease grants no monetary validity: Global merge still checks expiry and duplicates.
 struct LanePayloadBuild<L> {
@@ -250,9 +301,15 @@ struct LanePayloadBuild<L> {
     view: u64,
     max_bytes: u32,
     job: PayloadBuild<LaneBatch>,
-    lease: L,
+    lease: LaneLeaseStorage<L>,
     /// Retained charged admission belongs to this exact original batch.
     proposal_admission: Option<ProposalAdmission>,
+}
+
+fn measure_batch(batch: &LaneBatch) -> Result<usize, norito::Error> {
+    #[cfg(test)]
+    tests::BATCH_MEASUREMENTS.with(|count| count.set(count.get() + 1));
+    norito::codec::encode_adaptive_into(batch, &mut io::sink())
 }
 
 /// Retained lane startup. A local refusal returns this exact prefix/read/restoration owner.
@@ -342,8 +399,11 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
-    fn finish_payload(&mut self) -> Result<Option<PayloadBytes>, PublicationError> {
-        self.finish_payload_with_encoder(|batch, mut writer| {
+    fn finish_payload(
+        &mut self,
+        fresh_len: Option<usize>,
+    ) -> Result<(PayloadBytes, Duration), PublicationError> {
+        self.finish_payload_with_encoder(fresh_len, |batch, mut writer| {
             norito::codec::encode_adaptive_into(batch, &mut writer).map(|_| ())
         })
     }
@@ -352,22 +412,50 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
-    fn finish_built_payload(&mut self) -> Result<Option<BuiltPayload>, PublicationError> {
-        let Some(payload) = self.finish_payload()? else {
-            return Ok(None);
-        };
+    fn finish_built_payload(
+        &mut self,
+        fresh_len: Option<usize>,
+    ) -> Result<BuiltPayload, PublicationError> {
+        let (payload, time) = self.finish_payload(fresh_len)?;
         let original = self
             .payload_build
             .as_ref()
             .expect("original completed lane source");
         if let Some(admission) = original.proposal_admission.as_ref() {
-            return Ok(Some(BuiltPayload {
+            return Ok(BuiltPayload {
                 payload,
                 admission: admission.clone(),
-            }));
+            });
         }
-        let batch = original.job.source();
-        let time = self.proposal_batch_time(batch)?;
+        // Reserve the entire shared control before moving any selected rows. Both
+        // allocation refusal and a later receipt refusal leave this exact build live.
+        if matches!(original.lease, LaneLeaseStorage::Selected(_)) {
+            let mut reservation = self
+                .budget
+                .try_reserve(ChargedShared::<T::Lease>::allocation_layout())
+                .map_err(|error| {
+                    PublicationError::Deferred(
+                        crate::execution_attempt::ExecutionDeferred::from(error).into(),
+                    )
+                })?;
+            let shell =
+                ChargedShared::<T::Lease>::reserve_from(&mut reservation).map_err(|error| {
+                    PublicationError::Deferred(PublicationDeferral::SharedControl(error))
+                })?;
+            let mut build = self
+                .payload_build
+                .take()
+                .expect("original selected lane lease");
+            let LaneLeaseStorage::Selected(lease) = build.lease else {
+                unreachable!("exclusive lane payload builder")
+            };
+            build.lease = LaneLeaseStorage::Shared(shell.initialize(lease));
+            self.payload_build = Some(build);
+        }
+        let original = self.payload_build.as_ref().expect("original lane build");
+        let LaneLeaseStorage::Shared(lease) = &original.lease else {
+            unreachable!("original lane lease shared before signing")
+        };
         let admission = crate::sumeragi::proposal_admission::capture(
             crate::sumeragi::proposal_admission::ProposalSource {
                 instance: self.instance,
@@ -382,12 +470,31 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             time,
             &self.time_source,
             &self.budget,
+            Some(crate::sumeragi::proposal_admission::SigningInputs::Lane(
+                lease.clone().project::<dyn LaneLease>(|lease| lease),
+            )),
         )?;
         self.payload_build
             .as_mut()
             .expect("original completed lane source")
             .proposal_admission = Some(admission.clone());
-        Ok(Some(BuiltPayload { payload, admission }))
+        Ok(BuiltPayload { payload, admission })
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
+    )]
+    fn check_proposal_anchor(&self, batch: &LaneBatch) -> Result<(), PublicationError> {
+        match self.anchors.applied_hash(batch.anchor_height) {
+            Some(hash) if hash == batch.anchor_hash => Ok(()),
+            None => Err(PublicationError::Retryable(
+                "proposal anchor unavailable".into(),
+            )),
+            Some(_) => Err(PublicationError::RecoveryRequired(
+                "proposal anchor changed".into(),
+            )),
+        }
     }
 
     #[expect(
@@ -395,19 +502,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     fn proposal_batch_time(&self, batch: &LaneBatch) -> Result<Duration, PublicationError> {
-        match self.anchors.applied_hash(batch.anchor_height) {
-            Some(hash) if hash == batch.anchor_hash => {}
-            None => {
-                return Err(PublicationError::Retryable(
-                    "proposal anchor unavailable".into(),
-                ));
-            }
-            Some(_) => {
-                return Err(PublicationError::RecoveryRequired(
-                    "proposal anchor changed".into(),
-                ));
-            }
-        }
+        self.check_proposal_anchor(batch)?;
         let time = self
             .anchors
             .creation_time_ms(batch.anchor_height)
@@ -493,6 +588,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             time,
             &self.time_source,
             &self.budget,
+            None,
         )?;
         self.proposal_recovery
             .as_mut()
@@ -523,50 +619,43 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
     )]
     fn finish_payload_with_encoder(
         &mut self,
+        fresh_len: Option<usize>,
         encode: impl FnOnce(&LaneBatch, &mut dyn io::Write) -> Result<(), norito::Error>,
-    ) -> Result<Option<PayloadBytes>, PublicationError> {
+    ) -> Result<(PayloadBytes, Duration), PublicationError> {
         if !self.retained_payload_is_current()? {
             self.payload_build = None;
             return Err(PublicationError::Retryable(
                 "lane Queue admission retired".into(),
             ));
         }
-        let build = self
+        let batch = self
             .payload_build
-            .as_mut()
-            .expect("retained lane payload source");
-        let batch = build.job.source();
-        match self.anchors.applied_hash(batch.anchor_height) {
-            Some(hash) if hash == batch.anchor_hash => {}
-            None => {
-                return Err(PublicationError::Retryable(
-                    "lane payload anchor is unavailable".into(),
-                ));
-            }
-            Some(_) => {
-                return Err(PublicationError::RecoveryRequired(
-                    "lane payload anchor changed its original identity".into(),
-                ));
-            }
-        }
-        let anchor_time = self
-            .anchors
-            .creation_time_ms(batch.anchor_height)
-            .map_err(|error| match error {
-                Attempt::Deferred(original) => PublicationError::Deferred(original.into()),
-                Attempt::Rejected(error) => PublicationError::RecoveryRequired(error.to_string()),
-            })?
-            .ok_or_else(|| {
-                PublicationError::Retryable("lane payload anchor is unavailable".into())
-            })?;
-        let effective_time = batch.effective_time(anchor_time);
+            .as_ref()
+            .expect("retained lane payload source")
+            .job
+            .source();
+        let effective_time = self.proposal_batch_time(batch)?;
         if !cfg!(all(test, sumeragi_core_mutation = "HC269"))
             && effective_time > self.time_source.now()
         {
             return Err(PublicationError::Retryable("ClockAhead".into()));
         }
+        let build = self
+            .payload_build
+            .as_mut()
+            .expect("retained lane payload source");
         let encoded = build.job.finish_retained(
-            |batch| norito::codec::encode_adaptive_into(batch, &mut io::sink()),
+            |batch| {
+                // Only the original call has the exact bare Norito count of this
+                // immutable prefix. Preserve every traversal under codec budgets.
+                if let Some(len) = fresh_len
+                    && norito::core::unmetered_encode_root()
+                    && len as u64 <= norito::core::max_archive_len()
+                {
+                    return Ok(len);
+                }
+                measure_batch(batch)
+            },
             encode,
         );
         // Queue removal, expiry or publication can occur during encoding too. Recheck
@@ -586,7 +675,21 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
                 // original output and withhold publication until its clock boundary returns.
                 Err(PublicationError::Retryable("ClockAhead".into()))
             }
-            Ok(payload) => Ok(Some(payload)),
+            Ok(payload) => {
+                // The authenticated anchor's time is immutable (§3.2). Rejoin
+                // its hash after encoding before creating signing custody, and
+                // read canonical history afresh on each retry or recovery. A
+                // metered caller still pays for both full history traversals.
+                let build = self.payload_build.as_ref().expect("retained lane payload");
+                if build.proposal_admission.is_none() {
+                    if !norito::core::unmetered_encode_root() {
+                        let time = self.proposal_batch_time(build.job.source())?;
+                        return Ok((payload, time));
+                    }
+                    self.check_proposal_anchor(build.job.source())?;
+                }
+                Ok((payload, effective_time))
+            }
             Err(error) if error.is_local_refusal() => Err(PublicationError::Retryable(format!(
                 "lane payload admission: {error:?}"
             ))),
@@ -594,6 +697,22 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
                 "lane payload encoding: {error:?}"
             ))),
         }
+    }
+
+    // A cache hit skips decoding and execution. It cannot authorize another verdict
+    // after the driver loses this incarnation, even before its next shutdown poll.
+    fn check_cached_anchor(&self, executed: &Executed) -> Result<(), PublicationError> {
+        // SPEC: §13.4 HC1037 — the cached result retains its original anchor and charge.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1037"))
+            && self.anchors.admits_applied_anchor(
+                &self.record,
+                executed.state.anchor,
+                executed.admission.anchor_hash,
+            )? != Some(true)
+        {
+            return Err("the original cached lane anchor is unavailable".into());
+        }
+        Ok(())
     }
 
     fn parent_state(&self, block: &AvailableBody) -> Option<ChainState> {
@@ -613,7 +732,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         block_hash: &Hash32,
         parent: &ChainState,
         certified: bool,
-    ) -> Result<ExecOutcome, AdmissionAttemptError> {
+    ) -> Result<ExecOutcome, PublicationError> {
         if !block.admitted_to(&self.budget)
             || block.source().instance() != self.instance
             || block.source().config() != &self.config
@@ -629,8 +748,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             self.admission = None;
             let batch = match LaneBatch::from_payload(block.payload().as_slice()) {
                 Ok(batch) => batch,
-                Err(AdmissionAttemptError::Rejected(_)) => return Ok(ExecOutcome::Invalid),
-                Err(error) => return Err(error),
+                Err(error) => return admission_failure(error),
             };
             self.admission = Some(LaneAdmission {
                 block_hash: *block_hash,
@@ -640,55 +758,49 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             });
         }
         let original = self.admission.as_mut().expect("original lane admission");
-        // Applied anchor identity is permanent protocol state. Rejoin it even after an
-        // earlier successful history read; local clock waits grant no new source authority.
-        if original.admitted.is_some() {
-            match self.anchors.applied_hash(original.batch.anchor_height) {
-                Some(hash) if hash == original.batch.anchor_hash => {}
-                None => {
-                    return Ok(ExecOutcome::Failed(
-                        "the lane block's anchor is not applied yet".into(),
-                    ));
-                }
-                Some(_) => {
-                    self.admission = None;
-                    return Ok(ExecOutcome::Invalid);
-                }
+        // The worker pins its committee at startup, but Global may subsequently close
+        // that incarnation. Rejoin both facts after waiting, including on clock retries.
+        let check_anchor = || {
+            self.anchors.admits_applied_anchor(
+                &self.record,
+                original.batch.anchor_height,
+                original.batch.anchor_hash,
+            )
+        };
+        let mut anchor = check_anchor()?;
+        if anchor.is_none()
+            && self
+                .anchors
+                .wait_for(original.batch.anchor_height, self.anchor_wait)
+        {
+            anchor = check_anchor()?;
+        }
+        match anchor {
+            Some(true) => {}
+            Some(false) => {
+                self.admission = None;
+                return Ok(ExecOutcome::Invalid);
             }
+            None => return Err("the lane block's anchor is not applied yet".into()),
         }
         if original.admitted.is_none() {
-            let admit_original = || {
-                admit_decoded(
-                    &self.record,
-                    &*self.anchors,
-                    &parent.view(),
-                    &self.checks,
-                    &self.config,
-                    &original.batch,
-                    original.body.payload().as_slice().len(),
-                )
-            };
-            let mut outcome = admit_original();
-            if matches!(outcome, Ok(None))
-                && self
-                    .anchors
-                    .wait_for(original.batch.anchor_height, self.anchor_wait)
-            {
-                outcome = admit_original();
-            }
-            match outcome {
+            match admit_decoded(
+                &self.record,
+                &*self.anchors,
+                &parent.view(),
+                &self.checks,
+                &self.config,
+                &original.batch,
+                original.body.payload().as_slice().len(),
+            ) {
                 Ok(Some(admitted)) => original.admitted = Some(admitted),
-                Ok(None) => {
-                    return Ok(ExecOutcome::Failed(
-                        "the lane block's anchor is not applied yet".into(),
-                    ));
-                }
+                Ok(None) => return Err("the lane block's anchor is not applied yet".into()),
                 Err(AdmissionAttemptError::Rejected(error)) => {
                     iroha_logger::debug!(lane = %self.record.lane, %error, "lane block is not admissible");
                     self.admission = None;
                     return Ok(ExecOutcome::Invalid);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return admission_failure(error),
             }
         }
         if !certified
@@ -701,7 +813,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
                 .saturating_sub(self.time_source.now())
                 > self.record.params.max_clock_drift()
         {
-            return Ok(ExecOutcome::Failed("ClockAhead".into()));
+            return Err("ClockAhead".into());
         }
         // Reserve before consuming the retained decoded admission. A local shortage
         // leaves the same original available body and admitted batch ready to retry.
@@ -710,7 +822,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             .try_reserve_bytes(ChargedShared::<LanePrepareAdmission>::allocation_layout().size())
             .map_err(|error| {
                 let reason = crate::execution_attempt::ExecutionDeferred::from(error);
-                AdmissionAttemptError::ResourceDeferred(reason)
+                PublicationError::Deferred(reason.into())
             })?;
         let shell = ChargedShared::<LanePrepareAdmission>::reserve_from(&mut reservation).map_err(
             |error| {
@@ -722,7 +834,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
                         ivm::ExecutionDeferral::ActiveMemoryCapacity.into()
                     }
                 };
-                AdmissionAttemptError::ResourceDeferred(reason)
+                PublicationError::Deferred(reason.into())
             },
         )?;
         let original = self
@@ -734,19 +846,19 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             .expect("authenticated lane time is bounded to u64 milliseconds");
         let result = admitted.result;
         let r = result.hash();
+        let owner = shell.initialize(LanePrepareAdmission {
+            anchor_hash: original.batch.anchor_hash,
+            instance: self.instance,
+            epoch: self.config.epoch.id,
+            height: block.header().height,
+            block_hash: *block_hash,
+            result: r,
+            block_time_ms,
+            max_clock_drift_ms: self.record.params.max_clock_drift_ms(),
+            time_source: self.time_source.clone(),
+        });
         let admission = ExecutionAdmission::from_owner(
-            shell
-                .initialize(LanePrepareAdmission {
-                    instance: self.instance,
-                    epoch: self.config.epoch.id,
-                    height: block.header().height,
-                    block_hash: *block_hash,
-                    result: r,
-                    block_time_ms,
-                    max_clock_drift_ms: self.record.params.max_clock_drift_ms(),
-                    time_source: self.time_source.clone(),
-                })
-                .project::<dyn PrepareAdmission>(|value| value),
+            owner.clone().project::<dyn PrepareAdmission>(|value| value),
         );
         let state = parent.after(result.anchor_height, result.tx_hashes);
         self.cache.insert(
@@ -755,7 +867,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
                 height: block.header().height,
                 parent: block.header().parent_hash,
                 result: r,
-                admission: admission.clone(),
+                admission: owner,
                 state,
             },
         );
@@ -763,6 +875,19 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             result: r,
             admission,
         })
+    }
+}
+
+/// Preserve the original refusal in both speculative and certified execution.
+fn admission_failure(error: AdmissionAttemptError) -> Result<ExecOutcome, PublicationError> {
+    match error {
+        AdmissionAttemptError::Rejected(_) => Ok(ExecOutcome::Invalid),
+        AdmissionAttemptError::ResourceDeferred(reason) => {
+            Err(PublicationError::Deferred(reason.into()))
+        }
+        AdmissionAttemptError::Deferred(original) => Err(PublicationError::Deferred(
+            crate::execution_attempt::ExecutionDeferred::from(original).into(),
+        )),
     }
 }
 
@@ -930,27 +1055,21 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
             return Ok(Some(ExecOutcome::Invalid));
         }
         if let Some(executed) = self.cache.get(block_hash) {
+            self.check_cached_anchor(executed)?;
             return Ok(Some(ExecOutcome::Valid {
                 result: executed.result,
-                admission: executed.admission.clone(),
+                admission: ExecutionAdmission::from_owner(
+                    executed
+                        .admission
+                        .clone()
+                        .project::<dyn PrepareAdmission>(|owner| owner),
+                ),
             }));
         }
         let Some(parent) = self.parent_state(block) else {
             return Ok(None);
         };
-        match self.run(block, block_hash, &parent, certified) {
-            Ok(ExecOutcome::Failed(reason)) => Err(PublicationError::Retryable(reason)),
-            Ok(outcome) => Ok(Some(outcome)),
-            Err(AdmissionAttemptError::ResourceDeferred(original)) => {
-                Err(PublicationError::Deferred(original.into()))
-            }
-            Err(AdmissionAttemptError::Deferred(original)) => Err(PublicationError::Deferred(
-                crate::execution_attempt::ExecutionDeferred::from(original).into(),
-            )),
-            Err(AdmissionAttemptError::Rejected(_)) => {
-                unreachable!("completed rejection is Invalid")
-            }
-        }
+        self.run(block, block_hash, &parent, certified).map(Some)
     }
 
     fn discard(&mut self, height: u64, keep: &[Hash32]) {
@@ -986,6 +1105,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
         if let Some(executed) = self.cache.get(&hash)
             && executed.parent == self.applied.block_hash
         {
+            self.check_cached_anchor(executed)?;
             return Ok((executed.result == commit_qc.result).then_some(executed.result));
         }
         let Some(parent) = self.parent_state(block) else {
@@ -993,21 +1113,10 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
                 "the committed lane block's parent is not applied".into(),
             ));
         };
-        match self.run(block, &hash, &parent, true) {
-            Ok(ExecOutcome::Valid { result, .. }) => {
-                Ok((result == commit_qc.result).then_some(result))
-            }
-            Ok(ExecOutcome::Invalid | ExecOutcome::Cancelled) => Ok(None),
-            Ok(ExecOutcome::Failed(reason)) => Err(PublicationError::Retryable(reason)),
-            Err(AdmissionAttemptError::ResourceDeferred(reason)) => {
-                Err(PublicationError::Deferred(reason.into()))
-            }
-            Err(AdmissionAttemptError::Deferred(original)) => Err(PublicationError::Deferred(
-                crate::execution_attempt::ExecutionDeferred::from(original).into(),
-            )),
-            Err(AdmissionAttemptError::Rejected(_)) => {
-                unreachable!("completed rejection is Invalid")
-            }
+        match self.run(block, &hash, &parent, true)? {
+            ExecOutcome::Valid { result, .. } => Ok((result == commit_qc.result).then_some(result)),
+            ExecOutcome::Invalid | ExecOutcome::Cancelled => Ok(None),
+            ExecOutcome::Failed(reason) => Err(PublicationError::Retryable(reason)),
         }
     }
 
@@ -1035,6 +1144,16 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
         };
         self.proposal_recovery = None;
         let height = self.applied.height;
+        // A worker may never lead again. Release its completed builder now, even
+        // when another view won. In-flight signers retain their own charged share.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC878"))
+            && self
+                .payload_build
+                .as_ref()
+                .is_some_and(|build| build.height <= height)
+        {
+            self.payload_build = None;
+        }
         self.cache.retain(|_, executed| executed.height > height);
         Ok(AppliedConfig::Continuation {
             after_next: ConfigSlot::Ready(self.config.clone()),
@@ -1054,13 +1173,18 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
             .is_some_and(|p| p.height == height && p.view == view && p.max_bytes == max_bytes)
             && self.retained_payload_is_current()?
         {
-            return self.finish_built_payload();
+            return self.finish_built_payload(None).map(Some);
         }
         self.payload_build = None;
         let Some(transactions) = self.transactions.as_ref() else {
             return Ok(None);
         };
-        let (anchor_height, anchor_hash) = self.anchors.tip();
+        // Only fresh work waits for Global. Retained builds above and certified
+        // replay never need a second place in the merge rotation.
+        let Some((anchor_height, anchor_hash)) = self.anchors.proposal_tip(&self.record, height)?
+        else {
+            return Ok(None);
+        };
         if !self.record.admits_anchor(anchor_height) || anchor_height < self.applied.state.anchor {
             return Ok(None);
         }
@@ -1123,29 +1247,28 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
             anchor_hash,
             transactions: selected,
         };
-        loop {
-            let length =
-                norito::codec::encode_adaptive_into(&batch, &mut io::sink()).map_err(|error| {
-                    PublicationError::RecoveryRequired(format!("lane payload length: {error}"))
-                })?;
+        let length = loop {
+            let length = measure_batch(&batch).map_err(|error| {
+                PublicationError::RecoveryRequired(format!("lane payload length: {error}"))
+            })?;
             if length <= max_bytes as usize {
-                break;
+                break length;
             }
             batch.transactions.pop();
             if batch.transactions.is_empty() {
                 return Ok(None);
             }
-        }
+        };
         transactions.retain_prefix(&mut lease, batch.transactions.len());
         self.payload_build = Some(LanePayloadBuild {
             height,
             view,
             max_bytes,
             job: PayloadBuild::new(batch, self.budget.clone(), max_bytes as usize),
-            lease,
+            lease: LaneLeaseStorage::Selected(lease),
             proposal_admission: None,
         });
-        self.finish_built_payload()
+        self.finish_built_payload(Some(length)).map(Some)
     }
 
     fn recover_proposal_admission(
@@ -1202,6 +1325,11 @@ mod tests {
         HashOf::from_untyped_unchecked(Hash::prehashed([u8::try_from(height).unwrap(); 32]))
     }
 
+    thread_local! {
+        pub(super) static BATCH_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static ANCHOR_TIME_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// The global chain: applied up to `applied`.
     pub(super) struct Global {
         pub(super) applied: AtomicU64,
@@ -1212,17 +1340,33 @@ mod tests {
             (height <= self.applied.load(Ordering::SeqCst)).then(|| anchor_hash(height))
         }
         fn creation_time_ms(&self, height: u64) -> Result<Option<u64>, Attempt<io::Error>> {
+            ANCHOR_TIME_READS.set(ANCHOR_TIME_READS.get() + 1);
             Ok((height <= self.applied.load(Ordering::SeqCst)).then_some(height * 1000))
         }
     }
 
     impl AnchorSource for Global {
+        fn admits_applied_anchor(
+            &self,
+            record: &SumeragiLaneRecord,
+            height: u64,
+            expected: HashOf<BlockHeader>,
+        ) -> Result<Option<bool>, PublicationError> {
+            Ok(self
+                .applied_hash(height)
+                .map(|hash| hash == expected && record.admits_anchor(height)))
+        }
+
         fn wait_for(&self, height: u64, _timeout: Duration) -> bool {
             height <= self.applied.load(Ordering::SeqCst)
         }
-        fn tip(&self) -> (u64, HashOf<BlockHeader>) {
+        fn proposal_tip(
+            &self,
+            _: &SumeragiLaneRecord,
+            _: u64,
+        ) -> Result<Option<(u64, HashOf<BlockHeader>)>, PublicationError> {
             let height = self.applied.load(Ordering::SeqCst);
-            (height, anchor_hash(height))
+            Ok(Some((height, anchor_hash(height))))
         }
     }
 
@@ -1364,8 +1508,8 @@ mod tests {
         payload
     }
 
-    fn authored(
-        lane: &LaneExecutor<Global, Accept, Queue>,
+    fn authored<T: LaneTransactions>(
+        lane: &LaneExecutor<Global, Accept, T>,
         header: CoreHeader,
         payload: PayloadBytes,
     ) -> AvailableBody {
@@ -1383,8 +1527,8 @@ mod tests {
             .body
     }
 
-    fn block(
-        lane: &LaneExecutor<Global, Accept, Queue>,
+    pub(super) fn block<T: LaneTransactions>(
+        lane: &LaneExecutor<Global, Accept, T>,
         height: u64,
         parent: Hash32,
         payload: PayloadBytes,
@@ -1481,6 +1625,102 @@ mod tests {
     }
 
     #[test]
+    fn lane_authoring_measures_once_and_rechecks_history_on_each_lend() {
+        let global = Arc::new(Global {
+            applied: AtomicU64::new(5),
+        });
+        let input = tx(24);
+        let expected = LaneBatch {
+            anchor_height: 5,
+            anchor_hash: anchor_hash(5),
+            transactions: vec![TransactionEntrypoint::External(input.clone())],
+        }
+        .to_payload();
+        let queue = Arc::new(Queue(Mutex::new(vec![input])));
+        let mut lane = executor(&global, Some(queue));
+        BATCH_MEASUREMENTS.set(0);
+        ANCHOR_TIME_READS.set(0);
+        let built = lane.build(1, 0, 1 << 20, 100).unwrap().unwrap();
+        assert_eq!(built.payload.as_slice(), expected.as_slice());
+        assert_eq!(
+            (BATCH_MEASUREMENTS.take(), ANCHOR_TIME_READS.take()),
+            (1, 1),
+            "one packing count and one authenticated clock read"
+        );
+        let held = lane.budget.reserved_bytes();
+        let retry = lane.build(1, 0, 1 << 20, 100).unwrap().unwrap();
+        assert_eq!(BATCH_MEASUREMENTS.take(), 0, "completed bytes stay funded");
+        assert_eq!(
+            ANCHOR_TIME_READS.take(),
+            1,
+            "retry authenticates the anchor"
+        );
+        assert_eq!(retry.admission, built.admission);
+        assert!(std::ptr::eq(
+            retry.payload.as_slice(),
+            built.payload.as_slice()
+        ));
+        assert_eq!(lane.budget.reserved_bytes(), held);
+
+        // The metered path still pays for both traversals before publication.
+        let metered =
+            norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+                lane.build(1, 1, 1 << 20, 100).unwrap().unwrap()
+            });
+        assert_eq!(metered.payload.as_slice(), expected.as_slice());
+        assert_eq!(BATCH_MEASUREMENTS.take(), 2);
+        assert_eq!(ANCHOR_TIME_READS.take(), 2);
+        drop((built, retry, metered));
+        lane.payload_build = None;
+        assert_eq!(lane.budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn lane_authoring_rechecks_the_original_anchor_after_encoding_and_refusal() {
+        let global = Arc::new(Global {
+            applied: AtomicU64::new(5),
+        });
+        let queue = Arc::new(Queue(Mutex::new(vec![tx(24)])));
+        let mut lane = executor(&global, Some(queue));
+        lane.budget.set_limit_bytes(0);
+        BATCH_MEASUREMENTS.set(0);
+        ANCHOR_TIME_READS.set(0);
+        assert!(matches!(
+            lane.build(1, 0, 1 << 20, 100),
+            Err(PublicationError::Retryable(_))
+        ));
+        assert_eq!(BATCH_MEASUREMENTS.take(), 1);
+        assert_eq!(ANCHOR_TIME_READS.take(), 1);
+        lane.budget.set_limit_bytes(1 << 20);
+        let refused = lane.finish_payload_with_encoder(None, |batch, mut writer| {
+            norito::codec::encode_adaptive_into(batch, &mut writer)?;
+            global.applied.store(4, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(matches!(refused, Err(PublicationError::Retryable(_))));
+        assert_eq!(
+            BATCH_MEASUREMENTS.take(),
+            1,
+            "no length hint across a refusal"
+        );
+        assert_eq!(ANCHOR_TIME_READS.take(), 1);
+        let retained = lane.payload_build.as_ref().unwrap();
+        assert!(retained.job.is_completed());
+        assert!(retained.proposal_admission.is_none());
+        global.applied.store(5, Ordering::SeqCst);
+        let built = lane.build(1, 0, 1 << 20, 100).unwrap().unwrap();
+        assert_eq!(ANCHOR_TIME_READS.take(), 1);
+        assert_eq!(BATCH_MEASUREMENTS.take(), 0);
+        assert!(
+            lane.payload_build
+                .as_ref()
+                .unwrap()
+                .job
+                .owns_output(&built.payload)
+        );
+    }
+
+    #[test]
     fn lane_builder_effective_clock_retains_original_payload_across_clock_rewind() {
         for created_ms in [1_000, 6_500] {
             let global = Arc::new(Global {
@@ -1512,7 +1752,7 @@ mod tests {
             assert_eq!(queue.0.lock().len(), 1);
             clock.set(effective);
             assert!(
-                matches!(lane.finish_payload_with_encoder(|batch, mut writer| {
+                matches!(lane.finish_payload_with_encoder(None, |batch, mut writer| {
                 norito::codec::encode_adaptive_into(batch, &mut writer)?;
                 clock.rewind(Duration::from_millis(1));
                 Ok(())
@@ -1766,7 +2006,7 @@ mod tests {
         let queue = Arc::new(Queue(Mutex::new(vec![first.clone()])));
         let mut lane = executor(&global, Some(Arc::clone(&queue)));
         let payload = lane.build(1, 0, 1 << 20, 100).unwrap();
-        let payload = payload.expect("selected transaction work").payload;
+        let BuiltPayload { payload, admission } = payload.expect("selected transaction work");
 
         let batch = LaneBatch::from_payload(payload.as_slice()).expect("batch");
         assert_eq!(batch.anchor_height, 5);
@@ -1776,11 +2016,30 @@ mod tests {
         );
         let b1 = block(&lane, 1, Hash32::ZERO, payload);
         let h1 = b1.hash(&BlsCrypto::new());
+        assert!(matches!(
+            lane.commit(&b1, &qc(&b1, Hash32::ZERO)),
+            Err(PublicationError::Retryable(_))
+        ));
+        assert_eq!(
+            lane.payload_build
+                .as_ref()
+                .unwrap()
+                .proposal_admission
+                .as_ref(),
+            Some(&admission)
+        );
         let Ok(Some(ExecOutcome::Valid { result: r1, .. })) = lane.execute(&b1, &h1, false) else {
             panic!("valid");
         };
         assert_eq!(lane.prepare(&b1, &qc(&b1, r1)).unwrap(), Some(r1));
         lane.commit(&b1, &qc(&b1, r1)).expect("commit");
+        assert!(
+            lane.payload_build.is_none(),
+            "lane commit must release the completed builder before the next proposal"
+        );
+        let with_signer = lane.budget.reserved_bytes();
+        drop(admission);
+        assert!(lane.budget.reserved_bytes() < with_signer);
         // The committed transaction is not proposed again, and a block repeating it is invalid.
         assert!(lane.build(2, 0, 1 << 20, 100).unwrap().is_none());
         let repeat = LaneBatch {

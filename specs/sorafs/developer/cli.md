@@ -16,10 +16,10 @@ command automatically selects the SF-1 chunker unless a handle is provided.
 
 ```bash
 sorafs_cli car pack \
-  --input fixtures/video.mp4 \
-  --car-out artifacts/video.car \
-  --plan-out artifacts/video.plan.json \
-  --summary-out artifacts/video.car.json
+  --input=fixtures/video.mp4 \
+  --car-out=artifacts/video.car \
+  --plan-out=artifacts/video.plan.json \
+  --summary-out=artifacts/video.car.json
 ```
 
 - Default chunker handle: `sorafs.sf1@1.0.0`.
@@ -30,14 +30,19 @@ sorafs_cli car pack \
 
 ## Construct manifests
 
+Set `RETENTION_EPOCH` to the reviewed positive retention deadline in Unix seconds.
+Reuse that exact value when reproducing an artifact. Native registration requires
+it to be later than the finalized submission time plus 24 hours; allow additional
+time for submission and finality.
+
 ```bash
 sorafs_cli manifest build \
-  --summary artifacts/video.car.json \
-  --pin-min-replicas 4 \
-  --pin-storage-class hot \
-  --pin-retention-epoch 96 \
-  --manifest-out artifacts/video.manifest.to \
-  --manifest-json-out artifacts/video.manifest.json
+  --summary=artifacts/video.car.json \
+  --pin-min-replicas=4 \
+  --pin-storage-class=hot \
+  --pin-retention-epoch="${RETENTION_EPOCH:?set the reviewed Unix-seconds deadline}" \
+  --manifest-out=artifacts/video.manifest.to \
+  --manifest-json-out=artifacts/video.manifest.json
 ```
 
 - `--pin-*` options map directly to `PinPolicy` fields in
@@ -74,15 +79,16 @@ scripts/release_sorafs_cli.sh \
 
 ```bash
 sorafs_cli manifest submit \
-  --manifest artifacts/video.manifest.to \
-  --chunk-plan artifacts/video.plan.json \
-  --torii-url https://gateway.example/v1 \
-  --authority <i105-account-id> \
-  --private-key ed25519:0123...beef \
-  --alias-namespace sora \
-  --alias-name video::launch \
-  --alias-proof fixtures/alias_proof.bin \
-  --summary-out artifacts/video.submit.json
+  --manifest=artifacts/video.manifest.to \
+  --chunk-plan=artifacts/video.plan.json \
+  --torii-url=https://gateway.example \
+  --network-id="$IROHA_NETWORK_ID" \
+  --authority="$IROHA_AUTHORITY" \
+  --private-key-file="$IROHA_PRIVATE_KEY_FILE" \
+  --alias-namespace=sora \
+  --alias-name=video::launch \
+  --alias-proof=fixtures/alias_proof.bin \
+  --summary-out=artifacts/video.submit.json
 ```
 
 - Performs Norito decoding for alias proofs and verifies they match the
@@ -95,9 +101,9 @@ sorafs_cli manifest submit \
 
 ```bash
 sorafs_cli proof verify \
-  --manifest artifacts/video.manifest.to \
-  --car artifacts/video.car \
-  --summary-out artifacts/video.verify.json
+  --manifest=artifacts/video.manifest.to \
+  --car=artifacts/video.car \
+  --summary-out=artifacts/video.verify.json
 ```
 
 - Rebuilds the PoR tree and compares payload digests with the manifest summary.
@@ -108,12 +114,12 @@ sorafs_cli proof verify \
 
 ```bash
 sorafs_cli proof stream \
-  --manifest artifacts/video.manifest.to \
-  --gateway-url https://gateway.example/v1/sorafs/proof/stream \
-  --provider-id provider::alpha \
-  --samples 32 \
-  --stream-token "$(cat stream.token)" \
-  --summary-out artifacts/video.proof_stream.json
+  --manifest=artifacts/video.manifest.to \
+  --gateway-url=https://gateway.example/v1/sorafs/proof/stream \
+  --provider-id-hex="$SORAFS_PROVIDER_ID_HEX" \
+  --samples=32 \
+  --bearer-token-env=SORAFS_PROOF_BEARER_TOKEN \
+  --summary-out=artifacts/video.proof_stream.json
 ```
 
 - Emits NDJSON items for each streamed proof (replay disabled with
@@ -122,15 +128,10 @@ sorafs_cli proof stream \
   oversized proof-stream requests before manifest lookup.
 - Aggregates success/failure counts, latency histogram, and sampled failures in
   the summary JSON so dashboards can plot outcomes without scraping logs.
-- Exits non-zero when the gateway reports any failures or when local PoR
-  verification (triggered by `--por-root-hex`) rejects a proof. Override the
-  budgets with `--max-failures` / `--max-verification-failures` when rehearsing
-  flakier environments.
-- Supports PoR and PoTR today: PoR streams sample proofs, while PoTR
-  replays signed deadline receipts with `--proof-kind=potr` and
-  `--deadline-ms`. The CLI also accepts `--proof-kind=pdp` for
-  schema-compatible requests, but Torii rejects PDP until SF-13 provider
-  protocol support lands.
+- Set `SORAFS_PROOF_BEARER_TOKEN` through a runtime secret injector. The CLI
+  checks the approved pin and its finalized cursor before requesting proofs.
+  A missing, invalid or failed row rejects the stream. See
+  [proof streaming](../../sorafs_cli.md) for the protocol and evidence fields.
 
 ## Additional references
 

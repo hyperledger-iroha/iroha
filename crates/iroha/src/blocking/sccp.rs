@@ -165,6 +165,7 @@ impl Sccp<'_> {
     }
 
     /// Read a retained original anchor witness at one nonzero committed height.
+    /// Checks the returned height and chunk. Callers must verify the witness against the retained root.
     /// # Errors
     /// Returns the asynchronous operation error or a typed runtime rejection.
     pub fn anchor_witness(

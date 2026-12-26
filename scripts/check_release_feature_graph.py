@@ -136,7 +136,7 @@ AUTOLOADED_BUILD_CONTROL_PATHSPECS = (
     ":(top,icase)csharp/NuGet.Config",
 )
 TRUSTED_RELEASE_SURFACE_SHA256 = (
-    "7cfff79dfda699ad79a7a5307cee6a2ff580265b679f8a7f8cebb8454c3802e8"
+    "7b4231936575867cb763e3c5f6c1701db6315005effc9993be25bb3db6dccfa7"
 )
 HOSTILE_CARGO_ENVIRONMENT = frozenset(
     {
@@ -229,10 +229,19 @@ SHIPPING_ROOT_FEATURE_ALLOWLIST = {
     # aggregate helper features remain outside the shipping root policy.
     "ivm": frozenset({"cuda", "default", "metal"}),
     "sorafs_car": frozenset({"cli", "default", "manifest"}),
+    "sorafs_node": frozenset(),
     "sorafs_orchestrator": frozenset(
         {"cli-orchestrator", "default", "moderation-grpc"}
     ),
 }
+# These are additional roots only for the dedicated Taira Docker build. Other
+# workflows, generic Docker arguments and ordinary release packages stay separate.
+TAIRA_DOCKER_FEATURES = (
+    "iroha_torii/taira-connect-bin",
+    "iroha_torii/zk-proof-tags",
+    "irohad/telegram-alerts",
+    "irohad/profiling-endpoint",
+)
 REQUIRED_FEATURES = {
     "irohad": (
         'iroha_zkp_halo2 feature "full"',
@@ -302,6 +311,7 @@ class ShippingTarget(NamedTuple):
     features: tuple[str, ...]
     default_features: bool
     source: str
+    taira_docker: bool = False
 
 
 class ShippingProfile(NamedTuple):
@@ -310,13 +320,15 @@ class ShippingProfile(NamedTuple):
     package: str
     features: tuple[str, ...] = ()
     default_features: bool = True
+    taira_docker: bool = False
 
     def label(self) -> str:
         """Return a concise diagnostic label for this profile."""
 
         feature_label = ",".join(self.features) or "defaults-only"
         defaults = "defaults" if self.default_features else "no-defaults"
-        return f"{self.package}[{defaults};{feature_label}]"
+        scope = "taira-docker/" if self.taira_docker else ""
+        return f"{scope}{self.package}[{defaults};{feature_label}]"
 
 
 def _git_release_paths(
@@ -1025,12 +1037,8 @@ def _quoted_arg_words(
     return tuple(word for word in match.group(1).split() if word)
 
 
-def _dockerfile_profile_daemons(source: str, path: Path) -> tuple[str, ...]:
-    """Return every daemon a Dockerfile selects from its configuration profile.
-
-    The root Dockerfile builds the daemon its `CONFIG_PROFILE` starts in addition
-    to `BINARIES`, so each literal `profile_daemon=<binary>` assignment ships.
-    """
+def _dockerfile_profile_binaries(source: str, path: Path) -> tuple[str, ...]:
+    """Collect the daemon and required tools every Docker profile adds to BINARIES."""
 
     daemons = tuple(
         dict.fromkeys(
@@ -1040,24 +1048,30 @@ def _dockerfile_profile_daemons(source: str, path: Path) -> tuple[str, ...]:
     )
     if any(not re.fullmatch(r"[A-Za-z0-9_.-]+", daemon) for daemon in daemons):
         raise RuntimeError(f"{path}: profile daemon must be a literal binary name")
-    return daemons
+    binaries = list(daemons)
+    for declaration in re.findall(r"\bprofile_binaries=([^;\n]*)", source):
+        match = re.fullmatch(r'"([A-Za-z0-9_. -]*)"', declaration.strip())
+        if not match:
+            raise RuntimeError(f"{path}: profile binaries must be literal binary names")
+        binaries.extend(match.group(1).split())
+    return tuple(dict.fromkeys(binaries))
 
 
 def _dockerfile_binary_names(
     source: str, path: Path, catalog: WorkspaceCatalog
 ) -> tuple[str, ...]:
-    profile_daemons = _dockerfile_profile_daemons(source, path)
+    profile_binaries = _dockerfile_profile_binaries(source, path)
     declared = _quoted_arg_words(source, "BINARIES", path, required=False)
     if declared:
-        return tuple(dict.fromkeys((*profile_daemons, *declared)))
-    if declared == () and "workspace_metadata.docker_bins" in source:
+        return tuple(dict.fromkeys((*profile_binaries, *declared)))
+    if declared == () and "jq -er '.metadata.docker_bins | arrays |" in source:
         if not catalog.workspace_docker_bins:
             raise RuntimeError(f"{path}: workspace docker_bins metadata is empty")
-        return tuple(dict.fromkeys((*profile_daemons, *catalog.workspace_docker_bins)))
+        return tuple(dict.fromkeys((*profile_binaries, *catalog.workspace_docker_bins)))
     binaries = tuple(
         dict.fromkeys(
             (
-                *profile_daemons,
+                *profile_binaries,
                 *re.findall(r"--bin\s+(?:\"|')?([A-Za-z0-9_.-]+)", source),
             )
         )
@@ -1281,6 +1295,30 @@ def _validate_dockerfile_output_provenance(source: str, path: Path) -> None:
             )
 
 
+def _taira_docker_feature_argument(source: str, path: Path) -> str | None:
+    """Admit one fixed feature list only in the root Dockerfile's Taira branch."""
+
+    if path != DOCKERFILE:
+        return None
+    flags = ",".join(TAIRA_DOCKER_FEATURES)
+    if "profile_daemon=iroha3d_taira" not in source and flags not in source:
+        return None
+    logical = " ".join(
+        line.strip().removesuffix("\\").strip()
+        for line in source.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    branch = (
+        'if [ "${CONFIG_PROFILE}" = "taira" ]; then '
+        'set -- cargo ${CARGOFLAGS} build --locked --profile "${PROFILE}" --features "${FEATURES}" '
+        f'--features "{flags}" '
+        '-p irohad -p iroha_cli -p sorafs_node -p iroha_kagami -p iroha_torii; else '
+    )
+    if logical.count(branch) != 1 or logical.count(flags) != 1:
+        raise RuntimeError(f"{path}: Taira Docker features must be confined to the reviewed profile")
+    return flags
+
+
 def _validate_dockerfile_cargo_scope(source: str, path: Path) -> None:
     """Authenticate Docker Cargo feature selection and controlling arguments."""
 
@@ -1344,6 +1382,19 @@ def _validate_dockerfile_cargo_scope(source: str, path: Path) -> None:
     logical = re.sub(r"\\\s*\n", " ", uncommented)
     if re.search(r"(?<![A-Za-z0-9_-])--all-features(?![A-Za-z0-9_-])", logical):
         raise RuntimeError(f"{path}: hardcoded --all-features is not reviewable")
+    # The two standalone binaries have dedicated Cargo target selectors. Admit
+    # them only in the exact case arm for the binary being appended. A feature
+    # anywhere else remains subject to the general command mutation check.
+    if path == DOCKERFILE:
+        stock_loop = (
+            'for bin in ${build_bins}; do case "${bin}" in '
+            'iroha3d_pq) set -- "$@" --features irohad/pq-launcher-bin ;; '
+            'iroha-stock) set -- "$@" --features iroha_cli/stock-operator-bin ;; '
+            'esac; set -- "$@" --bin "${bin}"; done;'
+        )
+        compact = re.sub(r"[ \t]+", " ", logical)
+        if compact.count(stock_loop) == 1:
+            logical = compact.replace(stock_loop, "", 1)
     for line in logical.splitlines():
         for clause in re.split(r"\s*(?:;|&&|\|\|)\s*", line):
             if not re.search(r"\bset\s+--(?:\s|$)", clause) or "$@" not in clause:
@@ -1369,6 +1420,7 @@ def _validate_dockerfile_cargo_scope(source: str, path: Path) -> None:
                     f"{path}: unreviewed mutation of the Cargo invocation: {clause}"
                 )
 
+    taira_features = _taira_docker_feature_argument(source, path)
     for command in _dockerfile_cargo_build_commands(source, path):
         try:
             tokens = tuple(shlex.split(command))
@@ -1402,7 +1454,7 @@ def _validate_dockerfile_cargo_scope(source: str, path: Path) -> None:
                 if index + 1 >= len(arguments):
                     raise RuntimeError(f"{path}: {token} is missing its feature value")
                 value = arguments[index + 1]
-                if value not in {"${FEATURES}", "$FEATURES"}:
+                if value not in {"${FEATURES}", "$FEATURES"} and value != taira_features:
                     raise RuntimeError(
                         f"{path}: hardcoded or indirect Cargo features are not reviewable: "
                         f"{value}"
@@ -1790,9 +1842,13 @@ def docker_publish_invocations(repo: Path) -> tuple[DockerInvocation, ...]:
 
 
 def _validate_docker_acceleration_inputs(source: str, path: Path) -> None:
-    """Keep every Linux image build bound to its signed bundled CUDA input."""
+    """Allow a genuinely absent bundle and reject partial CUDA inventories."""
 
     markers = (
+        'if [ ! -e "crates/ivm/cuda/${input}" ] && [ ! -L "crates/ivm/cuda/${input}" ]; then continue; fi;',
+        'cuda_inputs=0;',
+        'cuda_inputs=$((cuda_inputs + 1));',
+        'case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac;',
         "for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do",
         'test -f "crates/ivm/cuda/${input}" && test ! -L "crates/ivm/cuda/${input}" || exit 1;',
     )
@@ -1829,21 +1885,42 @@ def docker_shipping_targets(
     if any(target.package == "irohad" for target in resolved):
         _validate_docker_acceleration_inputs(source, dockerfile)
 
+    # A shared tool can ship in both images, with distinct Cargo features.
+    # Keep both rows so Taira's additions cannot authorize an ordinary image.
+    taira_binaries: set[str] = set()
+    taira_features: set[tuple[str, str]] = set()
+    declared = _quoted_arg_words(source, "BINARIES", dockerfile, required=False) or ()
+    if _taira_docker_feature_argument(source, dockerfile):
+        selection = re.search(
+            r'taira\)\s+profile_daemon=iroha3d_taira;\s+profile_binaries="([^"]+)"',
+            source.replace("\\\n", " "),
+        )
+        if selection is None:
+            raise RuntimeError(f"{dockerfile}: missing Taira Docker binary inventory")
+        taira_binaries = {"iroha3d_taira", *selection.group(1).split()}
+        taira_features = {
+            pair for value in TAIRA_DOCKER_FEATURES for pair in declared_feature_owners(value, catalog)
+        }
     targets: list[ShippingTarget] = []
     for target in resolved:
         features = set(target.required_features)
         features.update(
             feature for owner, feature in owned_features if owner == target.package
         )
-        targets.append(
-            ShippingTarget(
-                package=target.package,
-                binary=target.name,
-                features=tuple(sorted(features)),
-                default_features=True,
-                source=source_label or str(dockerfile),
-            )
+        row = ShippingTarget(
+            package=target.package,
+            binary=target.name,
+            features=tuple(sorted(features)),
+            default_features=True,
+            source=source_label or str(dockerfile),
         )
+        if target.name not in taira_binaries or target.name in declared:
+            targets.append(row)
+        if target.name in taira_binaries:
+            features.update(
+                feature for owner, feature in taira_features if owner == target.package
+            )
+            targets.append(row._replace(features=tuple(sorted(features)), taira_docker=True))
     return tuple(sorted(targets))
 
 
@@ -2187,6 +2264,10 @@ def _validate_nix_cargo_envelope(source: str, relative: Path) -> None:
         'needsCuda = includesDaemon && (lib.hasInfix "-linux-" targetTriple || lib.hasInfix "-windows-" targetTriple);',
         'releaseFeatures = lib.unique features;',
         "preBuild = lib.optionalString needsCuda ''",
+        'if [ ! -e "crates/ivm/cuda/\'\'${input}" ] && [ ! -L "crates/ivm/cuda/\'\'${input}" ]; then continue; fi;',
+        'cuda_inputs=0;',
+        'cuda_inputs=$((cuda_inputs + 1));',
+        'case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac;',
         "test -f \"crates/ivm/cuda/''${input}\" && test ! -L \"crates/ivm/cuda/''${input}\" || exit 1",
         'for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do',
     )
@@ -3074,6 +3155,7 @@ def _shipping_profiles_from_catalog(
             package=target.package,
             features=target.features,
             default_features=target.default_features,
+            taira_docker=target.taira_docker,
         )
         for target in targets
     )
@@ -3094,6 +3176,21 @@ def _shipping_profiles_from_catalog(
     return ordered
 
 
+def _allowed_root_features(package: str, taira_docker: bool) -> frozenset[str] | None:
+    """Keep the Taira Docker storage tool and diagnostics scoped to that image."""
+
+    if package == "sorafs_node" and not taira_docker:
+        return None
+    allowed = SHIPPING_ROOT_FEATURE_ALLOWLIST.get(package)
+    if allowed is None or not taira_docker:
+        return allowed
+    return allowed.union(
+        feature.split("/", 1)[1]
+        for feature in TAIRA_DOCKER_FEATURES
+        if feature.startswith(package + "/")
+    )
+
+
 def validate_shipping_profile_policy(
     profiles: tuple[ShippingProfile, ...],
 ) -> None:
@@ -3101,7 +3198,7 @@ def validate_shipping_profile_policy(
 
     failures: list[str] = []
     for profile in profiles:
-        allowed = SHIPPING_ROOT_FEATURE_ALLOWLIST.get(profile.package)
+        allowed = _allowed_root_features(profile.package, profile.taira_docker)
         if allowed is None:
             failures.append(f"{profile.label()}: package has no shipping feature policy")
             continue
@@ -3163,11 +3260,11 @@ def forbidden_features_in_graph(graph: str) -> tuple[str, ...]:
 
 
 def unauthorized_root_features_in_graph(
-    graph: str, package: str
+    graph: str, package: str, *, taira_docker: bool = False
 ) -> tuple[str, ...]:
     """Return active root-package features outside the positive shipping policy."""
 
-    allowed = SHIPPING_ROOT_FEATURE_ALLOWLIST.get(package)
+    allowed = _allowed_root_features(package, taira_docker)
     if allowed is None:
         return (f"{package} has no shipping feature policy",)
     active = {
@@ -3219,7 +3316,7 @@ def main() -> int:
         for forbidden in forbidden_features_in_graph(graph):
             failures.append(f"{profile.label()}: enabled {forbidden}")
         for unauthorized in unauthorized_root_features_in_graph(
-            graph, profile.package
+            graph, profile.package, taira_docker=profile.taira_docker
         ):
             failures.append(
                 f"{profile.label()}: enabled unreviewed root feature {unauthorized}"

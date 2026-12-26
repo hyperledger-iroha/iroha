@@ -120,16 +120,18 @@ pub enum SccpGovernanceSubjectV1 {
 #[norito(tag = "at", content = "detail")]
 #[norito_schema(name = "iroha_data_model::sccp::governance::SccpDeploymentProgressV1")]
 pub enum SccpDeploymentProgressV1 {
-    /// The deployment reached this genuine retained committee generation.
+    /// A retained generation reviewed as a lower bound. Advancing the floor also
+    /// requires installation at or above it proven by the current light client.
     #[codec(index = 0)]
     #[norito(rename = "generation")]
     Generation {
-        /// Generation reached by the deployment.
+        /// Minimum generation reached by the deployment.
         generation: u64,
         /// Exact root of the retained original generation.
         committee_root: [u8; 32],
     },
-    /// The deployment is permanently frozen at a genuine generation.
+    /// The deployment is permanently frozen. Requires an authenticated frozen void
+    /// for this revision under the current unfrozen client and Parliament's history review.
     #[codec(index = 1)]
     #[norito(rename = "frozen")]
     Frozen,
@@ -435,8 +437,8 @@ pub struct SccpInitializeLightClientActionV1 {
     pub bootstrap: SccpLcBootstrapV1,
 }
 
-/// `InstallTrustedCheckpoint`: write a Parliament checkpoint exempt from the weak-subjectivity
-/// bound.
+/// `InstallTrustedCheckpoint`: permanently pin an exact, authenticated historical checkpoint
+/// of a non-frozen ETH or BSC client. A missing anchor first needs a verified backfill.
 #[derive(
     Debug,
     Clone,
@@ -734,6 +736,12 @@ pub enum SccpGovernanceStaticError {
         /// Index of the offending action.
         action: usize,
     },
+    /// A light-client action names a route that has no light client of its own.
+    #[error("action {action} names a route whose source chain is another profile")]
+    NotSourceChain {
+        /// Index of the offending action.
+        action: usize,
+    },
     /// An action names revision 0.
     #[error("action {action} names revision 0; revisions start at 1")]
     ZeroRevision {
@@ -999,6 +1007,10 @@ impl SccpGovernanceActionV1 {
         if self.network().is_some_and(|network| !network.is_external()) {
             return Err(SccpGovernanceStaticError::TairaNetwork { action });
         }
+        if matches!(self.subject(), SccpGovernanceSubjectV1::LightClient(network) if !network.is_source_chain())
+        {
+            return Err(SccpGovernanceStaticError::NotSourceChain { action });
+        }
         let nonzero = |revision: u32| {
             if revision == 0 {
                 Err(SccpGovernanceStaticError::ZeroRevision { action })
@@ -1149,12 +1161,12 @@ impl SccpGovernanceProposalV1 {
     /// Run every state-independent check of the §4.14.3 Propose step.
     ///
     /// `network_id` equals `live`; there are 1..=16 actions; every action names an external
-    /// network, nonzero revisions, a positive amount and cap (TON cap below `2^96`), a
-    /// deployment that fits its network, a memo of at most 256 bytes, valid light-client params
-    /// and a bounded bootstrap of the same network, no trusted checkpoint for TON, a light-client
-    /// profile version of at least 2 with a nonzero profile hash, and valid parameters; no two
-    /// `RegisterRoute` actions share a destination word; `base_revisions` lists exactly `S(P)`
-    /// in ascending order; and every `u64` is at most `2^53 − 1`.
+    /// network, every light-client action a source chain, nonzero revisions, a positive amount and
+    /// cap (TON cap below `2^96`), a deployment that fits its network, a memo of at most 256 bytes,
+    /// valid light-client params and a bounded bootstrap of the same network, no trusted checkpoint
+    /// for TON, a light-client profile version of at least 2 with a nonzero profile hash, and valid
+    /// parameters; no two `RegisterRoute` actions share a destination word; `base_revisions` lists
+    /// exactly `S(P)` in ascending order; and every `u64` is at most `2^53 − 1`.
     ///
     /// # Errors
     ///

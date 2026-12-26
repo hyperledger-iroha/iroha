@@ -31,6 +31,8 @@ final class KagemushaWalletAccountOriginalV1Tests: XCTestCase {
                 XCTAssertThrowsError(try KagemushaWalletAccountOriginalV1.decode(original, chainDiscriminant: 753))
                 XCTAssertThrowsError(try KagemushaWalletAccountOriginalV1.encode(literal))
             } else {
+                XCTAssertEqual(original.count, 98)
+                XCTAssertEqual(original[39], 0)
                 XCTAssertEqual(try KagemushaWalletAccountOriginalV1.decode(original, chainDiscriminant: 753), literal)
                 XCTAssertEqual(try KagemushaWalletAccountOriginalV1.encode(literal), original)
                 admitted += 1
@@ -43,7 +45,7 @@ final class KagemushaWalletAccountOriginalV1Tests: XCTestCase {
         var wrongSchema = original; wrongSchema[6] ^= 1
         var compressed = original; compressed[22] = 1
         var corrupt = original; corrupt[corrupt.count - 1] ^= 1
-        var flags = original; flags[39] = 0
+        var flags = original; flags[39] = 2
         for value in [Data(), Data(repeating: 0, count: 4097), Data(original.dropLast()),
                       original + Data([0]), wrongSchema, compressed, corrupt, flags] {
             XCTAssertThrowsError(try KagemushaWalletAccountOriginalV1.decode(value, chainDiscriminant: 753))

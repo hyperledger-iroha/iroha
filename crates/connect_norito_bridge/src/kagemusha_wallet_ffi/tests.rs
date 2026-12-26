@@ -477,18 +477,22 @@ fn callback_tri_state_bounds_anchor_policy_and_lifetime_are_explicit() {
         adapter.anchor_create(&slot, b"a"),
         advance::KagemushaWalletPublishOutcomeV1::Uncertain(U::Platform(0))
     );
-    *state.answer.lock().unwrap() = (
-        PlatformReply {
-            tag: 0,
-            length: 4,
-            ..PlatformReply::default()
-        },
-        b"/tmp".to_vec(),
-    );
-    assert_eq!(
-        adapter.custody_root().unwrap(),
-        std::path::Path::new("/tmp")
-    );
+    let root = if cfg!(windows) { r"C:\tmp" } else { "/tmp" };
+    for path in ["relative", root] {
+        *state.answer.lock().unwrap() = (
+            PlatformReply {
+                tag: 0,
+                length: path.len(),
+                ..PlatformReply::default()
+            },
+            path.as_bytes().to_vec(),
+        );
+        if path == root {
+            assert_eq!(adapter.custody_root().unwrap(), std::path::Path::new(root));
+        } else {
+            assert_eq!(adapter.custody_root(), Err(U::Platform(0)));
+        }
+    }
     drop(adapter);
     assert_eq!(state.released.load(Ordering::SeqCst), 1);
     let mut invalid = callbacks(&state);
@@ -555,34 +559,83 @@ fn callback_anchor_bounds_forward_canonical_max_and_reject_oversized_inputs() {
 #[test]
 fn foreign_open_requires_native_runtime_and_never_accepts_digest_authority() {
     let bytes = [1u8];
-    let request = WalletOpenRequest {
+    let key = [7u8; 32];
+    let mut request = WalletOpenRequestWithAccountKey {
         credential: bytes.as_ptr(),
         credential_length: 1,
         certificates: bytes.as_ptr(),
         certificates_length: 1,
         account: bytes.as_ptr(),
         account_length: 1,
+        account_public_key: key.as_ptr(),
+        account_public_key_length: 32,
         asset: bytes.as_ptr(),
         asset_length: 1,
     };
     let mut result = WalletResult::default();
     assert_eq!(
-        unsafe { connect_norito_kagemusha_wallet_open_begin_v1(u64::MAX, &request, &mut result) },
+        unsafe {
+            connect_norito_kagemusha_wallet_open_begin_with_account_key_v1(
+                u64::MAX,
+                &request,
+                &mut result,
+            )
+        },
         ARTIFACTS_UNAVAILABLE
     );
     assert_eq!(result.status, ARTIFACTS_UNAVAILABLE);
     assert_eq!(result.sequence_low, 0);
     assert!(result.bytes.is_null());
+    // The account key is exactly 32 bytes; anything else is refused before owner lookup.
+    for (pointer, length) in [
+        (std::ptr::null(), 0),
+        (key.as_ptr(), 31),
+        (key.as_ptr(), 33),
+        (std::ptr::null(), 32),
+    ] {
+        request.account_public_key = pointer;
+        request.account_public_key_length = length;
+        assert_eq!(
+            unsafe {
+                connect_norito_kagemusha_wallet_open_begin_with_account_key_v1(
+                    u64::MAX,
+                    &request,
+                    &mut result,
+                )
+            },
+            INVALID
+        );
+        assert_eq!(
+            unsafe {
+                connect_norito_kagemusha_wallet_open_finish_with_account_key_v1(
+                    u64::MAX,
+                    pointer,
+                    length,
+                    std::ptr::null(),
+                    0,
+                    &mut result,
+                )
+            },
+            INVALID
+        );
+    }
+    assert!(result.bytes.is_null());
     assert_eq!(
         unsafe {
-            connect_norito_kagemusha_wallet_open_begin_v1(u64::MAX, std::ptr::null(), &mut result)
+            connect_norito_kagemusha_wallet_open_begin_with_account_key_v1(
+                u64::MAX,
+                std::ptr::null(),
+                &mut result,
+            )
         },
         INVALID
     );
     assert_eq!(
         unsafe {
-            connect_norito_kagemusha_wallet_open_finish_v1(
+            connect_norito_kagemusha_wallet_open_finish_with_account_key_v1(
                 u64::MAX,
+                key.as_ptr(),
+                32,
                 std::ptr::null(),
                 0,
                 &mut result,
@@ -596,18 +649,44 @@ fn foreign_open_requires_native_runtime_and_never_accepts_digest_authority() {
     );
 }
 #[test]
-fn open_request_layout_has_exact_four_original_pointer_length_pairs() {
+fn open_request_layout_has_four_original_pairs_and_the_account_key_after_the_account() {
     use std::mem::{offset_of, size_of};
     let word = size_of::<usize>();
-    assert_eq!(size_of::<WalletOpenRequest>(), 8 * word);
-    assert_eq!(offset_of!(WalletOpenRequest, credential), 0);
-    assert_eq!(offset_of!(WalletOpenRequest, credential_length), word);
-    assert_eq!(offset_of!(WalletOpenRequest, certificates), 2 * word);
-    assert_eq!(offset_of!(WalletOpenRequest, certificates_length), 3 * word);
-    assert_eq!(offset_of!(WalletOpenRequest, account), 4 * word);
-    assert_eq!(offset_of!(WalletOpenRequest, account_length), 5 * word);
-    assert_eq!(offset_of!(WalletOpenRequest, asset), 6 * word);
-    assert_eq!(offset_of!(WalletOpenRequest, asset_length), 7 * word);
+    assert_eq!(size_of::<WalletOpenRequestWithAccountKey>(), 10 * word);
+    assert_eq!(offset_of!(WalletOpenRequestWithAccountKey, credential), 0);
+    assert_eq!(
+        offset_of!(WalletOpenRequestWithAccountKey, credential_length),
+        word
+    );
+    assert_eq!(
+        offset_of!(WalletOpenRequestWithAccountKey, certificates),
+        2 * word
+    );
+    assert_eq!(
+        offset_of!(WalletOpenRequestWithAccountKey, certificates_length),
+        3 * word
+    );
+    assert_eq!(
+        offset_of!(WalletOpenRequestWithAccountKey, account),
+        4 * word
+    );
+    assert_eq!(
+        offset_of!(WalletOpenRequestWithAccountKey, account_length),
+        5 * word
+    );
+    assert_eq!(
+        offset_of!(WalletOpenRequestWithAccountKey, account_public_key),
+        6 * word
+    );
+    assert_eq!(
+        offset_of!(WalletOpenRequestWithAccountKey, account_public_key_length),
+        7 * word
+    );
+    assert_eq!(offset_of!(WalletOpenRequestWithAccountKey, asset), 8 * word);
+    assert_eq!(
+        offset_of!(WalletOpenRequestWithAccountKey, asset_length),
+        9 * word
+    );
 }
 
 #[test]
@@ -1333,13 +1412,13 @@ fn unload_setup_c_refuses_unknown_owner_and_invalid_shape_without_output() {
 fn interrupted_open_response_recovers_same_live_handle_and_closed_is_final() {
     let (id, calls, drops) = installed();
     for _ in 0..2 {
-        let value = open::finish(id, &[]).unwrap();
+        let value = open::finish(id, &[7; 32], &[]).unwrap();
         assert_eq!((value.kind, value.sequence), (16, u128::from(id)));
         assert!(value.bytes.is_empty());
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     close(id).unwrap();
-    assert_eq!(open::finish(id, &[]).unwrap_err().status, CLOSED);
+    assert_eq!(open::finish(id, &[7; 32], &[]).unwrap_err().status, CLOSED);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 

@@ -83,14 +83,8 @@ def owner (c : Codec) (s : State) (scope : String) (a : AccountId) : Check (Opti
     check (v == (a,a))
   return some r
 
-def bounded (s : State) (a : AccountId) : Check Unit := do
-  let n ← need (s.fee.codec.identityLength a) .malformed
-  check (n ≤ 256)
-
 def ensure (c : Codec) (s : State) (scope : String) (a : AccountId) : Check (AccountId × State) := do
-  bounded s a
   let original ← root c s scope a
-  bounded s original
   if (← owner c s scope original).isSome then return (original,s)
   check (original == a)
   let t ← immutable s (← aliasKey c scope a) (c.aliasBytes (a,original))
@@ -106,7 +100,6 @@ def journal (c : Codec) (s : State) (scope oldKey : String) (oldValue : Bytes) :
   return store s k bytes
 
 def revise (c : Codec) (s : State) (scope : String) (old new : AccountId) : Check State := do
-  bounded s new
   check (← readVal s (← aliasKey c scope new) c.decodeAlias).isNone .alreadyExists
   let (original,t) ← ensure c s scope old
   let prev ← need (← owner c t scope original)

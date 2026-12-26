@@ -1,5 +1,6 @@
 //! Transaction regressions use real files and interrupted native publication boundaries.
 use super::*;
+use crate::taira::RELEASE_BINARIES;
 use std::cell::Cell;
 
 #[path = "taira_public_reset_dispatcher_transition_copy_tests.rs"]
@@ -248,7 +249,7 @@ fn dispatcher_transition_completed_replays_do_not_republish() {
 #[test]
 fn dispatcher_transition_interrupted_publication_resumes_every_checked_boundary() {
     // Census the complete native transition, then inject every observed boundary;
-    // the independently captured Mac guard is not a fifth guest publication.
+    // the independently captured edge guard is not a fifth guest publication.
     for cut in 1..=checked_transition_boundaries(Action::Apply) {
         let f = fixture();
         let calls = Cell::new(0);
@@ -601,6 +602,17 @@ fn dispatcher_transition_accepts_only_complete_occupied_rollback() {
         Value::String("apply failed".into()),
     );
     admission::validate_rolled_back_records(&f.plan, &lease, &progress, &terminal).unwrap();
+    // A rollback that needed a second attempt keeps the first one as history.
+    let mut resumed = terminal.clone();
+    resumed.as_object_mut().unwrap().insert(
+        "rollback_failures".into(),
+        json::to_value(&vec![format!(
+            "phase=rollback;target=taira-validator-2;class=operation_failed;sha256={}",
+            "a".repeat(64)
+        )])
+        .unwrap(),
+    );
+    admission::validate_rolled_back_records(&f.plan, &lease, &progress, &resumed).unwrap();
 
     for case in 0..10 {
         let (mut lease, mut progress, mut terminal) =
@@ -645,6 +657,48 @@ fn dispatcher_transition_accepts_only_complete_occupied_rollback() {
         assert!(
             admission::validate_rolled_back_records(&f.plan, &lease, &progress, &terminal).is_err(),
             "case {case}"
+        );
+    }
+}
+/// The replacement signs a running predecessor, the capture for the transition a stopped one.
+#[test]
+fn dispatcher_transition_accepts_the_restored_release_of_a_running_predecessor() {
+    use super::super::super::{
+        OccupiedArtifactV1, PriorValidatorServiceStateV1, ValidatorAdmittedReleaseV1,
+        ValidatorStateIdentityV1,
+    };
+    let state = |inode| ValidatorStateIdentityV1 { device: 7, inode };
+    let signed = ValidatorAdmittedReleaseV1 {
+        commit: "4".repeat(40),
+        release_root: "/srv/taira/taira-validator-1/releases/4".into(),
+        argv: vec!["--sora".into()],
+        artifacts: vec![OccupiedArtifactV1 {
+            role: "iroha3d".into(),
+            path: "/srv/taira/taira-validator-1/releases/4/bin/iroha3d_taira".into(),
+            sha256: "a".repeat(64),
+            size: 9,
+            mode: 0o555,
+            source_commit: "4".repeat(40),
+        }],
+        service_state: PriorValidatorServiceStateV1::Running(state(11)),
+    };
+    let mut captured = signed.clone();
+    assert!(!prepare::is_restored_release(&signed, &captured).unwrap());
+    captured.service_state = PriorValidatorServiceStateV1::Stopped(state(11));
+    assert!(prepare::is_restored_release(&signed, &captured).unwrap());
+    assert!(prepare::is_restored_release(&captured, &captured).unwrap());
+    for change in 0..5 {
+        let mut other = captured.clone();
+        match change {
+            0 => other.service_state = PriorValidatorServiceStateV1::Stopped(state(12)),
+            1 => other.commit = "5".repeat(40),
+            2 => other.release_root.push('5'),
+            3 => other.argv.push("--other".into()),
+            _ => other.artifacts[0].sha256 = "b".repeat(64),
+        }
+        assert!(
+            !prepare::is_restored_release(&signed, &other).unwrap(),
+            "change {change}"
         );
     }
 }
@@ -815,7 +869,7 @@ fn qualification_records() -> (PreparedCandidate, Vec<Value>) {
         "native_linker": "default",
         "environment_sha256": ("0".repeat(64)),
         "native_environment_sha256": ("1".repeat(64)),
-        "target": "aarch64-unknown-linux-gnu",
+        "target": "x86_64-unknown-linux-gnu",
         "profile": "release",
         "jobs": 6,
         "source_unchanged": true,
@@ -840,12 +894,7 @@ fn qualification_records() -> (PreparedCandidate, Vec<Value>) {
     }
     let mut produced = Vec::new();
     let mut copied = Vec::new();
-    for (name, package) in [
-        ("iroha3d_taira", "irohad"),
-        ("iroha", "iroha_cli"),
-        ("sorafs-node", "sorafs_node"),
-        ("kagami", "iroha_kagami"),
-    ] {
+    for &(_, name, package) in RELEASE_BINARIES {
         produced.push(norito::json!({
             "name": name,
             "package": package,
@@ -919,6 +968,11 @@ fn qualification_records() -> (PreparedCandidate, Vec<Value>) {
             "size": (pin.size),
         }));
     }
+    let bytes: u64 = copied
+        .iter()
+        .map(|row| row.get("size").unwrap().as_u64().unwrap())
+        .sum();
+    let files = copied.len() as u64;
     let transfer = norito::json!({
         "schema": "taira.release-transfer.v1",
         "commit": (c.commit),
@@ -928,8 +982,8 @@ fn qualification_records() -> (PreparedCandidate, Vec<Value>) {
         "runtime_root": RUNTIME,
         "rows": copied,
         "allocation": {
-            "bytes": 140,
-            "files": 10,
+            "bytes": bytes,
+            "files": files,
             "directories": 6,
         },
     });
@@ -996,7 +1050,7 @@ fn dispatcher_transition_requires_complete_qualified_transfer_producer_join() {
                     .get_mut("rows")
                     .unwrap()
                     .as_array_mut()
-                    .unwrap()[5],
+                    .unwrap()[RELEASE_BINARIES.len() + 1],
                 "size",
                 norito::json!((64 * 1024 * 1024 + 1)),
             ),
@@ -1017,16 +1071,17 @@ fn dispatcher_transition_requires_complete_qualified_transfer_producer_join() {
                     .unwrap()
                     .as_array_mut()
                     .unwrap()
-                    .truncate(6);
+                    .truncate(RELEASE_BINARIES.len() + 2);
             }
             _ => set(
-                &mut r[5]
-                    .as_object_mut()
+                r[5].as_object_mut()
                     .unwrap()
                     .get_mut("rows")
                     .unwrap()
                     .as_array_mut()
-                    .unwrap()[9],
+                    .unwrap()
+                    .last_mut()
+                    .unwrap(),
                 "sha256",
                 Value::String("0".repeat(64)),
             ),
@@ -1041,9 +1096,61 @@ fn dispatcher_transition_requires_complete_qualified_transfer_producer_join() {
     assert!(admission::qualification::validate_records(&wrong, &records).is_err());
 }
 #[test]
+fn dispatcher_transition_requires_every_release_binary_in_order_from_its_package() {
+    let (candidate, records) = qualification_records();
+    for (index, &(_, name, _)) in RELEASE_BINARIES.iter().enumerate() {
+        for (record, key) in [(0, "artifacts"), (3, "artifacts"), (5, "rows")] {
+            let mut changed = records.clone();
+            let rows = changed[record]
+                .as_object_mut()
+                .unwrap()
+                .get_mut(key)
+                .unwrap()
+                .as_array_mut()
+                .unwrap();
+            rows.remove(index);
+            assert!(
+                admission::qualification::validate_records(&candidate, &changed).is_err(),
+                "missing {name} in {record}"
+            );
+        }
+        let mut changed = records.clone();
+        let produced = changed[0]
+            .as_object_mut()
+            .unwrap()
+            .get_mut("artifacts")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        set(
+            &mut produced[index],
+            "package",
+            Value::String("wrong".into()),
+        );
+        assert!(
+            admission::qualification::validate_records(&candidate, &changed).is_err(),
+            "wrong package for {name}"
+        );
+    }
+    // Reordering even all three records together must not change the transfer contract.
+    let mut reordered = records;
+    for (record, key) in [(0, "artifacts"), (3, "artifacts"), (5, "rows")] {
+        reordered[record]
+            .as_object_mut()
+            .unwrap()
+            .get_mut(key)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .swap(0, RELEASE_BINARIES.len() - 1);
+    }
+    assert!(admission::qualification::validate_records(&candidate, &reordered).is_err());
+}
+
+#[test]
 fn dispatcher_transition_artifact_target_matches_each_preparation_record() {
     let (mut c, records) = qualification_records();
-    let target = "x86_64-unknown-linux-gnu";
+    let target = "aarch64-unknown-linux-gnu";
     c.revision.target = target.into();
     assert!(admission::qualification::validate_records(&c, &records).is_err());
     let mut r = records.clone();
@@ -1055,7 +1162,7 @@ fn dispatcher_transition_artifact_target_matches_each_preparation_record() {
     set(&mut r[2], "request", request);
     admission::qualification::validate_records(&c, &r).unwrap();
     // Artifact target agreement does not authorize this revision for the
-    // separately signed AArch64 host-pair corridor.
+    // signed OVH x86_64 deployment.
     assert!(crate::taira_public_reset::validate_revision_build_fields(&c.revision).is_err());
     for unsupported in ["", "x86_64-unknown-linux-musl", "aarch64-apple-darwin"] {
         c.revision.target = unsupported.into();

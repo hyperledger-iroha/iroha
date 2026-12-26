@@ -123,7 +123,7 @@ fn parameter_control_cannot_hide_in_deferred_multisig_or_an_unknown_local_target
         transaction_ttl_ms: None,
     };
     let instruction = InstructionBox::from(MultisigInstructionBox::Propose(propose));
-    assert!(ensure_instruction_scope(&instruction, &mut tx).is_err());
+    assert!(ensure_instruction_scope(&instruction, &ALICE_ID, &mut tx).is_err());
     let no_scope: InstructionBox =
         CustomInstruction::new("unreviewed private-root operation").into();
     let peer_key =
@@ -137,7 +137,7 @@ fn parameter_control_cannot_hide_in_deferred_multisig_or_an_unknown_local_target
         iroha_data_model::isi::Register::account(Account::new(ALICE_ID.clone())).into();
     for unreviewed in [no_scope, register_peer, register_account] {
         assert!(
-            matches!(ensure_instruction_scope(&unreviewed, &mut tx), Err(ValidationFail::NotPermitted(reason)) if reason.contains("reviewed private-root scope owner"))
+            matches!(ensure_instruction_scope(&unreviewed, &ALICE_ID, &mut tx), Err(ValidationFail::NotPermitted(reason)) if reason.contains("reviewed private-root scope owner"))
         );
     }
 }
@@ -472,11 +472,16 @@ fn original_private_instruction_routing_refusal_latches_before_scope_verdict() {
     {
         let mut tx = block.transaction();
         bind_scope(&mut tx, ds);
-        assert!(ensure_private_instruction(&instruction, &mut tx, scope, ds, 0).is_ok());
+        assert!(ensure_private_instruction(&instruction, &ALICE_ID, &mut tx, scope, ds, 0).is_ok());
         assert!(!tx.is_execution_deferred());
         norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
-            || assert!(ensure_private_instruction(&instruction, &mut tx, scope, ds, 0).is_err()),
+            || {
+                assert!(
+                    ensure_private_instruction(&instruction, &ALICE_ID, &mut tx, scope, ds, 0)
+                        .is_err()
+                )
+            },
         );
         assert_eq!(
             tx.borrow_execution_deferral().unwrap().reason(),
@@ -486,6 +491,6 @@ fn original_private_instruction_routing_refusal_latches_before_scope_verdict() {
     }
     let mut retry = block.transaction();
     bind_scope(&mut retry, ds);
-    assert!(ensure_private_instruction(&instruction, &mut retry, scope, ds, 0).is_ok());
+    assert!(ensure_private_instruction(&instruction, &ALICE_ID, &mut retry, scope, ds, 0).is_ok());
     assert!(!retry.is_execution_deferred());
 }

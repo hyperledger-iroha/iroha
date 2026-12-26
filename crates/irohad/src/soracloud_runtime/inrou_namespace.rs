@@ -510,7 +510,8 @@ impl InrouNamespacePlan {
             .copied()
             .filter(|pid| *pid != launcher_pid)
             .filter(|pid| {
-                proc_executable_identity(*pid).is_ok_and(|actual| actual == self.qemu_identity)
+                proc_executable_identity(*pid)
+                    .is_ok_and(|actual| is_running_executable(actual, self.qemu_identity))
             })
             .collect::<Vec<_>>();
         let [qemu_pid] = qemu_candidates.as_slice() else {
@@ -1668,13 +1669,24 @@ fn proc_executable_identity(pid: u32) -> eyre::Result<InrouFileIdentity> {
     Ok(file_identity(&metadata, InrouFileKind::Regular))
 }
 
+/// Whether a process still runs the authenticated file.
+///
+/// An upgrade replaces the name of a running program and leaves its inode without a link. The
+/// process still runs the authenticated bytes, so the link count is not compared here. It is
+/// checked when a file is opened to start a process.
+fn is_running_executable(actual: InrouFileIdentity, expected: InrouFileIdentity) -> bool {
+    InrouFileIdentity {
+        links: expected.links,
+        ..actual
+    } == expected
+}
+
 fn validate_proc_executable(
     pid: u32,
     expected: InrouFileIdentity,
     label: &str,
 ) -> eyre::Result<()> {
-    let actual = proc_executable_identity(pid)?;
-    if actual != expected {
+    if !is_running_executable(proc_executable_identity(pid)?, expected) {
         eyre::bail!("{label} pid {pid} changed executable identity");
     }
     Ok(())
@@ -2140,6 +2152,34 @@ mod tests {
         }
         let expected = expected_minimal_root_entries(&runtime_entries, &bindings)?;
         Ok(MinimalRootFixture { root, expected })
+    }
+
+    #[test]
+    fn a_replaced_program_name_does_not_change_what_a_process_runs() -> eyre::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("iroha3d");
+        let successor = directory.path().join("successor");
+        fs::write(&path, b"program")?;
+        fs::write(&successor, b"program")?;
+        let identity = |file: &fs::File| -> eyre::Result<InrouFileIdentity> {
+            Ok(file_identity(&file.metadata()?, InrouFileKind::Regular))
+        };
+        let running = fs::File::open(&path)?;
+        let expected = identity(&running)?;
+        assert!(is_running_executable(identity(&running)?, expected));
+
+        fs::rename(&successor, &path)?;
+        assert_eq!(identity(&running)?.links, 0);
+        assert!(is_running_executable(identity(&running)?, expected));
+        // The same bytes under the same name are still another program file.
+        let replacement = identity(&fs::File::open(&path)?)?;
+        assert!(!is_running_executable(replacement, expected));
+        let made_writable = InrouFileIdentity {
+            mode: expected.mode | 0o022,
+            ..expected
+        };
+        assert!(!is_running_executable(made_writable, expected));
+        Ok(())
     }
 
     #[test]

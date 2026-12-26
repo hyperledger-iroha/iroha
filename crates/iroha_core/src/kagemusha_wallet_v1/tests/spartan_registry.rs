@@ -87,7 +87,7 @@ fn governed_spartan_binds_the_taira_time_ironwood_ledger_and_rejects_mixed_inter
     assert!(spartan::validate_cutover(&before, &mixed, 25).is_err());
 }
 
-fn select_published(tx: &mut StateTransaction<'_, '_>, selection: RootSelectionV1) {
+pub(super) fn select_published(tx: &mut StateTransaction<'_, '_>, selection: RootSelectionV1) {
     let catalog = crate::runtime::catalog::release_catalog().unwrap();
     for id in selection.active.iter().chain(&selection.installed_storage) {
         let descriptor = catalog
@@ -112,6 +112,80 @@ fn specimen(memory: &Memory) -> Install {
         signature: [7; 64],
         programs: vec![1, 2, 3],
     }
+}
+
+#[test]
+fn stock_replay_moves_only_the_exact_empty_spartan_registry() {
+    use crate::runtime::{
+        catalog::{MigrationStep, additions::RUNTIME_LIFECYCLE},
+        stock_replay::MIGRATION,
+    };
+
+    let memory = Memory::new();
+    let mut state = world_state(&memory, true);
+    let network = state.network_id;
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let active = selected(&state);
+    let lifecycle = catalog
+        .activation(
+            RUNTIME_LIFECYCLE.module,
+            &active,
+            &catalog.definitions,
+            network,
+            26,
+            [9; 32],
+        )
+        .unwrap()
+        .apply(&active, &catalog.definitions)
+        .unwrap()
+        .selection;
+    let step = |before: &RootSelectionV1, step, height| {
+        catalog
+            .migration_step(
+                MIGRATION,
+                step,
+                before,
+                &catalog.definitions,
+                network,
+                height,
+                [9; 32],
+            )
+            .unwrap()
+            .apply(before, &catalog.definitions)
+            .unwrap()
+            .selection
+    };
+    let staging = step(&lifecycle, MigrationStep::Start, 27);
+    let cut = step(&staging, MigrationStep::CutOver, 28);
+    spartan::validate_cutover(&staging, &cut, 28).unwrap();
+    assert!(spartan::validate_cutover(&lifecycle, &cut, 28).is_err());
+    let mut crossed = cut.clone();
+    let old = staging
+        .bindings
+        .iter()
+        .find(|b| b.wire_id == Unload::WIRE_ID)
+        .unwrap();
+    *crossed
+        .bindings
+        .iter_mut()
+        .find(|b| b.wire_id == Unload::WIRE_ID)
+        .unwrap() = old.clone();
+    assert!(spartan::validate_cutover(&staging, &crossed, 28).is_err());
+
+    let install = specimen(&memory);
+    transact(&mut state, 28, |tx| {
+        select_published(tx, staging);
+        spartan::check_transition(&*tx.world, &cut)?;
+        tx.world
+            .kagemusha_spartan_programs
+            .insert(install.scheme, install);
+        assert!(matches!(
+            spartan::check_transition(&*tx.world, &cut),
+            Err(Error::Conflict)
+        ));
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]

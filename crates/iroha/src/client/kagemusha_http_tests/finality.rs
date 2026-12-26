@@ -414,6 +414,19 @@ async fn wallet_finality_reads_refuse_witness_authority_before_dispatch() {
     // Boundary 10 precedes this receipt, so `load_epoch` reaches the signer check.
     let mut receipt = original(&client.account);
     receipt.block_height = 20;
+    // A multisig member key is not the account's own single key.
+    assert!(matches!(
+        multisig_member_context(&client)
+            .account_client()
+            .unwrap()
+            .kagemusha()
+            .ledger_finality(&[0x11; 32], &[0x22; 32], &entrypoint(0x5b))
+            .await,
+        Err(Error::InvalidRequest {
+            operation: "kagemusha.wallet.ledger_finality.read",
+            ..
+        })
+    ));
     let mut builder = client.to_builder();
     builder
         .headers

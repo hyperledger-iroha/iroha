@@ -129,23 +129,34 @@ pass startup. Fresh-network bootstrap can start before installation; height-boun
 production readiness remains unavailable until the committed key and exact
 runtime custody are present.
 
+#### Pending beacon custody
+
 `iroha3d beacon-prepare-custody` (also available in `iroha3d_taira`) consumes
-canonical `staking committee export-custody-evidence` output plus independent
-`--network-id`, `--trusted-context-id`, `--anchor-height`, `--target-epoch` and
+canonical [`iroha app staking committee export-custody-evidence` output](BEACON_BOOTSTRAP.md#export-rotation-evidence)
+plus independent `--network-id`, `--chain-id`, `--target-epoch` and
 `--transition-id` pins. It requires the incumbent quorum's exact
 `FinalizeGlobalBeaconKey` certificate and the selecting/current finality chain.
-Its output proves pending custody preparation only; it does not prove certificate
-inclusion, refresh the supplied chain tip, submit an instruction or activate a session.
+It prepares a restart credential and a public proof of possession for one
+target seat. It cannot refresh the supplied chain tip, submit a transaction
+or activate a session.
 
 The pending share arrives as three canonical 32-byte scalar components on
 owner-only disposable inherited FD 198, which is consumed and scrubbed. Existing
 members also supply `--current-catalog` and the complete retained credential on
 FD 200, which is read without modifying its file. The import verifies the exact
-current session and local seat, preserves all retained sessions and appends the
-exact frozen target session. `--handle`, `--revision`, `--chain-id` and `--output`
-produce a strictly advanced catalog, private credential and public receipt in a
-new fsynced generation directory through a no-replace atomic rename. The output's
-parent must already exist under non-writable, non-symlink ancestors. The command
+current session, authority generation and local seat. It carries the current
+share into the new credential alongside the exact frozen target. A previous
+attempt can be left in the old generation only after the certified selecting
+boundary resolves it. The command rejects foreign seats, inconsistent current
+bindings and any other session finalized after that boundary. `--handle`, `--revision`, `--chain-id` and `--output`
+produce a strictly advanced catalog, private credential, public receipt and
+`admit-seat.json` in a new fsynced generation directory through a no-replace
+atomic rename. The exact pending share used in the credential proves custody
+against the authenticated target generation and transcript. The receipt
+includes the hash of this public operation. The
+[seat owner submits it separately](BEACON_BOOTSTRAP.md#prove-each-target-seat).
+The output parent must already exist under non-writable, non-symlink
+ancestors. The command
 never replaces an existing generation or changes a running provider. Deployment
 must retain the other configured roles' credentials when assembling a complete
 broker generation; the output catalog preserves their public qualifications.
@@ -153,9 +164,10 @@ broker generation; the output catalog preserves their public qualifications.
 Restart imports both sessions under the matched catalog revision and inventory
 digest. The authenticated consensus boundary controls session selection and
 retirement. Retention across scheduling epochs keeps the current authority's
-credential. Append-only preparation does not implement secret pruning; the
-existing 64-session bound fails closed rather than removing credentials without
-retirement evidence. Secret owners and final frame buffers are zeroized on drop;
+credential. Each new generation contains at most the current and target
+sessions. The public receipt records the preceding credential hash and the
+retained incumbent session when present. Earlier immutable directories stay
+intact. Keep them under the same custody controls as the running credential. Secret owners and final frame buffers are zeroized on drop;
 this software custody does not establish allocator-wide erasure of temporary
 codec allocations, process-memory compromise resistance or physical disk erasure.
 
@@ -173,10 +185,15 @@ The stock broker does not implement these roles.
 
 `ExternalSoftwareSignerMusubiProviderAttestationAdapterV1` supplies the concrete
 approval-only software custody leaf for the existing injected signer role. Each
-isolated service pins the network, provider, complete canonical owner account,
-and governed policy ID/revision/predecessor/digest. Provisioning imports a
-runtime-only key through the existing encrypted-envelope owner after checking
-controller membership. The adapter commits its fixed ordered endpoint/controller
+isolated service pins the network, provider, the canonical provider-owner and
+completion-signer accounts each followed by its canonical controller, and the
+governed policy ID/revision/predecessor/digest. Before any key operation, the
+service decodes each controller within the Musubi account bound and requires it
+to control the account beside it; member keys, weights and the threshold come
+only from the bound completion-signer controller, and a mismatch is the
+existing invalid-binding refusal. Provisioning imports a runtime-only key
+through the existing encrypted-envelope owner after checking controller
+membership. The adapter commits its fixed ordered endpoint/controller
 set in the configured policy digest and requires every configured member on each
 replay-stable operation. The service validates the complete typed payload and
 persists its approval before returning; revocation and an exact retry survive
@@ -538,10 +555,11 @@ expected_hash_file = "genesis.expected_hash"
 exit_teu = 50000000
 ```
 
-Consensus-bound settings in `nexus`, `gov`, `oracle`, `content` and `settlement`
-feed policy digests committed by the signed genesis, so a
-node keeps them exactly as `network.toml` sets them; otherwise startup fails with a
-signed genesis policy mismatch. To join a network created some other way, put its chain,
+The signed genesis binds `chain` and the consensus settings in `nexus`, `gov` and
+`oracle`, including Parliament TLE limits. The three slots of the removed Parliament
+signer-provider binding are always absent, and no setting can fill them.
+Changing a bound setting locally causes a signed genesis policy mismatch at startup.
+To join a network created some other way, put its chain,
 roster, `[genesis]` and the consensus-bound sections its reference node configuration
 sets into `network.toml` (Kagami localnets set `[nexus.fusion] exit_teu`).
 Pipeline, ZK and fraud validity policies come from committed parameters or protocol
@@ -594,6 +612,14 @@ Both forms are read through
 `iroha_config::node_config`; a profile node file is layered over its compiled
 profile, may set only the per-node keys, and must not be combined with `--sora`.
 `--config-blake3` binds the exact bytes of either kind of file.
+
+An observer authenticates with its own peer key and synchronizes certified
+blocks. It supplies no voting key to the global or lane drivers, even if the
+network later elects that identity. Start it without a beacon credential or
+`--sumeragi-assert-fresh-key`. Before assuming an elected seat, stop the
+observer and start the validator with the same identity and data directory.
+Keep all safety records. A validator joining a running chain anchors through
+peer probes and can sign only for a committee that includes its key.
 
 ### Node secrets
 
@@ -648,6 +674,10 @@ Run these with a new binary before it replaces an old one:
   `nexus_policy_digest`, `host_profiles`, `execution_policy_hash`,
   `nexus_amx_context_hash`, plus `status`). Genesis-bound values are `null`
   while the signed genesis is not available locally.
+  A ready report and the live P2P hello use the same signed genesis
+  `execution_policy_hash`. The Makoto observer derives it from that same block.
+  Regenerate observer profiles that contain a zero placeholder. Peers refuse
+  a zero or differing digest before exchanging consensus messages.
 - When this configuration derives other policy commitments than the signed
   genesis, `--check-config` fails with a signed genesis policy mismatch. With the
   network's `nexus-amx-context.v1.bin` (Kagami writes it beside
@@ -655,9 +685,21 @@ Run these with a new binary before it replaces an old one:
   each differing Nexus field with both values, such as
   `nexus.fusion.exit_teu: signed genesis 50000000, this node 6000`. The file is
   used only when its hash equals the signed commitment. A mismatch outside the
-  Nexus/AMX context comes from `gov`, `oracle`, `content`, `settlement` or the
+  Nexus/AMX context comes from `chain`, `gov`, `oracle` or the
   other `nexus` service sections.
-- `iroha3d --config <file> --check-storage` inspects a stopped node's store:
+- **Commissioned Taira** uses the original predecessor archive and foundation
+  checkpoint. The storage probe authenticates that history on a temporary copy
+  and compares the durable tips. Replay requires Strict snapshot restore,
+  no replacement `genesis.file` and a current-format snapshot above the last
+  archived block and below the durable tip. Its certified successor must be
+  available. There is no replay from genesis on that network. A successful
+  probe alone cannot authorize a [governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
+- For the one-time [Taira handoff](../../docs/source/sumeragi_pq_archive.md#check-the-handoff-and-the-four-restored-stores),
+  add `--export-taira-history <new-directory>` to the offline replay on each
+  restored validator. This requires the first snapshot after the archive
+  boundary and a matched certified successor. It exports original Kura frames
+  and the restored replay index for comparison in the offline importer.
+- For other networks, `iroha3d --config <file> --check-storage` inspects a stopped node's store:
   it opens Kura in emergency-Fast mode (taking the store-root lock, so a store
   owned by a running node is refused), decodes every retained block body with
   this build, checks each against the hash journal and its parent, and prints
@@ -665,7 +707,7 @@ Run these with a new binary before it replaces an old one:
   never writes to the store. Snapshot restore needs a snapshot's certified
   successor and the certified chain below it, so `--check-replay` checks it on a
   copy of the store.
-- `iroha3d --config <file> --check-replay` replays a stopped node's store (or an
+- For other networks, `iroha3d --config <file> --check-replay` replays a stopped node's store (or an
   immutable copy of it) with this build. It opens the store as `--check-storage`
   does, authenticates signed genesis against the configured trust anchor, copies
   the whole store (every file but its lock) into the system temporary directory
@@ -805,53 +847,48 @@ You may deploy Iroha as a [native binary](#native-binary) or by using [Docker](#
 
 ### Docker
 
-We provide an explicitly seeded development-only sample configuration in
-[`docker-compose.yml`](../../defaults/docker-compose.yml). It contains no
-genesis signing key or runtime signer. Provision the signed body, verifier key,
-and independently approved exact hash for that exact sample roster before
-evaluating the manifest:
+Run the disposable four-validator Compose check from a clean checkout on
+Linux with Bash, Python 3.11+, Docker Buildx and Compose v2. Set
+`IROHA_RUST_BUILDER_IMAGE` and `IROHA_RUNTIME_IMAGE` to the approved
+Debian-based builder and runtime references, each pinned by `@sha256` digest.
+The Docker daemon must be able to bind-mount your temporary directory.
+From the repository root, build the committed source and check the local image
+revision before starting the validators.
 
 ```bash
-cargo run --bin kagami -- sora-network generate \
-  --seed Iroha --peers 4 --profile nexus \
-  --out-dir target/compose-genesis
-export IROHA_GENESIS_SIGNED_FILE="$PWD/target/compose-genesis/genesis.signed.nrt"
-export IROHA_GENESIS_PUBLIC_KEY_FILE="$PWD/target/compose-genesis/genesis.public_key"
-export IROHA_GENESIS_EXPECTED_HASH_FILE="$PWD/target/compose-genesis/genesis.expected_hash"
-docker compose -f defaults/docker-compose.yml up --build
+(
+  set -euo pipefail
+  python3 scripts/validate_release_image_bases.py \
+    --builder "${IROHA_RUST_BUILDER_IMAGE:?set the pinned builder image}" \
+    --runtime "${IROHA_RUNTIME_IMAGE:?set the pinned runtime image}"
+  revision=$(git rev-parse --verify 'HEAD^{commit}')
+  image="iroha-compose-candidate:$revision"
+  git archive --format=tar "$revision" | docker buildx build --load --tag "$image" \
+    --build-arg "IROHA_RUST_BUILDER_IMAGE=$IROHA_RUST_BUILDER_IMAGE" \
+    --build-arg "IROHA_RUNTIME_IMAGE=$IROHA_RUNTIME_IMAGE" \
+    --build-arg "IROHA_GIT_COMMIT_HASH=$revision" \
+    --build-arg "VERGEN_GIT_SHA=$revision" -
+  actual=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")
+  [[ "$actual" == "$revision" ]] || { echo "Image revision mismatch" >&2; exit 1; }
+  bash scripts/check_docker_compose.sh "$image"
+)
 ```
 
-The checked seeded Compose mounts all three runtime inputs read-only into every
-validator. Prepared seedless Compose validates each exact `peerN.toml`, derives
-a content-addressed container-safe projection, proves that its consensus and
-deterministic execution fingerprints are unchanged, and mounts that projection
-as `/config/peer.toml` through a file-backed Compose secret. Validator keys do
-not appear in Compose YAML or environment variables. Neither mode mounts the
-genesis signing key, client credentials, source manifest, or source peer config.
-Host-only account-onboarding and faucet services are omitted from the
-validator-only projection. Missing files and trust-root mismatches fail closed.
-For a deployed network, generate one authoritative `kagami sora-network` bundle and
-run `kagami docker` without `--seed`; Kagami validates and reuses its identities,
-PoPs, signed body, verifier key, hash, and policy-equivalent configs rather than
-inheriting the sample validator credentials.
-To keep containers running after closing the terminal,
-use the `-d` (*detached*) flag:
+By default, the [check](../../scripts/check_docker_compose.sh) regenerates all three
+`defaults/docker-compose*.yml` samples with the image's Kagami, compares their
+bytes and runs `docker compose config`. It supplies paths for the signed
+genesis, public key, expected hash and `IROHA_PEER0_CONFIG_FILE` through
+`IROHA_PEER3_CONFIG_FILE`. The seeded samples use public demo identities.
+Their `build` paths alone cannot supply the four required build arguments.
 
-```bash
-docker compose -f defaults/docker-compose.yml up --build -d
-```
-
-- Stop containers:
-
-    ```bash
-    docker compose -f defaults/docker-compose.yml stop
-    ```
-
-- Remove containers:
-
-    ```bash
-    docker compose -f defaults/docker-compose.yml down
-    ```
+For startup the check uses a separate fresh `kagami localnet generate` bundle.
+`kagami docker` verifies the signed genesis and validator roster, projects
+the peer configs and mounts the owner-only node directories. Compose uses
+the same local image without pulling or rebuilding it. The check waits for
+health and removes the temporary project and bundle on exit. To keep a
+private project without starting it, pass `--prepare NEW_DIRECTORY` before
+the image name. See [Prepare a localnet](../iroha_kagami/docs/swarm.md#prepare-a-localnet)
+for the persistent project and the inputs for seeded development samples.
 
 ### Native publication pin custody
 
@@ -867,3 +904,13 @@ Queue allocation qualification remain required before activating this path.
 The supervised native AMX relay uses explicitly funded account routes and the
 existing durable workflow journal. Its configuration, trust pins and current
 Prepared delivery boundary are specified in [native AMX relay](../../specs/native_amx_relay.md).
+
+For disposable network tests, `iroha_test_amx_crash` shares the
+`test-network-disposable-broker` build feature. Only this launcher reads
+`IROHA_TEST_AMX_CRASH_JOURNAL` (the absolute journal directory),
+`IROHA_TEST_AMX_CRASH_NETWORK` (the destination network ID) and
+`IROHA_TEST_AMX_CRASH_CUT` (index 0–9 in [the publication table](src/amx_relay/crash.rs)).
+At the selected publication the child atomically records the workflow ID in an
+owner-only sibling file named `<journal>.crash-<index>` and exits with code 71.
+Recovery uses the ordinary daemon and the original journal. The receipt identifies
+the interrupted workflow and carries no evidence of ledger execution.

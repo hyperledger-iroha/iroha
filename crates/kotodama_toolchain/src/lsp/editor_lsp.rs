@@ -1439,6 +1439,34 @@ exports = ["v\u0061lue"]
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_file_uris_keep_saved_and_unsaved_source_identity() {
+        let directory = SourceDirectory::new();
+        let path = directory.0.join("new folder").join("α#%.ko");
+        let uri = lsp_path_file_uri(&path).expect("local drive URI");
+        assert!(uri.starts_with("file:///"));
+        assert!(uri.ends_with("/new%20folder/%CE%B1%23%25.ko"), "{uri}");
+        assert!(!uri.contains("%5C"), "{uri}");
+        assert_eq!(lsp_file_uri_path(&uri).as_ref(), Some(&path));
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "module Local {}").unwrap();
+        assert_eq!(lsp_file_uri_path(&uri).as_ref(), Some(&path));
+        let escaped_drive = format!(
+            "file://{}",
+            uri.strip_prefix("file://").unwrap().replace(':', "%3A")
+        );
+        assert_eq!(lsp_file_uri_path(&escaped_drive).as_ref(), Some(&path));
+        for remote in [
+            "file://host/project/a.ko",
+            "file:////host/project/a.ko",
+            "file:///%5C%5Chost%5Cproject%5Ca.ko",
+            "file:///C:relative.ko",
+        ] {
+            assert!(lsp_file_uri_path(remote).is_none(), "{remote}");
+        }
+        assert!(lsp_path_file_uri(Path::new(r"\\host\project\a.ko")).is_none());
+    }
     #[test]
     fn multifile_unsaved_overlays_drive_navigation_rename_and_changed_edges() {
         let directory = SourceDirectory::new();
@@ -1826,8 +1854,10 @@ exports = ["v\u0061lue"]
     }
     #[test]
     fn document_features_cover_outline_folding_tokens_highlights_and_lenses() {
-        let uri = "file:///features.ko";
+        let directory = SourceDirectory::new();
+        let uri = &directory.uri("features.ko");
         let text = "// Features.\n// Second line.\nseiyaku Features { permission CanSet; \n    state int value;\n    hajimari() {\n        value = 0;\n    }\n    言挙げ fn set(int next) authorize(CanSet) {\n        value = next;\n    }\n    #[test]\n    fn sets_value() {\n        test::assert(condition: true);\n    }\n}\n";
+        std::fs::write(directory.0.join("features.ko"), text).expect("write source for test lens");
         let documents = HashMap::from([(uri.to_owned(), text.to_owned())]);
         let workspace = Workspace::new(&documents, None, uri, false);
         let symbols = workspace

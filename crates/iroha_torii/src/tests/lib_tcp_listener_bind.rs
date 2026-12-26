@@ -1,9 +1,9 @@
 //! HTTP listener custody, admission, and shutdown regressions.
 
 use super::{
-    Error, PipelineStatusCache, ShutdownOnDrop, SocketAdmission, ToriiCriticalWorker,
-    ToriiCriticalWorkerExit, ToriiCriticalWorkerFailure, ValidatedToriiHttpTransport,
-    WriteTimeoutIo, adopt_torii_tcp_listener, bind_torii_tcp_listener,
+    Error, PipelineStatusCache, RefusedSockets, ShutdownOnDrop, SocketAdmission,
+    ToriiCriticalWorker, ToriiCriticalWorkerExit, ToriiCriticalWorkerFailure,
+    ValidatedToriiHttpTransport, WriteTimeoutIo, adopt_torii_tcp_listener, bind_torii_tcp_listener,
     observe_torii_connection_completion, rollback_torii_startup_workers, serve_torii_public,
     start_pipeline_status_projection_worker, supervise_torii_critical_workers,
 };
@@ -15,7 +15,8 @@ use std::{
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, SocketAddr as StdSocketAddr, SocketAddrV4},
     num::NonZeroUsize,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -260,6 +261,13 @@ async fn torii_reusable_tcp_listener_rejects_active_listener() {
     };
     let err = bind_torii_tcp_listener(SocketAddr::Ipv4(addr.into()))
         .expect_err("active listener must not be shadowed by reusable bind");
+    // A listener that holds exclusive address use also yields WSAEACCES
+    // when a second Windows socket attempts a reusable bind.
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(10013) {
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        return;
+    }
     assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
 }
 
@@ -327,6 +335,168 @@ fn socket_admission_enforces_global_and_canonical_source_limits() {
     assert_eq!(state.active, 0);
     assert!(state.active_by_ip.is_empty());
 }
+#[test]
+fn a_trusted_proxy_has_its_own_limit_and_leaves_direct_connections_a_reserve() {
+    let limit = |count| NonZeroUsize::new(count).expect("non-zero limit");
+    let admission = SocketAdmission::with_trusted_proxies(
+        limit(4),
+        limit(1),
+        limit(3),
+        Arc::new(crate::limits::parse_cidrs(&["127.0.0.1/32".to_owned()])),
+    );
+    let proxy = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    let direct = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let mut proxied: Vec<_> = (0..3)
+        .map(|_| admission.try_acquire(proxy).expect("a proxy socket"))
+        .collect();
+    assert!(admission.try_acquire(proxy).is_none(), "the proxy's limit");
+    let held = admission.try_acquire(direct).expect("the direct reserve");
+    drop(proxied.pop());
+    assert!(
+        admission.try_acquire(direct).is_none(),
+        "another address keeps the per-address limit"
+    );
+    drop(held);
+    assert!(admission.try_acquire(proxy).is_some());
+}
+#[test]
+fn refused_sockets_are_reported_at_once_and_then_as_a_count() {
+    let mut refused = RefusedSockets::default();
+    let start = Instant::now();
+    assert_eq!(refused.note(start), Some(1));
+    for second in 1..10 {
+        assert_eq!(refused.note(start + Duration::from_secs(second)), None);
+    }
+    assert_eq!(refused.note(start + Duration::from_secs(10)), Some(10));
+}
+#[cfg(feature = "telemetry")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_socket_refused_at_accept_is_counted() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let one = NonZeroUsize::new(1).unwrap();
+    let config = ToriiHttpTransport {
+        max_connections: one,
+        max_connections_per_ip: one,
+        ..Default::default()
+    };
+    let telemetry = crate::routing::MaybeTelemetry::for_tests();
+    let shutdown = ShutdownSignal::new();
+    let server = tokio::spawn(serve_torii_public(
+        listener,
+        None,
+        Router::new().route("/", get(|| async { "ok" })),
+        ValidatedToriiHttpTransport::new(config).unwrap(),
+        Arc::default(),
+        telemetry.clone(),
+        shutdown.clone(),
+    ));
+    let mut held = TcpStream::connect(address).await.unwrap();
+    held.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut first = [0_u8; 1];
+    held.read_exact(&mut first)
+        .await
+        .expect("the held socket is served");
+    let mut second = TcpStream::connect(address).await.unwrap();
+    let mut received = Vec::new();
+    // The refused socket ends without a byte, as an end of stream or as a reset.
+    let _ = tokio::time::timeout(Duration::from_secs(1), second.read_to_end(&mut received))
+        .await
+        .expect("a refused socket is closed at once");
+    assert!(received.is_empty());
+    assert_eq!(
+        telemetry
+            .metrics()
+            .torii_pre_auth_reject_total
+            .with_label_values(&["socket_cap"])
+            .get(),
+        1
+    );
+    drop(held);
+    shutdown.send();
+    server.await.unwrap().unwrap();
+}
+#[test]
+fn only_interrupted_or_peer_specific_accept_errors_skip_backoff() {
+    use std::io::ErrorKind;
+    for kind in [
+        ErrorKind::Interrupted,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionRefused,
+    ] {
+        assert_eq!(super::accept_error_backoff(kind), None, "{kind:?}");
+    }
+    for kind in [
+        ErrorKind::OutOfMemory,
+        ErrorKind::PermissionDenied,
+        ErrorKind::Other,
+    ] {
+        assert_eq!(
+            super::accept_error_backoff(kind),
+            Some(Duration::from_secs(1)),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn http_read_adapter_limits_scratch_and_copies_only_filled_bytes() {
+    use hyper::rt::{Read as _, ReadBuf};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    struct Probe {
+        chunk: usize,
+        polls: usize,
+    }
+
+    impl tokio::io::AsyncRead for Probe {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            assert!(buf.initialized().is_empty());
+            self.polls += 1;
+            match self.polls {
+                1 => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                2 => {
+                    assert_eq!(buf.remaining(), self.chunk);
+                    buf.put_slice(b"ok");
+                }
+                3 => assert_eq!(buf.remaining(), self.chunk - 1),
+                _ => unreachable!(),
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let chunk =
+        usize::try_from(iroha_config::parameters::defaults::torii::HTTP_READ_CHUNK_BYTES_V1)
+            .unwrap();
+    let mut io = super::HyperTokioIo(Probe { chunk, polls: 0 });
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut output = vec![0xA5; chunk + 1];
+    let mut buf = ReadBuf::new(&mut output);
+    let mut read = |buf: &mut ReadBuf<'_>| Pin::new(&mut io).poll_read(&mut cx, buf.unfilled());
+
+    assert!(read(&mut buf).is_pending());
+    assert!(buf.filled().is_empty());
+    assert!(matches!(read(&mut buf), Poll::Ready(Ok(()))));
+    assert_eq!(buf.filled(), b"ok");
+    assert!(matches!(read(&mut buf), Poll::Ready(Ok(()))));
+    assert_eq!(buf.filled(), b"ok", "EOF must append no bytes");
+    assert!(output[2..].iter().all(|byte| *byte == 0xA5));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn stalled_socket_write_hits_progress_deadline() {
     let (writer, _unread_peer) = tokio::io::duplex(1);
@@ -356,6 +526,8 @@ async fn partial_http_head_is_closed_at_listener_deadline() {
             None,
             Router::new().route("/", get(|| async { "ok" })),
             ValidatedToriiHttpTransport::new(config).expect("valid test HTTP transport"),
+            Arc::default(),
+            crate::routing::MaybeTelemetry::disabled(),
             server_shutdown,
         )
         .await
@@ -427,6 +599,8 @@ async fn shutdown_aborts_a_response_that_never_finishes() {
             None,
             router,
             ValidatedToriiHttpTransport::new(config).expect("valid test HTTP transport"),
+            Arc::default(),
+            crate::routing::MaybeTelemetry::disabled(),
             server_shutdown,
         )
         .await

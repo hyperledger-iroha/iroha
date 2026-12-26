@@ -2,7 +2,7 @@
 
 Daemon and CLI executables capture `CompiledBuildMetadata` and pass it to
 their runtime libraries. The runtime validates its `BuildIdentity` at the existing
-admission boundary. PK2 captures and validates its identity directly. Core, Torii and telemetry libraries do not embed a Git revision. This
+admission boundary. Core, Torii and telemetry libraries do not embed a Git revision. This
 keeps a tooling-only commit from invalidating those expensive shared libraries.
 Actual source changes still rebuild the affected libraries; executable metadata
 and dependent executable linking still change for a new revision.
@@ -12,8 +12,7 @@ commit, or the explicit development label `local-fast-build`. A present
 `IROHA_GIT_COMMIT_HASH` is a sealed artifact marker and must equal the exact
 canonical commit. It is never an alternative source or fallback. Absent, padded,
 malformed or contradictory metadata fails identity construction. The daemon and
-CLI build helper discovers Git HEAD only when no explicit override is supplied;
-PK2 has no package build script and needs explicit compiled metadata.
+CLI build helper discovers Git HEAD only when no explicit override is supplied.
 
 Only the thin `irohad` and `iroha_cli` executable packages run the Git-aware
 build helper. `irohad_lib` and `iroha_cli_lib` contain the daemon and CLI
@@ -25,7 +24,7 @@ installs one immutable process identity before command dispatch. Version output
 and daemon welcome diagnostics use that executable metadata as well.
 
 The authenticated release producer supplies the signed source commit to both
-variables. Native release admission and PK2 release verification reject the
+variables. Native release admission rejects the
 development label. Release admission continues to require the exact signed
 source manifest, signer and immutable artifact closure. Valid syntax alone does
 not establish provenance. Runtime environment variables and node configuration
@@ -58,35 +57,32 @@ local work:
 ```sh
 scripts/cargo_fast.sh --stable-local-metadata --incremental -- check -p iroha_core --lib
 scripts/cargo_fast.sh --stable-local-metadata --incremental -- build --profile local-release -p irohad --bin iroha3d
-scripts/cargo_fast.sh --stable-local-metadata --incremental -- build -p iroha_core --features dev-tools --bin pk2_bridge_finality_verify
 ```
 
 Keep the release-only `IROHA_GIT_COMMIT_HASH` unset in this development
 environment. The wrapper supplies `VERGEN_GIT_SHA=local-fast-build`; it never
 creates sealed artifact metadata. It rejects an inherited sealed marker before
 starting a build, so contradictory metadata cannot waste a build and fail only at
-startup. PK2 test fixtures supply explicit identities.
+startup.
 
-On Unix, this explicit local mode also checks native source inputs before and
-after Cargo using the source-identity evaluator compiled by PLONK's build script.
-The first build prepares that evaluator; subsequent builds keep a private stamp
-in the existing build directory unchanged when source contents and the watched
-inventory are unchanged. Cargo then reuses PLONK and its dependents on no-op
-builds. Git staging and same-byte touches of files watched only by the source
-census no longer force recompilation. New, edited or deleted source inputs still
-invalidate the stamp, and a source change during the
-build fails the wrapper. The full source digest is still computed; this removes
-unnecessary compilation rather than weakening source capture. Packages whose
-dependency graph excludes PLONK skip this preflight.
+Incremental builds suppress configured `sccache` with a small
+[forwarding script](../scripts/rustc_incremental.sh). Cargo can fingerprint
+this executable and reuse compiler discovery results. An empty outer wrapper
+path prevents that reuse on the pinned toolchain. The script forwards the
+compiler arguments unchanged, including any workspace wrapper. Explicit
+non-sccache instrumentation still takes precedence.
 
-The stamp and evaluator receipt are local build artifacts, not release evidence.
-Direct Cargo and builds without `--stable-local-metadata` retain the conservative
-per-invocation rescan. A missing or outdated evaluator falls back to that path
-until Cargo rebuilds it. Runtime source identity and release admission are
-unchanged.
+Direct Cargo and the wrapper rely on Cargo freshness for ordinary builds.
+PLONK admission uses the explicit proof ABI and artifact identities. The
+[local profiler](profile_build.md) checks the selected source tree and toolchain
+before and after a measurement. The independent
+[native input audit](../scripts/audit_native_source_inputs.py) checks the
+successful build's actual inputs against the maintained source census.
 
 The local wrapper resolves both Cargo target and intermediate build directories
-with offline, locked metadata before building. It rejects lanes whose
+with offline, locked metadata before building. It reuses the resolved workspace
+when its manifest is the nearest one above an output directory. A closer
+manifest still requires Cargo to resolve its ownership. It rejects lanes whose
 `.taira-build-lane/role.json` assigns them to authenticated release work, including
 default and config-selected targets. Select one stable `--target-slot <name>` for
 concurrent development, or an existing external development lane. It creates no
@@ -112,25 +108,9 @@ successful refreshes no longer accumulate a full source tree on every edit.
 
 Basic and full Taira checks compile the same native graph and consensus harness.
 Basic runs the universal default-route transaction sequence; full also runs the
-separate-dataspace sequence. Both retain four validators, the three-dataspace
+separate data space sequence. Both retain four validators, the three data space
 fixture, mandatory NPoS/DA, actual local/global Applied state and a signed-snapshot
 restart. Scope selection changes executed tests, not daemon features or artifacts.
-
-For PK2 release verification, the authenticated source/artifact corridor must
-supply its already validated source commit to both build-time variables. Run in
-that corridor's captured source checkout through its controlled Cargo invocation,
-using its existing warm target; the local accelerator rejects release lanes:
-
-```sh
-IROHA_GIT_COMMIT_HASH="$TAIRA_AUTHENTICATED_SOURCE_COMMIT" \
-VERGEN_GIT_SHA="$TAIRA_AUTHENTICATED_SOURCE_COMMIT" \
-cargo build --locked --release -p iroha_core --features dev-tools --bin pk2_bridge_finality_verify
-```
-
-An ordinary PK2 build without canonical metadata can show help, but cannot
-verify release finality. A local development build also rejects release
-verification; neither missing metadata nor a development label is a fallback
-source identity.
 
 Measure actual Cargo `compiler-artifact` freshness in the same warm lane when
 changing only the compiled revision. Core, Torii and telemetry must remain

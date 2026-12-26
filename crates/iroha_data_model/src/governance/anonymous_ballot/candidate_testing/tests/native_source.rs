@@ -66,7 +66,9 @@ fn candidate_testing_native_reader_rejects_changed_authorization_with_identical_
     let builder = TransactionBuilder::from_genesis_payload(original.payload().clone()).unwrap();
     let signature =
         Signature::try_new(foreign.private_key(), &builder.payload_hash_bytes()).unwrap();
-    let substituted = builder.build_with_signature(signature);
+    let substituted = builder
+        .try_build_with_signature(signature, authority.public_key())
+        .unwrap();
     assert_eq!(
         substituted.hash_as_entrypoint(),
         original.hash_as_entrypoint()

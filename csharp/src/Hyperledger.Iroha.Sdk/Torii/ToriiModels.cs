@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Hyperledger.Iroha.Address;
+using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Numeric;
 using Hyperledger.Iroha.Transactions;
 
@@ -152,6 +153,15 @@ public sealed record class ToriiAccountOnboardingPlanReceipt
 
     [JsonRequired, JsonPropertyName("signature")]
     public string Signature { get; init; } = string.Empty;
+
+    /// <summary>
+    /// The onboarding authority's public key as its canonical multihash. It is outside the signed
+    /// bytes: <see cref="ToriiAccountOnboardingReceiptVerifier.RequirePinned"/> requires the
+    /// single-key account it builds to be <c>body.authority</c> before it checks
+    /// <see cref="Signature"/> under it (<c>specs/account_id_commitment.md</c> section 6.2).
+    /// </summary>
+    [JsonRequired, JsonPropertyName("authority_public_key")]
+    public string AuthorityPublicKey { get; init; } = string.Empty;
 }
 
 /// <summary>Exact public operation identity committed by a prepared transaction.</summary>
@@ -476,24 +486,31 @@ public sealed record class ToriiAccountFaucetClaimV1
 /// <summary>
 /// Independently trusted first-release faucet authority and exact issuance policy.
 /// </summary>
+/// <remarks>
+/// Every value is local trust input: the faucet authority, its key (from the same trusted input
+/// that pins the authority), the asset definition and the amount. Construction binds the key to
+/// the authority after the authority checks and before the asset and amount checks, so a policy
+/// never holds a key that is not the authority's (<c>specs/account_id_commitment.md</c>
+/// sections 5.1 and 6.2).
+/// </remarks>
 public sealed record class ToriiAccountFaucetPolicyV1
 {
     public ToriiAccountFaucetPolicyV1(
         string faucetAuthority,
+        string faucetAuthorityPublicKey,
         string assetDefinitionId,
         NumericV1.QuantityValue amount)
     {
         FaucetAuthority = ToriiAccountFaucetMetadata.RequireCanonicalAccountId(
             faucetAuthority,
             nameof(faucetAuthority));
-        var authority = AccountAddress.Parse(FaucetAuthority);
-        if (authority.AddressClass != AddressClass.SingleKey
-            || authority.CurveIdentifier != CurveId.Ed25519)
-        {
-            throw new ArgumentException(
-                "Faucet authority must be one canonical Ed25519 account.",
-                nameof(faucetAuthority));
-        }
+        // The authority is one Ed25519 account exactly when the Ed25519 key builds it
+        // (specs/account_id_commitment.md section 5.1); no key is read out of the id.
+        _ = ToriiAccountOnboardingReceiptVerifier.RequireBoundEd25519AuthorityKey(
+            faucetAuthorityPublicKey,
+            FaucetAuthority,
+            nameof(faucetAuthorityPublicKey));
+        FaucetAuthorityPublicKey = faucetAuthorityPublicKey;
 
         AssetDefinitionId = ToriiAccountFaucetMetadata.RequireExactTokenText(
             assetDefinitionId,
@@ -522,6 +539,12 @@ public sealed record class ToriiAccountFaucetPolicyV1
     }
 
     public string FaucetAuthority { get; }
+
+    /// <summary>
+    /// The faucet authority's Ed25519 key as its canonical multihash, bound to
+    /// <see cref="FaucetAuthority"/> at construction and again before the server signature is read.
+    /// </summary>
+    public string FaucetAuthorityPublicKey { get; }
 
     public string AssetDefinitionId { get; }
 
@@ -1554,7 +1577,7 @@ public sealed record class ToriiVpnReceiptListResponse
 
 internal static class ToriiVpnDirectMetadata
 {
-    internal const int HelperTicketByteLength = 788;
+    internal const int HelperTicketByteLength = 789;
     internal const int RelayMldsa65PublicKeyByteLength = 1952;
 
     internal static ulong RequirePositive(ulong value, string paramName)
@@ -1785,6 +1808,130 @@ public sealed record class ToriiAccountReadResponse
     {
         get => ToriiListSnapshots.CopyRequired(opaqueIds);
         init => opaqueIds = ToriiListSnapshots.CopyRequired(value);
+    }
+
+    /// <summary>The account's controller record, or why the response does not carry it.</summary>
+    [JsonRequired, JsonPropertyName("controller")]
+    public ToriiAccountControllerRead Controller { get; init; } = ToriiAccountControllerRead.Absent;
+}
+
+/// <summary>
+/// The <c>controller</c> of an account object Torii returns (<c>specs/account_id_commitment.md</c>
+/// section 7.1): the account's committed controller record, or why the response does not carry it.
+/// Its JSON is exactly <c>{"status":"recorded","record":...}</c>, <c>{"status":"absent"}</c> or
+/// <c>{"status":"too_large"}</c>, never <c>null</c>; <c>too_large</c> means the record exists but the
+/// route's response with it would exceed the route's byte bound (read it with
+/// <c>FindAccountController</c>).
+/// </summary>
+[JsonConverter(typeof(ToriiAccountControllerReadJsonConverter))]
+public sealed record class ToriiAccountControllerRead
+{
+    /// <summary>Status of a response that carries the record.</summary>
+    public const string RecordedStatus = "recorded";
+
+    /// <summary>Status of an account without a controller record.</summary>
+    public const string AbsentStatus = "absent";
+
+    /// <summary>Status of a record left out because of the route's byte bound.</summary>
+    public const string TooLargeStatus = "too_large";
+
+    private readonly JsonElement? record;
+
+    private ToriiAccountControllerRead(string status, JsonElement? record)
+    {
+        Status = status;
+        this.record = record;
+    }
+
+    /// <summary>No controller record exists for the account.</summary>
+    public static ToriiAccountControllerRead Absent { get; } = new(AbsentStatus, null);
+
+    /// <summary>A record exists but was left out of this response.</summary>
+    public static ToriiAccountControllerRead TooLarge { get; } = new(TooLargeStatus, null);
+
+    /// <summary><c>recorded</c>, <c>absent</c> or <c>too_large</c>.</summary>
+    public string Status { get; }
+
+    /// <summary>The committed <c>AccountController</c> JSON when <see cref="Status"/> is <c>recorded</c>; otherwise null.</summary>
+    public JsonElement? Record => record?.Clone();
+
+    /// <summary>A response that carries the committed record.</summary>
+    /// <param name="record">The record's JSON; it must not be JSON <c>null</c>.</param>
+    public static ToriiAccountControllerRead Recorded(JsonElement record)
+    {
+        if (record.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            throw new ArgumentException("A recorded controller carries its record.", nameof(record));
+        }
+        return new(RecordedStatus, record.Clone());
+    }
+}
+
+internal sealed class ToriiAccountControllerReadJsonConverter : JsonConverter<ToriiAccountControllerRead>
+{
+    private const string Shape =
+        "account controller must be {\"status\":\"recorded\",\"record\":...}, {\"status\":\"absent\"} or {\"status\":\"too_large\"}.";
+
+    public override bool HandleNull => true;
+
+    public override ToriiAccountControllerRead Read(
+        ref Utf8JsonReader reader,
+        Type typeToConvert,
+        JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            throw new JsonException(Shape);
+        }
+        using var document = JsonDocument.ParseValue(ref reader);
+        string? status = null;
+        JsonElement? record = null;
+        var seenStatus = false;
+        var seenRecord = false;
+        foreach (var property in document.RootElement.EnumerateObject())
+        {
+            if (property.NameEquals("status") && !seenStatus)
+            {
+                seenStatus = true;
+                if (property.Value.ValueKind != JsonValueKind.String)
+                {
+                    throw new JsonException(Shape);
+                }
+                status = property.Value.GetString();
+            }
+            else if (property.NameEquals("record") && !seenRecord)
+            {
+                seenRecord = true;
+                record = property.Value.ValueKind == JsonValueKind.Null ? null : property.Value.Clone();
+            }
+            else
+            {
+                throw new JsonException($"account controller has an unexpected or duplicate field '{property.Name}'.");
+            }
+        }
+        return (status, record) switch
+        {
+            (ToriiAccountControllerRead.RecordedStatus, { } value) => ToriiAccountControllerRead.Recorded(value),
+            (ToriiAccountControllerRead.AbsentStatus, null) when !seenRecord => ToriiAccountControllerRead.Absent,
+            (ToriiAccountControllerRead.TooLargeStatus, null) when !seenRecord => ToriiAccountControllerRead.TooLarge,
+            _ => throw new JsonException(Shape),
+        };
+    }
+
+    public override void Write(
+        Utf8JsonWriter writer,
+        ToriiAccountControllerRead value,
+        JsonSerializerOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        writer.WriteStartObject();
+        writer.WriteString("status", value.Status);
+        if (value.Record is { } record)
+        {
+            writer.WritePropertyName("record");
+            record.WriteTo(writer);
+        }
+        writer.WriteEndObject();
     }
 }
 
@@ -2297,7 +2444,6 @@ public sealed record class ToriiContractStateQuery
 public sealed record class ToriiExplorerAccount
 {
     private string id = string.Empty;
-    private string i105Address = string.Empty;
     private JsonNode? metadata = new JsonObject();
 
     [JsonPropertyName("id")]
@@ -2305,13 +2451,6 @@ public sealed record class ToriiExplorerAccount
     {
         get => id;
         init => id = ToriiExplorerDirectMetadata.RequireCanonicalAccountId(value, nameof(Id));
-    }
-
-    [JsonPropertyName("i105_address")]
-    public string I105Address
-    {
-        get => i105Address;
-        init => i105Address = ToriiExplorerDirectMetadata.RequireCanonicalAccountId(value, nameof(I105Address));
     }
 
     [JsonPropertyName("network_prefix")]
@@ -2332,6 +2471,10 @@ public sealed record class ToriiExplorerAccount
 
     [JsonPropertyName("owned_nfts")]
     public uint OwnedNfts { get; init; }
+
+    /// <summary>The controller record or the reason this response omits it.</summary>
+    [JsonRequired, JsonPropertyName("controller")]
+    public ToriiAccountControllerRead Controller { get; init; } = ToriiAccountControllerRead.Absent;
 }
 
 [JsonConverter(typeof(ToriiExplorerDomainJsonConverter))]
@@ -2408,6 +2551,10 @@ public sealed record class ToriiExplorerAssetDefinition
             value,
             nameof(OwningDomain));
     }
+
+    /// <summary>The definition's direct data space ID, absent for a domain or global definition.</summary>
+    [JsonPropertyName("owning_dataspace")]
+    public ulong? OwningDataspace { get; init; }
 
     [JsonPropertyName("mintable")]
     public string Mintable
@@ -2993,10 +3140,11 @@ public sealed record class ToriiExplorerRwa
 public sealed record class ToriiExplorerBlock
 {
     private string hash = string.Empty;
-    private string createdAt = string.Empty;
+    private string? createdAt;
     private string? previousBlockHash;
     private string? transactionsHash;
 
+    /// <summary>The block hash as lowercase hex. Torii's JSON carries it as a checksummed hash literal.</summary>
     [JsonPropertyName("hash")]
     public string Hash
     {
@@ -3007,11 +3155,15 @@ public sealed record class ToriiExplorerBlock
     [JsonPropertyName("height")]
     public ulong Height { get; init; }
 
+    /// <summary>
+    /// The block time as RFC 3339 text in UTC. It is null when Torii does not know the time, because it
+    /// cannot read the block's body. The transaction counts are then unknown too, although they read zero.
+    /// </summary>
     [JsonPropertyName("created_at")]
-    public string CreatedAt
+    public string? CreatedAt
     {
         get => createdAt;
-        init => createdAt = ToriiExplorerDirectMetadata.RequireExactNonEmptyText(value, nameof(CreatedAt));
+        init => createdAt = ToriiExplorerDirectMetadata.RequireOptionalUtcTime(value, nameof(CreatedAt));
     }
 
     [JsonPropertyName("prev_block_hash")]
@@ -3442,6 +3594,16 @@ internal static class ToriiExplorerDirectMetadata
         if (!double.IsFinite(value) || value < 0 || value > 1)
         {
             throw new ArgumentOutOfRangeException(paramName, "Value must be a finite number from 0 to 1.");
+        }
+
+        return value;
+    }
+
+    internal static string? RequireOptionalUtcTime(string? value, string paramName)
+    {
+        if (value is not null && !ToriiExplorerJson.IsUtcTime(RequireExactNonEmptyText(value, paramName)))
+        {
+            throw new ArgumentException("Value must be an RFC 3339 UTC time.", paramName);
         }
 
         return value;
@@ -5484,10 +5646,43 @@ public sealed record class ToriiContractCallRequest
     public FeePaymentIntent FeePayment { get; init; } = null!;
 }
 
-public sealed record class ToriiFeeQuoteRequest
+/// <summary>Fee quote for a draft and the Ed25519 witness the managed signer will attach.</summary>
+public sealed class ToriiFeeQuoteRequest
 {
+    private readonly string publicKeyMultihash;
+
+    /// <summary>Bind the transaction signing key to the draft before requesting a quote.</summary>
+    public ToriiFeeQuoteRequest(UnsignedTransactionPayload payload, byte[] authorityPublicKey)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        ArgumentNullException.ThrowIfNull(authorityPublicKey);
+        if (authorityPublicKey.Length != Ed25519Signer.PublicKeyLength)
+        {
+            throw new ArgumentException("Expected a 32-byte Ed25519 public key.", nameof(authorityPublicKey));
+        }
+
+        var key = authorityPublicKey.ToArray();
+        if (!AccountIdCodec.IsSingleKey(AccountIdCodec.Parse(payload.Authority), CurveId.Ed25519, key))
+        {
+            throw new ArgumentException(
+                "The transaction signing key must match the draft authority.", nameof(authorityPublicKey));
+        }
+
+        Payload = payload;
+        publicKeyMultihash = Ed25519Signer.PublicKeyMultihashPrefix + Convert.ToHexString(key);
+    }
+
+    /// <summary>The exact unsigned payload being quoted.</summary>
     [JsonPropertyName("payload")]
-    public UnsignedTransactionPayload Payload { get; init; } = null!;
+    public UnsignedTransactionPayload Payload { get; }
+
+    /// <summary>The transaction witness in the canonical AccountController JSON form.</summary>
+    [JsonPropertyName("authority_witness")]
+    public JsonObject AuthorityWitness => new()
+    {
+        ["kind"] = "Single",
+        ["payload"] = publicKeyMultihash,
+    };
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]

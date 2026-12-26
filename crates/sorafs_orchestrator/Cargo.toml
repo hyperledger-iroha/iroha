@@ -14,18 +14,23 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 [features]
 default = ["cli-orchestrator", "moderation-grpc"]
-dev-tools = []
+# The viewer fixtures sign Taikai publications. Ordinary fetches need no IPA prover.
+dev-tools = ["sorafs_car/da-ipa"]
 # The CLI builds and signs publication transactions, so it needs the data
 # model's constructor surface (`transparent_api`) in standalone builds too.
 cli-orchestrator = [
     "dep:iroha_torii_shared",
+    "dep:iroha_version",
     "dep:sha2",
-    "dep:sorafs_chunker",
-    "dep:sorafs_manifest",
+    "dep:sha3",
     "dep:toml",
     "iroha_data_model/transparent_api",
 ]
 local-quic-proxy = ["dep:quinn", "dep:rcgen", "dep:sha2"]
+# Ordered private reads over caller-owned QUIC endpoints.
+private-read-quic = ["dep:quinn"]
+# Lets the tests of other crates reach certified endpoints on 127.0.0.1. No binary uses it.
+loopback-testing = ["private-read-quic"]
 # gRPC moderation-runner service hosted by the `sorafs_cli` binary. Library
 # consumers select `cli-orchestrator` alone and never compile tonic/prost.
 moderation-grpc = ["cli-orchestrator", "dep:tonic", "dep:prost", "dep:tonic-prost"]
@@ -57,12 +62,14 @@ rcgen = { version = "=0.14.10", optional = true }
 futures = { workspace = true }
 tempfile = "3.23.0"
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"], optional = true }
-sha3 = { version = "0.12.0", default-features = false, features = ["alloc"] }
+sha3 = { version = "0.12.0", default-features = false, features = ["alloc"], optional = true }
 url = { workspace = true }
 zeroize = { workspace = true }
-iroha_version = { workspace = true }
-sorafs_chunker = { path = "../sorafs_chunker", optional = true }
-sorafs_manifest = { path = "../sorafs_manifest", features = ["pqc"], optional = true }
+iroha_version = { workspace = true, optional = true }
+# The library prelude exports ChunkProfile and private reads verify manifests
+# even when the CLI and its default features are disabled.
+sorafs_chunker = { path = "../sorafs_chunker" }
+sorafs_manifest = { path = "../sorafs_manifest", features = ["pqc"] }
 iroha_crypto = { path = "../iroha_crypto", default-features = false, features = ["application"] }
 iroha_torii_shared = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
@@ -71,15 +78,16 @@ toml = { workspace = true, optional = true }
 rustix = { version = "1.1.4", features = ["fs"] }
 
 [dev-dependencies]
+quinn = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "test-fixtures", "transparent_api"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
 iroha_logger = { workspace = true }
 futures = "0.3.31"
 hex = "0.4.3"
 assert_cmd = "2.1.1"
 httpmock = "0.9.0"
-sorafs_manifest = { path = "../sorafs_manifest", features = ["pqc"] }
 soranet_pq = { path = "../soranet_pq" }
 
 [[bin]]

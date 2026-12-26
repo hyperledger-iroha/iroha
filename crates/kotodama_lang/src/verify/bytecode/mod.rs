@@ -6,10 +6,12 @@
 //! kernel. Nothing of the compiler's own bookkeeping is used, so a compiler defect shows up as a
 //! difference instead of being believed.
 
+mod boolean;
 mod compare;
 mod executor;
 mod image;
 mod layout;
+mod private;
 mod syscalls;
 mod word;
 
@@ -25,6 +27,7 @@ use crate::{
     semantic::{Type, TypedFunction, TypedItem, TypedProgram, resolve_struct_type},
 };
 use compare::Sides;
+pub(super) use executor::PrivateFrame;
 use executor::{Executor, Run};
 use image::Image;
 use iroha_data_model::smart_contract::manifest::{EntryPointKind, EntrypointAuthorizationV1};
@@ -35,7 +38,7 @@ use ivm_abi::{
 };
 use kotodama_verify::term::{Poly, TermNode};
 use layout::Layout;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Comparison of one artifact with its source.
 pub(super) struct Validation {
@@ -107,15 +110,29 @@ fn compare<'p>(
             return Ok(());
         }
     };
-    let mut sides = Sides::new(function, &entry, &run);
-    for (index, aspect) in sides.aspects(machine)?.into_iter().enumerate() {
-        let name = format!(
-            "{}_{}_bytecode_{index}",
-            machine.program.unit.name, function.name
-        );
-        unit.push(compare::discharge(
-            machine, function, aspect, &name, options,
-        ));
+    compare_prepared(machine, image, function, options, unit, &entry, &run)
+}
+
+fn compare_prepared<'p>(
+    machine: &mut Machine<'p>,
+    image: &Image,
+    function: &'p TypedFunction,
+    options: &VerificationOptions,
+    unit: &mut UnitReport,
+    entry: &State,
+    run: &Run,
+) -> Modelled<()> {
+    // A summary is never a hypothesis of its own proof. Require its
+    // independent comparison before emitting any dependent caller goals.
+    if let Some((helper, target, frame)) = machine.private_proof()? {
+        private::prove(machine, image, helper, target, frame, options, unit)?;
+        if !unit.is_proved() {
+            return Ok(());
+        }
+    }
+    let mut sides = Sides::new(function, entry, run);
+    for item in sides.reports(machine, options)? {
+        unit.push(item);
     }
     Ok(())
 }
@@ -132,13 +149,45 @@ fn prepare<'p>(
         Err(difference) => return Ok(Err(difference)),
     };
     let in_source = |Unsupported(reason)| Unsupported::new(format!("source: {reason}"));
-    let entry = machine.entry_state(function).map_err(in_source)?;
-    // The literals of the source, and whether its body is modelled at all.
-    machine
-        .run_exactly(function, entry.clone())
-        .map_err(in_source)?;
-    machine.checks.clear();
-    let arguments = function
+    let entry = match machine.exact_entry(function) {
+        Err(reason) if Machine::enumeration_limit(&reason) => {
+            let Some((helper, target)) = private::candidate(machine, image, function) else {
+                return Err(in_source(reason));
+            };
+            machine
+                .retry_private(function, helper, target)
+                .map_err(in_source)?
+        }
+        result => result.map_err(in_source)?,
+    };
+    let run = run_entry(machine, image, function, descriptor.entry_pc, &entry)?;
+    Ok(Ok((entry, run)))
+}
+
+fn run_entry(
+    machine: &mut Machine<'_>,
+    image: &Image,
+    function: &TypedFunction,
+    pc: u64,
+    entry: &State,
+) -> Modelled<Run> {
+    let arguments = arguments(function, entry)?;
+    // `hajimari` starts from an address without durable state; everything else from a complete one.
+    let exists = function.modifiers.kind != FunctionKind::Hajimari;
+    let present = entry
+        .durable
+        .scalars
+        .keys()
+        .map(|name| (name.clone(), exists))
+        .collect();
+    let identifiers = identifiers(machine);
+    let mut executor = Executor::new(machine, image);
+    executor.identifiers = identifiers;
+    executor.run(pc, entry, &arguments, present)
+}
+
+fn arguments(function: &TypedFunction, entry: &State) -> Modelled<Vec<super::value::Value>> {
+    function
         .params
         .iter()
         .map(|name| {
@@ -148,20 +197,7 @@ fn prepare<'p>(
                 .cloned()
                 .ok_or_else(|| Unsupported::new(format!("parameter `{name}` has no value")))
         })
-        .collect::<Modelled<Vec<_>>>()?;
-    // `hajimari` starts from an address without durable state; everything else from a complete one.
-    let exists = function.modifiers.kind != FunctionKind::Hajimari;
-    let present: BTreeMap<String, bool> = entry
-        .durable
-        .scalars
-        .keys()
-        .map(|name| (name.clone(), exists))
-        .collect();
-    let identifiers = identifiers(machine);
-    let mut executor = Executor::new(machine, image);
-    executor.identifiers = identifiers;
-    let run = executor.run(descriptor.entry_pc, &entry, &arguments, present)?;
-    Ok(Ok((entry, run)))
+        .collect()
 }
 
 /// The artifact's descriptor of a function, or how it differs from the source.

@@ -54,6 +54,7 @@ isi "soracloud::RequestSoracloudAgentWalletSpend" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_agent_apartment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_agent_apartment_audit_event(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn agent_spend_limit_for_asset_definition<'a>(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn wallet_limit_commitment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn resolve_agent_asset_definition_literal(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn wallet_day_spent(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn wallet_record_spend(",
@@ -63,20 +64,21 @@ isi "soracloud::RequestSoracloudAgentWalletSpend" where
   effects := [Request.within]
   authority := [Request.authority]
   conservation := [Request.no_value]
-  invariant := [Request.within_limits, Request.no_replay]
+  invariant := [Request.within_limits, Request.no_replay, Request.replay_bound]
 
 isi "soracloud::ApproveSoracloudAgentWalletSpend" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::ApproveSoracloudAgentWalletSpend {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_agent_apartment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_agent_apartment_audit_event(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn agent_spend_limit_for_asset_definition<'a>(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn wallet_limit_commitment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn wallet_record_spend("]
   model := Approve.exec
   characterization := [Approve.ok]
   effects := [Approve.within]
   authority := [Approve.authority]
   conservation := [Approve.no_value]
-  invariant := [Approve.consumes, Approve.no_replay]
+  invariant := [Approve.consumes, Approve.no_replay, Approve.replay_bound]
 
 isi "soracloud::EnqueueSoracloudAgentMessage" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::EnqueueSoracloudAgentMessage {",

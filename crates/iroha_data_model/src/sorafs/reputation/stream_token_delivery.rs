@@ -319,9 +319,7 @@ impl StreamTokenReputationDeliveryIntentV1 {
                 .allowed_gateways
                 .binary_search(&record.admitted_under.gateway_id)
                 .is_err()
-            || recorder
-                .try_signatory()
-                .is_none_or(|key| key.algorithm() != Algorithm::Ed25519)
+            || recorder.single_key_algorithm() != Ok(Algorithm::Ed25519)
             || transaction_ttl_limit_ms == 0
         {
             return Err(Error::BindingMismatch);

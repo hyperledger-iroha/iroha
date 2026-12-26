@@ -1,6 +1,6 @@
 //! Governed definition identity for the ordered radix State commitment.
 
-use iroha_data_model::runtime::definition::{DefinitionLookup, RootSelectionV1};
+use iroha_data_model::runtime::definition::{DefinitionId, DefinitionLookup, RootSelectionV1};
 pub use iroha_data_model::runtime::keyed_state::profile_descriptor as descriptor;
 use iroha_data_model::{
     NetworkId,
@@ -12,6 +12,8 @@ use iroha_data_model::{
 
 mod carrier_transition;
 pub(crate) mod checked;
+pub(crate) mod genesis;
+pub use genesis::genesis_recipe;
 
 /// Validate the separately selected carrier shape using original published plus staged definitions.
 /// The installed native-only transition function below retains its existing schema semantics.
@@ -259,6 +261,23 @@ pub fn next_change_set(
     Ok(change)
 }
 
+/// Add the complete State storage and row-read capability of an initial keyed selection.
+/// The kernel, services, application bindings and their installed storage stay with that root.
+pub(super) fn select_genesis_owners(
+    selection: &mut RootSelectionV1,
+    profile: DefinitionId,
+    permission: DefinitionId,
+    storage: &[DefinitionId],
+) {
+    selection.commitment_profile = profile;
+    selection.installed_storage.extend_from_slice(storage);
+    selection.installed_storage.sort_unstable();
+    selection.installed_storage.dedup();
+    selection.active.push(permission);
+    selection.active.sort_unstable();
+    selection.active.dedup();
+}
+
 /// Install the profile in an isolated genesis fixture, retaining all of its active applications.
 /// Production transitions require governed publication and installation of the same owners.
 ///
@@ -276,15 +295,7 @@ pub fn install_for_test(world: &mut crate::state::World) {
         .id()
         .expect("compiled permission");
     let mut selection = world.runtime_selection.view().get().clone();
-    selection.commitment_profile = profile;
-    selection
-        .installed_storage
-        .extend_from_slice(&catalog.keyed_storage);
-    selection.installed_storage.sort_unstable();
-    selection.installed_storage.dedup();
-    selection.active.push(permission);
-    selection.active.sort_unstable();
-    selection.active.dedup();
+    select_genesis_owners(&mut selection, profile, permission, &catalog.keyed_storage);
     let mut published: std::collections::BTreeMap<_, _> = world
         .runtime_definitions
         .view()

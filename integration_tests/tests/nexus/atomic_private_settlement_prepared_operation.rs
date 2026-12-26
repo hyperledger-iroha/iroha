@@ -8,8 +8,9 @@ use iroha::{
         PrivateSettlementResult, PrivateSettlementRunOptions,
     },
     workflow::{
-        Digest32, FileWorkflowStorage, WorkflowId, WorkflowJournalV1, WorkflowRunnerLease,
-        WorkflowStorage, WorkflowStorageDurability, WorkflowStorageError, WorkflowStorageErrorKind,
+        Digest32, FileWorkflowStorage, WorkflowErrorCode, WorkflowId, WorkflowJournalV1,
+        WorkflowRunnerLease, WorkflowStorage, WorkflowStorageDurability, WorkflowStorageError,
+        WorkflowStorageErrorKind,
     },
 };
 use iroha_data_model::{
@@ -27,6 +28,48 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+/// How long a call made before any audit approval waits for the audit threshold before it
+/// returns the Prepare round pending.
+pub(super) const UNAUDITED_WINDOW: Duration = Duration::from_secs(2);
+
+/// Whether a call ended with its waiting Prepare round pending: its wait for the independent
+/// audit threshold reached the end of the call's observation window. The SDK reports no cause
+/// and journals nothing for it.
+pub(super) fn prepare_round_pending(error: &iroha::client::PrivateSettlementError) -> bool {
+    // The journal's second step, after availability.
+    const PREPARE_STEP: u32 = 1;
+    matches!(
+        error,
+        iroha::client::PrivateSettlementError::Workflow(error)
+            if error.code == WorkflowErrorCode::RoundPending
+                && error.step_index == Some(PREPARE_STEP)
+    )
+}
+
+/// The journal an unaudited original leaves: availability complete, a Prepare round whose
+/// intent is durable but which has neither completed nor failed, and a Register that was
+/// never attempted.
+pub(super) fn check_unaudited_prepare_checkpoint(journal: &WorkflowJournalV1) -> Result<()> {
+    let [availability, prepare, register, ..] = journal.steps.as_slice() else {
+        return Err(eyre!(
+            "original settlement journal lacks its first three steps"
+        ));
+    };
+    ensure!(
+        availability.is_done()
+            && prepare
+                .round
+                .as_ref()
+                .is_some_and(|round| round.state.is_unresolved() && round.transcript.is_none())
+            && register
+                .transaction
+                .as_ref()
+                .is_some_and(|tx| tx.attempts.is_empty()),
+        "missing audit must leave Prepare pending and cannot authorize Register"
+    );
+    Ok(())
+}
 
 /// Real file custody with one deliberate acknowledgement loss after durable CAS.
 struct CheckpointStorage {
@@ -224,27 +267,20 @@ impl PreparedSdkFlow {
     }
     pub(super) fn await_independent_audit(&self, runtime: &tokio::runtime::Runtime) -> Result<()> {
         let operation = self.open()?;
-        let outcome = runtime.block_on(operation.run(&Self::options()));
+        // No approval arrives within the call's short window: the SDK asks for no Prepare vote
+        // and returns the Prepare round pending. The journal below fixes the step.
+        let mut options = Self::options();
+        options.workflow.observation_timeout = UNAUDITED_WINDOW;
+        let outcome = runtime.block_on(operation.run(&options));
         ensure!(
-            matches!(outcome, Err(iroha::client::PrivateSettlementError::Workflow(ref error))
-                if error.step_index == Some(1)
-                    && error.code == iroha::workflow::WorkflowErrorCode::LocalResourceUnavailable),
+            outcome.as_ref().err().is_some_and(prepare_round_pending),
             "unaudited operation must stop specifically at Prepare: {outcome:?}"
         );
-        let journal = self.journal()?;
-        ensure!(
-            journal.steps[0].is_done()
-                && !journal.steps[1].is_done()
-                && journal.steps[2]
-                    .transaction
-                    .as_ref()
-                    .is_none_or(|tx| tx.attempts.is_empty()),
-            "missing audit cannot authorize Register"
-        );
+        check_unaudited_prepare_checkpoint(&self.journal()?)?;
         // The caller next obtains a roster-pinned, BLS-authenticated quorum auditor
-        // view of the exact Collecting material. This generic, deliberately redacted
-        // phase error alone does not establish the missing-audit cause. Only approvals
-        // change before this exact request/journal resumes to a verified Prepare QC.
+        // view of the exact Collecting material. This pending outcome alone does not
+        // establish the missing-audit cause. Only approvals change before this exact
+        // request/journal resumes to a verified Prepare QC.
         Ok(())
     }
     pub(super) fn round<T>(&self, step: usize) -> Result<T>

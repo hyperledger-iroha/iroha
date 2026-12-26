@@ -281,6 +281,10 @@ fn with_native_state_sources<T>(
                     view.pipeline(),
                     &view.zk().gas,
                     draft.payload(),
+                    &iroha_data_model::account::AuthorityWitness::try_from_key(
+                        ALICE_KEYPAIR.public_key(),
+                    )
+                    .expect("signer witness"),
                     u64::try_from(draft.creation_time().as_millis()).unwrap(),
                     crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                         .expect("original committed fixture time"),
@@ -581,7 +585,10 @@ fn native_publication_refuses_original_source_public_content_substitution() {
         assert!(
             original
                 .state
-                .verify_sumeragi_execution_witness(original.block.as_ref(), original.witness.wire())
+                .verify_captured_execution_witness(
+                    original.block.as_ref(),
+                    original.witness.captured()
+                )
                 .is_err()
         );
     });

@@ -2,6 +2,7 @@
 //! and implementations for account queries.
 use super::prelude::*;
 use iroha_data_model::{prelude::*, query::error::FindError};
+#[cfg(test)]
 use iroha_model_base::name::Name;
 use iroha_telemetry::metrics;
 
@@ -40,7 +41,6 @@ pub mod isi {
         InstructionType,
         error::{InvalidParameterError, MintabilityError, RepetitionError},
     };
-    use iroha_executor_data_model::isi::multisig::MultisigSpec;
     use std::num::NonZeroU64;
     fn is_idempotent_alias_permission(permission: &Permission) -> bool {
         iroha_executor_data_model::permission::account::CanManageAccountAlias::try_from(permission)
@@ -68,64 +68,6 @@ pub mod isi {
             )));
         }
         Ok(())
-    }
-    fn multisig_spec_key() -> Name {
-        "multisig/spec"
-            .parse()
-            .expect("multisig spec key must be a valid name")
-    }
-    fn validate_multisig_spec_ttl_update(
-        state_transaction: &StateTransaction<'_, '_>,
-        authority: &AccountId,
-        account_id: &AccountId,
-        key: &Name,
-        value: &Json,
-    ) -> Result<bool, Error> {
-        if key != &multisig_spec_key() {
-            return Ok(false);
-        }
-        if authority != account_id {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "account metadata key `{key}` may only be updated by the native multisig account itself"
-                )
-                .into(),
-            ));
-        }
-        let account = state_transaction
-            .world
-            .account(account_id)
-            .map_err(Error::from)?;
-        let current_value = account.metadata().get(key).ok_or_else(|| {
-            Error::InvariantViolation(
-                format!("account metadata key `{key}` is missing native multisig state").into(),
-            )
-        })?;
-        let current_spec = MultisigSpec::try_from(current_value).map_err(|err| {
-            Error::InvariantViolation(
-                format!(
-                    "account metadata key `{key}` contains invalid native multisig state: {err}"
-                )
-                .into(),
-            )
-        })?;
-        let next_spec = MultisigSpec::try_from(value).map_err(|err| {
-            Error::InvariantViolation(
-                format!("account metadata key `{key}` update contains invalid native multisig state: {err}")
-                    .into(),
-            )
-        })?;
-        if current_spec.signatories != next_spec.signatories
-            || current_spec.quorum != next_spec.quorum
-        {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "account metadata key `{key}` update may only change native multisig transaction_ttl_ms"
-                )
-                .into(),
-            ));
-        }
-        Ok(true)
     }
     fn stable_recovery_alias(
         state_transaction: &StateTransaction<'_, '_>,
@@ -174,7 +116,8 @@ pub mod isi {
         .map_err(|error| invalid_account_recovery(error.to_string()))?
         .ok_or_else(|| {
             invalid_account_recovery(format!(
-                "account alias `{alias:?}` does not resolve to a strictly active account"
+                "account alias `{alias:?}` does not resolve to a strictly active account",
+                alias = crate::stable_debug::Ascii(&alias),
             ))
         })
     }
@@ -202,7 +145,7 @@ pub mod isi {
         {
             return Err(invalid_account_recovery(format!(
                 "account recovery request for `{:#?}` no longer matches the active alias lineage",
-                request.alias
+                crate::stable_debug::Ascii(&request.alias)
             )));
         }
         Ok(())
@@ -292,22 +235,15 @@ pub mod isi {
                     .into(),
                 ));
             }
+            // The policy lives in the controller record and the transaction TTL in the
+            // native state, which `MultisigRegister` re-registration changes
+            // (`specs/account_id_commitment.md` section 7.3): no metadata write reaches
+            // either.
             if crate::smartcontracts::isi::multisig::is_reserved_multisig_metadata_key(&key) {
-                let ttl_only_update = validate_multisig_spec_ttl_update(
-                    state_transaction,
-                    authority,
-                    &account_id,
-                    &key,
-                    &value,
-                )?;
-                if !ttl_only_update {
-                    return Err(Error::InvariantViolation(
-                        format!(
-                            "account metadata key `{key}` is reserved for native multisig state"
-                        )
+                return Err(Error::InvariantViolation(
+                    format!("account metadata key `{key}` is reserved for native multisig state")
                         .into(),
-                    ));
-                }
+                ));
             }
             // Enforce metadata value size limit (custom parameter or default)
             crate::smartcontracts::limits::enforce_json_size(
@@ -406,29 +342,29 @@ pub mod isi {
                 account,
                 new_controller,
             } = self;
-            let previous_controller = state_transaction
+            // The account must exist before its controller is replaced.
+            state_transaction
                 .world
                 .account(&account)
-                .map_err(Error::from)?
-                .id()
-                .controller()
-                .clone();
-            let new_account = crate::smartcontracts::isi::multisig::replace_account_controller(
+                .map_err(Error::from)?;
+            // `replace_account_controller` moves the account to `new_controller.account_id()`,
+            // the new account the event derives.
+            // Write 4 for a controller the payload carries: its record gas is instruction
+            // gas (`crate::gas`).
+            crate::smartcontracts::isi::multisig::replace_account_controller(
                 authority,
                 state_transaction,
                 &account,
                 new_controller.clone(),
+                false,
             )?;
+            // `replace_account_controller` already committed to `new_controller`,
+            // so the event's own commitment cannot refuse it.
+            let event = AccountControllerReplaced::new(account, new_controller)
+                .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
             state_transaction
                 .world
-                .emit_events(Some(AccountEvent::ControllerReplaced(
-                    AccountControllerReplaced {
-                        account: new_account,
-                        previous_account: account,
-                        previous_controller,
-                        new_controller,
-                    },
-                )));
+                .emit_events(Some(AccountEvent::ControllerReplaced(event)));
             Ok(())
         }
     }
@@ -449,7 +385,8 @@ pub mod isi {
                 .is_some_and(AccountRecoveryRequest::is_pending)
             {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery policy for `{alias:?}` cannot be replaced while a request is pending"
+                    "account recovery policy for `{alias:?}` cannot be replaced while a request is pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             state_transaction
@@ -484,7 +421,8 @@ pub mod isi {
                 .is_some_and(AccountRecoveryRequest::is_pending)
             {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery policy for `{alias:?}` cannot be cleared while a request is pending"
+                    "account recovery policy for `{alias:?}` cannot be cleared while a request is pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if state_transaction
@@ -494,7 +432,8 @@ pub mod isi {
                 .is_none()
             {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery policy for `{alias:?}` does not exist"
+                    "account recovery policy for `{alias:?}` does not exist",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             state_transaction
@@ -528,14 +467,16 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
+                        "account recovery policy for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             if authority != &current_account
                 && !current_account_is_recovery_guardian(&policy, authority)
             {
                 return Err(invalid_account_recovery(format!(
-                    "only the active account or a configured guardian may propose recovery for `{alias:?}`"
+                    "only the active account or a configured guardian may propose recovery for `{alias:?}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if state_transaction
@@ -545,7 +486,8 @@ pub mod isi {
                 .is_some_and(AccountRecoveryRequest::is_pending)
             {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery for `{alias:?}` already has a pending request"
+                    "account recovery for `{alias:?}` already has a pending request",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let expected_generation = state_transaction
@@ -560,24 +502,28 @@ pub mod isi {
                         .and_then(NonZeroU64::new)
                         .ok_or_else(|| {
                             invalid_account_recovery(format!(
-                                "account recovery request generation for `{alias:?}` is exhausted"
+                                "account recovery request generation for `{alias:?}` is exhausted",
+                                alias = crate::stable_debug::Ascii(&alias),
                             ))
                         })
                 })?;
             if request_generation != expected_generation {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request generation mismatch for `{alias:?}`: expected {expected_generation}, received {request_generation}"
+                    "account recovery request generation mismatch for `{alias:?}`: expected {expected_generation}, received {request_generation}",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let candidate = proposed_account_id(&new_controller);
             if candidate == current_account {
                 return Err(invalid_account_recovery(format!(
-                    "replacement controller for `{alias:?}` must change the canonical account id"
+                    "replacement controller for `{alias:?}` must change the canonical account id",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if state_transaction.world.accounts.get(&candidate).is_some() {
                 return Err(invalid_account_recovery(format!(
-                    "replacement controller for `{alias:?}` resolves to existing account `{candidate}`"
+                    "replacement controller for `{alias:?}` resolves to existing account `{candidate}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let execute_after_ms = state_transaction
@@ -626,12 +572,14 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
+                        "account recovery policy for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             if !current_account_is_recovery_guardian(&policy, authority) {
                 return Err(invalid_account_recovery(format!(
-                    "account `{authority}` is not a guardian for `{alias:?}`"
+                    "account `{authority}` is not a guardian for `{alias:?}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let request = state_transaction
@@ -641,13 +589,15 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery request for `{alias:?}` does not exist"
+                        "account recovery request for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             ensure_recovery_request_generation(&request, request_generation)?;
             if !request.is_pending() {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is not pending"
+                    "account recovery request for `{alias:?}` is not pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             ensure_recovery_request_targets_current_lineage(
@@ -660,7 +610,8 @@ pub mod isi {
                 .contains(&authority.subject_id())
             {
                 return Err(invalid_account_recovery(format!(
-                    "guardian `{authority}` already approved cancellation for `{alias:?}`"
+                    "guardian `{authority}` already approved cancellation for `{alias:?}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let request = state_transaction
@@ -702,7 +653,8 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
+                        "account recovery policy for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             let request = state_transaction
@@ -712,13 +664,15 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery request for `{alias:?}` does not exist"
+                        "account recovery request for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             ensure_recovery_request_generation(&request, request_generation)?;
             if !request.is_pending() {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is not pending"
+                    "account recovery request for `{alias:?}` is not pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             ensure_recovery_request_targets_current_lineage(
@@ -730,7 +684,8 @@ pub mod isi {
             let guardian_can_vote = current_account_is_recovery_guardian(&policy, authority);
             if !owner_can_cancel && !guardian_can_vote {
                 return Err(invalid_account_recovery(format!(
-                    "account `{authority}` is not allowed to cancel recovery for `{alias:?}`"
+                    "account `{authority}` is not allowed to cancel recovery for `{alias:?}`",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             let request = state_transaction
@@ -787,7 +742,8 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery policy for `{alias:?}` does not exist"
+                        "account recovery policy for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             let mut request = state_transaction
@@ -797,23 +753,27 @@ pub mod isi {
                 .cloned()
                 .ok_or_else(|| {
                     invalid_account_recovery(format!(
-                        "account recovery request for `{alias:?}` does not exist"
+                        "account recovery request for `{alias:?}` does not exist",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?;
             ensure_recovery_request_generation(&request, request_generation)?;
             if !request.is_pending() {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is not pending"
+                    "account recovery request for `{alias:?}` is not pending",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if !policy.quorum_reached(&request.approvals) {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` has not reached guardian quorum"
+                    "account recovery request for `{alias:?}` has not reached guardian quorum",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             if state_transaction.block_unix_timestamp_ms() < request.execute_after_ms {
                 return Err(invalid_account_recovery(format!(
-                    "account recovery request for `{alias:?}` is still timelocked"
+                    "account recovery request for `{alias:?}` is still timelocked",
+                    alias = crate::stable_debug::Ascii(&alias),
                 )));
             }
             ensure_recovery_request_targets_current_lineage(
@@ -828,30 +788,32 @@ pub mod isi {
                 )
                 .map_err(|error| {
                     invalid_account_recovery(format!(
-                        "failed to invalidate outstanding multisig proposals for `{alias:?}`: {error}"
+                        "failed to invalidate outstanding multisig proposals for `{alias:?}`: {error}",
+                        alias = crate::stable_debug::Ascii(&alias),
                     ))
                 })?.into_iter().map(|id| *id.as_bytes()).collect();
+            // Write 4 for a controller State supplies (the stored request): a
+            // transaction-level charge (open item 21).
             let new_account = crate::smartcontracts::isi::multisig::replace_account_controller(
                 authority,
                 state_transaction,
                 &current_account,
                 request.proposed_controller.clone(),
+                true,
             )?;
             request.finalize();
             state_transaction
                 .world
                 .account_recovery_requests
                 .insert(alias.clone(), request.clone());
+            let replaced = AccountControllerReplaced::new(
+                current_account.clone(),
+                request.proposed_controller.clone(),
+            )
+            .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
             state_transaction
                 .world
-                .emit_events(Some(AccountEvent::ControllerReplaced(
-                    AccountControllerReplaced {
-                        account: new_account.clone(),
-                        previous_account: current_account.clone(),
-                        previous_controller: current_account.controller().clone(),
-                        new_controller: request.proposed_controller.clone(),
-                    },
-                )));
+                .emit_events(Some(AccountEvent::ControllerReplaced(replaced)));
             state_transaction
                 .world
                 .emit_events(Some(AccountEvent::Recovery(
@@ -884,6 +846,12 @@ pub mod isi {
                 false,
             )?;
             crate::runtime::state_scope_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                self.object(),
+                false,
+            )?;
+            crate::runtime::soracloud_service_permission::guard_account_change(
                 &state_transaction.world,
                 authority,
                 self.object(),
@@ -969,6 +937,12 @@ pub mod isi {
                 true,
             )?;
             crate::runtime::state_scope_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                self.object(),
+                true,
+            )?;
+            crate::runtime::soracloud_service_permission::guard_account_change(
                 &state_transaction.world,
                 authority,
                 self.object(),
@@ -1135,12 +1109,15 @@ pub mod isi {
             assert!(super::forbid_minting(&mut definition).is_err());
             Ok(())
         }
+        /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+        /// not the default ML-DSA, which would refuse every account these fixtures register.
         fn checked_keypair() -> KeyPair {
-            KeyPair::try_random().expect("account ISI fixture key generation should succeed")
+            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+                .expect("account ISI fixture key generation should succeed")
         }
         #[test]
-        fn checked_keypair_preserves_default_algorithm() {
-            assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        fn checked_keypair_helper_uses_an_admitted_algorithm() {
+            assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
         }
         fn new_dummy_block() -> crate::block::CommittedBlock {
             let (leader_public_key, leader_private_key) = checked_keypair().into_parts();
@@ -2007,6 +1984,23 @@ pub mod query {
             singular_account_from_entry(world, account_id, account_value)
         }
     }
+    impl ValidSingularQuery for FindAccountController {
+        /// The account's controller record (`specs/account_id_commitment.md`
+        /// section 7.1). An account without one, or an ID never seen, is
+        /// refused with `FindError::AccountController`; no controller is
+        /// derived from the ID or defaulted.
+        #[metrics(+"find_account_controller")]
+        fn execute(
+            &self,
+            state_ro: &impl StateReadOnly,
+        ) -> Result<iroha_data_model::account::AccountController, Error> {
+            state_ro
+                .world()
+                .account_controller(self.account_id())
+                .cloned()
+                .ok_or_else(|| Error::Find(FindError::AccountController(self.account_id().clone())))
+        }
+    }
     impl ValidSingularQuery for FindAccountByAlias {
         #[metrics(+"find_account_by_alias")]
         fn execute(&self, state_ro: &impl StateReadOnly) -> Result<Account, Error> {
@@ -2204,8 +2198,11 @@ pub mod query {
         use iroha_executor_data_model::permission::peer::CanManagePeers;
         use iroha_primitives::json::Json;
         use iroha_test_samples::{ALICE_ID, gen_account_in};
+        /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+        /// not the default ML-DSA, which would refuse every account these fixtures register.
         fn checked_keypair() -> KeyPair {
-            KeyPair::try_random().expect("account query fixture key generation should succeed")
+            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+                .expect("account query fixture key generation should succeed")
         }
         fn checked_account_id() -> AccountId {
             AccountId::new(checked_keypair().public_key().clone())
@@ -2232,8 +2229,8 @@ pub mod query {
             );
         }
         #[test]
-        fn checked_keypair_preserves_default_algorithm() {
-            assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+        fn checked_keypair_helper_uses_an_admitted_algorithm() {
+            assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
         }
         fn new_dummy_block() -> crate::block::CommittedBlock {
             let (leader_public_key, leader_private_key) = checked_keypair().into_parts();
@@ -2429,6 +2426,58 @@ pub mod query {
                 .collect();
             assert_eq!(results, vec![acc2]);
         }
+        /// The controller-replaced events buffered in `stx`.
+        fn controller_replaced_events(
+            stx: &crate::state::StateTransaction<'_, '_>,
+        ) -> Vec<AccountControllerReplaced> {
+            stx.world
+                .internal_event_buf
+                .iter()
+                .filter_map(|event| match event.as_ref() {
+                    DataEvent::Account(AccountEvent::ControllerReplaced(replaced)) => {
+                        Some(replaced.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        #[test]
+        fn replace_account_controller_event_names_the_derived_account_and_previous_controller() {
+            let state = new_state_with_authority();
+            let mut block = state.block(new_block_header(1, 0));
+            let mut stx = block.transaction();
+            let missing = checked_account_id();
+            let err = ReplaceAccountController {
+                account: missing.clone(),
+                new_controller: AccountController::single(checked_keypair().public_key().clone()),
+            }
+            .execute(&missing, &mut stx)
+            .expect_err("a missing account has no controller to replace");
+            assert!(matches!(
+                err,
+                InstructionExecutionError::Find(FindError::Account(ref id)) if *id == missing
+            ));
+            let account_id = checked_account_id();
+            Register::account(Account::new(account_id.clone()))
+                .execute(&ALICE_ID, &mut stx)
+                .unwrap();
+            let replacement_key = checked_keypair();
+            let new_controller = AccountController::single(replacement_key.public_key().clone());
+            ReplaceAccountController {
+                account: account_id.clone(),
+                new_controller: new_controller.clone(),
+            }
+            .execute(&account_id, &mut stx)
+            .expect("replace single-key controller");
+            assert_eq!(
+                controller_replaced_events(&stx),
+                vec![AccountControllerReplaced {
+                    account: AccountId::new(replacement_key.public_key().clone()),
+                    previous_account: account_id.clone(),
+                    new_controller,
+                }]
+            );
+        }
         #[test]
         fn replace_account_controller_single_to_single_preserves_linked_state() {
             let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
@@ -2610,6 +2659,14 @@ pub mod query {
             }
             .execute(&guardian_id, &mut stx)
             .expect("finalize after timelock");
+            assert_eq!(
+                controller_replaced_events(&stx),
+                vec![AccountControllerReplaced {
+                    account: replacement_account.clone(),
+                    previous_account: owner_id.clone(),
+                    new_controller: AccountController::single(replacement_key.public_key().clone()),
+                }]
+            );
             assert!(matches!(
                 stx.world.account(&owner_id),
                 Err(FindError::Account(_))

@@ -131,6 +131,11 @@ pub enum TryReadError {
         /// Height of the snapshot tip.
         snapshot_height: u64,
     },
+    /// Snapshot at height `{snapshot_height}` precedes a beacon election that also reads the block before it; restore needs an older snapshot
+    ElectionPredecessorRequired {
+        /// Height of the snapshot tip, one below the last block of its epoch.
+        snapshot_height: u64,
+    },
     /// Snapshot exact network id mismatch (expected `{expected}`, got `{actual}`)
     NetworkIdMismatch {
         /// Expected genesis-derived network id from configuration.

@@ -19,9 +19,9 @@ import org.hyperledger.iroha.sdk.offline.petal.PetalTestSupport.obj
 import org.hyperledger.iroha.sdk.offline.petal.PetalTestSupport.text
 import org.hyperledger.iroha.sdk.offline.petal.PetalTestSupport.u32
 
-/** Conformance with every section of the shared `fixtures/petal/petal_stream_v5.json`. */
+/** Conformance with every section of the shared `fixtures/petal/petal_stream_v6.json`. */
 class PetalStreamFixtureTest {
-    private val doc: JsonObject = PetalTestSupport.loadFixture("petal_stream_v5.json")
+    private val doc: JsonObject = PetalTestSupport.loadFixture("petal_stream_v6.json")
 
     /** One flag per field cell, cell 0 in the most significant bit of byte 0. */
     private fun flags(bitmap: ByteArray): BooleanArray = bits(bitmap, PetalLayout.FIELD_CELLS)
@@ -36,8 +36,8 @@ class PetalStreamFixtureTest {
 
     @Test
     fun formatAndConstantsMatch() {
-        assertEquals(5L, doc.number("fixture_version"))
-        assertEquals("petal-stream-v5", doc.text("format"))
+        assertEquals(6L, doc.number("fixture_version"))
+        assertEquals("petal-stream-v6", doc.text("format"))
         val constants = doc.obj("constants")
         assertEquals(PetalLayout.CANVAS, constants.number("canvas").toDouble())
         assertEquals(PetalLanes.ATOM_LEN.toLong(), constants.number("atom_len"))
@@ -188,6 +188,7 @@ class PetalStreamFixtureTest {
         assertEquals(PetalPalette.DEFAULT.background, rgb("background"))
         assertEquals(PetalPalette.DEFAULT.light, rgb("light"))
         assertEquals(PetalPalette.DEFAULT.pink, rgb("pink"))
+        assertEquals(PetalPalette.DEFAULT.ice, rgb("ice"))
         assertEquals(PetalPalette.DEFAULT.backdrop, rgb("backdrop"))
         assertEquals(PetalPalette.DEFAULT.ink, rgb("ink"))
     }

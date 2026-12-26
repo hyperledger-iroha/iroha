@@ -27,7 +27,7 @@ fn fixture() -> (WsvHost, IVM, ContractAddress, AccountId) {
         DataSpaceId::UNIVERSAL,
     )
     .unwrap();
-    let program = kotodama_lang::compiler::Compiler::new_c10()
+    let program = kotodama_lang::compiler::Compiler::new()
         .compile_source(
             "seiyaku Grants {
                 permission Member;

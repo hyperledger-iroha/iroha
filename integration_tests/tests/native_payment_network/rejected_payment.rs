@@ -27,7 +27,7 @@ use iroha_data_model::{
 };
 use std::collections::BTreeMap;
 
-fn evidence(block: &SignedBlock, input: u32) -> Result<CommittedTransaction> {
+pub(super) fn evidence(block: &SignedBlock, input: u32) -> Result<CommittedTransaction> {
     let entrypoint = block
         .network_entrypoint_at(usize::try_from(input)?)
         .ok_or_else(|| eyre!("original signed input is absent"))?
@@ -118,14 +118,14 @@ pub(super) async fn authenticate_rejection(
     ensure!((2..=3).contains(&height));
     let next = trusted.authenticated_height().unwrap_or(0) + 1;
     for candidate_height in next..=height {
-        let proof = client
+        let (_, verified) = client
             .client()
-            .get_sumeragi_finality_proof_async(
+            .read_sumeragi_finality_proof_response_async(
                 NonZeroU64::new(candidate_height).unwrap(),
                 SumeragiRootScope::Global,
             )
-            .await?;
-        let verified = trusted.verify(&proof)?;
+            .await?
+            .verify_next(&mut trusted)?;
         if candidate_height != height {
             continue;
         }
@@ -265,18 +265,20 @@ fn check_principal_and_fees(
     Ok(())
 }
 
-async fn require_idle(network: &Network, height: u64) -> Result<()> {
-    let end = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < end {
+async fn require_idle(network: &Network, height: u64, budget: Duration) -> Result<()> {
+    // Three seconds is the minimum quiet interval. Allow the last complete
+    // round to straddle it, with one observation deadline for all peers.
+    let deadline = tokio::time::Instant::now() + budget;
+    status_poll::observe_idle_until(deadline, Duration::from_secs(3), |end| async move {
         for peer in network.validators() {
             ensure!(
                 status_poll::read_until(end, || peer.status()).await?.blocks == height,
                 "read-only rejection recovery produced successor traffic"
             );
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[test]
@@ -336,7 +338,7 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
             ..NativePaymentRunOptions::default()
         };
         let gateway = network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
-        ensure!(rt.block_on(gateway.client().status().get())?.blocks == 1);
+        ensure!(status_poll::read_client(&rt, &gateway)?.blocks == 1);
         let operation = gateway.account_client().native_payment(
             request.clone(),
             Arc::new(FileWorkflowStorage::open_or_create(
@@ -352,6 +354,16 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
             &network, &wire, &selected, &request, identity, 2,
         ))?;
         check_principal_and_fees(&network, &payer, &recipient, 1)?;
+        let first_attempt = [original_hash];
+        let expected = allowance::Expected::Rejected {
+            request: &request,
+            attempts: &first_attempt,
+        };
+        let original_context = rt.block_on(allowance::audit(
+            &network,
+            allowance::Phase::BeforeRestart,
+            expected,
+        ))?;
         let error = rt.block_on(operation.resume(&options)).expect_err(
             "resume must not reinterpret a retained rejected carrier as successful payment",
         );
@@ -366,11 +378,12 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
             repeat.steps[0].identities == first.steps[0].identities,
             "same journal/default policy must not create another paid rejected carrier"
         );
-        rt.block_on(require_idle(&network, 2))?;
+        let idle_budget = options.workflow.observation_timeout;
+        rt.block_on(require_idle(&network, 2, idle_budget))?;
         drop(operation);
         drop(gateway);
         rt.block_on(network.shutdown());
-        rt.block_on(network.start_all())?;
+        rt.block_on(network.restart_with_first_validator_layer(&Default::default()))?;
         rt.block_on(wait_for_applied_height(&network, 2))?;
         rt.block_on(async {
             for (peer, old) in network.validators().iter().zip(&pids) {
@@ -434,8 +447,15 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
             still_unsubmitted.receipt.is_none() && still_unsubmitted.carrier.is_none(),
             "refused resume must not create a signed identity or fee-producing carrier"
         );
-        rt.block_on(require_idle(&network, 2))?;
+        rt.block_on(require_idle(&network, 2, idle_budget))?;
         check_principal_and_fees(&network, &payer, &recipient, 1)?;
+        ensure!(
+            rt.block_on(allowance::audit(
+                &network,
+                allowance::Phase::AfterRestart,
+                expected
+            ))? == original_context
+        );
         // This is an explicit second business attempt. Failed execution did not
         // create a successful settlement receipt, so a new gateway may sign and
         // pay again. We deliberately do not claim exactly-once rejection fees.
@@ -456,7 +476,15 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
         ensure!(rt.block_on(resumed.recover(&options))?.receipt.is_none());
         ensure!(rt.block_on(fresh.recover(&options))?.receipt.is_none());
         check_principal_and_fees(&network, &payer, &recipient, 2)?;
-        rt.block_on(require_idle(&network, 3))?;
+        rt.block_on(allowance::audit(
+            &network,
+            allowance::Phase::AfterRestart,
+            allowance::Expected::Rejected {
+                request: &request,
+                attempts: &[original_hash, second_hash],
+            },
+        ))?;
+        rt.block_on(require_idle(&network, 3, idle_budget))?;
         Ok(())
     })();
     rt.block_on(network.shutdown_and_release());

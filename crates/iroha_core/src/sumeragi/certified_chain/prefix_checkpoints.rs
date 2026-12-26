@@ -215,6 +215,7 @@ impl QueryCertifiedChain<'_> {
     pub(crate) fn resume_proof_prefix(
         &self,
         checkpoint: &ChargedShared<PrefixCheckpoint>,
+        scope: Option<QueryWireScope>,
     ) -> Result<bool, ExecutionAttemptError<ChainReadError>> {
         if self.proof_source_genesis.is_none()
             || checkpoint.height <= GENESIS_HEIGHT
@@ -238,20 +239,29 @@ impl QueryCertifiedChain<'_> {
         if cursor.is_some() {
             return Ok(false);
         }
-        let block = self.source.block(checkpoint.height)?;
-        if block.hash() != checkpoint.block_hash
-            || block.canonical_wire_identity().ok() != Some(checkpoint.wire)
+        let (frame, raw) = self.original(checkpoint.height, scope)?;
+        drop(raw);
+        if frame.block().hash() != checkpoint.block_hash
+            || frame.stored_identity().ok() != Some(checkpoint.wire)
         {
             return Ok(false);
         }
         let mut validation = EpochValidationScope::new();
-        let tip =
-            read_frame_with_validation(block, checkpoint.height, self.root_scope, &mut validation)?;
+        let (tip, _) = read_frame_capturing_payload(
+            frame,
+            checkpoint.height,
+            self.root_scope,
+            &mut validation,
+            None,
+            None,
+        )?;
         admit_schedule_clone(checkpoint.schedule.canonical(), checkpoint.height)?;
+        let schedule = checkpoint.schedule.canonical().clone();
+        schedule_custody::check_prefix(&schedule)?;
         *cursor = Some(query_reader::QueryPrefix {
             tip: ParentProjection::from_original(&tip),
             wire: Some(checkpoint.wire),
-            schedule: checkpoint.schedule.canonical().clone(),
+            schedule,
             authority: PrefixAuthority::Retained(checkpoint.authority.clone()),
             validation,
             proof_source: Some(checkpoint.proof_source),

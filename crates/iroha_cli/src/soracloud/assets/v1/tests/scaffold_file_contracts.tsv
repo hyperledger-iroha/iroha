@@ -109,8 +109,8 @@ init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/README
 init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/README.md	deletion_workflow_template.json
 init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/README.md	AUTH_CAPABILITY_MAP_JSON
 init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/README.md	AUTH_REQUIRE_EXTERNAL_SHARED_STATE
-init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/api/server.mjs	/pii/api/auth/challenge
-init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/api/server.mjs	/pii/api/auth/login
+init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/api/server.mjs	/api/pii/auth/challenge
+init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/api/server.mjs	/api/pii/auth/login
 init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/api/server.mjs	requireAuthenticatedSession
 init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/api/server.mjs	pii.records.read
 init_pii_app_template_scaffolds_private_policy_workflows	contains	pii-app/api/server.mjs	pii.consent.grant
@@ -147,7 +147,7 @@ app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	
 app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	README.md	workspace_scripts
 app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	README.md	root `hostname`
 app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	README.md	child service scripts
-app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	README.md	iroha soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
+app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	README.md	iroha --config "$IROHA_CONFIG" soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
 app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	README.md	Torii control-plane status
 app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	README.md	publish projection
 app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	README.md	top-level `routes` split
@@ -199,14 +199,14 @@ app_init_split_app_template_scaffolds_live_and_vault_services	contains	services/
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	services/vault/README.md	koto build
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	/sorafs/cid/
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	share `/api` on the host origin
-app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	without manual pin
-app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	SSH-only steps
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	iroha soracloud app preseed
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	service preseed-host
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	app plan
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	workspace_dir
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	workspace_scripts
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	root `hostname`
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	child service scripts
-app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	iroha soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	iroha --config "$IROHA_CONFIG" soracloud app status --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	Torii control-plane status
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	publish projection
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	top-level mixed `routes` split
@@ -224,10 +224,11 @@ app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	./doctor.sh
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	./release.sh
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	app doctor --manifest ./app_manifest.json
-app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	app release --manifest ./app_manifest.json
-app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	app doctor --manifest ./app_manifest.json
-app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	app release --manifest ./app_manifest.json
-app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	TORII_URL=http://127.0.0.1:8080 ./release.sh
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	iroha soracloud app release
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	--inrou-host-receipt "$HOME/private/host-3.json"
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	--receipt-out "$HOME/private/release.json"
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	iroha --config "$IROHA_CONFIG" soracloud wait --receipt "$HOME/private/release.json" --torii-url "$TORII_URL"
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	services/live
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	services/vault
 app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	services/live/container_manifest.json
@@ -263,6 +264,10 @@ app_init_split_app_existing_repo_template_omits_starter_sources	excludes	build-a
 app_init_split_app_existing_repo_template_omits_starter_sources	excludes	build-and-sync.sh	services/live
 app_init_split_app_existing_repo_template_omits_starter_sources	excludes	build-and-sync.sh	services/vault
 app_init_split_app_existing_repo_template_omits_starter_sources	contains	README.md	Existing-Repo Template
+app_init_split_app_existing_repo_template_omits_starter_sources	contains	README.md	export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
+app_init_split_app_existing_repo_template_omits_starter_sources	contains	README.md	--inrou-host-receipt "$HOME/private/host-3.json"
+app_init_split_app_existing_repo_template_omits_starter_sources	contains	README.md	--receipt-out "$HOME/private/release.json"
+app_init_split_app_existing_repo_template_omits_starter_sources	contains	README.md	iroha --config "$IROHA_CONFIG" soracloud wait --receipt "$HOME/private/release.json" --torii-url "$TORII_URL"
 app_init_split_app_existing_repo_template_omits_starter_sources	contains	README.md	does not generate starter source
 app_init_split_app_existing_repo_template_omits_starter_sources	contains	README.md	replace `build-and-sync.sh`
 app_init_split_app_existing_repo_template_omits_starter_sources	excludes	README.md	./dev.sh
@@ -295,30 +300,28 @@ init_http_service_template_scaffolds_inrou_service	excludes	http-service/README.
 init_http_service_template_scaffolds_inrou_service	excludes	http-service/README.md	IROHA_CARGO_HOME
 init_http_service_template_scaffolds_inrou_service	excludes	http-service/README.md	IROHA_CARGO_TARGET_DIR
 init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud service dev --container ./container_manifest.json --service ./service_manifest.json
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	wrappers return the same route, handler-count, replica, and
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	return the same route, handler-count,
 init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud service build --container ./container_manifest.json --service ./service_manifest.json
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	TORII_URL=http://127.0.0.1:8080 ./deploy.sh
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud service deploy --container ./container_manifest.json --service ./service_manifest.json --bundle-file ./http-service/build/http-service.tgz --sorafs-retention-epoch 2000000000 --torii-url http://127.0.0.1:8080
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	direct `iroha soracloud service deploy` and `upgrade` commands also keep the
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	TORII_URL=http://127.0.0.1:8080 ./upgrade.sh
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud service upgrade --container ./container_manifest.json --service ./service_manifest.json --bundle-file ./http-service/build/http-service.tgz --sorafs-retention-epoch 2000000000 --torii-url http://127.0.0.1:8080
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud service status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud service preseed
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	service preseed-host
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha --config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER" soracloud service deploy-workspace
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	run `./upgrade.sh` with
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha --config "$IROHA_CONFIG" soracloud wait --receipt "$HOME/private/release.json" --torii-url "$TORII_URL"
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	--inrou-host-receipt "$HOME/private/host-3.json"
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	--receipt-out "$HOME/private/release.json"
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha --config "$IROHA_CONFIG" soracloud service status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
 init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	status` is driven from `--container` plus `--service`
 init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	## Service control-plane commands
 init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	`service_plan` projection that `plan` reports
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud service config-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud service secret-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud service rollback --container ./container_manifest.json --service ./service_manifest.json --target-version <VERSION> --torii-url http://127.0.0.1:8080
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha --config "$IROHA_CONFIG" soracloud service config-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha --config "$IROHA_CONFIG" soracloud service secret-status --container ./container_manifest.json --service ./service_manifest.json --torii-url http://127.0.0.1:8080
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha --config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER" soracloud service rollback
 init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	Inrou upgrades are atomic exact-revision replacements in the first release.
 init_http_service_template_scaffolds_inrou_service	excludes	http-service/README.md	iroha soracloud service rollout
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	hf join
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	hf status
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	training-job-*
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	model artifact-*
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	model weight-*
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	model upload-register
-init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	model upload-status
-init_http_service_template_scaffolds_inrou_service	contains	deploy.sh	soracloud service deploy
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud hf --help
+init_http_service_template_scaffolds_inrou_service	contains	http-service/README.md	iroha soracloud model --help
+init_http_service_template_scaffolds_inrou_service	contains	deploy.sh	soracloud service deploy-workspace
 init_http_service_template_scaffolds_inrou_service	contains	deploy.sh	--bundle-file "$SCRIPT_DIR/http-service/build/http-service.tgz"
 init_http_service_template_scaffolds_inrou_service	contains	deploy.sh	--sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH"
 init_http_service_template_scaffolds_inrou_service	contains	deploy.sh	${BASH_SOURCE[0]}
@@ -349,10 +352,9 @@ init_http_service_template_scaffolds_inrou_service	contains	release.sh	IROHA_BIN
 init_http_service_template_scaffolds_inrou_service	contains	release.sh	IROHA_BIN_SHA256
 init_http_service_template_scaffolds_inrou_service	excludes	release.sh	IROHA_MANIFEST_PATH
 init_http_service_template_scaffolds_inrou_service	contains	release.sh	exec "${IROHA_CMD[@]}"
-init_http_service_template_scaffolds_inrou_service	contains	upgrade.sh	soracloud service upgrade
+init_http_service_template_scaffolds_inrou_service	contains	upgrade.sh	soracloud service upgrade-workspace
 init_http_service_template_scaffolds_inrou_service	contains	upgrade.sh	--bundle-file "$SCRIPT_DIR/http-service/build/http-service.tgz"
 init_http_service_template_scaffolds_inrou_service	contains	upgrade.sh	--sorafs-retention-epoch "$SORAFS_RETENTION_EPOCH"
-init_http_service_template_scaffolds_inrou_service	contains	upgrade.sh	"$SCRIPT_DIR/build-and-sync.sh"
 init_http_service_template_scaffolds_inrou_service	contains	upgrade.sh	IROHA_BIN
 init_http_service_template_scaffolds_inrou_service	contains	upgrade.sh	IROHA_BIN_SHA256
 init_http_service_template_scaffolds_inrou_service	excludes	upgrade.sh	IROHA_MANIFEST_PATH
@@ -378,13 +380,13 @@ app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	
 app_init_single_api_template_scaffolds_admissible_root_binding_service	excludes	release.sh	--skip-build
 app_init_single_api_template_scaffolds_admissible_root_binding_service	excludes	release.sh	"$SCRIPT_DIR/doctor.sh"
 app_init_single_api_template_scaffolds_admissible_root_binding_service	excludes	README.md	iroha soracloud app deploy
-app_init_single_api_template_scaffolds_admissible_root_binding_service	excludes	README.md	iroha soracloud app upgrade
+app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	README.md	app upgrade
 app_init_single_api_template_scaffolds_admissible_root_binding_service	excludes	README.md	app doctor --manifest ./app_manifest.json --dry-run
 app_init_split_app_template_scaffolds_live_and_vault_services	missing	deploy.sh
 app_init_split_app_template_scaffolds_live_and_vault_services	missing	upgrade.sh
 app_init_split_app_template_scaffolds_live_and_vault_services	excludes	release.sh	--skip-build
 app_init_split_app_template_scaffolds_live_and_vault_services	excludes	README.md	iroha soracloud app deploy
-app_init_split_app_template_scaffolds_live_and_vault_services	excludes	README.md	iroha soracloud app upgrade
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	README.md	soracloud app upgrade
 app_init_split_app_template_scaffolds_live_and_vault_services	excludes	README.md	app doctor --manifest ./app_manifest.json --dry-run
 app_init_split_app_existing_repo_template_omits_starter_sources	missing	deploy.sh
 app_init_split_app_existing_repo_template_omits_starter_sources	missing	upgrade.sh
@@ -415,3 +417,27 @@ init_hayahi_app_template_scaffolds_real_ivm_api_project	contains	hayahi-app/buil
 init_hayahi_app_template_scaffolds_real_ivm_api_project	contains	hayahi-app/build.sh	KOTO_BIN_SHA256
 init_hayahi_app_template_scaffolds_real_ivm_api_project	excludes	hayahi-app/build.sh	command -v koto
 init_hayahi_app_template_scaffolds_real_ivm_api_project	excludes	hayahi-app/build.sh	cargo
+init_http_service_template_scaffolds_inrou_service	contains	deploy.sh	--config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER"
+init_http_service_template_scaffolds_inrou_service	contains	deploy.sh	--api-token-file "$API_TOKEN_FILE"
+init_http_service_template_scaffolds_inrou_service	excludes	deploy.sh	--api-token "
+init_http_service_template_scaffolds_inrou_service	excludes	deploy.sh	{publisher}
+init_http_service_template_scaffolds_inrou_service	contains	upgrade.sh	--config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER"
+init_http_service_template_scaffolds_inrou_service	contains	upgrade.sh	--api-token-file "$API_TOKEN_FILE"
+init_http_service_template_scaffolds_inrou_service	excludes	upgrade.sh	--api-token "
+init_http_service_template_scaffolds_inrou_service	excludes	upgrade.sh	{publisher}
+init_http_service_template_scaffolds_inrou_service	contains	release.sh	--config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER"
+init_http_service_template_scaffolds_inrou_service	contains	release.sh	--api-token-file "$API_TOKEN_FILE"
+init_http_service_template_scaffolds_inrou_service	excludes	release.sh	--api-token "
+init_http_service_template_scaffolds_inrou_service	excludes	release.sh	{publisher}
+app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	release.sh	--config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER"
+app_init_single_api_template_scaffolds_admissible_root_binding_service	contains	release.sh	--api-token-file "$API_TOKEN_FILE"
+app_init_single_api_template_scaffolds_admissible_root_binding_service	excludes	release.sh	--api-token "
+app_init_single_api_template_scaffolds_admissible_root_binding_service	excludes	release.sh	{publisher}
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	release.sh	--config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER"
+app_init_split_app_template_scaffolds_live_and_vault_services	contains	release.sh	--api-token-file "$API_TOKEN_FILE"
+app_init_split_app_template_scaffolds_live_and_vault_services	excludes	release.sh	--api-token "
+app_init_split_app_template_scaffolds_live_and_vault_services	excludes	release.sh	{publisher}
+app_init_split_app_existing_repo_template_omits_starter_sources	contains	release.sh	--config "$IROHA_CONFIG" --fee-payer "$IROHA_FEE_PAYER"
+app_init_split_app_existing_repo_template_omits_starter_sources	contains	release.sh	--api-token-file "$API_TOKEN_FILE"
+app_init_split_app_existing_repo_template_omits_starter_sources	excludes	release.sh	--api-token "
+app_init_split_app_existing_repo_template_omits_starter_sources	excludes	release.sh	{publisher}

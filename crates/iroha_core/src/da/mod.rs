@@ -25,7 +25,7 @@ use iroha_crypto::Hash;
 use iroha_crypto::HashOf;
 use iroha_data_model::{
     NetworkId,
-    account::{AccountController, AccountId},
+    account::{AccountClass, AccountController, AccountId},
     da::{
         commitment::{
             DaCommitmentBundle, DaCommitmentKey, DaCommitmentRecord, DaProofPolicyBundle,
@@ -40,6 +40,7 @@ pub use proofs::{
     DaPinIntentProofVerificationError, DaProofVerificationError, build_da_commitment_proof,
     build_da_pin_intent_proof, verify_da_commitment_proof, verify_da_pin_intent_proof,
 };
+pub use proposal_queue::is_refused_da_candidate;
 pub use replay_cache::{
     LaneEpoch, ReplayCache, ReplayCacheConfig, ReplayFingerprint, ReplayInsertOutcome, ReplayKey,
     ReplayPrimeError, ReplayReservation,
@@ -48,7 +49,7 @@ pub use shard_cursor::{
     DaShardCursor, DaShardCursorError, DaShardCursorIndex, DaShardCursorJournal, LaneShardCursor,
     ShardCursorJournalError,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 /// Errors returned when a DA commitment violates the configured lane proof policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -329,6 +330,12 @@ pub enum DaPinIntentValidationError {
         /// Sequence number that failed validation.
         sequence: u64,
     },
+    /// This build has no implementation to verify a witness, and no other check refused the
+    /// bundle. Not a verdict on the bundle: a node with the implementation checks the same
+    /// witnesses, so block validation defers
+    /// (`ExecutionDeferral::CryptoImplementationUnavailable`).
+    #[error("this node cannot verify a DA witness: {0}")]
+    CryptoImplementationUnavailable(iroha_crypto::UnsupportedImplementation),
     /// Signed witnesses do not satisfy the committed account controller.
     #[error(
         "DA ingest authorization for owner {owner} does not satisfy its committed account controller"
@@ -562,23 +569,31 @@ pub fn enforce_committed_proof_policy(
 pub fn validate_committed_proof_policy_bundle(
     bundle: &DaProofPolicyBundle,
 ) -> Result<(), DaProofPolicyError> {
+    try_validate_committed_proof_policy_bundle(bundle).expect("DA proof policies must encode")
+}
+
+/// Validate the advertised version, internal policy hash and lane uniqueness in order.
+/// The outer result preserves the original encoding refusal for a metered caller.
+pub(crate) fn try_validate_committed_proof_policy_bundle(
+    bundle: &DaProofPolicyBundle,
+) -> Result<Result<(), DaProofPolicyError>, norito::Error> {
     if bundle.version() != DaProofPolicyBundle::VERSION_V1 {
-        return Err(DaProofPolicyError::UnsupportedPolicyBundleVersion {
+        return Ok(Err(DaProofPolicyError::UnsupportedPolicyBundleVersion {
             version: bundle.version(),
-        });
+        }));
     }
-    if DaProofPolicyBundle::new(bundle.policies().to_vec()).policy_hash() != bundle.policy_hash() {
-        return Err(DaProofPolicyError::PolicyBundleHashMismatch);
+    if bundle.try_recompute_policy_hash()? != bundle.policy_hash() {
+        return Ok(Err(DaProofPolicyError::PolicyBundleHashMismatch));
     }
     let mut lanes = BTreeSet::new();
     for policy in bundle.policies() {
         if !lanes.insert(policy.lane_id) {
-            return Err(DaProofPolicyError::DuplicateLanePolicy {
+            return Ok(Err(DaProofPolicyError::DuplicateLanePolicy {
                 lane: policy.lane_id,
-            });
+            }));
         }
     }
-    Ok(())
+    Ok(Ok(()))
 }
 #[cfg(test)]
 fn active_lane_config_entry(
@@ -794,6 +809,7 @@ pub fn sanitize_pin_intents(
     sanitize_pin_intents_with_lane_check(
         intents,
         |lane_id| lane_config.entry(lane_id).is_some(),
+        None,
         account_exists,
     )
 }
@@ -814,6 +830,7 @@ pub fn sanitize_pin_intents_against_nexus(
     sanitize_pin_intents_with_lane_check(
         intents,
         |lane_id| context.require_active_lane(lane_id).is_ok(),
+        None,
         account_exists,
     )
 }
@@ -821,7 +838,10 @@ pub fn sanitize_pin_intents_against_nexus(
 ///
 /// Returns `(kept, rejected)` where `kept` contains intents that passed
 /// validation and `rejected` lists every validation failure. Autoscale elastic
-/// lanes are only active after their declared creation height.
+/// lanes are only active after their declared creation height. No witness signature and no
+/// network is checked here: block validation checks both, in
+/// [`validate_pin_intent_bundle_against_nexus_at_height`] and
+/// [`validate_pin_intent_authorizations`], and every other caller reads committed blocks.
 pub fn sanitize_pin_intents_against_nexus_at_height(
     intents: impl IntoIterator<Item = iroha_data_model::da::pin_intent::DaPinIntent>,
     nexus: &Nexus,
@@ -839,12 +859,18 @@ pub fn sanitize_pin_intents_against_nexus_at_height(
                 .require_active_lane_at_height(lane_id, block_height)
                 .is_ok()
         },
+        None,
         account_exists,
     )
 }
+/// The filter behind every sanitizer. With `expected_network`, an intent signed for another
+/// network is rejected after the tuple and scope checks and before the payload and owner
+/// checks, the order of `specs/account_id_commitment.md` section 9.4; committed blocks pass
+/// `None`, since their validation completed that check.
 fn sanitize_pin_intents_with_lane_check(
     intents: impl IntoIterator<Item = iroha_data_model::da::pin_intent::DaPinIntent>,
     mut lane_is_active: impl FnMut(LaneId) -> bool,
+    expected_network: Option<NetworkId>,
     account_exists: impl Fn(&AccountId) -> bool,
 ) -> (
     Vec<iroha_data_model::da::pin_intent::DaPinIntent>,
@@ -957,6 +983,18 @@ fn sanitize_pin_intents_with_lane_check(
             });
             continue;
         }
+        if let Some(expected) = expected_network
+            && authorization.network_id != expected
+        {
+            rejected.push(DaPinIntentValidationError::WrongNetwork {
+                lane: intent.lane_id,
+                epoch: intent.epoch,
+                sequence: intent.sequence,
+                expected,
+                actual: authorization.network_id,
+            });
+            continue;
+        }
         if authorization.payload_bytes == 0 {
             rejected.push(DaPinIntentValidationError::ZeroPayloadBytes {
                 lane: intent.lane_id,
@@ -965,17 +1003,14 @@ fn sanitize_pin_intents_with_lane_check(
             });
             continue;
         }
-        if !authorization.has_valid_canonical_signatures() {
-            rejected.push(DaPinIntentValidationError::InvalidAuthorizationSignatures {
-                lane: intent.lane_id,
-                epoch: intent.epoch,
-                sequence: intent.sequence,
-            });
-            continue;
-        }
-        // Pin-scope witnesses also sign the paired commitment's digest, which this
-        // pin-only filter cannot reach. `validate_pin_intent_authorizations` verifies them
-        // against the paired record; this filter makes no pin-scope signature claim.
+        // This filter verifies no witness signature. In block validation
+        // `validate_pin_intent_authorizations` follows it on every path: it binds the witnesses
+        // to the owner first, then verifies each set once and defers on a witness this build
+        // cannot verify. The other callers, World preparation and the Kura and checkpoint
+        // replay of DA indexes, read only committed blocks, whose witnesses that check already
+        // completed; the verdict does not depend on State, so recomputing it could only drop a
+        // committed intent on a node lacking a verifier (`specs/account_id_commitment.md`
+        // section 9.4). The State-dependent checks below still run.
         if !account_exists(&authorization.owner) {
             rejected.push(DaPinIntentValidationError::UnknownOwner {
                 lane: intent.lane_id,
@@ -1024,6 +1059,29 @@ fn pin_scope_matches_intent(intent: &iroha_data_model::da::pin_intent::DaPinInte
         && scope.alias == intent.alias
 }
 
+/// The position and member of `policy` whose key is `signer`, found by binary search in the
+/// policy's canonical member order: algorithm name, then key bytes
+/// (`MultisigPolicy::from_serialized` refuses any other order). A malformed signer key is no
+/// member.
+fn multisig_member<'policy>(
+    policy: &'policy iroha_data_model::account::MultisigPolicy,
+    signer: &iroha_crypto::PublicKey,
+) -> Option<(usize, &'policy iroha_data_model::account::MultisigMember)> {
+    fn order(key: &iroha_crypto::PublicKey) -> Option<(&'static str, &[u8])> {
+        key.borrowed_parts()
+            .ok()
+            .map(|(algorithm, bytes)| (algorithm.as_static_str(), bytes))
+    }
+    let wanted = order(signer)?;
+    let members = policy.members();
+    members
+        .binary_search_by(|member| order(member.public_key()).cmp(&Some(wanted)))
+        .ok()
+        .map(|index| (index, &members[index]))
+}
+/// Whether `witnesses` satisfy `controller` by their keys alone; no signature is read. Each
+/// member counts once: a set that names a member twice is refused here, before any signature
+/// work, rather than having that member's weight counted twice.
 fn witnesses_satisfy_controller<T>(
     witnesses: &[T],
     signer: impl Fn(&T) -> &iroha_crypto::PublicKey,
@@ -1034,11 +1092,12 @@ fn witnesses_satisfy_controller<T>(
             matches!(witnesses, [witness] if signer(witness) == signatory)
         }
         AccountController::Multisig(policy) => {
+            let mut named = BTreeSet::new();
             let Some(weight) = witnesses.iter().try_fold(0_u32, |accumulated, witness| {
-                let member = policy
-                    .members()
-                    .iter()
-                    .find(|member| member.public_key() == signer(witness))?;
+                let (index, member) = multisig_member(policy, signer(witness))?;
+                if !named.insert(index) {
+                    return None;
+                }
                 accumulated.checked_add(u32::from(member.weight()))
             }) else {
                 return false;
@@ -1047,63 +1106,261 @@ fn witnesses_satisfy_controller<T>(
         }
     }
 }
-fn authorization_satisfies_controller(
-    authorization: &iroha_data_model::da::ingest::DaIngestAuthorizationV1,
-    controller: &AccountController,
-) -> bool {
-    if !authorization.has_valid_canonical_signatures() {
-        return false;
-    }
-    witnesses_satisfy_controller(
-        &authorization.signatures,
-        |witness| &witness.signer,
-        controller,
-    )
+/// The rule a pin owner's signature witnesses satisfy (`specs/account_id_commitment.md`
+/// section 7.1).
+enum PinOwnerRule {
+    /// A single-key owner: exactly one witness, whose key is the owner's
+    /// (`AccountId::new(key) == owner`). No record is read.
+    SingleKey,
+    /// A multisig owner: the witnesses' weight under its recorded controller reaches the
+    /// threshold.
+    Recorded(AccountController),
+    /// A protocol owner, for which no key signs.
+    Protocol,
 }
-fn pin_scope_authorization_satisfies_controller(
-    authorization: &iroha_data_model::da::ingest::DaPinScopeAuthorizationV1,
-    commitment_digest: &iroha_data_model::da::types::BlobDigest,
-    controller: &AccountController,
-) -> bool {
-    if !authorization.has_valid_canonical_signatures(commitment_digest) {
-        return false;
+impl PinOwnerRule {
+    /// The rule for `owner`, reading the controller record only for a multisig owner; `None`
+    /// when a multisig owner has no record.
+    fn resolve(
+        owner: &AccountId,
+        owner_controller: impl Fn(&AccountId) -> Option<AccountController>,
+    ) -> Option<Self> {
+        match owner.class() {
+            AccountClass::SingleKey => Some(Self::SingleKey),
+            AccountClass::Multisig => owner_controller(owner).map(Self::Recorded),
+            AccountClass::Protocol => Some(Self::Protocol),
+        }
     }
-    witnesses_satisfy_controller(
-        &authorization.signatures,
-        |witness| &witness.signer,
-        controller,
-    )
+    fn satisfied_by<T>(
+        &self,
+        owner: &AccountId,
+        witnesses: &[T],
+        signer: impl Fn(&T) -> &iroha_crypto::PublicKey,
+    ) -> bool {
+        match self {
+            Self::SingleKey => {
+                matches!(witnesses, [witness] if owner.bind_signer_key(signer(witness)).is_ok())
+            }
+            Self::Recorded(controller) => {
+                witnesses_satisfy_controller(witnesses, signer, controller)
+            }
+            Self::Protocol => false,
+        }
+    }
+}
+/// Why a pin intent's witnesses cannot authorize its owner, judged by their keys alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinOwnerWitnessRefusal {
+    /// The owner is not registered, or a multisig owner has no controller record.
+    UnknownOwner,
+    /// The ingest authorization's witnesses do not satisfy the owner's rule.
+    UnauthorizedOwner,
+    /// The pin scope's witnesses do not satisfy the owner's rule.
+    UnauthorizedPinScopeOwner,
+}
+/// Check a pin intent's witness sets against its owner's rule by their keys alone, the rule
+/// block validation applies before any signature work (`specs/account_id_commitment.md`
+/// sections 7.1 and 9.4): a single-key owner needs exactly one witness that binds it, a multisig
+/// owner every signer a distinct member of its recorded controller with weight at least the
+/// threshold, and a protocol owner is never authorized. `scope_signers` is `None` while no
+/// pin-scope set exists yet. Torii runs this before it persists an ingest, so a set Core would
+/// refuse is refused at ingest instead of being queued and refused at every proposal.
+///
+/// # Errors
+///
+/// The first refusal, in block validation's order: owner, authorization set, pin-scope set.
+pub fn check_pin_owner_witnesses(
+    owner: &AccountId,
+    authorization_signers: &[iroha_data_model::da::ingest::DaIngestSignatureV1],
+    scope_signers: Option<&[iroha_data_model::da::ingest::DaPinScopeSignatureV1]>,
+    owner_registered: impl Fn(&AccountId) -> bool,
+    owner_controller: impl Fn(&AccountId) -> Option<AccountController>,
+) -> Result<(), PinOwnerWitnessRefusal> {
+    let rule = owner_registered(owner)
+        .then(|| PinOwnerRule::resolve(owner, &owner_controller))
+        .flatten()
+        .ok_or(PinOwnerWitnessRefusal::UnknownOwner)?;
+    if !rule.satisfied_by(owner, authorization_signers, |witness| &witness.signer) {
+        return Err(PinOwnerWitnessRefusal::UnauthorizedOwner);
+    }
+    if scope_signers
+        .is_some_and(|scope| !rule.satisfied_by(owner, scope, |witness| &witness.signer))
+    {
+        return Err(PinOwnerWitnessRefusal::UnauthorizedPinScopeOwner);
+    }
+    Ok(())
+}
+/// The commitment record each intent's pin-scope witnesses sign: the first record with the
+/// intent's lane, epoch and sequence.
+///
+/// A canonical section is strictly ascending by that tuple and pairs the record at the intent's
+/// own index (`proposal_queue::validate_pairs`), so that record is taken without a search: every
+/// record before it has a smaller tuple, so it is the first match. Any other section is indexed
+/// once by first occurrence, which keeps the first-match answer of a malformed section. The
+/// lookups cost O(n) for canonical pairs and O(n log n) otherwise, never a scan per intent; no
+/// small protocol bound limits a section (`MAX_DA_BUNDLE_LOCATIONS`).
+struct PairedRecords<'a> {
+    records: &'a [DaCommitmentRecord],
+    /// `records[..ascending]` is strictly ascending by lane, epoch and sequence.
+    ascending: usize,
+    first: Option<BTreeMap<(LaneId, u64, u64), &'a DaCommitmentRecord>>,
+}
+impl<'a> PairedRecords<'a> {
+    fn new(records: &'a [DaCommitmentRecord]) -> Self {
+        let ascending = if records.is_empty() {
+            0
+        } else {
+            1 + records
+                .windows(2)
+                .take_while(|pair| Self::key(&pair[0]) < Self::key(&pair[1]))
+                .count()
+        };
+        Self {
+            records,
+            ascending,
+            first: None,
+        }
+    }
+    fn key(record: &DaCommitmentRecord) -> (LaneId, u64, u64) {
+        (record.lane_id, record.epoch, record.sequence)
+    }
+    /// The first record with `key`, for the intent at `index`.
+    fn get(&mut self, index: usize, key: (LaneId, u64, u64)) -> Option<&'a DaCommitmentRecord> {
+        let records = self.records;
+        if index < self.ascending && Self::key(&records[index]) == key {
+            return Some(&records[index]);
+        }
+        self.first
+            .get_or_insert_with(|| {
+                let mut first = BTreeMap::new();
+                for record in records {
+                    first.entry(Self::key(record)).or_insert(record);
+                }
+                first
+            })
+            .get(&key)
+            .copied()
+    }
+}
+/// Run the signature work of one DA witness set of `witnesses` entries. Every Core check of a
+/// DA witness signature goes through here, so a test can count the witnesses handed to
+/// verification and stand in for a build that lacks an implementation (`witness_probe`).
+fn verify_witness_set(
+    witnesses: usize,
+    verify: impl FnOnce() -> Result<(), iroha_crypto::Error>,
+) -> Result<(), iroha_crypto::Error> {
+    #[cfg(test)]
+    if let Some(substitute) = witness_probe::record(witnesses) {
+        return substitute;
+    }
+    #[cfg(not(test))]
+    let _ = witnesses;
+    verify()
+}
+#[cfg(test)]
+pub(crate) mod witness_probe {
+    //! Count the DA witnesses this thread hands to verification, and answer as a build that
+    //! lacks an implementation while a [`Watch`] says so.
+    use std::cell::Cell;
+
+    use iroha_crypto::UnsupportedImplementation;
+
+    thread_local! {
+        static VERIFIED: Cell<usize> = const { Cell::new(0) };
+        static MISSING: Cell<Option<UnsupportedImplementation>> = const { Cell::new(None) };
+    }
+    pub(super) fn record(witnesses: usize) -> Option<Result<(), iroha_crypto::Error>> {
+        VERIFIED.with(|count| count.set(count.get() + witnesses));
+        MISSING
+            .with(Cell::get)
+            .map(|original| Err(iroha_crypto::Error::UnsupportedImplementation(original)))
+    }
+    /// Observe the witnesses handed to verification on this thread from now on.
+    pub(crate) struct Watch {
+        start: usize,
+        previous: Option<UnsupportedImplementation>,
+    }
+    impl Watch {
+        /// With `missing`, every set is answered as this build lacking that implementation.
+        pub(crate) fn new(missing: Option<UnsupportedImplementation>) -> Self {
+            Self {
+                start: VERIFIED.with(Cell::get),
+                previous: MISSING.with(|cell| cell.replace(missing)),
+            }
+        }
+        /// Witnesses handed to verification since this watch started.
+        pub(crate) fn verified(&self) -> usize {
+            VERIFIED.with(Cell::get) - self.start
+        }
+    }
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            MISSING.with(|cell| cell.set(self.previous));
+        }
+    }
+}
+/// Record a missing local implementation and go on; refuse at once on any other failure.
+///
+/// A missing implementation is no verdict on the witnesses, so the scan continues: a later
+/// completed refusal still refuses the bundle, as on a node with the implementation.
+fn witness_verdict(
+    verdict: Result<(), iroha_crypto::Error>,
+    unavailable: &mut Option<iroha_crypto::UnsupportedImplementation>,
+    refused: impl FnOnce() -> DaPinIntentValidationError,
+) -> Result<(), DaPinIntentValidationError> {
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(iroha_crypto::Error::UnsupportedImplementation(original)) => {
+            unavailable.get_or_insert(original);
+            Ok(())
+        }
+        Err(_) => Err(refused()),
+    }
 }
 /// Verify every pin-intent authorization against the exact network, committed account state
 /// and the paired commitment records of the same block.
 ///
 /// Every pin-scope witness signs the paired record's
-/// [`DaCommitmentRecord::pin_scope_digest`], so pin-scope witnesses and their controller are
-/// checked against the record of the same lane, epoch and sequence in `commitments`. An intent
-/// without such a record makes no pin-scope claim here: every block validation also runs
+/// [`DaCommitmentRecord::pin_scope_digest`], so pin-scope witnesses are verified against the
+/// record of the same lane, epoch and sequence in `commitments`. An intent without such a
+/// record makes no pin-scope signature claim here: every block validation also runs
 /// `proposal_queue::validate_pairs`, which refuses unpaired sections with
 /// [`DaPinIntentValidationError::CommitmentScopeMismatch`].
 ///
+/// The owner must be registered (`owner_registered`). A single-key owner is authorized by
+/// exactly one witness whose key is the owner's, without reading any record; a multisig owner by
+/// witness weight under its controller record (`owner_controller`), and a multisig owner without
+/// one is unknown; a protocol owner is never authorized (`specs/account_id_commitment.md`
+/// section 7.1).
+///
+/// Both witness sets of an intent are bound to its owner by their keys before any signature
+/// work, so a witness that cannot authorize the owner is refused as
+/// [`DaPinIntentValidationError::UnauthorizedOwner`] (or `UnauthorizedPinScopeOwner`) without
+/// being verified, whether or not this build could verify it. Each set is then verified once.
+/// The verified witnesses are therefore bounded by the owner: one for a single-key owner, and
+/// for a multisig owner at most its recorded members (at most `u16::MAX`), since a set naming a
+/// member twice is refused by its keys.
+///
 /// # Errors
 ///
-/// Returns the first missing, cross-network, cryptographically invalid or
-/// controller-insufficient authorization. Call this before quota preparation.
+/// Returns the first missing, cross-network, controller-insufficient or cryptographically
+/// invalid authorization. Call this before quota preparation. When this build cannot verify a
+/// witness, the scan goes on, and only if no check refuses the bundle does it return
+/// [`DaPinIntentValidationError::CryptoImplementationUnavailable`] with the first missing
+/// implementation, for block validation to defer.
 pub fn validate_pin_intent_authorizations(
     bundle: &iroha_data_model::da::pin_intent::DaPinIntentBundle,
     commitments: Option<&DaCommitmentBundle>,
     expected_network_id: NetworkId,
-    account_controller: impl Fn(&AccountId) -> Option<AccountController>,
+    owner_registered: impl Fn(&AccountId) -> bool,
+    owner_controller: impl Fn(&AccountId) -> Option<AccountController>,
 ) -> Result<(), DaPinIntentValidationError> {
-    let records = commitments.map_or(&[][..], DaCommitmentBundle::commitments);
-    for intent in bundle.intents() {
+    let mut records =
+        PairedRecords::new(commitments.map_or(&[][..], DaCommitmentBundle::commitments));
+    let mut unavailable = None;
+    for (index, intent) in bundle.intents().iter().enumerate() {
         let authorization = &intent.authorization;
-        let commitment_digest = records
-            .iter()
-            .find(|record| {
-                (record.lane_id, record.epoch, record.sequence)
-                    == (intent.lane_id, intent.epoch, intent.sequence)
-            })
-            .map(DaCommitmentRecord::pin_scope_digest);
+        let scope_authorization = &intent.pin_scope_authorization;
         if authorization.lane_id != intent.lane_id
             || authorization.epoch != intent.epoch
             || authorization.sequence != intent.sequence
@@ -1137,51 +1394,64 @@ pub fn validate_pin_intent_authorizations(
                 sequence: intent.sequence,
             });
         }
-        if !authorization.has_valid_canonical_signatures() {
-            return Err(DaPinIntentValidationError::InvalidAuthorizationSignatures {
-                lane: intent.lane_id,
-                epoch: intent.epoch,
-                sequence: intent.sequence,
-            });
-        }
-        let Some(controller) = account_controller(&authorization.owner) else {
-            return Err(DaPinIntentValidationError::UnknownOwner {
+        check_pin_owner_witnesses(
+            &authorization.owner,
+            &authorization.signatures,
+            Some(&scope_authorization.signatures),
+            &owner_registered,
+            &owner_controller,
+        )
+        .map_err(|refusal| match refusal {
+            PinOwnerWitnessRefusal::UnknownOwner => DaPinIntentValidationError::UnknownOwner {
                 lane: intent.lane_id,
                 epoch: intent.epoch,
                 sequence: intent.sequence,
                 owner: authorization.owner.clone(),
-            });
-        };
-        if !authorization_satisfies_controller(authorization, &controller) {
-            return Err(DaPinIntentValidationError::UnauthorizedOwner {
-                owner: authorization.owner.clone(),
-            });
-        }
-        let Some(commitment_digest) = commitment_digest else {
+            },
+            PinOwnerWitnessRefusal::UnauthorizedOwner => {
+                DaPinIntentValidationError::UnauthorizedOwner {
+                    owner: authorization.owner.clone(),
+                }
+            }
+            PinOwnerWitnessRefusal::UnauthorizedPinScopeOwner => {
+                DaPinIntentValidationError::UnauthorizedPinScopeOwner {
+                    owner: authorization.owner.clone(),
+                }
+            }
+        })?;
+        witness_verdict(
+            verify_witness_set(authorization.signatures.len(), || {
+                authorization.verify_canonical_signatures()
+            }),
+            &mut unavailable,
+            || DaPinIntentValidationError::InvalidAuthorizationSignatures {
+                lane: intent.lane_id,
+                epoch: intent.epoch,
+                sequence: intent.sequence,
+            },
+        )?;
+        let Some(record) = records.get(index, (intent.lane_id, intent.epoch, intent.sequence))
+        else {
             // Unpaired: `proposal_queue::validate_pairs` refuses the section.
             continue;
         };
-        if !intent
-            .pin_scope_authorization
-            .has_valid_canonical_signatures(&commitment_digest)
-        {
-            return Err(DaPinIntentValidationError::InvalidPinScopeSignatures {
+        witness_verdict(
+            verify_witness_set(scope_authorization.signatures.len(), || {
+                scope_authorization.verify_canonical_signatures(&record.pin_scope_digest())
+            }),
+            &mut unavailable,
+            || DaPinIntentValidationError::InvalidPinScopeSignatures {
                 lane: intent.lane_id,
                 epoch: intent.epoch,
                 sequence: intent.sequence,
-            });
-        }
-        if !pin_scope_authorization_satisfies_controller(
-            &intent.pin_scope_authorization,
-            &commitment_digest,
-            &controller,
-        ) {
-            return Err(DaPinIntentValidationError::UnauthorizedPinScopeOwner {
-                owner: authorization.owner.clone(),
-            });
-        }
+            },
+        )?;
     }
-    Ok(())
+    unavailable.map_or(Ok(()), |original| {
+        Err(DaPinIntentValidationError::CryptoImplementationUnavailable(
+            original,
+        ))
+    })
 }
 /// Validate every pin intent against the exact committed producer/epoch policy.
 ///
@@ -1232,6 +1502,42 @@ pub fn validate_pin_intent_admission_policy(
     }
     Ok(())
 }
+#[cfg(test)]
+/// Exercise every insufficient operation allowance up to the first complete check.
+/// Keep the inner verdict separate from the outer scope's sticky refusal.
+pub(crate) fn sweep_da_commitment_encode_work(
+    check: impl Fn() -> Result<(), ivm::error::ExecutionDeferral>,
+) {
+    use ivm::error::ExecutionDeferral;
+    use norito::core::{BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal};
+    for max_operations in 0..(1 << 16) {
+        let mut observed = None;
+        let scope = norito::core::with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_operations,
+                max_depth: usize::MAX,
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+            },
+            || {
+                observed = Some(check());
+                Ok(())
+            },
+        );
+        match (scope, observed) {
+            (
+                Err(BoundedEncodeWorkError::Refused(EncodeWorkRefusal::Operations)),
+                Some(Err(ExecutionDeferral::ActiveMemoryCapacity)),
+            ) => {}
+            (Ok(()), Some(Ok(()))) if max_operations > 0 => return,
+            other => panic!(
+                "unexpected DA authentication outcome at {max_operations} operations: {other:?}"
+            ),
+        }
+    }
+    panic!("the DA fixture must authenticate within a finite work allowance");
+}
+
 #[cfg(test)]
 /// Build a canonically signed DA ingest authorization for unit-test pin intents.
 pub(crate) fn signed_test_ingest_authorization(
@@ -1388,7 +1694,13 @@ pub fn validate_pin_intent_bundle_against_nexus(
     }
     Ok(())
 }
-/// Validate a DA pin-intent bundle against active Nexus lane catalogs at a block height.
+/// Validate a proposal's DA pin-intent bundle against active Nexus lane catalogs at a block
+/// height and the network it is validated for.
+///
+/// Each intent's authorization is checked in the order of `specs/account_id_commitment.md`
+/// section 9.4: tuple, scope, `expected_network_id`, payload, then the owner's registration
+/// (`account_exists`), so an intent for another network is refused as
+/// [`DaPinIntentValidationError::WrongNetwork`] whether or not its owner is known here.
 ///
 /// # Errors
 ///
@@ -1397,6 +1709,7 @@ pub fn validate_pin_intent_bundle_against_nexus_at_height(
     bundle: &iroha_data_model::da::pin_intent::DaPinIntentBundle,
     nexus: &Nexus,
     block_height: u64,
+    expected_network_id: NetworkId,
     account_exists: impl Fn(&AccountId) -> bool,
 ) -> Result<(), DaPinIntentValidationError> {
     if bundle.version() != iroha_data_model::da::pin_intent::DaPinIntentBundle::VERSION_V1 {
@@ -1405,10 +1718,15 @@ pub fn validate_pin_intent_bundle_against_nexus_at_height(
         });
     }
     validate_pin_intent_bundle_len(bundle.intents().len())?;
-    let (canonical, rejected) = sanitize_pin_intents_against_nexus_at_height(
+    let context = ActiveLaneProofPolicyContext::new(nexus);
+    let (canonical, rejected) = sanitize_pin_intents_with_lane_check(
         bundle.intents().iter().cloned(),
-        nexus,
-        block_height,
+        |lane_id| {
+            context
+                .require_active_lane_at_height(lane_id, block_height)
+                .is_ok()
+        },
+        Some(expected_network_id),
         account_exists,
     );
     if let Some(error) = rejected.into_iter().next() {
@@ -2114,7 +2432,8 @@ mod proof_policy_tests {
             &bundle,
             Some(&commitments),
             expected,
-            |candidate| (candidate == &owner).then(|| owner.controller().clone()),
+            |candidate| candidate == &owner,
+            |_| unreachable!("a single-key owner reads no controller record"),
         )
         .expect_err("the same display label cannot bridge distinct genesis lineages");
         assert!(matches!(
@@ -2122,12 +2441,413 @@ mod proof_policy_tests {
             DaPinIntentValidationError::WrongNetwork { actual, .. } if actual == foreign
         ));
     }
+    /// Every build with `iroha_core` has every verifier, so no real witness reaches a missing
+    /// implementation: the scan is checked on the verifiers' results, and the block carrier on
+    /// the error the scan returns.
+    #[test]
+    fn a_witness_this_build_cannot_verify_defers_unless_another_witness_is_refused() {
+        use iroha_crypto::{Algorithm, CryptoOperation, Error, UnsupportedImplementation};
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Secp256k1,
+            operation: CryptoOperation::VerifySignature,
+        };
+        let other = UnsupportedImplementation {
+            algorithm: Algorithm::BlsSmall,
+            operation: CryptoOperation::VerifySignature,
+        };
+        let refused = || DaPinIntentValidationError::InvalidAuthorizationSignatures {
+            lane: LaneId::SINGLE,
+            epoch: 1,
+            sequence: 2,
+        };
+        let scan = |verdicts: Vec<Result<(), Error>>| -> Result<(), DaPinIntentValidationError> {
+            let mut unavailable = None;
+            for verdict in verdicts {
+                witness_verdict(verdict, &mut unavailable, refused)?;
+            }
+            unavailable.map_or(Ok(()), |original| {
+                Err(DaPinIntentValidationError::CryptoImplementationUnavailable(
+                    original,
+                ))
+            })
+        };
+        assert_eq!(scan(vec![Ok(()), Ok(())]), Ok(()));
+        assert_eq!(
+            scan(vec![
+                Err(Error::UnsupportedImplementation(missing)),
+                Ok(()),
+                Err(Error::UnsupportedImplementation(other)),
+            ]),
+            Err(DaPinIntentValidationError::CryptoImplementationUnavailable(
+                missing
+            ))
+        );
+        assert_eq!(
+            scan(vec![
+                Err(Error::UnsupportedImplementation(missing)),
+                Err(Error::BadSignature),
+            ]),
+            Err(refused())
+        );
+        let deferred = crate::block::BlockValidationError::from(
+            DaPinIntentValidationError::CryptoImplementationUnavailable(missing),
+        );
+        let crate::block::BlockValidationError::ExecutionDeferred(original) = deferred else {
+            panic!("a missing implementation is no verdict on the block: {deferred:?}");
+        };
+        assert_eq!(
+            original.reason(),
+            ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(missing)
+        );
+        assert!(matches!(
+            crate::block::BlockValidationError::from(refused()),
+            crate::block::BlockValidationError::DaPinIntentBundle(
+                DaPinIntentValidationError::InvalidAuthorizationSignatures { .. }
+            )
+        ));
+    }
+    /// A witness that cannot authorize the owner is refused before any signature work, whether
+    /// or not this build could verify it, so a missing implementation never outranks it and a
+    /// non-binding witness set costs no verification.
+    #[test]
+    fn a_witness_that_cannot_authorize_the_owner_is_refused_before_any_signature_work() {
+        use iroha_crypto::{
+            Algorithm, CryptoOperation, KeyPair, Signature, UnsupportedImplementation,
+        };
+        use witness_probe::Watch;
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Ed25519,
+            operation: CryptoOperation::VerifySignature,
+        };
+        let owner_key =
+            KeyPair::try_from_seed(vec![0xA1; 32], Algorithm::Ed25519).expect("owner key");
+        let other_key =
+            KeyPair::try_from_seed(vec![0xA2; 32], Algorithm::Ed25519).expect("other key");
+        let owner = AccountId::new(owner_key.public_key().clone());
+        let network_id = NetworkId::from_genesis_hash(
+            HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
+                Hash::prehashed([0xA3; 32]),
+            ),
+        );
+        // `request` signs the producer authorization and `scope` the pin scope; a key in
+        // `bad` signs another message, so its witness is also invalid.
+        let make_bundle = |request: &KeyPair, scope: &KeyPair, bad: Option<&KeyPair>| {
+            let mut authorization = signed_authorization_for_controller(
+                network_id,
+                owner.clone(),
+                LaneId::SINGLE,
+                3,
+                4,
+                &[request],
+            );
+            let mut scope_authorization = signed_scope_for_controller(
+                &authorization,
+                StorageTicketId::new([0xA4; 32]),
+                ManifestDigest::new([0xA5; 32]),
+                None,
+                &[scope],
+            );
+            if let Some(bad) = bad {
+                let forged = Signature::try_new(bad.private_key(), b"another message")
+                    .expect("sign another message");
+                if bad.public_key() == request.public_key() {
+                    authorization.signatures[0].signature = forged.clone();
+                }
+                if bad.public_key() == scope.public_key() {
+                    scope_authorization.signatures[0].signature = forged;
+                }
+            }
+            DaPinIntentBundle::new(vec![DaPinIntent::new(authorization, scope_authorization)])
+        };
+        let validate = |bundle: &DaPinIntentBundle| {
+            validate_pin_intent_authorizations(
+                bundle,
+                Some(&paired_test_commitments(bundle)),
+                network_id,
+                |candidate| candidate == &owner,
+                |_| unreachable!("a single-key owner reads no controller record"),
+            )
+        };
+        let unauthorized_request = make_bundle(&other_key, &owner_key, Some(&other_key));
+        let unauthorized_scope = make_bundle(&owner_key, &other_key, Some(&other_key));
+        for missing in [None, Some(missing)] {
+            let watch = Watch::new(missing);
+            assert!(matches!(
+                validate(&unauthorized_request),
+                Err(DaPinIntentValidationError::UnauthorizedOwner { owner: rejected })
+                    if rejected == owner
+            ));
+            assert!(matches!(
+                validate(&unauthorized_scope),
+                Err(DaPinIntentValidationError::UnauthorizedPinScopeOwner { owner: rejected })
+                    if rejected == owner
+            ));
+            assert_eq!(
+                watch.verified(),
+                0,
+                "no signature work before the owner binds"
+            );
+        }
+        // The owner's own invalid witness is refused only by verification.
+        let watch = Watch::new(None);
+        assert!(matches!(
+            validate(&make_bundle(&owner_key, &owner_key, Some(&owner_key))),
+            Err(DaPinIntentValidationError::InvalidAuthorizationSignatures { .. })
+        ));
+        assert_eq!(watch.verified(), 1);
+        drop(watch);
+        // A refusal of a later intent outranks a witness of an earlier one this build cannot
+        // verify.
+        let deferred = make_bundle(&owner_key, &owner_key, None);
+        let mut both = deferred.intents().to_vec();
+        let mut refused = unauthorized_request.intents()[0].clone();
+        refused.sequence = 5;
+        refused.authorization.sequence = 5;
+        refused.pin_scope_authorization = signed_scope_for_controller(
+            &refused.authorization,
+            StorageTicketId::new([0xA6; 32]),
+            ManifestDigest::new([0xA7; 32]),
+            None,
+            &[&owner_key],
+        );
+        refused.storage_ticket = StorageTicketId::new([0xA6; 32]);
+        refused.manifest_hash = ManifestDigest::new([0xA7; 32]);
+        both.push(refused);
+        let watch = Watch::new(Some(missing));
+        assert_eq!(
+            validate(&deferred),
+            Err(DaPinIntentValidationError::CryptoImplementationUnavailable(
+                missing
+            ))
+        );
+        assert!(matches!(
+            validate(&DaPinIntentBundle::new(both)),
+            Err(DaPinIntentValidationError::UnauthorizedOwner { .. })
+        ));
+        assert_eq!(watch.verified(), 4);
+    }
+    /// Each witness set is verified once, after its owner binds: one witness per set for a
+    /// single-key owner, each member's witness for a multisig owner, and no pin-scope witness
+    /// of an unpaired intent.
+    #[test]
+    fn each_witness_set_is_verified_once_after_the_owner_binds() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use witness_probe::Watch;
+        let network_id = NetworkId::from_genesis_hash(
+            HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
+                Hash::prehashed([0xB1; 32]),
+            ),
+        );
+        // Members of three algorithms: the policy orders them by algorithm name, while the
+        // witnesses are ordered by `PublicKey`, so the member lookup must follow the policy.
+        let members = [
+            KeyPair::try_from_seed(vec![0xB2; 32], Algorithm::Ed25519).expect("ed25519 member"),
+            KeyPair::try_from_seed(vec![0xB3; 32], Algorithm::Secp256k1).expect("secp256k1 member"),
+            KeyPair::try_from_seed(vec![0xB4; 32], Algorithm::BlsNormal).expect("BLS member"),
+        ];
+        let policy = MultisigPolicy::new(
+            2,
+            members
+                .iter()
+                .map(|member| {
+                    MultisigMember::new(member.public_key().clone(), 1).expect("policy member")
+                })
+                .collect(),
+        )
+        .expect("two-of-three policy");
+        for member in &members {
+            assert!(multisig_member(&policy, member.public_key()).is_some());
+        }
+        let outsider =
+            KeyPair::try_from_seed(vec![0xB5; 32], Algorithm::Ed25519).expect("outsider");
+        assert!(multisig_member(&policy, outsider.public_key()).is_none());
+        let multisig = AccountId::new_multisig(policy.clone());
+        let single = AccountId::new(members[0].public_key().clone());
+        let make_bundle = |owner: &AccountId, signers: &[&KeyPair]| {
+            let authorization = signed_authorization_for_controller(
+                network_id,
+                owner.clone(),
+                LaneId::SINGLE,
+                8,
+                9,
+                signers,
+            );
+            let scope_authorization = signed_scope_for_controller(
+                &authorization,
+                StorageTicketId::new([0xB6; 32]),
+                ManifestDigest::new([0xB7; 32]),
+                None,
+                signers,
+            );
+            DaPinIntentBundle::new(vec![DaPinIntent::new(authorization, scope_authorization)])
+        };
+        let validate = |bundle: &DaPinIntentBundle, paired: bool| {
+            let commitments = paired_test_commitments(bundle);
+            validate_pin_intent_authorizations(
+                bundle,
+                paired.then_some(&commitments),
+                network_id,
+                |candidate| candidate == &multisig || candidate == &single,
+                |candidate| {
+                    (candidate == &multisig).then(|| AccountController::Multisig(policy.clone()))
+                },
+            )
+        };
+        let single_bundle = make_bundle(&single, &[&members[0]]);
+        let multisig_bundle = make_bundle(&multisig, &[&members[2], &members[1]]);
+        let cases = [
+            (&single_bundle, true, 2),
+            (&single_bundle, false, 1),
+            (&multisig_bundle, true, 4),
+            (&multisig_bundle, false, 2),
+        ];
+        for (bundle, paired, witnesses) in cases {
+            let watch = Watch::new(None);
+            assert_eq!(validate(bundle, paired), Ok(()));
+            assert_eq!(watch.verified(), witnesses);
+        }
+        let watch = Watch::new(None);
+        assert!(matches!(
+            validate(&make_bundle(&multisig, &[&members[0], &outsider]), true),
+            Err(DaPinIntentValidationError::UnauthorizedOwner { .. })
+        ));
+        assert_eq!(watch.verified(), 0);
+        drop(watch);
+        // Every signature check goes through the probe. With every witness signature
+        // corrupted and the probe answering as a build without the verifier, the sets defer;
+        // a verifier call outside the probe would refuse the corrupted witnesses instead.
+        let mut corrupted = multisig_bundle.intents()[0].clone();
+        let forged = iroha_crypto::Signature::try_new(outsider.private_key(), b"another message")
+            .expect("sign another message");
+        for witness in &mut corrupted.authorization.signatures {
+            witness.signature = forged.clone();
+        }
+        for witness in &mut corrupted.pin_scope_authorization.signatures {
+            witness.signature = forged.clone();
+        }
+        let corrupted = DaPinIntentBundle::new(vec![corrupted]);
+        let missing = iroha_crypto::UnsupportedImplementation {
+            algorithm: Algorithm::Ed25519,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        };
+        let watch = Watch::new(Some(missing));
+        assert_eq!(
+            validate(&corrupted, true),
+            Err(DaPinIntentValidationError::CryptoImplementationUnavailable(
+                missing
+            ))
+        );
+        assert_eq!(watch.verified(), 4);
+        drop(watch);
+        assert!(matches!(
+            validate(&corrupted, true),
+            Err(DaPinIntentValidationError::InvalidAuthorizationSignatures { .. })
+        ));
+    }
+    /// Section 9.4's order holds for a proposal's pins: an intent signed for another network is
+    /// refused for its network before its owner is looked up. Committed blocks, which pass no
+    /// network, check only the owner's registration.
+    #[test]
+    fn a_foreign_network_pin_is_refused_for_its_network_before_its_owner() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        let key = KeyPair::try_from_seed(vec![0xE1; 32], Algorithm::Ed25519).expect("owner key");
+        let owner = AccountId::new(key.public_key().clone());
+        let network = |seed: u8| {
+            NetworkId::from_genesis_hash(
+                HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
+                    Hash::prehashed([seed; 32]),
+                ),
+            )
+        };
+        let (signed_for, validated_for) = (network(0xE2), network(0xE3));
+        let authorization =
+            signed_authorization_for_controller(signed_for, owner, LaneId::SINGLE, 1, 1, &[&key]);
+        let scope = signed_scope_for_controller(
+            &authorization,
+            StorageTicketId::new([0xE4; 32]),
+            ManifestDigest::new([0xE5; 32]),
+            None,
+            &[&key],
+        );
+        let pins = vec![DaPinIntent::new(authorization, scope)];
+        let rejected = |network: Option<NetworkId>| {
+            sanitize_pin_intents_with_lane_check(pins.clone(), |_| true, network, |_| false).1
+        };
+        assert!(matches!(
+            rejected(Some(validated_for)).as_slice(),
+            [DaPinIntentValidationError::WrongNetwork { expected, actual, .. }]
+                if *expected == validated_for && *actual == signed_for
+        ));
+        for network in [Some(signed_for), None] {
+            assert!(matches!(
+                rejected(network).as_slice(),
+                [DaPinIntentValidationError::UnknownOwner { .. }]
+            ));
+        }
+    }
+    /// The record each pin-scope set signs is found in one pass for canonical pairs, with no
+    /// index, and otherwise as a scan from the start finds it: the first record of the intent's
+    /// lane, epoch and sequence.
+    #[test]
+    fn pin_scope_records_are_found_in_one_pass_for_canonical_pairs_and_by_first_match_otherwise() {
+        fn scan(
+            records: &[DaCommitmentRecord],
+            key: (LaneId, u64, u64),
+        ) -> Option<&DaCommitmentRecord> {
+            records
+                .iter()
+                .find(|record| PairedRecords::key(record) == key)
+        }
+        let intents = (1..=3_u8)
+            .map(|sequence| {
+                intent(
+                    LaneId::SINGLE,
+                    4,
+                    u64::from(sequence),
+                    [0xF0 + sequence; 32],
+                    [0xE0 + sequence; 32],
+                )
+            })
+            .collect::<Vec<_>>();
+        let key = |intent: &DaPinIntent| (intent.lane_id, intent.epoch, intent.sequence);
+        let canonical = paired_test_commitments(&DaPinIntentBundle::new(intents.clone()))
+            .commitments()
+            .to_vec();
+        let mut paired = PairedRecords::new(&canonical);
+        for (index, intent) in intents.iter().enumerate() {
+            assert_eq!(paired.get(index, key(intent)), Some(&canonical[index]));
+        }
+        assert!(paired.first.is_none(), "canonical pairs need no index");
+        // Misordered, duplicated or missing records keep the first match of a scan.
+        let mut duplicate = canonical[1].clone();
+        duplicate.chunk_root = BlobDigest::new([0xEE; 32]);
+        for records in [
+            canonical.iter().rev().cloned().collect::<Vec<_>>(),
+            vec![
+                canonical[0].clone(),
+                duplicate.clone(),
+                canonical[1].clone(),
+                canonical[2].clone(),
+            ],
+            vec![duplicate, canonical[0].clone(), canonical[2].clone()],
+            vec![canonical[2].clone()],
+            Vec::new(),
+        ] {
+            let mut paired = PairedRecords::new(&records);
+            for (index, intent) in intents.iter().enumerate() {
+                assert_eq!(paired.get(index, key(intent)), scan(&records, key(intent)));
+            }
+        }
+    }
     #[test]
     fn pin_scope_authorization_rejects_outer_ticket_manifest_and_alias_mutation() {
         let original = intent(LaneId::SINGLE, 4, 6, [0xD1; 32], [0xD2; 32]);
         let network_id = original.authorization.network_id;
         let owner = original.authorization.owner.clone();
-        let controller = owner.controller().clone();
+        let registered = |candidate_owner: &AccountId| candidate_owner == &owner;
+        let no_record = |_: &AccountId| -> Option<AccountController> {
+            unreachable!("a single-key owner reads no controller record")
+        };
         // The block's paired record is fixed; only the pin section is mutated.
         let commitments = paired_test_commitments(&DaPinIntentBundle::new(vec![original.clone()]));
         let validate = |candidate: DaPinIntent| {
@@ -2135,7 +2855,8 @@ mod proof_policy_tests {
                 &DaPinIntentBundle::new(vec![candidate]),
                 Some(&commitments),
                 network_id,
-                |candidate_owner| (candidate_owner == &owner).then(|| controller.clone()),
+                registered,
+                no_record,
             )
         };
         validate(original.clone()).expect("the exact producer-approved scope must validate");
@@ -2144,7 +2865,8 @@ mod proof_policy_tests {
             &DaPinIntentBundle::new(vec![original.clone()]),
             None,
             network_id,
-            |candidate_owner| (candidate_owner == &owner).then(|| controller.clone()),
+            registered,
+            no_record,
         )
         .expect("pairing is owned by proposal_queue::validate_pairs");
         assert!(matches!(
@@ -2168,7 +2890,8 @@ mod proof_policy_tests {
                 &DaPinIntentBundle::new(vec![original.clone()]),
                 Some(&DaCommitmentBundle::new(vec![other_record])),
                 network_id,
-                |candidate_owner| (candidate_owner == &owner).then(|| controller.clone()),
+                registered,
+                no_record,
             ),
             Err(DaPinIntentValidationError::InvalidPinScopeSignatures { .. })
         ));
@@ -2240,6 +2963,7 @@ mod proof_policy_tests {
                 &bundle,
                 Some(&paired_test_commitments(&bundle)),
                 network_id,
+                |candidate| candidate == &owner,
                 |candidate| {
                     (candidate == &owner).then(|| AccountController::Multisig(policy.clone()))
                 },
@@ -2261,6 +2985,106 @@ mod proof_policy_tests {
         assert!(matches!(
             error,
             DaPinIntentValidationError::UnauthorizedPinScopeOwner { owner: rejected }
+                if rejected == owner
+        ));
+        // A registered multisig owner without a controller record is unknown.
+        let bundle = make_bundle(&[&member_a, &member_b], &[&member_a, &member_b]);
+        let error = validate_pin_intent_authorizations(
+            &bundle,
+            Some(&paired_test_commitments(&bundle)),
+            network_id,
+            |candidate| candidate == &owner,
+            |_| None,
+        )
+        .expect_err("a multisig owner needs its controller record");
+        assert!(matches!(
+            error,
+            DaPinIntentValidationError::UnknownOwner { owner: rejected, .. } if rejected == owner
+        ));
+        // A set naming one member twice does not count that member's weight twice: it is
+        // refused by its keys alone, before either set's signature work (second review of B3,
+        // witness binding).
+        let watch = super::witness_probe::Watch::new(None);
+        let error = validate(make_bundle(
+            &[&member_a, &member_b],
+            &[&member_a, &member_a],
+        ))
+        .expect_err("a repeated pin-scope member cannot reach a two-of-two threshold");
+        assert!(matches!(
+            error,
+            DaPinIntentValidationError::UnauthorizedPinScopeOwner { owner: rejected }
+                if rejected == owner
+        ));
+        let error = validate(make_bundle(
+            &[&member_a, &member_a],
+            &[&member_a, &member_b],
+        ))
+        .expect_err("a repeated authorization member cannot reach a two-of-two threshold");
+        assert!(matches!(
+            error,
+            DaPinIntentValidationError::UnauthorizedOwner { owner: rejected } if rejected == owner
+        ));
+        assert_eq!(
+            watch.verified(),
+            0,
+            "no signature work before the key check"
+        );
+    }
+    #[test]
+    fn single_key_pin_owner_is_bound_by_its_one_witness_without_a_record() {
+        let owner_key =
+            iroha_crypto::KeyPair::try_from_seed(vec![0xCD; 32], iroha_crypto::Algorithm::Ed25519)
+                .expect("valid owner key");
+        let other_key =
+            iroha_crypto::KeyPair::try_from_seed(vec![0xCE; 32], iroha_crypto::Algorithm::Ed25519)
+                .expect("valid other key");
+        let owner = AccountId::new(owner_key.public_key().clone());
+        let network_id = NetworkId::from_genesis_hash(
+            HashOf::<iroha_data_model::block::BlockHeader>::from_untyped_unchecked(
+                Hash::prehashed([0xCF; 32]),
+            ),
+        );
+        let make_bundle = |signers: &[&iroha_crypto::KeyPair]| {
+            let authorization = signed_authorization_for_controller(
+                network_id,
+                owner.clone(),
+                LaneId::SINGLE,
+                5,
+                7,
+                signers,
+            );
+            let scope_authorization = signed_scope_for_controller(
+                &authorization,
+                StorageTicketId::new([0xD5; 32]),
+                ManifestDigest::new([0xD6; 32]),
+                None,
+                signers,
+            );
+            DaPinIntentBundle::new(vec![DaPinIntent::new(authorization, scope_authorization)])
+        };
+        let validate = |bundle: &DaPinIntentBundle, registered: bool| {
+            validate_pin_intent_authorizations(
+                bundle,
+                Some(&paired_test_commitments(bundle)),
+                network_id,
+                |candidate| registered && candidate == &owner,
+                |_| unreachable!("a single-key owner reads no controller record"),
+            )
+        };
+        validate(&make_bundle(&[&owner_key]), true).expect("the owner's own key authorizes it");
+        assert!(matches!(
+            validate(&make_bundle(&[&owner_key]), false),
+            Err(DaPinIntentValidationError::UnknownOwner { owner: rejected, .. })
+                if rejected == owner
+        ));
+        assert!(matches!(
+            validate(&make_bundle(&[&other_key]), true),
+            Err(DaPinIntentValidationError::UnauthorizedOwner { owner: rejected })
+                if rejected == owner
+        ));
+        assert!(matches!(
+            validate(&make_bundle(&[&owner_key, &other_key]), true),
+            Err(DaPinIntentValidationError::UnauthorizedOwner { owner: rejected })
                 if rejected == owner
         ));
     }
@@ -2978,6 +3802,27 @@ mod tests {
         assert_eq!(bundle.policies().len(), 2);
         assert_ne!(bundle.policy_hash(), Hash::prehashed([0; 32]));
         assert_eq!(bundle.version(), DaProofPolicyBundle::VERSION_V1);
+    }
+    #[test]
+    fn committed_policy_bundle_preserves_version_and_internal_hash_verdicts() {
+        let wrong_hash = Hash::new(b"another policy");
+        for (version, expected) in [
+            (
+                2,
+                DaProofPolicyError::UnsupportedPolicyBundleVersion { version: 2 },
+            ),
+            (1, DaProofPolicyError::PolicyBundleHashMismatch),
+        ] {
+            let bundle = DaProofPolicyBundle::from_untrusted_parts(version, wrong_hash, Vec::new());
+            assert_eq!(
+                try_validate_committed_proof_policy_bundle(&bundle).unwrap(),
+                Err(expected)
+            );
+            assert_eq!(
+                validate_committed_proof_policy_bundle(&bundle),
+                Err(expected)
+            );
+        }
     }
     #[test]
     fn committed_policy_bundle_rejects_duplicate_lanes_globally() {

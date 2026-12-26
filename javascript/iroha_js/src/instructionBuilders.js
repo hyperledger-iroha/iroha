@@ -10,7 +10,9 @@ import {
   validateSorafsReplicationOrderPayloadV1,
 } from "./norito.js";
 import { ensureCanonicalAccountId, normalizeAccountAliasLiteral, normalizeAccountId, normalizeAssetDefinitionId, normalizeAssetId, normalizeAssetHoldingId, normalizeRwaId } from "./normalizers.js";
-import { MultisigSpec, MultisigSpecBuilder } from "./multisig.js";
+import { MultisigSpec, MultisigSpecBuilder, parseMultisigMemberPublicKey } from "./multisig.js";
+import { AccountAddress } from "./address.js";
+import { accountIdBindsSingleKey } from "./accountId.js";
 import { normalizeSettlementId } from "./settlementId.js";
 
 
@@ -21,7 +23,7 @@ import {
 import { canonicalizeDomainId, canonicalizeDomainIdLabel } from "./domainId.js";
 
 import { parseCanonicalContractAddress } from "./contractAddress.js";
-import { stringifyStrictLosslessIntegerJson } from "./strictLosslessJson.js";
+import { isStandardBase64Text, stringifyStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 export {
   buildActivateRetailDailyLimitV1InstructionJson,
   buildBindRetailIdentityV1InstructionJson,
@@ -568,27 +570,47 @@ function normalizeMergeRwasPayload(value, path = "merge") {
   };
 }
 
-function normalizeMultisigSpecPayload(spec, path) {
+// The data model's `MultisigSpec` JSON: `{policy: {version: 1, threshold,
+// members: [{public_key, weight}]}, transaction_ttl_ms}`, members in the
+// policy's canonical order (specs/account_id_commitment.md section 7.3). The
+// retired `{signatories, quorum}` shape is refused.
+function normalizeMultisigSpec(spec, path) {
   if (spec instanceof MultisigSpec) {
-    return spec.toPayload();
+    return spec;
   }
   const source = assertPlainObject(spec, path);
-  const builder = new MultisigSpecBuilder();
-  const quorum = source.quorum ?? source.quorumRaw;
-  if (quorum === undefined || quorum === null) {
+  if (source.signatories !== undefined || source.quorum !== undefined) {
     fail(
-      V_CODE_INVALID_NUMERIC,
-      `${path}.quorum${TEXT_IS_REQUIRED}`,
-      `${path}.quorum`,
+      V_CODE_INVALID_OBJECT,
+      `${path} uses the retired signatories and quorum fields; give policy {version, threshold, members}`,
+      path,
     );
   }
-  builder.setQuorum(quorum);
-
-  const ttl =
-    source.transaction_ttl_ms ??
-    source.transactionTtlMs ??
-    source.transaction_ttl ??
-    source.transactionTtl;
+  const extra = Object.keys(source).filter((key) => key !== "policy" && key !== "transaction_ttl_ms");
+  if (extra.length > 0) {
+    fail(V_CODE_INVALID_OBJECT, `${path} contains unsupported fields: ${extra.join(", ")}`, path);
+  }
+  if (source.policy === undefined || source.policy === null) {
+    fail(V_CODE_INVALID_OBJECT, `${path}.policy${TEXT_IS_REQUIRED}`, `${path}.policy`);
+  }
+  const policy = assertPlainObject(source.policy, `${path}.policy`);
+  const policyExtra = Object.keys(policy).filter(
+    (key) => key !== "version" && key !== "threshold" && key !== "members",
+  );
+  if (policyExtra.length > 0) {
+    fail(
+      V_CODE_INVALID_OBJECT,
+      `${path}.policy contains unsupported fields: ${policyExtra.join(", ")}`,
+      `${path}.policy`,
+    );
+  }
+  if (policy.version !== 1) {
+    fail(V_CODE_INVALID_NUMERIC, `${path}.policy.version must be 1`, `${path}.policy.version`);
+  }
+  if (policy.threshold === undefined || policy.threshold === null) {
+    fail(V_CODE_INVALID_NUMERIC, `${path}.policy.threshold${TEXT_IS_REQUIRED}`, `${path}.policy.threshold`);
+  }
+  const ttl = source.transaction_ttl_ms;
   if (ttl === undefined || ttl === null) {
     fail(
       V_CODE_INVALID_NUMERIC,
@@ -596,25 +618,33 @@ function normalizeMultisigSpecPayload(spec, path) {
       `${path}.transaction_ttl_ms`,
     );
   }
-  builder.setTransactionTtlMs(ttl);
-
-  const rawSignatories = source.signatories ?? source.members;
-  const signatories = assertPlainObject(
-    rawSignatories,
-    `${path}.signatories`,
-  );
-  const entries = Object.entries(signatories);
-  if (entries.length === 0) {
+  if (!Array.isArray(policy.members) || policy.members.length === 0) {
     fail(
       V_CODE_INVALID_OBJECT,
-      `${path}.signatories${TEXT_MUST_CONTAIN}at least one entry`,
-      `${path}.signatories`,
+      `${path}.policy.members${TEXT_MUST_CONTAIN}at least one entry`,
+      `${path}.policy.members`,
     );
   }
-  for (const [accountId, weight] of entries) {
-    builder.addSignatory(accountId, weight);
-  }
-  return builder.build().toPayload();
+  const builder = new MultisigSpecBuilder()
+    .setThreshold(policy.threshold)
+    .setTransactionTtlMs(ttl);
+  policy.members.forEach((member, index) => {
+    const memberPath = `${path}.policy.members[${index}]`;
+    const entry = assertPlainObject(member, memberPath);
+    const memberExtra = Object.keys(entry).filter((key) => key !== "public_key" && key !== "weight");
+    if (memberExtra.length > 0) {
+      fail(V_CODE_INVALID_OBJECT, `${memberPath} contains unsupported fields: ${memberExtra.join(", ")}`, memberPath);
+    }
+    if (builder.hasMember(entry.public_key)) {
+      fail(V_CODE_INVALID_OBJECT, `${memberPath}.public_key repeats a member key`, `${memberPath}.public_key`);
+    }
+    builder.addMember(entry.public_key, entry.weight);
+  });
+  return builder.build();
+}
+
+function normalizeMultisigSpecPayload(spec, path) {
+  return normalizeMultisigSpec(spec, path).toPayload();
 }
 
 function normalizeSafeIntegerJson(value, name, { allowNegative = false } = {}) {
@@ -731,7 +761,7 @@ function normalizeMultisigExecuteTriggerOptions(options, context) {
     if (!isMultisigSignerAuthorized(normalized.multisigSpec, normalized.signerAccountId)) {
       fail(
         V_CODE_INVALID_ACCOUNT_ID,
-        `${context}.signerAccountId is not present in multisigSpec.signatories`,
+        `${context}.signerAccountId is not a member of multisigSpec.policy`,
         `${context}.${TEXT_SIGNER_ACCOUNT_ID}`,
       );
     }
@@ -808,7 +838,7 @@ function normalizeOptionalExactBase64String(value, name) {
   if (literal.length === 0 || literal.trim() !== literal || /\s/u.test(literal)) {
     fail(V_CODE_INVALID_STRING, `${name}${TEXT_MUST_BE_EXACT_STANDARD_BASE64}`, name);
   }
-  if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(literal) || literal.length % 4 !== 0) {
+  if (!isStandardBase64Text(literal) || literal.length % 4 !== 0) {
     fail(V_CODE_INVALID_STRING, `${name}${TEXT_MUST_BE_EXACT_STANDARD_BASE64}`, name);
   }
   try {
@@ -3591,9 +3621,12 @@ export function buildRegisterDomainInstruction({ domainId, logo = null, metadata
 }
 
 /**
- * Build a `Register::Account` instruction payload.
+ * Build a `Register::Account` instruction payload. It reveals no controller
+ * (`controller: null`): a single-key account's key is recorded when it first
+ * signs; a multisig account registers with `buildRegisterMultisigInstruction`
+ * (specs/account_id_commitment.md section 7.3).
  * @param {{ accountId: string, metadata?: object | null }} options
- * @returns {{Register: {Account: {id: string, label: null, uaid: null, opaque_ids: [], metadata: object}}}}
+ * @returns {{Register: {Account: {id: string, controller: null, label: null, uaid: null, opaque_ids: [], metadata: object}}}}
  */
 export function buildRegisterAccountInstruction({
   accountId,
@@ -3610,6 +3643,7 @@ export function buildRegisterAccountInstruction({
     Register: {
       Account: {
         id,
+        controller: null,
         label: null,
         uaid: null,
         opaque_ids: [],
@@ -3955,7 +3989,9 @@ export function buildMultisigTriggerArgs(preset, input = {}) {
 }
 
 /**
- * Check whether a signer is present in a multisig spec.
+ * Check whether a signer's account is a member of a multisig spec's policy:
+ * whether some member key's single-key account is the signer
+ * (Rust `AccountId::new(key) == signer`).
  * @param {MultisigSpec | object} spec
  * @param {string} signerAccountId
  * @returns {boolean}
@@ -3963,10 +3999,11 @@ export function buildMultisigTriggerArgs(preset, input = {}) {
 export function isMultisigSignerAuthorized(spec, signerAccountId) {
   const normalizedSpec = normalizeMultisigSpecPayload(spec, "spec");
   const normalizedSigner = normalizeAccountId(signerAccountId, TEXT_SIGNER_ACCOUNT_ID);
-  return Object.prototype.hasOwnProperty.call(
-    normalizedSpec.signatories,
-    normalizedSigner,
-  );
+  const signer = AccountAddress.parseEncoded(normalizedSigner).address.canonicalBytes();
+  return normalizedSpec.policy.members.some(({ public_key: publicKey }) => {
+    const member = parseMultisigMemberPublicKey(publicKey, "spec member");
+    return accountIdBindsSingleKey(signer, member.curve, member.payload);
+  });
 }
 
 /**
@@ -3992,13 +4029,26 @@ export function buildMultisigExecuteTriggerNorito(options, networkPrefix) {
 }
 
 /**
- * Build a multisig registration instruction payload.
+ * Build a multisig registration instruction payload. `accountId` must be the
+ * account the spec's policy commits to (`spec.accountAddress()`); any other is
+ * refused here, as the executor refuses it (specs/account_id_commitment.md
+ * section 7.3).
  * @param {{ accountId: string, spec: MultisigSpec | object }} options
  * @returns {{Custom: {payload: {Register: {account: string, spec: object, uaid: null}}}}}
  */
 export function buildRegisterMultisigInstruction({ accountId, spec }) {
   const controller = normalizeAccountId(accountId, TEXT_ACCOUNT_ID);
-  const normalizedSpec = normalizeMultisigSpecPayload(spec, "spec");
+  const multisigSpec = normalizeMultisigSpec(spec, "spec");
+  const given = AccountAddress.parseEncoded(controller).address.canonicalBytes();
+  const committed = multisigSpec.accountAddress().canonicalBytes();
+  if (!Buffer.from(given).equals(Buffer.from(committed))) {
+    fail(
+      V_CODE_INVALID_ACCOUNT_ID,
+      `${TEXT_ACCOUNT_ID} is not the account the spec's policy commits to`,
+      TEXT_ACCOUNT_ID,
+    );
+  }
+  const normalizedSpec = multisigSpec.toPayload();
   return {
     Custom: {
       payload: {
@@ -4798,6 +4848,123 @@ export function buildUpdatePlainConvictionInstruction(options) {
       owner: normalizeAccountId(source.owner, "owner"),
       amount: asQuantity(source.amount, "amount"),
       duration_blocks: asGovernanceU64JsonValue(source.durationBlocks, "durationBlocks"),
+    },
+  };
+}
+
+const CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1 = 160;
+const CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1 = 2_000;
+// The ledger refuses the same code points: controls, line and paragraph separators, and every
+// character that changes the direction of the text around it.
+const REFERENDUM_HIDDEN_CHARACTER =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u;
+
+function referendumText(value, name, maximumBytes, multiline) {
+  const text = assertString(value, name);
+  assertWellFormedUtf16(text, name);
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes === 0 || bytes > maximumBytes) {
+    fail(V_CODE_INVALID_STRING, `${name} must have 1 to ${maximumBytes} UTF-8 bytes`, name);
+  }
+  if (/^[ \n]|[ \n]$/u.test(text)) {
+    fail(V_CODE_INVALID_STRING, `${name} must not start or end with a space or line break`, name);
+  }
+  if (REFERENDUM_HIDDEN_CHARACTER.test(multiline ? text.replaceAll("\n", "") : text)) {
+    fail(
+      V_CODE_INVALID_STRING,
+      `${name} must not hold control or text-direction characters`,
+      name,
+    );
+  }
+  return text;
+}
+
+/**
+ * Build a `RegisterCitizen` instruction. `amount` is the total bond, not an increase.
+ * @param {{ owner: string, amount: KotodamaQuantity|string|bigint }} options
+ * @returns {{RegisterCitizen: object}}
+ */
+export function buildRegisterCitizenInstruction(options) {
+  const context = "registerCitizen";
+  const source = assertPlainObject(options, context);
+  assertExactFields(source, ["owner", "amount"], context);
+  return {
+    RegisterCitizen: {
+      owner: normalizeAccountId(source.owner, `${context}.owner`),
+      amount: asPositiveQuantity(source.amount, `${context}.amount`),
+    },
+  };
+}
+
+/**
+ * Build an `UnregisterCitizen` instruction, which releases the signer's bond.
+ * @param {{ owner: string }} options
+ * @returns {{UnregisterCitizen: object}}
+ */
+export function buildUnregisterCitizenInstruction(options) {
+  const context = "unregisterCitizen";
+  const source = assertPlainObject(options, context);
+  assertExactFields(source, ["owner"], context);
+  return {
+    UnregisterCitizen: { owner: normalizeAccountId(source.owner, `${context}.owner`) },
+  };
+}
+
+/**
+ * Build a `CreateCitizenReferendumV1` instruction: a public question from one citizen that every
+ * citizen can vote on. The voting window counts both heights.
+ * @param {object} options
+ * @returns {{CreateCitizenReferendumV1: object}}
+ */
+export function buildCreateCitizenReferendumInstruction(options) {
+  const context = "createCitizenReferendum";
+  const source = assertPlainObject(options, context);
+  const required = ["referendumId", "title", "question", "startHeight", "endHeight"];
+  assertAllowedFields(source, new Set([...required, "detailsDigest"]), context);
+  for (const field of required) {
+    if (source[field] === undefined) {
+      fail(V_CODE_INVALID_OBJECT, `${context}.${field} is required`, `${context}.${field}`);
+    }
+  }
+  const referendumId = normalizeGovernanceSelectorV1(
+    source.referendumId,
+    `${context}.referendumId`,
+  );
+  if (/^(?:0[xX])?[0-9a-fA-F]{64}$/u.test(referendumId)) {
+    fail(
+      V_CODE_INVALID_STRING,
+      `${context}.referendumId must not have the shape of a proposal identifier`,
+      `${context}.referendumId`,
+    );
+  }
+  const startHeight = asGovernanceU64JsonValue(source.startHeight, `${context}.startHeight`);
+  const endHeight = asGovernanceU64JsonValue(source.endHeight, `${context}.endHeight`);
+  if (startHeight > endHeight) {
+    fail(
+      V_CODE_VALUE_OUT_OF_RANGE,
+      `${context}.endHeight must not be before startHeight`,
+      `${context}.endHeight`,
+    );
+  }
+  return {
+    CreateCitizenReferendumV1: {
+      referendum_id: referendumId,
+      title: referendumText(
+        source.title,
+        `${context}.title`,
+        CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1,
+        false,
+      ),
+      question: referendumText(
+        source.question,
+        `${context}.question`,
+        CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1,
+        true,
+      ),
+      details_digest: optionalHashLiteral(source.detailsDigest, `${context}.detailsDigest`),
+      start_height: startHeight,
+      end_height: endHeight,
     },
   };
 }
@@ -5716,6 +5883,110 @@ export function buildExpireConditionalEscrowInstruction(options) {
   return {
     ExpireConditionalEscrow: {
       escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+    },
+  };
+}
+
+// Marketplace escrow: a seller's offer, a buyer's payment and a court decision on a dispute.
+
+function assetEscrowIdOnly(options, context) {
+  const source = assertPlainObject(options, context);
+  assertExactFields(source, ["escrowId"], context);
+  return exactHashLiteral(source.escrowId, `${context}.escrowId`);
+}
+
+/**
+ * Build an `OpenAssetEscrow` instruction, which moves the seller's asset into custody.
+ * @param {{ escrowId: string, assetDefinitionId: string, amount: KotodamaQuantity|string|bigint, evidenceHashes?: string[] }} options
+ */
+export function buildOpenAssetEscrowInstruction(options) {
+  const context = "openAssetEscrow";
+  const source = assertPlainObject(options, context);
+  assertAllowedFields(
+    source,
+    new Set(["escrowId", "assetDefinitionId", "amount", "evidenceHashes"]),
+    context,
+  );
+  return {
+    OpenAssetEscrow: {
+      escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+      asset_definition: normalizeAssetDefinitionId(
+        source.assetDefinitionId,
+        `${context}.assetDefinitionId`,
+      ),
+      amount: asPositiveQuantity(source.amount, `${context}.amount`),
+      evidence_hashes: evidenceHashList(source.evidenceHashes, `${context}.evidenceHashes`),
+    },
+  };
+}
+
+/**
+ * Build an `AcceptAssetEscrow` instruction: the signer becomes the buyer.
+ * @param {{ escrowId: string }} options
+ */
+export function buildAcceptAssetEscrowInstruction(options) {
+  return { AcceptAssetEscrow: { escrow_id: assetEscrowIdOnly(options, "acceptAssetEscrow") } };
+}
+
+/**
+ * Build a `MarkEscrowPaymentSent` instruction: the buyer says the payment was sent.
+ * @param {{ escrowId: string }} options
+ */
+export function buildMarkEscrowPaymentSentInstruction(options) {
+  return { MarkEscrowPaymentSent: { escrow_id: assetEscrowIdOnly(options, "markEscrowPaymentSent") } };
+}
+
+/**
+ * Build a `ReleaseAssetEscrow` instruction: the seller gives the asset to the buyer.
+ * @param {{ escrowId: string }} options
+ */
+export function buildReleaseAssetEscrowInstruction(options) {
+  return { ReleaseAssetEscrow: { escrow_id: assetEscrowIdOnly(options, "releaseAssetEscrow") } };
+}
+
+/**
+ * Build a `CancelAssetEscrow` instruction: the asset goes back to the seller.
+ * @param {{ escrowId: string }} options
+ */
+export function buildCancelAssetEscrowInstruction(options) {
+  return { CancelAssetEscrow: { escrow_id: assetEscrowIdOnly(options, "cancelAssetEscrow") } };
+}
+
+/**
+ * Build an `OpenEscrowDispute` instruction, which gives the escrow to the court.
+ * @param {{ escrowId: string, evidenceHashes?: string[] }} options
+ */
+export function buildOpenEscrowDisputeInstruction(options) {
+  const context = "openEscrowDispute";
+  const source = assertPlainObject(options, context);
+  assertAllowedFields(source, new Set(["escrowId", "evidenceHashes"]), context);
+  return {
+    OpenEscrowDispute: {
+      escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+      evidence_hashes: evidenceHashList(source.evidenceHashes, `${context}.evidenceHashes`),
+    },
+  };
+}
+
+/**
+ * Build a `ResolveEscrowDispute` instruction. The ledger requires both amounts to add up to
+ * exactly the escrow amount.
+ * @param {{ escrowId: string, buyerAmount: KotodamaQuantity|string|bigint, sellerAmount: KotodamaQuantity|string|bigint, evidenceHashes?: string[] }} options
+ */
+export function buildResolveEscrowDisputeInstruction(options) {
+  const context = "resolveEscrowDispute";
+  const source = assertPlainObject(options, context);
+  assertAllowedFields(
+    source,
+    new Set(["escrowId", "buyerAmount", "sellerAmount", "evidenceHashes"]),
+    context,
+  );
+  return {
+    ResolveEscrowDispute: {
+      escrow_id: exactHashLiteral(source.escrowId, `${context}.escrowId`),
+      buyer_amount: asQuantity(source.buyerAmount, `${context}.buyerAmount`),
+      seller_amount: asQuantity(source.sellerAmount, `${context}.sellerAmount`),
+      evidence_hashes: evidenceHashList(source.evidenceHashes, `${context}.evidenceHashes`),
     },
   };
 }

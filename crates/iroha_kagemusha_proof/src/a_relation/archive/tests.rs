@@ -377,7 +377,7 @@ fn archive_stage_schema_requires_all_original_categories_results_and_q_owners() 
 fn native_archive_intake_preserves_full_soft_originals_without_certifying_them() {
     use crate::q_sigma::native::IncomingMode;
     use crate::{
-        a_relation::native::archive as native,
+        a_relation::native::{Error as NativeError, archive as native},
         admin_sigma::{ArchiveWitness, StateWitness},
         tree::{IndexedLeaf, IndexedRemove},
     };
@@ -399,10 +399,9 @@ fn native_archive_intake_preserves_full_soft_originals_without_certifying_them()
                 native::STATUS_A_STAGE_COUNT
             }
         );
-        assert_eq!(plan.stage().context().schema(), plan.context().schema());
-        assert_eq!(plan.predecessor_key().to_bytes(), key.to_bytes());
-        plan.pallas().require_k(16).unwrap();
-        plan.vesta().require_k(16).unwrap();
+        assert_eq!(plan.predecessor_key.to_bytes(), key.to_bytes());
+        plan.pallas.require_k(16).unwrap();
+        plan.vesta.require_k(16).unwrap();
         assert!(
             native::Plan::new(
                 operation,
@@ -515,7 +514,7 @@ fn native_archive_intake_preserves_full_soft_originals_without_certifying_them()
         raw.push(0);
         assert_eq!(
             plan.validate_original_shapes(&changed),
-            Err(native::Error::Input)
+            Err(NativeError::Input)
         );
         match &mut changed.evidence {
             native::Evidence::Receive { sigma, .. } => sigma.clear(),
@@ -542,7 +541,7 @@ fn native_archive_intake_preserves_full_soft_originals_without_certifying_them()
         changed.retained.omega.push(0);
         assert_eq!(
             plan.validate_original_shapes(&changed),
-            Err(native::Error::Input)
+            Err(NativeError::Input)
         );
         changed = input.clone();
         changed.retained.sigma.resize(specs[8].capacity as usize, 0);
@@ -550,7 +549,7 @@ fn native_archive_intake_preserves_full_soft_originals_without_certifying_them()
         changed.retained.sigma.push(0);
         assert_eq!(
             plan.validate_original_shapes(&changed),
-            Err(native::Error::Input)
+            Err(NativeError::Input)
         );
         changed = input.clone();
         changed.own.pop();

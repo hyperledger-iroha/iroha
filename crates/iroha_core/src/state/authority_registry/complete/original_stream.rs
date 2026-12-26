@@ -486,6 +486,22 @@ impl Collector {
         self.already_captured(id, &source)
     }
 
+    /// Borrow the typed encoders so all tables share one row and frame writer.
+    /// Only the calls that encode a key or a present value depend on its type.
+    fn storage_row<K: Key + Encode, V: Value>(
+        &mut self,
+        undo: bool,
+        key: &K,
+        value: Option<&V>,
+        encode: &impl Fn(&V, &mut dyn Write) -> Result<(), norito::core::Error>,
+    ) -> Result<(), CaptureError> {
+        type Encoder<'a> = dyn Fn(&mut dyn Write) -> Result<(), norito::core::Error> + 'a;
+        let key: &Encoder<'_> = &|writer| bare(key, writer);
+        let value = value.map(|value| move |writer: &mut dyn Write| encode(value, writer));
+        let value = value.as_ref().map(|encode| -> &Encoder<'_> { encode });
+        self.row(undo, key, value)
+    }
+
     /// Borrowed semantic storage; the concrete owning module supplies its exact encoder.
     pub(crate) fn storage<K: Key + Encode, V: Value, M: mv::storage::StorageMode<K, V>>(
         &mut self,
@@ -519,11 +535,7 @@ impl Collector {
             self.begin(id, SourceIdentity::Journal(identity), rows.len(), 0)?;
             self.admit_source_visits(rows.len())?;
             for (key, value) in rows {
-                self.row(
-                    false,
-                    |out| bare(key, out),
-                    Some(|out: &mut dyn Write| encode(value, out)),
-                )?;
+                self.storage_row(false, key, Some(value), &encode)?;
             }
             return self.finish_field();
         }
@@ -557,21 +569,10 @@ impl Collector {
                 .ok_or(CaptureError::CountLimit)?,
         )?;
         for (key, value) in current.skip(self.retained(false)) {
-            self.row(
-                false,
-                |writer| bare(key, writer),
-                Some(|writer: &mut dyn Write| encode(value, writer)),
-            )?;
+            self.storage_row(false, key, Some(value), &encode)?;
         }
         for (key, value) in undo.skip(self.retained(true)) {
-            self.row(
-                true,
-                |writer| bare(key, writer),
-                value.as_ref().map(|value| {
-                    let encode = &encode;
-                    move |writer: &mut dyn Write| encode(value, writer)
-                }),
-            )?;
+            self.storage_row(true, key, value.as_ref(), &encode)?;
         }
         self.finish_field()
     }
@@ -595,24 +596,10 @@ impl Collector {
         #[cfg(all(test, sumeragi_core_mutation = "HC448"))]
         let _replaced_original_key = self.pending.as_mut().and_then(|field| field.key.take());
         for entry in storage.touched_entries().skip(self.retained(false)) {
-            self.row(
-                false,
-                |writer| bare(entry.key, writer),
-                entry.after.map(|value| {
-                    let encode = &encode;
-                    move |writer: &mut dyn Write| encode(value, writer)
-                }),
-            )?;
+            self.storage_row(false, entry.key, entry.after, &encode)?;
         }
         for entry in storage.touched_entries().skip(self.retained(true)) {
-            self.row(
-                true,
-                |writer| bare(entry.key, writer),
-                entry.before.map(|value| {
-                    let encode = &encode;
-                    move |writer: &mut dyn Write| encode(value, writer)
-                }),
-            )?;
+            self.storage_row(true, entry.key, entry.before, &encode)?;
         }
         self.finish_field()
     }

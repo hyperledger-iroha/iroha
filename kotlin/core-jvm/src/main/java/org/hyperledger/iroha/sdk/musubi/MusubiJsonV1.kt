@@ -1134,7 +1134,7 @@ internal object MusubiJsonV1 {
     }
 
     private fun parseSeedIngressReceipt(value: Any?, field: String): MusubiSeedIngressReceiptV1 {
-        val root = exactObject(value, field, setOf("payload", "approvals"))
+        val root = exactObject(value, field, setOf("payload", "approvals", "signer_policy"))
         val payload = exactObject(
             root["payload"],
             "$field.payload",
@@ -1184,7 +1184,26 @@ internal object MusubiJsonV1 {
                 string(approval["signature"], "$field.approvals[$index].signature"),
             )
         }
-        return MusubiSeedIngressReceiptV1(typedPayload, approvals)
+        return MusubiSeedIngressReceiptV1(
+            typedPayload,
+            approvals,
+            parseSignerPolicy(root["signer_policy"], "$field.signer_policy"),
+        )
+    }
+
+    /** A required `signer_policy`: JSON `null` for a single-key account, else the exact policy. */
+    fun parseSignerPolicy(value: Any?, field: String): MusubiSignerPolicyV1? {
+        if (value == null) return null
+        val root = exactObject(value, field, setOf("version", "threshold", "members"))
+        require(u8(root["version"], "$field.version") == 1) { "$field.version is unsupported" }
+        val members = list(root["members"], "$field.members").mapIndexed { index, item ->
+            val member = exactObject(item, "$field.members[$index]", setOf("public_key", "weight"))
+            MusubiSignerPolicyMemberV1(
+                string(member["public_key"], "$field.members[$index].public_key"),
+                u16(member["weight"], "$field.members[$index].weight"),
+            )
+        }
+        return MusubiSignerPolicyV1(u16(root["threshold"], "$field.threshold"), members)
     }
 
     private fun parseProviderBundleAttestationKey(
@@ -1230,7 +1249,7 @@ internal object MusubiJsonV1 {
         value: Any?,
         field: String,
     ): MusubiProviderBundleVerificationAttestationV1 {
-        val root = exactObject(value, field, setOf("payload", "approvals"))
+        val root = exactObject(value, field, setOf("payload", "approvals", "signer_policy"))
         val payload = exactObject(
             root["payload"],
             "$field.payload",
@@ -1346,6 +1365,7 @@ internal object MusubiJsonV1 {
         return MusubiProviderBundleVerificationAttestationV1(
             MusubiProviderBundleVerificationPayloadV1(typedBinding),
             approvals,
+            parseSignerPolicy(root["signer_policy"], "$field.signer_policy"),
         )
     }
 

@@ -29,6 +29,7 @@ pub(crate) fn with_java_env<'local, T: Default>(
 mod account_address;
 mod committed_transaction_inclusion;
 mod confidential_prover;
+mod connect_mlkem;
 mod detached_transaction;
 mod fi_checkpoint_advance;
 mod fi_checkpoint_selection;
@@ -43,6 +44,7 @@ mod kagemusha_wallet_advance;
 mod kagemusha_wallet_observation;
 mod kagemusha_wallet_review;
 mod kagemusha_wallet_suffix;
+mod native_payment;
 mod privacy_intent;
 mod privacy_x509_request;
 mod zk_x509_holder;

@@ -25,12 +25,37 @@ fn executed_chain() -> CertifiedTestChain {
     chain.commit_at(3_000, Vec::new());
     chain
 }
+struct Occupancy {
+    external: AllocationReservation,
+    retained: Option<AllocationReservation>,
+}
+
+// Only a competing owner can release fresh credit. Keep any previous scratch
+// refunds separately so a probe can still target an exact byte boundary.
+fn external_blocker(pool: &AllocationBudget, leave: usize) -> Occupancy {
+    let demand = pool.limit_bytes() - pool.reserved_bytes() - leave;
+    let external = std::thread::scope(|threads| {
+        threads
+            .spawn(|| {
+                pool.try_reserve_bytes(demand.min(pool.limit_bytes() - pool.reserved_bytes()))
+                    .unwrap()
+            })
+            .join()
+            .unwrap()
+    });
+    let local = demand - external.remaining_bytes();
+    assert!(external.remaining_bytes() > 0);
+    let retained = (local != 0).then(|| pool.try_reserve_bytes(local).unwrap());
+    assert_eq!(pool.limit_bytes() - pool.reserved_bytes(), leave);
+    Occupancy { external, retained }
+}
+
 type ReceiptPointers = Rc<RefCell<Option<[usize; 4]>>>;
 fn occupy_at_real_authority(
     budget: &AllocationBudget,
 ) -> (
     super::super::certified_chain::ParentServiceAdmissionProbe,
-    Rc<RefCell<Option<AllocationReservation>>>,
+    Rc<RefCell<Option<Occupancy>>>,
     ReceiptPointers,
 ) {
     let occupied = Rc::new(RefCell::new(None));
@@ -48,11 +73,7 @@ fn occupy_at_real_authority(
                     as usize,
             ]);
             assert!(retained.borrow().is_none());
-            *retained.borrow_mut() = Some(
-                original
-                    .try_reserve_bytes(original.limit_bytes() - original.reserved_bytes())
-                    .unwrap(),
-            );
+            *retained.borrow_mut() = Some(external_blocker(&original, 0));
         });
     (budget_observer, occupied, pointers)
 }
@@ -72,6 +93,96 @@ fn release_of(error: PublicationError) -> crate::execution_attempt::ExecutionDef
         "parent-service authority retains its original Capacity source"
     );
     original
+}
+
+#[test]
+fn sccp_worker_keeps_late_rollback_credit_until_external_release() {
+    // Keep constructor-retired State generations out of the observed pool.
+    let _retirement = crossbeam_epoch::pin();
+    publication_tests::with_worker_from(
+        executed_chain,
+        ConsensusMode::Permissioned,
+        |chain, worker, _blocks, events| {
+            let _epoch = crossbeam_epoch::pin();
+            let block = publication_tests::proposal(chain, worker);
+            let hash = block.hash(&**worker.context.crypto.as_ref().unwrap());
+            let pool = worker.state.ivm_execution_budget();
+            let mut registration = crate::unit_test_support::release_registration(&pool);
+            let mut cx = Context::from_waker(Waker::noop());
+            let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts()
+                .iter()
+                .map(std::alloc::Layout::size)
+                .sum::<usize>();
+            let blocker = external_blocker(&pool, controls);
+            let refusal = release_of(worker.run_execution(&block, hash, false).unwrap_err());
+            let Some(AllocationRefusal::Capacity {
+                requested_bytes,
+                release,
+                ..
+            }) = refusal.allocation_refusal()
+            else {
+                panic!("the attempt control must refuse before decoding");
+            };
+            assert_eq!(
+                *requested_bytes,
+                iroha_allocation::RetainedAttemptCredits::allocation_layout().size()
+            );
+            let job = worker.signature_decode.as_ref().unwrap();
+            assert!(job.decoded.is_none() && job.rollback_credits.is_none());
+            assert!(registration.poll_wait(release, &mut cx).is_pending());
+            drop(blocker);
+            assert!(registration.poll_wait(release, &mut cx).is_ready());
+
+            // Retire an actual charged shared allocation and a reservation on
+            // another thread only after the worker has returned its refusal.
+            let blocker = pool.try_reserve_bytes(32).unwrap();
+            let pending = Rc::new(RefCell::new(None));
+            let capture = Rc::clone(&pending);
+            let original = pool.clone();
+            let _probe =
+                super::super::certified_chain::observe_parent_service_admission(move |_, _| {
+                    let bytes = original.limit_bytes() - original.reserved_bytes();
+                    let mut prefix = original.try_reserve_bytes(bytes).unwrap();
+                    let shared =
+                        iroha_allocation::ChargedShared::from_reservation(7_u64, &mut prefix)
+                            .unwrap();
+                    let worker_thread = std::thread::current().id();
+                    let collector = crossbeam_epoch::Collector::new();
+                    let local = collector.register();
+                    local.pin().defer(move || {
+                        assert_ne!(std::thread::current().id(), worker_thread);
+                        drop((prefix, shared));
+                    });
+                    drop(local);
+                    *capture.borrow_mut() = Some((collector, bytes));
+                });
+            let refusal = release_of(worker.run_execution(&block, hash, false).unwrap_err());
+            let Some(AllocationRefusal::Capacity { release, .. }) = refusal.allocation_refusal()
+            else {
+                unreachable!()
+            };
+            let (collector, bytes) = pending.borrow_mut().take().unwrap();
+            let owner = worker
+                .signature_decode
+                .as_ref()
+                .unwrap()
+                .rollback_credits
+                .as_ref()
+                .unwrap();
+            let before = owner.retained_bytes();
+            assert!(registration.poll_wait(release, &mut cx).is_pending());
+            // The final owner drains this private collector deterministically.
+            std::thread::spawn(move || drop(collector)).join().unwrap();
+            assert_eq!(owner.retained_bytes(), before + bytes);
+            assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+            assert!(registration.poll_wait(release, &mut cx).is_pending());
+            assert!(events.try_recv().is_err());
+            drop(blocker);
+            assert!(registration.poll_wait(release, &mut cx).is_ready());
+            assert!(worker.run_execution(&block, hash, false).unwrap().is_some());
+            assert_eq!(chain.state().view().height(), 3);
+        },
+    );
 }
 
 #[test]
@@ -419,7 +530,15 @@ fn parent_service_worker_cancellation_retires_the_same_original_partial_graph() 
                 .parent_service
                 .original_pointers();
             assert!(pointers.iter().all(|pointer| *pointer != 0));
-            let occupied_bytes = occupied.borrow().as_ref().unwrap().remaining_bytes();
+            // Release the attempt's own scratch first. Its charge cannot outlive
+            // cancellation in this test of independent external occupancy.
+            drop(occupied.borrow_mut().as_mut().unwrap().retained.take());
+            let occupied_bytes = occupied
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .external
+                .remaining_bytes();
             assert!(budget.reserved_bytes() > baseline + occupied_bytes);
             worker.reject(block.header().height, block.header().origin_view, hash);
             assert!(worker.signature_decode.is_none());
@@ -601,12 +720,14 @@ fn prepared_publication_keeps_its_original_owner_and_credits_on_execution_refusa
         let budget = worker.state.ivm_execution_budget();
         // Retain a concrete original-pool refund with the already authenticated
         // publication owner; a refused execution cannot spend or release it.
-        let ((), credits) = budget.with_attempt_credits(None, || {
-            drop(budget.try_reserve_bytes(64).unwrap());
-        });
+        let ((), credits) = budget
+            .try_with_attempt_credits(None, || {
+                drop(budget.try_reserve_bytes(64).unwrap());
+            })
+            .unwrap();
         let original = worker.live.as_mut().unwrap();
         assert!(original.signature_decode.rollback_credits.is_none());
-        original.signature_decode.rollback_credits = credits;
+        original.signature_decode.rollback_credits = Some(credits);
         let decoder = std::ptr::from_ref(&original.signature_decode);
         let overlay = std::ptr::from_ref(original.overlay.as_ref().unwrap());
         let reserved = budget.reserved_bytes();
@@ -982,12 +1103,12 @@ fn parent_service_missing_predecessor_retries_original_tip_and_refuses_nontip_pr
                     super::super::certified_chain::CertifiedChain::new_for_parent_service(&view)
                         .unwrap();
                 prepared
-                    .prepare_producer_copy(&view, parent.block())
+                    .prepare_producer_copy(&view, parent.block(), None)
                     .unwrap();
                 assert_eq!(
                     prepared.proposal_original(&view, parent.block()).unwrap(),
                     reader
-                        .parent_service_proposal_original(parent.block())
+                        .parent_service_proposal_original(parent.block(), None)
                         .unwrap(),
                     "tip-only retained preparation preserves the existing parent-service relation"
                 );
@@ -1042,6 +1163,19 @@ fn parent_service_validation_busy_view_retains_original_receipts_before_parent_l
                     .unwrap(),
             );
             drop(occupied.borrow_mut().take());
+            // The first refusal waits on the pool and owns its rollback credits.
+            // A busy State view waits on the reader instead, returning exactly
+            // these credits while the decoded parent and receipts remain live.
+            let credits = worker
+                .signature_decode
+                .as_ref()
+                .unwrap()
+                .rollback_credits
+                .as_ref()
+                .unwrap();
+            assert!(credits.belongs_to(&budget));
+            let refunded = credits.retained_bytes();
+            assert!(refunded > 0);
             let baseline = budget.reserved_bytes();
             let state = worker.state;
             std::thread::scope(|scope| {
@@ -1079,7 +1213,8 @@ fn parent_service_validation_busy_view_retains_original_receipts_before_parent_l
                 std::ptr::from_ref(retained.decoded.as_ref().unwrap()),
                 decoded
             );
-            assert_eq!(budget.reserved_bytes(), baseline);
+            assert!(retained.rollback_credits.is_none());
+            assert_eq!(budget.reserved_bytes() + refunded, baseline);
             assert!(
                 worker.live.is_none() && worker.finishing.is_none() && worker.recovery.is_none()
             );
@@ -1119,12 +1254,17 @@ fn parent_service_semantic_qc_worker_keeps_partial_owner_and_exact_refusal_until
                         let qc: iroha_sumeragi::message::Qc =
                             norito::decode_canonical(source.as_slice()).unwrap();
                         assert_eq!(qc.signers.as_bytes().len(), 1);
-                        *observed.borrow_mut() =
-                            Some((source.as_slice().as_ptr().addr(), pool.reserved_bytes()));
-                        *blocker.borrow_mut() = Some(
-                            pool.try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
-                                .unwrap(),
-                        );
+                        let controls = pool.reserved_bytes();
+                        let occupied = external_blocker(pool, 0);
+                        *observed.borrow_mut() = Some((
+                            source.as_slice().as_ptr().addr(),
+                            controls
+                                + occupied
+                                    .retained
+                                    .as_ref()
+                                    .map_or(0, AllocationReservation::remaining_bytes),
+                        ));
+                        *blocker.borrow_mut() = Some(occupied);
                     },
                 );
             let error = worker
@@ -1240,13 +1380,16 @@ fn parent_service_signer_worker_keeps_paid_prefix_before_overlay_and_external_re
                 super::super::certified_chain::observe_parent_service_signers_admission(
                     move |pool, first_prefix_bytes| {
                         assert!(pool.same_pool(&original_pool));
-                        *observed.borrow_mut() = Some(pool.reserved_bytes() + first_prefix_bytes);
-                        *blocker.borrow_mut() = Some(
-                            pool.try_reserve_bytes(
-                                pool.limit_bytes() - pool.reserved_bytes() - first_prefix_bytes,
-                            )
-                            .unwrap(),
+                        let controls = pool.reserved_bytes() + first_prefix_bytes;
+                        let occupied = external_blocker(pool, first_prefix_bytes);
+                        *observed.borrow_mut() = Some(
+                            controls
+                                + occupied
+                                    .retained
+                                    .as_ref()
+                                    .map_or(0, AllocationReservation::remaining_bytes),
                         );
+                        *blocker.borrow_mut() = Some(occupied);
                     },
                 );
             let first = release_of(
@@ -1469,6 +1612,125 @@ fn parent_service_producer_copy_refusal_precedes_queue_lease_and_retries_same_in
             );
             assert_eq!(queue.queued_len(), 1);
             assert!(queue.contains_entrypoint_hash(original_hash));
+        },
+    );
+}
+
+/// The worker prepares a received proposal's parent service through
+/// `prepare_original_proposal_qc`, its only production caller. A proposal whose merge section
+/// counts a merged entrypoint is refused there as invalid, before the offered QC's header
+/// projection would rebuild the Merkle root over the retained prefix: the prefix's
+/// policy-denied input is never hashed (`specs/account_id_commitment.md` section 9.4, D2) and
+/// the offered QC is never admitted. The same tampered body with no merged entrypoint reaches
+/// that admission, so every check before it passes the tampered body. Both bodies travel as
+/// their raw resultless wire, which the worker decodes and compares without projecting: the
+/// proposal projection a leader normally encodes writes no merged count, so only a raw
+/// encoding carries this shape.
+#[test]
+fn worker_refuses_merged_entrypoints_in_a_received_proposal_before_projecting_its_header() {
+    use iroha_data_model::{
+        sumeragi_lanes::SumeragiLaneMergeSection,
+        transaction::{TransactionEntrypoint, signed::identity_probe::Watch},
+    };
+    use iroha_sumeragi::preimage::payload_hash;
+
+    let _epoch = crossbeam_epoch::pin();
+    publication_tests::with_worker_from(
+        executed_chain,
+        ConsensusMode::Permissioned,
+        |chain, worker, _blocks, events| {
+            let denied_key =
+                iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::MlDsa);
+            let mut inputs = None;
+            let carrier =
+                publication_tests::proposal_with_transactions(chain, worker, |chain, time| {
+                    let tick = chain.tick(time);
+                    let denied = chain.sign(
+                        &denied_key,
+                        [iroha_data_model::isi::InstructionBox::from(
+                            iroha_data_model::isi::Log::new(
+                                iroha_logger::Level::DEBUG,
+                                "refused prefix".to_owned(),
+                            ),
+                        )],
+                        time,
+                    );
+                    inputs = Some((tick.clone(), denied));
+                    vec![tick]
+                });
+            let (tick, denied) = inputs.unwrap();
+            let original = payload::decode(carrier.payload().as_slice()).unwrap();
+            assert!(original.header().height().get() > 2);
+            // The refused input first, then the original input; `merged_count` of them are
+            // counted as merged lane entrypoints.
+            let tampered = |merged_count: u32| {
+                let mut proposal = original.clone();
+                let mut context = proposal.execution_context().unwrap().clone();
+                let tick_context = context.external[0].clone();
+                context.external[0].entrypoint_hash = denied.hash_as_entrypoint();
+                context.external.push(tick_context);
+                context.lane_merge = Some(SumeragiLaneMergeSection {
+                    merges: Vec::new(),
+                    time_floor_ms: 0,
+                    merged_count,
+                });
+                proposal.set_external_entrypoints(vec![
+                    TransactionEntrypoint::External(denied.clone()),
+                    TransactionEntrypoint::External(tick.clone()),
+                ]);
+                proposal.set_execution_context(Some(context));
+                {
+                    let view = worker.state.view();
+                    let gate = crate::block::ValidBlock::gate_inputs_before_validation(
+                        &proposal, &view, None,
+                    )
+                    .unwrap();
+                    assert!(!gate.is_covered(0), "the ML-DSA input is policy-denied");
+                }
+                let bytes = proposal.encode_wire().unwrap();
+                let mut header = carrier.header().clone();
+                header.payload_hash =
+                    payload_hash(&**worker.context.crypto.as_ref().unwrap(), &bytes);
+                header.payload_len = u32::try_from(bytes.len()).unwrap();
+                chain.author_payload(header, bytes)
+            };
+            let malformed = tampered(1);
+            let control = tampered(0);
+            let height = worker.state.view().height();
+
+            let admitted = Rc::new(RefCell::new(false));
+            let observed = Rc::clone(&admitted);
+            let probe =
+                super::super::certified_chain::observe_parent_service_qc_admission(move |_, _| {
+                    *observed.borrow_mut() = true
+                });
+            let raw = Watch::new(denied.authority());
+            let hash = malformed.hash(&**worker.context.crypto.as_ref().unwrap());
+            let outcome = worker.run_execution(&malformed, hash, false);
+            assert_eq!(
+                raw.hashes(),
+                0,
+                "the header projection hashed the refused prefix"
+            );
+            assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+            assert!(!*admitted.borrow(), "the offered QC was admitted");
+            assert_eq!(worker.state.view().height(), height);
+            assert!(events.try_recv().is_err());
+            drop(raw);
+            drop(probe);
+
+            let reached = Rc::new(RefCell::new(false));
+            let observed = Rc::clone(&reached);
+            let _probe =
+                super::super::certified_chain::observe_parent_service_qc_admission(move |_, _| {
+                    *observed.borrow_mut() = true
+                });
+            let hash = control.hash(&**worker.context.crypto.as_ref().unwrap());
+            let _ = worker.run_execution(&control, hash, false);
+            assert!(
+                *reached.borrow(),
+                "the tampered body without merged entrypoints reaches the offered QC admission"
+            );
         },
     );
 }

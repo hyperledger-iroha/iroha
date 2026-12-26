@@ -9,18 +9,19 @@ use iroha_data_model::{
     asset::AssetDefinitionId,
     block::consensus::{NexusFeeReceipt, NexusFeeScheduleInputs, NexusFeeSettlementV1},
     nexus::{FeeDebitSource, FeeSponsorProgramId},
-    transaction::SignedTransaction,
 };
 use iroha_primitives::numeric::Quantity;
 
 impl StateTransaction<'_, '_> {
     /// Prepare the exact receipt before any nonzero fee debit. It becomes pending
     /// only after the real balance/supply burn succeeds in this same overlay.
+    /// The fee meter's claimed length is checked against the signed input, whose
+    /// own count can only come from the original payload and carried witness.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_actual_nexus_fee_receipt(
         &self,
         authority: &AccountId,
-        signed: &SignedTransaction,
+        input: &crate::executor::ExecutionFeeInput<'_>,
         sponsor: Option<&FeeSponsorProgramId>,
         asset: &AssetDefinitionId,
         amount: &Quantity,
@@ -29,6 +30,7 @@ impl StateTransaction<'_, '_> {
         instruction_count: usize,
         gas_used: u64,
     ) -> Result<NexusFeeReceipt, ValidationFail> {
+        let signed = input.transaction();
         let fail = |reason: &str| ValidationFail::InternalError(reason.to_owned());
         if self.pending_nexus_fee_receipt.is_some() || self.pending_nexus_fee_event.is_some() {
             return Err(fail(
@@ -90,10 +92,12 @@ impl StateTransaction<'_, '_> {
         };
         if amount.is_zero()
             || receipt.block_height == 0
-            || norito::canonical_frame_len(&receipt)
+            || receipt
+                .budget_frame_len()
                 .map_err(|_| fail("Nexus receipt encoding failed"))?
                 > iroha_data_model::block::consensus::MAX_NEXUS_FEE_RECEIPT_BYTES
-            || norito::canonical_frame_len(signed.payload())
+            || input
+                .metered_bytes()
                 .map_err(|_| fail("Nexus payload encoding failed"))?
                 != tx_bytes_len
         {

@@ -7,13 +7,13 @@ use crate::{
 };
 use iroha::{
     client::{
-        PrivateSettlementRequest, PrivateSettlementRunOptions, VerifiedPrivateSettlementOutcome,
-        native_worker_command_scope, run_native_worker,
+        PrivateSettlementRequest, PrivateSettlementResult, PrivateSettlementRunOptions,
+        VerifiedPrivateSettlementOutcome, native_worker_command_scope, run_native_worker,
     },
     workflow::{WorkflowProgressV1, contract::MAX_WORKFLOW_JOURNAL_BYTES_V1},
 };
 use iroha_data_model::{
-    nexus::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1,
+    nexus::{PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1, PrivateSettlementAbortReasonV1},
     sumeragi_finality::{MAX_EXECUTED_BLOCK_WIRE_BYTES, MAX_FINALITY_BLOCK_BYTES},
 };
 use std::{
@@ -40,7 +40,7 @@ pub use opening::{NativePrivateSettlementOriginals, NativePrivateSettlementStore
 // Selected execution plus its signed input and two Merkle paths fit within these original
 // native framing ceilings. Receipt/progress are separately retained, not replacement authority.
 const _: () = assert!(MAX_EXECUTED_BLOCK_WIRE_BYTES <= usize::MAX as u64);
-/// Canonical retained-value allowance reserved for a terminal Run or Recover result before admission.
+/// Canonical retained-value allowance reserved for a terminal Run, Abort or Recover result before admission.
 ///
 /// This includes the native executed block, signed block framing, public receipt and bounded
 /// workflow progress. It is not an RSS bound or a serializer for verified receipt authority.
@@ -141,6 +141,9 @@ pub enum NativePrivateSettlementCommand {
     Prepared,
     /// Independently recover existing effects and verified terminal local reconciliation.
     Recover,
+    /// Authorize a sponsor-paid ordinary or Expired Abort and reconcile its verified outcome.
+    /// The `Expired` reason closes a bundle after its inclusive expiry height.
+    Abort(PrivateSettlementAbortReasonV1),
 }
 /// Redacted lifecycle state. Ready says only that a result exists, never that payment succeeded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +238,7 @@ pub enum NativePrivateSettlementOutcome {
     Verified {
         /// Original native settlement or successful Abort capability.
         outcome: Box<VerifiedPrivateSettlementOutcome>,
-        /// Exact progress from Run or Recover.
+        /// Exact progress from Run, Abort or Recover.
         progress: Option<WorkflowProgressV1>,
     },
     /// Verified terminal outcome with original local wallet reconciliation still pending.
@@ -258,6 +261,15 @@ impl std::fmt::Debug for NativePrivateSettlementOutcome {
     }
 }
 impl NativePrivateSettlementOutcome {
+    fn terminal(result: Result<PrivateSettlementResult, OneCallPrivateSettlementError>) -> Self {
+        match result {
+            Ok(result) => Self::Verified {
+                outcome: Box::new(result.outcome),
+                progress: Some(result.progress),
+            },
+            Err(error) => Self::error(error),
+        }
+    }
     fn error(error: OneCallPrivateSettlementError) -> Self {
         match error {
             OneCallPrivateSettlementError::ReconciliationPending(error) => {

@@ -37,8 +37,6 @@ fn queue_reuses_gossip_payload_without_side_cache() {
         TimeSource::new_mock(network_now.saturating_sub(Duration::from_secs(10)));
     let queue = Queue::test(config_factory(), &time_source);
     let tx = accepted_tx_by_someone(&time_source);
-    let entrypoint = tx.entrypoint().clone();
-    let entrypoint_hash = tx.hash_as_entrypoint();
     let payload = tx.entrypoint_bytes();
     let default_limits = TransactionParameters::default();
     let tx_limits = TransactionParameters::with_max_signatures(
@@ -55,18 +53,18 @@ fn queue_reuses_gossip_payload_without_side_cache() {
             iroha_crypto::Algorithm::Secp256k1,
         ])
         .expect("explicit stateless queue fixture policy");
-    let tx = AcceptedTransaction::accept_gossip_entrypoint_with_payload_and_prepared_metadata(
-        entrypoint,
-        Arc::clone(&payload),
-        entrypoint_hash,
-        &queue_test_network_id(),
-        Duration::from_millis(10),
-        tx_limits,
-        &admission_policy,
-        None,
-        false,
-    )
-    .expect("accept gossip entrypoint with cached payload");
+    let tx =
+        crate::tx::PreparedGossipEntrypoint::decode(crate::gossiper::GossipTransaction::new(tx))
+            .expect("the canonical queue item decodes")
+            .accept(
+                &queue_test_network_id(),
+                Duration::from_millis(10),
+                tx_limits,
+                &admission_policy,
+                crate::tx::AdmissionTime::capture(),
+                crate::tx::SignatureCheck::Verify,
+            )
+            .expect("accept gossip entrypoint with cached payload");
     let hash = tx.hash_as_entrypoint();
     assert!(
         Arc::ptr_eq(&tx.entrypoint_bytes(), &payload),
@@ -280,6 +278,64 @@ fn push_with_lane_with_state_rejects_unresolved_route() {
             "route rejection reason should include lane lookup failure"
         );
     }
+}
+#[test]
+fn contains_pending_hash_miss_skips_state_view() {
+    let state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (_time_handle, time_source) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(config_factory(), &time_source);
+    let hash = accepted_tx_by_someone(&time_source).hash_as_entrypoint();
+    let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
+    *queue.pending_hash_state_view_handoff.lock() = Some(reached_tx);
+
+    assert!(!queue.contains_pending_hash(hash, &state));
+    assert_eq!(
+        reached_rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty),
+        "a missing resident should not reach the State view boundary"
+    );
+}
+#[test]
+fn pending_external_status_rechecks_generation_and_expiry_without_a_world_view() {
+    let mut state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (clock, time) = TimeSource::new_mock(Duration::default());
+    let queue = Queue::test(config_factory(), &time);
+    let tx = accepted_tx_by_someone(&time);
+    register_accepted_tx_authority_for_queue_test(&mut state, &tx);
+    let hash = tx.hash_as_entrypoint();
+    queue.push(tx, state.view()).expect("push tx");
+    let manifest = state.lane_manifests.observe_release();
+    assert!(queue.contains_pending_hash(hash, &state));
+    let generation = state.try_uncommitted_entrypoint_generation(&hash).unwrap();
+    assert_eq!(
+        queue.external_pending_at_generation(hash, &state, generation.wrapping_sub(2)),
+        None,
+        "a different completed publication must use the full check"
+    );
+    clock.advance(Duration::from_secs(101));
+    assert!(!queue.contains_pending_hash(hash, &state));
+    assert!(
+        queue.contains_entrypoint_hash(hash),
+        "observation cannot evict an expired owner"
+    );
+    assert_eq!(
+        state.lane_manifests.observe_release(),
+        manifest,
+        "an ordinary status read must not open a complete State view"
+    );
+    assert_eq!(queue.remove_committed_hashes([hash], None), 1);
+    assert_eq!(
+        queue.external_pending_at_generation(hash, &state, generation),
+        Some(false)
+    );
 }
 #[test]
 fn contains_pending_hash_ignores_committed_entries() {

@@ -10,7 +10,8 @@
   and the field sectors ``0``-``3``), the turn lanes it read (by the digit of
   their field lane), the kana lanes it read (``P0``, ``K0``, ``P1``, ``K1``), how
   many frames were read by tracking the previous pose, how many had a hidden
-  corner blossom and which field lanes merging recovered.
+  corner blossom and which field lanes merging recovered. Each capture reports
+  scan phase and guidance, with independent rank after a stream locks.
 * ``inspect`` reports what one image decodes to: the orientation, a hidden
   (inferred) corner blossom, the lens distortion, every lane, turn lane and kana
   lane, and the blur the turn reader fits.
@@ -37,7 +38,7 @@ from .turns import observed_turns, read_turns, turn_packet
 __all__ = ["main"]
 
 _IMAGE_SUFFIXES = (".png", ".pgm", ".ppm")
-#: The default display rate of a Petal stream, in frames per second.
+#: Recovery rate used to timestamp files with no capture metadata.
 _DEFAULT_FPS = 12
 
 
@@ -49,7 +50,9 @@ def _encode(args: argparse.Namespace) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     systematic = encoder.systematic_frames()
-    frames = args.frames if args.frames is not None else max(4, 2 * systematic)
+    frames = args.frames
+    if frames is None:
+        frames = systematic + encoder.recommended_loop_frames()
     if not 1 <= frames <= 65_536:
         print("error: --frames must be within 1..=65536", file=sys.stderr)
         return 2
@@ -112,11 +115,11 @@ def _decode(args: argparse.Namespace) -> int:
         if outcome.kana:
             status += f" (kana lanes {outcome.kana})"
         progress = outcome.progress
+        summary = f"{outcome.phase.value} — {outcome.guidance}"
+        if progress.meta is not None:
+            summary = f"rank {progress.rank}/{progress.source_atoms}, {summary}"
         if not args.quiet:
-            print(
-                f"{path.name}: {status}{factor_note}; rank {progress.rank}/{progress.source_atoms}",
-                file=sys.stderr,
-            )
+            print(f"{path.name}: {status}{factor_note}; {summary}", file=sys.stderr)
         if outcome.completed is not None:
             completed = outcome.completed
             break
@@ -130,11 +133,8 @@ def _decode(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     if completed is None:
-        progress = session.progress()
-        print(
-            f"incomplete: rank {progress.rank}/{progress.source_atoms} after {len(paths)} frames",
-            file=sys.stderr,
-        )
+        unit = "frame" if stats.frames == 1 else "frames"
+        print(f"incomplete after {stats.frames} {unit}, {summary}", file=sys.stderr)
         return 1
     Path(args.output).write_bytes(completed.payload)
     print(
@@ -215,10 +215,11 @@ def _inspect(args: argparse.Namespace) -> int:
                 f"kana lane {lane.value}: ok ({result.corrected} corrected, {result.erasures} "
                 f"erased, frame {found.header.frame}) {result.data.hex()}"
             )
-    if isinstance(lane_d, Beacon):
-        meta = lane_d.meta
+    beacon = frame.beacon()
+    if beacon is not None:
+        meta = beacon.meta
         print(
-            f"beacon: frame {lane_d.header.frame}, kind {meta.kind}, length {meta.length}, "
+            f"beacon: frame {beacon.header.frame}, kind {meta.kind}, length {meta.length}, "
             f"crc32c 0x{meta.crc:08x}"
         )
     for sector, result in enumerate(turns):
@@ -257,7 +258,7 @@ def _parser() -> argparse.ArgumentParser:
     encode.add_argument(
         "--frames",
         type=int,
-        help="number of frames (default: twice the systematic frames, at least 4)",
+        help="number of frames (default: systematic pass plus a full one-sector recovery loop)",
     )
     encode.add_argument(
         "--size",
@@ -286,7 +287,7 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=1000 // _DEFAULT_FPS,
         help="timestamp spacing between frames for the session timeouts "
-        f"(default {1000 // _DEFAULT_FPS}: the {_DEFAULT_FPS} fps display rate)",
+        f"(default {1000 // _DEFAULT_FPS}: the {_DEFAULT_FPS} fps recovery rate)",
     )
     decode.add_argument("--quiet", action="store_true", help="do not report every frame")
     decode.set_defaults(handler=_decode)

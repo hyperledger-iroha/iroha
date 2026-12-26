@@ -90,6 +90,10 @@ fn proposed_rows(source: &str) -> BTreeMap<String, Value> {
 
 fn current_constructors() -> BTreeMap<String, Value> {
     let mut values = missing_record_values();
+    // The priced prepare carries the same private-settlement delta as the
+    // unpriced records. Capture the dependent commit and expiry from that
+    // same typed fixture, together with both pool instructions.
+    values.extend(super::private_swap_reference_values());
     values.extend(sorafs_values());
     values.extend(kaigi_records::current_values());
     values.push(capture(pgc_reference_request()));
@@ -114,6 +118,15 @@ fn current_constructors() -> BTreeMap<String, Value> {
         ),
     ));
     unique_rows(values)
+}
+
+#[test]
+fn current_constructors_cover_all_priced_settlement_records() {
+    let constructors = current_constructors();
+    for name in super::PRIVATE_SWAP_RECORD_NOMINALS {
+        let row = super::additive_capture_row(constructors[name].clone());
+        assert_eq!(&row, super::captured(name), "{name}");
+    }
 }
 
 #[test]
@@ -357,7 +370,10 @@ fn complete_rows(
 /// Print a complete current capture only after every typed record has succeeded.
 pub(super) fn print_all(records: &[Record]) {
     let mut proposed = proposed_rows(SOURCE);
-    for (name, row) in proposed_rows(super::IRONWOOD_RECORD_SOURCE) {
+    for (name, row) in proposed_rows(super::IRONWOOD_RECORD_SOURCE)
+        .into_iter()
+        .chain(proposed_rows(super::PRIVATE_SWAP_RECORD_SOURCE))
+    {
         assert!(
             proposed.insert(name, row).is_none(),
             "additive fixture identities are disjoint"
@@ -375,6 +391,12 @@ pub(super) fn print_all(records: &[Record]) {
             "ironwood_input_sha256",
             Value::String(hex::encode(Sha256::digest(
                 super::IRONWOOD_RECORD_SOURCE.as_bytes(),
+            ))),
+        ),
+        (
+            "private_swap_input_sha256",
+            Value::String(hex::encode(Sha256::digest(
+                super::PRIVATE_SWAP_RECORD_SOURCE.as_bytes(),
             ))),
         ),
         (

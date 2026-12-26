@@ -72,7 +72,7 @@ def test_javascript_test_event_workflow_requires_actual_triggers(relative, trigg
 @pytest.mark.parametrize("mutation", (
     "remove", "comment_decoy", "duplicate", "conditional", "conditional_job", "filter",
     "ignore_failure", "wrong_directory", "echo", "comment_block", "late", "wrong_node", "extra_command",
-    "omit_events", "omit_files", "omit_input", "omit_loads", "omit_session",
+    "omit_events", "omit_files", "omit_input", "omit_loads", "omit_session", "one_call",
 ))
 def test_javascript_test_event_workflow_requires_unconditional_node24_step(mutation):
     relative = ".github/workflows/sorafs-orchestrator-sdk.yml"
@@ -82,21 +82,23 @@ def test_javascript_test_event_workflow_requires_unconditional_node24_step(mutat
     assert source.count(step) == 1
     replacement = {
         "remove": "", "comment_decoy": "", "duplicate": step * 2,
-        "omit_events": step.replace(" scripts/tests/sorafs_javascript_test_events_test.mjs", ""),
-        "omit_files": step.replace(" scripts/tests/sorafs_javascript_child_files_test.mjs", ""),
-        "omit_input": step.replace(" scripts/tests/sorafs_javascript_child_input_test.mjs", ""),
-        "omit_loads": step.replace(" scripts/tests/sorafs_javascript_child_loads_test.mjs", ""),
-        "omit_session": step.replace(" scripts/tests/sorafs_javascript_child_session_test.mjs", ""),
+        "omit_events": step.replace("          node --test scripts/tests/sorafs_javascript_test_events_test.mjs\n", ""),
+        "omit_files": step.replace("          node --test scripts/tests/sorafs_javascript_child_files_test.mjs\n", ""),
+        "omit_input": step.replace("          node --test scripts/tests/sorafs_javascript_child_input_test.mjs\n", ""),
+        "omit_loads": step.replace("          node --test scripts/tests/sorafs_javascript_child_loads_test.mjs\n", ""),
+        "omit_session": step.replace("          node --test scripts/tests/sorafs_javascript_child_session_test.mjs\n", ""),
+        "one_call": step.replace("\n          node --test ", " ").replace("run: | ", "run: node --test "),
         "conditional": step.replace("        run:", "        if: false\n        run:"),
         "conditional_job": step, "wrong_node": step,
         "filter": step.replace(command, command + " --test-name-pattern nonexistent"),
         "ignore_failure": step.replace(command, command + " || true"),
         "wrong_directory": step.replace("        run:", "        working-directory: elsewhere\n        run:"),
-        "echo": step.replace("run: node", "run: echo node"),
-        "comment_block": step.replace("run: " + command, "run: |\n          # " + command + "\n          true"),
+        "echo": step.replace("node --test", "echo node --test", 1),
+        "comment_block": step.replace(command, command.replace("node --test", "# node --test") + "\n          true"),
         "late": "      - name: Interposed step\n        run: true\n" + step,
         "extra_command": step + step.replace("Verify fixed JavaScript child-custody ownership", "Repeat event command"),
     }[mutation]
+    assert replacement != step or mutation in {"conditional_job", "wrong_node"}
     changed = source.replace(step, replacement, 1)
     if mutation == "comment_decoy":
         changed += "\n# " + command + "\n"
@@ -281,13 +283,15 @@ def test_cosign_installer_release_version_must_remain_pinned(tmp_path, replaceme
         "--features dev-tools --bin kotlin-fixture-gen",
         '--target "$target" --target-dir "$native_root/cargo-target"',
         '--sdk c-jni --target "$target"',
-        'echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir" >> "$GITHUB_ENV"',
-        'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen" >> "$GITHUB_ENV"',
+        'echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir"',
+        'echo "IROHA_KOTLIN_FIXTURE_GEN_BIN=$native_dir/kotlin-fixture-gen"',
+        'echo "SORAFS_MOBILE_NATIVE_MANIFEST=$manifest"\n          } >> "$GITHUB_ENV"',
         "./gradlew --no-daemon --no-build-cache --rerun-tasks",
         ":core-jvm:test :tools:test",
         ":client-android:testDebugUnitTest",
         ":client-android:testDebugHostNative",
-        ":kagemusha-wallet-android:testDebugUnitTest --console=plain",
+        ":kagemusha-wallet-android:testDebugUnitTest",
+        ":kagemusha-wallet-android:testDebugHostNative --console=plain",
         "python3 -I scripts/check_sorafs_mobile_parity_reports.py",
         '--report-root "$MOBILE_SDK_ANDROID_ARTIFACT_DIR/gradle-build/iroha_kotlin_sdk"',
         '> "$MOBILE_SDK_ANDROID_ARTIFACT_DIR/test-execution.json"',
@@ -321,7 +325,7 @@ def test_mobile_native_qualification_cannot_skip_or_reorder_execution(
     workflow = tmp_path / ".github/workflows/sorafs-orchestrator-sdk.yml"
     source = workflow.read_text(encoding="utf-8")
     before = (
-        "      - name: Require fresh ABI-33 JNI bridge "
+        "      - name: Require fresh exact-ABI JNI bridge "
         "in complete Kotlin and Java suites\n"
     )
     after = "      - name: Reauthenticate the consumed Kotlin bridge\n"
@@ -1216,7 +1220,7 @@ def test_csharp_ci_requires_native_sorafs_governance_validation() -> None:
     assert "WhenAvailable" not in validator_tests
     assert "Assert.True(" in validator_tests
     assert (
-        "ABI-33 connect_norito_bridge with Governance DAG symbols is required."
+        "ABI-34 connect_norito_bridge with Governance DAG symbols is required."
         in validator_tests
     )
 
@@ -1345,6 +1349,8 @@ def test_native_governance_sdk_contract_rejects_unconditional_skip(
             ".github/workflows/sorafs-cli-release.yml",
             "name: Verify platform package checksums before signing",
         ),
+        (".github/workflows/sorafs-cli-release.yml", 'done > "$checksums"'),
+        (".github/workflows/sorafs-cli-release.yml", 'mv "$checksums" SHA256SUMS'),
         (
             ".github/workflows/sorafs-cli-release.yml",
             "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
@@ -1495,6 +1501,11 @@ def test_native_governance_sdk_contract_rejects_unconditional_skip(
             '- "specs/release_automation_plan*.md"',
         ),
         (
+            ".github/workflows/sorafs-cli-release.yml",
+            "        id: version\n        shell: bash\n",
+        ),
+        (".github/workflows/sorafs-fixtures-nightly.yml", "        shell: bash\n"),
+        (
             ".github/workflows/sorafs-fixtures-nightly.yml",
             "bash ci/check_sorafs_fixtures.sh",
         ),
@@ -1521,7 +1532,7 @@ def test_native_governance_sdk_contract_rejects_unconditional_skip(
         ),
         (
             ".github/workflows/sorafs-orchestrator-sdk.yml",
-            "Build and authenticate the exact ABI-33 C# bridge",
+            "Build and authenticate the exact-ABI C# bridge",
         ),
         (
             ".github/workflows/sorafs-orchestrator-sdk.yml",
@@ -2317,7 +2328,7 @@ def test_validate_release_automation_requires_two_candidate_builds(
     _copy_workflows(tmp_path)
     workflow = tmp_path / ".github/workflows/sorafs-cli-release.yml"
     source = workflow.read_text(encoding="utf-8")
-    first = "python3 scripts/package_sorafs_cli_candidate.py"
+    first = "python scripts/package_sorafs_cli_candidate.py"
     assert source.count(first) == 2
     workflow.write_text(
         source.replace(first, "python3 removed-packager.py", 1),
@@ -2325,6 +2336,50 @@ def test_validate_release_automation_requires_two_candidate_builds(
     )
     with pytest.raises(ValueError, match="built exactly twice"):
         automation.validate_release_automation(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    (
+        (
+            "python scripts/package_sorafs_cli_candidate.py",
+            "echo python scripts/package_sorafs_cli_candidate.py",
+        ),
+        ('--out-dir "$replay_out"', '--out-dir "$first_out"'),
+        (
+            'replay_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-replay.XXXXXX")"',
+            'replay_out="$first_out"',
+        ),
+    ),
+)
+def test_platform_replay_requires_distinct_candidate_commands(
+    original: str, replacement: str,
+) -> None:
+    relative = ".github/workflows/sorafs-cli-release.yml"
+    source = (REPO_ROOT / relative).read_text(encoding="utf-8")
+    before, match, after = source.rpartition(original)
+    assert match
+    errors = automation._validate_workflow_source(relative, before + replacement + after)
+    assert any("built exactly twice" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    "path",
+    (
+        "scripts/release_artifact_windows.py",
+        "scripts/workspace_source_keeper_windows.py",
+        "scripts/tests/release_artifact_windows_test.py",
+        "scripts/tests/package_iroha_cli_windows_test.py",
+    ),
+)
+def test_windows_packaging_requires_real_release_trigger(path: str) -> None:
+    relative = ".github/workflows/sorafs-cli-release.yml"
+    source = (REPO_ROOT / relative).read_text(encoding="utf-8")
+    trigger = f'      - "{path}"\n'
+    assert source.count(trigger) == 1
+    changed = source.replace(trigger, "", 1) + "\n# " + trigger
+    errors = automation._validate_workflow_source(relative, changed)
+    assert any("Windows packaging" in error and path in error for error in errors)
 
 
 def test_validate_release_automation_requires_two_reference_validator_builds(
@@ -3001,6 +3056,8 @@ def _run_broker_release_gate_fixture(
     workspace.mkdir()
     for relative in (
         automation.SORAFS_CLI_RELEASE_GATE_SCRIPT,
+        "ci/release_bundle_inventory.sh",
+        "ci/release_bundle_smoke.sh",
         "scripts/tests/check_runtime_provider_broker_install_test.py",
         "scripts/check_runtime_provider_broker_install.py",
         "crates/irohad/bins/src/bin/sorafs_external_software_signer.rs",

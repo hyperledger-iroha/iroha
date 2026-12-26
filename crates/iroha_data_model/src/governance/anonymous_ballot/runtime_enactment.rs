@@ -177,8 +177,11 @@ impl RuntimeEnactmentResultsV1 {
     /// Whether one more receipt fits the per-block bound.
     #[must_use]
     pub fn fits(&self) -> bool {
-        u64::try_from(self.receipts.len()).unwrap_or(u64::MAX)
-            < u64::from(RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1)
+        Self::count_fits(self.receipts.len())
+    }
+
+    fn count_fits(count: usize) -> bool {
+        u64::try_from(count).unwrap_or(u64::MAX) < u64::from(RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1)
     }
 
     /// Whether no receipt was admitted.
@@ -193,6 +196,62 @@ impl RuntimeEnactmentResultsV1 {
         &self.receipts
     }
 
+    /// Check one block of restored receipts in pass order, borrowing the original rows.
+    /// No output or new custody is created. Core separately verifies the attempt joins.
+    ///
+    /// # Errors
+    /// The first rule live admission would refuse for this block.
+    pub fn validate_ordered(
+        receipts: &[&RuntimeEnactmentReceiptV1],
+    ) -> Result<(), RuntimeEnactmentResultsErrorV1> {
+        let Some(first) = receipts.first() else {
+            return Ok(());
+        };
+        for (index, receipt) in receipts.iter().enumerate() {
+            Self::check_next(
+                first.anchor.height,
+                first.anchor.timestamp_ms,
+                &receipts[..index],
+                receipt,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_next(
+        height: u64,
+        timestamp_ms: u64,
+        previous: &[impl std::borrow::Borrow<RuntimeEnactmentReceiptV1>],
+        receipt: &RuntimeEnactmentReceiptV1,
+    ) -> Result<(), RuntimeEnactmentResultsErrorV1> {
+        use RuntimeEnactmentResultsErrorV1 as Error;
+        receipt.validate().map_err(Error::Receipt)?;
+        if receipt.anchor.height != height || receipt.anchor.timestamp_ms != timestamp_ms {
+            return Err(Error::OtherBlock);
+        }
+        if previous
+            .last()
+            .is_some_and(|last| receipt.anchor.position <= last.borrow().anchor.position)
+        {
+            return Err(Error::Position);
+        }
+        if previous
+            .iter()
+            .any(|held| held.borrow().governance_attempt_id == receipt.governance_attempt_id)
+        {
+            return Err(Error::DuplicateAttempt);
+        }
+        let bytes = norito::canonical_frame_len(receipt).map_err(|_| Error::Oversized)?;
+        if !u64::try_from(bytes).is_ok_and(|bytes| bytes <= RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1)
+        {
+            return Err(Error::Oversized);
+        }
+        if !Self::count_fits(previous.len()) {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+
     /// Admit the complete receipt of one positioned runtime enactment of this block.
     ///
     /// # Errors
@@ -203,33 +262,7 @@ impl RuntimeEnactmentResultsV1 {
         receipt: RuntimeEnactmentReceiptV1,
     ) -> Result<(), RuntimeEnactmentResultsErrorV1> {
         use RuntimeEnactmentResultsErrorV1 as Error;
-        receipt.validate().map_err(Error::Receipt)?;
-        if receipt.anchor.height != self.height || receipt.anchor.timestamp_ms != self.timestamp_ms
-        {
-            return Err(Error::OtherBlock);
-        }
-        if self
-            .receipts
-            .last()
-            .is_some_and(|last| receipt.anchor.position <= last.anchor.position)
-        {
-            return Err(Error::Position);
-        }
-        if self
-            .receipts
-            .iter()
-            .any(|held| held.governance_attempt_id == receipt.governance_attempt_id)
-        {
-            return Err(Error::DuplicateAttempt);
-        }
-        let bytes = norito::canonical_frame_len(&receipt).map_err(|_| Error::Oversized)?;
-        if !u64::try_from(bytes).is_ok_and(|bytes| bytes <= RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1)
-        {
-            return Err(Error::Oversized);
-        }
-        if !self.fits() {
-            return Err(Error::Capacity);
-        }
+        Self::check_next(self.height, self.timestamp_ms, &self.receipts, &receipt)?;
         self.receipts
             .try_reserve(1)
             .map_err(|_| Error::Allocation)?;
@@ -366,6 +399,7 @@ mod tests {
 
     #[test]
     fn result_custody_admits_its_bound_in_pass_order_then_refuses_unchanged() {
+        assert_eq!(RuntimeEnactmentResultsV1::validate_ordered(&[]), Ok(()));
         let mut results = RuntimeEnactmentResultsV1::new(19, 300_000);
         assert!(results.is_empty());
         let bound = RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1;
@@ -377,8 +411,19 @@ mod tests {
         assert!(!results.fits());
         assert_eq!(results.receipts().len(), usize::try_from(bound).unwrap());
         let held = results.receipts().to_vec();
+        let mut restored: Vec<_> = held.iter().collect();
         assert_eq!(
-            results.admit(positioned(0xee, 4 * bound)),
+            RuntimeEnactmentResultsV1::validate_ordered(&restored),
+            Ok(())
+        );
+        let extra = positioned(0xee, 4 * bound);
+        restored.push(&extra);
+        assert_eq!(
+            RuntimeEnactmentResultsV1::validate_ordered(&restored),
+            Err(RuntimeEnactmentResultsErrorV1::Capacity)
+        );
+        assert_eq!(
+            results.admit(extra),
             Err(RuntimeEnactmentResultsErrorV1::Capacity)
         );
         assert_eq!(results.receipts(), held.as_slice());
@@ -415,6 +460,10 @@ mod tests {
                 Error::Receipt(RuntimeEnactmentReceiptErrorV1::ZeroHeight),
             ),
         ] {
+            assert_eq!(
+                RuntimeEnactmentResultsV1::validate_ordered(&[&held[0], &candidate]),
+                Err(expected)
+            );
             assert_eq!(results.admit(candidate), Err(expected));
             assert_eq!(results.receipts(), held.as_slice());
         }

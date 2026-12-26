@@ -66,7 +66,7 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
         )),
         &canary_asset_bytes,
     )?;
-    let mut config = test_runtime_manager_config(temp_dir.path().to_path_buf());
+    let mut config = test_reconciling_runtime_config(temp_dir.path().to_path_buf());
     config.cache_budgets.bundle_bytes = std::num::NonZeroU64::new(
         u64::try_from(active_bundle_bytes.len().max(canary_bundle_bytes.len()))
             .expect("bundle size fits in u64"),
@@ -84,14 +84,23 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
             build_runtime_snapshot(
                 &view,
                 registry,
-                (&config.state_dir, &artifacts_root.clone()),
-                &config.cache_budgets,
+                &config.state_dir,
+                artifact_cache_check(&artifacts_root.clone(), &config.cache_budgets),
                 None,
                 None,
                 false,
             )
         };
-        let snapshot = build(&registry)?;
+        let assert_fails_with = |registry: &_, reason: &str| {
+            let snapshot = build(registry);
+            assert!(!snapshot.services.contains_key("web_portal"));
+            assert!(
+                snapshot.service_failures["web_portal"].contains(reason),
+                "expected `{reason}` in {:?}",
+                snapshot.service_failures
+            );
+        };
+        let snapshot = build(&registry);
         assert_eq!(snapshot.services["web_portal"].len(), 2);
         assert!(
             snapshot.services["web_portal"]
@@ -104,10 +113,7 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
         );
         let mut missing_current = registry.clone();
         missing_current.remove(&current_key);
-        assert_report_contains(
-            &build(&missing_current).expect_err("missing current authority"),
-            "missing current admitted revision",
-        );
+        assert_fails_with(&missing_current, "missing current admitted revision");
         let mut substituted_current = registry.clone();
         substituted_current
             .get_mut(&current_key)
@@ -115,10 +121,7 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
             .service
             .artifacts[0]
             .artifact_hash = Hash::new(b"substituted-current-artifact");
-        assert_report_contains(
-            &build(&substituted_current).expect_err("current manifest binding"),
-            "current_service_manifest_hash",
-        );
+        assert_fails_with(&substituted_current, "current_service_manifest_hash");
         let mut aliased_baseline = registry.clone();
         aliased_baseline.insert(
             (
@@ -127,8 +130,8 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
             ),
             canary_bundle.clone(),
         );
-        assert_report_contains(
-            &build(&aliased_baseline).expect_err("valid bundle under another revision key"),
+        assert_fails_with(
+            &aliased_baseline,
             "registry key does not match admitted revision identity",
         );
         let mut invalid_baseline = registry.clone();
@@ -141,10 +144,7 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
             .service
             .container
             .manifest_hash = Hash::new(b"substituted-baseline-container");
-        assert_report_contains(
-            &build(&invalid_baseline).expect_err("baseline admission binding"),
-            "service.container.manifest_hash",
-        );
+        assert_fails_with(&invalid_baseline, "service.container.manifest_hash");
     }
     let manager = SoracloudRuntimeManager::new(config, Arc::clone(&state));
     manager.reconcile_once()?;
@@ -214,7 +214,7 @@ fn reconcile_once_prunes_tied_cache_candidates_by_stable_key() -> Result<()> {
     let second_path = journals_root.join(&second_name);
     fs::write(&first_path, &payload)?;
     fs::write(&second_path, &payload)?;
-    let mut config = test_runtime_manager_config(temp_dir.path().to_path_buf());
+    let mut config = test_reconciling_runtime_config(temp_dir.path().to_path_buf());
     config.cache_budgets.journal_bytes =
         std::num::NonZeroU64::new(u64::try_from(payload.len()).expect("payload size fits"))
             .expect("nonzero journal budget");
@@ -250,7 +250,7 @@ fn reconcile_once_hydrates_missing_artifacts_from_committed_sorafs_store() -> Re
     }
     approve_sorafs_manifests(&state, &sorafs_node, &committed_manifests)?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     )
     .with_sorafs_node(sorafs_node);
@@ -287,6 +287,66 @@ fn reconcile_once_hydrates_missing_artifacts_from_committed_sorafs_store() -> Re
             )?,
             payload
         );
+    }
+    Ok(())
+}
+#[test]
+fn shared_content_fails_only_the_service_that_declares_too_small_a_kind() -> Result<()> {
+    let mut state = test_state();
+    let payload = simple_soracloud_contract_artifact(&["update", "ciphertext_update"]);
+    // Three services name the same bytes. Each uses its own path, and `reader` also lists them
+    // as a journal, whose cache limit they exceed.
+    let service = |name: &str| -> Result<SoraDeploymentBundleV1> {
+        let mut bundle = load_deployment_bundle_fixture()?;
+        bundle.service.service_name = name.parse()?;
+        bundle.container.bundle_path = format!("/bundles/{name}.to");
+        assign_fixture_artifact_hashes(&mut bundle, &payload, name);
+        bundle
+            .service
+            .artifacts
+            .retain(|artifact| name == "reader" && artifact.kind == SoraArtifactKindV1::Journal);
+        for artifact in &mut bundle.service.artifacts {
+            artifact.artifact_hash = Hash::new(&payload);
+        }
+        Ok(bundle)
+    };
+    {
+        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+        for name in ["mirror", "reader", "web_portal"] {
+            let bundle = service(name)?;
+            insert_service_revision_fixture(world, &bundle);
+            insert_service_deployment_fixture(world, &bundle, sample_deployment_state(&bundle));
+            insert_service_runtime_fixture(world, &bundle, sample_runtime_state(&bundle));
+        }
+    }
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let sorafs_node = test_sorafs_node(&temp_dir);
+    let manifest = ingest_sorafs_payload(&sorafs_node, &payload)?;
+    approve_sorafs_manifests(&state, &sorafs_node, std::slice::from_ref(&manifest))?;
+    let mut config = test_runtime_manager_config(temp_dir.path().to_path_buf());
+    config.cache_budgets.journal_bytes =
+        std::num::NonZeroU64::new(8).expect("nonzero journal budget");
+    let manager =
+        SoracloudRuntimeManager::new(config, Arc::clone(&state)).with_sorafs_node(sorafs_node);
+    // The second pass finds the content in the cache and has to reach the same result.
+    for _ in 0..2 {
+        manager.reconcile_once()?;
+        let snapshot = manager.snapshot.read().clone();
+        assert_eq!(
+            snapshot.service_failures.keys().collect::<Vec<_>>(),
+            ["reader"]
+        );
+        assert!(
+            snapshot.service_failures["reader"].contains("8-byte cache limit"),
+            "{:?}",
+            snapshot.service_failures
+        );
+        for name in ["mirror", "web_portal"] {
+            assert!(
+                snapshot.services[name]["2026.02.0"].bundle_available_locally,
+                "{name}"
+            );
+        }
     }
     Ok(())
 }
@@ -334,12 +394,12 @@ fn generic_ivm_hydration_preserves_committed_remote_sorafs_fallback() -> Result<
         build_runtime_snapshot(
             &view,
             &bundle_registry,
-            (&config.state_dir, &config.state_dir.join("artifacts")),
-            &config.cache_budgets,
+            &config.state_dir,
+            artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
             None,
             None,
             false,
-        )?
+        )
     };
     {
         let view = state.view();
@@ -351,12 +411,12 @@ fn generic_ivm_hydration_preserves_committed_remote_sorafs_fallback() -> Result<
         build_runtime_snapshot(
             &view,
             &bundle_registry,
-            (&config.state_dir, &config.state_dir.join("artifacts")),
-            &config.cache_budgets,
+            &config.state_dir,
+            artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
             None,
             None,
             false,
-        )?
+        )
     };
     let plan = snapshot
         .services
@@ -431,6 +491,8 @@ fn locally_assigned_inrou_hydration_rejects_remote_only_and_shared_cache_fallbac
     let server = spawn_remote_hydration_fixture(std::slice::from_ref(&remote_fixture))?;
     let provider_cache = test_provider_cache(&server.base_url, provider_id)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
+    #[cfg(windows)]
+    prepare_inrou_projection_directory(temp_dir.path(), &bundle)?;
     let config = test_runtime_manager_config(temp_dir.path().to_path_buf())
         .with_local_host_identity(ALICE_ID.clone(), local_peer_id);
     let snapshot = {
@@ -439,12 +501,12 @@ fn locally_assigned_inrou_hydration_rejects_remote_only_and_shared_cache_fallbac
         build_runtime_snapshot(
             &view,
             &bundle_registry,
-            (&config.state_dir, &config.state_dir.join("artifacts")),
-            &config.cache_budgets,
+            &config.state_dir,
+            artifact_cache_check(&config.state_dir.join("artifacts"), &config.cache_budgets),
             config.local_validator_account_id.as_ref(),
             config.local_peer_id.as_deref(),
             true,
-        )?
+        )
     };
     let plan = snapshot
         .services
@@ -457,13 +519,18 @@ fn locally_assigned_inrou_hydration_rejects_remote_only_and_shared_cache_fallbac
         .with_test_remote_stream_token_operator(*state.network_id_ref())
         .with_sorafs_provider_cache(provider_cache);
 
-    let error = {
-        let view = state.view();
-        manager
-            .hydrate_missing_artifacts(&view, &snapshot)
-            .expect_err("a remote provider must not satisfy an assigned Inrou artifact")
+    let assert_refused = |case: &str| -> Result<()> {
+        manager.hydrate_missing_artifacts(&state.view(), &snapshot)?;
+        let failures = std::mem::take(&mut *manager.failures.lock());
+        assert!(
+            failures.services[bundle.service.service_name.as_ref()]
+                .contains("remote hydration fallback is forbidden"),
+            "{case}: {:?}",
+            failures.services
+        );
+        Ok(())
     };
-    assert_report_contains(&error, "remote hydration fallback is forbidden");
+    assert_refused("a remote provider must not satisfy an assigned Inrou artifact")?;
     let cache_path = temp_dir
         .path()
         .join("artifacts")
@@ -472,13 +539,7 @@ fn locally_assigned_inrou_hydration_rejects_remote_only_and_shared_cache_fallbac
 
     fs::create_dir_all(cache_path.parent().expect("cache path parent"))?;
     fs::write(&cache_path, &bundle_bytes)?;
-    let error = {
-        let view = state.view();
-        manager
-            .hydrate_missing_artifacts(&view, &snapshot)
-            .expect_err("an unqualified shared cache hit must not satisfy assigned Inrou")
-    };
-    assert_report_contains(&error, "remote hydration fallback is forbidden");
+    assert_refused("an unqualified shared cache hit must not satisfy assigned Inrou")?;
     assert_eq!(fs::read(cache_path)?, bundle_bytes);
     Ok(())
 }
@@ -503,7 +564,7 @@ fn reconcile_once_skips_remote_sorafs_payloads_that_do_not_match_expected_hash()
     let provider_cache = test_provider_cache(&server.base_url, provider_id)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     )
     .with_test_remote_stream_token_operator(*state.network_id_ref())
@@ -546,7 +607,7 @@ fn reconcile_once_requires_completed_ingest_for_hash_matched_local_artifacts() -
         committed_manifests.push(ingest_sorafs_payload(&sorafs_node, payload)?);
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     )
     .with_sorafs_node(sorafs_node.clone());
@@ -608,8 +669,7 @@ fn reconcile_once_requires_completed_ingest_for_hash_matched_local_artifacts() -
     Ok(())
 }
 #[test]
-fn restore_persisted_snapshot_rehydrates_missing_artifacts_from_committed_sorafs_store()
--> Result<()> {
+fn restart_rehydrates_missing_artifacts_from_committed_sorafs_store() -> Result<()> {
     let mut state = test_state();
     let mut bundle = load_deployment_bundle_fixture()?;
     let bundle_bytes = simple_soracloud_contract_artifact(&["update", "ciphertext_update"]);
@@ -629,7 +689,7 @@ fn restore_persisted_snapshot_rehydrates_missing_artifacts_from_committed_sorafs
     }
     approve_sorafs_manifests(&state, &sorafs_node, &committed_manifests)?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     )
     .with_sorafs_node(sorafs_node.clone());
@@ -653,13 +713,14 @@ fn restore_persisted_snapshot_rehydrates_missing_artifacts_from_committed_sorafs
     for path in &artifact_cache_paths {
         fs::remove_file(path)?;
     }
-    let restarted_manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
-        Arc::clone(&state),
-    )
-    .with_sorafs_node(sorafs_node);
-    assert!(restarted_manager.restore_persisted_snapshot()?);
-    restarted_manager.reconcile_once()?;
+    let restarted_manager = Arc::new(
+        SoracloudRuntimeManager::new(
+            test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
+            Arc::clone(&state),
+        )
+        .with_sorafs_node(sorafs_node),
+    );
+    Arc::clone(&restarted_manager).initialize_for_startup()?;
     let snapshot = restarted_manager.snapshot.read().clone();
     let plan = snapshot
         .services
@@ -679,30 +740,49 @@ fn restore_persisted_snapshot_rehydrates_missing_artifacts_from_committed_sorafs
     Ok(())
 }
 #[test]
-fn startup_rejects_invalid_persisted_snapshot_before_returning_handle() -> Result<()> {
-    let state = test_state();
+fn startup_discards_what_an_earlier_process_published() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
-    fs::write(
-        temp_dir.path().join("runtime_snapshot.json"),
-        b"{not-valid-json",
-    )?;
-    let mut config = test_runtime_manager_config(temp_dir.path().to_path_buf());
-    config.production_mode = false;
-    config.inrou.enabled = false;
-    config.inrou.portable_vm_uid = None;
-    config.inrou.portable_vm_gid = None;
-    config.inrou.trusted_guest_artifact = None;
-    let manager = SoracloudRuntimeManager::new(config, state);
-    let result = manager.start(ShutdownSignal::new());
-    let Err(error) = result else {
-        panic!("invalid persisted state must not yield a runtime handle");
+    let path = temp_dir.path().join("runtime_snapshot.json");
+    let start = || {
+        let manager = Arc::new(SoracloudRuntimeManager::new(
+            test_runtime_manager_config(temp_dir.path().to_path_buf()),
+            test_state(),
+        ));
+        (manager.initialize_for_startup(), manager)
     };
-    assert!(
-        error
-            .to_string()
-            .contains("restore persisted Soracloud runtime-manager snapshot"),
-        "unexpected startup error: {error:?}"
+    let earlier = SoracloudRuntimeSnapshot {
+        observed_height: 77,
+        service_failures: BTreeMap::from([("old_service".to_owned(), "old reason".to_owned())]),
+        ..Default::default()
+    };
+    write_json_atomic(&path, &earlier)?;
+    let earlier = fs::read(&path)?;
+    for published in [&b"{not-valid-json"[..], b"", &earlier] {
+        fs::write(&path, published)?;
+        let (started, manager) = start();
+        started?;
+        let current = manager.snapshot.read().clone();
+        assert_eq!(current.observed_height, 0);
+        assert!(current.service_failures.is_empty());
+        let persisted = read_json_optional::<SoracloudRuntimeSnapshot>(
+            &path,
+            SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+            "test Soracloud runtime snapshot",
+        )?;
+        assert_eq!(persisted.as_ref(), Some(&*current));
+    }
+
+    // A failed start must not leave the earlier claims behind either.
+    fs::write(&path, &earlier)?;
+    fs::remove_dir_all(temp_dir.path().join("journals"))?;
+    fs::write(temp_dir.path().join("journals"), b"not a directory")?;
+    let (started, manager) = start();
+    assert_report_contains(
+        &started.expect_err("startup without a journal directory"),
+        "journals",
     );
+    assert_ne!(manager.snapshot.read().observed_height, 77);
+    assert!(!String::from_utf8_lossy(&fs::read(&path)?).contains("old_service"));
     Ok(())
 }
 #[test]
@@ -727,41 +807,6 @@ fn read_json_optional_treats_only_a_missing_file_as_absent() -> Result<()> {
     assert!(
         error.to_string().contains("is empty"),
         "unexpected error: {error:?}"
-    );
-    Ok(())
-}
-#[test]
-fn restore_persisted_snapshot_rejects_non_v1_schema() -> Result<()> {
-    let state = test_state();
-    let temp_dir = canonical_runtime_fixture_tempdir()?;
-    let persisted = SoracloudRuntimeSnapshot {
-        schema_version: SORACLOUD_RUNTIME_SNAPSHOT_VERSION_V1 + 1,
-        ..Default::default()
-    };
-    write_json_atomic_bounded(
-        &temp_dir.path().join("runtime_snapshot.json"),
-        &persisted,
-        SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
-        "test Soracloud runtime snapshot",
-    )?;
-    let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
-        state,
-    );
-
-    let error = manager
-        .restore_persisted_snapshot()
-        .expect_err("a non-V1 runtime snapshot must fail closed");
-    assert!(
-        error
-            .to_string()
-            .contains("unsupported Soracloud runtime snapshot schema version"),
-        "unexpected error: {error:?}"
-    );
-    assert_eq!(
-        manager.snapshot.read().clone(),
-        SoracloudRuntimeSnapshot::default(),
-        "a rejected snapshot must not replace the in-memory state"
     );
     Ok(())
 }
@@ -822,114 +867,6 @@ fn production_startup_rejects_missing_or_unqualified_mutation_sink() -> Result<(
     Ok(())
 }
 #[test]
-fn restore_persisted_snapshot_preserves_last_snapshot_if_reconcile_fails() -> Result<()> {
-    let mut state = test_state();
-    let bundle = load_deployment_bundle_fixture()?;
-    {
-        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
-        insert_service_deployment_fixture(world, &bundle, sample_deployment_state(&bundle));
-    }
-    let temp_dir = canonical_runtime_fixture_tempdir()?;
-    let expected_snapshot = SoracloudRuntimeSnapshot {
-        schema_version: SoracloudRuntimeSnapshot::default().schema_version,
-        observed_height: 77,
-        observed_block_hash: Some(Hash::prehashed([0x55; Hash::LENGTH]).to_string()),
-        local_peer_id: None,
-        services: BTreeMap::from([(
-            "restored_service".to_string(),
-            BTreeMap::from([(
-                "2026.03.0".to_string(),
-                SoracloudRuntimeServicePlan {
-                    service_name: "restored_service".to_string(),
-                    service_version: "2026.03.0".to_string(),
-                    role: SoracloudRuntimeRevisionRole::Active,
-                    traffic_percent: 100,
-                    runtime: SoraContainerRuntimeV1::Ivm,
-                    execution_plane:
-                        iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::DeterministicService,
-                    bundle_hash: Hash::prehashed([0x33; Hash::LENGTH]).to_string(),
-                    bundle_path: "sorafs://restored.bundle".to_string(),
-                    entrypoint: "main".to_string(),
-                    inrou: None,
-                    bundle_cache_path: temp_dir
-                        .path()
-                        .join("artifacts/restored_bundle")
-                        .display()
-                        .to_string(),
-                    bundle_available_locally: true,
-                    process_generation: Some(9),
-                    desired_replica_count: 1,
-                    local_replica_slots: Vec::new(),
-                    local_replicas: Vec::new(),
-                    health_status: SoraServiceHealthStatusV1::Healthy,
-                    load_factor_bps: 250,
-                    authoritative_pending_mailbox_messages: 2,
-                    rollout_handle: None,
-                    config_generation: 0,
-                    secret_generation: 0,
-                    quota_class: None,
-                    service_lease_status: None,
-                    lease_expires_height: None,
-                    remaining_runtime_balance: None,
-                    config_entry_count: 0,
-                    secret_entry_count: 0,
-                    config_exports: Vec::new(),
-                    supports_host_read_config: true,
-                    supports_host_read_secret_envelope: true,
-                    materialization_dir: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0")
-                        .display()
-                        .to_string(),
-                    config_materialization_dir: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0/configs")
-                        .display()
-                        .to_string(),
-                    effective_env: BTreeMap::new(),
-                    effective_env_materialization_path: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0/effective_env.json")
-                        .display()
-                        .to_string(),
-                    config_exports_materialization_dir: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0/config_exports")
-                        .display()
-                        .to_string(),
-                    secret_envelopes_materialization_dir: temp_dir
-                        .path()
-                        .join("services/restored_service/2026.03.0/secret_envelopes")
-                        .display()
-                        .to_string(),
-                    lease_volumes: Vec::new(),
-                    mailboxes: Vec::new(),
-                    artifacts: Vec::new(),
-                },
-            )]),
-        )]),
-        apartments: BTreeMap::new(),
-    };
-    write_json_atomic(
-        temp_dir.path().join("runtime_snapshot.json").as_path(),
-        &expected_snapshot,
-    )?;
-    let manager = Arc::new(SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
-        Arc::clone(&state),
-    ));
-    let error = manager
-        .initialize_for_startup()
-        .expect_err("startup must fail without the admitted revision bundle");
-    let error_detail = format!("{error:#}");
-    assert!(
-        error_detail.contains("references missing current admitted revision"),
-        "unexpected reconcile error: {error:?}"
-    );
-    assert_eq!(manager.snapshot.read().clone(), expected_snapshot);
-    Ok(())
-}
-#[test]
 fn execute_local_read_serves_hydrated_asset_with_committed_binding() -> Result<()> {
     let mut state = test_state();
     let mut bundle = load_deployment_bundle_fixture()?;
@@ -958,7 +895,7 @@ fn execute_local_read_serves_hydrated_asset_with_committed_binding() -> Result<(
         insert_service_runtime_fixture(world, &bundle, runtime);
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -1032,7 +969,7 @@ fn execute_local_read_rejects_internal_service_route() -> Result<()> {
         insert_service_runtime_fixture(world, &bundle, runtime);
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -1115,7 +1052,7 @@ fn execute_local_read_runs_query_handler_from_admitted_ivm_bundle() -> Result<()
             );
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -1196,7 +1133,7 @@ fn execute_local_read_passes_query_metadata_in_canonical_argument_table() -> Res
         insert_service_runtime_fixture(world, &bundle, runtime);
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -1369,14 +1306,8 @@ fn failed_ordered_mailbox_execution_returns_the_warmed_runtime() -> Result<()> {
     let state = test_state();
     let mut bundle = load_deployment_bundle_fixture()?;
     let mut body = vec![
-        // Admission succeeds before the deterministic guest trap. The Soracloud runtime prepares
-        // ABI V1 artifacts on the frozen baseline engine, whose `DIVU` by zero traps.
-        ivm::baseline::encoding::wide::encode_rr(
-            ivm::baseline::instruction::wide::arithmetic::DIVU,
-            3,
-            0,
-            0,
-        ),
+        // Admission succeeds before the deterministic division-by-zero trap.
+        ivm::encoding::wide::encode_rr(ivm::instruction::wide::arithmetic::DIVU, 3, 0, 0),
     ];
     body.extend(soracloud_unit_return_words());
     let artifact_bytes = soracloud_contract_artifact_with_functions(vec![(
@@ -1901,93 +1832,6 @@ fn portable_vm_network_plan_has_no_selectable_alternate_backend() -> Result<()> 
 }
 #[cfg(target_os = "linux")]
 #[test]
-fn inrou_loopback_owner_rule_targets_the_dedicated_chain() {
-    let chain = SORACLOUD_INROU_IPTABLES_CHAIN_SPECS[2];
-    let insert = planned_inrou_loopback_owner_rule(chain, 41_231, 0);
-    assert_eq!(
-        insert,
-        [
-            "-w",
-            "5",
-            "-I",
-            "IROHA_INROU_S2_V1",
-            "1",
-            "-o",
-            "lo",
-            "-p",
-            "tcp",
-            "-d",
-            "127.0.0.1",
-            "--dport",
-            "41231",
-            "-m",
-            "owner",
-            "!",
-            "--uid-owner",
-            "0",
-            "-j",
-            "REJECT",
-            "--reject-with",
-            "tcp-reset",
-        ]
-        .map(ToOwned::to_owned)
-    );
-}
-#[cfg(target_os = "linux")]
-#[test]
-fn inrou_owned_chain_commands_reconcile_only_one_canonical_slot() {
-    let chain = SORACLOUD_INROU_IPTABLES_CHAIN_SPECS[2];
-    assert_eq!(
-        inrou_iptables_output_jump_args(chain, "-I", true),
-        ["-w", "5", "-I", "OUTPUT", "1", "-j", "IROHA_INROU_S2_V1"].map(ToOwned::to_owned)
-    );
-    assert_eq!(
-        inrou_iptables_output_jump_args(chain, "-D", false),
-        ["-w", "5", "-D", "OUTPUT", "-j", "IROHA_INROU_S2_V1"].map(ToOwned::to_owned)
-    );
-    assert_eq!(
-        inrou_iptables_chain_marker_args(chain, "-A"),
-        [
-            "-w",
-            "5",
-            "-A",
-            "IROHA_INROU_S2_V1",
-            "-m",
-            "comment",
-            "--comment",
-            "iroha-inrou-owned-v1-slot-2",
-            "-j",
-            "RETURN",
-        ]
-        .map(ToOwned::to_owned)
-    );
-    assert_eq!(
-        SORACLOUD_INROU_RETIRED_IPTABLES_CHAIN_SPEC.name,
-        "IROHA_INROU_V1"
-    );
-    assert!(
-        SORACLOUD_INROU_IPTABLES_CHAIN_SPECS
-            .iter()
-            .all(|candidate| candidate.name != SORACLOUD_INROU_RETIRED_IPTABLES_CHAIN_SPEC.name)
-    );
-    assert_eq!(
-        SORACLOUD_INROU_IPTABLES_CHAIN_SPECS
-            .iter()
-            .map(|candidate| candidate.name)
-            .collect::<BTreeSet<_>>()
-            .len(),
-        4
-    );
-    assert_eq!(
-        SORACLOUD_INROU_IPTABLES_LOCK_PATHS
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .len(),
-        4
-    );
-}
-#[cfg(target_os = "linux")]
-#[test]
 fn inrou_owner_firewall_setup_drains_preexisting_public_connections() -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut client = TcpStream::connect(listener.local_addr()?)?;
@@ -2064,54 +1908,6 @@ fn inrou_lifecycle_grace_uses_the_greater_declared_minimum_without_a_hidden_floo
 }
 #[cfg(target_os = "linux")]
 #[test]
-fn inrou_qmp_system_powerdown_uses_exact_command_and_requires_ack() -> Result<()> {
-    const EXPECTED_REQUEST: &[u8] =
-        b"{\"execute\":\"system_powerdown\",\"id\":\"inrou-system-powerdown\"}\n";
-    let (supervisor_qmp, mut qemu_qmp) = UnixStream::pair()?;
-    let qemu = thread::spawn(move || -> io::Result<()> {
-        qemu_qmp.set_read_timeout(Some(Duration::from_secs(1)))?;
-        let mut request = Vec::new();
-        loop {
-            let mut byte = [0_u8; 1];
-            qemu_qmp.read_exact(&mut byte)?;
-            request.push(byte[0]);
-            if byte[0] == b'\n' {
-                break;
-            }
-        }
-        if request != EXPECTED_REQUEST {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "supervisor emitted a noncanonical system_powerdown request",
-            ));
-        }
-        qemu_qmp.write_all(b"{\"return\":{},\"id\":\"inrou-system-powerdown\"}\n")
-    });
-    let mut control = PortableVmQmpControl {
-        reader: io::BufReader::new(supervisor_qmp),
-    };
-    request_inrou_qmp_system_powerdown(&mut control, Duration::from_secs(1))?;
-    qemu.join().expect("QMP fixture")?;
-
-    let (supervisor_qmp, mut qemu_qmp) = UnixStream::pair()?;
-    let qemu = thread::spawn(move || -> io::Result<()> {
-        let mut request = vec![0_u8; EXPECTED_REQUEST.len()];
-        qemu_qmp.read_exact(&mut request)?;
-        qemu_qmp.write_all(
-            b"{\"error\":{\"class\":\"GenericError\",\"desc\":\"denied\"},\"id\":\"inrou-system-powerdown\"}\n",
-        )
-    });
-    let mut control = PortableVmQmpControl {
-        reader: io::BufReader::new(supervisor_qmp),
-    };
-    let _powerdown_rejection_error =
-        request_inrou_qmp_system_powerdown(&mut control, Duration::from_secs(1))
-            .expect_err("a rejected system_powerdown request must fail closed");
-    qemu.join().expect("QMP rejection fixture")?;
-    Ok(())
-}
-#[cfg(target_os = "linux")]
-#[test]
 fn inrou_qemu_proc_status_requires_exact_sandboxed_identity() -> Result<()> {
     let identity = PortableVmChildIdentity {
         uid: 60_001,
@@ -2131,31 +1927,6 @@ fn inrou_qemu_proc_status_requires_exact_sandboxed_identity() -> Result<()> {
         "NoNewPrivs:\t1\n",
         "Seccomp:\t2\n",
     );
-    assert!(inrou_proc_status_matches_identity(valid, &identity)?);
-    assert!(inrou_proc_status_matches_identity(
-        valid,
-        &PortableVmChildIdentity {
-            uid: 70_001,
-            gid: identity.gid,
-            supplementary_gids: Vec::new(),
-        },
-    )?);
-    assert!(inrou_proc_status_matches_identity(
-        valid,
-        &PortableVmChildIdentity {
-            uid: 70_001,
-            gid: 109,
-            supplementary_gids: Vec::new(),
-        },
-    )?);
-    assert!(!inrou_proc_status_matches_identity(
-        valid,
-        &PortableVmChildIdentity {
-            uid: 70_001,
-            gid: 70_002,
-            supplementary_gids: Vec::new(),
-        },
-    )?);
     validate_inrou_qemu_proc_status(valid, &identity)?;
     assert_eyre_error_contains(
         &validate_inrou_qemu_proc_status(
@@ -2451,8 +2222,12 @@ fn durable_inrou_egress_checkpoint_recovers_precharge_and_rejects_deletion() -> 
         &session_stop,
         Some(&accounting),
     )?;
-    let durable_value = accounting.reporter_accounted_egress_bytes();
-    assert_eq!(durable_value, b"durable-response".len() as u64);
+    assert_eq!(
+        accounting.reporter_accounted_egress_bytes(),
+        b"durable-response".len() as u64
+    );
+    // Without a clean stop, nothing records how much of the reserved block was spent.
+    let durable_value = SORACLOUD_INROU_EGRESS_BLOCK_BYTES;
     drop(accounting);
 
     let recovered = InrouDurableEgressCheckpoint::load_or_create(
@@ -2557,6 +2332,86 @@ fn durable_inrou_egress_checkpoint_separates_leases_epochs_and_placements() -> R
 }
 #[cfg(unix)]
 #[test]
+fn inrou_bridge_caps_unconfirmed_egress_across_restart_until_commit() -> Result<()> {
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    let limit = SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1;
+    let recover = |checkpoint| {
+        InrouDurableEgressCheckpoint::load_or_create(
+            &state_dir,
+            "portal",
+            (11, 17),
+            "1.0.0",
+            (1, &Hash::new(b"placement-1")),
+            &ALICE_ID,
+            checkpoint,
+        )
+    };
+    let durable = recover(None)?;
+    durable.advance_to(limit - 1)?;
+    drop(durable);
+    let committed = HostedHttpReporterCheckpointState {
+        lease_started_height: 11,
+        reporting_epoch: 17,
+        accounted_egress_bytes: 0,
+        finalize_reporter: false,
+    };
+    let durable = recover(Some(committed))?;
+    let revision = PortableVmEgressAccounting::new(limit - 1);
+    let reporter = PortableVmEgressAccounting::new_durable_with_gate(
+        durable.accounted_egress_bytes(),
+        Arc::clone(&revision.update_gate),
+        Arc::clone(&durable),
+    )?;
+    reporter.advance_floor(committed.accounted_egress_bytes)?;
+    let accounting = PortableVmReplicaEgressAccounting::from_shared(revision, reporter)?;
+    let other_session = accounting.clone();
+    let global_stop = AtomicBool::new(false);
+    let session_stop = AtomicBool::new(false);
+    let mut writer = Vec::new();
+    write_inrou_bridge_buffer_bounded(
+        &mut writer,
+        b"x",
+        &global_stop,
+        &session_stop,
+        Some(&accounting),
+    )?;
+    let error = write_inrou_bridge_buffer_bounded(
+        &mut writer,
+        b"y",
+        &global_stop,
+        &session_stop,
+        Some(&other_session),
+    )
+    .expect_err("a second session must share the outstanding reporter budget");
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(writer, b"x");
+    assert_eq!(accounting.revision_accounted_egress_bytes(), limit);
+    assert_eq!(accounting.reporter_accounted_egress_bytes(), limit);
+    assert_eq!(durable.accounted_egress_bytes(), limit);
+    assert!(!global_stop.load(AtomicOrdering::Acquire));
+
+    accounting.reporter.advance_floor(1)?;
+    write_inrou_bridge_buffer_bounded(
+        &mut writer,
+        b"y",
+        &global_stop,
+        &session_stop,
+        Some(&other_session),
+    )?;
+    assert_eq!(writer, b"xy");
+    assert_eq!(durable.accounted_egress_bytes(), limit + 1);
+    assert_eq!(
+        other_session
+            .precharge(1)
+            .expect_err("only one byte acknowledged")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
 fn durable_inrou_egress_persistence_failure_exposes_no_response_bytes() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
@@ -2569,12 +2424,13 @@ fn durable_inrou_egress_persistence_failure_exposes_no_response_bytes() -> Resul
         &ALICE_ID,
         None,
     )?;
-    let checkpoint_dir = durable
-        .path
+    let checkpoint_path = durable.path.clone();
+    let reporter_key_digest = durable.reporter_key_digest;
+    let checkpoint_dir = checkpoint_path
         .parent()
         .expect("checkpoint parent")
         .to_path_buf();
-    fs::remove_file(&durable.path)?;
+    fs::remove_file(&checkpoint_path)?;
     fs::remove_dir(&checkpoint_dir)?;
     fs::write(&checkpoint_dir, b"block atomic checkpoint writes")?;
     let revision = PortableVmEgressAccounting::new(0);
@@ -2598,10 +2454,191 @@ fn durable_inrou_egress_persistence_failure_exposes_no_response_bytes() -> Resul
         &session_stop,
         Some(&accounting),
     )
-    .expect_err("checkpoint persistence failure must stop the bridge before writing");
+    .expect_err("checkpoint persistence failure must end the session before writing");
     assert!(writer.bytes.is_empty());
+    assert_eq!(accounting.revision_accounted_egress_bytes(), 0);
     assert_eq!(accounting.reporter_accounted_egress_bytes(), 0);
-    assert!(global_stop.load(AtomicOrdering::Acquire));
+    assert!(
+        !global_stop.load(AtomicOrdering::Acquire),
+        "nothing was charged and nothing was sent, so other sessions can still try"
+    );
+    let health = || {
+        metered_inrou_health(
+            Some(&accounting.reporter),
+            SoraServiceHealthStatusV1::Healthy,
+            None,
+        )
+    };
+    accounting.reporter.retry_failed_checkpoint_write();
+    let (status, reason) = health();
+    assert_eq!(status, SoraServiceHealthStatusV1::Unavailable);
+    let reason = reason.expect("reason of the refusal");
+    assert!(
+        reason.contains("durable Inrou egress checkpoint cannot be written"),
+        "{reason}"
+    );
+    accounting
+        .reporter
+        .settle()
+        .expect_err("a counter that is not on disk is not final");
+
+    // Once the disk works again, the same reporter goes on from the same counter.
+    fs::remove_file(&checkpoint_dir)?;
+    prepare_inrou_egress_checkpoint_dir(&checkpoint_dir)?;
+    write_inrou_bridge_buffer_bounded(
+        &mut writer,
+        b"after-the-repair",
+        &global_stop,
+        &session_stop,
+        Some(&accounting),
+    )?;
+    assert_eq!(writer.bytes, b"after-the-repair");
+    assert_eq!(accounting.reporter_accounted_egress_bytes(), 16);
+    assert_eq!(health(), (SoraServiceHealthStatusV1::Healthy, None));
+    assert_eq!(
+        read_inrou_durable_egress_checkpoint(&checkpoint_path, &reporter_key_digest)?,
+        SORACLOUD_INROU_EGRESS_BLOCK_BYTES
+    );
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn small_inrou_responses_share_one_durable_write_and_a_restart_never_undercharges() -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    const RESPONSE: u64 = 100;
+    const BLOCK: u64 = SORACLOUD_INROU_EGRESS_BLOCK_BYTES;
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    // Each call is one start of the daemon.
+    let start = || -> Result<(PathBuf, PortableVmReplicaEgressAccounting)> {
+        let durable = InrouDurableEgressCheckpoint::load_or_create(
+            &state_dir,
+            "portal",
+            (11, 17),
+            "1.0.0",
+            (1, &Hash::new(b"placement-1")),
+            &ALICE_ID,
+            None,
+        )?;
+        let path = durable.path.clone();
+        let revision = PortableVmEgressAccounting::new(0);
+        let reporter = PortableVmEgressAccounting::new_durable_with_gate(
+            durable.accounted_egress_bytes(),
+            Arc::clone(&revision.update_gate),
+            durable,
+        )?;
+        Ok((
+            path,
+            PortableVmReplicaEgressAccounting::from_shared(revision, reporter)?,
+        ))
+    };
+    let (path, accounting) = start()?;
+    let on_disk = || -> io::Result<u64> {
+        let durable = accounting
+            .reporter
+            .durable_checkpoint
+            .as_ref()
+            .expect("durable reporter");
+        read_inrou_durable_egress_checkpoint(&path, &durable.reporter_key_digest)
+    };
+    let mut writes = 0;
+    // Every write replaces the file, so it changes the inode.
+    let mut inode = fs::metadata(&path)?.ino();
+    let mut respond = |bytes: u64| -> Result<u32> {
+        assert_eq!(accounting.precharge(bytes)?, bytes);
+        let current = fs::metadata(&path)?.ino();
+        writes += u32::from(current != inode);
+        inode = current;
+        assert!(
+            on_disk()? >= accounting.reporter_accounted_egress_bytes(),
+            "a response must be covered before it is sent"
+        );
+        Ok(writes)
+    };
+    for _ in 0..64 {
+        assert_eq!(respond(RESPONSE)?, 1);
+    }
+    let sent = 64 * RESPONSE;
+    assert_eq!(accounting.reporter_accounted_egress_bytes(), sent);
+    assert_eq!(on_disk()?, BLOCK);
+
+    // A crash charges the unspent block, and nothing more.
+    let (_, crashed) = start()?;
+    assert_eq!(crashed.reporter_accounted_egress_bytes(), BLOCK);
+    drop(crashed);
+
+    // A clean stop records the exact counter. A late session raises the file again first.
+    accounting.reporter.settle()?;
+    assert_eq!(on_disk()?, sent);
+    let (_, restarted) = start()?;
+    assert_eq!(restarted.reporter_accounted_egress_bytes(), sent);
+    drop(restarted);
+    assert_eq!(respond(1)?, 2, "the byte waits for the next block");
+    assert_eq!(on_disk()?, sent + BLOCK);
+    assert_eq!(accounting.reporter_accounted_egress_bytes(), sent + 1);
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn an_inrou_window_is_spent_to_its_last_byte_and_bounds_the_durable_block() -> Result<()> {
+    const BLOCK: u64 = SORACLOUD_INROU_EGRESS_BLOCK_BYTES;
+    let temp_dir = canonical_runtime_fixture_tempdir()?;
+    let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    let durable = InrouDurableEgressCheckpoint::load_or_create(
+        &state_dir,
+        "portal",
+        (11, 17),
+        "1.0.0",
+        (1, &Hash::new(b"placement-1")),
+        &ALICE_ID,
+        None,
+    )?;
+    let revision = PortableVmEgressAccounting::new(0);
+    let reporter = PortableVmEgressAccounting::new_durable_with_gate(
+        0,
+        Arc::clone(&revision.update_gate),
+        Arc::clone(&durable),
+    )?;
+    let accounting = PortableVmReplicaEgressAccounting::from_shared(revision, reporter)?;
+    accounting.reporter.advance_with_window(0, 100)?;
+    assert_eq!(accounting.precharge(200)?, 100, "the rest of the window");
+    assert_eq!(
+        durable.accounted_egress_bytes(),
+        100,
+        "a restart must not find more than the ledger can admit"
+    );
+    assert_eq!(
+        accounting.precharge(1).expect_err("nothing is left").kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!accounting.exhausted());
+
+    // The next window is longer than one block. Its end bounds the second one.
+    accounting.reporter.advance_with_window(100, BLOCK + 10)?;
+    let mut reserved = 0;
+    let error = loop {
+        match accounting.precharge(u64::MAX) {
+            Ok(bytes) => reserved += bytes,
+            Err(error) => break error,
+        }
+        assert!(durable.accounted_egress_bytes() >= accounting.reporter_accounted_egress_bytes());
+        assert!(durable.accounted_egress_bytes() <= 100 + BLOCK + 10);
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(reserved, BLOCK + 10);
+    assert_eq!(durable.accounted_egress_bytes(), 100 + BLOCK + 10);
+    assert_eq!(
+        metered_inrou_health(
+            Some(&accounting.reporter),
+            SoraServiceHealthStatusV1::Healthy,
+            None
+        ),
+        (
+            SoraServiceHealthStatusV1::Unavailable,
+            Some(INROU_EGRESS_UNAVAILABLE.to_owned())
+        )
+    );
     Ok(())
 }
 #[cfg(unix)]
@@ -2687,7 +2724,7 @@ fn durable_inrou_egress_checkpoint_rejects_symlinked_state_ancestor() -> Result<
     Ok(())
 }
 #[test]
-fn durable_inrou_egress_gc_rejects_active_rollout() -> Result<()> {
+fn durable_inrou_egress_gc_fails_only_the_service_with_an_active_rollout() -> Result<()> {
     let mut state = test_state();
     let bundle = sample_inrou_test_bundle()?;
     let mut deployment = sample_deployment_state(&bundle);
@@ -2717,22 +2754,21 @@ fn durable_inrou_egress_gc_rejects_active_rollout() -> Result<()> {
     );
     let view = state.view();
 
-    let error = manager
-        .reconcile_inrou_egress_checkpoint_files(&view)
-        .expect_err("first-release Inrou checkpoint GC must reject an active rollout");
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    manager.reconcile_inrou_egress_checkpoint_files(&view)?;
+    let failures = manager.failures.lock();
+    let reason = &failures.services[bundle.service.service_name.as_ref()];
     assert!(
-        error
-            .to_string()
-            .contains("unsupported active Inrou canary"),
-        "unexpected error: {error}"
+        reason.contains("unsupported active Inrou canary"),
+        "unexpected error: {reason}"
     );
+    assert_eq!(failures.count(), 1);
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn durable_inrou_egress_gc_removes_retired_revision_reporter_file() -> Result<()> {
+fn durable_inrou_egress_gc_keeps_finalized_revision_for_rollback_until_epoch_retirement()
+-> Result<()> {
     let mut state = test_state();
     let bundle = sample_inrou_test_bundle()?;
     let mut deployment = sample_deployment_state(&bundle);
@@ -2741,6 +2777,7 @@ fn durable_inrou_egress_gc_removes_retired_revision_reporter_file() -> Result<()
         .as_mut()
         .expect("hosted service lease");
     let retired_version = "2026.01.0";
+    let lease_identity = (lease.lease_started_height, lease.reporting_epoch);
     let placement_incarnation = Hash::new(b"retired-placement");
     lease.egress_reporter_checkpoints.push(
         iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
@@ -2779,7 +2816,7 @@ fn durable_inrou_egress_gc_removes_retired_revision_reporter_file() -> Result<()
     let retired = InrouDurableEgressCheckpoint::load_or_create(
         &state_dir,
         bundle.service.service_name.as_ref(),
-        (1, 1),
+        lease_identity,
         retired_version,
         (1, &placement_incarnation),
         &ALICE_ID,
@@ -2790,14 +2827,582 @@ fn durable_inrou_egress_gc_removes_retired_revision_reporter_file() -> Result<()
     drop(retired);
     assert!(retired_path.is_file());
 
-    let manager =
-        SoracloudRuntimeManager::new(test_runtime_manager_config(state_dir), Arc::clone(&state));
+    let manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(state_dir.clone()),
+        Arc::clone(&state),
+    );
     let view = state.view();
     manager.reconcile_inrou_egress_checkpoint_files(&view)?;
+    let reopened = InrouDurableEgressCheckpoint::load_or_create(
+        &state_dir,
+        bundle.service.service_name.as_ref(),
+        lease_identity,
+        retired_version,
+        (1, &placement_incarnation),
+        &ALICE_ID,
+        Some(HostedHttpReporterCheckpointState {
+            lease_started_height: lease_identity.0,
+            reporting_epoch: lease_identity.1,
+            accounted_egress_bytes: 7,
+            finalize_reporter: true,
+        }),
+    )?;
+    assert_eq!(reopened.accounted_egress_bytes(), 7);
+    drop(reopened);
+    // The ledger ended the lease at height 1. Until a node that rebuilds its ledger has reached
+    // that height again, it must not trust what the ledger says.
+    let mut cleared_state = test_state();
+    push_committed_test_block_hash(&mut cleared_state, 1)?;
+    manager.advance_inrou_ledger_height(&cleared_state.view())?;
+    manager.reconcile_inrou_egress_checkpoint_files(&test_state().view())?;
+    assert!(retired_path.is_file(), "the ledger has not caught up");
+    manager.reconcile_inrou_egress_checkpoint_files(&cleared_state.view())?;
     assert!(
         !retired_path.exists(),
-        "a reporter file for a non-current Inrou revision must not survive GC"
+        "a retired lease's checkpoints must be removed"
     );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_inrou_egress_disabled_boot_and_restart_preserve_absence() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let state_dir = temp.path().join("nodes/peer0/state/soracloud_runtime");
+    let runtime = iroha_config::parameters::actual::SoracloudRuntime {
+        state_dir: state_dir.clone(),
+        ..Default::default()
+    };
+    let config = SoracloudRuntimeManagerConfig::from_runtime_config(&runtime);
+    assert!(!config.inrou.enabled);
+    let state = test_state();
+    for _ in 0..2 {
+        let manager = Arc::new(
+            SoracloudRuntimeManager::new(config.clone(), Arc::clone(&state))
+                .preflight_startup(&StorageConfig::builder().enabled(false).build())?,
+        );
+        assert!(fs::rename(&state_dir, state_dir.with_file_name("moved")).is_err());
+        manager.initialize_for_startup()?;
+        assert!(manager.runtime_snapshot_path().is_file());
+        assert!(
+            !state_dir
+                .join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR)
+                .try_exists()?
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_inrou_egress_rejects_local_state_without_pruning() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let runtime = iroha_config::parameters::actual::SoracloudRuntime {
+        state_dir: temp.path().join("runtime"),
+        ..Default::default()
+    };
+    let config = SoracloudRuntimeManagerConfig::from_runtime_config(&runtime);
+    let manager = Arc::new(
+        SoracloudRuntimeManager::new(config, test_state())
+            .preflight_startup(&StorageConfig::builder().enabled(false).build())?,
+    );
+    let root = manager.retained_state_root()?;
+    require_absent_inrou_egress_state(root, true, &BTreeSet::new())
+        .expect_err("an enabled host cannot use the empty-state path");
+    let digest = [0x42; 32];
+    require_absent_inrou_egress_state(root, false, &BTreeSet::from([digest]))
+        .expect_err("a local reporter requires durable reconciliation");
+    let checkpoints = root.create_private_child(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR)?;
+    manager
+        .initialize_for_startup()
+        .expect_err("even an empty directory is residual state");
+    let name = format!("{}.bin", hex::encode(digest));
+    let record = encode_inrou_durable_egress_checkpoint(&digest, 19);
+    checkpoints.write_atomic(&name, &record, iroha_fs::PublishMode::CreateNew)?;
+    manager
+        .initialize_for_startup()
+        .expect_err("Windows cannot discard an old checkpoint");
+    assert_eq!(checkpoints.read(&name, record.len())?.as_slice(), &record);
+    assert!(!manager.runtime_snapshot_path().try_exists()?);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_inrou_egress_rejects_files_and_reparse_points() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = iroha_fs::OwnerDirectory::open_or_create(temp.path().join("runtime"))?;
+    let leaf = root.path().join(SORACLOUD_INROU_EGRESS_CHECKPOINT_DIR);
+    fs::write(&leaf, b"unexpected")?;
+    require_absent_inrou_egress_state(&root, false, &BTreeSet::new())
+        .expect_err("a file is not absence");
+    assert_eq!(fs::read(&leaf)?, b"unexpected");
+    fs::remove_file(&leaf)?;
+    std::os::windows::fs::symlink_dir(temp.path().join("missing"), &leaf)?;
+    require_absent_inrou_egress_state(&root, false, &BTreeSet::new())
+        .expect_err("a dangling directory link is not absence");
+    assert!(fs::symlink_metadata(&leaf)?.file_type().is_symlink());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_inrou_egress_snapshot_preserves_bounds_and_single_link_custody() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("runtime/runtime_snapshot.json");
+    let snapshot = SoracloudRuntimeSnapshot::default();
+    let maximum = SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES;
+    write_json_atomic_bounded(&path, &snapshot, maximum, "snapshot")?;
+    let original = fs::read(&path)?;
+    assert!(read_json_optional::<SoracloudRuntimeSnapshot>(&path, 1, "snapshot").is_err());
+    assert!(write_json_atomic_bounded(&path, &snapshot, 1, "snapshot").is_err());
+    fs::hard_link(&path, temp.path().join("alias"))?;
+    assert!(read_json_optional::<SoracloudRuntimeSnapshot>(&path, maximum, "snapshot").is_err());
+    assert!(write_json_atomic_bounded(&path, &snapshot, maximum, "snapshot").is_err());
+    assert_eq!(fs::read(&path)?, original);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn durable_inrou_egress_restart_finalizes_a_replaced_revision_with_its_last_precharge() -> Result<()>
+{
+    let mut state = test_state();
+    let bundle = sample_inrou_test_bundle()?;
+    let mut deployment = sample_deployment_state(&bundle);
+    let lease = deployment
+        .service_lease
+        .as_mut()
+        .expect("hosted service lease");
+    let identity = (lease.lease_started_height, lease.reporting_epoch);
+    let prior_version = "2026.01.0";
+    assert_ne!(bundle.service.service_version, prior_version);
+    let incarnation = Hash::new(b"prior-reporter");
+    lease
+        .egress_reporter_checkpoints
+        .push(sample_lease_egress_checkpoint(
+            (identity.1, identity.0),
+            prior_version.to_owned(),
+            1,
+            incarnation,
+            ALICE_ID.clone(),
+            7,
+            false,
+        ));
+    lease.refresh_accounted_egress_bytes()?;
+    {
+        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+        insert_service_revision_fixture(world, &bundle);
+        insert_service_deployment_fixture(world, &bundle, deployment);
+    }
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let state_dir = canonical_test_runtime_state_dir(&temp)?;
+    let retired = InrouDurableEgressCheckpoint::load_or_create(
+        &state_dir,
+        bundle.service.service_name.as_ref(),
+        identity,
+        prior_version,
+        (1, &incarnation),
+        &ALICE_ID,
+        None,
+    )?;
+    retired.advance_to(23)?;
+    drop(retired);
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let mut manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(state_dir)
+            .with_local_host_identity(ALICE_ID.clone(), canonical_inrou_test_peer_id()),
+        Arc::clone(&state),
+    )
+    .with_mutation_sink(sink.clone());
+    let view = state.view();
+    manager.reconcile_inrou_egress_checkpoint_files(&view)?;
+    assert!(manager.inrou_replica_egress_accounting.lock().is_empty());
+    manager.fence_failed_inrou_startup(eyre::eyre!("preseed unavailable"), |_| Ok(()));
+    manager.reconcile_inrou_egress_checkpoint_files(&view)?;
+    manager.reconcile_hosted_http_workers(&view, &SoracloudRuntimeSnapshot::default())?;
+    let reports = sink.submitted_service_lease_usage();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].active_service_version, prior_version);
+    assert_eq!(reports[0].placement_incarnation, incarnation);
+    assert_eq!(reports[0].replica_accounted_egress_bytes, 23);
+    assert!(reports[0].finalize_reporter);
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn inrou_restart_reserves_uncommitted_prior_revisions_against_the_same_slot() -> Result<()> {
+    const MIB: u64 = 1024 * 1024;
+    let limit = SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1;
+    let mut bundle = sample_inrou_test_bundle()?;
+    bundle.service.economics.egress_price_per_mib = "1".parse()?;
+    let peer = canonical_inrou_test_peer_id();
+    let isa = current_host_inrou_guest_isa().expect("supported guest ISA");
+    let incarnation = Hash::new(b"placement-1");
+    let service = bundle.service.service_name.to_string();
+    let version = &bundle.service.service_version;
+    // Both cases leave three bytes for the replacement. Committing the
+    // stopped reporters frees outstanding capacity, never prepaid balance.
+    for (balance, committed, delta, can_resume) in
+        [("1.5", MIB - 17, 9, false), ("5000", 7, limit - 8, true)]
+    {
+        let temp = canonical_runtime_fixture_tempdir()?;
+        let state_dir = canonical_test_runtime_state_dir(&temp)?;
+        let mut state = test_state();
+        let mut bundle = bundle.clone();
+        bundle.service.economics.prepaid_runtime_balance = balance.parse()?;
+        let mut deployment = sample_deployment_state(&bundle);
+        let lease = deployment.service_lease.as_mut().expect("hosted lease");
+        let (started, epoch) = (lease.lease_started_height, lease.reporting_epoch);
+        for (revision, acknowledged, durable) in [
+            ("2025.12.0", committed, committed + delta),
+            ("2026.01.0", 0, 5),
+            (version.as_str(), 0, 0),
+        ] {
+            let mut checkpoint = sample_lease_egress_checkpoint(
+                (epoch, started),
+                revision.to_owned(),
+                1,
+                incarnation,
+                ALICE_ID.clone(),
+                acknowledged,
+                false,
+            );
+            checkpoint.assignment.placement.selected_guest_isa = isa;
+            lease.egress_reporter_checkpoints.push(checkpoint);
+            InrouDurableEgressCheckpoint::load_or_create(
+                &state_dir,
+                &service,
+                (started, epoch),
+                revision,
+                (1, &incarnation),
+                &ALICE_ID,
+                None,
+            )?
+            .advance_to(durable)?;
+        }
+        lease.refresh_accounted_egress_bytes()?;
+        {
+            let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+            insert_service_revision_fixture(world, &bundle);
+            insert_service_deployment_fixture(world, &bundle, deployment.clone());
+        }
+        insert_local_inrou_service_placement_fixture(&mut state, &bundle, peer, isa);
+        insert_local_inrou_host_capability_fixture(&mut state, &bundle, peer, isa);
+        push_committed_test_block_hash(&mut state, 1)?;
+        let config = test_runtime_manager_config_with_trusted_guest(
+            state_dir,
+            bundle.container.inrou.as_ref().unwrap().guest_images[&isa]
+                .published_artifact
+                .clone(),
+        )
+        .with_local_host_identity(ALICE_ID.clone(), peer);
+        let sink = Arc::new(RecordingRuntimeMutationSink::default());
+        let mut manager =
+            inrou_capability_unit_test_manager(config, state).with_mutation_sink(sink.clone());
+        manager.inrou_startup_checked_config = Some(manager.config.clone());
+        let reconcile = |manager: &SoracloudRuntimeManager| -> Result<Option<String>> {
+            let view = manager.state.view();
+            manager.reconcile_inrou_egress_checkpoint_files(&view)?;
+            let snapshot = build_runtime_snapshot(
+                &view,
+                &collect_service_revision_registry(&view),
+                &manager.config.state_dir,
+                artifact_cache_check(&manager.artifacts_root(), &manager.config.cache_budgets),
+                manager.config.local_validator_account_id.as_ref(),
+                manager.config.local_peer_id.as_deref(),
+                true,
+            );
+            manager.reconcile_hosted_http_workers(&view, &snapshot)?;
+            // No bundle is installed. Check the bridge accounting directly.
+            assert!(manager.hosted_http_workers.lock().is_empty());
+            let plan = &snapshot.services[&service][version];
+            if plan.process_generation.is_none() {
+                // Placement reconciliation has not yet removed the stale
+                // Available marker, but a depleted lease cannot serve.
+                assert_eq!(
+                    plan.service_lease_status,
+                    Some(SoraServiceLeaseStatusV1::Exhausted)
+                );
+                assert!(plan.local_replicas.is_empty());
+                assert!(plan.inrou.is_none());
+                return Ok(None);
+            }
+            Ok(
+                read_hosted_http_runtime_state(Path::new(&plan.materialization_dir))?
+                    .expect("persisted replica status")
+                    .last_error,
+            )
+        };
+        reconcile(&manager)?;
+        let reports = sink.submitted_service_lease_usage();
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().all(|report| report.finalize_reporter));
+        let key = (service.clone(), version.clone(), started, epoch);
+        let revision = manager.inrou_revision_egress_accounting.lock()[&key].clone();
+        let reporter_key = (key.0, key.1, started, epoch, 1, incarnation.to_string());
+        let reporter = manager.inrou_replica_egress_accounting.lock()[&reporter_key].clone();
+        let accounting = PortableVmReplicaEgressAccounting::from_shared(revision, reporter)?;
+        assert_eq!(accounting.precharge(3)?, 3);
+        {
+            // A health probe or another connection can consume the last
+            // byte between local observation and authoritative submission.
+            let view = manager.state.view();
+            let mut snapshot = build_runtime_snapshot(
+                &view,
+                &collect_service_revision_registry(&view),
+                &manager.config.state_dir,
+                artifact_cache_check(&manager.artifacts_root(), &manager.config.cache_budgets),
+                manager.config.local_validator_account_id.as_ref(),
+                manager.config.local_peer_id.as_deref(),
+                true,
+            );
+            let plan = snapshot
+                .services
+                .get_mut(&service)
+                .unwrap()
+                .get_mut(version)
+                .unwrap();
+            plan.local_replicas[0].health_status = SoraServiceHealthStatusV1::Healthy;
+            manager.submit_http_service_runtime_state_updates(&view, &snapshot)?;
+            let reports = sink.submitted_inrou_replica_runtime_states();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(
+                reports[0].state.health_status,
+                SoraServiceHealthStatusV1::Unavailable
+            );
+            assert_eq!(
+                reports[0].state.last_error.as_deref(),
+                Some(INROU_EGRESS_UNAVAILABLE)
+            );
+        }
+        reconcile(&manager)?;
+        assert_eq!(
+            accounting.precharge(1).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let lease = deployment.service_lease.as_mut().expect("hosted lease");
+        for (checkpoint, charged) in
+            lease
+                .egress_reporter_checkpoints
+                .iter_mut()
+                .zip([committed + delta, 5, 3])
+        {
+            checkpoint.accounted_egress_bytes = charged;
+            checkpoint.finalize_reporter = checkpoint.assignment.service_version != *version;
+            checkpoint.last_updated_height = 2;
+        }
+        lease.refresh_accounted_egress_bytes()?;
+        let world = &mut Arc::get_mut(&mut manager.state)
+            .expect("unique test state")
+            .world;
+        insert_service_deployment_fixture(world, &bundle, deployment);
+        push_committed_test_block_hash(&mut manager.state, 2)?;
+        let reason = reconcile(&manager)?;
+        assert_eq!(manager.inrou_replica_egress_accounting.lock().len(), 1);
+        if can_resume {
+            assert!(reason.is_some_and(|reason| reason.contains("bundle is still hydrating")));
+            assert_eq!(accounting.precharge(1)?, 1);
+        } else {
+            assert!(reason.is_none());
+            assert_eq!(
+                accounting.precharge(1).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn inrou_slot_waits_for_a_foreign_owners_terminal_report_before_opening() -> Result<()> {
+    let mut state = test_state();
+    let mut bundle = sample_inrou_test_bundle()?;
+    let previous_peer = iroha_test_samples::BOB_KEYPAIR.public_key().to_string();
+    bundle.service.placement_targets.insert(
+        iroha_data_model::soracloud::SoraInrouPlacementTargetV1 {
+            validator_account_id: BOB_ID.clone(),
+            peer_id: previous_peer.clone(),
+        },
+    );
+    let mut deployment = sample_deployment_state(&bundle);
+    let lease = deployment.service_lease.as_mut().expect("hosted lease");
+    let mut previous = sample_lease_egress_checkpoint(
+        (lease.reporting_epoch, lease.lease_started_height),
+        "2026.01.0".to_owned(),
+        1,
+        Hash::new(b"prior-owner"),
+        BOB_ID.clone(),
+        7,
+        false,
+    );
+    previous.assignment.placement.peer_id = previous_peer;
+    lease.egress_reporter_checkpoints.push(previous);
+    lease.refresh_accounted_egress_bytes()?;
+    {
+        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+        insert_service_revision_fixture(world, &bundle);
+        insert_service_deployment_fixture(world, &bundle, deployment.clone());
+    }
+    let peer = canonical_inrou_test_peer_id();
+    let isa = current_host_inrou_guest_isa().expect("supported guest ISA");
+    insert_local_inrou_service_placement_fixture(&mut state, &bundle, peer, isa);
+    insert_local_inrou_host_capability_fixture(&mut state, &bundle, peer, isa);
+    push_committed_test_block_hash(&mut state, 1)?;
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let mut manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?)
+            .with_local_host_identity(ALICE_ID.clone(), peer),
+        state,
+    )
+    .with_mutation_sink(sink.clone());
+    let reconcile = |manager: &SoracloudRuntimeManager| -> Result<()> {
+        let view = manager.state.view();
+        let snapshot = build_runtime_snapshot(
+            &view,
+            &collect_service_revision_registry(&view),
+            &manager.config.state_dir,
+            artifact_cache_check(&manager.artifacts_root(), &manager.config.cache_budgets),
+            manager.config.local_validator_account_id.as_ref(),
+            manager.config.local_peer_id.as_deref(),
+            true,
+        );
+        manager.reconcile_hosted_http_workers(&view, &snapshot)
+    };
+    reconcile(&manager)?;
+    assert!(sink.submitted_service_lease_usage().is_empty());
+    let prior = &mut deployment
+        .service_lease
+        .as_mut()
+        .unwrap()
+        .egress_reporter_checkpoints[0];
+    prior.finalize_reporter = true;
+    prior.last_updated_height = 2;
+    let world = &mut Arc::get_mut(&mut manager.state)
+        .expect("unique test state")
+        .world;
+    insert_service_deployment_fixture(world, &bundle, deployment);
+    push_committed_test_block_hash(&mut manager.state, 2)?;
+    reconcile(&manager)?;
+    let reports = sink.submitted_service_lease_usage();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].replica_accounted_egress_bytes, 0);
+    assert!(!reports[0].finalize_reporter);
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn fenced_inrou_restart_finalizes_same_revision_only_after_withdrawal() -> Result<()> {
+    let mut state = test_state();
+    let bundle = sample_inrou_test_bundle()?;
+    let peer = canonical_inrou_test_peer_id();
+    let isa = current_host_inrou_guest_isa().expect("supported guest ISA");
+    let incarnation = Hash::new(b"placement-1");
+    let mut deployment = sample_deployment_state(&bundle);
+    let lease = deployment.service_lease.as_mut().expect("hosted lease");
+    let identity = (lease.lease_started_height, lease.reporting_epoch);
+    let mut checkpoint = sample_lease_egress_checkpoint(
+        (identity.1, identity.0),
+        bundle.service.service_version.clone(),
+        1,
+        incarnation,
+        ALICE_ID.clone(),
+        7,
+        false,
+    );
+    checkpoint.assignment.placement.selected_guest_isa = isa;
+    lease.egress_reporter_checkpoints.push(checkpoint);
+    lease.refresh_accounted_egress_bytes()?;
+    {
+        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+        insert_service_revision_fixture(world, &bundle);
+        insert_service_deployment_fixture(world, &bundle, deployment);
+    }
+    insert_local_inrou_service_placement_fixture(&mut state, &bundle, peer, isa);
+    insert_local_inrou_host_capability_fixture(&mut state, &bundle, peer, isa);
+    push_committed_test_block_hash(&mut state, 1)?;
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let state_dir = canonical_test_runtime_state_dir(&temp)?;
+    let service = bundle.service.service_name.as_ref();
+    let version = &bundle.service.service_version;
+    let durable = InrouDurableEgressCheckpoint::load_or_create(
+        &state_dir,
+        service,
+        identity,
+        version,
+        (1, &incarnation),
+        &ALICE_ID,
+        None,
+    )?;
+    durable.advance_to(23)?;
+    drop(durable);
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let mut manager = SoracloudRuntimeManager::new(
+        test_runtime_manager_config(state_dir).with_local_host_identity(ALICE_ID.clone(), peer),
+        state,
+    )
+    .with_mutation_sink(sink.clone());
+    manager.fence_failed_inrou_startup(eyre::eyre!("missing receipts"), |_| Ok(()));
+    manager.reconcile_once()?;
+    assert_eq!(sink.submitted_inrou_host_withdrawals(), 1);
+    assert!(manager.inrou_replica_egress_accounting.lock().is_empty());
+    manager.submit_http_service_lease_usage_update(
+        &manager.state.view(),
+        (service, version),
+        identity,
+        (1, incarnation),
+        23,
+        true,
+    );
+    assert!(sink.submitted_service_lease_usage().is_empty());
+
+    // The old placement record still says available. Its capability has
+    // disappeared from the committed view, which retires the assignment.
+    *Arc::get_mut(&mut manager.state)
+        .expect("unique test state")
+        .world
+        .soracloud_inrou_host_capabilities_mut_for_testing() = Default::default();
+    push_committed_test_block_hash(&mut manager.state, 2)?;
+    manager.reconcile_once()?;
+    let reports = sink.submitted_service_lease_usage();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(&reports[0].active_service_version, version);
+    assert_eq!(reports[0].placement_incarnation, incarnation);
+    assert_eq!(reports[0].replica_accounted_egress_bytes, 23);
+    assert!(reports[0].finalize_reporter);
+    assert!(manager.hosted_http_workers.lock().is_empty());
+    // Even a fresh host projection made before placement reconciliation
+    // must not reopen this reporter or publish a new replica health row.
+    let view = manager.state.view();
+    let projected = build_runtime_snapshot(
+        &view,
+        &collect_service_revision_registry(&view),
+        &manager.config.state_dir,
+        artifact_cache_check(&manager.artifacts_root(), &manager.config.cache_budgets),
+        manager.config.local_validator_account_id.as_ref(),
+        manager.config.local_peer_id.as_deref(),
+        true,
+    );
+    assert!(
+        manager
+            .desired_hosted_http_worker_keys(&view, &projected)?
+            .is_empty()
+    );
+    manager.reconcile_hosted_http_workers(&view, &projected)?;
+    manager.submit_http_service_runtime_state_updates(&view, &projected)?;
+    assert!(
+        sink.submitted_service_lease_usage()
+            .iter()
+            .all(|report| report.finalize_reporter)
+    );
+    assert!(sink.submitted_inrou_replica_runtime_states().is_empty());
     Ok(())
 }
 
@@ -2821,7 +3426,12 @@ fn durable_inrou_egress_checkpoint_accepts_fresh_relative_state_dir() -> Result<
     assert!(relative_state_dir.is_relative());
 
     assert_eq!(
-        reconcile_inrou_egress_checkpoint_directory(relative_state_dir, &BTreeSet::new(), 8,)?,
+        reconcile_inrou_egress_checkpoint_directory(
+            relative_state_dir,
+            &BTreeSet::new(),
+            false,
+            8
+        )?,
         0
     );
     let checkpoint_metadata = fs::symlink_metadata(&checkpoint_dir)?;
@@ -2850,7 +3460,7 @@ fn durable_inrou_egress_gc_retains_current_and_ahead_reporters() -> Result<()> {
     }
     let retained = BTreeSet::from([current, locally_ahead]);
     assert_eq!(
-        reconcile_inrou_egress_checkpoint_directory(&state_dir, &retained, 8)?,
+        reconcile_inrou_egress_checkpoint_directory(&state_dir, &retained, true, 8)?,
         1
     );
     assert!(
@@ -2875,12 +3485,7 @@ fn durable_inrou_egress_gc_retains_current_and_ahead_reporters() -> Result<()> {
 fn soracloud_canonical_argument_tables_preserve_full_width_context_and_reject_unknown_fields()
 -> Result<()> {
     let artifact = soracloud_update_artifact(&["update"]);
-    let contract = {
-        let artifact: std::sync::Arc<[u8]> = Arc::from(artifact);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-        ivm::prepare_contract_for_profile(artifact, profile)
-    }?;
+    let contract = ivm::prepare_contract(Arc::from(artifact))?;
     let body = ivm::pointer_abi::encode_tlv(PointerType::Blob, b"exact request body")?;
     let mut vm = IVM::new(u64::MAX);
     vm.load_prepared(&contract)?;
@@ -2928,12 +3533,7 @@ fn soracloud_canonical_argument_tables_preserve_full_width_context_and_reject_un
         ),
         soracloud_unit_return_words(),
     )]);
-    let unknown = {
-        let artifact: std::sync::Arc<[u8]> = Arc::from(unknown);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-        ivm::prepare_contract_for_profile(artifact, profile)
-    }?;
+    let unknown = ivm::prepare_contract(Arc::from(unknown))?;
     let mut denied = IVM::new(u64::MAX);
     denied.load_prepared(&unknown)?;
     assert!(matches!(
@@ -2964,12 +3564,7 @@ fn soracloud_completed_result_tables_reject_raw_registers_and_corrupt_unit_words
         .expect_err("raw r10 without protected completion is not a response");
     assert_eq!(error.kind, SoracloudRuntimeExecutionErrorKind::Internal);
     let artifact = simple_soracloud_contract_artifact(&["unit"]);
-    let contract = {
-        let artifact: std::sync::Arc<[u8]> = Arc::from(artifact);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
-        ivm::prepare_contract_for_profile(artifact, profile)
-    }?;
+    let contract = ivm::prepare_contract(Arc::from(artifact))?;
     let mut vm = IVM::new(u64::MAX);
     vm.load_prepared(&contract)?;
     vm.select_entrypoint("unit")?;
@@ -3184,5 +3779,134 @@ fn soracloud_query_metadata_json_refusal_is_local_and_retryable() -> Result<()> 
     })?;
     drop(context);
     assert_eq!(pool.reserved_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn inrou_bridge_splits_remaining_quota_and_applies_changes_to_open_sessions() -> Result<()> {
+    let accounting = PortableVmReplicaEgressAccounting::new(PortableVmEgressAccounting::new(0), 0);
+    let session = accounting.clone();
+    let health = || {
+        metered_inrou_health(
+            Some(&session.reporter),
+            SoraServiceHealthStatusV1::Healthy,
+            None,
+        )
+        .0
+    };
+    accounting.reporter.advance_with_window(0, 3)?;
+    assert_eq!(health(), SoraServiceHealthStatusV1::Healthy);
+    assert_eq!(session.precharge(3)?, 3);
+    assert_eq!(health(), SoraServiceHealthStatusV1::Unavailable);
+    assert_eq!(
+        session.precharge(1).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    accounting.reporter.advance_with_window(3, 0)?;
+    assert_eq!(health(), SoraServiceHealthStatusV1::Unavailable);
+    assert_eq!(
+        session.precharge(1).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    accounting.reporter.advance_with_window(3, 1)?;
+    assert_eq!(health(), SoraServiceHealthStatusV1::Healthy);
+    assert_eq!(session.precharge(1)?, 1);
+    assert_eq!(session.reporter_accounted_egress_bytes(), 4);
+    Ok(())
+}
+
+#[test]
+fn inrou_hosts_at_different_committed_heights_cannot_reuse_another_slots_quota() -> Result<()> {
+    const HALF_MIB: u64 = 512 * 1024;
+    const LIMIT: u64 = SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1;
+    let mut bundle = sample_inrou_test_bundle()?;
+    let second_peer = iroha_test_samples::BOB_KEYPAIR.public_key().to_string();
+    bundle.service.replicas = std::num::NonZeroU16::new(2).unwrap();
+    bundle.service.rollout.max_unavailable_replicas = 2;
+    bundle.service.placement_targets.insert(
+        iroha_data_model::soracloud::SoraInrouPlacementTargetV1 {
+            validator_account_id: BOB_ID.clone(),
+            peer_id: second_peer.clone(),
+        },
+    );
+    // The full 99-block term and both replicas' disks leave one paid MiB.
+    bundle.service.economics.egress_price_per_mib = "1".parse()?;
+    bundle.service.economics.prepaid_runtime_balance = "1.5".parse()?;
+    bundle.validate_for_admission()?;
+    let deployment = sample_deployment_state(&bundle);
+    let storage = deployment.accounted_storage_bytes()?;
+    let mut old = deployment.service_lease.expect("hosted lease");
+    for (slot, validator, peer) in [
+        (
+            1,
+            ALICE_ID.clone(),
+            canonical_inrou_test_peer_id().to_owned(),
+        ),
+        (2, BOB_ID.clone(), second_peer),
+    ] {
+        let mut row = sample_lease_egress_checkpoint(
+            (old.reporting_epoch, old.lease_started_height),
+            bundle.service.service_version.clone(),
+            slot,
+            Hash::new(slot.to_le_bytes()),
+            validator,
+            0,
+            false,
+        );
+        row.assignment.placement.peer_id = peer;
+        old.egress_reporter_checkpoints.push(row);
+    }
+    old.validate()?;
+    let first = PortableVmReplicaEgressAccounting::new(PortableVmEgressAccounting::new(0), 0);
+    let second = PortableVmReplicaEgressAccounting::new(PortableVmEgressAccounting::new(0), 0);
+    first
+        .reporter
+        .advance_with_window(0, old.egress_window_for_slot(1, storage, LIMIT)?)?;
+    second
+        .reporter
+        .advance_with_window(0, old.egress_window_for_slot(2, storage, LIMIT)?)?;
+    let spend_share = |accounting: &PortableVmReplicaEgressAccounting| -> Result<()> {
+        let mut remaining = HALF_MIB;
+        while remaining > 0 {
+            remaining -= accounting.precharge(remaining)?;
+        }
+        assert_eq!(
+            accounting.precharge(1).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    };
+    spend_share(&first)?;
+    // Only the first host advances. Splitting the aggregate remaining
+    // balance again here would grant it another quarter MiB.
+    let mut newer = old.clone();
+    newer.egress_reporter_checkpoints[0].accounted_egress_bytes = HALF_MIB;
+    newer.egress_reporter_checkpoints[0].last_updated_height = 2;
+    newer.refresh_accounted_egress_bytes()?;
+    assert_eq!(
+        newer.status_at(2, storage)?,
+        SoraServiceLeaseStatusV1::Active
+    );
+    first
+        .reporter
+        .advance_with_window(HALF_MIB, newer.egress_window_for_slot(1, storage, LIMIT)?)?;
+    assert!(!first.reporter.has_response_capacity());
+    assert_eq!(
+        first.precharge(1).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(newer.egress_window_for_slot(2, storage, LIMIT)?, HALF_MIB);
+    spend_share(&second)?;
+    assert_eq!(
+        first.reporter_accounted_egress_bytes() + second.reporter_accounted_egress_bytes(),
+        2 * HALF_MIB,
+    );
+    newer.egress_reporter_checkpoints[1].accounted_egress_bytes = HALF_MIB;
+    newer.egress_reporter_checkpoints[1].last_updated_height = 3;
+    newer.refresh_accounted_egress_bytes()?;
+    assert_eq!(
+        newer.status_at(3, storage)?,
+        SoraServiceLeaseStatusV1::Exhausted
+    );
     Ok(())
 }

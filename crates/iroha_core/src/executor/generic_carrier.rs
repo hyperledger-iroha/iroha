@@ -5,26 +5,72 @@ use crate::execution_attempt::{ExecutionAttemptError, norito_decode_attempt_erro
 use crate::runtime::generic_carriers::{admission, execution};
 
 /// Verify the borrowed ordinary signed intent, without importing a query-only frame profile.
+///
+/// The source passes `specs/account_id_commitment.md` section 5.3 as its own verification
+/// (section 5.2): step L under `limits`, then the single-key witness after steps W1 to W4 (the
+/// authority is single key, the witness is a structurally valid single key that binds it, and no
+/// multisig bundle is attached), then step A: `policy`, the committed crypto admission policy,
+/// must allow the key's algorithm. A missing policy is a local invariant violation and defers.
+/// The witness is decoded into a key only after the payload hash, so this costs one key decode
+/// that reading the key embedded in the authority did not; a key this build does not implement
+/// defers exactly as its signature verification did.
 fn verify_source_signature(
     signed: &SignedTransaction,
+    limits: &iroha_data_model::parameter::TransactionParameters,
+    policy: Option<&iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1>,
 ) -> Result<(), ExecutionAttemptError<ValidationFail>> {
     let rejected =
         || ValidationFail::NotPermitted("carrier requires its original ordinary signature".into());
+    let deferred = |original: iroha_crypto::UnsupportedImplementation| {
+        ExecutionAttemptError::<ValidationFail>::Deferred(
+            ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+        )
+    };
     signed
         .payload()
         .validate_fee_payment_intent()
         .map_err(|_| rejected())?;
-    let signatory = signed.authority().try_signatory().ok_or_else(rejected)?;
-    if signed.multisig_signatures().is_some() {
+    // A count of the length that this node's encode-work budget refused defers; a completed
+    // limit violation is the carrier's refusal.
+    crate::tx::AcceptedTransaction::ensure_admission_limits(signed, limits, None).map_err(
+        |fail| match fail.into_execution_deferred() {
+            Ok(original) => ExecutionAttemptError::Deferred(original),
+            Err(_) => ExecutionAttemptError::Rejected(rejected()),
+        },
+    )?;
+    let witness = match signed.bound_authority_witness() {
+        Ok(bound)
+            if signed.authority().class() == iroha_data_model::account::AccountClass::SingleKey =>
+        {
+            bound.view()
+        }
+        _ => return Err(rejected().into()),
+    };
+    let iroha_data_model::account::AuthorityWitnessRef::Single { algorithm, .. } = witness else {
+        return Err(rejected().into());
+    };
+    let Some(policy) = policy else {
+        return Err(ExecutionAttemptError::Deferred(
+            ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+        ));
+    };
+    if !policy.allows(algorithm) {
         return Err(rejected().into());
     }
     let hash = iroha_crypto::HashOf::try_new(signed.payload())
         .map_err(|original| norito_decode_attempt_error(original, |_| rejected()))?;
-    iroha_crypto::verify_signature_borrowed(&signed.signature().0, signatory, hash.as_ref())
+    let signatory = witness.single_public_key().map_err(|error| match error {
+        iroha_data_model::account::WitnessKeyError::UnsupportedImplementation(original) => {
+            deferred(original)
+        }
+        iroha_data_model::account::WitnessKeyError::NotSingleKey
+        | iroha_data_model::account::WitnessKeyError::MalformedKey { .. } => {
+            ExecutionAttemptError::Rejected(rejected())
+        }
+    })?;
+    iroha_crypto::verify_signature_borrowed(&signed.signature().0, &signatory, hash.as_ref())
         .map_err(|error| match error.unsupported_implementation() {
-            Some(original) => ExecutionAttemptError::Deferred(
-                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
-            ),
+            Some(original) => deferred(original),
             None => ExecutionAttemptError::Rejected(rejected()),
         })
 }
@@ -33,14 +79,15 @@ fn verify_source_signature(
 /// Native selections retain their existing instruction-metered admission exactly.
 pub(super) fn fee_bound(
     world: &impl WorldReadOnly,
-    payload: &TransactionPayload,
+    subject: FeeQuoteSubject<'_>,
     zk_gas: &ConfidentialGas,
 ) -> Result<(usize, usize, u64), ExecutionAttemptError<NexusFeeAdmissionError>> {
+    let payload = subject.payload();
     if admission::original_candidate(world.runtime_selection(), &payload.instructions)
         .map_err(|error| NexusFeeAdmissionError::ConfigInvalid(error.to_string()))?
         .is_none()
     {
-        return fee_bound_for_admission_payload(payload, zk_gas);
+        return fee_bound_for_admission_payload(subject, zk_gas);
     }
     let gas_limit = payload
         .fee_payment
@@ -52,7 +99,7 @@ pub(super) fn fee_bound(
                 "missing gas limit in fee payment intent",
             )
         })?;
-    let tx_bytes_len = norito::canonical_frame_len(payload).map_err(|original| {
+    let tx_bytes_len = subject.metered_bytes().map_err(|original| {
         norito_decode_attempt_error(original, |error| {
             NexusFeeAdmissionError::ConfigInvalid(format!(
                 "failed to encode carrier transaction for fee metering: {error}"
@@ -75,7 +122,6 @@ impl Executor {
             gas_asset_opt,
             fee_sponsor,
             skip_nexus_fee,
-            ..
         }: InstructionFeeContext,
     ) -> Result<(), ValidationFail> {
         let instruction = admission::original_candidate(
@@ -115,7 +161,12 @@ impl Executor {
                 "carrier source differs from the original signed entrypoint".into(),
             ));
         }
-        verify_source_signature(signed)
+        // Steps L and A read what the block's admission read: the parameters before the
+        // block. The policy is an owned copy, so that the mapping below may borrow `state`
+        // mutably.
+        let limits = state.world.parameters.get_before_block().transaction();
+        let policy = state.crypto_admission_policy().ok().cloned();
+        verify_source_signature(signed, &limits, policy.as_ref())
             .map_err(|attempt| state.attempt_error_to_validation_fail(attempt))?;
         let gas_limit = gas_limit_md.ok_or_else(|| {
             ValidationFail::NotPermitted("missing gas limit in fee payment intent".into())

@@ -136,6 +136,7 @@ impl Rig {
             Box::new(v.crypto.clone()),
             budget.clone(),
             0,
+            &[],
         )
         .expect("valid test configuration");
         let stage = core.status().stage;
@@ -605,7 +606,7 @@ fn proxy_tail_answers_retransmitted_prepare() {
             .count()
     };
     let mark = r.sent.len();
-    r.deliver(voter, &WireMessage::Vote(vote));
+    r.deliver(voter, &WireMessage::Vote(vote.clone()));
     assert_eq!(answers(&r, mark), 1, "the PrepareQC answers the voter");
     let mark = r.sent.len();
     r.deliver(voter, &WireMessage::Vote(vote));
@@ -679,6 +680,11 @@ fn f09r_vote_blackout_until_gst() {
                 lost += seed_lost;
             }
         },
+    );
+    eprintln!(
+        "F9r: {} seeds passed, {} failed",
+        failures.passed,
+        failures.failed()
     );
     failures.finish("F9r");
     assert!(lost > 0, "the blackout dropped votes");

@@ -24,7 +24,8 @@ use std::{
     time::Duration,
 };
 use tower::ServiceExt as _;
-const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+const TEST_ACCOUNT_I105: &str =
+    "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
 const TOOL_LIST_PAGE_LIMIT: usize = 128;
 fn build_router(
     cfg: iroha_config::parameters::actual::Root,
@@ -147,6 +148,7 @@ fn authenticated_mcp_target_arguments(
                 "X-Iroha-Signature",
                 "X-Iroha-Timestamp-Ms",
                 "X-Iroha-Nonce",
+                "X-Iroha-Public-Key",
             ],
         ),
         McpTargetAuthentication::Operator => (
@@ -196,7 +198,6 @@ fn mcp_target_authentication_was_rejected(structured: &norito::json::Map) -> boo
     });
     let canonical_rejection = code == Some("query_validation_failed")
         && (message.contains("query signature failed verification")
-            || message.contains("canonical request account is not registered")
             || message.contains("request verifier NetworkId does not match Core state")
             || message.contains("request timestamp outside allowed skew window")
             || message.contains("request nonce already used")
@@ -209,8 +210,10 @@ fn mcp_target_authentication_was_rejected(structured: &norito::json::Map) -> boo
             || message.contains("X-Iroha-Signature")
             || message.contains("X-Iroha-Timestamp-Ms")
             || message.contains("X-Iroha-Nonce")
-            || message.contains("X-Iroha-Witness"));
-    operator_rejection || canonical_rejection
+            || message.contains("X-Iroha-Witness")
+            || message.contains("X-Iroha-Public-Key"));
+    let account_rejection = code == Some("canonical_account_not_registered");
+    operator_rejection || canonical_rejection || account_rejection
 }
 /// A broad dispatch-only assertion cannot count an authentication refusal as route execution.
 fn assert_mcp_target_authentication_not_rejected(structured: &norito::json::Map, context: &str) {
@@ -3105,6 +3108,16 @@ fn mcp_target_authentication_guard_preserves_business_permission_refusals() {
     });
     assert!(!mcp_target_authentication_was_rejected(
         response.as_object().unwrap()
+    ));
+    let unregistered = norito::json!({
+        "status": 403,
+        "body": {
+            "code": "canonical_account_not_registered",
+            "message": "Operation is not permitted: canonical request account is not registered"
+        }
+    });
+    assert!(mcp_target_authentication_was_rejected(
+        unregistered.as_object().unwrap()
     ));
 }
 #[tokio::test]

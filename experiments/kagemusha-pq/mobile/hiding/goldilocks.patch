@@ -1,0 +1,42 @@
+--- a/src/extension.rs
++++ b/src/extension.rs
+@@ -383,3 +383,39 @@
+     );
+     p3_field_testing::test_packed_binomial_extension_division!(F, 5);
+ }
++
++// External arithmetic adapter only. Use qp-plonky2-field 1.6.0's
++// X^4 - 7 basis with Plonky3's binomial arithmetic and FFT conventions.
++impl ExtensionAlgebra<Self, 4, Binomial<Self>> for Goldilocks {
++    fn ext_mul(a: &[Self; 4], b: &[Self; 4], res: &mut [Self; 4]) {
++        binomial_mul::<Self, Self, Self, 4>(a, b, res, <Self as BinomiallyExtendable<4>>::W);
++    }
++
++    fn ext_square(a: &[Self; 4], res: &mut [Self; 4]) {
++        binomial_square::<Self, Self, 4>(a, res, <Self as BinomiallyExtendable<4>>::W);
++    }
++}
++
++impl BinomiallyExtendable<4> for Goldilocks {
++    fn binomial_algebra_id() -> alloc::vec::Vec<u8> {
++        b"p3-power-basis-v1:X^4-7".to_vec()
++    }
++
++    const W: Self = Self::new(7);
++    const DTH_ROOT: Self = Self::new(281474976710656);
++    const EXT_GENERATOR: [Self; 4] = Self::new_array([8, 1, 0, 0]);
++}
++
++impl HasTwoAdicBinomialExtension<4> for Goldilocks {
++    const EXT_TWO_ADICITY: usize = 34;
++
++    fn ext_two_adic_generator(bits: usize) -> [Self; 4] {
++        assert!(bits <= 34);
++        match bits {
++            // X^(2^32-1) squares to the quadratic generator at bit 33.
++            34 => Self::new_array([0, 0, 0, 5859133952941131217]),
++            33 => Self::new_array([0, 0, 15659105665374529263, 0]),
++            _ => field_to_array(Self::two_adic_generator(bits)),
++        }
++    }
++}

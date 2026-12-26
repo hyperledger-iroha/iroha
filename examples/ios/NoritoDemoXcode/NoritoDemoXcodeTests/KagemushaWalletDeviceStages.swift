@@ -294,6 +294,7 @@ import LocalAuthentication
           guard let installed else { throw EnrollmentProbeFailure.lifecycle }
           let admitted = try await installed.openEnrolledResult(
             resultOriginal: result, accountOriginal: config.account,
+            accountPublicKey: config.accountPublicKey,
             signExistingAccount: { challenge in
               try await self.awaitOpenSignature(challenge, sequence: sequence)
             },

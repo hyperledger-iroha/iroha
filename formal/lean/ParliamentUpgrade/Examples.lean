@@ -15,7 +15,7 @@ namespace ParliamentUpgrade.Examples
 open Iroha.Isi.Runtime.ChangeSets
 open Enactment (Rows)
 
-def change : ChangeSet := ⟨7, 1, .universal, 8, 30, 31, false, [19], []⟩
+def change : ChangeSet := ⟨7, 1, .universal, 8, 30, 31, false, false, [19], []⟩
 def notice : Notice := ⟨2, 400, 100⟩
 
 /-- Policy approves by 21 to 20, then a separately requested Confirmation jury approves.
@@ -49,22 +49,22 @@ def context : BallotBinding.AuthenticatedContext := {
       then some ⟨201, 202, 203⟩ else some ⟨301, 302, 303⟩
     attemptId := fun content sequence => if content = 201 ∧ sequence = 0 then some 17 else none }
   fingerprint := fun _ => some 90
+  supportWindow := fun _ => 1
   admitSchedule := fun cs => if cs.network = change.network then .accept else .reject
   admitReceipt := fun receipt => receipt.attempt == 17
 }
 
 def empty : Rows := ⟨none, none, none⟩
-def scheduled : Record := Enactment.scheduled context.atPass change 100 notice
+def scheduled : Record := Enactment.scheduled context.atPass change 100 notice 1
 def enacted : Rows :=
   ⟨some scheduled, some .enacted, some ⟨17, context.atPass, .enacted⟩⟩
 
 def committee : List Nat := [1, 2, 3, 4]
 
 /-- Only the four statements in this witness are recognized as verified inputs. -/
-def vote (v : Nat) : Attestation := ⟨1, .universal, 7, 30, 31, 70, 7, 9, v, 90 + v⟩
+def vote (v : Nat) : Attestation := ⟨1, .universal, 7, 30, 31, 7, 9, 6, v, 90 + v⟩
 def votes : List Attestation := committee.map vote
 def crypto : Crypto := {
-  digest := fun members => if members = committee then 70 else 0
   verify := fun a => votes.contains a
   projects := fun _ _ _ => false
   certified := fun _ _ => false
@@ -81,23 +81,24 @@ def duringSupport (xs : List Attestation) : State := {
   roster := committee, boundary := none, receipts := fun _ => none
 }
 
-def block : Upgrade.Block := ⟨8, 700, committee, some 70, crypto.verify⟩
+def block : Upgrade.Block := ⟨8, 700, committee, crypto.verify⟩
 def store : Upgrade.Store := ⟨30, fun _ => none⟩
-def checks : Upgrade.Checks := ⟨[(19, 42)], some 31, true, false, some true⟩
+def checks : Upgrade.Checks := ⟨true, [(19, 42)], some 31, true, false, some true⟩
 def successor : Upgrade.Store := ⟨31, Upgrade.publish store.definitions checks.publications⟩
 
-private theorem recordVote {xs} (prior : Recorded scheduled xs) (v : Nat) (member : v ∈ committee) :
+private theorem recordVote {xs} (prior : Recorded scheduled xs) (v : Nat) (member : v ∈ committee)
+    (rank : noRegression (vote v) xs = true) :
     Recorded scheduled (recordAtt (vote v) xs) := by
   apply Recorded.attest prior crypto (duringSupport xs) rfl rfl
   apply attestGuards_ok.mpr
   refine ⟨{ scheduled with attestations := xs }, rfl,
-    ⟨rfl, rfl, rfl, rfl, rfl, member, rfl, (by change 7 ≤ 8 ∧ 8 < 9; decide), ?_⟩⟩
+    ⟨rfl, rfl, rfl, rfl, rfl, member, rfl, (by change 7 ≤ 8 ∧ 8 + 1 ≤ 9; decide), rank, ?_⟩⟩
   exact List.contains_iff_mem.mpr (List.mem_map.mpr ⟨v, member, rfl⟩)
 
 /-- The exact four votes arise from four admitted submissions to the scheduled row. -/
 theorem four_votes_recorded : Recorded scheduled votes := by
-  exact recordVote (recordVote (recordVote (recordVote .empty 1 (by decide))
-    2 (by decide)) 3 (by decide)) 4 (by decide)
+  exact recordVote (recordVote (recordVote (recordVote .empty 1 (by decide) (by decide))
+    2 (by decide) (by decide)) 3 (by decide) (by decide)) 4 (by decide) (by decide)
 
 /-- All hypotheses connecting the stored proposal to activation hold in one execution.
 Both the previous and resulting selection and the newly published content are observable. -/

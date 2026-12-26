@@ -74,6 +74,54 @@ fn assert_both_reject(
 }
 
 #[test]
+fn checked_drain_moves_exact_bundles_and_rechecks_foreign_or_metered_views() {
+    use super::super::public_seal::BUNDLE_SEAL_PASSES as passes;
+    use crate::exec_witness;
+    use iroha_data_model::block::consensus::ExecKv;
+
+    let (inventory, mut transcripts) = fixture(2, 2, 2);
+    let first = &mut transcripts.values_mut().next().unwrap()[0].deltas[0];
+    first.from_smt_witness = TransferSmtWitness::new([2; 32], [3; 32], vec![1], vec![[4; 32]]);
+    let _guard = exec_witness::exec_witness_guard();
+    let drain = || {
+        exec_witness::start_block();
+        exec_witness::synchronize_fastpq_transcripts(&transcripts);
+        let mut capture = DrainedWitness::drain(&inventory).unwrap();
+        assert!(capture.ordinary.fastpq_transcripts.is_empty());
+        capture.ordinary.writes.push(ExecKv {
+            key: vec![7],
+            value: vec![3],
+        });
+        capture
+    };
+    passes.set(0);
+    let checked = drain();
+    let original = checked.bundles.as_ptr();
+    let actual = checked.finish(&inventory).unwrap();
+    assert_eq!(actual.fastpq_transcripts.as_ptr(), original);
+    assert_eq!(actual.fastpq_transcripts, bundles(&transcripts));
+    assert_eq!(passes.get(), 0);
+
+    let metered = drain();
+    norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+        assert_eq!(metered.finish(&inventory).unwrap(), actual);
+    });
+    assert_eq!(passes.get(), 1);
+    let mut other = inventory.clone();
+    assert_eq!(drain().finish(&other).unwrap(), actual);
+    assert_eq!(passes.get(), 2);
+    other.transcript_seal.digest = Hash::new(b"another source");
+    assert!(drain().finish(&other).is_err());
+    assert_eq!(passes.get(), 3);
+    let mut injected = drain();
+    injected.ordinary.fastpq_transcripts = bundles(&transcripts);
+    assert!(injected.finish(&inventory).is_err());
+    let mut replaced = actual;
+    replaced.fastpq_transcripts.reverse();
+    assert!(DrainedWitness::from(replaced).finish(&inventory).is_err());
+}
+
+#[test]
 fn exact_empty_single_and_multiple_owned_archives_accept_both_borrowed_views() {
     for (keys, occurrences, deltas) in [(0, 0, 0), (1, 1, 1), (2, 2, 2)] {
         let (inventory, transcripts) = fixture(keys, occurrences, deltas);

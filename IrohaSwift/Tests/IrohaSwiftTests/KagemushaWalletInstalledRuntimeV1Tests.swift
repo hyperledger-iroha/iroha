@@ -31,7 +31,8 @@ final class KagemushaWalletInstalledRuntimeV1Tests: XCTestCase {
   func testOriginalsOwnTheirBytesAcrossSourceAndAccessorMutation() throws {
     var bytes = Data([7, 8])
     let r = try runtime(Array(repeating: bytes, count: 6))
-    let e = try KagemushaWalletOpenOriginalsV1(credential: bytes, enrollmentCertificates: bytes, account: bytes, assetScope: bytes)
+    let e = try KagemushaWalletOpenOriginalsV1(credential: bytes, enrollmentCertificates: bytes, account: bytes,
+      accountPublicKey: Data(repeating: 7, count: 32), assetScope: bytes)
     bytes[0] = 0
     var returned = r.originals[0]; returned[1] = 0
     XCTAssertEqual(r.originals[0], Data([7, 8])); XCTAssertEqual(e.originals[0], Data([7, 8]))
@@ -67,7 +68,7 @@ final class KagemushaWalletInstalledRuntimeV1Tests: XCTestCase {
     for (index, cap) in [1024, 10_034, 4096, 1024].enumerated() {
       for bad in [Data(), Data(repeating: 0, count: cap + 1)] {
         var inputs = Array(repeating: Data([7]), count: 4); inputs[index] = bad
-        XCTAssertThrowsError(try KagemushaWalletOpenOriginalsV1(credential: inputs[0], enrollmentCertificates: inputs[1], account: inputs[2], assetScope: inputs[3]))
+        XCTAssertThrowsError(try KagemushaWalletOpenOriginalsV1(credential: inputs[0], enrollmentCertificates: inputs[1], account: inputs[2], accountPublicKey: Data(count: 32), assetScope: inputs[3]))
       }
     }
   }

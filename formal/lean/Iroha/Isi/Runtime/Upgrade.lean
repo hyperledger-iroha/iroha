@@ -28,8 +28,15 @@ structure State where
   declared : List String
   schema : Nat
   custom : String → Option Nat
-  /-- Child administration is founded; typed parameters the selection recognizes. -/
+  /-- Child administration is founded. -/
   founded : Bool
+  /-- Parameters protected by the selected runtime and its founding history. Include
+  `runtime_private_swap_foundation_v1`, `runtime_sccp_foundation_v1`,
+  `runtime_sorafs_reliability_foundation_v1`, `runtime_citizen_referenda_foundation_v1`,
+  `runtime_sccp_citizen_referenda_foundation_v1` or any other
+  name that `names_global_foundation` accepts exactly when Rust's `owns_global_foundation` holds
+  for that name. `Foundation.owns_signed_only`: that is the name that genesis signed, and no other.
+  Both declaration filtering and default reconciliation use this same set. -/
   recognized : List String
   /-- `sorafs_authority_enabled`; none is a catalog error. -/
   sorafs : Option Bool
@@ -55,7 +62,8 @@ def fixedNames : List String :=
    "validator_committee_operation_v1", "iroha:hijiri_parameters_v1", "private_dataspace_admission_v1",
    "iroha:fx_corridor_policies", "iroha:validation_fee_policy_registry_v1",
    "iroha:default_account_admission_policy", "root_fees_v1", "public_lane_staking_v1",
-   "sccp_test_network_operator", "parliament_candidate_testing_v1", "private_settlement_policy_v1",
+   "sccp_test_network_operator", "parliament_candidate_testing_v1", "parliament_ballot_v1",
+   "parliament_lifecycle_v1", "private_settlement_policy_v1",
    "sorafs_reputation_finalized_archive_retention_request_v1", "ivm_gas_tech_account_id",
    "ivm_gas_accepted_assets", "ivm_gas_units_per_gas"]
 

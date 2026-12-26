@@ -11,38 +11,51 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
-use super::BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+use super::{
+    BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES, MAX_TX_BYTES_FLOOR_V1, TransactionParameters,
+};
 use crate::privacy::{
     PrivacyConsensusLimitsV1, PrivacyConsensusLimitsValidationError, PrivacyConsensusPolicyV1,
     PrivacyPolicyValidationErrorV1, PrivateSettlementPolicyV1,
     PrivateSettlementPolicyValidationErrorV1, PrivateSettlementValidityLimitsV1,
+    TAIRA_PRIVACY_MAX_PGC_BOOTSTRAP_PROOF_BYTES_V1,
 };
 
-/// Canonical bytes one more signer can add to a signed transaction: its member key in the
-/// multisig authority and its multisig signature entry, with their framing and length-prefix
-/// growth, for the largest supported signature algorithm (ML-DSA).
+/// Canonical bytes one more signer can add to a signed transaction. Only the
+/// authority witness carries the member key. The signature entry carries the
+/// member index and signature. This includes their framing and length-prefix
+/// growth for the largest supported signature algorithm (ML-DSA-87).
 ///
 /// Derived from actual signed transactions of every supported algorithm and pinned by
 /// `maximal_action_context_constants_are_the_measured_worst_case` in
 /// `tests/maximum_proof_transport_v1.rs`; a change to the signature or account encoding
 /// changes the measurement and must change this value.
-pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 14_470;
+pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 11_884;
 
-/// Canonical bytes of a signed transaction carrying one privacy action, beyond the action
-/// envelope and [`MAX_TRANSACTION_SIGNER_BYTES`] per signer.
+/// Canonical bytes beyond one charged privacy action and [`MAX_TRANSACTION_SIGNER_BYTES`]
+/// per signer in a direct transaction authorized by the transaction authority.
 ///
 /// It covers the Submit instruction and executable framing, the security domain, creation
 /// time, lifetime and nonce, the authority fee intent with its Nexus and `PipelineGas` charge
 /// limits at their largest amounts and an executable gas bound, the `tx_sequence` and
 /// `expires_at_height` metadata that the governed `require_sequence` and `require_height_ttl`
 /// flags make mandatory (both at `u64::MAX`, so the relation holds whatever the flags say),
-/// no attachments, and the signature and authority framing, at the length prefixes of a
-/// transaction within the protocol transport limit. Derived and pinned by the same test.
-pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 7_193;
+/// and the primary signature and authority framing. X.509 charges the request and
+/// raw proof separately, leaving additional signed attachment and executable framing.
+/// The same canonical test pins both the inline and attachment terms.
+pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 9_888 + 317;
 
 /// A concrete incompatibility between byte limits selected for the same height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ResourceCoherenceError {
+    /// The transaction cap is below [`MAX_TX_BYTES_FLOOR_V1`].
+    #[error("transaction cap {max_transaction_bytes} is below the floor {floor_bytes}")]
+    TransactionBelowFloor {
+        /// Prospective framed transaction cap.
+        max_transaction_bytes: u64,
+        /// [`MAX_TX_BYTES_FLOOR_V1`].
+        floor_bytes: u64,
+    },
     /// Adding the mandatory block reserve to the transaction cap overflowed.
     #[error(
         "transaction cap {max_transaction_bytes} plus block reserve {reserve_bytes} overflows u64"
@@ -117,6 +130,16 @@ pub enum ResourceCoherenceError {
         required_transaction_bytes: u64,
         /// Prospective framed transaction cap.
         max_transaction_bytes: u64,
+    },
+    /// Admission would refuse the signed proof attachment of a permitted privacy action.
+    #[error(
+        "privacy proof attachment of {max_attachment_bytes} bytes exceeds attachment expansion cap {max_decompressed_bytes}"
+    )]
+    PrivacyAttachmentExceedsExpansion {
+        /// Raw proof attachment bytes reserved for the prospective privacy profile.
+        max_attachment_bytes: u32,
+        /// Prospective aggregate cap on signed attachment bytes.
+        max_decompressed_bytes: u64,
     },
     /// Original native private-payment cleanup must remain representable after tightening.
     #[error(
@@ -210,26 +233,24 @@ pub enum SuccessorResourceCoherenceError {
 /// from the same complete World cut, including new locks in a final invocation candidate;
 /// those obligations retain the fixed cleanup envelope through every checked boundary.
 ///
-/// Each boundary's privacy profile is also checked against the committed signature cap:
-/// one maximal action with its required context must fit the transaction cap.
+/// Each boundary's privacy profile is also checked against the committed signature and
+/// attachment expansion caps: one maximal action with its required context must fit the
+/// transaction cap, and its signed proof attachment must pass admission.
 ///
 /// # Errors
 /// Rejects invalid privacy policy/schedule, height overflow, and the first
 /// incoherent boundary, preserving its exact height and typed numeric error.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each successor input is an independently authenticated consensus value"
-)]
 pub fn validate_successor_resource_limits(
     committed_height: u64,
-    max_transaction_bytes: NonZeroU64,
-    max_signatures: NonZeroU64,
+    transaction: &TransactionParameters,
     next_max_block_bytes: NonZeroU32,
     after_next_max_block_bytes: NonZeroU32,
     privacy: &PrivacyConsensusPolicyV1,
     private: Option<&PrivateSettlementPolicyV1>,
     original_private_obligations: bool,
 ) -> Result<(), SuccessorResourceCoherenceError> {
+    let max_transaction_bytes = transaction.max_tx_bytes;
+    let max_signatures = transaction.max_signatures;
     privacy
         .validate_at_committed_height(committed_height)
         .map_err(
@@ -252,6 +273,12 @@ pub fn validate_successor_resource_limits(
     let next = committed_height
         .checked_add(1)
         .ok_or(SuccessorResourceCoherenceError::HeightOverflow { committed_height })?;
+    validate_transaction_floor(max_transaction_bytes).map_err(|error| {
+        SuccessorResourceCoherenceError::AtHeight {
+            effective_height: next,
+            error,
+        }
+    })?;
     let after_next = next
         .checked_add(1)
         .ok_or(SuccessorResourceCoherenceError::HeightOverflow { committed_height })?;
@@ -283,6 +310,9 @@ pub fn validate_successor_resource_limits(
                 validate_privacy_action_context(max_transaction_bytes, max_signatures, limits)
             })
             .and_then(|()| {
+                validate_privacy_action_attachment(transaction.max_decompressed_bytes, limits)
+            })
+            .and_then(|()| {
                 let limits = private
                     .pending_update
                     .as_ref()
@@ -311,6 +341,25 @@ pub fn validate_successor_resource_limits(
                 effective_height,
                 error,
             })?;
+    }
+    Ok(())
+}
+
+/// Refuse a committed transaction cap below [`MAX_TX_BYTES_FLOOR_V1`]
+/// (`specs/account_id_commitment.md` section 7.1). Genesis and every committed
+/// parameter set pass it ([`validate_successor_resource_limits`]).
+///
+/// # Errors
+/// [`ResourceCoherenceError::TransactionBelowFloor`] below the floor; the floor
+/// itself is accepted.
+pub fn validate_transaction_floor(
+    max_transaction_bytes: NonZeroU64,
+) -> Result<(), ResourceCoherenceError> {
+    if max_transaction_bytes.get() < MAX_TX_BYTES_FLOOR_V1 {
+        return Err(ResourceCoherenceError::TransactionBelowFloor {
+            max_transaction_bytes: max_transaction_bytes.get(),
+            floor_bytes: MAX_TX_BYTES_FLOOR_V1,
+        });
     }
     Ok(())
 }
@@ -357,10 +406,16 @@ pub fn validate_private_settlement_continuation_context(
     Ok(())
 }
 
+/// Add the same worst-case signer allowance to the measured or bounded carrier frame.
+/// A private continuation already includes its own framing in `base_bytes`.
+pub(crate) fn transaction_bytes_with_signers(base_bytes: u64, signers: u64) -> Option<u64> {
+    base_bytes.checked_add(signers.checked_mul(MAX_TRANSACTION_SIGNER_BYTES)?)
+}
+
 /// Transaction bytes one maximal privacy action needs with `max_signatures` signers.
 ///
-/// The action envelope (at most `max_action_bytes`, which already holds the proof, the whole
-/// statement and the envelope metadata) plus the required context of its signed transaction:
+/// The action charge (inline envelope or X.509 request frame plus raw proof) plus
+/// the required context of its signed transaction:
 /// [`MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES`] and [`MAX_TRANSACTION_SIGNER_BYTES`] for each
 /// permitted signer. Larger multisig member sets and metadata beyond the two flag-required
 /// entries are not required context. `None` if the sum overflows `u64`.
@@ -369,11 +424,9 @@ pub fn maximal_action_transaction_bytes(
     max_action_bytes: u32,
     max_signatures: NonZeroU64,
 ) -> Option<u64> {
-    max_signatures
-        .get()
-        .checked_mul(MAX_TRANSACTION_SIGNER_BYTES)?
-        .checked_add(MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES)?
-        .checked_add(u64::from(max_action_bytes))
+    let base_bytes =
+        u64::from(max_action_bytes).checked_add(MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES)?;
+    transaction_bytes_with_signers(base_bytes, max_signatures.get())
 }
 
 /// Check that one maximal privacy action and its required context fit the transaction cap.
@@ -405,6 +458,34 @@ pub fn validate_privacy_action_context(
                 max_transaction_bytes: max_transaction_bytes.get(),
             },
         );
+    }
+    Ok(())
+}
+
+/// Check that admission accepts the signed attachment of every permitted privacy action.
+///
+/// An X.509 presentation attaches at most one proof cap of raw bytes. A PGC bootstrap has
+/// its own fixed proof cap and charges the attached proof to the action, so the action cap
+/// also bounds it. The request framing charged beside a proof is not deducted, so where the
+/// action cap decides, the reservation exceeds the largest attachment by that framing.
+/// Equality is accepted.
+///
+/// # Errors
+/// Returns the reserved attachment bytes when they exceed the expansion cap.
+pub fn validate_privacy_action_attachment(
+    max_decompressed_bytes: NonZeroU64,
+    privacy: &PrivacyConsensusLimitsV1,
+) -> Result<(), ResourceCoherenceError> {
+    let max_attachment_bytes = privacy.max_proof_bytes_per_action.max(
+        privacy
+            .max_action_bytes
+            .min(TAIRA_PRIVACY_MAX_PGC_BOOTSTRAP_PROOF_BYTES_V1),
+    );
+    if u64::from(max_attachment_bytes) > max_decompressed_bytes.get() {
+        return Err(ResourceCoherenceError::PrivacyAttachmentExceedsExpansion {
+            max_attachment_bytes,
+            max_decompressed_bytes: max_decompressed_bytes.get(),
+        });
     }
     Ok(())
 }
@@ -500,6 +581,66 @@ pub fn validate_privacy_chain_limits(
 
 #[cfg(test)]
 mod tests {
+    /// R3 t3: the transaction floor refuses 1,048,575 and admits 1,048,576 at every
+    /// successor validation, and the coherence rule then needs a 1,114,112-byte block.
+    #[test]
+    fn the_transaction_floor_and_the_block_it_implies_are_enforced() {
+        assert_eq!(MAX_TX_BYTES_FLOOR_V1, 1_048_576);
+        let floor_block = u32::try_from(MAX_TX_BYTES_FLOOR_V1).unwrap()
+            + BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+        assert_eq!(floor_block, 1_114_112);
+        let privacy = PrivacyConsensusPolicyV1 {
+            current_limits: privacy_limits(1, 1, 1),
+            pending_update: None,
+        };
+        let validate = |max_tx_bytes: u64, max_block_bytes: u32| {
+            validate_successor_resource_limits(
+                2,
+                tx(max_tx_bytes),
+                tx(1),
+                block(max_block_bytes),
+                block(max_block_bytes),
+                &privacy,
+                None,
+                false,
+            )
+        };
+        assert_eq!(validate(MAX_TX_BYTES_FLOOR_V1, floor_block), Ok(()));
+        assert_eq!(
+            validate(MAX_TX_BYTES_FLOOR_V1 - 1, u32::MAX),
+            Err(SuccessorResourceCoherenceError::AtHeight {
+                effective_height: 3,
+                error: ResourceCoherenceError::TransactionBelowFloor {
+                    max_transaction_bytes: MAX_TX_BYTES_FLOOR_V1 - 1,
+                    floor_bytes: MAX_TX_BYTES_FLOOR_V1,
+                },
+            })
+        );
+        assert!(
+            validate(MAX_TX_BYTES_FLOOR_V1 - 1, u32::MAX)
+                .unwrap_err()
+                .to_string()
+                .contains("below the floor 1048576")
+        );
+        assert_eq!(
+            validate(MAX_TX_BYTES_FLOOR_V1, floor_block - 1),
+            Err(SuccessorResourceCoherenceError::AtHeight {
+                effective_height: 3,
+                error: ResourceCoherenceError::TransactionExceedsBlock {
+                    max_transaction_bytes: MAX_TX_BYTES_FLOOR_V1,
+                    reserve_bytes: BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES,
+                    required_block_bytes: u64::from(floor_block),
+                    max_block_bytes: floor_block - 1,
+                },
+            })
+        );
+        assert_eq!(
+            validate_transaction_floor(tx(MAX_TX_BYTES_FLOOR_V1)),
+            Ok(())
+        );
+        assert!(validate_transaction_floor(tx(MAX_TX_BYTES_FLOOR_V1 - 1)).is_err());
+    }
+
     #[test]
     fn original_generic_caps_remain_valid_without_private_obligations() {
         let privacy = PrivacyConsensusPolicyV1 {
@@ -673,6 +814,36 @@ mod tests {
 
     use super::*;
     use crate::privacy::PrivacyConsensusPolicyUpdateV1;
+
+    /// Vary the transaction, signature and block caps under the default expansion cap.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each case varies an independent consensus value"
+    )]
+    fn validate_successor_resource_limits(
+        committed_height: u64,
+        max_tx_bytes: NonZeroU64,
+        max_signatures: NonZeroU64,
+        next: NonZeroU32,
+        after_next: NonZeroU32,
+        privacy: &PrivacyConsensusPolicyV1,
+        private: Option<&PrivateSettlementPolicyV1>,
+        original_private_obligations: bool,
+    ) -> Result<(), SuccessorResourceCoherenceError> {
+        super::validate_successor_resource_limits(
+            committed_height,
+            &TransactionParameters {
+                max_tx_bytes,
+                max_signatures,
+                ..TransactionParameters::default()
+            },
+            next,
+            after_next,
+            privacy,
+            private,
+            original_private_obligations,
+        )
+    }
 
     fn tx(value: u64) -> NonZeroU64 {
         NonZeroU64::new(value).unwrap()
@@ -1249,18 +1420,29 @@ mod tests {
     }
 
     #[test]
+    fn signer_reservation_counts_the_authority_witness_and_checks_both_overflows() {
+        // Each witness member has one raw key. The indexed bundle uses two
+        // bytes per signature byte, with 35 bytes of combined member/entry
+        // framing and up to three more bytes when vector prefixes grow.
+        let per_signer = iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES as u64
+            + 2 * iroha_crypto::ML_DSA_87_SIGNATURE_BYTES as u64
+            + 35
+            + 3;
+        assert_eq!(transaction_bytes_with_signers(0, 1), Some(per_signer));
+        let base = u64::MAX - 16 * per_signer;
+        assert_eq!(transaction_bytes_with_signers(base, 16), Some(u64::MAX));
+        assert_eq!(transaction_bytes_with_signers(base + 1, 16), None);
+        assert_eq!(transaction_bytes_with_signers(0, u64::MAX), None);
+    }
+
+    #[test]
     fn privacy_action_context_exact_and_one_over_transaction_cap_and_signatures() {
         let limits = PrivacyConsensusLimitsV1::taira_default();
         let defaults = crate::parameter::Parameters::default();
         let transaction_cap = defaults.transaction().max_tx_bytes();
         let required =
             maximal_action_transaction_bytes(limits.max_action_bytes, signatures()).unwrap();
-        assert_eq!(
-            required,
-            u64::from(limits.max_action_bytes)
-                + MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES
-                + 16 * MAX_TRANSACTION_SIGNER_BYTES
-        );
+        assert_eq!(required, 9_900_189);
         assert_eq!(
             validate_privacy_action_context(transaction_cap, signatures(), &limits),
             Ok(())
@@ -1286,7 +1468,7 @@ mod tests {
             - u64::from(limits.max_action_bytes)
             - MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES;
         let largest = spare / MAX_TRANSACTION_SIGNER_BYTES;
-        assert_eq!(largest, 53);
+        assert_eq!(largest, 65);
         let largest = NonZeroU64::new(largest).unwrap();
         assert_eq!(
             validate_privacy_action_context(transaction_cap, largest, &limits),
@@ -1317,6 +1499,78 @@ mod tests {
                 max_signatures: u64::MAX,
             })
         );
+    }
+
+    /// Admission counts the raw attachment bytes against the expansion cap. A cap below the
+    /// largest permitted proof attachment would refuse X.509 presentations or PGC bootstraps.
+    #[test]
+    fn expansion_cap_admits_every_permitted_attachment_at_each_effective_height() {
+        let proof = PrivacyConsensusLimitsV1::taira_default().max_proof_bytes_per_action;
+        let limits = |max_proof_bytes_per_action| PrivacyConsensusLimitsV1 {
+            max_proof_bytes_per_action,
+            ..PrivacyConsensusLimitsV1::taira_default()
+        };
+        let refused =
+            |max_attachment_bytes: u32| ResourceCoherenceError::PrivacyAttachmentExceedsExpansion {
+                max_attachment_bytes,
+                max_decompressed_bytes: u64::from(max_attachment_bytes - 1),
+            };
+        // The proof cap bounds an X.509 attachment. A lower one leaves the PGC bootstrap's
+        // fixed cap, which an action cap below it bounds in turn.
+        let bootstrap = TAIRA_PRIVACY_MAX_PGC_BOOTSTRAP_PROOF_BYTES_V1;
+        let small_action = PrivacyConsensusLimitsV1 {
+            max_action_bytes: bootstrap - 1,
+            ..limits(1)
+        };
+        for (limits, largest) in [
+            (limits(proof), proof),
+            (limits(bootstrap + 1), bootstrap + 1),
+            (limits(1), bootstrap),
+            (small_action, bootstrap - 1),
+        ] {
+            let check =
+                |expansion: u32| validate_privacy_action_attachment(tx(expansion.into()), &limits);
+            assert_eq!(check(largest), Ok(()));
+            assert_eq!(check(largest - 1), Err(refused(largest)));
+        }
+
+        let validate = |policy: &PrivacyConsensusPolicyV1, expansion: u32| {
+            super::validate_successor_resource_limits(
+                5,
+                &TransactionParameters {
+                    max_decompressed_bytes: tx(expansion.into()),
+                    ..TransactionParameters::default()
+                },
+                block(16 * 1024 * 1024),
+                block(16 * 1024 * 1024),
+                policy,
+                None,
+                false,
+            )
+        };
+        let current = PrivacyConsensusPolicyV1 {
+            current_limits: limits(proof),
+            pending_update: None,
+        };
+        // A pending increase needs its attachment capacity only once it takes effect.
+        let pending = PrivacyConsensusPolicyV1 {
+            current_limits: limits(proof - 1),
+            pending_update: Some(PrivacyConsensusPolicyUpdateV1 {
+                scheduled_at_height: 5,
+                effective_at_height: 9,
+                next_limits: limits(proof),
+            }),
+        };
+        for (policy, effective_height) in [(current, 6), (pending, 9)] {
+            assert_eq!(validate(&policy, proof), Ok(()));
+            assert_eq!(
+                validate(&policy, proof - 1),
+                Err(SuccessorResourceCoherenceError::AtHeight {
+                    effective_height,
+                    error: refused(proof),
+                })
+            );
+        }
     }
 
     #[test]

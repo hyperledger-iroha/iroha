@@ -6,13 +6,14 @@
 //! Routes and committee keys are deterministic; hybrid auditor keys use hedged
 //! generation, so separately constructed material need not share policy digests.
 
-use iroha_crypto::{Algorithm, Hash, KeyPair, Signature};
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     NetworkId,
     account::AccountId,
     nexus::*,
     privacy::{
-        PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1, PrivacyCommitmentV1,
+        PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1,
+        PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1, PrivacyCommitmentV1,
         PrivacyEncryptedOutputV1, PrivacyEncryptionKeyV1, PrivacyNullifierV1, PrivacyPoolIdV1,
         PrivacyRecipientIdV1, PrivacyRootV1,
     },
@@ -98,8 +99,8 @@ pub fn finalization_delta_v1(
         .map(|(slot, commitment)| {
             let slot = u8::try_from(slot).expect("fixture slot fits u8");
             let seed = base.saturating_add(8).saturating_add(slot);
-            let mut ciphertext = vec![seed; PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1];
-            ciphertext[..4].copy_from_slice(b"IPNE");
+            let mut ciphertext = vec![seed; PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+            ciphertext[..4].copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
             PrivacyEncryptedOutputV1 {
                 recipient: PrivacyRecipientIdV1::new([seed; 32]),
                 ephemeral_public_key: PrivacyEncryptionKeyV1::new([seed.saturating_add(1); 32]),
@@ -109,16 +110,15 @@ pub fn finalization_delta_v1(
         })
         .collect::<Vec<_>>();
     let delta = PrivateSettlementDeltaV1 {
+        account_batch_digest: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         bundle_id: manifest.bundle_id,
         leg_ordinal: leg.ordinal,
         route: leg.route,
         pool_id: leg.pool_id,
         asset_binding_commitment: leg.asset_binding_commitment,
-        old_root: PrivacyRootV1::new([base.saturating_add(11); 32]),
-        new_root: PrivacyRootV1::new([base.saturating_add(12); 32]),
-        old_epoch: 7,
-        new_epoch: 8,
+        anchor_root: PrivacyRootV1::new([base.saturating_add(11); 32]),
+        anchor_epoch: 7,
         nullifiers: vec![
             PrivacyNullifierV1::new([base.saturating_add(13); 32]),
             PrivacyNullifierV1::new([base.saturating_add(14); 32]),
@@ -140,26 +140,31 @@ pub fn finalization_delta_v1(
     delta
 }
 
-/// Create a two-leg structural manifest bound to the supplied network and sponsor.
+/// Create a two-leg structural manifest bound to the supplied network and single-key sponsor.
+///
+/// The manifest carries no sponsor policy, so a multisig sponsor is refused here rather than
+/// emitted unbound (`specs/account_id_commitment.md` section 5.1).
 ///
 /// # Panics
-/// Panics when the deterministic manifest or delta cannot validate.
+/// Panics when the sponsor is not single-key or the deterministic manifest or delta cannot
+/// validate.
 pub fn finalization_manifest_v1(
     network_id: &NetworkId,
     sponsor: &AccountId,
 ) -> (AtomicPrivateSettlementV1, Vec<PrivateSettlementDeltaV1>) {
-    let mut manifest = AtomicPrivateSettlementV1 {
-        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
-        network_id: *network_id,
-        bundle_id: Hash::new(b"client-finalization-bundle-placeholder"),
-        authority_context_height: 10,
-        expiry_height: 100,
-        sponsor: sponsor.clone(),
-        public_fee_intent: FeePaymentIntent::authority(Vec::new(), None),
-        fee_intent_digest: Hash::new(b"client-finalization-fee-placeholder"),
-        reimbursement_terms_commitment: Hash::new(b"client-finalization-reimbursement-terms"),
-        reimbursement_leg_ordinal: 0,
-        legs: (0_usize..2)
+    let mut manifest = AtomicPrivateSettlementV1::new(
+        ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        *network_id,
+        Hash::new(b"client-finalization-bundle-placeholder"),
+        10,
+        100,
+        sponsor.clone(),
+        None,
+        FeePaymentIntent::authority(Vec::new(), None),
+        Hash::new(b"client-finalization-fee-placeholder"),
+        Hash::new(b"client-finalization-reimbursement-terms"),
+        0,
+        (0_usize..2)
             .map(|index| {
                 let ordinal = u8::try_from(index).expect("fixture ordinal fits u8");
                 PrivateSettlementLegCommitmentV1 {
@@ -189,7 +194,7 @@ pub fn finalization_manifest_v1(
                 }
             })
             .collect(),
-    };
+    );
     manifest.fee_intent_digest = manifest
         .computed_fee_intent_digest()
         .expect("finalization fixture fee hashes");
@@ -205,6 +210,9 @@ pub fn finalization_manifest_v1(
     manifest
         .validate()
         .expect("finalization fixture manifest validates");
+    manifest
+        .validate_sponsor()
+        .expect("finalization fixture sponsor is single-key");
 
     (manifest, deltas)
 }
@@ -247,6 +255,7 @@ pub fn availability_material_fixture_v1(
         activation_height: 5,
         retirement_height: None,
         min_approvals: 1,
+        capsule_padding: PrivateSettlementCapsulePaddingV1::KiB4,
         auditors: vec![PrivateSettlementAuditorV1 {
             auditor_id: auditor_id.clone(),
             signing_key: auditor.public_key().clone(),
@@ -293,8 +302,9 @@ pub fn availability_material_fixture_v1(
             wrapped_dek: vec![0xE7; PRIVATE_SETTLEMENT_WRAPPED_DEK_BYTES_V1],
         }],
     };
-    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let statement = PrivateSettlementProofStatementV1 {
+        account_funding: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),
@@ -305,10 +315,8 @@ pub fn availability_material_fixture_v1(
         authority_context_height: manifest.authority_context_height,
         pool_id: delta.pool_id,
         asset_binding_commitment: delta.asset_binding_commitment,
-        old_root: delta.old_root,
-        new_root: delta.new_root,
-        old_epoch: delta.old_epoch,
-        new_epoch: delta.new_epoch,
+        anchor_root: delta.anchor_root,
+        anchor_epoch: delta.anchor_epoch,
         nullifiers: delta.nullifiers.clone(),
         output_commitments: delta.output_commitments.clone(),
         encrypted_outputs: delta.encrypted_outputs.clone(),
@@ -373,10 +381,8 @@ pub fn availability_material_fixture_v1(
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             body: material.availability_body,
             signer: material.committee_authority.validators[index].clone(),
-            signature: Signature::try_new(key.private_key(), &preimage)
-                .expect("fixture availability signature")
-                .payload()
-                .to_vec(),
+            signature: PrivateSettlementMemberSignatureV1::sign(key, &preimage)
+                .expect("fixture availability signature"),
         })
         .collect();
     (material, shares)
@@ -495,7 +501,7 @@ mod tests {
         let (manifest, deltas) = finalization_manifest_v1(&network, &sponsor);
         manifest.validate().unwrap();
         assert_eq!(manifest.network_id, network);
-        assert_eq!(manifest.sponsor, sponsor);
+        assert_eq!(manifest.sponsor(), &sponsor);
         assert_eq!(manifest.legs.len(), 2);
         for (index, delta) in deltas.iter().enumerate() {
             assert_eq!(*delta, finalization_delta_v1(&manifest, index));
@@ -513,8 +519,8 @@ mod tests {
         let message = material.availability_body.signature_preimage().unwrap();
         for share in shares {
             assert_eq!(share.body, material.availability_body);
-            Signature::try_from_bytes(&share.signature)
-                .unwrap()
+            share
+                .signature
                 .verify(share.signer.public_key(), &message)
                 .unwrap();
         }

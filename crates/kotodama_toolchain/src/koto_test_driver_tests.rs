@@ -7,6 +7,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+/// I105 commitment to the default caller's public key under the SORA discriminant.
+const DEFAULT_CALLER: &str =
+    "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 
 #[test]
 fn hex_lower_preserves_empty_all_bytes_and_large_payloads() {
@@ -294,8 +297,7 @@ fn compiler_owned_test_callables_preserve_artifact_verification() {
     for test in &compiled.tests {
         let parsed = ivm::ProgramMetadata::parse_for_profile(
             suite_program,
-            ivm::IvmProfileId::declared(suite_program)
-                .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+            ivm::IvmProfileId::declared(suite_program).expect("declared C10 host profile"),
         )
         .unwrap();
         let relative = test.pc - parsed.prefix_len() as u64;
@@ -312,8 +314,7 @@ fn compiler_owned_test_callables_preserve_artifact_verification() {
         .expect("authenticated test artifact loads");
     let error = {
         let artifact: std::sync::Arc<[u8]> = Arc::from(suite_program);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        let profile = ivm::IvmProfileId::declared(&artifact).expect("declared C10 host profile");
         ivm::prepare_contract_for_profile(artifact, profile)
     }
     .expect_err("test image cannot deploy");
@@ -338,7 +339,7 @@ fn compiler_owned_test_callables_preserve_artifact_verification() {
 #[test]
 fn test_runner_uses_exact_taira_chain_discriminant() {
     const TAIRA_RECIPIENT: &str =
-        "testﾜヰ8ｽuimdh9FﾂｦUｸﾈbﾕﾆヱMUYｴGｷﾙｹﾐRヱbﾐｷwﾄ6ﾃdDLPQﾋW496uﾙﾜFpﾈtHd4Hﾙﾎ45M1L5";
+        "testQﾃﾕ7ﾛｴrﾉx6DXc9ﾔﾇ9ﾓｵｶsﾁ1bｶfﾓｼKﾜZTﾓwｳ2uﾘﾇﾗｿdpS3nu9ｱyXｺQLdｶzjBUXP47C";
     let temp = TestTempDir::new();
     let target = temp.write(
         "taira_literal.ko",
@@ -360,16 +361,16 @@ fn test_runner_uses_exact_taira_chain_discriminant() {
         ),
     );
     let suite = discover_suite(&target).expect("discover Taira literal suite");
-    let compiled = compile_suite_for_chain(&suite, false, 369, ivm::IvmProfileId::BASELINE_ABI_V1)
+    let compiled = compile_suite_for_chain(&suite, false, 369, ivm::IvmProfileId::C10_ABI_V1)
         .expect("compile exact Taira literal under discriminant 369");
     let results = execute_suite_for_chain(&compiled, TraceMode::Off, 2, 369)
         .expect("execute exact Taira literal suite");
     assert!(results.iter().all(|result| result.passed));
-    let mismatch =
-        match compile_suite_for_chain(&suite, false, 753, ivm::IvmProfileId::BASELINE_ABI_V1) {
-            Ok(_) => panic!("Taira literal must fail under Sora discriminant 753"),
-            Err(error) => error,
-        };
+    let mismatch = match compile_suite_for_chain(&suite, false, 753, ivm::IvmProfileId::C10_ABI_V1)
+    {
+        Ok(_) => panic!("Taira literal must fail under Sora discriminant 753"),
+        Err(error) => error,
+    };
     assert!(
         mismatch
             .to_string()
@@ -405,10 +406,8 @@ fn zk_test_option_honors_the_harness_and_runtime_header_bounds() {
         fixture_sites: HashMap::new(),
         fixture_consts: HashMap::new(),
     };
-    for profile in [
-        ivm::IvmProfileId::BASELINE_ABI_V1,
-        ivm::IvmProfileId::C10_ABI_V1,
-    ] {
+    {
+        let profile = ivm::IvmProfileId::C10_ABI_V1;
         let compiled = compile_suite_for_chain(
             &suite,
             true,
@@ -522,7 +521,7 @@ fn structured_request_validation_is_stage_tagged() {
 #[test]
 fn structured_filter_order_is_independent_of_discovery_order() {
     let request = KotoTestRunRequestV1 {
-        host_profile: ivm::IvmProfileId::BASELINE_ABI_V1,
+        host_profile: ivm::IvmProfileId::C10_ABI_V1,
         target: PathBuf::from("demo.ko"),
         filter: Some("case".to_owned()),
         exact: false,
@@ -626,7 +625,6 @@ fn structured_module_graph_executes_exact_dependency_and_ignores_ambient_tests()
         ["dependency_is_exact"]
     );
     for profile in [
-        ivm::IvmProfileId::BASELINE_ABI_V1,
         ivm::IvmProfileId::C10_ABI_V1,
         ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE,
     ] {
@@ -1714,7 +1712,7 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
     let suite_metadata = ivm::ProgramMetadata::parse_for_profile(
         compiled.suite.program.prepared().artifact(),
         ivm::IvmProfileId::declared(compiled.suite.program.prepared().artifact())
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+            .expect("declared C10 host profile"),
     )
     .expect("parse generic test-suite metadata");
     assert_eq!(
@@ -1727,8 +1725,7 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
     );
     let runtime_metadata = ivm::ProgramMetadata::parse_for_profile(
         runtime.program.artifact(),
-        ivm::IvmProfileId::declared(runtime.program.artifact())
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        ivm::IvmProfileId::declared(runtime.program.artifact()).expect("declared C10 host profile"),
     )
     .expect("parse deployable runtime metadata");
     assert_eq!(
@@ -1741,16 +1738,14 @@ fn execute_suite_runs_compiled_contract_flow_helpers_from_standalone_test() {
     );
     {
         let artifact: std::sync::Arc<[u8]> = std::sync::Arc::from(runtime.program.artifact());
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        let profile = ivm::IvmProfileId::declared(&artifact).expect("declared C10 host profile");
         ivm::prepare_contract_for_profile(artifact, profile)
     }
     .expect("the nested runtime artifact must satisfy production admission");
     let production_error = {
         let artifact: std::sync::Arc<[u8]> =
             std::sync::Arc::from(compiled.suite.program.prepared().artifact());
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        let profile = ivm::IvmProfileId::declared(&artifact).expect("declared C10 host profile");
         ivm::prepare_contract_for_profile(artifact, profile)
     }
     .expect_err("production admission must reject the generic IVM 1.1 test harness");
@@ -2210,8 +2205,7 @@ fn fixture_permission_grant_is_address_and_declaration_scoped() {
         .expect("compile permission declarations");
     let program = {
         let artifact: std::sync::Arc<[u8]> = Arc::from(artifact);
-        let profile = ivm::IvmProfileId::declared(&artifact)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1));
+        let profile = ivm::IvmProfileId::declared(&artifact).expect("declared C10 host profile");
         ivm::prepare_contract_for_profile(artifact, profile)
     }
     .expect("prepare contract");
@@ -2305,10 +2299,10 @@ fn fixture_feature_actions_use_seiyaku_and_kotoage_names_only() {
         );
     }
     for (branded, arity) in [
-        ("grant_seiyaku_permission", 2),
-        ("grant_seiyaku_lifecycle_permission", 2),
-        ("grant_seiyaku_effect_permission", 1),
-        ("grant_seiyaku_transfer_effect_permission", 3),
+        ("grant_seiyaku_permission", "2"),
+        ("grant_seiyaku_lifecycle_permission", "2"),
+        ("grant_seiyaku_effect_permission", "1"),
+        ("grant_seiyaku_transfer_effect_permission", "2 or 3"),
     ] {
         let error = apply_fixture_action(
             &FixtureAction {
@@ -2335,6 +2329,54 @@ fn fixture_feature_actions_use_seiyaku_and_kotoage_names_only() {
         "English feature expression must not remain compatible"
     );
 }
+#[test]
+fn fixture_transfer_grants_distinguish_global_from_dataspace_zero() {
+    let definition = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
+    let global = AssetBalanceScope::Global;
+    let scoped = AssetBalanceScope::Dataspace(DataSpaceId::UNIVERSAL);
+    for (expected, excluded) in [(global, scoped), (scoped, global)] {
+        let caller = default_caller_account().expect("caller");
+        let mut host = KotoTestHost::new(
+            WsvHost::new_with_subject(MockWorldStateView::default(), caller.clone()),
+            None,
+            HashMap::new(),
+            Arc::new(SourceContext::empty("FixtureDemo")),
+        );
+        host.register_actor("owner".to_owned(), caller.clone())
+            .expect("actor");
+        let mut args = vec![
+            Expr::String("owner".into()),
+            Expr::String(definition.into()),
+        ];
+        if expected == scoped {
+            args.push(Expr::IntLiteral(0_i64.into()));
+        }
+        apply_fixture_action(
+            &FixtureAction {
+                name: "grant_seiyaku_transfer_effect_permission".into(),
+                args,
+            },
+            &mut host,
+            &mut BTreeMap::new(),
+            &fixture_environment(),
+        )
+        .expect("grant one balance bucket");
+        let granted = |scope| {
+            let bucket = AssetId::with_scope(
+                AssetDefinitionId::parse_address_literal(definition).expect("asset"),
+                caller.clone(),
+                scope,
+            );
+            host.inner.wsv.has_permission(
+                &host.contract_subject(),
+                &PermissionToken::TransferAssetBucket(bucket),
+            )
+        };
+        assert!(granted(expected));
+        assert!(!granted(excluded));
+    }
+}
+
 #[test]
 fn fixture_account_metadata_uses_current_action_and_permission_names() {
     let caller = parse_account_literal(DEFAULT_CALLER).expect("caller");
@@ -3253,7 +3295,7 @@ seiyaku Pagination {
         Entries.page(after: after, limit: 1)
     }
     fixture owner {
-        grant_seiyaku_lifecycle_permission(AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "hajimari");
+        grant_seiyaku_lifecycle_permission(AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "hajimari");
     }
     #[test(fixture = owner)]
     fn traverses_pages() {
@@ -3291,6 +3333,7 @@ fn invocation_alias_decoding_preserves_read_deferral_before_test_failure() {
         );
         let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
         let mut vm = IVM::try_new_with_memory_budget(u64::MAX, &budget).unwrap();
+        vm.attach_access_logs();
         let envelope = make_tlv(PointerType::Blob, b"unknown");
         vm.memory.preload_input(0, &envelope).unwrap();
         let register = if target_actor { 10 } else { 11 };
@@ -4165,10 +4208,6 @@ fn coverage_and_trace_attribute_runtime_and_test_steps_separately() {
     );
     let suite = discover_suite(&path).expect("discover");
     for (profile, harness_profile) in [
-        (
-            ivm::IvmProfileId::BASELINE_ABI_V1,
-            ivm::IvmProfileId::BASELINE_ABI_V1,
-        ),
         (ivm::IvmProfileId::C10_ABI_V1, ivm::IvmProfileId::C10_ABI_V1),
         (
             ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE,
@@ -4617,7 +4656,9 @@ fn durable_list_reads_and_writes_are_snapshots() {
     // Reads in one block and a read after a write must not share the handle of another read or
     // of the written list.
     let temp = TestTempDir::new();
-    let path = temp.write("durable_lists.ko", r#"
+    let path = temp.write(
+        "durable_lists.ko",
+        r#"
 seiyaku Lists {
     state List<int, 4> saved;
     hajimari() { saved = []; }
@@ -4641,7 +4682,8 @@ seiyaku Lists {
         test::assert_eq(actual: observed, expected: (1, 1, 1, 2));
     }
 }
-"#);
+"#,
+    );
     let suite = discover_suite(&path).expect("discover durable lists");
     let compiled = compile_suite(&suite, false).expect("compile durable lists");
     let results = execute_suite(&compiled, TraceMode::Off, 1).expect("run durable lists");
@@ -5011,5 +5053,26 @@ fn numeric_conversion_modes_preserve_faults_and_recoverable_results() {
     assert_eq!(
         fault.site.code_hash,
         compiled.runtime.as_ref().unwrap().report.artifact_hash
+    );
+}
+
+/// The default caller's commitment is independent of the presentation network.
+#[test]
+fn default_caller_matches_its_commitment() {
+    assert_eq!(
+        DEFAULT_CALLER,
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+    );
+    let expected = {
+        let _sora = ChainDiscriminantGuard::enter(753);
+        AccountId::parse_encoded(DEFAULT_CALLER).unwrap()
+    };
+    for discriminant in [753, 0x0171] {
+        let _chain = ChainDiscriminantGuard::enter(discriminant);
+        assert_eq!(default_caller_account().unwrap(), expected);
+    }
+    assert_eq!(
+        expected.to_i105_for_discriminant(753).unwrap(),
+        DEFAULT_CALLER
     );
 }

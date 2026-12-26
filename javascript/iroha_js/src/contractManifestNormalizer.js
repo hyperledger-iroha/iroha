@@ -1,3 +1,4 @@
+import { CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1 } from "./canonicalLimits.js";
 import { normalizeContractEventsV1 } from "./contractDeclarations.js";
 import { normalizeEntrypointAuthorizationV1, normalizeContractPermissionsV1, validateManifestDeclarationsV1, validateManifestEntrypointIdentityV1, validateManifestFieldsV1 } from "./contractManifestRules.js";
 import { normalizeContractErrorMessagesV1, normalizeContractErrorTypeV1, normalizeContractEnumTypeV1, normalizeContractEnumTypesV1, normalizeContractErrorTypesV1, validateManifestErrorTypeBindingsV1 } from "./contractErrorTypes.js";
@@ -291,7 +292,14 @@ export function createContractManifestNormalizer(
           ? literal.slice(literal.indexOf(":") + 1)
           : literal;
     }
-    if (body.length === 0 || body.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/u.test(body)) {
+    if (body.length > 2 * CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1) {
+      fail(
+        V_CODE_VALUE_OUT_OF_RANGE,
+        `${name} must contain at most ${CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1} bytes`,
+        name,
+      );
+    }
+    if (body.length === 0 || body.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/.test(body)) {
       fail(
         V_CODE_INVALID_HEX,
         `${name}${TEXT_MUST_BE_AN}even-length hexadecimal string`,
@@ -299,7 +307,7 @@ export function createContractManifestNormalizer(
       );
     }
     const canonical = body.toUpperCase();
-    if (/^0+$/u.test(canonical)) {
+    if (/^0+$/.test(canonical)) {
       fail(
         V_CODE_INVALID_HEX,
         `${name} must not be all zero`,

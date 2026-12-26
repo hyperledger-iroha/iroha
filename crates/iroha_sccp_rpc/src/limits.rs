@@ -1,12 +1,16 @@
 //! Bounds on untrusted RPC responses (spec §4.13.4, §8).
 //!
-//! Every response is read under a byte cap: the cap of its route
+//! Buffered responses use the byte cap of each route
 //! ([`json_rpc_response_cap`], [`http_response_cap`]) clipped to the
-//! transport's [`HttpConfig::max_response_bytes`](crate::http::HttpConfig).
+//! transport's [buffer limit](crate::http::HttpConfig::buffer_limit).
 //! The caps are sized to the real answers of each route with headroom; a route
 //! this table does not know is bounded by the transport ceiling only.
 //!
-//! A JSON body is then admitted in two steps, both derived from the byte cap
+//! Receipts and raw transactions are not buffered. [`EvmClient`](crate::EvmClient)
+//! decodes them directly from the transport, where time, an optional wire
+//! ceiling and the decoder's own retention bounds replace the limits below.
+//!
+//! A buffered JSON body is admitted in two steps, both derived from the byte cap
 //! alone ([`JsonLimits::for_cap`]), so every validator applies the same bounds
 //! to the same route whatever its hardware:
 //!
@@ -19,7 +23,7 @@
 //!    that charges every array slot, object node and string before allocating
 //!    it, capped at [`JSON_ALLOCATION_FACTOR`] times the byte cap. Recorded
 //!    answers of a kilobyte or more allocate at most 6.5 times their size,
-//!    and the large ones (receipts) at most 5.3 times, below the factor even
+//!    and the large ones (logs) at most 5.3 times, below the factor even
 //!    at their cap; object-heavy hostile bodies
 //!    (`[{"aaaaaaaaaa":0},…]`) would allocate over 40 times theirs.
 //!
@@ -47,8 +51,8 @@ pub const JSON_MIN_BYTES_PER_VALUE: usize = 8;
 /// nest at most 7 deep.
 pub const JSON_MAX_NESTING_DEPTH: usize = 32;
 /// Decoded-tree allocation budget as a multiple of the byte cap. Recorded
-/// receipts, the most object-heavy large answers, allocate at most 5.3 times
-/// their size.
+/// logs, the most object-heavy large answers, allocate at most 5.3 times their
+/// size.
 pub const JSON_ALLOCATION_FACTOR: usize = 6;
 
 /// Answers of small JSON-RPC calls and HTTP routes (a quantity, a hash, a
@@ -58,14 +62,18 @@ pub const SMALL_RESPONSE_BYTES: usize = 64 * KIB;
 pub const EVM_CODE_RESPONSE_BYTES: usize = MIB;
 /// `eth_getProof`: an account proof and a few storage proofs.
 pub const EVM_PROOF_RESPONSE_BYTES: usize = 4 * MIB;
-/// `eth_getBlockBy*` with transaction hashes: a full BSC block lists a few
-/// thousand hashes (under 0.5 MiB).
-pub const EVM_BLOCK_RESPONSE_BYTES: usize = 4 * MIB;
-/// `eth_getTransactionReceipt`: one receipt, whose logs are bounded by the
-/// transaction gas limit.
-pub const EVM_RECEIPT_RESPONSE_BYTES: usize = 16 * MIB;
-/// `eth_getRawTransactionByHash`: an opaque hex-encoded transaction envelope.
-pub const EVM_RAW_TRANSACTION_RESPONSE_BYTES: usize = 16 * MIB;
+/// Most transactions one block can list. EIP-7934 caps the RLP of an Ethereum
+/// block at 10 MiB, and a signed transfer takes more than 90 bytes, 66 of them
+/// for the signature and 21 for the recipient. BSC would need over two billion
+/// gas in one block to reach this count at 21,000 gas each.
+pub const EVM_BLOCK_TRANSACTIONS: usize = 10 * MIB / 90;
+/// `eth_getBlockBy*` with transaction hashes: 69 JSON bytes for each of
+/// [`EVM_BLOCK_TRANSACTIONS`] and room for the header.
+pub const EVM_BLOCK_RESPONSE_BYTES: usize = EVM_BLOCK_TRANSACTIONS * 69 + 64 * KIB;
+/// `eth_getLogs`: a few thousand SCCP events. A query whose answer is larger
+/// is narrowed, down to the receipts of a single block, so this decides how
+/// much one query returns and not what discovery can reach.
+pub const EVM_LOGS_RESPONSE_BYTES: usize = 16 * MIB;
 /// Beacon `light_client/bootstrap` (about 55 KiB).
 pub const BEACON_BOOTSTRAP_RESPONSE_BYTES: usize = MIB;
 /// One beacon light-client update (about 60 KiB with its sync committee); the
@@ -186,9 +194,8 @@ fn is_resource_error(error: &norito::json::Error) -> bool {
     )
 }
 
-/// The byte cap of the answer to JSON-RPC `method`, or `None` for a method
-/// bounded by the transport ceiling only (`eth_getBlockReceipts`, whose
-/// answer grows with everything a block logged, and unknown methods).
+/// The byte cap of the buffered answer to JSON-RPC `method`, or `None` for a
+/// method this crate does not buffer, which leaves only the transport ceiling.
 pub fn json_rpc_response_cap(method: &str) -> Option<usize> {
     Some(match method {
         "eth_chainId"
@@ -202,8 +209,7 @@ pub fn json_rpc_response_cap(method: &str) -> Option<usize> {
         "eth_getCode" | "eth_call" => EVM_CODE_RESPONSE_BYTES,
         "eth_getProof" => EVM_PROOF_RESPONSE_BYTES,
         "eth_getBlockByNumber" | "eth_getBlockByHash" => EVM_BLOCK_RESPONSE_BYTES,
-        "eth_getTransactionReceipt" | "eth_getLogs" => EVM_RECEIPT_RESPONSE_BYTES,
-        "eth_getRawTransactionByHash" => EVM_RAW_TRANSACTION_RESPONSE_BYTES,
+        "eth_getLogs" => EVM_LOGS_RESPONSE_BYTES,
         _ => return None,
     })
 }
@@ -274,6 +280,22 @@ mod tests {
         assert_eq!(limits.decode().max_total_allocated_bytes(), 384 * KIB);
         assert_eq!(limits.decode().max_nesting_depth(), JSON_MAX_NESTING_DEPTH);
         assert_eq!(limits.preflight(), limits.preflight());
+    }
+
+    #[test]
+    fn a_block_listing_the_most_transactions_fits_its_cap_and_json_limits() {
+        let hashes = vec![format!(r#""0x{}""#, "ab".repeat(32)); EVM_BLOCK_TRANSACTIONS];
+        let body = format!(
+            r#"{{"extraData":"0x{}","transactions":[{}]}}"#,
+            "00".repeat(16 * KIB),
+            hashes.join(",")
+        );
+        assert!(body.len() <= EVM_BLOCK_RESPONSE_BYTES);
+        parse_json(
+            body.as_bytes(),
+            JsonLimits::for_cap(EVM_BLOCK_RESPONSE_BYTES),
+        )
+        .expect("a full block");
     }
 
     #[test]
@@ -386,12 +408,8 @@ mod tests {
             Some(EVM_CODE_RESPONSE_BYTES)
         );
         assert_eq!(
-            json_rpc_response_cap("eth_getTransactionReceipt"),
-            Some(EVM_RECEIPT_RESPONSE_BYTES)
-        );
-        assert_eq!(
-            json_rpc_response_cap("eth_getRawTransactionByHash"),
-            Some(EVM_RAW_TRANSACTION_RESPONSE_BYTES)
+            json_rpc_response_cap("eth_getLogs"),
+            Some(EVM_LOGS_RESPONSE_BYTES)
         );
         assert_eq!(json_rpc_response_cap("eth_getBlockReceipts"), None);
         assert_eq!(json_rpc_response_cap("debug_traceBlock"), None);

@@ -1,14 +1,16 @@
-//! App API canonical request auth smoke test: GET + POST endpoints accept the canonical signed
-//! header set (`X-Iroha-Account`/`X-Iroha-Signature`/`X-Iroha-Timestamp-Ms`/`X-Iroha-Nonce`) over
-//! the exact-network canonical method/path/query/body envelope plus freshness metadata.
+//! App API GET and POST requests bind the account, signing key, network, exact
+//! method, target and body to the signature and freshness headers.
 use eyre::Result;
 use integration_tests::sandbox;
+use iroha::client::{
+    canonical_request_account_header_value, canonical_request_public_key_header_value,
+};
 use iroha_crypto::Signature;
 use iroha_test_network::NetworkBuilder;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method, Uri,
-    canonical_network_request_signature_message, filter::ListQuery, signature_header_value,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    Uri, canonical_network_request_signature_message, filter::ListQuery, signature_header_value,
 };
 use norito::json::Value as JsonValue;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -36,7 +38,14 @@ fn app_api_accepts_canonical_headers_for_get_and_post() -> Result<()> {
     let network_id = network.network_id();
     let http = integration_tests::http::client();
     let account_literal = ALICE_ID.to_string();
-    let account_header = ALICE_ID.to_canonical_hex()?;
+    let account_header = canonical_request_account_header_value(&ALICE_ID)?;
+    let public_key_header = HeaderValue::from_str(&canonical_request_public_key_header_value(
+        ALICE_KEYPAIR.public_key(),
+    )?)?;
+    assert_eq!(
+        public_key_header.to_str()?,
+        iroha_torii::canonical_public_key_header_value(ALICE_KEYPAIR.public_key())?
+    );
     assert!(account_header.is_ascii());
     assert!(account_header.starts_with("0x"));
     assert!(
@@ -91,7 +100,20 @@ fn app_api_accepts_canonical_headers_for_get_and_post() -> Result<()> {
         HeaderName::from_bytes(HEADER_NONCE.as_bytes())?,
         HeaderValue::from_static(assets_nonce),
     );
+    let public_key_name = HeaderName::from_bytes(HEADER_PUBLIC_KEY.as_bytes())?;
     let assets_body: String = rt.block_on(async {
+        // A missing signing key must be refused before consuming the nonce.
+        let missing_key = http
+            .get(&assets_endpoint)
+            .headers(assets_headers.clone())
+            .send()
+            .await?;
+        assert_eq!(missing_key.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            missing_key.headers()["x-iroha-reject-code"],
+            "canonical_authentication_invalid"
+        );
+        assets_headers.insert(public_key_name.clone(), public_key_header.clone());
         http.get(&assets_endpoint)
             .headers(assets_headers)
             .send()
@@ -141,6 +163,7 @@ fn app_api_accepts_canonical_headers_for_get_and_post() -> Result<()> {
         HeaderName::from_bytes(HEADER_ACCOUNT.as_bytes())?,
         HeaderValue::from_str(&account_header)?,
     );
+    tx_headers.insert(public_key_name, public_key_header);
     tx_headers.insert(
         HeaderName::from_bytes(HEADER_SIGNATURE.as_bytes())?,
         HeaderValue::from_str(&signature_header_value(&tx_sig)?)?,

@@ -1,8 +1,8 @@
 """Persistent-checkout diagnostics for profile_cargo_build.py --local.
 
 Requires Unix, Python 3.10+, the installed pinned Cargo toolchain and an offline
-populated cache. This is a helper, not a separate profiling entry point. It runs
-cargo_fast.sh in the caller checkout, never cleans its persistent target, and
+populated cache. This helper runs cargo_fast.sh or the pinned Cargo directly
+in the caller checkout, never cleans its persistent target, and
 emits local diagnostic evidence distinct from the isolated release report.
 """
 
@@ -24,6 +24,8 @@ import statistics
 import subprocess
 import sys
 import time
+
+from check_cargo_target_owner import cargo_selection
 
 TIMING_PREFIX = "[cargo-fast-timings] "
 
@@ -64,16 +66,36 @@ def phase_times(stderr):
     return result
 
 
-def target_size(root):
-    """Count allocated and logical cache bytes without following target links."""
-    result = {"files": 0, "bytes": 0, "allocated_bytes": 0}
-    for parent, _, files in os.walk(root, followlinks=False):
+def target_size(root, *, expected=None):
+    """Count regular cache files and report concurrent removals separately."""
+    identity = root.lstat()
+    if not stat.S_ISDIR(identity.st_mode) or (
+        expected is not None and not os.path.samestat(identity, expected)
+    ):
+        raise ValueError(f"local target directory changed: {root}")
+    result = {"files": 0, "bytes": 0, "allocated_bytes": 0, "vanished_entries": 0}
+
+    def scan_error(error):
+        # Cargo can rename or remove temporary outputs in another target slot.
+        # Only mutable cache accounting is approximate. Losing the target itself
+        # or failing to read its contents still invalidates the measurement.
+        if not isinstance(error, FileNotFoundError) or error.filename == os.fspath(root):
+            raise error
+        result["vanished_entries"] += 1
+
+    for parent, _, files in os.walk(root, onerror=scan_error, followlinks=False):
         for name in files:
-            info = (Path(parent) / name).lstat()
+            try:
+                info = (Path(parent) / name).lstat()
+            except FileNotFoundError as error:
+                scan_error(error)
+                continue
             if stat.S_ISREG(info.st_mode):
                 result["files"] += 1
                 result["bytes"] += info.st_size
                 result["allocated_bytes"] += info.st_blocks * 512
+    if not os.path.samestat(root.lstat(), identity):
+        raise ValueError(f"local target directory changed during scan: {root}")
     return result
 
 
@@ -105,6 +127,16 @@ def pinned_file(path, payload, mode):
             stream.write(payload)
 
 
+def compiler_library_setup(compiler):
+    """Restore rust-objcopy's toolchain search path after macOS launches /bin/sh."""
+    lib = compiler.parent.parent / "lib"
+    if sys.platform != "darwin" or compiler.parent.name != "bin" or not (lib / "libLLVM.dylib").is_file():
+        return ""
+    return ('if [ -z "${DYLD_FALLBACK_LIBRARY_PATH:-}" ]; then\n'
+            f'    export DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(str(lib))}\n'
+            'fi\n')
+
+
 def compiler_launcher(state, compiler, api, environment):
     """Use the maintained per-child RSS helper at a persistent hashed path."""
     helper = api._HELPER_PATH.read_bytes()
@@ -113,16 +145,43 @@ def compiler_launcher(state, compiler, api, environment):
                 "compiler_bytes": api.RUSTC_PROFILE.stable_file_identity(compiler),
                 "python_bytes": api.RUSTC_PROFILE.stable_file_identity(Path(python)),
                 "helper_sha256": hashlib.sha256(helper).hexdigest()}
+    setup = compiler_library_setup(compiler)
+    if setup:
+        identity["library_setup_sha256"] = hashlib.sha256(setup.encode()).hexdigest()
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     directory = private_directory(state / key)
     records = private_directory(directory / "records")
     pinned_file(directory / "profile_rustc.py", helper, 0o400)
     command = [python, "-I", "-S", str(directory / "profile_rustc.py"),
                "--record-dir", str(records), "--expected-compiler", str(compiler), str(compiler)]
-    pinned_file(directory / "rustc", ("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n').encode(), 0o500)
+    pinned_file(directory / "rustc", ("#!/bin/sh\n" + setup + "exec " + shlex.join(command) + ' "$@"\n').encode(), 0o500)
     environment.update(RUSTC=str(directory / "rustc"), RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
     environment["PATH"] = str(directory) + os.pathsep + environment.get("PATH", "")
     return records, identity
+
+
+def pin_cargo_wrapper(state, environment):
+    """Allow only the selected compiler, keeping Cargo's discovery cache usable."""
+    # Cargo prepends a configured workspace wrapper and includes its path in
+    # artifact hashes. Stripping it here would share artifacts with a different
+    # compiler command. Empty wrapper paths disable rustc discovery caching.
+    launcher = (
+        "#!/bin/sh\n"
+        f"compiler={shlex.quote(environment['RUSTC'])}\n"
+        'if [ "${1-}" != "$compiler" ]; then\n'
+        '    echo "pinned local profile requires the selected compiler without a workspace wrapper" >&2\n'
+        '    exit 125\n'
+        'fi\n'
+        f"{compiler_library_setup(Path(environment['RUSTC']))}"
+        'exec "$@"\n'
+    ).encode()
+    digest = hashlib.sha256(launcher).hexdigest()
+    path = state / f"wrapper-{digest}"
+    pinned_file(path, launcher, 0o500)
+    environment["RUSTC_WRAPPER"] = str(path)
+    environment.pop("RUSTC_WORKSPACE_WRAPPER", None)
+    environment.pop("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", None)
+    return digest
 
 
 def host_load():
@@ -148,7 +207,7 @@ def summarize(samples):
     return result
 
 
-def cargo_evidence(lines):
+def cargo_evidence(lines, unit_count):
     """Require a completed build with actual artifact evidence, not Cargo help."""
     messages = []
     for line in lines:
@@ -159,9 +218,11 @@ def cargo_evidence(lines):
         if isinstance(value, dict):
             messages.append(value)
     finishes = [value for value in messages if value.get("reason") == "build-finished"]
-    if (len(finishes) != 1 or finishes[0].get("success") is not True
-            or not any(value.get("reason") == "compiler-artifact" for value in messages)):
+    artifacts = [value for value in messages if value.get("reason") == "compiler-artifact"]
+    if len(finishes) != 1 or finishes[0].get("success") is not True or not artifacts:
         raise ValueError("Cargo did not report one successful build with artifact evidence")
+    if len(artifacts) != unit_count or any(type(item.get("fresh")) is not bool for item in artifacts):
+        raise ValueError("Cargo artifact identity or freshness is incomplete")
     return messages
 
 
@@ -175,7 +236,7 @@ def git_environment(environment):
     return result
 
 
-def source_snapshot(root, environment, git, api):
+def source_snapshot(root, environment, git, api, *, manifest=None):
     """Fingerprint stable local membership, including only uninitialized gitlinks.
 
     The optional sibling documentation checkout may be absent or an empty
@@ -187,6 +248,13 @@ def source_snapshot(root, environment, git, api):
     api.validate_git_worktree(root, environment, git, root)
     index = api.git_index_entries(root, environment, git, root)
     paths = api.tracked_and_untracked_paths(root, environment, git, root)
+    if manifest is not None:
+        # A project under an ignored directory can be inside the checkout
+        # without contributing any bytes to this fingerprint. Bind both the
+        # manifest Cargo selected and the file it reads through a symlink.
+        for path in (Path(os.path.abspath(manifest)), manifest.resolve(strict=True)):
+            if not path.is_relative_to(root) or path.relative_to(root).as_posix() not in paths:
+                raise ValueError("local manifest is outside the source inventory")
     gitlink_paths = {path for path, mode, _oid, _stage in index if mode == "160000"}
     gitlinks = {}
     for path in gitlink_paths:
@@ -223,6 +291,8 @@ def run(argv, api):
     parser.add_argument("--warmup", type=int, default=0)
     parser.add_argument("--jobs", type=int)
     parser.add_argument("--measure-compiler", action="store_true")
+    parser.add_argument("--direct", action="store_true",
+                        help="Time pinned Cargo directly with the same incremental local metadata")
     parser.add_argument("--label", default="local-build")
     parser.add_argument("cargo_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -239,9 +309,22 @@ def run(argv, api):
         # Exclusive report ownership is established before any build or cache write.
         with out.open("x", encoding="utf-8") as output:
             try:
+                # A dedicated external target can serve more than one checkout.
+                # Bind the selected manifest to the tree we actually fingerprint.
+                selection = cargo_selection(arguments)
+                manifest = root / (selection[1] if selection and selection[1] else "Cargo.toml")
+                if not (manifest.parent.resolve(strict=True).is_relative_to(root)
+                        and manifest.resolve(strict=True).is_relative_to(root)):
+                    raise ValueError("local manifest must be inside the profiled checkout")
                 environment = os.environ.copy()
-                environment["CARGO_FAST_TIMINGS"] = "1"
-                environment["CARGO_TARGET_DIR"] = str(target)
+                if "IROHA_GIT_COMMIT_HASH" in environment:
+                    raise ValueError("local metadata conflicts with IROHA_GIT_COMMIT_HASH")
+                # Set the same explicit inputs before either guard. In particular,
+                # the wrapper must not clear inherited jobs/CGUs in just one arm
+                # when the caller supplies a single-worker build environment.
+                environment.update(CARGO_FAST_TIMINGS="1", CARGO_TARGET_DIR=str(target),
+                                   CARGO_INCREMENTAL="1", VERGEN_GIT_SHA="local-fast-build",
+                                   CARGO_BUILD_RUSTC_WRAPPER="")
                 if any(environment.get(key) for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")):
                     raise ValueError("unset custom compiler/wrapper overrides for a pinned local profile")
                 compiler = Path(subprocess.check_output(["rustup", "which", "rustc"], cwd=root, text=True).strip()).resolve(strict=True)
@@ -252,23 +335,30 @@ def run(argv, api):
                 environment["PATH"] = str(cargo.parent) + os.pathsep + environment.get("PATH", "")
                 # The existing read-only guard owns target/release-lane selection.
                 # It must run before this profiler creates even its private lock.
-                subprocess.run([sys.executable, str(root / "scripts/check_cargo_target_owner.py"),
-                                "--source-root", str(root), "--", *arguments],
-                               cwd=root, env=environment, check=True)
+                guard = [sys.executable, str(root / "scripts/check_cargo_target_owner.py"),
+                         "--source-root", str(root), "--", *arguments]
+                subprocess.run(guard, cwd=root, env=environment, check=True)
                 target.mkdir(parents=True, exist_ok=True)
+                target_identity = target.lstat()
                 state = private_directory(target / ".iroha-local-profile")
                 lock_path = state / "lock"
                 pinned_file(lock_path, b"", 0o600)
                 with lock_path.open("r+") as lock:
+                    waiting = time.perf_counter()
                     fcntl.flock(lock, fcntl.LOCK_EX)
+                    report["profiler_lock_wait_seconds"] = time.perf_counter() - waiting
                     git = shutil.which("git")
                     if git is None:
                         raise ValueError("Git is required for source inventory")
-                    def snapshot():
-                        return asdict(source_snapshot(root, environment, git, api))
+                    def snapshot(phase):
+                        started = time.perf_counter()
+                        try:
+                            return asdict(source_snapshot(root, environment, git, api, manifest=manifest))
+                        finally:
+                            report.setdefault("source_check_seconds", {})[phase] = time.perf_counter() - started
                     report.update(root=str(root), target=str(target), host=platform.platform(),
-                                  source_before=snapshot(), git_revision=api.closed_git_revision(root, git_environment(environment), git, root),
-                                  cache_before=target_size(target), load_before=host_load())
+                                  source_before=snapshot("before"), git_revision=api.closed_git_revision(root, git_environment(environment), git, root),
+                                  cache_before=target_size(target, expected=target_identity), load_before=host_load())
                     report["toolchain"] = {name: {"path": str(path),
                         **api.RUSTC_PROFILE.stable_file_identity(path),
                         "version": subprocess.check_output([str(path), "-vV"], text=True).strip()}
@@ -276,25 +366,36 @@ def run(argv, api):
                     record_dir = None
                     if args.measure_compiler:
                         record_dir, report["instrumentation"] = compiler_launcher(state, compiler, api, environment)
+                    report["compiler_wrapper_sha256"] = pin_cargo_wrapper(state, environment)
                     report["command_environment"] = {key: value for key, value in sorted(environment.items())
                         if key in {"PATH", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_INCREMENTAL",
                                    "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
-                                   "CARGO_BUILD_TARGET", "CARGO_BUILD_JOBS", "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH"}
+                                   "CARGO_BUILD_TARGET", "CARGO_BUILD_JOBS", "CARGO_CACHE_RUSTC_INFO",
+                                   "CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR", "CMAKE_BUILD_PARALLEL_LEVEL",
+                                   "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH",
+                                   "VERGEN_GIT_SHA", "CARGO_BUILD_RUSTC_WRAPPER"}
                         or key.startswith(("CARGO_PROFILE_", "CARGO_TARGET_"))}
-                    command = [str(root / "scripts/cargo_fast.sh"), "--stable-local-metadata", "--incremental",
-                               "--target-dir", str(target), "--", *arguments]
+                    command = ([str(cargo), *arguments] if args.direct else
+                               [str(root / "scripts/cargo_fast.sh"), "--stable-local-metadata", "--incremental",
+                                "--target-dir", str(target), "--", *arguments])
                     report["command"] = command
                     for index in range(args.warmup + args.repeat):
                         prefix = out.with_name(out.name + f".run-{index + 1}")
                         log, errors = Path(str(prefix) + ".jsonl"), Path(str(prefix) + ".stderr.log")
                         old_records = set(record_dir.iterdir()) if record_dir else set()
+                        if args.direct:
+                            # Match the wrapper's per-invocation lane check outside the Cargo timer.
+                            subprocess.run(guard, cwd=root, env=environment, check=True)
                         before_load = host_load()
                         with log.open("x") as stdout, errors.open("x") as stderr:
                             started = time.perf_counter()
                             result = subprocess.run(command, cwd=root, env=environment, stdout=stdout, stderr=stderr)
                             elapsed = time.perf_counter() - started
-                        units, fresh, compiled = api.parse_cargo_messages(log.read_text().splitlines())
+                        lines = log.read_text().splitlines()
+                        diagnostics = errors.read_text()
+                        units, fresh, compiled = api.parse_cargo_messages(lines)
                         sample = {"elapsed_seconds": elapsed, "returncode": result.returncode,
+                                  "cargo_lock_notices": diagnostics.count("waiting for file lock"),
                                   "fresh": fresh, "compiled": compiled, "units": units,
                                   "load_before": before_load, "load_after": host_load(),
                                   "stdout": str(log), "stderr": str(errors)}
@@ -303,10 +404,8 @@ def run(argv, api):
                         report[group].append(sample)
                         if result.returncode:
                             raise ValueError(f"local command exited {result.returncode}; see {errors}")
-                        sample.update(phase_times(errors.read_text()))
-                        messages = cargo_evidence(log.read_text().splitlines())
-                        if not units:
-                            raise ValueError("Cargo emitted no complete artifact identities")
+                        sample.update({"cargo_seconds": elapsed} if args.direct else phase_times(diagnostics))
+                        messages = cargo_evidence(lines, len(units))
                         if record_dir:
                             captured = private_directory(Path(str(prefix) + ".compiler-records"))
                             for path in set(record_dir.iterdir()) - old_records:
@@ -317,14 +416,19 @@ def run(argv, api):
                                 records, {"source": root, "target": target}, api.artifact_unit,
                                 build_script_messages=[message for message in messages if message.get("reason") == "build-script-executed"],
                             )
-                    report.update(source_after=snapshot(),
-                                  cache_after=target_size(target), load_after=host_load())
-                    report["source_unchanged"] = report["source_before"] == report["source_after"]
+                    report.update(source_after=snapshot("after"),
+                                  cache_after=target_size(target, expected=target_identity), load_after=host_load())
+                    report["git_revision_after"] = api.closed_git_revision(root, git_environment(environment), git, root)
+                    report["source_unchanged"] = (report["source_before"] == report["source_after"]
+                                                  and report["git_revision"] == report["git_revision_after"])
                     if not report["source_unchanged"]:
                         raise ValueError("local source changed during measurement; samples are diagnostic only")
                     for value in report["toolchain"].values():
                         if api.RUSTC_PROFILE.stable_file_identity(Path(value["path"])) != {key: value[key] for key in ("bytes", "sha256")}:
                             raise ValueError("toolchain changed during measurement")
+                    wrapper = Path(environment["RUSTC_WRAPPER"])
+                    if api.RUSTC_PROFILE.stable_file_identity(wrapper)["sha256"] != report["compiler_wrapper_sha256"]:
+                        raise ValueError("compiler wrapper changed during measurement")
                     report["summary"] = summarize(report["samples"])
                     report["valid"] = True
             except (OSError, ValueError, subprocess.SubprocessError) as error:

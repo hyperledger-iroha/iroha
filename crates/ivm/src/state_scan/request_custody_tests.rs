@@ -7,11 +7,12 @@ use iroha_allocation::AllocationBudget;
 const POOL_BYTES: usize = 256 * 1024 * 1024;
 
 fn fixture() -> (IVM, AllocationBudget) {
-    let code = kotodama_lang::compiler::Compiler::new_c10()
+    let code = kotodama_lang::compiler::Compiler::new()
         .compile_source("seiyaku Scan { state StateMap<string, int> orders; view fn main() authorize(anyone) { () } }")
         .expect("compile admitted map");
     let pool = AllocationBudget::new(POOL_BYTES);
     let mut vm = IVM::try_new_with_memory_budget(u64::MAX, &pool).unwrap();
+    vm.attach_access_logs();
     vm.load_program(&code).unwrap();
     tests::arguments(&mut vm, "orders", None, 16);
     (vm, pool)

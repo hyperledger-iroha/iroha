@@ -6,9 +6,10 @@
 //! it never authorizes a block, including at later views or during replay.
 //!
 //! The leader's builder peeks at the queue (it never removes transactions), keeps the queue's
-//! FIFO order, and fills the block up to the payload byte cap and the on-chain transaction cap.
+//! FIFO order within each partition, and fills the block up to the payload byte cap and the
+//! on-chain transaction cap. A bounded ballot prefix gets first use of its reserved capacity.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{borrow::Borrow, num::NonZeroUsize, time::Duration};
 
 use iroha_primitives::time::TimeSource;
 
@@ -16,7 +17,7 @@ use super::lanes::routing::{GLOBAL_LANE, RoutingInputs, read_routing_root_scope}
 use crate::{
     block::{BlockBuilder, ValidBlock},
     execution_attempt::ExecutionAttemptError,
-    queue::Queue,
+    queue::{Queue, QueuedTransaction},
     state::{State, StateReadOnly, WorldReadOnly, compute_confidential_feature_digest},
     tx::AcceptedTransaction,
 };
@@ -31,8 +32,15 @@ use iroha_data_model::{
 };
 use iroha_model_base::topology::LaneId;
 
-/// How many queued transactions one build inspects at most.
-pub const MAX_QUEUE_SCAN: NonZeroUsize = NonZeroUsize::new(4096).expect("non-zero");
+/// Hard bound on the FIFO window and on the lease retained by one proposal.
+pub const MAX_QUEUE_SCAN: NonZeroUsize = NonZeroUsize::new(32_768).expect("non-zero");
+
+/// Preserve the small-block lookahead for deferred or differently routed inputs.
+/// Grow only for a proposal that can actually use more slots. The scan is local
+/// packing policy and never limits validation of a received block.
+pub(super) fn queue_scan_limit(slots: usize) -> NonZeroUsize {
+    NonZeroUsize::new(slots.clamp(4_096, MAX_QUEUE_SCAN.get())).expect("positive window")
+}
 
 /// Largest framed transaction a proposer of the committed chain can select for a transaction
 /// routed to `lane`: the committed transaction cap, bounded by the selection budget of the
@@ -264,7 +272,8 @@ pub fn assemble(
 pub struct MergeProposal {
     /// The merged ranges, lanes ascending.
     pub merges: Vec<SumeragiLaneMerge>,
-    /// Transactions of the fresh merged blocks (the block capacity they reserve).
+    /// Input slots the fresh merged blocks reserve (`lanes::merge::MergeBudget`): each takes
+    /// its transactions or its executed bytes in slots, whichever is larger.
     pub transactions: usize,
     /// One millisecond after the latest creation time among those transactions.
     pub time_floor_ms: u64,
@@ -289,7 +298,7 @@ pub fn assemble_with_merges(
 pub(crate) fn assemble_with_parent_service(
     state: &State,
     assembly: Assembly<'_>,
-    transactions: &[AcceptedTransaction<'static>],
+    transactions: &[impl Borrow<AcceptedTransaction<'static>>],
     merges: &MergeProposal,
     parent_service: Option<&super::certified_chain::ParentServicePreparation>,
     include_da: bool,
@@ -343,7 +352,7 @@ pub(crate) fn assemble_with_parent_service(
 pub(crate) fn recheck_sccp_forgery_for_proposal(
     view: &crate::state::StateView<'_>,
     assembly: Assembly<'_>,
-    selected: &mut Vec<AcceptedTransaction<'static>>,
+    selected: &mut Vec<impl Borrow<AcceptedTransaction<'static>>>,
     merges: &MergeProposal,
 ) -> Result<(), PayloadError> {
     use crate::smartcontracts::isi::sccp::admission;
@@ -358,7 +367,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
         if !selected.iter().any(|transaction| {
             admission::exempt_class_of_entrypoint(
                 view.world(),
-                transaction.entrypoint(),
+                transaction.borrow().entrypoint(),
                 committed_time_ms,
                 next_height,
             ) == Some(admission::SccpExemptClassV1::ForgeryEvidence)
@@ -382,7 +391,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
         );
         let time = crate::block::creation_time_after_inputs(
             minimum.max(proposed),
-            selected.iter().map(AcceptedTransaction::entrypoint),
+            selected.iter().map(|tx| tx.borrow().entrypoint()),
         )
         .ok_or(PayloadError::TimeOverflow)?;
         let time_ms = u64::try_from(time.as_millis()).map_err(|_| PayloadError::TimeOverflow)?;
@@ -391,6 +400,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
         let mut refusal = None;
         let mut kept_forgery = false;
         selected.retain(|transaction| {
+            let transaction = transaction.borrow();
             if refusal.is_some()
                 || admission::exempt_class_of_entrypoint(
                     view.world(),
@@ -432,7 +442,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
 pub(crate) fn recheck_progress_for_proposal(
     view: &crate::state::StateView<'_>,
     assembly: Assembly<'_>,
-    selected: &mut Vec<AcceptedTransaction<'static>>,
+    selected: &mut Vec<impl Borrow<AcceptedTransaction<'static>>>,
     merges: &MergeProposal,
     wall_time: Duration,
 ) -> Result<(), PayloadError> {
@@ -462,7 +472,7 @@ pub(crate) fn recheck_progress_for_proposal(
         let _ = proposed;
         let time = crate::block::creation_time_after_inputs(
             minimum,
-            selected.iter().map(AcceptedTransaction::entrypoint),
+            selected.iter().map(|tx| tx.borrow().entrypoint()),
         )
         .ok_or(PayloadError::TimeOverflow)?;
         let time_ms = u64::try_from(time.as_millis()).map_err(|_| PayloadError::TimeOverflow)?;
@@ -479,7 +489,7 @@ pub(crate) fn recheck_progress_for_proposal(
         let fresh = !keepalive::needs_fresh_carrier(time_ms, wall_ms, policy.due_work_max_lag_ms);
         let mut kept = false;
         selected.retain(|transaction| {
-            let Some(payload) = keepalive::payload(transaction.entrypoint()) else {
+            let Some(payload) = keepalive::payload(transaction.borrow().entrypoint()) else {
                 return true;
             };
             if keepalive::count(&payload.instructions) == 0 {
@@ -564,7 +574,7 @@ fn current_sccp_forgery(
 fn build_at(
     state: &State,
     assembly: Assembly<'_>,
-    transactions: &[AcceptedTransaction<'static>],
+    transactions: &[impl Borrow<AcceptedTransaction<'static>>],
     merges: &MergeProposal,
     time: Duration,
     parent_service: Option<&super::certified_chain::ParentServicePreparation>,
@@ -574,7 +584,6 @@ fn build_at(
     work_tests::record_build_at();
     let height = assembly.parent.header().height().get().saturating_add(1);
     let (_, time_source) = TimeSource::new_mock(time);
-    let accepted = transactions.to_vec();
     let nexus = state.nexus_snapshot();
     let view = state.view();
     let npos = view
@@ -595,6 +604,7 @@ fn build_at(
     let contexts = transactions
         .iter()
         .map(|tx| {
+            let tx = tx.borrow();
             let route = inputs.execution_route(tx, height)?.ok_or_else(|| {
                 PayloadError::NotCanonical("committed execution route is unavailable".into())
             })?;
@@ -630,6 +640,9 @@ fn build_at(
         Some((records, pins)) => (Some(records), Some(pins)),
         None => (None, None),
     };
+    // Transfer an owned input graph only at the block boundary. The FIFO selection,
+    // routing and final time checks all borrowed the original funded Queue shells.
+    let accepted = transactions.iter().map(|tx| tx.borrow().clone()).collect();
     let builder = BlockBuilder::new_with_time_source(accepted, time_source)
         .chain(assembly.view, Some(assembly.parent))
         .with_da_commitments(da_commitments)
@@ -657,8 +670,14 @@ fn build_at(
         let original = parent_service
             .map_or_else(
                 || {
-                    super::certified_chain::CertifiedChain::new_for_parent_service(&view)
-                        .and_then(|reader| reader.parent_service_proposal_original(assembly.parent))
+                    super::certified_chain::CertifiedChain::new_for_parent_service(&view).and_then(
+                        |reader| {
+                            reader.parent_service_proposal_original(
+                                assembly.parent,
+                                state.pipeline_parallelism().pool(),
+                            )
+                        },
+                    )
                 },
                 |prepared| prepared.proposal_original(&view, assembly.parent),
             )
@@ -693,10 +712,27 @@ pub fn encode(block: &SignedBlock) -> Result<Vec<u8>, PayloadError> {
         .resultless_proposal_wire_len()
         .map_err(|error| PayloadError::Encode(error.to_string()))?;
     let mut wire = Vec::with_capacity(len);
-    block
-        .write_resultless_proposal_wire(&mut wire)
+    write_reserved_proposal(block, len, &mut wire)
         .map_err(|error| PayloadError::Encode(error.to_string()))?;
     Ok(wire)
+}
+
+/// Fill a caller's exact reservation without allocating a second wire image.
+/// The length is only a storage hint. A miss goes through the ordinary writer
+/// so a stale hint cannot change the canonical bytes or the original errors.
+pub(super) fn write_reserved_proposal(
+    block: &SignedBlock,
+    len: usize,
+    wire: &mut Vec<u8>,
+) -> Result<(), norito::Error> {
+    if wire.is_empty() && len <= wire.capacity() {
+        wire.resize(len, 0);
+        if block.try_write_resultless_proposal_wire_into(wire) {
+            return Ok(());
+        }
+        wire.clear();
+    }
+    block.write_resultless_proposal_wire(wire)
 }
 
 /// Decode a non-empty payload: the canonical wire of an unsigned, resultless proposal without
@@ -753,11 +789,9 @@ pub(crate) fn decode_prepared(
                     | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Decode(_))
                     | PreparedSignatureBlockError::PenaltyActions(
                         NposPenaltyActionsCustodyError::Decode(_)
-                            | NposPenaltyActionsCustodyError::Controller(_)
                     )
                     | PreparedSignatureBlockError::PinIntents(
                         DaPinIntentCustodyError::Decode(_)
-                            | DaPinIntentCustodyError::Controller(_)
                             | DaPinIntentCustodyError::Signature(
                                 iroha_crypto::PreparedCryptoDecodeError::Signature(_)
                             )
@@ -814,7 +848,8 @@ fn require_proposal(block: SignedBlock) -> Result<SignedBlock, PayloadError> {
     Ok(block)
 }
 
-/// Select queued transactions after the view's committed parent (FIFO, peeked, never removed),
+/// Select queued transactions after the view's committed parent (FIFO per partition,
+/// peeked, never removed),
 /// within `max_bytes` of transaction bytes, the on-chain transaction cap and the FASTPQ source
 /// policy's Network input cap less `merges.transactions`. The original view supplies routing,
 /// scheduling and forgery authority; queued rows are neither removed nor granted a receipt.
@@ -837,10 +872,28 @@ pub fn select(
     merges: &MergeProposal,
     wall_time: Duration,
 ) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
-    select_with_input_limit(view, queue, max_bytes, usize::MAX, merges, wall_time)
+    let selected = select_with_input_limit(view, queue, max_bytes, usize::MAX, merges, wall_time)?;
+    Ok(selected
+        .transactions
+        .iter()
+        .map(|tx| tx.as_accepted().clone())
+        .collect())
 }
 
-/// Pack fresh optional inputs within the measured execution hint after reserving mandatory merges.
+/// Local packing observations at selection, before the progress recheck and wire fit.
+/// The queue can change during the scan. Only the selected inputs enter the proposal.
+pub(super) struct FreshSelection {
+    pub(super) transactions: Vec<QueuedTransaction>,
+    pub(super) slots: usize,
+    /// Eligible handles materialized, including lookahead in the last visited chunk.
+    pub(super) candidates: usize,
+    pub(super) inspected: usize,
+    pub(super) byte_skips: usize,
+    pub(super) bytes: usize,
+}
+
+/// Keep the original Queue shells through rechecks, lease capture and proposal sizing.
+/// The input hint applies after reserving capacity for mandatory merges.
 pub(super) fn select_with_input_limit(
     view: &crate::state::StateView<'_>,
     queue: &std::sync::Arc<Queue>,
@@ -848,11 +901,11 @@ pub(super) fn select_with_input_limit(
     input_limit: usize,
     merges: &MergeProposal,
     wall_time: Duration,
-) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
+) -> Result<FreshSelection, PayloadError> {
     use crate::smartcontracts::isi::sccp::admission::{
         SccpExemptBlockBudgetV1, SccpExemptClassV1, exempt_class_of_entrypoint,
     };
-    use crate::smartcontracts::isi::sccp::keepalive;
+    use crate::smartcontracts::isi::sccp::{keepalive, verifier_budget::SccpVerifierBudgetV1};
     let block_parameters = view.world().parameters().block();
     // The next block executes under the FASTPQ source policy frozen at its start (the
     // committed one): proposal packing honours its Network input cap, as validation does.
@@ -860,13 +913,28 @@ pub(super) fn select_with_input_limit(
         .fastpq_source()
         .maximum_network_inputs(block_parameters.execution_output())
         .map_or(0, |inputs| usize::try_from(inputs).unwrap_or(usize::MAX));
-    let max_transactions = usize::try_from(block_parameters.max_transactions().get())
+    let hard_slots = usize::try_from(block_parameters.max_transactions().get())
         .unwrap_or(usize::MAX)
         .min(fastpq_inputs)
-        .min(input_limit)
         .saturating_sub(merges.transactions);
-    let Some(pending) = queue.bounded_pending_inputs(view, MAX_QUEUE_SCAN) else {
-        return Ok(Vec::new());
+    let max_transactions = hard_slots.min(input_limit.saturating_sub(merges.transactions));
+    let mut selection = FreshSelection {
+        transactions: Vec::new(),
+        slots: max_transactions,
+        candidates: 0,
+        inspected: 0,
+        byte_skips: 0,
+        bytes: 0,
+    };
+    // Zero in the queue API selects the shared FIFO. A proposal with no
+    // usable input slots must not advance any cursor or schedule a retry.
+    if max_transactions == 0 {
+        return Ok(selection);
+    }
+    let Some(mut pending) =
+        queue.pending_input_window(view, queue_scan_limit(max_transactions), max_transactions)
+    else {
+        return Ok(selection);
     };
     // The global chain sequences lane 0; transactions routed to a lane reach it through that
     // lane's merged blocks (`specs/sumeragi_lanes.md` §5).
@@ -875,30 +943,20 @@ pub(super) fn select_with_input_limit(
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let inputs = routing.inputs(view.world());
-    // A transaction routed to a lane that has not carried it for `2A` global block times is
-    // rescued by the global chain itself (§6.4): a stalled lane cannot hold transactions, and
-    // the rescue is the committed load that closes it.
-    let rescue_before_ms = routing.policy().map_or(0, |policy| {
-        let cadence = view.world().parameters().sumeragi().block_cadence_ms.get();
-        let parent_ms = view.authenticated_query_ledger_time_ms().unwrap_or(0);
-        parent_ms.saturating_sub(
-            policy
-                .anchor_freshness
-                .saturating_mul(2)
-                .saturating_mul(cadence),
-        )
-    });
-    let mut selected: Vec<crate::queue::QueuedTransaction> = Vec::new();
+    let mut literals = super::lanes::routing::QueueLiterals::default();
+    let mut selected = Vec::<QueuedTransaction>::new();
     let mut bytes = 0usize;
+    let mut wire_reserved = 0usize;
     let committed_time_ms = crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
         .map_err(|error| PayloadError::SignatureCustodyInvariant(error.to_string()))?;
     let mut sccp_budget = SccpExemptBlockBudgetV1::new(view.world());
+    let mut verifier_budget = SccpVerifierBudgetV1::new(&view.zk().sccp, view.execution_budget());
     let mut forgery_selected = false;
     let mut future_input = false;
     let mut original_parent = None;
     let budget = view.execution_budget();
     let newest_keepalive = pending
-        .iter()
+        .keepalive_candidates()
         .filter_map(|transaction| {
             let payload = keepalive::payload(transaction.entrypoint())?;
             (keepalive::valid_shape(payload)
@@ -912,26 +970,45 @@ pub(super) fn select_with_input_limit(
         })
         .max()
         .map(|(_, hash)| hash);
-    for transaction in pending {
-        if selected.len() >= max_transactions {
-            break;
-        }
-        let Some(lane) = inputs.route(transaction.as_accepted(), height)? else {
+    while selected.len() < selection.slots {
+        let transaction = match pending.next_candidate() {
+            Ok(Some(transaction)) => transaction,
+            Ok(None) => break,
+            // A failed continuation withdraws the whole selection, including
+            // the previously visited prefix, as in an eager Queue scan.
+            Err(_) => {
+                selection.candidates = pending.candidates();
+                return Ok(selection);
+            }
+        };
+        selection.inspected += 1;
+        let Some(lane) =
+            inputs.route_with_literals(transaction.as_accepted(), height, &mut literals)?
+        else {
             continue;
         };
-        if routing.has_lanes()
-            && lane != super::lanes::routing::GLOBAL_LANE
-            && transaction
-                .entrypoint()
-                .creation_time_ms()
-                .is_some_and(|created| created >= rescue_before_ms)
-        {
+        // Rescue after 2A global block times supplies the committed load
+        // that closes a stalled lane (§6.4).
+        if !inputs.global_candidate(lane, transaction.entrypoint().creation_time_ms()) {
             continue;
         }
-        let next = bytes.saturating_add(transaction.encoded_len());
-        if next > max_bytes {
+        // The bounded offer precedes ordinary work. Debit its complete wire
+        // ceiling, including framing, even if this exact carrier is shorter.
+        // Empty reservations are immediately available to the ordinary FIFO.
+        let ballot = matches!(
+            transaction.entrypoint(),
+            iroha_data_model::transaction::TransactionEntrypoint::AnonymousBallot(_)
+        );
+        let cost = if ballot {
+            iroha_data_model::governance::anonymous_ballot::ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1
+                .max(transaction.encoded_len())
+        } else {
+            transaction.encoded_len()
+        };
+        let Some(next) = wire_reserved.checked_add(cost).filter(|n| *n <= max_bytes) else {
+            selection.byte_skips += 1;
             continue;
-        }
+        };
         // CT3 is local proposal pacing, never transaction invalidity. An eligible
         // future input must arm retry even when it is the final input on an idle chain.
         if !cfg!(all(test, sumeragi_core_mutation = "HC259"))
@@ -1015,21 +1092,30 @@ pub(super) fn select_with_input_limit(
                 continue;
             }
         }
-        if !sccp_budget.admit(class) {
+        // A proof beyond the block's verifier limits would be committed as a failure although
+        // the next block can still execute it.
+        if !sccp_budget.admit(class) || !verifier_budget.admit(transaction.entrypoint(), class) {
             continue;
         }
         forgery_selected |= class == Some(SccpExemptClassV1::ForgeryEvidence);
-        bytes = next;
+        wire_reserved = next;
+        bytes += transaction.encoded_len();
         selected.push(transaction);
+        if ballot {
+            // Like mandatory merges, an actually packed reserved ballot can
+            // consume the last slot of the advisory sizing hint. Keep its one
+            // ordinary probe. Nothing increases the hard or wire caps, and
+            // no unused reservation can inflate the optional work allowance.
+            selection.slots = selection.slots.max((selected.len() + 1).min(hard_slots));
+        }
     }
     if selected.is_empty() && merges.merges.is_empty() && future_input {
         return Err(PayloadError::ClockAhead);
     }
-    // The block owns its inputs: copy exactly the selected transactions, once.
-    Ok(selected
-        .iter()
-        .map(|transaction| transaction.as_accepted().clone())
-        .collect())
+    selection.candidates = pending.candidates();
+    selection.bytes = bytes;
+    selection.transactions = selected;
+    Ok(selection)
 }
 
 #[cfg(test)]

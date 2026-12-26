@@ -536,6 +536,46 @@ impl PricingScheduleRecord {
         let billing_window = requested_window.max(self.credit.settlement_window_secs);
         self.storage_charge_validated(class, replicated_gib, billing_window)
     }
+    /// Prepaid replicated byte-seconds under the governed SoraFS reliability selection.
+    ///
+    /// One byte is the minimum charge for an empty pin. Round once, upwards, at the
+    /// currency quantum so small positive obligations never become free.
+    ///
+    /// # Errors
+    /// Returns an error on invalid schedule, retention interval, replication or overflow.
+    pub fn public_pin_byte_fee(
+        &self,
+        class: StorageClass,
+        content_length_bytes: u64,
+        min_replicas: u16,
+        submitted_epoch: u64,
+        retention_epoch: u64,
+    ) -> Result<Quantity, PricingComputationError> {
+        self.validate()?;
+        if min_replicas == 0 {
+            return Err(PricingComputationError::ZeroReplicaCount);
+        }
+        let window = retention_epoch
+            .checked_sub(submitted_epoch)
+            .filter(|v| *v > 0)
+            .ok_or(PricingComputationError::InvalidRetentionWindow {
+                submitted_epoch,
+                retention_epoch,
+            })?
+            .max(self.credit.settlement_window_secs);
+        let byte_seconds = u128::from(content_length_bytes.max(1))
+            .checked_mul(u128::from(min_replicas))
+            .and_then(|replicated| replicated.checked_mul(u128::from(window)))
+            .ok_or(PricingComputationError::ArithmeticOverflow(
+                "replicated byte-seconds",
+            ))?;
+        Ok(multiply_ratio(
+            &self.tier_rate_validated(class)?.storage_price_per_gib_month,
+            byte_seconds,
+            BYTES_PER_GIB * u128::from(SECONDS_PER_BILLING_MONTH),
+            RoundingMode::Ceil,
+        )?)
+    }
     /// Compute egress charges for `egress_gib` volume.
     ///
     /// # Errors
@@ -1344,6 +1384,40 @@ mod tests {
                 "rounding mismatch in case {case}",
             );
         }
+    }
+    #[test]
+    fn public_pin_byte_fee_rounds_only_after_aggregation() {
+        let schedule = PricingScheduleRecord::launch_default();
+        let fee = |bytes, replicas| {
+            schedule
+                .public_pin_byte_fee(
+                    StorageClass::Hot,
+                    bytes,
+                    replicas,
+                    0,
+                    SECONDS_PER_BILLING_MONTH,
+                )
+                .unwrap()
+        };
+        assert_eq!(fee(0, 1), quantity_nanos(1));
+        assert_eq!(fee(1 << 20, 1), quantity_nanos(488_282));
+        assert_eq!(fee(1 << 20, 2), quantity_nanos(976_563));
+        assert_eq!(fee(1 << 30, 1), quantity_nanos(500_000_000));
+        assert!(
+            schedule
+                .public_pin_byte_fee(StorageClass::Hot, 1, 0, 0, 1)
+                .is_err()
+        );
+        assert!(
+            schedule
+                .public_pin_byte_fee(StorageClass::Hot, 1, 1, 4, 4)
+                .is_err()
+        );
+        assert!(
+            schedule
+                .public_pin_byte_fee(StorageClass::Hot, u64::MAX, 2, 0, u64::MAX)
+                .is_err()
+        );
     }
     #[test]
     fn public_pin_fee_rejects_invalid_windows_and_charges_empty_payloads() {

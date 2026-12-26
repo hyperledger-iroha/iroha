@@ -8,7 +8,10 @@
 
 #[cfg(test)]
 mod carrier_transition_tests;
+mod game_session_retention;
 mod recovery;
+
+pub use game_session_retention::GameSessionProofRetentionV1;
 
 use super::*;
 use crate::{
@@ -33,13 +36,17 @@ pub(super) struct KeyedCut {
     pub execution: Option<KeyedStateTreeV1>,
     pub published: KeyedStateTreeV1,
     pub schema: SelectedSchemaHandle,
+    /// Session table selected by this original execution. A restored cut serves no proofs.
+    replay_sessions: bool,
+    /// Optional local export hints only. Never used for State roots or validation.
+    public_stock: Option<Arc<game_session_retention::PublicStockTouches>>,
 }
 
 /// What a decoded snapshot claims under the keyed profile: the complete State published at
 /// `tip` has the parent State root that the certified successor of `tip` binds. The native
 /// tip restore authenticated `tip` and read `certified` from the verified prefix; the State
 /// itself stays a claim until [`State::authenticate_restored_keyed_state`] discharges it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct RestoredKeyedClaim {
     pub tip: NativeExecutionTip,
     pub certified: KeyedStateRoot,
@@ -51,6 +58,8 @@ pub(super) struct RestoredKeyedClaim {
 pub(super) struct KeyedVersions {
     current: Option<KeyedCut>,
     previous: Option<KeyedCut>,
+    /// Local publication notices only. Neither the sender nor its queue owns a State root.
+    retention: std::sync::Weak<game_session_retention::Registration>,
     /// Undischarged snapshot claim. While it is present the State has no version at its tip,
     /// so no block executes on it and no row proof is served.
     restored: Option<RestoredKeyedClaim>,
@@ -61,6 +70,7 @@ impl KeyedVersions {
         *self = Self {
             current: None,
             previous: None,
+            retention: std::sync::Weak::new(),
             restored: Some(claim),
         };
     }
@@ -75,6 +85,7 @@ impl KeyedVersions {
     }
     pub(super) fn install(&mut self, current: Option<KeyedCut>) -> Self {
         let mut retired = std::mem::take(self);
+        self.retention = retired.retention.clone();
         if let Some(next) = current {
             self.previous = if retired
                 .current
@@ -118,15 +129,20 @@ pub(crate) fn schema_for(
 fn schema_for_world(
     world: &impl WorldReadOnly,
     budget: &iroha_allocation::AllocationBudget,
+    prior: Option<&SelectedSchemaHandle>,
 ) -> Result<SelectedSchemaHandle, CutError> {
+    use crate::execution_attempt::ExecutionAttemptError;
     let selection = world.runtime_selection();
-    if selection.commitment_profile != iroha_data_model::runtime::carrier::keyed::profile_id() {
-        return schema_for(selection)
-            .map(SelectedSchemaHandle::Native)
-            .map_err(CutError::Invalid);
-    }
     let catalog =
         runtime::release_catalog().map_err(|error| CutError::Invalid(error.to_string()))?;
+    let refusal = |error| match error {
+        ExecutionAttemptError::Rejected(error) => CutError::Invalid(error),
+        ExecutionAttemptError::Deferred(original) => CutError::Deferred(original),
+    };
+    if selection.commitment_profile != iroha_data_model::runtime::carrier::keyed::profile_id() {
+        return SelectedStateSchema::resolve_native_funded(catalog, selection, budget, prior)
+            .map_err(refusal);
+    }
     let profile = catalog
         .generic_carriers
         .ok_or_else(|| CutError::Invalid("carrier profile has no source owner".into()))?;
@@ -141,17 +157,8 @@ fn schema_for_world(
         ));
     }
     let published = runtime::change_set::PublishedDefinitions(world.runtime_definitions());
-    let schema =
-        SelectedStateSchema::resolve_carrier_funded(catalog, selection, &published, budget)
-            .map_err(|error| match error {
-                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
-                    CutError::Invalid(error)
-                }
-                crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
-                    CutError::Deferred(original)
-                }
-            })?;
-    Ok(schema)
+    SelectedStateSchema::resolve_carrier_funded(catalog, selection, &published, budget)
+        .map_err(refusal)
 }
 
 /// A response retaining the producer's original memory reservation until encoding finishes.
@@ -180,10 +187,7 @@ impl State {
         selectors: &[(String, Vec<u8>)],
         budget: &iroha_allocation::AllocationBudget,
     ) -> Result<FundedKeyedStateRows, String> {
-        use iroha_data_model::{
-            block::consensus::SumeragiRootScope,
-            sumeragi_finality::{MAX_STATE_PROOF_KEY_BYTES_V1, MAX_STATE_PROOF_TABLE_BYTES_V1},
-        };
+        use iroha_data_model::block::consensus::SumeragiRootScope;
         if tip.height() < 2
             || tip.root_scope() != SumeragiRootScope::Global
             || selectors.is_empty()
@@ -221,10 +225,30 @@ impl State {
             .execution
             .as_ref()
             .ok_or("no original keyed execution for a State restored at this height")?;
-        if &execution.root() != tip.commitment().execution.world_state_root.as_ref()
-            || execution.schema_digest() != cut.schema.digest
-        {
+        if &execution.root() != tip.commitment().execution.world_state_root.as_ref() {
             return Err("keyed version differs from the certified execution".into());
+        }
+        cut.prove_rows(selectors, budget)
+    }
+}
+
+impl KeyedCut {
+    /// Use only the original execution. Local exports await independent
+    /// verification of this exact block and root before use by any signer.
+    fn prove_rows(
+        &self,
+        selectors: &[(String, Vec<u8>)],
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<FundedKeyedStateRows, String> {
+        use iroha_data_model::sumeragi_finality::{
+            MAX_STATE_PROOF_KEY_BYTES_V1, MAX_STATE_PROOF_TABLE_BYTES_V1,
+        };
+        let execution = self
+            .execution
+            .as_ref()
+            .ok_or("no original keyed execution")?;
+        if execution.schema_digest() != self.schema.digest {
+            return Err("keyed version differs from the selected schema".into());
         }
         let headers = budget
             .try_reserve_bytes(
@@ -244,7 +268,7 @@ impl State {
             {
                 return Err("State proof selector exceeds its bound".into());
             }
-            cut.schema
+            self.schema
                 .schema
                 .check_key(table, key)
                 .map_err(|error| error.to_string())?;
@@ -283,9 +307,9 @@ impl State {
         }
         Ok(FundedKeyedStateRows {
             rows: KeyedStateRowsV1 {
-                height: tip.height(),
-                block_hash: tip.block_hash(),
-                schema_hash: cut.schema.digest,
+                height: self.tip.height(),
+                block_hash: self.tip.iroha_hash(),
+                schema_hash: self.schema.digest,
                 rows,
             },
             _reservations: retained,
@@ -302,6 +326,8 @@ use iroha_data_model::sumeragi_finality::{KeyedStateRoot, keyed_state::KeyedStat
 /// Original sealed execution. This value stays with its overlay across local retry and is
 /// published only alongside that overlay's native tip.
 pub(super) struct ExecutionVersion {
+    /// Storage installation alone does not move readers while the copy is staged.
+    replay_sessions: bool,
     schema: SelectedSchemaHandle,
     parent: KeyedStateRoot,
     tree: KeyedStateTreeV1,
@@ -311,11 +337,12 @@ impl ExecutionVersion {
     fn transition(
         &self,
         events: &[iroha_data_model::events::EventBox],
+        pool: Option<&rayon::ThreadPool>,
     ) -> Result<crate::sumeragi::commitment::WorldStateTransition, CutError> {
         Ok(crate::sumeragi::commitment::WorldStateTransition {
             parent_world_state_root: self.parent,
             world_state_root: self.tree.root().into(),
-            event_commitment: crate::sumeragi::commitment::event_commitment(events)
+            event_commitment: crate::sumeragi::commitment::event_commitment_on_pool(events, pool)
                 .map_err(|error| CutError::Invalid(error.to_string()))?,
         })
     }
@@ -380,8 +407,12 @@ impl StateBlockFields<'_> {
     }
 
     fn keyed_execution(&self) -> Result<ExecutionVersion, CutError> {
-        let schema = schema_for_world(&self.world, &self.state_ref.ivm_execution_budget())?;
         let predecessor = self.keyed_predecessor()?;
+        let schema = schema_for_world(
+            &self.world,
+            &self.state_ref.ivm_execution_budget(),
+            predecessor.as_ref().map(|cut| &cut.schema),
+        )?;
         let parent = if let Some(cut) = &predecessor {
             cut.published.root().into()
         } else if self._curr_block.is_genesis()
@@ -404,6 +435,7 @@ impl StateBlockFields<'_> {
         )
         .map_err(capture_error)?;
         Ok(ExecutionVersion {
+            replay_sessions: runtime::stock_replay::selected(self.world.runtime_selection.get()),
             parent,
             tree,
             schema,
@@ -425,7 +457,11 @@ impl StateBlockFields<'_> {
                 "keyed publication differs from its execution header".into(),
             ));
         }
-        let schema = schema_for_world(&self.world, &self.state_ref.ivm_execution_budget())?;
+        let schema = schema_for_world(
+            &self.world,
+            &self.state_ref.ivm_execution_budget(),
+            Some(&execution.schema),
+        )?;
         if execution.schema.digest != schema.digest {
             return Err(CutError::Invalid(
                 "keyed schema changed after execution was sealed".into(),
@@ -443,6 +479,12 @@ impl StateBlockFields<'_> {
             published,
             execution: Some(execution.tree.clone()),
             schema,
+            replay_sessions: execution.replay_sessions,
+            public_stock: if execution.replay_sessions {
+                self.public_stock_touches(tip)
+            } else {
+                None
+            },
         })
     }
 }
@@ -451,14 +493,15 @@ impl StateBlock<'_> {
     pub(in crate::state) fn project_keyed_state_transition(
         &self,
     ) -> Result<crate::sumeragi::commitment::WorldStateTransition, CutError> {
+        let pool = self.state_ref.pipeline_parallelism().pool();
         if let Some(cut) = &self.keyed_execution {
-            return cut.transition(&self.world.external_event_buf);
+            return cut.transition(&self.world.external_event_buf, pool.as_deref());
         }
         self.fields
             .as_ref()
             .expect("original executing block")
             .keyed_execution()?
-            .transition(&self.world.external_event_buf)
+            .transition(&self.world.external_event_buf, pool.as_deref())
     }
 
     fn check_keyed_execution_policy(&self) -> Result<(), CutError> {

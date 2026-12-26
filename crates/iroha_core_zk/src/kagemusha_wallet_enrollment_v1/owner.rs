@@ -5,7 +5,7 @@ use super::prekey::PreKeyDispatchV1;
 use super::spartan_credential::SpartanCredentialProfileV1;
 use crate::kagemusha_wallet_advance_v1::*;
 use crate::kagemusha_wallet_state_v1::NativeProviderV1;
-use iroha_crypto::{Algorithm, Signature};
+use iroha_crypto::{PublicKey, Signature};
 use iroha_data_model::{account::AccountId, kagemusha::*};
 mod apple_collection;
 mod expired_prekey;
@@ -73,16 +73,36 @@ where
     norito::decode_canonical_with_limits(bytes, norito::canonical_decode_limits(maximum))
         .map_err(|_| Error::Original("canonical frame"))
 }
-fn authorize(account: &AccountId, message: &[u8; 32], signature: &[u8]) -> Result<(), Error> {
-    let key = account
-        .try_signatory()
-        .filter(|key| key.algorithm() == Algorithm::Ed25519)
-        .ok_or(Error::Original("existing account"))?;
+/// Check the 32-byte key a native caller supplies with an account signature: the section 6.5
+/// checks against `account` (account class single key, clear curve `0x01`, canonical Ed25519
+/// key, `AccountId::new(key) == account`), then equality with the key this enrollment bound
+/// to its dispatch. Neither key is trusted alone; every refusal is the existing
+/// `Error::Original("existing account")`.
+fn account_key(
+    account: &AccountId,
+    retained: &PublicKey,
+    key: &[u8; 32],
+) -> Result<PublicKey, Error> {
+    crate::kagemusha_wallet_intake_v1::bind_account_key_bytes(account, key)
+        .ok()
+        .filter(|key| key == retained)
+        .ok_or(Error::Original("existing account"))
+}
+/// Verify one existing-account signature over `message`, under `key` only after
+/// [`account_key`] has bound it (`specs/account_id_commitment.md` section 6.5).
+fn authorize(
+    account: &AccountId,
+    retained: &PublicKey,
+    key: &[u8; 32],
+    message: &[u8; 32],
+    signature: &[u8],
+) -> Result<(), Error> {
+    let key = account_key(account, retained, key)?;
     if signature.len() != 64 {
         return Err(Error::Original("account signature bound"));
     }
     Signature::from_bytes(signature)
-        .verify(key, message)
+        .verify(&key, message)
         .map_err(|_| Error::Original("account signature"))
 }
 #[derive(Clone)]
@@ -93,6 +113,8 @@ struct Scope {
     challenge: KagemushaWalletEnrollmentChallengeV1,
     dates: KagemushaWalletEnrollmentDatesV1,
     account: AccountId,
+    /// Bound to `account` by the dispatch that selected this scope (section 6.5).
+    account_public_key: PublicKey,
     asset: KagemushaWalletAssetScopeV1,
 }
 
@@ -605,6 +627,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             || record.enrollment_marker_digest != original(marker.marker_digest())?
             || request.body.challenge != scope.challenge
             || request.body.account != scope.account
+            || request.body.account_public_key != scope.account_public_key
             || request.body.asset != scope.asset
             || request.body.app != self.config.app
             || request.body.policy != self.config.policy
@@ -674,6 +697,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
             app: self.config.app.clone(),
             policy: self.config.policy.clone(),
             account: scope.account.clone(),
+            account_public_key: scope.account_public_key.clone(),
             asset: scope.asset.clone(),
             evidence: evidence.to_vec(),
         };
@@ -682,12 +706,27 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> EnrollmentOwnerV1<F, 
         Ok(RequestPreparationV1::AccountChallenge(message))
     }
     /// Retain the exact account-authorized E5 request durably before returning network bytes.
+    /// `account_public_key` is the 32-byte key the caller signed with: it must pass the
+    /// section 6.5 checks against the selected account and be the key this enrollment
+    /// bound, before a retained request is returned or a signature is read.
     ///
     /// # Errors
-    /// Returns an error if retained-request recovery fails, no request is prepared,
-    /// the signature or request is invalid, Apple liveness has expired, or durable
-    /// publication fails or returns a different concurrent request.
-    pub fn retain_request(&mut self, signature: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Returns an error if no scope is selected, the key fails the section 6.5 checks or
+    /// differs from the bound key (`Error::Original("existing account")`), retained-request
+    /// recovery fails, no request is prepared, the signature or request is invalid, Apple
+    /// liveness has expired, or durable publication fails or returns a different concurrent
+    /// request.
+    pub fn retain_request(
+        &mut self,
+        account_public_key: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let (scope, _) = self.selected.as_ref().ok_or(Error::Phase)?;
+        account_key(
+            &scope.account,
+            &scope.account_public_key,
+            account_public_key,
+        )?;
         if let Some(bytes) = self.retained()? {
             return Ok(bytes);
         }

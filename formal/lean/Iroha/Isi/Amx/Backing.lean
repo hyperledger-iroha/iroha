@@ -1,9 +1,7 @@
 import Iroha.Isi.Amx.Reachable
 
 /-! Custody solvency of a private root: every protected balance grows by exactly the amount of each
-`Yes` and shrinks by exactly the amount of each settlement, so it always covers the open escrows.
-The last theorem is a counterexample: a certified decision does not guarantee that the payment is
-admitted. -/
+`Yes` and shrinks by exactly the amount of each settlement, so it always covers the open escrows. -/
 
 namespace Iroha.Isi.Amx
 variable {A : Type}
@@ -11,7 +9,7 @@ variable {A : Type}
 /-- Open escrow total of one custody key. -/
 def openTotal (k : AssetKey) : List Escrow → Nat
   | [] => 0
-  | s :: xs => (if s.settled.isNone ∧ custodyOf s.custody s.leg = k then s.leg.amount else 0) +
+  | s :: xs => (if s.settled.isNone ∧ custodyOf s.custody s.leg = k then s.leg.funded else 0) +
       openTotal k xs
 
 theorem openTotal_append (k : AssetKey) (xs ys : List Escrow) :
@@ -24,7 +22,7 @@ theorem openTotal_append (k : AssetKey) (xs ys : List Escrow) :
 theorem openTotal_close {k : AssetKey} {o : Outcome} {s : Escrow} : ∀ {xs : List Escrow},
     (xs.map (·.tx)).Nodup → s ∈ xs → s.settled = none →
     openTotal k (xs.map fun x => if x.tx = s.tx then { x with settled := some o } else x) +
-      (if custodyOf s.custody s.leg = k then s.leg.amount else 0) = openTotal k xs
+      (if custodyOf s.custody s.leg = k then s.leg.funded else 0) = openTotal k xs
   | [], _, h, _ => by cases h
   | x :: xs, hn, hm, hs => by
     simp only [List.map_cons, List.nodup_cons, List.mem_map, not_exists, not_and] at hn

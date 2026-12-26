@@ -12,7 +12,7 @@ use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 use mv::storage::StorageReadOnly as _;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path};
 
-fn store_config(path: &Path) -> config::Kura {
+pub(super) fn store_config(path: &Path) -> config::Kura {
     use iroha_config::{
         kura::{FsyncMode, InitMode},
         parameters::defaults,
@@ -66,14 +66,12 @@ pub(super) fn keyed_fixture() -> (CertifiedTestChain, NativeReplaySeed, AssetId)
     (chain, seeds.pop().unwrap(), asset)
 }
 
-fn fixture_with_world(
+pub(super) fn fixture_with_world(
     world: World,
     seed_count: usize,
 ) -> (CertifiedTestChain, Vec<NativeReplaySeed>, AssetId) {
-    assert!(seed_count > 0);
     let mut config = TestChainConfig::new(world, 1_000);
     config.clock_bootstrap_in_genesis = true;
-    let genesis_account = AccountId::new(config.genesis_key.public_key().clone());
     let domain =
         iroha_model_base::domain::DomainId::try_new("replay-principal", "universal").unwrap();
     let definition =
@@ -94,6 +92,23 @@ fn fixture_with_world(
         Mint::asset_quantity(100_u32, asset.clone()).into(),
         Mint::asset_quantity(10_u32, AssetId::new(definition, BOB_ID.clone())).into(),
     ];
+    let (mut chain, seeds) = chain_with_seeds(config, seed_count);
+    let transaction = chain.sign(
+        &ALICE_KEYPAIR,
+        [Transfer::asset_quantity(asset.clone(), 3_u32, BOB_ID.clone()).into()],
+        1_099,
+    );
+    assert_eq!(chain.commit_at(1_100, vec![transaction]), [true]);
+    (chain, seeds, asset)
+}
+
+/// Capture replay inputs on the original pre-genesis State, before executing any payment.
+pub(super) fn chain_with_seeds(
+    config: TestChainConfig,
+    seed_count: usize,
+) -> (CertifiedTestChain, Vec<NativeReplaySeed>) {
+    assert!(seed_count > 0);
+    let genesis_account = AccountId::new(config.genesis_key.public_key().clone());
     let prepared = CertifiedTestChain::prepare(config).unwrap();
     let seeds = (0..seed_count)
         .map(|_| {
@@ -106,25 +121,27 @@ fn fixture_with_world(
             .unwrap()
         })
         .collect();
-    let mut chain = CertifiedTestChain::from_prepared(prepared).unwrap();
-    let transaction = chain.sign(
-        &ALICE_KEYPAIR,
-        [Transfer::asset_quantity(asset.clone(), 3_u32, BOB_ID.clone()).into()],
-        1_099,
-    );
-    assert_eq!(chain.commit_at(1_100, vec![transaction]), [true]);
-    (chain, seeds, asset)
+    (CertifiedTestChain::from_prepared(prepared).unwrap(), seeds)
 }
-fn inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+
+/// Every file under `root` with its exact bytes, including live empty lock files.
+pub(super) fn inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in std::fs::read_dir(directory).unwrap() {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_dir() {
                 visit(root, &entry.path(), files);
             } else if entry.file_type().unwrap().is_file() {
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                let metadata = iroha_fs::FileMetadata::symlink_metadata(&path).unwrap();
+                #[cfg(windows)]
+                if relative == Path::new(crate::kura::STORE_ROOT_LOCK_FILE_NAME) {
+                    assert_eq!(metadata.len(), 0);
+                }
                 files.insert(
-                    entry.path().strip_prefix(root).unwrap().to_path_buf(),
-                    std::fs::read(entry.path()).unwrap(),
+                    relative,
+                    crate::unit_test_support::read_fixture_extent(&path, &metadata),
                 );
             }
         }
@@ -322,6 +339,114 @@ fn isolated_replay_recovers_nonempty_h1_and_h2_without_live_publication() {
 }
 
 #[test]
+fn isolated_pq_replay_reads_only_public_evidence_across_the_boundary() {
+    use crate::sumeragi::{
+        epoch_beacon::producer::NativeBeaconProducer,
+        finality::pq::archive::{beacon_name, publish_beacon},
+        pq_beacon::{
+            ProposalV1, live,
+            test_support::{control, native_config, receipt},
+        },
+        test_chain::Signers,
+    };
+    use iroha_data_model::sumeragi_finality::pq_beacon::{RoundV1, fixture};
+    use iroha_fs::PrivateDirectory;
+
+    run(|| {
+        let (mut config, crypto) = native_config();
+        config.clock_bootstrap_in_genesis = true;
+        let authority = AccountId::new(config.genesis_key.public_key().clone());
+        let prepared = CertifiedTestChain::prepare_with_crypto_policy(config, crypto).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let directory =
+            |name: &str| PrivateDirectory::open_or_create(home.path().join(name)).unwrap();
+        let input = directory("input");
+        let archive = directory("committed");
+        let custody = directory("custody");
+        live::provision(&custody).unwrap();
+        prepared
+            .state
+            .attach_pq_beacon_inbox(input.retain().unwrap(), archive.retain().unwrap())
+            .unwrap();
+        prepared.state.attach_pq_beacon_custody(custody).unwrap();
+        let seed = NativeReplaySeed::capture(
+            &prepared.state,
+            store_config(&prepared.kura.store_root()),
+            authority.clone(),
+            ConsensusMode::Npos,
+        )
+        .unwrap();
+        let mut chain = CertifiedTestChain::from_prepared(prepared).unwrap();
+        let mut producer = NativeBeaconProducer::new(chain.instance(), None, None);
+        let round = {
+            let view = chain.state().view();
+            let epoch = &view.world().consensus_schedule().ready(2).unwrap().epoch;
+            RoundV1::new(chain.instance().0, epoch).unwrap()
+        };
+        let freeze = ProposalV1::new(&round, fixture::proposal(&round).deals).unwrap();
+        publish_beacon(&input, 2, freeze.evidence()).unwrap();
+        let marker = control(&chain, &mut producer).unwrap();
+        chain.commit_with_control(Some(2_000), vec![], Signers::Quorum, marker);
+        // At the tip only the exact control-pinned copy is available. An
+        // isolated replay must neither need nor publish a committed frame.
+        assert!(input.remove_private(beacon_name(2)).unwrap());
+        assert!(archive.read_optional(beacon_name(2), 1).unwrap().is_none());
+        let original = inventory(home.path());
+        assert!(original[Path::new("custody/operator.lock")].is_empty());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let target = native(&chain, 2);
+        let mut isolated = seed.begin(&target, deadline).unwrap();
+        assert!(!isolated.prepared.state.pq_beacon_custody_attached());
+        assert_eq!(
+            isolated
+                .prepared
+                .state
+                .attach_pq_beacon_custody(directory("custody"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        isolated.advance(&target, deadline, 64).unwrap().unwrap();
+        drop(isolated);
+        assert_eq!(inventory(home.path()), original);
+
+        let parent = receipt(&chain);
+        let frozen = round.freeze(parent.block(), freeze.evidence()).unwrap();
+        let opening = fixture::opening(&round, *frozen.parent(), &[0, 2]);
+        publish_beacon(&input, 3, &norito::encode_canonical(&opening).unwrap()).unwrap();
+        for height in 3..=4 {
+            let witness = control(&chain, &mut producer).unwrap();
+            chain.commit_with_control(Some(height * 1_000), vec![], Signers::Quorum, witness);
+        }
+        let restored = NativeReplaySeed::capture_restored(
+            chain.state(),
+            store_config(&chain.kura().store_root()),
+            authority,
+            ConsensusMode::Npos,
+            seed.nexus.clone(),
+            seed.manifests.clone(),
+            seed.compliance.clone(),
+        )
+        .unwrap();
+        let original = inventory(home.path());
+        let target = native(&chain, 4);
+        for provider in [false, true] {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut replay = if provider {
+                restored.begin_provider_archive(&target).unwrap()
+            } else {
+                seed.begin(&target, deadline).unwrap()
+            };
+            assert!(!replay.prepared.state.pq_beacon_custody_attached());
+            replay.advance(&target, deadline, 64).unwrap().unwrap();
+            assert_eq!(replay.prepared.state.committed_height(), 4);
+        }
+        assert!(chain.state().pq_beacon_custody_attached());
+        assert_eq!(inventory(home.path()), original);
+    });
+}
+
+#[test]
 fn replay_initializes_and_completes_on_default_worker_stack() {
     // Fixture construction retains its existing stack; real replay runs on a
     // standard worker with no stack override, matching the FASTPQ worker path.
@@ -373,6 +498,17 @@ fn replay_preserves_original_target_and_expired_deadline() {
         );
         assert_eq!(chain.commit_at(1_200, vec![transaction]), [true]);
         let newer = native(&chain, 3);
+        assert!(
+            replay.extend_provider_archive(&newer).is_err(),
+            "FASTPQ targets stay immutable"
+        );
+        let mut catch_up = seed.begin_provider_archive(&target).unwrap();
+        assert!(catch_up.extend_provider_archive(&target).is_err());
+        catch_up.extend_provider_archive(&newer).unwrap();
+        assert!(catch_up.extend_provider_archive(&target).is_err());
+        assert!(catch_up.advance(&newer, deadline, 1).unwrap().is_none());
+        assert_eq!(catch_up.provider_archive_view().height(), 2);
+        drop(catch_up);
         assert!(matches!(
             replay.advance(&newer, deadline, 64),
             Err(IsolatedReplayError::Identity(_))
@@ -388,6 +524,30 @@ fn replay_preserves_original_target_and_expired_deadline() {
             completed.into_for(&newer),
             Err(IsolatedReplayError::Identity(_))
         ));
+    });
+}
+
+/// A caller restarts an unfinished start from signed genesis. A start begun inside its budget
+/// must therefore be returned even when it outlasts that budget, or it could never finish.
+#[test]
+fn replay_start_begun_inside_its_budget_is_kept_after_the_budget_lapses() {
+    run(|| {
+        let (chain, seed, _) = fixture();
+        let target = native(&chain, 2);
+        let mut replay = (0..32)
+            // Far less than one reconstruction takes. A busy host can lose even this before
+            // the start is admitted, which says nothing about a start that has begun.
+            .find_map(
+                |_| match seed.begin(&target, Instant::now() + Duration::from_millis(1)) {
+                    Ok(replay) => Some(replay),
+                    Err(IsolatedReplayError::Deadline) => None,
+                    Err(error) => panic!("{error}"),
+                },
+            )
+            .expect("a start begun inside its budget is kept");
+        assert_eq!(replay.next, 2);
+        let ample = Instant::now() + Duration::from_secs(3_600);
+        assert!(replay.advance(&target, ample, 1).unwrap().is_some());
     });
 }
 
@@ -536,12 +696,20 @@ fn assert_genesis_capacity(
         panic!("expected the original genesis owner at {phase:?}: {error:?}")
     };
     match (phase, original) {
+        // Unit B9: an unfinished validation is startup's own deferral, never an invalid genesis.
+        (Phase::Validation, StartupError::Deferred(reason)) => {
+            assert!(
+                matches!(
+                    reason.allocation_refusal(),
+                    Some(AllocationRefusal::Capacity { .. })
+                ),
+                "validation must retain its actual original capacity: {reason:?}"
+            );
+        }
         (Phase::Validation, StartupError::InvalidGenesis(original)) => {
             use crate::block::BlockValidationError;
             assert!(
-                matches!(original.as_ref(),
-                BlockValidationError::ExecutionDeferred(reason) if matches!(reason.allocation_refusal(), Some(AllocationRefusal::Capacity { .. })))
-                    || matches!(original.as_ref(), BlockValidationError::StateStorageAdmission(error) if error.release_wait().is_some())
+                matches!(original.as_ref(), BlockValidationError::StateStorageAdmission(error) if error.release_wait().is_some())
                     || matches!(original.as_ref(), BlockValidationError::MembershipAdmission(error) if error.release_wait().is_some())
                     || matches!(original.as_ref(), BlockValidationError::BlockHashAdmission(error) if error.release_wait().is_some()),
                 "validation must retain its actual original capacity: {original:?}"
@@ -755,13 +923,16 @@ fn isolated_genesis_original_fixed_bounds_and_invariants_never_request_retry() {
             iroha_data_model::block::CertificateAdmissionError::ControlAdmission(overflow.clone()),
         ),
         StartupError::InvalidGenesis(Box::new(
-            crate::block::BlockValidationError::ExecutionDeferred(overflow.into()),
+            crate::block::BlockValidationError::ExecutionDeferred(overflow.clone().into()),
         )),
         StartupError::InvalidGenesis(Box::new(
             crate::block::BlockValidationError::ExecutionDeferred(
                 ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
             ),
         )),
+        // Startup reports an unfinished validation as its own deferral (unit B9).
+        StartupError::Deferred(overflow.into()),
+        StartupError::Deferred(ivm::error::ExecutionDeferral::LocalInvariantViolation.into()),
         StartupError::StatePublication(GenesisStatePublicationError(
             crate::state::storage_transactions::TransactionsBlockError::PublicationRecoveryRequired,
         )),

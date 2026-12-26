@@ -137,16 +137,31 @@ fn provider_prepared_plan_refuses_directory_substitution_before_publication() {
         .unwrap();
     let original_bytes = plan.record.as_ref().unwrap().bytes.as_ptr();
     let original_records = archive.root.join("retained-records");
-    fs::rename(&archive.records, &original_records).unwrap();
-    fs::create_dir(&archive.records).unwrap();
-    assert!(plan.persist(&archive, &mut writer).is_err());
+    #[cfg(windows)]
+    {
+        // The retained directory handle excludes the substitution itself.
+        let error = fs::rename(&archive.records, &original_records)
+            .expect_err("the original records directory must remain pinned");
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+        assert!(!original_records.try_exists().unwrap());
+        verify_archive_directory_identity(&archive.records, archive.records_identity).unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&archive.records, &original_records).unwrap();
+        fs::create_dir(&archive.records).unwrap();
+        assert!(plan.persist(&archive, &mut writer).is_err());
+    }
     assert_eq!(plan.record.as_ref().unwrap().bytes.as_ptr(), original_bytes);
     assert!(writer.by_height.is_empty());
     assert_eq!(writer.total_bytes, 0);
     assert_eq!(fs::read_dir(&archive.records).unwrap().count(), 0);
-    assert_eq!(fs::read_dir(&original_records).unwrap().count(), 0);
-    fs::remove_dir(&archive.records).unwrap();
-    fs::rename(&original_records, &archive.records).unwrap();
+    #[cfg(not(windows))]
+    {
+        assert_eq!(fs::read_dir(&original_records).unwrap().count(), 0);
+        fs::remove_dir(&archive.records).unwrap();
+        fs::rename(&original_records, &archive.records).unwrap();
+    }
     assert_eq!(
         plan.persist(&archive, &mut writer).unwrap(),
         ProviderIngestFinalizedArchiveInsertOutcomeV1::Inserted

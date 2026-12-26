@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1) Compile the Kotodama sample to IVM bytecode
     let src = include_str!("../../kotodama_lang/src/samples/lending_simple.ko");
     let options = CompilerOptions::default();
-    let profile = options.target_profile()?;
+    let profile = options.target_profile();
     let compiler = Compiler::new_with_options(options);
     let bytecode = compiler
         .compile_source(src)

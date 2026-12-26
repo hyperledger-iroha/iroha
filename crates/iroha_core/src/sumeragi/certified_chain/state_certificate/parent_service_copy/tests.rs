@@ -131,7 +131,9 @@ fn producer_copy_lending_reauthenticates_native_cut_and_rejects_equal_wire_sourc
     let parent = prepared.inputs().1.block().clone();
     let view = chain.state().view();
     assert!(prepared.proposal_original(&view, &parent).is_err());
-    prepared.prepare_producer_copy(&view, &parent).unwrap();
+    prepared
+        .prepare_producer_copy(&view, &parent, chain.state().pipeline_parallelism().pool())
+        .unwrap();
     let first = prepared.proposal_original(&view, &parent).unwrap();
     let clone = prepared.proposal_original(&view, &parent).unwrap();
     assert!(NposParentServiceCommitQc::ptr_eq(&first, &clone));
@@ -166,7 +168,9 @@ fn producer_copy_lending_reauthenticates_native_cut_and_rejects_equal_wire_sourc
     let retry = prepared.proposal_original(&view, &parent).unwrap();
     assert!(NposParentServiceCommitQc::ptr_eq(&first, &retry));
     let reader = CertifiedChain::new_for_parent_service(&view).unwrap();
-    let initial = reader.parent_service_proposal_original(&parent).unwrap();
+    let initial = reader
+        .parent_service_proposal_original(&parent, None)
+        .unwrap();
     assert_eq!(initial, first);
     assert!(initial.admitted_to(&pool));
     assert!(!NposParentServiceCommitQc::ptr_eq(&initial, &first));

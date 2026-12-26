@@ -19,11 +19,10 @@ use norito::{
     derive::{JsonDeserialize, JsonSerialize},
 };
 use thiserror::Error;
-/// Largest consensus frame every node's transport accepts, the chain-wide bound that on-chain
-/// chain parameters are validated against (§9.4, O10): 16 MiB of payload, the sync entry's
-/// certificate/header allowance and the outer response allowance. This remains below the
-/// 17 MiB P2P plaintext cap. It is a protocol constant, not node configuration, so validation
-/// is deterministic; it is the driver's default frame limit.
+/// Chain-wide frame limit for validating committed parameters (§9.4, O10).
+/// The driver defaults to 16 MiB of payload plus the sync entry and outer
+/// response allowances. This fits the 32 MiB proposal and block-sync plaintext
+/// caps. Every node validates the same limit regardless of local configuration.
 pub const CHAIN_TRANSPORT_FRAME_LIMIT: u64 = 16 * 1024 * 1024 + 2 * FRAME_OVERHEAD as u64;
 
 /// Chain parameters of one height as stored in World and committed in `R` (§10.1, §12.4): the
@@ -110,7 +109,7 @@ impl ChainParamsRecord {
 pub const RESULT_TAG: &[u8] = b"iroha/sumeragi/result/v1";
 
 /// Hard bound for the canonical result preimage, including complete bounded epoch contexts.
-pub const MAX_RESULT_PREIMAGE_BYTES: usize = 64 * 1024;
+pub const MAX_RESULT_PREIMAGE_BYTES: usize = 512 * 1024;
 
 /// The chain hash `H` (§1): `iroha_crypto::Hash` as a core [`Hash32`].
 #[must_use]
@@ -270,6 +269,18 @@ impl ExecutionResultCommitment {
         ) {
             return Err(CommitmentError::NativeLaneState);
         }
+        // PqV1 is carried by the original signed native header. No threshold
+        // signature, even an otherwise valid one, is admissible on that path.
+        // check_certificate checks the exact height-dependent control shape.
+        if current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+            return if self.beacon.is_none() {
+                Ok(())
+            } else {
+                Err(CommitmentError::Beacon(
+                    "threshold pulse in PQ epoch".into(),
+                ))
+            };
+        }
         let required = current.mode == ConsensusMode::Npos
             && self.height > 1
             && self.height.checked_add(1) == Some(current.authorization.last_height);
@@ -356,8 +367,9 @@ impl ExecutionResultCommitment {
         // The compact wire retains complete current/boundary/preparation credentials once;
         // decoding charges the reconstructed Ready-slot epochs to the same inherited budget.
         // Credential byte arrays need input-derived cumulative element/allocation limits at
-        // 31 seats, alongside the tighter per-sequence, field and nesting caps. The 64 KiB
-        // frame ceiling bounds both budgets; stricter original caller limits stay in force.
+        // 31 seats. The largest individual sequence is one ML-DSA proof of
+        // possession. The frame cap, cumulative budgets and stricter caller
+        // limits remain in force. Validation still bounds each committee.
         // Decode accounting alone grants no production pool owner.
         // Capture the actual enforcing scope before it retires. An enclosing owner alone
         // does not make an intrinsic schema/protocol ceiling a local resource refusal.
@@ -365,7 +377,7 @@ impl ExecutionResultCommitment {
         norito::decode_canonical_for_admission_into(
             preimage,
             norito::DecodeLimits::new(
-                96,
+                iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
                 super::MAX_RESULT_BODY_BYTES,
                 canonical.max_total_elements(),
                 canonical.max_total_allocated_bytes(),

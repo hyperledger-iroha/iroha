@@ -1,10 +1,9 @@
 //! The sole Iroha contextual BLS single-signature relation, without retained caches.
 
-use super::canonical;
+use super::{canonical, pairing::StackPairing};
 use crate::{Algorithm, Error};
-use blst::{BLST_ERROR, blst_core_verify_pk_in_g1, blst_core_verify_pk_in_g2};
-use blstrs::{G1Affine, G2Affine};
-use group::prime::PrimeCurveAffine as _;
+use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective};
+use group::{Curve as _, prime::PrimeCurveAffine as _};
 
 /// The two existing Iroha BLS public-key/signature orientations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,56 +167,28 @@ fn verify(
 /// Apply the sole contextual single-signature relation to checked fixed points.
 ///
 /// The synchronous C core retains no pointers or allocations. Its pairing
-/// context has fixed capacity; the one-term Miller loop and hash-to-field
+/// context has fixed capacity. The paired Miller loop and hash-to-field
 /// backing are bounded independently of the borrowed message length.
 ///
 /// # Errors
 /// Returns the fixed verification failure if the signature relation is false.
-#[allow(unsafe_code)] // The two documented synchronous FFI calls are the entire unsafe boundary.
 pub(super) fn verify_parsed(
     public_key: &PublicKey,
     signature: &Signature,
     message: &[u8],
 ) -> Result<(), Rejection> {
-    let status = match (public_key, signature) {
+    let valid = match (public_key, signature) {
         (PublicKey::Normal(public_key), Signature::Normal(signature)) => {
-            // SAFETY: checked fixed-size, canonical subgroup points remain
-            // live for the call; every byte pointer carries its borrowed slice
-            // length. The synchronous C core neither writes nor retains them.
-            unsafe {
-                blst_core_verify_pk_in_g1(
-                    public_key.as_ref(),
-                    signature.as_ref(),
-                    true,
-                    message.as_ptr(),
-                    message.len(),
-                    HASH_TO_FIELD_DST.as_ptr(),
-                    HASH_TO_FIELD_DST.len(),
-                    NORMAL_PREFIX.as_ptr(),
-                    NORMAL_PREFIX.len(),
-                )
-            }
+            let hash = G2Projective::hash_to_curve(message, HASH_TO_FIELD_DST, NORMAL_PREFIX);
+            StackPairing::verify_normal(HASH_TO_FIELD_DST, public_key, &hash.to_affine(), signature)
         }
         (PublicKey::Small(public_key), Signature::Small(signature)) => {
-            // SAFETY: same borrowed-input contract as the normal orientation;
-            // this entry point expects the checked G2 key and G1 signature.
-            unsafe {
-                blst_core_verify_pk_in_g2(
-                    public_key.as_ref(),
-                    signature.as_ref(),
-                    true,
-                    message.as_ptr(),
-                    message.len(),
-                    HASH_TO_FIELD_DST.as_ptr(),
-                    HASH_TO_FIELD_DST.len(),
-                    SMALL_PREFIX.as_ptr(),
-                    SMALL_PREFIX.len(),
-                )
-            }
+            let hash = G1Projective::hash_to_curve(message, HASH_TO_FIELD_DST, SMALL_PREFIX);
+            StackPairing::verify_small(HASH_TO_FIELD_DST, public_key, &hash.to_affine(), signature)
         }
         _ => return Err(Rejection::Verification),
     };
-    if status == BLST_ERROR::BLST_SUCCESS {
+    if valid {
         Ok(())
     } else {
         Err(Rejection::Verification)

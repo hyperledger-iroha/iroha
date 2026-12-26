@@ -9,6 +9,9 @@ public static class Ed25519Signer
     public const int PublicKeyLength = 32;
     public const int SignatureLength = 64;
 
+    /// <summary>Canonical multihash header for an Ed25519 key, followed by uppercase key bytes.</summary>
+    internal const string PublicKeyMultihashPrefix = "ed0120";
+
     public static byte[] GetPublicKey(ReadOnlySpan<byte> privateKeySeed)
     {
         var seed = ValidatePrivateKeySeed(privateKeySeed);

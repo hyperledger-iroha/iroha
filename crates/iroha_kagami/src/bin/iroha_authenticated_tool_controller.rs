@@ -52,6 +52,9 @@ const MAX_WALL_SECONDS: f64 = 3600.0;
 const MONITOR_INTERVAL: Duration = Duration::from_millis(5);
 #[cfg(target_os = "macos")]
 const CLEANUP_GRACE: Duration = Duration::from_millis(250);
+/// How long a leader that no longer accepts signals may take to become visible as exited.
+#[cfg(target_os = "macos")]
+const EXIT_LIMIT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "macos")]
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -1787,6 +1790,15 @@ impl Drop for MacosJob {
             return;
         }
 
+        // The process ID of a reaped leader can be reused, so no signal may follow the reap. The
+        // job has ended: let the watchdog finish without a signal.
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            if let Some(watchdog) = self.watchdog.take() {
+                let _ = watchdog.finish();
+            }
+            return;
+        }
+
         // Closing the heartbeat first makes the independent watchdog kill the
         // whole session even if the controller's own cleanup primitives fail.
         drop(self.watchdog.take());
@@ -2474,9 +2486,9 @@ fn terminate_process_group(child: &mut Child, process_group: i32) -> Result<()> 
     {
         return Ok(());
     }
-    let leader = i32::try_from(child.id())
-        .map_err(|_| ControllerError::policy("isolated tool PID does not fit i32"))?;
-    send_job_signal(process_group, leader, 15)?;
+    if !signal_job(child, process_group, 15)? {
+        return Ok(());
+    }
     let deadline = Instant::now() + CLEANUP_GRACE;
     while Instant::now() < deadline {
         if child
@@ -2488,30 +2500,62 @@ fn terminate_process_group(child: &mut Child, process_group: i32) -> Result<()> 
         }
         thread::sleep(Duration::from_millis(5));
     }
-    send_job_signal(process_group, leader, 9)?;
+    signal_job(child, process_group, 9)?;
     Ok(())
 }
 
+/// Signal the isolated job, whose leader the caller has not reaped. Return `false` if the leader
+/// had already exited; it is then reaped, and the caller must send no further signal, because the
+/// process ID can be reused.
+///
+/// The leader can exit after the caller last looked. macOS then refuses the group signal with
+/// `EPERM`, because no member is left that can receive it. That means that the whole job has ended
+/// only because the group never has a member besides its leader: the Seatbelt profile denies
+/// `process-fork`. Review this function if the profile ever allows forks.
+///
+/// The exit becomes visible to `try_wait` shortly after the refusal, not at once, so wait for it.
+/// `EPERM` for a leader that does not exit stays an error.
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
     reason = "kill is the audited Darwin job-signaling primitive"
 )]
-fn send_job_signal(process_group: i32, leader: i32, signal: i32) -> Result<()> {
+fn signal_job(child: &mut Child, process_group: i32, signal: i32) -> Result<bool> {
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }
+    let leader = i32::try_from(child.id())
+        .map_err(|_| ControllerError::policy("isolated tool PID does not fit i32"))?;
     for target in [-process_group, leader] {
-        let result = unsafe { kill(target, signal) };
-        if result == 0 {
+        if unsafe { kill(target, signal) } == 0 {
             continue;
         }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(3) {
-            return Err(ControllerError::policy("failed to signal isolated job"));
+        match io::Error::last_os_error().raw_os_error() {
+            Some(3) => {}
+            Some(1) if leader_exits(child)? => return Ok(false),
+            _ => return Err(ControllerError::policy("failed to signal isolated job")),
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Wait at most [`EXIT_LIMIT`] for the leader to exit by itself, and reap it.
+#[cfg(target_os = "macos")]
+fn leader_exits(child: &mut Child) -> Result<bool> {
+    let deadline = Instant::now() + EXIT_LIMIT;
+    loop {
+        if child
+            .try_wait()
+            .map_err(|_| ControllerError::policy("failed to inspect isolated tool cleanup"))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -3244,5 +3288,85 @@ mod tests {
         assert!(profile.contains("(subpath \"/usr/lib\")"));
         assert!(profile.contains("(sysctl-name \"hw.memsize\" \"hw.pagesize\""));
         assert!(!profile.lines().any(|line| line == "(allow sysctl-read)"));
+    }
+
+    #[cfg(target_os = "macos")]
+    const QUOTA: &str = "cumulative write quota was exceeded";
+
+    /// Start a program that leads its own process group, as the isolated tool does.
+    #[cfg(target_os = "macos")]
+    fn start_leader(program: &str, arguments: &[&str]) -> (Child, i32) {
+        let child = Command::new(program)
+            .args(arguments)
+            .process_group(0)
+            .spawn()
+            .expect("start group leader");
+        let process_group = i32::try_from(child.id()).expect("macOS PID");
+        (child, process_group)
+    }
+
+    /// Start a leader and wait until it has exited, without reaping it.
+    #[cfg(target_os = "macos")]
+    fn exited_leader() -> (Child, i32) {
+        let (child, process_group) = start_leader("/usr/bin/true", &[]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let state = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &process_group.to_string()])
+                .output()
+                .expect("inspect leader");
+            if state.stdout.starts_with(b"Z") {
+                return (child, process_group);
+            }
+            assert!(Instant::now() < deadline, "leader did not exit");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn leader_that_exits_before_the_signal_keeps_the_limit_error() {
+        let (mut child, process_group) = exited_leader();
+        let reported = signal_job(&mut child, process_group, 15)
+            .map(|running| assert!(!running, "no further signal may follow"))
+            .err()
+            .unwrap_or_else(|| ControllerError::limit(QUOTA));
+        assert_eq!(
+            (reported.exit, reported.message.as_str()),
+            (CONTROLLER_LIMIT, QUOTA)
+        );
+        assert!(child.wait().expect("reaped leader").success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refused_signal_is_an_error_while_the_leader_runs() {
+        let (mut running, running_group) = start_leader("/bin/sleep", &["600"]);
+        let (mut exited, exited_group) = exited_leader();
+        // Only the exited leader is in this group, so the signal is refused.
+        let refused = signal_job(&mut running, exited_group, 9).map_err(|error| error.exit);
+        let delivered = signal_job(&mut running, running_group, 9).map_err(|error| error.exit);
+        let status = running.wait().expect("reap running leader");
+        exited.wait().expect("reap exited leader");
+        assert_eq!(refused, Err(CONTROLLER_ERROR));
+        assert_eq!(delivered, Ok(true));
+        assert_eq!(status.signal(), Some(9));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dropped_job_sends_no_signal_after_its_leader_was_reaped() {
+        // The running group stands for one that reuses the ID of the reaped leader.
+        let (mut other, other_group) = start_leader("/bin/sleep", &["600"]);
+        let (mut child, _) = exited_leader();
+        child.wait().expect("reap leader");
+        let watchdog = Watchdog::start(other_group).expect("start watchdog");
+        drop(MacosJob::new(child, other_group, watchdog));
+        // Dropping the job has reaped the watchdog, so its signals have been sent.
+        thread::sleep(Duration::from_millis(100));
+        let signalled = other.try_wait().expect("inspect the other group");
+        let _ = other.kill();
+        let _ = other.wait();
+        assert_eq!(signalled, None, "a signal reached the group");
     }
 }

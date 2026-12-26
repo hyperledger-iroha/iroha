@@ -52,14 +52,17 @@ public static partial class CanonicalRequest
             nameof(timestampMs));
         var effectiveNonce = nonce is null ? GenerateNonce() : RequireExactNonBlank(nonce, nameof(nonce));
         effectiveNonce = RequireCanonicalNonce(effectiveNonce, nameof(nonce));
-        EnsureAccountMatchesPrivateKey(canonicalAccountId, privateKeySeed, nameof(accountId));
+        // One derivation serves the account check and the X-Iroha-Public-Key header.
+        var publicKey = Ed25519Signer.GetPublicKey(privateKeySeed);
+        EnsureAccountMatchesPublicKey(canonicalAccountId, publicKey, nameof(accountId));
         var message = BuildSignatureMessage(networkId, exactMethod, exactPath, exactQuery, body, effectiveTimestamp, effectiveNonce);
         var signature = Ed25519Signer.Sign(message, privateKeySeed);
         return new CanonicalRequestHeaders(
             canonicalAccountId,
             Convert.ToBase64String(signature),
             effectiveTimestamp,
-            effectiveNonce);
+            effectiveNonce,
+            Convert.ToBase64String(publicKey));
     }
 
     public static string BuildCanonicalQueryString(string? rawQuery)
@@ -320,6 +323,13 @@ public static partial class CanonicalRequest
     internal static void EnsureAccountMatchesPrivateKey(
         string accountId,
         ReadOnlySpan<byte> privateKeySeed,
+        string accountParamName) =>
+        EnsureAccountMatchesPublicKey(accountId, Ed25519Signer.GetPublicKey(privateKeySeed), accountParamName);
+
+    /// <summary>Requires <paramref name="publicKey"/>, the signing key, to build a canonical I105 account.</summary>
+    internal static void EnsureAccountMatchesPublicKey(
+        string accountId,
+        byte[] publicKey,
         string accountParamName)
     {
         if (!TryParseCanonicalI105Account(accountId, out var account))
@@ -329,9 +339,8 @@ public static partial class CanonicalRequest
             return;
         }
 
-        var publicKey = Ed25519Signer.GetPublicKey(privateKeySeed);
         var expectedAccount = AccountAddress.FromPublicKey(publicKey);
-        if (!account!.ControllerBytes().AsSpan().SequenceEqual(expectedAccount.ControllerBytes()))
+        if (account != expectedAccount)
         {
             _ = AccountAddress.TryGetI105Discriminant(accountId, out var discriminant);
             var expectedAccountId = expectedAccount.ToI105(discriminant);

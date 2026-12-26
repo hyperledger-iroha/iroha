@@ -33,10 +33,7 @@ pub const AUTHENTICATED_BLOCK_PROOFS_MAX_BLOCK_WIRE_BYTES_V1: usize = 32 * 1024 
 #[must_use]
 pub fn fastpq_authority_digest_v1(authority: &crate::account::AccountId) -> Hash {
     const DOMAIN: &[u8] = b"iroha:fastpq:v1:authority|";
-    let mut payload = Vec::with_capacity(DOMAIN.len() + 96);
-    payload.extend_from_slice(DOMAIN);
-    payload.extend_from_slice(&authority.encode());
-    Hash::new(payload)
+    Hash::new_from_chunks(&[DOMAIN, &authority.encode()])
 }
 /// Merkle inclusion proof for a transaction entrypoint under an authenticated
 /// root-and-count commitment.
@@ -558,6 +555,17 @@ mod tests {
         ))
     }
     #[test]
+    fn fastpq_authority_digest_matches_the_complete_bare_preimage() {
+        let authority = AccountId::new(checked_random_keypair().public_key().clone());
+        let mut preimage = b"iroha:fastpq:v1:authority|".to_vec();
+        preimage.extend_from_slice(&authority.encode());
+        let expected = Hash::new(preimage);
+        assert_eq!(fastpq_authority_digest_v1(&authority), expected);
+        let _layout = norito::core::WireLayoutGuard::enter(norito::core::WireLayout::Dense);
+        assert_eq!(fastpq_authority_digest_v1(&authority), expected);
+    }
+
+    #[test]
     fn block_receipt_proof_verifies_against_merkle_root() {
         let hash = sample_entrypoint_hash();
         let tree = MerkleTree::from_iter([hash]);
@@ -756,7 +764,7 @@ mod tests {
         let owner_key = checked_random_keypair();
         let owner = AccountId::new(owner_key.public_key().clone());
         let reserve = AccountId::new(checked_random_keypair().public_key().clone());
-        let domain = DomainId::try_new("retail", "bpng").expect("fixture domain");
+        let domain = DomainId::try_new("retail", "bank").expect("fixture domain");
         let definition_id = AssetDefinitionId::derive_from_components(
             domain.clone(),
             "kina".parse().expect("fixture asset name"),
@@ -842,7 +850,7 @@ mod tests {
             ),
             Err(RetailActivationProofError::WrongOwner)
         );
-        let wrong_domain = DomainId::try_new("elsewhere", "bpng").unwrap();
+        let wrong_domain = DomainId::try_new("elsewhere", "bank").unwrap();
         assert_eq!(
             verify_finalized_retail_activation_v1(
                 &block,

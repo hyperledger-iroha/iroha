@@ -76,6 +76,12 @@ fn examples() -> Vec<(&'static str, Value)> {
         .expect("commitments")[0]
         .clone();
     let proof = game("ExecutionProofEnvelopeV1");
+    let commit = object([
+        ("session_id", session.clone()),
+        ("checkpoint", checkpoint),
+        ("frontier", frontier),
+    ]);
+    let stock_commit = crate::tests::stock_checkpoint_fixture(&commit);
     vec![
         ("OpenGameSessionV1", game("OpenGameSessionV1")),
         ("JoinGameSessionV1", game("JoinGameSessionV1")),
@@ -83,14 +89,8 @@ fn examples() -> Vec<(&'static str, Value)> {
             "StartGameSessionV1",
             object([("session_id", session.clone())]),
         ),
-        (
-            "CommitGameCheckpointV1",
-            object([
-                ("session_id", session.clone()),
-                ("checkpoint", checkpoint),
-                ("frontier", frontier),
-            ]),
-        ),
+        ("CommitGameCheckpointV1", commit),
+        ("CommitStockCheckpointV1", stock_commit),
         (
             "ChallengeGameSessionV1",
             object([
@@ -124,6 +124,14 @@ fn examples() -> Vec<(&'static str, Value)> {
         ),
         (
             "SettleGameSessionV1",
+            object([
+                ("session_id", session.clone()),
+                ("proof", proof.clone()),
+                ("outcome", game("GameOutcomeV1")),
+            ]),
+        ),
+        (
+            "SettleStockSessionV1",
             object([
                 ("session_id", session.clone()),
                 ("proof", proof.clone()),
@@ -190,9 +198,9 @@ fn rejects_envelope(input: &Value) {
 }
 
 #[test]
-fn all_fourteen_game_instructions_roundtrip_native_frames_and_archives() {
+fn all_sixteen_game_instructions_roundtrip_native_frames_and_archives() {
     let examples = examples();
-    assert_eq!(examples.len(), 14);
+    assert_eq!(examples.len(), 16);
     for (name, payload) in examples {
         assert_roundtrip(&object([(name, payload)]));
     }
@@ -392,6 +400,9 @@ fn typed_game_value(name: &str, value: Value) -> InstructionBox {
         "CommitGameCheckpointV1" => json::from_value::<CommitGameCheckpointV1>(value)
             .unwrap()
             .into(),
+        "CommitStockCheckpointV1" => json::from_value::<CommitStockCheckpointV1>(value)
+            .unwrap()
+            .into(),
         "ChallengeGameSessionV1" => json::from_value::<ChallengeGameSessionV1>(value)
             .unwrap()
             .into(),
@@ -468,14 +479,16 @@ fn empty_execution_proof_is_rejected_before_encode_and_after_native_decode() {
     }
     .into();
     let session_id = proof.statement.session_id;
-    let outcome = json::from_value(game("GameOutcomeV1")).unwrap();
+    let outcome: GameOutcomeV1 = json::from_value(game("GameOutcomeV1")).unwrap();
+    let stock: InstructionBox =
+        SettleStockSessionV1::new(session_id, proof.clone(), outcome.clone()).into();
     let settle: InstructionBox = SettleGameSessionV1 {
         session_id,
         proof,
         outcome,
     }
     .into();
-    for instruction in [verify, settle] {
+    for instruction in [verify, settle, stock] {
         let error = to_json(&instruction).expect("game variant").unwrap_err();
         assert!(error.to_string().contains("proof_bytes must not be empty"));
         for decoded in [
@@ -503,4 +516,76 @@ fn empty_execution_proof_is_rejected_before_encode_and_after_native_decode() {
     })
     .unwrap();
     rejects("VerifyExecutionProofV1", empty);
+}
+
+#[test]
+fn stock_instruction_wire_admits_only_consistent_ml_dsa_65_geometry() {
+    use iroha_crypto::{KeyPair, ML_DSA_65_SIGNATURE_BYTES, ML_DSA_87_SIGNATURE_BYTES};
+    use iroha_data_model::game::stock_replay_profile_id_v1;
+
+    let signer = KeyPair::try_from_seed(vec![177; 32], Algorithm::MlDsa).unwrap();
+    let detached = Signature::new(signer.private_key(), &[188; 48]);
+    let mut open: OpenGameSessionV1 = json::from_value(game("OpenGameSessionV1")).unwrap();
+    open.manifest.access = GameAccessV1::Invite(signer.public_key().clone());
+    assert!(super::open(&open).is_err());
+    open.manifest.profile_id = stock_replay_profile_id_v1();
+    assert_roundtrip(&object([(
+        "OpenGameSessionV1",
+        json::to_value(&open).unwrap(),
+    )]));
+
+    let mut join: JoinGameSessionV1 = json::from_value(game("JoinGameSessionV1")).unwrap();
+    join.input_key = signer.public_key().clone();
+    join.invitation = Some(detached.clone());
+    assert_roundtrip(&object([(
+        "JoinGameSessionV1",
+        json::to_value(&join).unwrap(),
+    )]));
+    join.invitation = Some(Signature::from_bytes(&[0; 64]));
+    assert!(super::join(&join).is_err());
+
+    let (_, value) = examples()
+        .into_iter()
+        .find(|(name, _)| *name == "CommitGameCheckpointV1")
+        .unwrap();
+    rejects("CommitStockCheckpointV1", value.clone());
+    let mut ordinary: CommitGameCheckpointV1 = json::from_value(value).unwrap();
+    let mut certificate = CommitStockCheckpointV1::new(
+        ordinary.session_id,
+        ordinary.checkpoint.clone().into(),
+        ordinary.frontier.take(),
+    );
+    certificate.checkpoint.replay = vec![1, 2, 3];
+    rejects(
+        "CommitGameCheckpointV1",
+        json::to_value(&certificate).unwrap(),
+    );
+    assert!(stock_checkpoint(&certificate).is_err());
+    certificate.checkpoint.signatures[0].signature = detached.clone();
+    assert!(stock_checkpoint(&certificate).is_err());
+    for slot in &mut certificate.checkpoint.signatures {
+        slot.signature = detached.clone();
+    }
+    assert!(stock_checkpoint(&certificate).is_err());
+    certificate.frontier = None;
+    ordinary.checkpoint.signatures = certificate.checkpoint.signatures.clone();
+    assert!(checkpoint(&ordinary).is_err());
+    assert_roundtrip(&object([(
+        "CommitStockCheckpointV1",
+        json::to_value(&certificate).unwrap(),
+    )]));
+    certificate.checkpoint.replay.clear();
+    assert!(stock_checkpoint(&certificate).is_err());
+    certificate
+        .checkpoint
+        .replay
+        .resize(GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1 + 1, 0);
+    assert!(stock_checkpoint(&certificate).is_err());
+    for len in [
+        ML_DSA_65_SIGNATURE_BYTES - 1,
+        ML_DSA_65_SIGNATURE_BYTES + 1,
+        ML_DSA_87_SIGNATURE_BYTES,
+    ] {
+        assert!(signature(&Signature::from_bytes(&vec![0; len])).is_err());
+    }
 }

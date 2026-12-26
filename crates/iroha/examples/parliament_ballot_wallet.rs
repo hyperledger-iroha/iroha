@@ -5,60 +5,41 @@
 //! and `sealed-board.nrt`, the canonical board record from the wallet's authenticated seal.
 //! Keep this directory, including its durable choice, across retries. Use a dedicated ballot
 //! connection. This example uses direct transport, which exposes network metadata.
+//! The operator driver adds `--resume [PEER_URL]` to retain a confirmed public envelope
+//! before dispatch and relay those exact bytes on retry. Each peer must serve the same seal.
+//! In resume mode exit 75 means the peer could not confirm handling. Retry after backoff.
 
 use std::{
     io::{self, BufRead, Write},
+    process::ExitCode,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use eyre::{Result, bail, ensure, eyre};
 use iroha::{
-    client::Client,
+    client::{AnonymousBallotPeerUnavailable, Client},
     config::Config,
     data_model::governance::anonymous_ballot::{
-        BALLOT_BOARD_RECORD_MAX_BYTES_V1, BallotChoiceV1, ParliamentBallotBoardRecordV1,
+        ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1, BALLOT_BOARD_RECORD_MAX_BYTES_V1, BallotChoiceV1,
+        ParliamentBallotBoardRecordV1,
     },
 };
-use iroha_fs::{PrivateDirectory, PublishMode};
+use iroha_fs::PrivateDirectory;
 use iroha_parliament_ballot::{
     ballot::CastingWindowStatusV1,
     board::BallotBoardV1,
     context::ScopedBallotContextV1,
     wallet::{
         BallotDisclosureAcknowledgementV1, BallotDisclosureV1, BallotPreparationOptionsV1,
-        CREDENTIAL_SECRET_BYTES, CredentialHandleV1, DisclosureStatementV1, JobOutcomeV1,
+        DisclosureStatementV1, JobOutcomeV1,
+        local::{
+            READY, checked_open_board_v1, checked_relay_v1, confirm_submission_v1,
+            persist_choice_v1,
+        },
         spawn_ballot_preparation_v1,
     },
 };
-use zeroize::Zeroizing;
-
-const INTENT: &str = "ballot-intent.nrt";
-// A V1 lock contains fixed-size fields and a Norito frame.
-const MAX_INTENT_BYTES: usize = 4096;
-
-fn checked_open_board(
-    seal: &ParliamentBallotBoardRecordV1,
-    current: ParliamentBallotBoardRecordV1,
-    now_ms: u64,
-) -> Result<BallotBoardV1> {
-    ensure!(
-        current.context == seal.context
-            && current.body_instance_id == seal.body_instance_id
-            && current.purpose == seal.purpose
-            && current.proposal_content_id == seal.proposal_content_id
-            && current.roster_root == seal.roster_root
-            && current.registration_mapping_digest == seal.registration_mapping_digest
-            && current.sealed_timestamp_ms == seal.sealed_timestamp_ms,
-        "the peer's board differs from the authenticated seal"
-    );
-    let board = BallotBoardV1::restore(current)?;
-    ensure!(
-        board.status_at(now_ms) == CastingWindowStatusV1::Open,
-        "casting is closed or has yet to open"
-    );
-    Ok(board)
-}
 
 fn read_choice(
     context: &ScopedBallotContextV1,
@@ -96,61 +77,66 @@ fn read_choice(
     Ok((choice, disclosure.acknowledge(&DisclosureStatementV1::ALL)?))
 }
 
-fn persist_choice(
-    directory: &PrivateDirectory,
-    context: &ScopedBallotContextV1,
-    choice: BallotChoiceV1,
-    acknowledgement: &BallotDisclosureAcknowledgementV1,
-) -> Result<CredentialHandleV1> {
-    let secret = directory.read("credential", CREDENTIAL_SECRET_BYTES)?;
-    let secret = secret
-        .as_slice()
-        .try_into()
-        .wrap_err("wrong credential length")?;
-    let previous = directory.read_optional(INTENT, MAX_INTENT_BYTES)?;
-    let mut handle = CredentialHandleV1::import_v1(
-        *context.body_context(),
-        secret,
-        previous.as_ref().map(|bytes| bytes.as_slice()),
-    )?;
-    let intent = handle.lock_choice_v1(context, choice, acknowledgement)?;
-    if previous.is_none() {
-        let record = Zeroizing::new(intent.record_bytes()?);
-        match directory.write_atomic(INTENT, &record, PublishMode::CreateNew) {
-            Ok(()) => {}
-            // Another invocation might have locked a different statement. Compare the
-            // stored bytes with this invocation's intent before releasing either proof.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
+fn relay_exit(result: Result<()>, resume: bool) -> Result<ExitCode> {
+    match result {
+        Ok(()) => {
+            println!("Peer returned 202. Confirm inclusion from the whole public board.");
+            Ok(ExitCode::SUCCESS)
         }
+        Err(error) if resume && error.is::<AnonymousBallotPeerUnavailable>() => {
+            eprintln!("Ballot peer unavailable. Recheck inclusion before retrying.");
+            Ok(ExitCode::from(75))
+        }
+        Err(error) => Err(error),
     }
-    directory.sync()?;
-    let record = directory.read(INTENT, MAX_INTENT_BYTES)?;
-    handle.confirm_choice_persisted_v1(&record)?;
-    Ok(handle)
 }
 
-fn main() -> Result<()> {
+// Consent, proving, mining and durable publication can each outlast the current
+// window. Never publish or dispatch after a closing time we already know.
+fn check_window(board: &BallotBoardV1, now: SystemTime) -> Result<()> {
+    let now_ms = now.duration_since(UNIX_EPOCH)?.as_millis().try_into()?;
+    ensure!(
+        board.status_at(now_ms) == CastingWindowStatusV1::Open,
+        "casting window closed before submission"
+    );
+    Ok(())
+}
+
+fn main() -> Result<ExitCode> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [config_path, directory_path] = args.as_slice() else {
-        bail!("usage: parliament_ballot_wallet CLIENT.toml WALLET_DIR");
+    let [config_path, directory_path, extra @ ..] = args.as_slice() else {
+        bail!("usage: parliament_ballot_wallet CLIENT.toml WALLET_DIR [--resume [PEER_URL]]");
     };
-    let config = Config::load_file(config_path)?;
-    // The SDK's public board read inherits generic headers. Begin with a fresh transport
-    // and discard every configured credential on both this read and the ballot POST.
+    let mut config = Config::load_file(config_path)?;
+    let resume = match extra {
+        [] => false,
+        [flag] if flag == "--resume" => true,
+        [flag, peer] if flag == "--resume" => {
+            config.torii_api_url = peer
+                .to_str()
+                .ok_or_else(|| eyre!("invalid peer URL"))?
+                .parse()?;
+            true
+        }
+        _ => bail!("expected --resume with at most one public peer URL"),
+    };
+    Client::validate_anonymous_ballot_endpoint(&config.torii_api_url)?;
+    config.basic_auth = None;
+    // Isolate the connection pool from seat registration. The SDK also omits all
+    // configured headers on both whole-record reads and the ballot POST.
     let mut builder = Client::builder(config).api_token(None);
     builder.headers.clear();
     let client = builder.build()?;
     let directory = PrivateDirectory::open(directory_path)?;
-    cast(
+    let result = cast(
         &client,
         &directory,
         &mut io::stdin().lock(),
         &mut io::stderr(),
         BallotPreparationOptionsV1::default(),
-    )?;
-    println!("Peer returned 202. Confirm inclusion from the whole public board.");
-    Ok(())
+        resume,
+    );
+    relay_exit(result, resume)
 }
 
 fn cast(
@@ -159,6 +145,7 @@ fn cast(
     input: &mut impl BufRead,
     output: &mut impl Write,
     options: BallotPreparationOptionsV1,
+    resume: bool,
 ) -> Result<()> {
     let bytes = directory.read("sealed-board.nrt", BALLOT_BOARD_RECORD_MAX_BYTES_V1)?;
     let seal: ParliamentBallotBoardRecordV1 = norito::decode_canonical(&bytes)?;
@@ -172,9 +159,25 @@ fn cast(
         .duration_since(UNIX_EPOCH)?
         .as_millis()
         .try_into()?;
-    let board = checked_open_board(&seal, norito::decode_canonical(&current)?, now_ms)?;
+    let board = checked_open_board_v1(&seal, norito::decode_canonical(&current)?, now_ms)?;
     let (choice, acknowledgement) = read_choice(board.context(), input, output)?;
-    let handle = persist_choice(directory, board.context(), choice, &acknowledgement)?;
+    let handle = persist_choice_v1(directory, board.context(), choice, &acknowledgement)?;
+    if resume
+        && let Some(bytes) =
+            directory.read_optional(READY, ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1)?
+    {
+        let submission = checked_relay_v1(bytes.to_vec(), board.context(), &handle, choice)?;
+        writeln!(
+            output,
+            "Type submit to relay the saved ballot, or cancel to stop."
+        )?;
+        output.flush()?;
+        let mut answer = String::new();
+        input.read_line(&mut answer)?;
+        ensure!(answer.trim_end() == "submit", "relay cancelled");
+        check_window(&board, SystemTime::now())?;
+        return client.submit_anonymous_ballot(submission.envelope());
+    }
     let job = spawn_ballot_preparation_v1(
         &handle,
         Arc::clone(board.context()),
@@ -199,6 +202,11 @@ fn cast(
         JobOutcomeV1::Discarded(_) => bail!("ballot preparation was cancelled"),
         JobOutcomeV1::WorkerPanicked => return Err(eyre!("ballot preparation worker failed")),
     };
+    if resume {
+        check_window(&board, SystemTime::now())?;
+        confirm_submission_v1(directory, &submission)?;
+    }
+    check_window(&board, SystemTime::now())?;
     client.submit_anonymous_ballot(submission.envelope())
 }
 
@@ -206,8 +214,12 @@ fn cast(
 mod tests {
     use iroha::data_model::governance::anonymous_ballot::{BallotScopeV1, NullifierV1};
     use iroha::http::{HttpTransport, Method, Response, TransportFuture, TransportRequest};
+    use iroha_fs::PublishMode;
     use iroha_parliament_ballot::ballot::{
         AdmissionScopeV1, AdmissionStateV1, precheck_admission_v1,
+    };
+    use iroha_parliament_ballot::wallet::{
+        CREDENTIAL_SECRET_BYTES, CredentialHandleV1, local::INTENT,
     };
     use std::{
         num::NonZeroUsize,
@@ -298,7 +310,7 @@ mod tests {
     #[test]
     fn board_requires_the_authenticated_seal_and_an_open_window() {
         let sealed = seal();
-        assert!(checked_open_board(&sealed, sealed.clone(), 0).is_err());
+        assert!(checked_open_board_v1(&sealed, sealed.clone(), 0).is_err());
         let mut opened = sealed.clone();
         let at = sealed.sealed_timestamp_ms + sealed.context.policy.binding.vote_notice_ms;
         opened.opening_at_ms = Some(at);
@@ -310,11 +322,17 @@ mod tests {
         let bytes = norito::core::to_bytes_bounded(&opened, BALLOT_BOARD_RECORD_MAX_BYTES_V1)
             .expect("Torii board response");
         let decoded = norito::decode_canonical(&bytes).expect("decode Torii frame");
-        assert!(checked_open_board(&sealed, decoded, at).is_ok());
+        let mut board = checked_open_board_v1(&sealed, decoded, at).expect("open board");
+        board.establish_casting_clock(11, at).expect("clock");
+        let closing = board.closing_ms().unwrap();
+        let time = |ms| UNIX_EPOCH + std::time::Duration::from_millis(ms);
+        check_window(&board, time(closing - 1)).expect("still open");
+        assert!(check_window(&board, time(closing)).is_err());
+        assert!(check_window(&board, time(closing + 1)).is_err());
         opened.context.list_digest = Digest512::new([0; 64]);
-        assert!(checked_open_board(&sealed, opened.clone(), at).is_err());
+        assert!(checked_open_board_v1(&sealed, opened.clone(), at).is_err());
         // Even matching expected bytes must pass the protocol's recomputation.
-        assert!(checked_open_board(&opened, opened.clone(), at).is_err());
+        assert!(checked_open_board_v1(&opened, opened.clone(), at).is_err());
     }
 
     #[test]
@@ -339,27 +357,29 @@ mod tests {
                 PublishMode::CreateNew,
             )
             .expect("credential");
-        let handle = persist_choice(&owner, context, choice, &acknowledgement).expect("new lock");
+        let handle =
+            persist_choice_v1(&owner, context, choice, &acknowledgement).expect("new lock");
         assert!(handle.is_choice_persisted());
         drop(owner);
         let owner = PrivateDirectory::open(&path).expect("re-open");
         assert_eq!(
-            persist_choice(&owner, context, choice, &acknowledgement)
+            persist_choice_v1(&owner, context, choice, &acknowledgement)
                 .expect("retry")
                 .choice_lock(),
             handle.choice_lock()
         );
-        assert!(persist_choice(&owner, context, BallotChoiceV1::Nay, &acknowledgement).is_err());
+        assert!(persist_choice_v1(&owner, context, BallotChoiceV1::Nay, &acknowledgement).is_err());
         owner
             .write_atomic(INTENT, b"truncated", PublishMode::Replace)
             .expect("corrupt test record");
-        assert!(persist_choice(&owner, context, choice, &acknowledgement).is_err());
+        assert!(persist_choice_v1(&owner, context, choice, &acknowledgement).is_err());
     }
 
-    #[derive(Debug)]
+    #[derive(Clone, Debug)]
     struct Peer {
         opened: BallotBoardV1,
-        handled: AtomicUsize,
+        handled: Arc<AtomicUsize>,
+        expected: Option<Vec<u8>>,
     }
 
     impl AdmissionStateV1 for Peer {
@@ -386,6 +406,10 @@ mod tests {
     }
 
     impl HttpTransport for Peer {
+        fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+            Some(Arc::new(self.clone()))
+        }
+
         fn send_blocking(&self, request: TransportRequest) -> Result<Response<Vec<u8>>> {
             let board = &self.opened;
             ensure!(
@@ -414,6 +438,12 @@ mod tests {
                         request.url.path() == "/v1/gov/anonymous-ballots",
                         "wrong submit route"
                     );
+                    if let Some(expected) = &self.expected {
+                        ensure!(
+                            request.body.as_slice() == expected,
+                            "relay changed the saved ballot"
+                        );
+                    }
                     let ballot = precheck_admission_v1(&request.body, self)?.verify_proof()?;
                     ballot.recheck(self)?;
                     ensure!(
@@ -432,7 +462,15 @@ mod tests {
     }
 
     fn wallet_with_peer(temp: &tempfile::TempDir) -> Result<(Client, PrivateDirectory, Arc<Peer>)> {
-        let sealed = seal();
+        peer_for_seal(temp, seal(), 1, None)
+    }
+
+    fn peer_for_seal(
+        temp: &tempfile::TempDir,
+        sealed: ParliamentBallotBoardRecordV1,
+        credential: u8,
+        expected: Option<Vec<u8>>,
+    ) -> Result<(Client, PrivateDirectory, Arc<Peer>)> {
         let owner = PrivateDirectory::open_or_create(temp.path().join("wallet"))?;
         owner.write_atomic(
             "sealed-board.nrt",
@@ -441,7 +479,7 @@ mod tests {
         )?;
         owner.write_atomic(
             "credential",
-            &[1; CREDENTIAL_SECRET_BYTES],
+            &[credential; CREDENTIAL_SECRET_BYTES],
             PublishMode::CreateNew,
         )?;
         let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/client.toml");
@@ -457,12 +495,103 @@ mod tests {
         });
         let peer = Arc::new(Peer {
             opened: BallotBoardV1::restore(opened)?,
-            handled: AtomicUsize::new(0),
+            handled: Arc::new(AtomicUsize::new(0)),
+            expected,
         });
         let mut builder = Client::builder(config).api_token(None);
         builder.headers.clear();
         let client = builder.http_transport(peer.clone()).build()?;
         Ok((client, owner, peer))
+    }
+
+    #[test]
+    fn resume_defers_only_peer_failures() -> Result<()> {
+        let unavailable = || Err(AnonymousBallotPeerUnavailable::Transport.into());
+        assert_eq!(relay_exit(unavailable(), true)?, ExitCode::from(75));
+        assert!(relay_exit(unavailable(), false).is_err());
+        assert!(relay_exit(Err(eyre!("relay cancelled")), true).is_err());
+        assert_eq!(relay_exit(Ok(()), true)?, ExitCode::SUCCESS);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_envelope_requires_a_matching_credential_choice_and_valid_stamp() -> Result<()> {
+        let vectors = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/governance/anonymous_ballot_http_v1");
+        let board = BallotBoardV1::restore(norito::decode_canonical(&std::fs::read(
+            vectors.join("board.nrt"),
+        )?)?)?;
+        let bytes = std::fs::read(vectors.join("ballot.nrt"))?;
+        let context = board.context();
+        let acknowledgement =
+            BallotDisclosureV1::for_context_v1(context).acknowledge(&DisclosureStatementV1::ALL)?;
+        let choice = BallotChoiceV1::Aye;
+        let mut handle = CredentialHandleV1::import_v1(
+            *context.body_context(),
+            &[0x40; CREDENTIAL_SECRET_BYTES],
+            None,
+        )?;
+        assert!(checked_relay_v1(bytes.clone(), context, &handle, choice).is_err());
+        let record = handle
+            .lock_choice_v1(context, choice, &acknowledgement)?
+            .record_bytes()?;
+        handle.confirm_choice_persisted_v1(&record)?;
+        let valid = checked_relay_v1(bytes.clone(), context, &handle, choice)?;
+        assert_eq!(valid.as_bytes(), bytes);
+        assert!(checked_relay_v1(bytes.clone(), context, &handle, BallotChoiceV1::Nay).is_err());
+        let mut modified = valid.envelope().envelope()?;
+        modified.ballot.stamp.nonce =
+            iroha::data_model::governance::anonymous_ballot::AdmissionNonceV1::new([0; 32]);
+        let modified = iroha::data_model::governance::anonymous_ballot::CanonicalAnonymousBallotEnvelopeV1::from_envelope(&modified)?;
+        assert!(checked_relay_v1(modified.as_bytes().to_vec(), context, &handle, choice).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_keeps_the_confirmed_envelope_for_an_exact_relay_after_restart() -> Result<()> {
+        let vectors = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/governance/anonymous_ballot_http_v1");
+        let mut sealed: ParliamentBallotBoardRecordV1 =
+            norito::decode_canonical(&std::fs::read(vectors.join("board.nrt"))?)?;
+        sealed.opening_at_ms = None;
+        sealed.opening = None;
+        sealed.casting_clock = None;
+        sealed.entries.clear();
+        sealed.closure = None;
+        let bytes = std::fs::read(vectors.join("ballot.nrt"))?;
+        let temp = tempfile::tempdir()?;
+        let (client, owner, peer) = peer_for_seal(&temp, sealed, 0x40, Some(bytes.clone()))?;
+        let context = peer.opened.context();
+        let acknowledgement =
+            BallotDisclosureV1::for_context_v1(context).acknowledge(&DisclosureStatementV1::ALL)?;
+        persist_choice_v1(&owner, context, BallotChoiceV1::Aye, &acknowledgement)?;
+        owner.write_atomic(READY, &bytes, PublishMode::CreateNew)?;
+        owner.sync()?;
+        drop(owner);
+        let relay = |mut input: &[u8]| {
+            cast(
+                &client,
+                &PrivateDirectory::open(temp.path().join("wallet"))?,
+                &mut input,
+                &mut Vec::new(),
+                BallotPreparationOptionsV1::default(),
+                true,
+            )
+        };
+        assert!(relay(b"nay\nsubmit\n").is_err());
+        assert!(
+            relay(b"aye\ncancel\n")
+                .unwrap_err()
+                .to_string()
+                .contains("relay cancelled")
+        );
+        assert_eq!(peer.handled.load(Ordering::SeqCst), 0);
+        relay(b"aye\nsubmit\n")?;
+        assert_eq!(peer.handled.swap(0, Ordering::SeqCst), 1);
+        // The previous pending entry disappeared without a committed ballot.
+        relay(b"aye\nsubmit\n")?;
+        assert_eq!(peer.handled.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]
@@ -477,12 +606,18 @@ mod tests {
                 &mut Vec::new(),
                 BallotPreparationOptionsV1 {
                     stamp_threads: NonZeroUsize::MIN
-                }
+                },
+                true
             )
             .is_err()
         );
         assert_eq!(peer.handled.load(Ordering::SeqCst), 0);
-        assert!(owner.read_optional(INTENT, MAX_INTENT_BYTES)?.is_some());
+        assert!(owner.read_optional(INTENT, 4096)?.is_some());
+        assert!(
+            owner
+                .read_optional(READY, ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1)?
+                .is_none()
+        );
         Ok(())
     }
 
@@ -499,6 +634,7 @@ mod tests {
             BallotPreparationOptionsV1 {
                 stamp_threads: NonZeroUsize::new(4).unwrap(),
             },
+            true,
         )?;
         assert_eq!(peer.handled.load(Ordering::SeqCst), 1);
         Ok(())

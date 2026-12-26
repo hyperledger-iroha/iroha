@@ -12,39 +12,7 @@ struct Host;
 
 impl native::TimeSource for Host {
     fn available_memory_bytes(&self) -> native::Result<u64> {
-        #[cfg(target_os = "macos")]
-        {
-            use std::process::Command;
-            let output = Command::new("/usr/bin/vm_stat")
-                .output()
-                .map_err(|e| native::Error::Rejected(e.to_string()))?;
-            let report = std::str::from_utf8(&output.stdout)
-                .map_err(|_| native::Error::Malformed("vm_stat"))?;
-            let lines = report.lines();
-            let page_bytes = lines
-                .clone()
-                .next()
-                .and_then(|s| s.split("page size of ").nth(1))
-                .and_then(|s| s.split_ascii_whitespace().next())
-                .and_then(|s| s.parse::<u64>().ok());
-            let pages = |name: &str| {
-                lines
-                    .clone()
-                    .find_map(|s| s.strip_prefix(name))
-                    .and_then(|s| s.trim().trim_end_matches('.').parse::<u64>().ok())
-            };
-            // Free and inactive are disjoint page queues. The native engine enforces its
-            // own operation-specific minimum and uses only the remaining space for tables.
-            return page_bytes
-                .zip(pages("Pages free:"))
-                .zip(pages("Pages inactive:"))
-                .and_then(|((size, free), inactive)| free.checked_add(inactive)?.checked_mul(size))
-                .filter(|n| *n > 0 && output.status.success())
-                .ok_or(native::Error::Unavailable("host memory measurement"));
-        }
-        #[cfg(not(target_os = "macos"))]
-        iroha_core_zk::kagemusha_wallet_capacity_v1::kagemusha_wallet_native_available_memory_v1()
-            .ok_or(native::Error::Unavailable("host memory measurement"))
+        host_available_memory_bytes()
     }
     fn prepared(&self, _: &[u8; 32], _: &[u8; 32]) -> native::Result<Reading> {
         Err(native::Error::Unavailable(
@@ -56,6 +24,43 @@ impl native::TimeSource for Host {
             "no time-enabled fixture operation",
         ))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn host_available_memory_bytes() -> native::Result<u64> {
+    use std::process::Command;
+    let output = Command::new("/usr/bin/vm_stat")
+        .output()
+        .map_err(|e| native::Error::Rejected(e.to_string()))?;
+    let report =
+        std::str::from_utf8(&output.stdout).map_err(|_| native::Error::Malformed("vm_stat"))?;
+    let lines = report.lines();
+    let page_bytes = lines
+        .clone()
+        .next()
+        .and_then(|s| s.split("page size of ").nth(1))
+        .and_then(|s| s.split_ascii_whitespace().next())
+        .and_then(|s| s.parse::<u64>().ok());
+    let pages = |name: &str| {
+        lines
+            .clone()
+            .find_map(|s| s.strip_prefix(name))
+            .and_then(|s| s.trim().trim_end_matches('.').parse::<u64>().ok())
+    };
+    // Free and inactive are disjoint page queues. The native engine enforces its
+    // own operation-specific minimum and uses only the remaining space for tables.
+    page_bytes
+        .zip(pages("Pages free:"))
+        .zip(pages("Pages inactive:"))
+        .and_then(|((size, free), inactive)| free.checked_add(inactive)?.checked_mul(size))
+        .filter(|n| *n > 0 && output.status.success())
+        .ok_or(native::Error::Unavailable("host memory measurement"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_available_memory_bytes() -> native::Result<u64> {
+    iroha_core_zk::kagemusha_wallet_capacity_v1::kagemusha_wallet_native_available_memory_v1()
+        .ok_or(native::Error::Unavailable("host memory measurement"))
 }
 
 #[derive(Clone)]

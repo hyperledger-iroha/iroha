@@ -1,5 +1,7 @@
 //! Governance route and conversion tests.
 
+mod client_contract;
+
 use super::*;
 use crate::routing::MaybeTelemetry;
 use axum::body::Bytes;
@@ -34,8 +36,10 @@ use iroha_primitives::nonzero;
 use iroha_primitives::numeric::Quantity;
 use iroha_test_samples::ALICE_ID;
 use std::sync::Arc;
-const ACCOUNT_AUTHORITY: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
-const ACCOUNT_OWNER_ALT: &str = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
+const ACCOUNT_AUTHORITY: &str =
+    "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
+const ACCOUNT_OWNER_ALT: &str =
+    "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8";
 
 #[test]
 fn governance_capability_proposal_kinds_match_the_first_release_inventory() {
@@ -97,6 +101,7 @@ fn first_release_capabilities_expose_only_attempt_based_parliament() {
             "/v1/gov/parliament/attempts/{governance_attempt_id}",
             "/v1/gov/parliament/attempts/{governance_attempt_id}/plan",
             "/v1/gov/parliament/transitions/draft",
+            "/v1/gov/parliament/attempts",
         ]
     );
     assert!(!capabilities.contains("\"/v1/gov/parliament/ballots\".to_owned()"));
@@ -198,6 +203,42 @@ async fn parliament_draft_handlers_frame_exact_native_instructions() {
         transition_instruction.transition.digest_v1(),
         expected_digest
     );
+}
+/// The SDK builds these member instructions locally. Its builder, the JavaScript codec and this
+/// draft handler each check the same frames.
+#[tokio::test]
+async fn parliament_member_transition_drafts_match_the_sdk_instructions() {
+    let fixture: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../../fixtures/governance/parliament_member_transitions_v1.json"
+    ))
+    .expect("shared member-transition fixture");
+    let cases = fixture["cases"].as_array().expect("cases");
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let request = ParliamentTransitionDraftRequestV1 {
+            version: PARLIAMENT_API_VERSION_V1,
+            governance_attempt_id: norito::json::from_value(case["governance_attempt_id"].clone())
+                .expect("attempt ID"),
+            transition: norito::json::from_value(case["transition"].clone())
+                .expect("member transition"),
+        };
+        let drafted = handle_gov_parliament_transition_draft(NoritoJson(request))
+            .await
+            .expect("draft member transition")
+            .0;
+        assert_eq!(drafted.tx_instructions.len(), 1);
+        let instruction = &drafted.tx_instructions[0];
+        assert_eq!(
+            Some(instruction.wire_id.as_str()),
+            fixture["wire_id"].as_str()
+        );
+        assert_eq!(
+            Some(instruction.payload_hex.as_str()),
+            case["payload_hex"].as_str(),
+            "{:?}",
+            case["name"]
+        );
+    }
 }
 #[tokio::test]
 async fn parliament_attempt_draft_enforces_the_end_to_end_retry_ceiling() {
@@ -1069,18 +1110,15 @@ async fn protected_namespaces_set_drafts_transaction_without_mutating_state() {
     assert!(!after.found);
     assert!(after.namespaces.is_empty());
 }
-#[tokio::test]
-async fn protected_namespaces_get_rejects_a_present_malformed_policy() {
+/// A state whose committed protected-namespace policy has exactly this payload.
+fn state_with_protected_namespaces(payload: iroha_primitives::json::Json) -> Arc<State> {
     let (state, _queue, _chain_id) = mk_basic_context();
     let id = iroha_data_model::parameter::CustomParameterId::new(
         iroha_core::smartcontracts::code::PROTECTED_CONTRACT_NAMESPACES_PARAMETER
             .parse()
             .expect("protected namespace parameter id"),
     );
-    let parameter = iroha_data_model::parameter::custom::CustomParameter::new(
-        id,
-        iroha_primitives::json::Json::new("apps"),
-    );
+    let parameter = iroha_data_model::parameter::custom::CustomParameter::new(id, payload);
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block = state.block(header);
     let mut transaction = block.transaction();
@@ -1091,8 +1129,34 @@ async fn protected_namespaces_get_rejects_a_present_malformed_policy() {
     transaction.apply();
     block
         .commit_world_overlay_for_testing()
-        .expect("commit malformed protected namespace fixture");
-
+        .expect("commit protected namespace fixture");
+    state
+}
+#[test]
+fn protected_namespaces_get_reports_an_unfinished_read_as_retryable() {
+    let state =
+        state_with_protected_namespaces(iroha_primitives::json::Json::new(vec!["apps".to_owned()]));
+    let read = || futures::executor::block_on(handle_gov_protected_get(state.clone()));
+    let no_allocation =
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let error = norito::with_decode_limits_scope(no_allocation, read)
+        .expect_err("the policy cannot be read without allocating");
+    assert!(
+        matches!(
+            &error,
+            crate::Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            ))
+        ),
+        "a valid policy must not be reported as malformed: {error:?}"
+    );
+    let JsonBody(policy) = read().expect("the same policy is readable");
+    assert!(policy.found);
+    assert_eq!(policy.namespaces, ["apps"]);
+}
+#[tokio::test]
+async fn protected_namespaces_get_rejects_a_present_malformed_policy() {
+    let state = state_with_protected_namespaces(iroha_primitives::json::Json::new("apps"));
     let error = handle_gov_protected_get(state)
         .await
         .expect_err("malformed persisted policy must not project as an empty policy");
@@ -2661,6 +2725,7 @@ async fn governed_contract_read_serializes_exact_missing_shape() {
     .expect("inactive contract address");
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let response = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2717,6 +2782,7 @@ async fn governed_contract_read_retains_inactive_lifecycle_projection() {
 
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let response = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2779,6 +2845,7 @@ async fn governed_contract_read_verifies_real_artifact_and_exact_active_shape() 
     let (contract_address, expected_code_hash) = install_governed_contract_for_test(&harness);
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let response = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2830,6 +2897,55 @@ async fn governed_contract_read_verifies_real_artifact_and_exact_active_shape() 
     );
 }
 #[tokio::test]
+async fn governed_contract_read_does_not_need_state_execution_credit() {
+    let harness = mk_governance_harness(true);
+    let (address, _) = install_governed_contract_for_test(&harness);
+    let owner = crate::history_producer::HistoryProducerOwner::for_test();
+    let state_pool = harness.state.ivm_execution_budget();
+    let limit = state_pool.limit_bytes();
+    state_pool.set_limit_bytes(0);
+    let endpoint = crate::EndpointExecution::for_test();
+    let read = handle_gov_contract_get(
+        &endpoint,
+        harness.state.clone(),
+        axum::extract::Path(address.to_string()),
+        owner.allocation_context(),
+    )
+    .await;
+    state_pool.set_limit_bytes(limit);
+    assert!(
+        read.expect("manifest verification must use Torii credit")
+            .0
+            .found
+    );
+    assert_eq!(endpoint.budget().reserved_bytes(), 0);
+
+    let held = endpoint
+        .budget()
+        .try_reserve_bytes(endpoint.budget().limit_bytes())
+        .unwrap();
+    let request = || {
+        handle_gov_contract_get(
+            &endpoint,
+            harness.state.clone(),
+            axum::extract::Path(address.to_string()),
+            owner.allocation_context(),
+        )
+    };
+    assert!(matches!(
+        request().await,
+        Err(crate::Error::Query(
+            iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded
+            )
+        ))
+    ));
+    assert!(state_pool.try_reserve_bytes(1).is_ok());
+    drop(held);
+    assert!(request().await.unwrap().0.found);
+}
+
+#[tokio::test]
 async fn governed_contract_read_preserves_manifest_frame_allocation_refusal() {
     let harness = mk_governance_harness(true);
     let (contract_address, _) = install_governed_contract_for_test(&harness);
@@ -2843,6 +2959,7 @@ async fn governed_contract_read_preserves_manifest_frame_allocation_refusal() {
     )
     .expect("fund refusal test counter");
     let error = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         &context,
@@ -2883,6 +3000,7 @@ async fn governed_contract_read_obeys_committed_manifest_frame_bound() {
         .expect("commit smaller fixture frame bound");
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let error = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2924,6 +3042,7 @@ async fn governed_contract_read_rejects_incomplete_active_state() {
         .expect("commit incomplete fixture");
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let error = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -2970,6 +3089,7 @@ async fn governed_contract_read_rejects_removed_manifest_provenance() {
         .expect("commit corrupted manifest fixture");
     let owner = crate::history_producer::HistoryProducerOwner::for_test();
     let error = handle_gov_contract_get(
+        &crate::EndpointExecution::for_test(),
         harness.state,
         axum::extract::Path(contract_address.to_string()),
         owner.allocation_context(),
@@ -3232,7 +3352,10 @@ async fn anonymous_parliament_drafts_frame_only_the_requested_registered_instruc
             RegistrationAuthorizationV1, RegistrationProofBytesV1,
             SubmitAnonymousParliamentTransitionV1,
         },
-        types::{BodyElectionAttemptId, GovernanceAttemptId},
+        types::{BodyElectionAttemptId, GovernanceAttemptId, RuntimeUpgradeProposal},
+    };
+    use iroha_data_model::runtime::lifecycle::{
+        ChangeSetId, RuntimeNoticeV1, RuntimeUpgradeActionV1,
     };
     let app = mk_native_app_state_for_tests();
     let remote = ConnectInfo("127.0.0.1:44123".parse().unwrap());
@@ -3298,6 +3421,28 @@ async fn anonymous_parliament_drafts_frame_only_the_requested_registered_instruc
         assert_eq!(draft.wire_id, wire_id);
         assert_eq!(hex::decode(draft.payload_hex).unwrap(), frame);
     }
+    let runtime = CreateAnonymousParliamentAttemptV1 {
+        proposal: ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
+            proposal_operator: ALICE_ID.clone(),
+            action: RuntimeUpgradeActionV1::Cancel(ChangeSetId([9; 32])),
+            notice: RuntimeNoticeV1 {
+                blocks: 0,
+                ms: 0,
+                approval_cushion_ms: 0,
+            },
+            proposed_ms: 0,
+        }),
+        attempt_sequence: 0,
+    };
+    let error = anonymous_drafts::attempt(
+        State(app.clone()),
+        HeaderMap::new(),
+        remote,
+        NoritoJson(runtime),
+    )
+    .await
+    .expect_err("generic creation must not draft a caller-selected runtime notice");
+    assert!(format!("{error:?}").contains("original signed runtime creator"));
     let mut bad_attempt = attempt;
     bad_attempt.attempt_sequence = MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1 + 1;
     assert!(
@@ -3334,4 +3479,77 @@ async fn anonymous_parliament_drafts_frame_only_the_requested_registered_instruc
         .await
         .is_err()
     );
+}
+
+/// These vectors pin the public SDK request bytes to the registered instruction.
+/// The repeated proof byte is a structural fixture only. It cannot authorize a seat.
+#[test]
+fn anonymous_parliament_sdk_drafts_match_the_registered_instructions() {
+    use iroha_data_model::governance::anonymous_ballot::{
+        CreateAnonymousParliamentAttemptV1, RegisterParliamentCredentialV1,
+        SubmitAnonymousParliamentTransitionV1,
+    };
+    use iroha_torii_shared::route_catalog::runtime_governance as routes;
+    let fixtures: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../../fixtures/governance/anonymous_ballot_http_v1/drafts.json"
+    ))
+    .unwrap();
+    for (family, route) in [
+        ("attempts", routes::GOV_ANONYMOUS_PARLIAMENT_ATTEMPT_DRAFT),
+        (
+            "transitions",
+            routes::GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT,
+        ),
+        (
+            "credentials",
+            routes::GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT,
+        ),
+    ] {
+        let fixture = &fixtures[family];
+        assert_eq!(fixture["path"].as_str(), Some(route.path()));
+        let mut request = fixture["request"].clone();
+        let expected = if family == "credentials" {
+            let proof = vec![
+                u8::try_from(fixture["proof_byte"].as_u64().unwrap()).unwrap();
+                usize::try_from(fixture["proof_bytes"].as_u64().unwrap()).unwrap()
+            ];
+            request
+                .get_mut("registration")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert(
+                    "proof".into(),
+                    base64::engine::general_purpose::STANDARD
+                        .encode(&proof)
+                        .into(),
+                );
+            let mut bytes = hex::decode(fixture["payload_prefix_hex"].as_str().unwrap()).unwrap();
+            bytes.extend(proof);
+            bytes
+        } else {
+            hex::decode(fixture["payload_hex"].as_str().unwrap()).unwrap()
+        };
+        let instruction: InstructionBox = match family {
+            "attempts" => norito::json::from_value::<CreateAnonymousParliamentAttemptV1>(request)
+                .unwrap()
+                .into(),
+            "transitions" => {
+                norito::json::from_value::<SubmitAnonymousParliamentTransitionV1>(request)
+                    .unwrap()
+                    .into()
+            }
+            "credentials" => norito::json::from_value::<RegisterParliamentCredentialV1>(request)
+                .unwrap()
+                .into(),
+            _ => unreachable!(),
+        };
+        let (wire_id, frame) =
+            iroha_data_model::isi::framed_instruction_payload(&instruction).unwrap();
+        assert_eq!(fixture["wire_id"].as_str(), Some(wire_id));
+        assert!(
+            frame == expected,
+            "SDK {family} frame differs from the registered instruction"
+        );
+    }
 }

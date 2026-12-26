@@ -10,10 +10,10 @@ use crate::{state::StateTransaction, zk, zk_guardrails::guardrails_from_config};
 use iroha_config::parameters::actual::VerifyingKeyRef;
 use iroha_crypto::Hash;
 use iroha_data_model::{
+    account::AccountId,
     kaigi::{
-        KAIGI_STALE_ROSTER_ROOT_ERROR_V1, KAIGI_STALE_USAGE_CONTEXT_ERROR_V1,
-        KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiRecord,
-        scalar::KaigiAuthorizationScalarV1,
+        KAIGI_STALE_ROSTER_ROOT_ERROR_V1, KAIGI_STALE_USAGE_CONTEXT_ERROR_V1, KaigiId,
+        KaigiParticipantCommitment, KaigiParticipantNullifier, scalar::KaigiAuthorizationScalarV1,
     },
     proof::{ProofBox, VerifyingKeyId},
     zk::{BackendTag, OpenVerifyEnvelope},
@@ -30,7 +30,7 @@ pub struct PrivacyArtifacts<'a> {
     pub commitment: Option<&'a KaigiParticipantCommitment>,
     /// Exact action nullifier.
     pub nullifier: Option<&'a KaigiParticipantNullifier>,
-    /// Roster root used by the proof.
+    /// Global roster root for host actions or subject-specific pre-state digest.
     pub roster_root: Option<&'a Hash>,
     /// Canonical Norito `OpenVerifyEnvelope`.
     pub proof: Option<&'a [u8]>,
@@ -70,9 +70,17 @@ pub fn verify_authorization(
     }
     let root = artifacts
         .roster_root
-        .ok_or_else(|| privacy_error("privacy mode requires roster root"))?;
+        .ok_or_else(|| privacy_error("privacy mode requires the authorization pre-state digest"))?;
     if root.as_ref() != &context.pre_roster_root {
-        return Err(privacy_error(KAIGI_STALE_ROSTER_ROOT_ERROR_V1));
+        use kaigi_zk::authorization_v1::KaigiAuthorizationActionV1::{
+            HostCreate, HostEnd, Join, Leave,
+        };
+        return Err(privacy_error(match context.action {
+            Join | Leave => {
+                "Kaigi authorization digest differs from authenticated participant standing"
+            }
+            HostCreate | HostEnd => KAIGI_STALE_ROSTER_ROOT_ERROR_V1,
+        }));
     }
     let proof = artifacts
         .proof
@@ -124,13 +132,29 @@ pub fn verify_authorization(
     )
 }
 
+/// One usage segment as the ledger holds it, for a call in either store.
+#[derive(Debug)]
+pub struct UsageStatement<'a> {
+    /// Name of the call.
+    pub call: &'a KaigiId,
+    /// Account that created the call.
+    pub host: &'a AccountId,
+    /// The host's stored opening commitment.
+    pub host_commitment: &'a KaigiParticipantCommitment,
+    /// Pre-state digest that the host's proofs bind.
+    pub pre_roster_root: Hash,
+    /// Number of segments recorded before this one.
+    pub segment_index: u32,
+    /// Length of the segment.
+    pub duration_ms: u64,
+    /// Reporting units of the segment.
+    pub billed_gas: u64,
+}
+
 /// Check the final usage relation against the stored host and ledger segment.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_usage_commitment(
     state: &mut StateTransaction<'_, '_>,
-    record: &KaigiRecord,
-    duration_ms: u64,
-    billed_gas: u64,
+    statement: &UsageStatement<'_>,
     proof: Option<&[u8]>,
     commitment: &KaigiAuthorizationScalarV1,
 ) -> Result<(), Error> {
@@ -142,24 +166,22 @@ pub fn verify_usage_commitment(
         KAIGI_USAGE_CIRCUIT_ID_V1, KAIGI_USAGE_INSTANCE_ROWS_V1, KaigiUsageContextV1,
         KaigiUsageOutputsV1, KaigiUsagePublicInputsV1,
     };
-    let host = record
-        .host_commitment
-        .as_ref()
-        .ok_or_else(|| privacy_error("private usage requires its original host commitment"))?;
     let network = *state.network_id();
-    let identities =
-        KaigiAuthorizationIdentitiesV1::new(network, &record.id, &record.host, &record.host)
-            .map_err(|error| {
-                privacy_error(format!("cannot bind canonical usage identities: {error}"))
-            })?;
+    let identities = KaigiAuthorizationIdentitiesV1::new(
+        network,
+        statement.call,
+        statement.host,
+        statement.host,
+    )
+    .map_err(|error| privacy_error(format!("cannot bind canonical usage identities: {error}")))?;
     let context = KaigiUsageContextV1 {
         network_id: *network.as_bytes(),
         call_id: identities.call_id.words(),
         host_id: identities.host_id.words(),
-        pre_roster_root: record.roster_root().into(),
-        segment_index: record.segments_recorded,
-        duration_ms,
-        billed_gas,
+        pre_roster_root: statement.pre_roster_root.into(),
+        segment_index: statement.segment_index,
+        duration_ms: statement.duration_ms,
+        billed_gas: statement.billed_gas,
     };
     context
         .validate()
@@ -198,8 +220,10 @@ pub fn verify_usage_commitment(
             "Kaigi usage requires exactly 21 instance rows",
         ));
     }
-    let host_commitment = Option::<Fp>::from(Fp::from_repr(host.commitment.to_le_bytes()))
-        .ok_or_else(|| privacy_error("host commitment is not a canonical Pasta scalar"))?;
+    let host_commitment = Option::<Fp>::from(Fp::from_repr(
+        statement.host_commitment.commitment.to_le_bytes(),
+    ))
+    .ok_or_else(|| privacy_error("host commitment is not a canonical Pasta scalar"))?;
     let usage_commitment = Option::<Fp>::from(Fp::from_repr(commitment.to_le_bytes()))
         .ok_or_else(|| privacy_error("usage commitment is not a canonical Pasta scalar"))?;
     let expected = KaigiUsagePublicInputsV1 {
@@ -441,8 +465,7 @@ mod tests {
                 &record.host,
                 &host,
                 0,
-                KaigiAuthorizationActionV1::HostCreate,
-                &record.roster_root(),
+                iroha_core_zk::kaigi_client_v1::KaigiAuthorizationStateV1::HostCreate,
             )
             .unwrap();
             tx.zk.kaigi_usage_vk = tx.zk.kaigi_authorization_vk.clone();
@@ -459,9 +482,15 @@ mod tests {
                 0 => verify_authorization(&mut tx, &artifacts, &context, None),
                 1 => verify_usage_commitment(
                     &mut tx,
-                    &record,
-                    1,
-                    1,
+                    &UsageStatement {
+                        call: &record.id,
+                        host: &record.host,
+                        host_commitment: record.host_commitment.as_ref().unwrap(),
+                        pre_roster_root: record.roster_root(),
+                        segment_index: record.segments_recorded,
+                        duration_ms: 1,
+                        billed_gas: 1,
+                    },
                     Some(&fixture.proof),
                     &fixture.commitment.commitment,
                 ),

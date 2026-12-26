@@ -395,8 +395,10 @@ run_sdk_test() {
   local start
   start=$(date +%s)
   echo "[sorafs-sdk][${sdk}] running ${label}..."
+  # Record the suite's status without disabling errexit inside it: the subshell
+  # stops at the first failing command, so a later command cannot hide it.
   set +e
-  "$@"
+  ( set -e; "$@" )
   local exit_code=$?
   set -e
   local duration status command_str
@@ -477,7 +479,7 @@ PY
 run_javascript_parity() {
   local sdk_root="${REPO_ROOT}/javascript/iroha_js"
   local native_artifact="${sdk_root}/native/iroha_js_host.node"
-  local native_manifest="${RUN_DIR}/node-native-abi33.json"
+  local native_manifest="${RUN_DIR}/node-native-abi.json"
   local node_binary native_target
 
   node_binary="$(command -v node)"
@@ -491,20 +493,17 @@ run_javascript_parity() {
       mktemp -d "${TMPDIR:-/tmp}/iroha-sorafs-js-native-target.XXXXXX"
     )"
     trap 'rm -rf -- "${native_build_target}"' EXIT
-    native_build_target="$(cd "${native_build_target}" && pwd -P)"
     native_cargo="$(rustup which cargo)"
     native_rustc="$(rustup which rustc)"
     native_rustdoc="$(rustup which rustdoc)"
 
     # The shared Apple job envelope is not the stock JavaScript compiler envelope.
     unset RUSTC_BOOTSTRAP
-    unset CARGO_PROFILE_DEV_DEBUG CARGO_BUILD_WARNINGS
-    if [[ "$(uname -s)" == Darwin ]]; then
-      export MACOSX_DEPLOYMENT_TARGET=13.0
-    fi
     cd "${sdk_root}"
+    # One test file for each Node call: Node exits 0 when only some of several files exist.
     npm ci
-    "${node_binary}" --test "${REPO_ROOT}/scripts/tests/sorafs_javascript_child_contract_test.mjs" "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"
+    "${node_binary}" --test "${REPO_ROOT}/scripts/tests/sorafs_javascript_child_contract_test.mjs"
+    "${node_binary}" --test "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"
     CARGO_BUILD_JOBS=1 \
       CARGO_INCREMENTAL=0 \
       CARGO_NET_OFFLINE=true \

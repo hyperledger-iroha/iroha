@@ -35,6 +35,7 @@ fn fixture() -> (ChildRuntimeAdminStateV1, Vec<KeyPair>) {
                 notice: RuntimeUpgradePolicyV1 {
                     activation: notice,
                     disable: notice,
+                    support_window_blocks: std::num::NonZeroU64::MIN,
                 },
                 provenance: None,
             },
@@ -170,6 +171,27 @@ fn exact_threshold_certificate_and_instruction_round_trip() {
     assert_eq!(
         certificate.plan.id().unwrap(),
         certificate.plan.clone().id().unwrap()
+    );
+}
+
+#[test]
+fn support_window_is_part_of_child_policy_order_and_signed_identity() {
+    let (mut state, keys) = fixture();
+    let previous = state.policy.clone();
+    let signed = certificate(&state, &keys[..2]);
+    state.policy.notice.support_window_blocks = std::num::NonZeroU64::new(2).unwrap();
+    assert!(previous < state.policy);
+    assert_ne!(previous.id().unwrap(), state.policy.id().unwrap());
+    assert!(matches!(
+        signed.verify_against(&state, 6),
+        Err(ChildAdminErrorV1::PolicyMismatch)
+    ));
+    let renewed = certificate(&state, &keys[..2]);
+    renewed.verify_against(&state, 6).unwrap();
+    let bytes = norito::to_bytes(&state).unwrap();
+    assert_eq!(
+        norito::decode_from_bytes::<ChildRuntimeAdminStateV1>(&bytes).unwrap(),
+        state
     );
 }
 

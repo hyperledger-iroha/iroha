@@ -54,8 +54,6 @@ use std::num::NonZeroU64;
 pub(super) const UNIVERSAL_DOMAIN: &str = "universal.universal";
 const NEXUS_DOMAIN: &str = "nexus.universal";
 const IVM_DOMAIN: &str = "ivm.universal";
-/// Domain separator of the keyless protocol custody account (gas, fees, stake escrow, slashes).
-const GAS_ACCOUNT_DOMAIN: &[u8] = b"iroha:localnet:gas-custody:v1";
 const FEE_ASSET_SCALE: u32 = 9;
 /// XOR minted to the client signer for fees and developer workloads.
 const CLIENT_BALANCE: u64 = 1_000_000_000;
@@ -137,14 +135,7 @@ fn build(inputs: &Inputs<'_>) -> Result<RawGenesisTransaction> {
     // The managed engine recognizes a plain developer network by this one client marker.
     genesis =
         service_authorities::append_profile(genesis, request.service_profile(), inputs.client)?;
-    genesis = apply_parameter_overrides(
-        genesis,
-        opts.peers,
-        Some(request.block_cadence_ms),
-        opts.consensus_mode,
-        opts.npos_epoch_blocks,
-        opts.perf_profile,
-    )?;
+    genesis = apply_parameter_overrides(genesis, request)?;
     genesis = genesis
         .into_builder()
         .append_parameter(Parameter::Custom(CustomParameter::new(
@@ -168,13 +159,7 @@ fn build(inputs: &Inputs<'_>) -> Result<RawGenesisTransaction> {
     if inputs.authorities.is_some() {
         genesis = publication_client::append_namespace(genesis, &genesis_account, inputs.client)?;
     }
-    ensure!(
-        genesis
-            .crypto_admission_policy()
-            .allows(iroha_crypto::Algorithm::BlsNormal),
-        "localnet genesis validator account controllers require explicitly allowing bls_normal"
-    );
-    Ok(genesis)
+    crate::sora_network::validate_localnet_crypto_policy(genesis, request.validator_algorithm)
 }
 
 fn sign_and_publish(
@@ -205,6 +190,7 @@ fn sign_and_publish(
     // even where custom JSON payloads change key order across a JSON round trip.
     let persisted = RawGenesisTransaction::from_path(&json_path)
         .wrap_err("failed to reload persisted genesis.json before signing")?;
+    crate::sora_network::ensure_generated_key_policy(&persisted, &config.sumeragi)?;
     let key_pair = KeyPair::new(genesis_public_key.clone(), genesis_private_key.0.clone())
         .wrap_err("make genesis key pair")?;
     let (bound, block, nexus_context) =
@@ -270,10 +256,10 @@ fn sign_and_publish(
 
 /// Keyless protocol custody: no signing key exists for it, even with a public genesis key.
 fn gas_account_id(genesis_public_key: &PublicKey) -> AccountId {
-    AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-        GAS_ACCOUNT_DOMAIN,
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::LOCALNET_GAS_CUSTODY,
         &[genesis_public_key.to_string().as_bytes()],
-    ))
+    )
 }
 
 fn xor_asset_definition_id() -> AssetDefinitionId {
@@ -596,16 +582,48 @@ fn set_topology(genesis: RawGenesisTransaction, peers: &[Peer]) -> Result<RawGen
         .build_raw()
 }
 
+/// Reserve space in fresh developer networks for the single all-edge DKG install.
+/// The voted block size, availability limit and non-transaction reserve stay fixed.
+/// This never changes a running chain or a public genesis.
+fn size_beacon_install(
+    parameters: &mut Parameters,
+    algorithm: Algorithm,
+    peers: NonZeroU16,
+) -> Result<()> {
+    use iroha_data_model::parameter::system::BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+
+    if algorithm != Algorithm::MlDsa {
+        return Ok(());
+    }
+    let install = iroha_core::state::ml_dsa_beacon_install_budget_v1(peers.get())
+        .and_then(|size| u64::try_from(size).ok())
+        .ok_or_else(|| eyre!("invalid ML-DSA beacon committee size"))?;
+    let global = parameters
+        .sumeragi
+        .max_block_bytes
+        .get()
+        .checked_sub(BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES)
+        .ok_or_else(|| eyre!("localnet block cannot include the beacon installation"))?;
+    // The Core admission ceiling is conservative. Even a certificate below it
+    // must fit the actual transaction and signed availability payload.
+    let limit = NonZeroU64::new(install.min(u64::from(global)))
+        .ok_or_else(|| eyre!("localnet has no transaction payload capacity"))?;
+    parameters.transaction.max_tx_bytes = parameters.transaction.max_tx_bytes.max(limit);
+    parameters.transaction.max_decompressed_bytes =
+        parameters.transaction.max_decompressed_bytes.max(limit);
+    Ok(())
+}
+
 /// Apply the developer chain parameters: block cadence and size, IVM gas, and `NPoS` sizing.
 fn apply_parameter_overrides(
     genesis: RawGenesisTransaction,
-    peers: NonZeroU16,
-    block_cadence_ms: Option<u64>,
-    consensus_mode: SumeragiConsensusMode,
-    epoch_blocks: Option<NonZeroU64>,
-    perf_profile: Option<LocalnetPerfProfile>,
+    request: &Request<'_>,
 ) -> Result<RawGenesisTransaction> {
-    let npos = consensus_mode == SumeragiConsensusMode::Npos;
+    let peers = request.opts.peers;
+    let epoch_blocks = request.opts.npos_epoch_blocks;
+    let perf_profile = request.opts.perf_profile;
+    let npos = request.opts.consensus_mode == SumeragiConsensusMode::Npos;
+    let cadence = NonZeroU64::new(request.block_cadence_ms).expect("validated non-zero cadence");
     let mut parameters = genesis
         .effective_parameters()
         .wrap_err("generated localnet genesis must have one structured parameter block")?;
@@ -619,11 +637,9 @@ fn apply_parameter_overrides(
         parameters.block.max_transactions =
             NonZeroU64::new(BLOCK_MAX_TRANSACTIONS).expect("block max transactions is nonzero");
     }
-    if let Some(cadence) = block_cadence_ms {
-        parameters.sumeragi.block_cadence_ms =
-            NonZeroU64::new(cadence).expect("validated non-zero block cadence");
-    }
+    parameters.sumeragi.block_cadence_ms = cadence;
     if npos {
+        size_beacon_install(&mut parameters, request.validator_algorithm, peers)?;
         let mut npos_parameters = parameters
             .custom()
             .get(&SumeragiNposParameters::parameter_id())
@@ -672,11 +688,7 @@ fn apply_parameter_overrides(
             .expect("localnet gas-rate payload must be valid JSON"),
         )));
     }
-    let mut builder = genesis.into_builder();
-    if let Some(cadence) = block_cadence_ms {
-        builder = builder
-            .with_block_cadence_ms(NonZeroU64::new(cadence).expect("validated non-zero cadence"));
-    }
+    let mut builder = genesis.into_builder().with_block_cadence_ms(cadence);
     for parameter in parameters
         .parameters()
         .filter(|parameter| !original.contains(parameter))
@@ -838,4 +850,39 @@ fn bootstrap_npos(
         });
     }
     builder.build_raw()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ml_dsa_install_sizing_preserves_the_block_reserve_and_other_profiles() {
+        use iroha_data_model::parameter::system::BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+
+        let original = Parameters::default();
+        for seats in [4, 7, 10, 13, 16, 19, 22, 25, 28, 31] {
+            let peers = NonZeroU16::new(seats).unwrap();
+            let mut parameters = original.clone();
+            size_beacon_install(&mut parameters, Algorithm::BlsNormal, peers).unwrap();
+            assert_eq!(parameters, original);
+            size_beacon_install(&mut parameters, Algorithm::MlDsa, peers).unwrap();
+            let available = original.sumeragi.max_block_bytes.get()
+                - BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+            let bytes = parameters.transaction.max_tx_bytes;
+            assert_eq!(parameters.transaction.max_decompressed_bytes, bytes);
+            assert_eq!(parameters.sumeragi, original.sumeragi);
+            assert!(bytes.get() <= u64::from(available));
+            if seats <= 19 {
+                assert_eq!(parameters, original);
+            } else if seats == 31 {
+                assert_eq!(bytes.get(), u64::from(available));
+            } else {
+                assert!(bytes > original.transaction.max_tx_bytes);
+            }
+        }
+        for seats in [1, 5, 32, u16::MAX] {
+            assert!(iroha_core::state::ml_dsa_beacon_install_budget_v1(seats).is_none());
+        }
+    }
 }

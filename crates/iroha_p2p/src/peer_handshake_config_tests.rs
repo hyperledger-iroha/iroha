@@ -800,6 +800,30 @@ fn revocation_store_capacity_fails_closed_without_forgetting_replays() {
         "purge should not drop non-expired entries"
     );
 }
+/// The peer is not at fault, so its ticket must not be called expired.
+#[test]
+fn a_replay_store_from_a_clock_that_was_ahead_names_the_cause() {
+    let config = in_memory_puzzle_replay_config();
+    let transcript = test_admission_transcript();
+    let mut rng = StdRng::from_seed([0x32; 32]);
+    let mut verify = || {
+        let ticket = config
+            .mint_challenge_ticket(&transcript, &mut rng)
+            .expect("mint");
+        config.verify_challenge_ticket(&ticket.credential, &transcript)
+    };
+    verify().expect("a store with the right time");
+    let ahead = SystemTime::now() + Duration::from_hours(24);
+    let mut store = config.lock_revocation_store().expect("store");
+    store.purge_expired(ahead).expect("work at that time");
+    drop(store);
+    match verify() {
+        Err(ChallengeVerifyError::RevocationStore(message)) => {
+            assert!(message.contains("After a wrong clock"), "{message}");
+        }
+        other => panic!("expected a fault of the store, got {:?}", other.err()),
+    }
+}
 #[test]
 fn revocation_store_ttl_overflow_surfaces_store_error() {
     let puzzle_params =

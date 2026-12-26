@@ -7948,17 +7948,11 @@ fn analyze_statement_inner(
 }
 fn query_helper_accepts_arg(builtin: Builtin, ty: &Type) -> bool {
     match builtin {
-        Builtin::QueryExecuteNorito
-        | Builtin::QueryGetContractManifest
-        | Builtin::ZkRootsGet
-        | Builtin::ZkVoteGetTally => is_blob_like(ty),
         Builtin::QueryGetAccount => matches!(ty, Type::AccountId),
         Builtin::QueryGetAsset => matches!(ty, Type::AssetId),
         Builtin::QueryGetAssetDefinition => matches!(ty, Type::AssetDefinitionId),
         Builtin::QueryGetDomain => matches!(ty, Type::DomainId),
         Builtin::QueryGetNft => matches!(ty, Type::NftId),
-        Builtin::QueryGetParameter => matches!(ty, Type::Name) || is_blob_like(ty),
-        Builtin::QueryGetContractInstance => matches!(ty, Type::Name) || is_blob_like(ty),
         _ => false,
     }
 }
@@ -8363,7 +8357,7 @@ fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
         Builtin::QueryExecuteNorito => {
             M::Static("query_execute_norito expects (bytes) pointer to NoritoBytes QueryRequest")
         }
-        Builtin::QueryGetParameter => M::Static("query_get_parameter expects (Name|bytes)"),
+        Builtin::QueryGetParameter => M::SourceNameSuffix(" expects (Name)"),
         Builtin::QueryGetContractManifest => {
             M::Static("query_get_contract_manifest expects (bytes) Norito Hash")
         }
@@ -8467,7 +8461,7 @@ fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
         }
         Builtin::AssetLockExpireWaterfall => M::SourceNameSuffix(" expects (bytes, int, int)"),
         Builtin::AccountRecoveryPropose => {
-            M::Static("ledger::account::recovery::propose expects (string, AccountId, int)")
+            M::Static("ledger::account::recovery::propose expects (string, bytes, int)")
         }
         Builtin::AccountRecoveryApprove
         | Builtin::AccountRecoveryCancel
@@ -17702,7 +17696,7 @@ mod tests {
     #[test]
     fn public_parameters_reject_keyword_fields_before_abi_lowering() {
         let source = "seiyaku Boundary { view fn read(Name permission) authorize(anyone) -> Name { permission } }";
-        let diagnostics = crate::session::CompilerSession::c10()
+        let diagnostics = crate::session::CompilerSession::default()
             .check(crate::session::CompileRequest {
                 source,
                 source_name: Some("boundary.ko"),
@@ -17914,7 +17908,7 @@ mod tests {
     /// Check `source` and return the first semantic diagnostic's message, help
     /// and primary-span text.
     fn first_checked_diagnostic(source: &str) -> (String, Option<String>, Option<String>) {
-        let diagnostics = crate::session::CompilerSession::c10()
+        let diagnostics = crate::session::CompilerSession::default()
             .check(crate::session::CompileRequest {
                 source,
                 source_name: Some("probe.ko"),
@@ -19558,6 +19552,28 @@ mod tests {
                 format!("unknown function or builtin `{name}`")
             );
         }
+    }
+    #[test]
+    fn parameter_queries_require_a_name_while_instance_queries_also_accept_addresses() {
+        let program = parse(
+            r#"fn f() {
+                let _parameter = ledger::query::parameter(Name::parse("block.max_transactions"));
+                let _alias = ledger::query::seiyaku_instance(Name::parse("router::universal"));
+                let _address = ledger::query::seiyaku_instance(b"address");
+            }"#,
+        )
+        .expect("parse typed queries");
+        analyze(&program).expect("Core accepts these pointer types");
+
+        let program = parse(r#"fn f() { let _value = ledger::query::parameter(b"key"); }"#)
+            .expect("parse byte key");
+        let error = analyze(&program).expect_err("the host requires a Name TLV");
+        assert_eq!(error.code, "K2003");
+        assert!(
+            error
+                .message
+                .contains("ledger::query::parameter expects (Name)")
+        );
     }
     #[test]
     fn branded_feature_diagnostics_never_leak_compiler_internal_english_names() {

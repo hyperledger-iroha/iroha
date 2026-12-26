@@ -8,7 +8,8 @@ use iroha_allocation::{AllocationBudget, AllocationRefusal, ChargedBuffer, Charg
 /// A source is reserved before acquiring the block owner, populated against that
 /// owner's pre-block World, and retained until the metadata tail stages the tip.
 pub(super) struct PrepaidOrdinaryCarrierMembership {
-    source_header: HashOf<BlockHeader>,
+    source_header: BlockHeader,
+    filled_source: Option<Hash>,
     hashes: ChargedBuffer<HashOf<TransactionEntrypoint>>,
 }
 
@@ -39,46 +40,56 @@ impl PrepaidOrdinaryCarrierMembership {
     ) -> Result<Self, MembershipAdmissionError> {
         let maximum = Self::maximum_hash_count(source.external_entrypoint_count())?;
         Ok(Self {
-            source_header: source.hash(),
+            source_header: source.header(),
+            filled_source: None,
             hashes: allocate(maximum, budget)?,
         })
     }
 
-    /// Authenticate sealed-reveal aliases from this original pre-block scope.
-    pub(super) fn fill_from_preblock(&mut self, block: &StateBlock<'_>, source: &SignedBlock) {
-        assert_eq!(
-            self.source_header,
-            source.hash(),
-            "reserved carrier changed"
-        );
+    /// Authenticate sealed-reveal aliases once, before any effect or durable append.
+    pub(super) fn fill_from_preblock(
+        &mut self,
+        world: &WorldBlock<'_>,
+        source: &SignedBlock,
+    ) -> Result<(), crate::execution_attempt::ExecutionDeferred> {
+        if self.source_header != source.header() {
+            return Err(ivm::error::ExecutionDeferral::LocalInvariantViolation.into());
+        }
+        self.filled_source = None;
         self.hashes.truncate(0);
+        let mut binding = Hash::new([]);
         crate::tx::for_each_canonical_carrier_membership_hash(
-            block,
+            world,
+            source.header().height().get(),
             source.external_entrypoints_slice(),
-            |hash| {
+            |carrier, alias| {
+                // The outer identity already covers a reveal's complete signed transaction
+                // and salt. Bind in source order before staging sorts the funded slice.
+                binding = Hash::new_from_chunks(&[binding.as_ref(), carrier.as_ref()]);
                 self.hashes
-                    .append(std::slice::from_ref(&hash))
+                    .append(std::slice::from_ref(&carrier))
+                    .and_then(|()| self.hashes.append(alias.as_slice()))
                     .expect("two funded identities per canonical entrypoint");
             },
-        );
+        )?;
+        self.filled_source = Some(binding);
+        Ok(())
     }
 
-    /// Check the output tail still names the exact funded signed source.
-    pub(super) fn matches(&self, block: &StateBlock<'_>, source: &SignedBlock) -> bool {
-        if self.source_header != source.hash() {
-            return false;
+    /// A partial fill can never authorize the output tail.
+    fn matches(&self, source: &SignedBlock) -> Result<bool, MergeLedgerCommitError> {
+        if self.source_header != source.header() || self.filled_source.is_none() {
+            return Ok(false);
         }
-        let mut index = 0;
-        let mut matches = true;
-        crate::tx::for_each_canonical_carrier_membership_hash(
-            block,
-            source.external_entrypoints_slice(),
-            |hash| {
-                matches &= self.hashes.as_slice().get(index) == Some(&hash);
-                index += 1;
-            },
-        );
-        matches && index == self.hashes.as_slice().len()
+        let mut binding = Hash::new([]);
+        for entrypoint in source.network_entrypoints() {
+            if let Some(carrier) = crate::tx::carrier_outer_identity(entrypoint)
+                .map_err(MergeLedgerCommitError::ExecutionDeferred)?
+            {
+                binding = Hash::new_from_chunks(&[binding.as_ref(), carrier.as_ref()]);
+            }
+        }
+        Ok(self.filled_source == Some(binding))
     }
 
     pub(super) fn hashes_mut(&mut self) -> &mut [HashOf<TransactionEntrypoint>] {
@@ -102,17 +113,16 @@ impl StateBlock<'_> {
         height: NonZeroUsize,
     ) -> Result<(), MergeLedgerCommitError> {
         if let Some(mut prepaid) = self.ordinary_carrier_membership_source.take() {
-            if !prepaid.matches(self, signed_block) {
-                self.ordinary_carrier_membership_source = Some(prepaid);
-                return Err(MergeLedgerCommitError::ExecutionBatchInvalid(
-                    "ordinary membership source differs from its signed carrier".to_owned(),
-                ));
-            }
-            let result =
-                self.stage_canonical_carrier_membership_from_slice(prepaid.hashes_mut(), height);
-            // Idempotent tip staging sorts its borrowed slice. Restore the
-            // signed order in the same fixed allocation before another tail.
-            prepaid.fill_from_preblock(self, signed_block);
+            let result = prepaid.matches(signed_block).and_then(|matches| {
+                if !matches {
+                    return Err(MergeLedgerCommitError::ExecutionBatchInvalid(
+                        "ordinary membership source differs from its signed carrier".to_owned(),
+                    ));
+                }
+                self.stage_canonical_carrier_membership_from_slice(prepaid.hashes_mut(), height)
+            });
+            // Repeat staging may sort this slice. The signed source binding is
+            // independent of its order and needs no second pending-record read.
             self.ordinary_carrier_membership_source = Some(prepaid);
             result
         } else if signed_block.external_entrypoints_slice().is_empty() {

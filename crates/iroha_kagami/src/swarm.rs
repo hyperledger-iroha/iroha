@@ -580,16 +580,8 @@ fn remove_toml_key(
     current.remove(key);
     Ok(())
 }
-fn config_requires_sora_profile(config: &actual::Root) -> bool {
-    config.torii.sorafs_storage.enabled
-        || config.torii.sorafs_discovery.discovery_enabled
-        || config.torii.sorafs_repair.enabled
-        || config.torii.sorafs_gc.enabled
-        || config.nexus.uses_multilane_catalogs()
-        || config.nexus.has_lane_overrides()
-}
 fn effective_runtime_config(mut config: actual::Root, table: &toml::Table) -> (actual::Root, bool) {
-    let requires_sora_profile = config_requires_sora_profile(&config);
+    let requires_sora_profile = config.uses_sora_features();
     if requires_sora_profile {
         iroha_config::sora_profile::SoraProfileSelection::from_table(table).apply(&mut config);
     }
@@ -774,7 +766,13 @@ fn read_runtime_file_bounded_with_custody(
     max_bytes: u64,
     custody: RuntimeFileCustody,
 ) -> color_eyre::Result<Vec<u8>> {
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if custody == RuntimeFileCustody::OwnerOnly {
+        let mut raw = iroha_fs::read_private(path, usize::try_from(max_bytes)?)
+            .wrap_err_with(|| format!("read owner-only prepared {label} {}", path.display()))?;
+        return Ok(std::mem::take(&mut *raw));
+    }
+    #[cfg(not(any(unix, windows)))]
     ensure!(
         custody == RuntimeFileCustody::Public,
         "prepared {label} {} requires owner-only file custody, which Kagami cannot verify on this platform",
@@ -1176,6 +1174,7 @@ fn collect_runtime_directory(
 }
 fn execution_policy_projection(config: &actual::Root) -> [u8; 32] {
     actual::execution_policy_digest_v1(
+        &config.common.chain,
         &config.pipeline,
         &config.oracle,
         &config.fraud_monitoring,
@@ -1581,6 +1580,22 @@ fn materialize_container_readable_file(
     ensure_container_projection_directory(&projection_dir)?;
     materialize_read_only_file_at(&projection_dir, name, content)
 }
+#[cfg(windows)]
+fn publish_and_retain_private_projection(
+    parent: &iroha_fs::PrivateDirectory,
+    name: &str,
+    content: &[u8],
+) -> color_eyre::Result<iroha_fs::RetainedFile> {
+    // A collision must pass the same private custody and byte checks as a new file.
+    if let Err(error) = parent.write_atomic(name, content, iroha_fs::PublishMode::CreateNew)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error).wrap_err("publish private prepared projection");
+    }
+    parent
+        .open_retained_private(name)
+        .wrap_err("retain private prepared projection")
+}
 fn materialize_private_projection(
     projection_root: &Path,
     namespace: &str,
@@ -1607,8 +1622,16 @@ fn materialize_private_projection(
         "{namespace}-{}",
         hex::encode(Hash::new(content).as_ref())
     ));
+    #[cfg(not(windows))]
     ensure_container_projection_directory(&directory)?;
+    #[cfg(windows)]
+    let parent = iroha_fs::PrivateDirectory::open_or_create(&directory)?;
+    #[cfg(windows)]
+    let directory = parent.path();
+    #[cfg(windows)]
+    let retained = publish_and_retain_private_projection(&parent, name, content)?;
     let path = directory.join(name);
+    #[cfg(not(windows))]
     match fs::symlink_metadata(&path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1657,9 +1680,12 @@ fn materialize_private_projection(
         captured.as_slice() == content,
         "private prepared projection bytes changed"
     );
-    Ok(fs::canonicalize(&directory)
+    let published = fs::canonicalize(directory)
         .wrap_err("canonicalize private prepared projection directory")?
-        .join(name))
+        .join(name);
+    #[cfg(windows)]
+    retained.revalidate()?;
+    Ok(published)
 }
 fn materialize_runtime_projection(
     projection_root: &Path,
@@ -2655,8 +2681,9 @@ fn project_prepared_runtime_config(
         .map(|data_dir| -> color_eyre::Result<_> {
             let state_dir = data_dir.state_dir();
             let records_dir = &projected_effective.sumeragi.records_dir;
-            // The Kura store and the safety records of the validator's keys travel with the
-            // mounted directory: the launcher asserts fresh keys only while they do not exist.
+            // The Kura store and the consensus history of the validator's keys travel with the
+            // mounted directory: the launcher checks that history before it consumes the
+            // first-boot token the bundle generator armed in `state/`.
             ensure!(
                 projected_effective.data_dir.as_ref() == Some(data_dir)
                     && projected_effective
@@ -2674,9 +2701,15 @@ fn project_prepared_runtime_config(
             let records_dir = container_data_dir_path(data_dir, records_dir).ok_or_else(|| {
                 eyre!("prepared validator {index} safety-record directory has no container path")
             })?;
+            let installation_log =
+                container_data_dir_path(data_dir, &projected_effective.sumeragi.installation_log)
+                    .ok_or_else(|| {
+                    eyre!("prepared validator {index} installation log has no container path")
+                })?;
             Ok(PreparedDataDir {
                 source_path: data_dir.root().to_path_buf(),
                 records_dir,
+                installation_log,
             })
         })
         .transpose()?;
@@ -2720,6 +2753,13 @@ fn load_prepared_bundle(
         &expected_hash_path,
         manifest,
     )?;
+    ensure!(
+        validated
+            .validator_pops()
+            .keys()
+            .all(|key| key.try_algorithm().ok() == Some(iroha_crypto::Algorithm::BlsNormal)),
+        "Docker Compose requires bls_normal validators. Use the native launch scripts for an ML-DSA localnet"
+    );
     let signed_metadata = signed_genesis_consensus_metadata(validated.block())?;
     let signed_fees = iroha_genesis::signed_genesis_root_fee_policy(validated.block())?;
     let config_paths = prepared_peer_config_paths(config_dir, count)?;
@@ -3367,7 +3407,53 @@ mod tests {
             b"secret"
         );
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    #[test]
+    fn prepared_private_projection_reopens_only_exact_bounded_single_link_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projection");
+        let make =
+            || super::materialize_private_projection(&root, "validator", "config.toml", b"secret");
+        let path = make().unwrap();
+        assert_eq!(path, make().unwrap());
+        assert_eq!(
+            read_owner_only_runtime_file_bounded(&path, "config", 6).unwrap(),
+            b"secret"
+        );
+        assert!(read_owner_only_runtime_file_bounded(&path, "config", 5).is_err());
+        // The retained file also pins its original directory while the bounded
+        // reader checks the payload and Compose resolves the published path.
+        {
+            let directory = path.parent().unwrap();
+            let parent = iroha_fs::PrivateDirectory::open(directory).unwrap();
+            let held =
+                super::publish_and_retain_private_projection(&parent, "config.toml", b"secret")
+                    .unwrap();
+            drop(parent);
+            for source in [path.as_path(), directory] {
+                let error = fs::rename(source, root.join("moved")).unwrap_err();
+                assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+            }
+            assert!(fs::write(&path, b"forged").is_err());
+            assert_eq!(
+                read_owner_only_runtime_file_bounded(&path, "config", 6).unwrap(),
+                b"secret"
+            );
+            assert_eq!(
+                fs::canonicalize(directory).unwrap().join("config.toml"),
+                path
+            );
+            held.revalidate().unwrap();
+        }
+        let alias = root.join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(make().is_err());
+        fs::remove_file(alias).unwrap();
+        fs::write(&path, b"forged").unwrap();
+        assert!(make().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"forged");
+    }
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn prepared_secret_inputs_fail_closed_without_owner_only_custody_checks() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -3605,6 +3691,13 @@ mod tests {
         }
     }
     fn generate_prepared_bundle(root: &Path) -> PathBuf {
+        generate_prepared_with_validators(root, iroha_crypto::Algorithm::BlsNormal)
+    }
+
+    fn generate_prepared_with_validators(
+        root: &Path,
+        algorithm: iroha_crypto::Algorithm,
+    ) -> PathBuf {
         let bundle = root.join("prepared-bundle");
         let options = LocalnetOptions {
             perf_profile: None,
@@ -3619,10 +3712,20 @@ mod tests {
             extra_accounts: 0,
             assets: Vec::new(),
             block_cadence_ms: None,
-            consensus_mode: SumeragiConsensusMode::Npos,
+            consensus_mode: if algorithm == iroha_crypto::Algorithm::MlDsa {
+                SumeragiConsensusMode::Permissioned
+            } else {
+                SumeragiConsensusMode::Npos
+            },
         };
-        iroha_deploy::localnet::generate_localnet(&options, &mut BufWriter::new(Vec::new()))
-            .expect("generate authoritative prepared localnet bundle");
+        iroha_deploy::localnet::generate_localnet_with_validators(
+            &options,
+            &mut BufWriter::new(Vec::new()),
+            None,
+            None,
+            algorithm,
+        )
+        .expect("generate authoritative prepared localnet bundle");
         bundle
     }
     fn load_test_prepared_bundle(
@@ -3634,6 +3737,21 @@ mod tests {
             iroha_genesis::RawGenesisTransaction::from_path(config_dir.join("genesis.json"))?;
         load_prepared_bundle(config_dir, projection_root, count, &manifest)
     }
+    #[test]
+    fn ml_dsa_bundle_requires_native_launch_before_any_compose_projection() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = generate_prepared_with_validators(root.path(), iroha_crypto::Algorithm::MlDsa);
+        let projection = root.path().join("projection");
+        let error = load_test_prepared_bundle(&bundle, &projection, NonZeroU16::new(4).unwrap())
+            .err()
+            .expect("a native-only validator suite must be refused");
+        assert!(
+            error.to_string().contains("native launch scripts"),
+            "{error:#}"
+        );
+        assert!(!projection.exists());
+    }
+
     #[test]
     fn generated_validator_bundle_preserves_private_config_custody() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3985,22 +4103,51 @@ mod tests {
         assert!(!output.contains("/storage"));
         assert!(!output.lines().any(|line| line == "volumes:"));
         // The launcher mirrors the generated `start.sh`: it runs from the node data directory
-        // and asserts fresh keys only before the validator's safety records exist.
+        // and asserts fresh keys only by consuming the first-boot token the generator armed,
+        // before the validator's records or installation log exist.
         assert_eq!(
             output
                 .matches(
-                    "umask 077 && cd /var/lib/iroha && FRESH_KEY= && \
-                     if [ ! -d /var/lib/iroha/state/kura-sumeragi-records ]; \
-                     then FRESH_KEY=--sumeragi-assert-fresh-key; fi && exec env -i "
+                    "umask 077 && cd /var/lib/iroha && FRESH_KEY= && HISTORY=0 && \
+                     if [ -e /var/lib/iroha/state/kura-sumeragi-records ] || \
+                     [ -L /var/lib/iroha/state/kura-sumeragi-records ] || \
+                     [ -e /var/lib/iroha/state/kura-sumeragi-installation.log ] || \
+                     [ -L /var/lib/iroha/state/kura-sumeragi-installation.log ]; \
+                     then HISTORY=1; fi && \
+                     if [ -e /var/lib/iroha/state/sumeragi-first-boot ] || \
+                     [ -L /var/lib/iroha/state/sumeragi-first-boot ]; then "
                 )
                 .count(),
             4,
             "{output}"
         );
+        assert_eq!(
+            output
+                .matches(
+                    "rm -f /var/lib/iroha/state/sumeragi-first-boot && sync && \
+                     FRESH_KEY=--sumeragi-assert-fresh-key;"
+                )
+                .count(),
+            4,
+            "{output}"
+        );
+        assert!(
+            !output.contains("if [ ! -d"),
+            "missing history never asserts freshness"
+        );
+        for index in 0..4 {
+            assert_eq!(
+                fs::read(config_dir.join(format!("nodes/peer{index}/state/sumeragi-first-boot")))
+                    .expect("the bundle arms the token the Compose launcher consumes"),
+                b""
+            );
+        }
         let start = fs::read_to_string(config_dir.join("start.sh")).expect("read start.sh");
         assert!(
-            start.contains(r#"if [ ! -d "$NODE_DIR/state/kura-sumeragi-records" ]; then"#),
-            "Compose and start.sh assert fresh keys under the same condition"
+            start.contains(
+                r#"sumeragi_start_decision "peer$i" "$NODE_DIR/state" "$NODE_DIR/state/kura-sumeragi-records" "$NODE_DIR/state/kura-sumeragi-installation.log" || exit 1"#
+            ) && start.contains(r#"sumeragi_token="$2/sumeragi-first-boot""#),
+            "Compose and start.sh consume the same first-boot token under the same history"
         );
         let projected = projected_raw
             .parse::<toml::Table>()
@@ -4520,6 +4667,10 @@ mod tests {
             peer0.records_dir,
             "/var/lib/iroha/state/kura-sumeragi-records"
         );
+        assert_eq!(
+            peer0.installation_log,
+            "/var/lib/iroha/state/kura-sumeragi-installation.log"
+        );
         assert!(
             bundle
                 .validators
@@ -4783,16 +4934,28 @@ mod tests {
             fs::canonicalize(&signed_path).expect("canonicalize signed genesis fixture");
         let canonical_alternate_signed_path = fs::canonicalize(&alternate_signed_path)
             .expect("canonicalize alternate signed genesis fixture");
-        let alternate_peer0 = original_peer0.replacen(
-            &canonical_signed_path.display().to_string(),
-            &canonical_alternate_signed_path.display().to_string(),
-            1,
+        assert_ne!(canonical_signed_path, canonical_alternate_signed_path);
+        // Mutate the selected TOML field. A canonical Windows path has a verbatim
+        // drive prefix that need not appear in the generated string literal.
+        let mut alternate_peer0 = parsed.table;
+        let selected = toml_str(&alternate_peer0, &["genesis", "file"])
+            .expect("peer config must select the prepared signed genesis");
+        assert_eq!(
+            fs::canonicalize(selected).expect("resolve the original peer selection"),
+            canonical_signed_path
         );
-        assert_ne!(
-            alternate_peer0, original_peer0,
-            "peer config must contain the prepared signed-genesis path"
-        );
-        fs::write(&peer0_path, alternate_peer0).expect("select alternate signed body");
+        super::set_toml_string(
+            &mut alternate_peer0,
+            &["genesis"],
+            "file",
+            alternate_signed_path.to_str().expect("UTF-8 fixture path"),
+        )
+        .expect("select the alternate signed genesis");
+        fs::write(
+            &peer0_path,
+            toml::to_string_pretty(&*alternate_peer0).expect("serialize changed peer selection"),
+        )
+        .expect("select alternate signed body");
         let selected_body_error = load_test_prepared_bundle(&config_dir, &projection_root, count)
             .expect_err("prepared config selecting another signed body must fail");
         assert!(

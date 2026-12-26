@@ -345,7 +345,6 @@ fn boi_signed_native_originals_select_exact_product() {
         selected.boi_sessions.len(),
         boi_registry::BOI_TAIRA_ISSUING_BANKS.len()
     );
-    assert!(selected.bpng_session.is_none());
     assert!(selected.fi_sessions.is_empty());
 }
 
@@ -526,7 +525,7 @@ fn boi_signed_application_refuses_localnet_foreign_asset_routes_and_participants
         (
             "digitalShekel",
             "assetAlias",
-            Value::String("kina#bpng".into()),
+            Value::String("foreign#paynet".into()),
         ),
         (
             "digitalShekel",
@@ -539,7 +538,7 @@ fn boi_signed_application_refuses_localnet_foreign_asset_routes_and_participants
         (
             "services",
             "coreApiUrl",
-            Value::String("https://bpng-core.soramitsu.io".into()),
+            Value::String("https://foreign.example".into()),
         ),
     ] {
         let mut app: Value = norito::json::from_slice(&fixture.originals().0).unwrap();
@@ -565,7 +564,6 @@ fn boi_signature_has_no_foreign_authority_or_key_fallback() {
     let fixture = BoiFixture::new();
     let (app, envelope, runtime) = fixture.originals();
     for authority in [
-        RuntimeAuthority::BpngTairaV7,
         RuntimeAuthority::CbsiReleaseV1,
         RuntimeAuthority::ApplicationReleaseV1,
     ] {
@@ -587,6 +585,36 @@ fn boi_signature_has_no_foreign_authority_or_key_fallback() {
             .load_originals(&app, &boi_sign(&foreign, &app), &runtime)
             .is_err()
     );
+}
+
+#[test]
+fn boi_taira_v2_admits_the_signed_format_only_with_its_selected_key() {
+    let fixture = BoiFixture::new();
+    let (app, original, runtime) = fixture.originals();
+    let rotation = KeyPair::from_seed(vec![88; 32], Algorithm::Ed25519);
+    let rotated = boi_sign(&rotation, &app);
+    let v2 = RuntimeTrust {
+        authority: RuntimeAuthority::BoiTairaV2,
+        key: rotation.public_key().clone(),
+    };
+    let mut input = RuntimeOriginals {
+        app_manifest: &app,
+        envelope: &rotated,
+        wallet_runtime: &runtime,
+        verifier_pack: TEST_PACK,
+        producer_inventory: TEST_CATALOG,
+        signed_genesis: &fixture.0.genesis,
+        originals_root: TEST_ROOT,
+        registration_source: b"",
+    };
+    let selected = Selection::load(&v2, &input).unwrap();
+    assert!(matches!(
+        selected.application,
+        ApplicationBinding::Boi { .. }
+    ));
+    assert!(Selection::load(&fixture.trust(), &input).is_err());
+    input.envelope = &original;
+    assert!(Selection::load(&v2, &input).is_err());
 }
 
 #[test]
@@ -880,17 +908,69 @@ fn boi_native_platform_identity_refuses_validly_rebound_foreign_app_policy() {
     }
 }
 
-/// Candidate check (Claude 63815590, 2026-11-06): the BOI authority admits a real composed candidate
-/// runtime and the native admits its carrier through the compiled builtin producer profile, exactly as
-/// a phone installation does before enrollment. It needs a candidate directory, so it is ignored:
-///   BOI_OFFLINE_CANDIDATE=<runtime dir> BOI_OFFLINE_TRUST_HEX=<ed25519 hex> \
-///     cargo test -p connect_norito_bridge --lib boi_candidate -- --ignored
+fn boi_candidate_trust_matches(
+    expected_authority: Option<&str>,
+    expected_key: &[u8],
+    installed: Option<(RuntimeAuthority, &[u8; 32])>,
+) -> bool {
+    let expected = match expected_authority {
+        Some("boi-taira-v1") => RuntimeAuthority::BoiTairaV1,
+        Some("boi-taira-v2") => RuntimeAuthority::BoiTairaV2,
+        _ => return false,
+    };
+    installed
+        .is_some_and(|(authority, key)| authority == expected && key.as_slice() == expected_key)
+}
+
 #[test]
-#[ignore = "needs BOI_OFFLINE_CANDIDATE and BOI_OFFLINE_TRUST_HEX"]
+fn boi_candidate_requires_explicit_authority_and_matching_installed_key() {
+    use RuntimeAuthority::{BoiTairaV1, BoiTairaV2};
+
+    let key = [1_u8; 32];
+    for (name, authority, other) in [
+        ("boi-taira-v1", BoiTairaV1, BoiTairaV2),
+        ("boi-taira-v2", BoiTairaV2, BoiTairaV1),
+    ] {
+        let expected = Some(name);
+        let installed = Some((authority, &key));
+        let wrong_authority = Some((other, &key));
+        assert!(boi_candidate_trust_matches(expected, &key, installed));
+        assert!(!boi_candidate_trust_matches(None, &key, installed));
+        assert!(!boi_candidate_trust_matches(Some("boi"), &key, installed));
+        assert!(!boi_candidate_trust_matches(expected, &key, None));
+        assert!(!boi_candidate_trust_matches(
+            expected,
+            &key,
+            wrong_authority
+        ));
+        assert!(!boi_candidate_trust_matches(expected, &[2; 32], installed));
+    }
+}
+
+/// Exercise the installed bridge authority and builtin producer profile before enrollment.
+/// Supply the candidate's expected authority and public key independently of the build inputs.
+///
+/// ```sh
+/// MOBILE_SDK_WALLET_RUNTIME_AUTHORITY="$build_authority" \
+/// MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX="$build_public_key_hex" \
+/// BOI_OFFLINE_CANDIDATE="$runtime_dir" BOI_OFFLINE_AUTHORITY="$expected_authority" \
+/// BOI_OFFLINE_TRUST_HEX="$expected_public_key_hex" \
+///   cargo test -p connect_norito_bridge --lib boi_candidate -- --ignored
+/// ```
+#[test]
+#[ignore = "needs compiled BOI trust, BOI_OFFLINE_CANDIDATE, BOI_OFFLINE_AUTHORITY and BOI_OFFLINE_TRUST_HEX"]
 fn boi_candidate_runtime_installs_through_the_compiled_profile() {
     let dir =
         std::path::PathBuf::from(std::env::var("BOI_OFFLINE_CANDIDATE").expect("candidate dir"));
     let key = hex::decode(std::env::var("BOI_OFFLINE_TRUST_HEX").expect("trust hex")).unwrap();
+    assert!(
+        boi_candidate_trust_matches(
+            std::env::var("BOI_OFFLINE_AUTHORITY").as_deref().ok(),
+            &key,
+            runtime_trust::installed(),
+        ),
+        "BOI_OFFLINE_AUTHORITY and BOI_OFFLINE_TRUST_HEX must match the installed BOI authority and public key"
+    );
     let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     let app = read("runtime-manifest.json");
     let envelope = read("runtime-manifest.sig.json");
@@ -904,10 +984,6 @@ fn boi_candidate_runtime_installs_through_the_compiled_profile() {
         .unwrap()
         .as_bytes()
         .to_vec();
-    let trust = RuntimeTrust {
-        authority: RuntimeAuthority::BoiTairaV1,
-        key: PublicKey::from_bytes(Algorithm::Ed25519, &key).unwrap(),
-    };
     let input = RuntimeOriginals {
         app_manifest: &app,
         envelope: &envelope,
@@ -919,7 +995,8 @@ fn boi_candidate_runtime_installs_through_the_compiled_profile() {
         registration_source: b"",
     };
     let selected = std::sync::Arc::new(
-        Selection::load(&trust, &input).expect("the BOI authority admits the candidate runtime"),
+        Selection::installed(&input)
+            .expect("the installed BOI authority admits the candidate runtime"),
     );
     assert!(matches!(
         selected.application,
@@ -934,4 +1011,399 @@ fn boi_candidate_runtime_installs_through_the_compiled_profile() {
     let prepared =
         super::super::super::PreparedInstallation::from_selected(input, selected, opening);
     assert!(prepared.is_ok(), "the native refuses the candidate carrier");
+}
+
+#[test]
+fn boi_consensus_mode_matches_genuine_genesis_with_exact_signed_labels() {
+    for (mode, expected, other) in [
+        (SumeragiConsensusMode::Permissioned, "permissioned", "npos"),
+        (SumeragiConsensusMode::Npos, "npos", "permissioned"),
+    ] {
+        let mut fixture = BoiFixture::with_asset_and_mode("839FV3NJC8NfgWQvghXU2hEFQm9a", mode);
+        assert_eq!(fixture.0.app["consensus"]["mode"].as_str(), Some(expected));
+        fixture.load().unwrap();
+        for wrong in [
+            other,
+            "iroha3-consensus::permissioned-sumeragi@v1",
+            "iroha3-consensus::npos-sumeragi@v1",
+            "unknown",
+            "",
+        ] {
+            mutate(
+                object_mut(&mut fixture.0.app).get_mut("consensus").unwrap(),
+                "mode",
+                Value::String(wrong.into()),
+            );
+            // Even a fresh genuine application signature cannot change genesis
+            // policy or select a foreign format's mode grammar.
+            assert!(fixture.load().is_err(), "BOI {expected} accepted {wrong}");
+        }
+    }
+}
+
+#[test]
+fn boi_consensus_mode_remains_bound_to_original_signature() {
+    let mut fixture = BoiFixture::new();
+    let (_, envelope, runtime) = fixture.originals();
+    mutate(
+        object_mut(&mut fixture.0.app).get_mut("consensus").unwrap(),
+        "mode",
+        Value::String("npos".into()),
+    );
+    let (changed, changed_envelope, _) = fixture.originals();
+    assert!(signed_app(&fixture.trust(), &changed, &changed_envelope).is_ok());
+    assert!(signed_app(&fixture.trust(), &changed, &envelope).is_err());
+    assert!(
+        fixture
+            .load_originals(&changed, &envelope, &runtime)
+            .is_err()
+    );
+}
+
+#[test]
+fn boi_whole_application_and_runtime_original_bytes_are_authenticated() {
+    let fixture = BoiFixture::new();
+    let (app, envelope, runtime) = fixture.originals();
+    let mut changed = json(&app, APP_MANIFEST_MAX, true).unwrap();
+    mutate(
+        object_mut(&mut changed).get_mut("consensus").unwrap(),
+        "signedGenesisSha256",
+        Value::String("ee".repeat(32)),
+    );
+    assert!(
+        fixture
+            .load_originals(&canonical(&changed), &envelope, &runtime)
+            .is_err()
+    );
+    let mut changed_runtime = runtime.clone();
+    changed_runtime.push(b'\n');
+    assert!(
+        fixture
+            .load_originals(&app, &envelope, &changed_runtime)
+            .is_err()
+    );
+    for (name, value) in [
+        ("schema", "boi.current-wallet-runtime-pin.v2"),
+        ("currentRuntimeSha256", &"ff".repeat(32)),
+    ] {
+        let mut changed = json(&app, APP_MANIFEST_MAX, true).unwrap();
+        mutate(
+            object_mut(&mut changed).get_mut("walletRuntime").unwrap(),
+            name,
+            Value::String(value.into()),
+        );
+        let changed = canonical(&changed);
+        assert!(
+            fixture
+                .load_originals(&changed, &boi_sign(&fixture.0.key, &changed), &runtime)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn boi_public_apple_root_must_match_the_signed_policy_and_android_selects_none() {
+    for replacement in [None, Some(""), Some("YQ=="), Some("YQ"), Some(" YQ==")] {
+        let mut fixture = BoiFixture::new();
+        let platform = object_mut(object_mut(&mut fixture.0.runtime).get_mut("apple").unwrap());
+        if let Some(value) = replacement {
+            platform.insert(
+                "attestation_root_der_base64".into(),
+                Value::String(value.into()),
+            );
+        } else {
+            platform.remove("attestation_root_der_base64");
+        }
+        assert!(fixture.load().is_err());
+    }
+    // The retired Android root DER original is refused even when it is well formed.
+    for value in [STANDARD.encode(SESSION_ROOT), "YQ==".into(), String::new()] {
+        let mut fixture = BoiFixture::new();
+        object_mut(
+            object_mut(&mut fixture.0.runtime)
+                .get_mut("android")
+                .unwrap(),
+        )
+        .insert("attestation_root_der_base64".into(), Value::String(value));
+        assert!(fixture.load().is_err());
+    }
+}
+
+#[test]
+fn boi_current_runtime_requires_exact_policy_originals_and_core_data_paths() {
+    for (name, value) in [
+        (
+            "schema",
+            Value::String("cbsi.kagemusha.wallet-runtime.v1".into()),
+        ),
+        ("python_path", Value::String("/usr/../python".into())),
+        ("openssl_sha256", Value::String("0".repeat(64))),
+    ] {
+        let mut fixture = BoiFixture::new();
+        mutate(&mut fixture.0.runtime, name, value);
+        assert!(fixture.load().is_err());
+    }
+    for name in ["android", "apple"] {
+        for (key, value) in [
+            (
+                "verifier_configuration_path",
+                Value::String("srv/etc/other.json".into()),
+            ),
+            ("enrollment_policy_hex", Value::String("ee".repeat(32))),
+            ("app_policy_original_base64", Value::String("AA==".into())),
+        ] {
+            let mut fixture = BoiFixture::new();
+            mutate(
+                object_mut(&mut fixture.0.runtime).get_mut(name).unwrap(),
+                key,
+                value,
+            );
+            assert!(fixture.load().is_err());
+        }
+    }
+}
+
+#[test]
+fn boi_eligibility_template_is_required_canonical_and_bound_to_selected_scheme() {
+    let mut missing = BoiFixture::new();
+    object_mut(&mut missing.0.runtime).remove("eligibility_template_hex");
+    assert!(missing.load().is_err());
+    for encoded in ["".to_owned(), "AA".repeat(64), "01".repeat(2049)] {
+        let mut fixture = BoiFixture::new();
+        mutate(
+            &mut fixture.0.runtime,
+            "eligibility_template_hex",
+            Value::String(encoded),
+        );
+        assert!(fixture.load().is_err());
+    }
+    for field in ["network", "scheme"] {
+        let mut fixture = BoiFixture::new();
+        let Value::String(encoded) = &fixture.0.runtime["eligibility_template_hex"] else {
+            panic!("eligibility template")
+        };
+        let mut template =
+            iroha_data_model::kagemusha::KagemushaEligibilityPolicyTemplateV1::decode_canonical(
+                &hex::decode(encoded).unwrap(),
+            )
+            .unwrap();
+        if field == "network" {
+            template.network_id = [37; 32];
+        } else {
+            template.scheme_id = [39; 32];
+        }
+        mutate(
+            &mut fixture.0.runtime,
+            "eligibility_template_hex",
+            Value::String(hex::encode(template.encode_canonical().unwrap())),
+        );
+        assert!(fixture.load().is_err());
+    }
+}
+
+#[test]
+fn boi_checkpoint_all_null_or_exact_native_nonzero_context_is_required() {
+    let mut fixture = BoiFixture::new();
+    fixture.load().unwrap();
+    let consensus = object_mut(&mut fixture.0.app).get_mut("consensus").unwrap();
+    mutate(
+        consensus,
+        "checkpointSha256",
+        Value::String("aa".repeat(32)),
+    );
+    mutate(consensus, "checkpointHeight", Value::from(2u64));
+    mutate(
+        consensus,
+        "checkpointContextId",
+        Value::String("ab".repeat(32)),
+    );
+    fixture.load().unwrap();
+    for (name, value) in [
+        ("checkpointSha256", Value::Null),
+        ("checkpointHeight", Value::from(1u64)),
+        ("checkpointContextId", Value::String("ac".repeat(32))),
+        (
+            "checkpointContextId",
+            Value::String(format!("{}1", "0".repeat(63))),
+        ),
+    ] {
+        let mut changed = fixture.0.app.clone();
+        mutate(
+            object_mut(&mut changed).get_mut("consensus").unwrap(),
+            name,
+            value,
+        );
+        assert!(
+            boi::checkpoint(
+                object(field(object(&changed).unwrap(), "consensus").unwrap()).unwrap()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn boi_null_financial_selection_authenticates_base_then_returns_unavailable_without_owner() {
+    let mut fixture = BoiFixture::new();
+    fixture.1 = Value::Null;
+    let (app, envelope, runtime) = fixture.originals();
+    let selected = Arc::new(fixture.load_offered(&app, &envelope, &runtime, 0).unwrap());
+    assert!(selected.financial.is_none());
+    assert_eq!(selected.scheme.scheme_id(), fixture.0.scheme.scheme_id());
+    assert!(matches!(
+        PreparedInstallation::from_selected(
+            RuntimeOriginals {
+                app_manifest: &app,
+                envelope: &envelope,
+                wallet_runtime: &runtime,
+                verifier_pack: b"",
+                producer_inventory: b"",
+                signed_genesis: &fixture.0.genesis,
+                originals_root: b"",
+                registration_source: b"",
+            },
+            selected,
+            OpeningMetricsV1::start()
+        ),
+        Err(Failure {
+            status: ARTIFACTS_UNAVAILABLE,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn boi_financial_pin_and_original_tuple_refuse_downgrade_and_partial_offers() {
+    for financial in [Value::Null, financial_record()] {
+        let mut fixture = BoiFixture::new();
+        fixture.1 = financial;
+        let (app, envelope, runtime) = fixture.originals();
+        for offered in 0..8 {
+            assert_eq!(
+                fixture
+                    .load_offered(&app, &envelope, &runtime, offered)
+                    .is_ok(),
+                offered == if fixture.1 == Value::Null { 0 } else { 7 }
+            );
+        }
+    }
+    let fixture = BoiFixture::new();
+    let (app, envelope, runtime) = fixture.originals();
+    let selected = Arc::new(fixture.load().unwrap());
+    assert!(matches!(
+        PreparedInstallation::from_selected(
+            RuntimeOriginals {
+                app_manifest: &app,
+                envelope: &envelope,
+                wallet_runtime: &runtime,
+                verifier_pack: b"",
+                producer_inventory: b"",
+                signed_genesis: &fixture.0.genesis,
+                originals_root: b"",
+                registration_source: b"",
+            },
+            selected,
+            OpeningMetricsV1::start()
+        ),
+        Err(Failure {
+            status: INVALID,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn boi_initial_absence_still_authenticates_each_base_original() {
+    let mut fixture = BoiFixture::new();
+    fixture.1 = Value::Null;
+    let (app, envelope, runtime) = fixture.originals();
+    for changed in 0..4 {
+        let mut app = app.clone();
+        let mut envelope = envelope.clone();
+        let mut runtime = runtime.clone();
+        let mut genesis = fixture.0.genesis.clone();
+        match changed {
+            0 => app[3] ^= 1,
+            1 => envelope[3] ^= 1,
+            2 => runtime[3] ^= 1,
+            _ => genesis[0] ^= 1,
+        }
+        assert!(
+            Selection::load(
+                &fixture.trust(),
+                &RuntimeOriginals {
+                    app_manifest: &app,
+                    envelope: &envelope,
+                    wallet_runtime: &runtime,
+                    verifier_pack: b"",
+                    producer_inventory: b"",
+                    signed_genesis: &genesis,
+                    originals_root: b"",
+                    registration_source: b"",
+                }
+            )
+            .is_err()
+        );
+    }
+    let mut missing = json(&app, APP_MANIFEST_MAX, true).unwrap();
+    object_mut(object_mut(&mut missing).get_mut("walletRuntime").unwrap())
+        .remove("financialOriginals");
+    let missing = canonical(&missing);
+    assert!(
+        fixture
+            .load_offered(&missing, &boi_sign(&fixture.0.key, &missing), &runtime, 0)
+            .is_err()
+    );
+}
+
+#[test]
+fn boi_full_financial_record_is_closed_and_binds_actual_whole_originals() {
+    let fixture = BoiFixture::new();
+    let financial = fixture.load().unwrap().financial.unwrap();
+    assert_eq!(financial.pack_identity, BlobV1::of(TEST_PACK));
+    assert_eq!(financial.catalog_identity, BlobV1::of(TEST_CATALOG));
+    assert_eq!(financial.transport_identity, BlobV1::of(TEST_TRANSPORT));
+    assert_eq!(
+        financial.original().unwrap(),
+        canonical(&financial_record())
+    );
+    for key in [
+        "schema",
+        "verifierPack",
+        "producerInventory",
+        "transport",
+        "producerCatalogDigest",
+    ] {
+        let mut fixture = BoiFixture::new();
+        object_mut(&mut fixture.1).remove(key);
+        assert!(fixture.load().is_err());
+    }
+    for key in ["verifierPack", "producerInventory", "transport"] {
+        for (field, value) in [
+            ("bytes", Value::from(0u64)),
+            ("bytes", Value::from(u64::MAX)),
+            ("sha256", Value::String("0".repeat(64))),
+            ("sha256", Value::String("A".repeat(64))),
+        ] {
+            let mut fixture = BoiFixture::new();
+            mutate(
+                object_mut(&mut fixture.1).get_mut(key).unwrap(),
+                field,
+                value,
+            );
+            assert!(fixture.load().is_err());
+        }
+    }
+    for key in ["verifierPack", "producerInventory"] {
+        let mut fixture = BoiFixture::new();
+        mutate(
+            object_mut(&mut fixture.1).get_mut(key).unwrap(),
+            "sha256",
+            Value::String("ff".repeat(32)),
+        );
+        assert!(fixture.load().is_err());
+    }
+    let mut fixture = BoiFixture::new();
+    mutate(&mut fixture.1, "authority", Value::Bool(true));
+    assert!(fixture.load().is_err());
 }

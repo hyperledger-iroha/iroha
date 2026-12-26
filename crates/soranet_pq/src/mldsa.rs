@@ -18,7 +18,9 @@ mod signer;
 mod verifier;
 pub use prepared::MlDsaPreparedVerifyingKey;
 pub use signer::sign_mldsa65_detached;
-pub use verifier::verify_mldsa65_detached;
+#[cfg(feature = "rayon")]
+pub use verifier::verify_mldsa_batch_split;
+pub use verifier::{MlDsa87Verifier, verify_mldsa_pair, verify_mldsa65_detached};
 /// Maximum context length accepted by FIPS 204 ML-DSA signing and verification.
 pub const ML_DSA_CONTEXT_MAX_LEN: usize = 255;
 /// Supported ML-DSA parameter sets.
@@ -62,7 +64,7 @@ impl MlDsaSuite {
     }
     /// Return the secret key length in bytes for this suite.
     #[must_use]
-    pub fn secret_key_len(self) -> usize {
+    pub const fn secret_key_len(self) -> usize {
         match self {
             MlDsaSuite::MlDsa44 => 2560,
             MlDsaSuite::MlDsa65 => 4032,
@@ -71,7 +73,7 @@ impl MlDsaSuite {
     }
     /// Return the detached signature length in bytes for this suite.
     #[must_use]
-    pub fn signature_len(self) -> usize {
+    pub const fn signature_len(self) -> usize {
         match self {
             MlDsaSuite::MlDsa44 => 2420,
             MlDsaSuite::MlDsa65 => 3309,
@@ -92,7 +94,11 @@ impl MlDsaSuite {
     /// # Errors
     /// Returns an error when the byte string has the wrong encoded length or
     /// internally inconsistent public material.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "fixed-suite callers can link only the selected key-validation kernel"
+    )]
+    #[inline(always)]
     pub fn validate_secret_key(self, bytes: &[u8]) -> Result<(), MlDsaError> {
         validate_mldsa_secret_key_len(self, bytes)?;
         validate_mldsa_material_not_all_zero(self, self.secret_key_kind(), bytes)?;
@@ -102,7 +108,11 @@ impl MlDsaSuite {
     ///
     /// # Errors
     /// Returns an error when the secret key is malformed or internally inconsistent.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "fixed-suite callers can link only the selected key-validation kernel"
+    )]
+    #[inline(always)]
     pub fn public_key_from_secret_key(self, bytes: &[u8]) -> Result<Vec<u8>, MlDsaError> {
         validate_mldsa_secret_key_len(self, bytes)?;
         validate_mldsa_material_not_all_zero(self, self.secret_key_kind(), bytes)?;
@@ -450,15 +460,28 @@ fn sign_with_coin_source(
     message: &[u8],
     draw_coins: impl FnOnce(&mut [u8; 32]) -> Result<(), RngError>,
 ) -> Result<MlDsaSignature, MlDsaError> {
-    if context.len() > ML_DSA_CONTEXT_MAX_LEN {
-        return Err(MlDsaError::ContextTooLong { len: context.len() });
-    }
-    suite.validate_secret_key(secret_key)?;
-    let mut coins = Zeroizing::new([0u8; 32]);
-    draw_coins(&mut coins)?;
-    sign_mldsa_from_coins(suite, secret_key, context, message, &coins)
+    let signature = backend::sign(
+        suite,
+        secret_key,
+        context,
+        message,
+        hedged_coins(suite, draw_coins),
+    )?;
+    MlDsaSignature::try_new(suite, signature)
 }
-#[inline]
+
+/// Draw hedged signing coins and refuse an all-zero draw from a failing source.
+fn hedged_coins(
+    suite: MlDsaSuite,
+    draw_coins: impl FnOnce(&mut [u8; 32]) -> Result<(), RngError>,
+) -> impl FnOnce(&mut [u8; 32]) -> Result<(), MlDsaError> {
+    move |coins| {
+        draw_coins(coins)?;
+        validate_mldsa_material_not_all_zero(suite, "ML-DSA signing coins", coins)
+    }
+}
+
+#[cfg(test)]
 fn sign_mldsa_from_coins(
     suite: MlDsaSuite,
     secret_key: &[u8],
@@ -466,9 +489,10 @@ fn sign_mldsa_from_coins(
     message: &[u8],
     coins: &[u8; 32],
 ) -> Result<MlDsaSignature, MlDsaError> {
-    validate_mldsa_material_not_all_zero(suite, "ML-DSA signing coins", coins)?;
-    let signature = backend::sign(suite, secret_key, context, message, coins)?;
-    MlDsaSignature::try_new(suite, signature)
+    sign_with_coin_source(suite, secret_key, context, message, |out| {
+        out.copy_from_slice(coins);
+        Ok(())
+    })
 }
 /// Sign using fresh OS seed material plus live OS entropy when available.
 ///
@@ -498,10 +522,83 @@ pub fn sign_mldsa_from_rng<R: TryCryptoRng + ?Sized>(
     rng: &mut R,
 ) -> Result<MlDsaSignature, MlDsaError> {
     sign_with_coin_source(suite, secret_key, context, message, |coins| {
-        let mut rng = hedged_chacha20_rng_from_rng(b"soranet-pq:mldsa:sign", rng)?;
-        rng.fill_bytes(coins);
-        Ok(())
+        draw_signing_coins(rng, coins)
     })
+}
+
+fn draw_signing_coins<R: TryCryptoRng + ?Sized>(
+    rng: &mut R,
+    coins: &mut [u8; 32],
+) -> Result<(), RngError> {
+    let mut rng = hedged_chacha20_rng_from_rng(b"soranet-pq:mldsa:sign", rng)?;
+    rng.fill_bytes(coins);
+    Ok(())
+}
+
+/// Sign directly into a fixed ML-DSA-65 output with the same hedged entropy
+/// policy as [`sign_mldsa_from_rng`]. Scratch storage is stack-resident.
+///
+/// # Errors
+/// Rejects invalid key material and oversized contexts before drawing entropy.
+/// A failed seed draw or invalid signing coins leave the output untouched.
+pub fn sign_mldsa65_from_rng_into<R: TryCryptoRng + ?Sized>(
+    secret_key: &[u8; MlDsaSuite::MlDsa65.secret_key_len()],
+    context: &[u8],
+    message: &[u8],
+    rng: &mut R,
+    output: &mut [u8; MlDsaSuite::MlDsa65.signature_len()],
+) -> Result<(), MlDsaError> {
+    sign_mldsa65_with_coin_source_into(secret_key, context, message, output, |coins| {
+        draw_signing_coins(rng, coins)
+    })
+}
+
+fn sign_mldsa65_with_coin_source_into(
+    secret_key: &[u8; MlDsaSuite::MlDsa65.secret_key_len()],
+    context: &[u8],
+    message: &[u8],
+    output: &mut [u8; MlDsaSuite::MlDsa65.signature_len()],
+    draw_coins: impl FnOnce(&mut [u8; 32]) -> Result<(), RngError>,
+) -> Result<(), MlDsaError> {
+    let suite = MlDsaSuite::MlDsa65;
+    // The fixed input and output types rule out length errors. The backend
+    // validates the key once, reusing its expanded matrix for signing, and
+    // draws coins only after the key and context are admitted.
+    backend::sign_into(
+        suite,
+        secret_key,
+        context,
+        message,
+        hedged_coins(suite, draw_coins),
+        output,
+    )?;
+    suite.validate_signature(output)
+}
+
+/// Sign with the FIPS 204 deterministic variant of `ML-DSA.Sign` (`rnd = 0^32`).
+///
+/// The same secret key, context and message always give the same signature. Use this only
+/// where a protocol requires byte-identical re-signing: Sumeragi consensus signatures, which a
+/// node re-creates from recorded preimages after a restart (`specs/sumeragi_pq_finality.md`
+/// §4.2). Every other caller uses the hedged entry points ([`sign_mldsa`],
+/// [`sign_mldsa_from_os`], [`sign_mldsa_from_rng`]), which put fresh randomness into every
+/// signature and refuse all-zero coins. Without that randomness the signing host carries more
+/// of the protection against fault and side-channel attacks.
+///
+/// # Errors
+/// Returns [`MlDsaError::ContextTooLong`] for a context longer than 255 bytes, or an error when
+/// the secret-key encoding is invalid.
+pub fn sign_mldsa_deterministic(
+    suite: MlDsaSuite,
+    secret_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+) -> Result<MlDsaSignature, MlDsaError> {
+    let signature = backend::sign(suite, secret_key, context, message, |coins| {
+        coins.fill(0);
+        Ok(())
+    })?;
+    MlDsaSignature::try_new(suite, signature)
 }
 /// Verify a detached signature.
 ///
@@ -671,6 +768,73 @@ mod tests {
         signed_roundtrip(MlDsaSuite::MlDsa87);
     }
     #[test]
+    fn paired_verification_keeps_both_transcripts_and_envelope_order() {
+        for suite in [
+            MlDsaSuite::MlDsa44,
+            MlDsaSuite::MlDsa65,
+            MlDsaSuite::MlDsa87,
+        ] {
+            let pairs = [0x31, 0x32].map(|seed| seeded_keypair(suite, seed, b"paired-keygen"));
+            let keys = pairs.each_ref().map(MlDsaKeyPair::public_key);
+            let mut rng =
+                deterministic_chacha20_rng(HedgedRngSeed::from_entropy([0x33; 32]), b"paired-sign");
+            // The 66-byte prefix moves the first two SHAKE256 boundaries to
+            // 70 and 206. Exercise both long streams and either residual lane.
+            let lengths = [0, 32, 69, 70, 205, 206, 1021, 1022, 1023, 4096, 65536];
+            for [a, b] in lengths.into_iter().map(|n| [n, n]).chain([
+                [0, 69],
+                [69, 70],
+                [70, 205],
+                [205, 206],
+                [1021, 1022],
+                [1023, 4096],
+                [49152, 65536],
+                [65536, 49152],
+            ]) {
+                let payloads = [vec![0x41; a], vec![0x42; b]];
+                let messages = payloads.each_ref().map(Vec::as_slice);
+                let signed = [0, 1].map(|i| {
+                    let sig = sign_mldsa(suite, pairs[i].secret_key(), &[], messages[i], &mut rng)
+                        .unwrap();
+                    verify_mldsa(suite, keys[i], &[], messages[i], sig.as_bytes()).unwrap();
+                    sig
+                });
+                let sigs = signed.each_ref().map(MlDsaSignature::as_bytes);
+                super::verify_mldsa_pair(suite, keys, messages, sigs).unwrap();
+                if a == 32 {
+                    for (pk, msg, sig) in [
+                        ([keys[1], keys[0]], messages, sigs),
+                        (keys, [messages[1], messages[0]], sigs),
+                        (keys, messages, [sigs[1], sigs[0]]),
+                    ] {
+                        assert!(matches!(
+                            super::verify_mldsa_pair(suite, pk, msg, sig),
+                            Err(MlDsaError::VerificationFailed)
+                        ));
+                    }
+                }
+                for i in 0..2 {
+                    let mut corrupt = sigs[i].to_vec();
+                    corrupt[0] ^= 1;
+                    let mut wrong = sigs;
+                    wrong[i] = &corrupt;
+                    assert!(matches!(
+                        super::verify_mldsa_pair(suite, keys, messages, wrong),
+                        Err(MlDsaError::VerificationFailed)
+                    ));
+                    if i == 0 {
+                        // A bad second envelope takes precedence over a failed first equation.
+                        wrong[1] = &sigs[1][1..];
+                        assert!(matches!(
+                            super::verify_mldsa_pair(suite, keys, messages, wrong),
+                            Err(MlDsaError::BadEncoding(err)) if err.kind == suite.signature_kind()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn from_os_helpers_sign_and_verify() {
         let suite = MlDsaSuite::MlDsa44;
         let keypair =
@@ -715,6 +879,60 @@ mod tests {
             Ok(_) => panic!("ML-DSA signing seed RNG failure must be reported"),
             Err(other) => panic!("expected ML-DSA signing RNG error, got {other:?}"),
         }
+    }
+    #[test]
+    fn mldsa65_prepaid_packing_matches_owned_signatures_for_identical_coins() {
+        let suite = MlDsaSuite::MlDsa65;
+        let pair = seeded_keypair(suite, 0x32, b"prepaid-output");
+        let secret = pair.secret_key().try_into().unwrap();
+        let message = b"original authenticated identity statement";
+        let coins = [0x83; 32];
+        for context in [&[][..], &[0x29; ML_DSA_CONTEXT_MAX_LEN][..]] {
+            let ordinary =
+                sign_mldsa_from_coins(suite, pair.secret_key(), context, message, &coins).unwrap();
+            // Every byte, including unused hint positions, must be overwritten.
+            let mut output = [0xa1; MlDsaSuite::MlDsa65.signature_len()];
+            sign_mldsa65_with_coin_source_into(secret, context, message, &mut output, |draw| {
+                *draw = coins;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ordinary.as_bytes(), output.as_slice());
+            verify_mldsa(suite, pair.public_key(), context, message, &output).unwrap();
+            assert!(verify_mldsa(suite, pair.public_key(), context, b"changed", &output).is_err());
+        }
+    }
+
+    #[test]
+    fn mldsa65_prepaid_rejects_invalid_inputs_and_failed_entropy_before_packing() {
+        let suite = MlDsaSuite::MlDsa65;
+        let pair = seeded_keypair(suite, 0x33, b"prepaid-refusal");
+        let secret: &[u8; MlDsaSuite::MlDsa65.secret_key_len()] =
+            pair.secret_key().try_into().unwrap();
+        let mut invalid = Zeroizing::new(*secret);
+        invalid[ML_DSA_SECRET_TR_OFFSET] ^= 1;
+        let mut output = [0x7b; MlDsaSuite::MlDsa65.signature_len()];
+        let untouched = output;
+        let err = sign_mldsa65_with_coin_source_into(&invalid, &[], b"test", &mut output, |_| {
+            panic!("a malformed secret must fail before entropy")
+        })
+        .unwrap_err();
+        assert_secret_key_mismatch(err);
+        assert!(matches!(
+            sign_mldsa65_with_coin_source_into(secret, &[0; 256], b"test", &mut output, |_| {
+                panic!("a long context must fail before entropy")
+            }),
+            Err(MlDsaError::ContextTooLong { .. })
+        ));
+        assert!(matches!(
+            sign_mldsa65_from_rng_into(secret, &[], b"test", &mut FailingPqSeedRng, &mut output),
+            Err(MlDsaError::RngExt(_))
+        ));
+        assert!(matches!(
+            sign_mldsa65_with_coin_source_into(secret, &[], b"test", &mut output, |_| Ok(())),
+            Err(MlDsaError::InertKeyMaterial { .. })
+        ));
+        assert_eq!(output, untouched);
     }
     #[test]
     fn from_rng_signing_rejects_all_zero_seed_material() {
@@ -1652,3 +1870,6 @@ mod fips204_acvp_tests;
 
 #[cfg(test)]
 mod verification_parity;
+
+#[cfg(test)]
+mod deterministic_parity;

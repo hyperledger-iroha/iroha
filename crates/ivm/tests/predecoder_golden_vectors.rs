@@ -74,7 +74,7 @@ fn decode_stream_preserves_indexed_literal_and_compact_transfer_words() {
 fn decode_artifact_invariant_across_metadata_fields() {
     let _lease = crate::predecode_test_support::exclusive();
     let code = build_wide_code();
-    // Baseline header
+    // ABI V1 header
     let base = ProgramMetadata {
         version_major: 1,
         version_minor: 1,

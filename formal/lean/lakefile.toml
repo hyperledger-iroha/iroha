@@ -1,9 +1,10 @@
 name = "iroha_formal"
 version = "0.1.0"
-defaultTargets = ["Iroha", "Kotodama", "Conformance", "Sumeragi", "Fastpq", "Amx", "ParliamentUpgrade"]
+defaultTargets = ["Iroha", "Kotodama", "Conformance", "Sumeragi", "Fastpq", "Amx", "ParliamentUpgrade", "UpgradeRehearsal"]
 
 [[lean_lib]]
 name = "Iroha"
+globs = ["Iroha", "Iroha.Privacy.AdaptiveOpenings", "Iroha.Privacy.NoteSampler"]
 # One elaboration may not exhaust a shared host; this does not affect build traces.
 weakLeanArgs = ["-M6144"]
 
@@ -29,4 +30,10 @@ weakLeanArgs = ["-M6144"]
 
 [[lean_lib]]
 name = "ParliamentUpgrade"
+weakLeanArgs = ["-M6144"]
+
+# Window arithmetic of the read-only E+2 rehearsal, cited by specs/live_runtime_upgrades.md.
+[[lean_lib]]
+name = "UpgradeRehearsal"
+srcDir = "tools"
 weakLeanArgs = ["-M6144"]

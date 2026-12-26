@@ -47,7 +47,7 @@ fn private_contract_permission_scope_requires_exact_local_address_and_payload() 
         for permission in permissions(&contract) {
             for instruction in wrappers(permission.clone()) {
                 assert_eq!(
-                    ensure_instruction_scope(&instruction, &mut tx).is_ok(),
+                    ensure_instruction_scope(&instruction, &ALICE_ID, &mut tx).is_ok(),
                     target == ds
                 );
             }
@@ -66,7 +66,7 @@ fn private_contract_permission_scope_requires_exact_local_address_and_payload() 
                 iroha_executor_data_model::permission::query::CanReadAllLedgerData.into(),
             ] {
                 for instruction in wrappers(malformed) {
-                    assert!(ensure_instruction_scope(&instruction, &mut tx).is_err());
+                    assert!(ensure_instruction_scope(&instruction, &ALICE_ID, &mut tx).is_err());
                     assert!(!tx.is_execution_deferred());
                 }
             }
@@ -120,7 +120,7 @@ fn private_contract_permission_grant_and_revoke_keep_current_owner_authority() {
             Grant::account_permission(permission.clone(), BOB_ID.clone()).into();
         let revoke: InstructionBox =
             Revoke::account_permission(permission.clone(), BOB_ID.clone()).into();
-        assert!(ensure_instruction_scope(&grant, &mut tx).is_ok());
+        assert!(ensure_instruction_scope(&grant, &ALICE_ID, &mut tx).is_ok());
         for instruction in [&grant, &revoke] {
             let error = Executor::Initial
                 .execute_borrowed_overlay_instruction(&mut tx, &BOB_ID, instruction, None)
@@ -157,7 +157,7 @@ fn private_contract_permission_decode_refusal_keeps_retry_owner() {
     let [instruction, ..] = wrappers(permissions(&contract)[0].clone());
     let result = norito::core::with_decode_limits_scope(
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64),
-        || ensure_private_instruction(&instruction, &mut tx, scope, ds, 0),
+        || ensure_private_instruction(&instruction, &ALICE_ID, &mut tx, scope, ds, 0),
     );
     assert!(result.is_err());
     assert!(tx.is_execution_deferred());

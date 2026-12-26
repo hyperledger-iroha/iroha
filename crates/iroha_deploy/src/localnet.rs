@@ -37,7 +37,7 @@ use crate::{
 };
 use color_eyre::eyre::{Result, WrapErr as _, ensure, eyre};
 use iroha::config::HttpTransportPolicy;
-use iroha_crypto::{ExposedPrivateKey, KeyPair, PublicKey};
+use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair, PublicKey};
 use iroha_data_model::{
     account::address::ChainDiscriminantGuard,
     parameter::system::{BlockParameters, SumeragiConsensusMode},
@@ -123,6 +123,8 @@ pub enum LocalnetPerfProfile {
     Throughput10kNpos,
     /// Permissioned transfer benchmark with 2,048 input slots per 100 ms block.
     Transfer20k,
+    /// Permissioned transfer benchmark with 20,000 input slots per one-second block.
+    Transfer20kOneSecond,
 }
 
 impl LocalnetPerfProfile {
@@ -132,13 +134,25 @@ impl LocalnetPerfProfile {
                 BlockParameters::LOG_BENCHMARK_INPUTS
             }
             Self::Transfer20k => BlockParameters::TRANSFER_BENCHMARK_INPUTS,
+            Self::Transfer20kOneSecond => BlockParameters::TRANSFER_ONE_SECOND_INPUTS,
         }
+    }
+
+    fn cadence_ms(self) -> u64 {
+        match self {
+            Self::Transfer20kOneSecond => BlockParameters::TRANSFER_ONE_SECOND_CADENCE_MS,
+            _ => BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS,
+        }
+    }
+
+    fn is_transfer(self) -> bool {
+        matches!(self, Self::Transfer20k | Self::Transfer20kOneSecond)
     }
 
     /// Consensus mode required by this throughput preset.
     pub fn consensus_mode(self) -> SumeragiConsensusMode {
         match self {
-            Self::Throughput10kPermissioned | Self::Transfer20k => {
+            Self::Throughput10kPermissioned | Self::Transfer20k | Self::Transfer20kOneSecond => {
                 SumeragiConsensusMode::Permissioned
             }
             Self::Throughput10kNpos => SumeragiConsensusMode::Npos,
@@ -260,9 +274,48 @@ pub fn generate_localnet_with_chain<T: Write>(
     chain_id: Option<&str>,
     chain_discriminant: Option<u16>,
 ) -> Result<()> {
-    let request = Request::new(opts, chain_id, chain_discriminant, Mode::Bundle)?;
+    generate_localnet_with_validators(
+        opts,
+        writer,
+        chain_id,
+        chain_discriminant,
+        Algorithm::BlsNormal,
+    )
+}
+
+/// Generate a developer bundle with one selected native Sumeragi validator suite.
+/// ML-DSA-65 also selects independent genesis and funded client keys of
+/// that suite. In NPoS the validator identity authenticates DKG messages.
+/// The threshold beacon itself still uses BLS.
+///
+/// # Errors
+/// Rejects an unsupported suite or consensus mode before creating any output.
+/// Other failures are the same as for [`generate_localnet_with_chain`].
+pub fn generate_localnet_with_validators<T: Write>(
+    opts: &LocalnetOptions,
+    writer: &mut BufWriter<T>,
+    chain_id: Option<&str>,
+    chain_discriminant: Option<u16>,
+    validator_algorithm: Algorithm,
+) -> Result<()> {
+    let request = Request::with_validators(
+        opts,
+        chain_id,
+        chain_discriminant,
+        Mode::Bundle,
+        validator_algorithm,
+    )?;
     let generated = generate(&request)?;
     bundle::write_summary(writer, &request, &generated)
+}
+
+/// Check the native signing algorithm independently of the epoch selection policy.
+pub(crate) fn validate_validator_suite(algorithm: Algorithm) -> Result<()> {
+    ensure!(
+        matches!(algorithm, Algorithm::BlsNormal | Algorithm::MlDsa),
+        "validator keys must use bls_normal or ml-dsa"
+    );
+    Ok(())
 }
 
 /// Validate a developer chain identity.
@@ -337,7 +390,7 @@ pub(crate) fn prepare_localnet_at(
         block_cadence_ms: None,
         consensus_mode: SumeragiConsensusMode::Permissioned,
     };
-    Request::new(
+    let generated = Request::new(
         &opts,
         None,
         None,
@@ -348,7 +401,9 @@ pub(crate) fn prepare_localnet_at(
     )
     .and_then(|request| generate(&request))
     .map_err(|error| Error::Invalid(format!("localnet preparation failed: {error}")))?;
-    let directory = directory.canonicalize()?;
+    // Keep the same approved spelling used to render every captured path.
+    // Canonicalizing again on Windows can introduce a verbatim drive prefix.
+    let directory = generated.out_dir;
     let publication_root = publication_root.map_or_else(|| directory.clone(), Path::to_path_buf);
     let client_config = directory.join("client.toml");
     let bytes = iroha_fs::read_private(&client_config, 1024 * 1024)?;
@@ -400,6 +455,7 @@ enum Mode<'a> {
 /// A validated generation request.
 struct Request<'a> {
     opts: &'a LocalnetOptions,
+    validator_algorithm: Algorithm,
     chain_id: String,
     chain_discriminant: Option<u16>,
     bind_host: CanonicalHost,
@@ -417,6 +473,23 @@ impl<'a> Request<'a> {
         chain_discriminant: Option<u16>,
         mode: Mode<'a>,
     ) -> Result<Self> {
+        Self::with_validators(
+            opts,
+            chain_id,
+            chain_discriminant,
+            mode,
+            Algorithm::BlsNormal,
+        )
+    }
+
+    fn with_validators(
+        opts: &'a LocalnetOptions,
+        chain_id: Option<&str>,
+        chain_discriminant: Option<u16>,
+        mode: Mode<'a>,
+        validator_algorithm: Algorithm,
+    ) -> Result<Self> {
+        validate_validator_suite(validator_algorithm)?;
         let chain_id = resolve_localnet_chain_id(chain_id)?;
         validate_asset_specs(&opts.assets)?;
         let peers = opts.peers.get();
@@ -472,17 +545,15 @@ impl<'a> Request<'a> {
             .wrap_err("validate requested localnet output path for shell handoff commands")?;
         Ok(Self {
             opts,
+            validator_algorithm,
             chain_id,
             chain_discriminant,
             bind_host,
             public_host,
-            block_cadence_ms: opts
-                .block_cadence_ms
-                .unwrap_or(if opts.perf_profile.is_some() {
-                    BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
-                } else {
-                    DEFAULT_BLOCK_CADENCE_MS
-                }),
+            block_cadence_ms: opts.block_cadence_ms.unwrap_or_else(|| {
+                opts.perf_profile
+                    .map_or(DEFAULT_BLOCK_CADENCE_MS, LocalnetPerfProfile::cadence_ms)
+            }),
             mode,
         })
     }
@@ -525,7 +596,7 @@ struct Peer {
     p2p_port: u16,
 }
 
-/// An ordinary Ed25519 signer.
+/// A disposable client or service signing identity.
 struct Identity {
     account_id: AccountId,
     public_key: PublicKey,
@@ -549,18 +620,26 @@ fn generate(request: &Request<'_>) -> Result<Generated> {
         .map(ChainDiscriminantGuard::enter);
     let seed = opts.seed.as_ref().map(String::as_bytes);
     let peers = build_peers(
+        request.validator_algorithm,
         opts.peers.get(),
         seed,
         opts.base_api_port,
         opts.base_p2p_port,
     )?;
-    let client = ephemeral_identity(seed, CLIENT_SEED_LABEL)?;
+    let ledger_algorithm = if request.validator_algorithm == Algorithm::MlDsa {
+        Algorithm::MlDsa
+    } else {
+        Algorithm::Ed25519
+    };
+    let client = signing_identity(ledger_algorithm, seed, CLIENT_SEED_LABEL)?;
     let operator = ephemeral_identity(seed, OPERATOR_SEED_LABEL)?;
     ensure!(
         client.public_key != operator.public_key,
         "localnet ledger and HTTP operator signers must be distinct"
     );
-    let (genesis_public_key, genesis_private_key) = genesis_key_pair(seed)?;
+    let (genesis_public_key, genesis_private_key) =
+        signer_key_pair(ledger_algorithm, seed, &[], GENESIS_SEED)
+            .wrap_err("failed to generate localnet genesis key")?;
     bundle::write_scaffold(&out_dir, &operator)?;
     let authorities = service_authorities::generate(
         request.service_profile(),
@@ -676,15 +755,30 @@ fn publish_storage_layer(
     Ok(selection)
 }
 
-fn build_peers(count: u16, seed: Option<&[u8]>, base_api: u16, base_p2p: u16) -> Result<Vec<Peer>> {
+fn build_peers(
+    algorithm: Algorithm,
+    count: u16,
+    seed: Option<&[u8]>,
+    base_api: u16,
+    base_p2p: u16,
+) -> Result<Vec<Peer>> {
     (0..count)
         .map(|nth| {
             let index = nth.to_be_bytes();
-            let (public_key, private_key, pop) = generate_bls_key_pair(seed, &index)?;
-            let (transport_public_key, transport_private_key) =
-                ed25519_key_pair(seed, SORANET_TRANSPORT_SEED_DOMAIN, &index)?;
-            let (streaming_public_key, streaming_private_key) =
-                ed25519_key_pair(seed, STREAMING_IDENTITY_SEED_DOMAIN, &index)?;
+            let (public_key, private_key, pop) =
+                generate_validator_key_pair(algorithm, seed, &index)?;
+            let (transport_public_key, transport_private_key) = signer_key_pair(
+                Algorithm::Ed25519,
+                seed,
+                SORANET_TRANSPORT_SEED_DOMAIN,
+                &index,
+            )?;
+            let (streaming_public_key, streaming_private_key) = signer_key_pair(
+                Algorithm::Ed25519,
+                seed,
+                STREAMING_IDENTITY_SEED_DOMAIN,
+                &index,
+            )?;
             ensure!(
                 transport_public_key != streaming_public_key,
                 "localnet SoraNet transport and streaming identities must be distinct"
@@ -703,54 +797,60 @@ fn build_peers(count: u16, seed: Option<&[u8]>, base_api: u16, base_p2p: u16) ->
         .wrap_err("failed to generate localnet peer keys")
 }
 
-/// A BLS key pair and its proof of possession, derived from `seed ‖ label` when seeded.
-fn generate_bls_key_pair(
-    seed: Option<&[u8]>,
-    label: &[u8],
-) -> Result<(PublicKey, ExposedPrivateKey, Vec<u8>)> {
-    let key_pair = match seed {
-        Some(seed) => KeyPair::try_from_seed(
-            seed.iter().chain(label).copied().collect::<Vec<_>>(),
-            iroha_crypto::Algorithm::BlsNormal,
-        )?,
-        None => KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::BlsNormal)?,
+fn generate_validator_key_pair(
+    algorithm: Algorithm,
+    base_seed: Option<&[u8]>,
+    extra_seed: &[u8],
+) -> Result<(iroha_crypto::PublicKey, ExposedPrivateKey, Vec<u8>)> {
+    let kp = match base_seed {
+        Some(seed) => {
+            // Separate seeded ML-DSA validator keys from all other localnet roles.
+            let domain: &[u8] = if algorithm == Algorithm::MlDsa {
+                b"iroha:kagami:sumeragi:ml-dsa-65:v1|"
+            } else {
+                b""
+            };
+            KeyPair::try_from_seed([domain, seed, extra_seed].concat(), algorithm)?
+        }
+        None => KeyPair::try_random_with_algorithm(algorithm)?,
     };
-    let pop = iroha_crypto::bls_normal_pop_prove(key_pair.private_key())?;
-    let (public_key, private_key) = key_pair.into_parts();
+    let pop = iroha_crypto::consensus_pop_prove(kp.private_key())?;
+    let (public_key, private_key) = kp.into_parts();
     Ok((public_key, ExposedPrivateKey(private_key), pop))
 }
 
-fn ed25519_key_pair(
+pub(crate) fn signer_key_pair(
+    algorithm: Algorithm,
     seed: Option<&[u8]>,
     domain: &[u8],
     label: &[u8],
 ) -> Result<(PublicKey, ExposedPrivateKey)> {
     let key_pair = match seed {
-        Some(seed) => KeyPair::try_from_seed(
-            seed.iter()
-                .chain(domain)
-                .chain(label)
-                .copied()
-                .collect::<Vec<_>>(),
-            iroha_crypto::Algorithm::Ed25519,
-        )?,
-        None => KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)?,
+        Some(seed) => {
+            let role: &[u8] = if algorithm == Algorithm::MlDsa {
+                b"iroha:kagami:localnet:ledger:ml-dsa-65:v1|"
+            } else {
+                b""
+            };
+            KeyPair::try_from_seed([role, seed, domain, label].concat(), algorithm)?
+        }
+        None => KeyPair::try_random_with_algorithm(algorithm)?,
     };
     let (public_key, private_key) = key_pair.into_parts();
     Ok((public_key, ExposedPrivateKey(private_key)))
 }
 
 fn ephemeral_identity(seed: Option<&[u8]>, label: &[u8]) -> Result<Identity> {
-    let (public_key, private_key) = ed25519_key_pair(seed, &[], label)?;
+    signing_identity(Algorithm::Ed25519, seed, label)
+}
+
+fn signing_identity(algorithm: Algorithm, seed: Option<&[u8]>, label: &[u8]) -> Result<Identity> {
+    let (public_key, private_key) = signer_key_pair(algorithm, seed, &[], label)?;
     Ok(Identity {
         account_id: AccountId::new(public_key.clone()),
         public_key,
         private_key: Zeroizing::new(private_key.to_string()),
     })
-}
-
-fn genesis_key_pair(seed: Option<&[u8]>) -> Result<(PublicKey, ExposedPrivateKey)> {
-    ed25519_key_pair(seed, &[], GENESIS_SEED).wrap_err("failed to generate localnet genesis key")
 }
 
 fn validate_port_ranges(peers: NonZeroU16, base_api_port: u16, base_p2p_port: u16) -> Result<()> {

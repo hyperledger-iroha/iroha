@@ -1,13 +1,20 @@
 /** Canonical Norito value and frame primitives shared by metadata and ledger codecs. */
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
 import {
+  AccountIdLayoutError,
+  accountCurveForWireTag,
+  accountCurveWireTag,
+  accountIdBytes,
+} from "./accountId.js";
+import { AccountIdBytes, algorithmOfAccountCurveId } from "./accountIdCommitment.js";
+import {
+  isStandardBase64Text,
   parseStrictLosslessJson,
   stringifyStrictLosslessIntegerJson,
 } from "./strictLosslessJson.js";
 import { Buffer } from "buffer";
 import {
   BASE64_ENCODING,
-  ED25519_ALGORITHM,
   JS_TYPE_BIGINT,
   JS_TYPE_FUNCTION,
   JS_TYPE_NUMBER,
@@ -18,7 +25,6 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { crc64Xz } from "./crc64Xz.js";
 import {
   AccountAddress,
-  curveIdFromAlgorithm,
   curveIdToAlgorithm,
   ensureCurveIdEnabled,
   normalizeBytes,
@@ -176,20 +182,6 @@ function cloneJson(value) {
 function normalizeInstructionJsonValue(value) {
   if (value instanceof MultisigSpec) {
     return normalizeInstructionJsonValue(value.toPayload());
-  }
-  if (
-    isPlainObject(value) &&
-    value.quorum !== undefined &&
-    value.signatories !== undefined &&
-    (value.transaction_ttl_ms !== undefined || value.transactionTtlMs !== undefined)
-  ) {
-    return {
-      quorum: normalizeInstructionJsonValue(value.quorum),
-      signatories: normalizeInstructionJsonValue(value.signatories),
-      transaction_ttl_ms: normalizeInstructionJsonValue(
-        value.transaction_ttl_ms ?? value.transactionTtlMs,
-      ),
-    };
   }
   if (value instanceof Map) {
     return Object.fromEntries(
@@ -416,48 +408,39 @@ function decodeMetadataValue(payload, context) {
   return Object.fromEntries(entries);
 }
 
+// A Norito `AccountId` is the `Vec<u8>` of its 50 ID bytes in both layouts; only
+// the count's width changes (specs/account_id_commitment.md section 2.3).
 function encodeAccountIdValue(value, context) {
   const literal = normalizeAccountId(value, context);
-  const address = AccountAddress.fromI105(literal);
-  const controller = address.controllerInfo();
-  if (!controller || typeof controller.tag !== JS_TYPE_NUMBER) {
-    rejectError(`${context} could not resolve account controller information`);
+  return encodeNoritoByteVec(AccountAddress.fromI105(literal).canonicalBytes());
+}
+
+/**
+ * The Norito `AccountId` of the account one key controls, Rust
+ * `AccountId::new(key)`, for comparison with a carried authority (step W4 of
+ * specs/account_id_commitment.md section 5.3). The caller has already admitted
+ * the key; this loads no native code and checks nothing else.
+ */
+function encodeSingleKeyAccountIdValue(curve, publicKey, context) {
+  const algorithm = algorithmOfAccountCurveId(curve);
+  if (algorithm === undefined) {
+    rejectError(`${context}${TEXT_USES_UNSUPPORTED}account curve ${curve}`);
   }
-  switch (controller.tag) {
-    case 0:
-      return Buffer.concat([
-        encodeNoritoEnumTag(0),
-        encodeNoritoField(encodePublicKeyValue(controller, context)),
-      ]);
-    case 1:
-      return Buffer.concat([
-        encodeNoritoEnumTag(1),
-        encodeNoritoField(encodeMultisigPolicyPayload(controller, context)),
-      ]);
-    default:
-      rejectError(`${context}${TEXT_USES_UNSUPPORTED}account controller tag ${controller.tag}`);
-  }
+  return encodeNoritoByteVec(AccountIdBytes.singleKey(algorithm, Uint8Array.from(publicKey)).bytes);
 }
 
 function decodeAccountIdValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const kind = reader.readEnumTag("kind");
-  const controllerPayload = readNoritoField(reader, "payload");
-  reader.assertEof();
-  let header;
-  let controller;
-  if (kind === 0) {
-    const { curve, publicKey } = decodePublicKeyValue(controllerPayload, context);
-    header = { version: 0, classId: 0, normVersion: 1, extFlag: false };
-    controller = { tag: 0, curve, publicKey };
-  } else if (kind === 1) {
-    const policy = decodeMultisigPolicyPayload(controllerPayload, context);
-    header = { version: 0, classId: 1, normVersion: 1, extFlag: false };
-    controller = { tag: 1, ...policy };
-  } else {
-    rejectError(`${context}${TEXT_USES_UNSUPPORTED}account controller variant ${kind}`);
+  const bytes = decodeNoritoByteVec(payload, context);
+  let canonical;
+  try {
+    canonical = accountIdBytes(bytes);
+  } catch (error) {
+    if (error instanceof AccountIdLayoutError) {
+      rejectError(`${context} is not an account ID: ${error.message}`);
+    }
+    throw error;
   }
-  return new AccountAddress(header, controller).toI105();
+  return AccountAddress.fromCanonicalBytes(canonical).toI105();
 }
 
 function encodePublicKeyValue(controller, context) {
@@ -516,71 +499,23 @@ function decodeConstVecU8Value(payload, context) {
   return bytes;
 }
 
+// Account curve identifiers and `Algorithm` wire tags are two numberings; the
+// account-ID owner holds the one table between them.
 function algorithmTagForCurveId(curve, context) {
   const algorithm = curveIdToAlgorithm(curve);
-  switch (algorithm) {
-    case ED25519_ALGORITHM:
-      return 0;
-    case "secp256k1":
-      return 1;
-    case "bls_normal":
-      return 2;
-    case "bls_small":
-      return 3;
-    case "ml-dsa":
-      return 4;
-    case "ml-dsa-87":
-      return 11;
-    case "aigis-sig2-sm3":
-      return 12;
-    case "gost3410-2012-256-paramset-a":
-      return 5;
-    case "gost3410-2012-256-paramset-b":
-      return 6;
-    case "gost3410-2012-256-paramset-c":
-      return 7;
-    case "gost3410-2012-512-paramset-a":
-      return 8;
-    case "gost3410-2012-512-paramset-b":
-      return 9;
-    case "sm2":
-      return 10;
-    default:
-      rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key algorithm ${algorithm}`);
+  const tag = accountCurveWireTag(curve);
+  if (tag === undefined) {
+    rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key algorithm ${algorithm}`);
   }
+  return tag;
 }
 
 function curveIdForAlgorithmTag(tag, context) {
-  switch (tag) {
-    case 0:
-      return curveIdFromAlgorithm(ED25519_ALGORITHM);
-    case 1:
-      return curveIdFromAlgorithm("secp256k1");
-    case 2:
-      return curveIdFromAlgorithm("bls_normal");
-    case 3:
-      return curveIdFromAlgorithm("bls_small");
-    case 4:
-      return curveIdFromAlgorithm("ml-dsa");
-    case 11:
-      return curveIdFromAlgorithm("ml-dsa-87");
-    case 12:
-      return curveIdFromAlgorithm("aigis-sig2-sm3");
-    case 5:
-      return curveIdFromAlgorithm("gost3410-2012-256-paramset-a");
-    case 6:
-      return curveIdFromAlgorithm("gost3410-2012-256-paramset-b");
-    case 7:
-      return curveIdFromAlgorithm("gost3410-2012-256-paramset-c");
-    case 8:
-      return curveIdFromAlgorithm("gost3410-2012-512-paramset-a");
-    case 9:
-      return curveIdFromAlgorithm("gost3410-2012-512-paramset-b");
-    case 10:
-      return curveIdFromAlgorithm("sm2");
-    default:
-      rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key algorithm tag ${tag}`);
+  const curve = accountCurveForWireTag(tag);
+  if (curve === undefined) {
+    rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key algorithm tag ${tag}`);
   }
+  return curve;
 }
 
 function encodeMultisigPolicyPayload(policy, context) {
@@ -667,7 +602,7 @@ function decodeExactStandardBase64(value, context) {
     value.length === 0 ||
     value.trim() !== value ||
     value.length % 4 !== 0 ||
-    !/^[A-Za-z0-9+/]*={0,2}$/u.test(value)
+    !isStandardBase64Text(value)
   ) {
     rejectType(`${context}${TEXT_MUST_BE_EXACT_STANDARD_BASE64}`);
   }
@@ -1303,6 +1238,7 @@ export {
   encodeMetadataValue,
   decodeMetadataValue,
   encodeAccountIdValue,
+  encodeSingleKeyAccountIdValue,
   decodeAccountIdValue,
   encodePublicKeyValue,
   decodePublicKeyValue,

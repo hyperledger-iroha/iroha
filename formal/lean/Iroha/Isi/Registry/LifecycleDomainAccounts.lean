@@ -56,6 +56,8 @@ structure Tables where
   worldSpaceId : String → Option Nat
   relay : Bindings
   calls : Iroha.Isi.Account.Rekey.Directory.Kaigi
+  /-- `session::rows::first_call_in_domain`: a typed call of the domain is stored, open or closed. -/
+  typedCall : Domain → Bool := fun _ => false
   amx : Option Retention.Amx
   fields : AccountFields
   /-- Native retail DAY policy and identity subranges in world iteration order. -/
@@ -70,7 +72,7 @@ def relayBindings (t : Tables) (s : LifecycleDomainLabels.State) : Bindings := {
   byOwner := fun a => ((s.reverse a).getD []).map asLabel
   byHistory := fun a => ((s.historyReverse a).getD []).map asLabel
   history := fun k => (s.history (asDomainLabel k)).map fun h =>
-    ⟨asLabel h.storedLabel,h.active,h.signatory,h.previous,h.keys,h.provenance⟩
+    ⟨asLabel h.storedLabel,h.active,h.previous,h.provenance⟩
   domainExists := fun d => (s.domains d).isSome}
 
 def readCheck : Except Err Unit → Guards
@@ -82,10 +84,16 @@ def kaigi (t : Tables) (s : LifecycleDomainLabels.State) (d : Domain)
   let static := worldLabels t s
   [((t.nftRefs d).getD 0 == 0,.policy), (row.isSome,.notFound),
     (!row.any (fun r => r.metadataKeys.any (fun k => k.startsWith "kaigi__" ||
-      k.startsWith "kaigi_relay__" || k.startsWith "kaigi_relay_feedback__")),.policy)] ++
+      k.startsWith "kaigi_relay__" || k.startsWith "kaigi_relay_lease__" || k.startsWith "kaigi_relay_feedback__")),.policy),
+    (!t.typedCall d,.policy)] ++
   readCheck (do
     let aliases ← LifecycleDomainKaigi.matched static d (LifecycleDomainLabels.subjects static d)
     LifecycleDomainKaigi.preflight ⟨l,z,relayBindings t s⟩ t.calls aliases)
+
+/-- A domain cannot go while a typed call of it is stored, even a closed one. -/
+theorem typed_call_blocks {t : Tables} {s : LifecycleDomainLabels.State} {d : Domain} {l : Ledger}
+    {z : Authz} (h : t.typedCall d = true) : ∃ g ∈ kaigi t s d l z, g.1 = false :=
+  ⟨(!t.typedCall d,.policy), by simp [kaigi], by simp [h]⟩
 
 def governedHoldings (s : RetailDay.Tables) (keys : List AssetKey) : Check Bool :=
   keys.foldlM (fun found k => do

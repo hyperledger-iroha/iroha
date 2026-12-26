@@ -204,6 +204,23 @@ fn fresh_parse_tree_keeps_shared_and_reopened_rows_lazy_refusals_and_exact_sourc
     std::fs::remove_dir(root.path().join("0042")).unwrap();
     let original_middle = root.path().join("0002");
     let held_middle = fixture.temporary.path().join("held-middle");
+    let middle_identity = shared.attempts[1].directory.identity().unwrap();
+    #[cfg(windows)]
+    {
+        // Each parsed history pins the middle directory. Check the refusal before
+        // simulating loss between invocations, with all four readers closed.
+        let error = std::fs::rename(&original_middle, &held_middle).unwrap_err();
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+        assert!(!held_middle.exists());
+        assert_eq!(
+            shared.attempts[1].directory.identity().unwrap(),
+            middle_identity
+        );
+        drop(fallback);
+        drop(reopened);
+        drop(shared);
+        drop(fresh);
+    }
     std::fs::rename(&original_middle, &held_middle).unwrap();
     let (refused, counts) = observed(&fixture, None);
     assert!(
@@ -213,6 +230,14 @@ fn fresh_parse_tree_keeps_shared_and_reopened_rows_lazy_refusals_and_exact_sourc
     );
     assert_eq!(counts.reads, 1);
     std::fs::rename(&held_middle, &original_middle).unwrap();
+    #[cfg(windows)]
+    let shared = fixture.history().unwrap();
+    let root = shared.root.as_ref().unwrap();
+    let first = &shared.attempts[0];
+    assert_eq!(
+        shared.attempts[1].directory.identity().unwrap(),
+        middle_identity
+    );
     let (retried, counts) = observed(&fixture, Some(&shared));
     require_three_rows(counts);
     retried

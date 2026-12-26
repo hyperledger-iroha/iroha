@@ -142,7 +142,8 @@ fn pruning_rows() -> Vec<Value> {
         let id=insert_pending_claim(&mut state.world,&v,&g);
         if !pending {
             let mut record=state.world.consensus_evidence.view().get(&id).unwrap().clone();
-            record.penalty_status=EvidencePenaltyStatus::Applied {height:30};state.world.consensus_evidence.insert(id,record);
+            record.penalty_status = EvidencePenaltyStatus::Applied { height: 30 };
+            publish_fixture_evidence(&state.world, id, record);
         }
         let mut block=state.block(header(31));let mut tx=block.transaction();
         pruning::prune(&mut tx).unwrap();

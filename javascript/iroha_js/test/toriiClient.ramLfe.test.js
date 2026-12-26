@@ -3,7 +3,13 @@ import test from "node:test";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { readFileSync } from "node:fs";
 
-import { AccountAddress, LocalSigningContext, NetworkId, ToriiClient } from "../src/index.js";
+import {
+  AccountAddress,
+  LocalSigningContext,
+  NetworkId,
+  ToriiClient,
+  verifyRamLfeExecutionReceipt,
+} from "../src/index.js";
 
 function jsonResponse(status, body) {
   return new Response(body == null ? null : JSON.stringify(body), {
@@ -388,6 +394,52 @@ test("executeRamLfeProgram rejects unsupported inputHex option", async () => {
     () => client.executeRamLfeProgram(PROGRAM_ID, { inputHex: "ABCD", canonicalAuth: APPLICATION_AUTH }),
     (error) => error.name === "ValidationError",
   );
+});
+
+test("verifyRamLfeExecutionReceipt authenticates the Rust ML-DSA-87 execution vector", () => {
+  const { receipt } = OWNER_EXECUTE;
+  const policy = {
+    program_id: PROGRAM_ID,
+    owner: ACCOUNT_ID,
+    active: true,
+    resolver_public_key: OWNER_EXECUTE_DATA.resolver_public_key,
+    output_opening_public_key: OWNER_EXECUTE_DATA.resolver_public_key,
+    backend: "hkdf-sha3-512-prf-v1",
+    verification_mode: "signed",
+  };
+  assert.equal(verifyRamLfeExecutionReceipt(receipt, policy), true);
+  for (const overrides of [
+    { active: false },
+    { program_id: "other" },
+    { backend: "bfv-affine-v1" },
+    { verification_mode: "proof" },
+    { resolver_public_key: "ed0120" + "45".repeat(32) },
+    { output_opening_public_key: "ed0120" + "45".repeat(32) },
+  ]) {
+    assert.equal(verifyRamLfeExecutionReceipt(receipt, { ...policy, ...overrides }), false);
+  }
+  const { signature } = receipt.attestation;
+  const changed = Buffer.from(signature, "hex");
+  changed[0] ^= 1;
+  for (const candidate of [signature.slice(2), signature + "FF", changed.toString("hex").toUpperCase()]) {
+    assert.equal(verifyRamLfeExecutionReceipt({
+      ...receipt, attestation: { kind: "signed", signature: candidate },
+    }, policy), false);
+  }
+  for (const overrides of [
+    { output_hash: "ab".repeat(32) },
+    { executed_at_ms: receipt.payload.executed_at_ms + 1 },
+    { expires_at_ms: null },
+    { verification_mode: "proof" },
+  ]) {
+    assert.equal(verifyRamLfeExecutionReceipt({
+      ...receipt, payload: { ...receipt.payload, ...overrides },
+    }, policy), false);
+  }
+  assert.equal(verifyRamLfeExecutionReceipt(RECEIPT, ramLfeProgramPolicy()), false);
+  assert.equal(verifyRamLfeExecutionReceipt({
+    ...receipt, attestation: { kind: "proof", proof_backend: "pipa-r/pasta", proof_b64: "AQID" },
+  }, policy), false);
 });
 
 test("verifyRamLfeReceipt posts raw receipt payloads", async () => {

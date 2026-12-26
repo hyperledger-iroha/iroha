@@ -1,15 +1,30 @@
 //! Unknown source and sequential original-key intake; no metadata fixture is admitted.
 
 use super::*;
-use crate::{q_sigma::SigmaClass, q_signature::QSignaturePlan};
+use crate::{
+    a_relation::{
+        QProofPlan,
+        native::artifact::KeyArtifact,
+        split::{WCircuit, WKey},
+    },
+    omega::{OmegaPlan, OmegaWitness},
+    private_fold::PrivateFoldBytes,
+    q_sigma::SigmaClass,
+    q_signature::QSignaturePlan,
+};
 use core::marker::PhantomData;
 use iroha_pasta::PastaField;
 use iroha_plonk::{
+    Protocol,
     cs::ConstraintSystem,
-    frontend::{Error as CircuitError, Layouter, SimpleFloorPlanner, synthesize},
-    keys::{KeygenConfigV2, keygen_pk_v2, keygen_vk_with_binding_v2},
+    frontend::{Circuit, Error as CircuitError, SimpleFloorPlanner, synthesize},
+    keys::{
+        CosetCachePolicy, KeygenConfigV2, keygen_pk_v2, keygen_vk_with_binding_v2,
+        pk::artifact::ReadConfig,
+    },
 };
 use iroha_plonk_gadgets::p256::native::Affine;
+use iroha_plonk_recursion::verifier::VerifierPlan;
 
 // Constructor-only columns: no proofs from these keys certify an operation.
 #[derive(Clone)]
@@ -37,7 +52,15 @@ impl<F: PastaField> Circuit<F> for Metadata<F> {
     }
 }
 
-fn plan(variant: Variant) -> Plan {
+type Installation = (
+    AProofPlan,
+    OwnPolicy,
+    VerifyingKey<Ep>,
+    PinnedParams<Ep>,
+    PinnedParams<Eq>,
+);
+
+fn installation(variant: Variant) -> Installation {
     let policy = OwnPolicy::new([31, 32], Affine::GENERATOR).unwrap();
     let p = PinnedParams::<Ep>::derive(16).unwrap();
     let v = PinnedParams::<Eq>::derive(16).unwrap();
@@ -90,27 +113,29 @@ fn plan(variant: Variant) -> Plan {
     .unwrap();
     let omega = VerifierPlan::new(binding, p.clone()).unwrap();
     let operation = AProofPlan::inline_with_incoming(variant, sigma, q, Some(omega), &p).unwrap();
+    (operation, policy, key, p, v)
+}
+
+fn plan(variant: Variant) -> Plan {
+    let (operation, policy, key, p, v) = installation(variant);
     Plan::new(operation, policy, key, p, v).unwrap()
 }
 
 #[test]
-fn original_bounds_reject_empty_oversized_and_over_domain_inputs() {
-    let read = ReadConfig {
-        maximum_bytes: 16,
-        maximum_rows: 1 << 16,
-        coset_cache: iroha_plonk::keys::CosetCachePolicy::OnDemand,
-        msm_budget: MemoryBudget::DEFAULT,
-    };
-    assert_eq!(original_bounds(&[], 1 << 16, read), Err(Error::Artifact));
-    assert_eq!(
-        original_bounds(&[0; 17], 1 << 16, read),
+fn plan_refuses_a_predecessor_key_of_another_descriptor() {
+    let (operation, policy, key, p, v) = installation(Variant::Receive);
+    let (_, foreign) = keygen_vk_with_binding_v2(
+        &p,
+        &Metadata::<Fq>(vec![1, 2, 15], PhantomData),
+        &KeygenConfigV2::pipa_r(OmegaPlan::instance_types().to_vec()),
+    )
+    .unwrap();
+    assert_ne!(foreign.descriptor_digest(), key.descriptor_digest());
+    assert!(Plan::new(operation.clone(), policy, key, p.clone(), v.clone()).is_ok());
+    assert!(matches!(
+        Plan::new(operation, policy, foreign, p, v),
         Err(Error::Artifact)
-    );
-    assert_eq!(
-        original_bounds(&[0; 16], (1 << 16) + 1, read),
-        Err(Error::Artifact)
-    );
-    assert_eq!(original_bounds(&[0; 16], 1 << 16, read), Ok(()));
+    ));
 }
 
 #[test]
@@ -120,10 +145,10 @@ fn source_factory_pins_full_domains_and_never_exposes_an_accepted_witness() {
         assert!(plan.source_circuit(1, None).is_err());
         assert!(plan.source_circuit(A_STAGE_COUNT, None).is_err());
         let source = plan.source_circuit(0, None).unwrap();
-        assert!(!source.inner.known);
+        assert!(!source.known);
         assert_eq!(source.params(), INTERNAL_RANGE_BUSES);
-        let value = &source.inner.source;
-        assert_eq!(value.variant, variant);
+        let value = &source.source;
+        assert_eq!(value.plan.context().operation().frame().variant(), variant);
         assert_eq!(value.plan.context().stage_count(), A_STAGE_COUNT);
         assert_eq!(
             value.plan.context().object_specs()[4].capacity as usize,
@@ -133,8 +158,8 @@ fn source_factory_pins_full_domains_and_never_exposes_an_accepted_witness() {
             value.plan.context().object_specs()[5].capacity as usize,
             MAX_SIGMA_RAW_BYTES
         );
-        assert_eq!(value.commitments.len(), 9);
-        assert!(value.own.step.is_none());
+        assert_eq!(value.originals.commitments.len(), 9);
+        assert!(value.originals.step.is_none());
         assert_eq!(value.q.len(), 2);
         for (index, q) in value.q.iter().enumerate() {
             let fixed = plan.context().operation().q(index).unwrap().verifier();
@@ -157,7 +182,7 @@ fn sequential_imports(variant: Variant) {
     let plan = plan(variant);
     let mut a_config = KeygenConfigV2::pipa_r(vec![InstanceType::Bounded]);
     a_config.compress_selectors = false;
-    let mut w_config = KeygenConfigV2::pipa_r(crate::omega::OmegaPlan::instance_types().to_vec());
+    let mut w_config = KeygenConfigV2::pipa_r(OmegaPlan::instance_types().to_vec());
     w_config.compress_selectors = false;
     let wrapper_source = |stage: usize, a: &KeyArtifact<Eq>| {
         let length = Protocol::new(a.binding().descriptor())
@@ -174,7 +199,7 @@ fn sequential_imports(variant: Variant) {
                 instances: vec![Fp::ZERO; 69],
                 proof: vec![0; length],
                 length: u32::try_from(length).unwrap(),
-                fold: crate::private_fold::PrivateFoldBytes::unknown(),
+                fold: PrivateFoldBytes::unknown(),
             },
         )
         .unwrap()
@@ -236,12 +261,7 @@ fn sequential_imports(variant: Variant) {
     }
     assert!(plan.source_circuit(0, Some(wrappers[0].clone())).is_err());
     assert!(plan.source_circuit(2, Some(wrappers[0].clone())).is_err());
-    let prover = Prover::from_artifacts(
-        plan.clone(),
-        a.clone().try_into().unwrap(),
-        w.try_into().unwrap(),
-    )
-    .unwrap();
+    let prover = Prover::from_artifacts(plan.clone(), a.clone(), w).unwrap();
     assert_eq!(prover.checkpoint_layouts().unwrap().len(), 17);
     for stage in 0..A_STAGE_COUNT {
         let source = plan
@@ -254,7 +274,7 @@ fn sequential_imports(variant: Variant) {
         let read = ReadConfig {
             maximum_bytes: original.len(),
             maximum_rows: 1 << 16,
-            coset_cache: iroha_plonk::keys::CosetCachePolicy::OnDemand,
+            coset_cache: CosetCachePolicy::OnDemand,
             msm_budget: MemoryBudget::DEFAULT,
         };
         assert!(

@@ -6,13 +6,20 @@ import {
   normalizeCryptoAlgorithm,
 } from "./crypto.js";
 import { ToriiClient } from "./toriiClient.js";
+import { isIdempotentSubmissionRejection } from "./toriiErrors.js";
+import { followAbortSignal } from "./pipelineTransactionStatus.js";
+import { awaitWithSignal } from "./transportGuards.js";
+import { authorityWitnessJson, singleAuthorityWitness } from "./authorityWitness.js";
+import { CRYPTO_ALGORITHMS } from "./cryptoAlgorithms.js";
 import {
   _createNoritoInstructionApi,
   exactFinalizeElectionTallyJson,
   exactPublicPlainBallotJson,
   exactRegisterDataspaceAssetDefinitionJson,
 } from "./norito.js";
+import { exactStakingInstructionJson, isStakingInstruction } from "./noritoStakingCodecs.js";
 import { networkIdBytes } from "./networkId.js";
+import { KotodamaQuantity, NumericV1, NumericV1Error } from "./numericV1.js";
 import { parseStrictLosslessJson } from "./strictLosslessJson.js";
 import {
   defaultNativeRuntime,
@@ -199,7 +206,7 @@ function serializeInstructionPayloads(instructions, context) {
     if (instruction && typeof instruction === "object") {
       return exactFinalizeElectionTallyJson(instruction)
         ?? exactPublicPlainBallotJson(instruction)
-        ?? exactRegisterDataspaceAssetDefinitionJson(instruction)
+        ?? exactU64InstructionJson(instruction)
         ?? JSON.stringify(instruction);
     }
     throw new TypeError(
@@ -208,14 +215,20 @@ function serializeInstructionPayloads(instructions, context) {
   });
 }
 
+// Instructions whose u64 fields travel as exact integer tokens instead of rounded numbers.
+function exactU64InstructionJson(instruction) {
+  return exactRegisterDataspaceAssetDefinitionJson(instruction) ?? exactStakingInstructionJson(instruction);
+}
+
 // Visit only Native instruction positions, never similarly named metadata keys.
-function directDataspaceInstructionSlots(payload) {
+function exactU64InstructionSlots(payload) {
   const executable = payload?.instructions;
   const slots = [];
   const add = (parent, key) => {
     const instruction = parent?.[key];
-    if (instruction && typeof instruction === "object" &&
-        Object.prototype.hasOwnProperty.call(instruction, "RegisterDataspaceAssetDefinition")) {
+    if (instruction && typeof instruction === "object" && (
+      Object.prototype.hasOwnProperty.call(instruction, "RegisterDataspaceAssetDefinition")
+      || isStakingInstruction(instruction))) {
       slots.push({ parent, key, instruction });
     }
   };
@@ -230,45 +243,45 @@ function directDataspaceInstructionSlots(payload) {
 
 function parseTransactionPayloadJson(json, signed = false) {
   const parsed = JSON.parse(json);
-  const slots = directDataspaceInstructionSlots(signed ? parsed?.payload : parsed);
+  const slots = exactU64InstructionSlots(signed ? parsed?.payload : parsed);
   if (slots.length === 0) return parsed;
   // Native owns this schema. Read its original numeric tokens, then replace
-  // only direct instruction views; all other public projections stay unchanged.
+  // only the exact-u64 instruction views; all other public projections stay unchanged.
   const exact = parseStrictLosslessJson(`{"transaction":${json}}`, "Native transaction JSON", {
     floatingPointPaths: [["transaction"]],
   }).transaction;
-  const exactSlots = directDataspaceInstructionSlots(signed ? exact?.payload : exact);
+  const exactSlots = exactU64InstructionSlots(signed ? exact?.payload : exact);
   slots.forEach(({ parent, key }, index) => {
     const instruction = exactSlots[index].instruction;
-    exactRegisterDataspaceAssetDefinitionJson(instruction);
+    exactU64InstructionJson(instruction);
     parent[key] = instruction;
   });
   return parsed;
 }
 
 function serializeTransactionPayloadJson(payload) {
-  const slots = directDataspaceInstructionSlots(payload);
+  const slots = exactU64InstructionSlots(payload);
   if (slots.length === 0) return JSON.stringify(payload);
   const replacements = new Map();
   const exact = slots.map(({ parent, key, instruction }, index) => {
     const fields = replacements.get(parent) ?? new Map();
-    fields.set(String(key), `__iroha-direct-dataspace-instruction-${index}__`);
+    fields.set(String(key), `__iroha-exact-u64-instruction-${index}__`);
     replacements.set(parent, fields);
-    return exactRegisterDataspaceAssetDefinitionJson(instruction);
+    return exactU64InstructionJson(instruction);
   });
   const seen = new Uint8Array(slots.length);
   const json = JSON.stringify(payload, function (key, value) {
     return replacements.get(this)?.get(key) ?? value;
-  }).replace(/"__iroha-direct-dataspace-instruction-(\d+)__"/gu, (_token, indexText) => {
+  }).replace(/"__iroha-exact-u64-instruction-(\d+)__"/gu, (_token, indexText) => {
     const index = Number(indexText);
     if (!Number.isSafeInteger(index) || index >= exact.length || seen[index] !== 0) {
-      throw new TypeError("direct-dataspace instruction exact-number marker collision");
+      throw new TypeError("instruction exact-number marker collision");
     }
     seen[index] = 1;
     return exact[index];
   });
   if (seen.some((count) => count !== 1)) {
-    throw new TypeError("direct-dataspace instruction exact-number marker collision");
+    throw new TypeError("instruction exact-number marker collision");
   }
   return json;
 }
@@ -409,28 +422,30 @@ function canonicalFeeUnsigned(value, context, { nonZero = false } = {}) {
     throw new TypeError(`${context} must be a canonical unsigned integer`);
   }
   const parsed = BigInt(literal);
-  if (parsed > 0xffff_ffff_ffff_ffffn || (nonZero && parsed === 0n)) {
+  if (parsed < 0n || parsed > 0xffff_ffff_ffff_ffffn || (nonZero && parsed === 0n)) {
     throw new RangeError(`${context} is outside its canonical u64 range`);
   }
   return literal;
+}
+
+function parseFeeQuantity(literal, context) {
+  try {
+    const quantity = NumericV1.decodeQuantityJson(literal);
+    if (quantity.mantissa > 0n) return quantity;
+  } catch (error) {
+    if (!(error instanceof NumericV1Error)) throw error;
+  }
+  throw new TypeError(`${context} must be a canonical positive quantity`);
 }
 
 function canonicalFeeQuantity(value, context) {
   if (typeof value === "number") {
     throw new TypeError(`${context} must not use a JavaScript number`);
   }
-  let literal;
-  if (typeof value === "string" || typeof value === "bigint") {
-    literal = String(value);
-  } else if (value && typeof value.toString === "function") {
-    literal = value.toString();
-  } else {
-    throw new TypeError(`${context} must be a canonical positive quantity`);
-  }
-  if (!/^(?:0|[1-9]\d*)(?:\.\d*[1-9])?$/u.test(literal) || literal === "0") {
-    throw new TypeError(`${context} must be a canonical positive quantity`);
-  }
-  return literal;
+  const literal = value instanceof KotodamaQuantity
+    ? NumericV1.encodeQuantityJson(value)
+    : typeof value === "bigint" ? value.toString() : value;
+  return parseFeeQuantity(literal, context).toString();
 }
 
 /**
@@ -981,9 +996,15 @@ export function buildExecutableBatchTransaction(input, options = {}) {
  * @returns {{payload: object, payloadJson: string, payloadBytes: Buffer, payloadHash: Buffer}}
  */
 export function buildTransactionPayload(input, options = {}) {
+  return buildPreparedTransactionPayload(prepareTransactionInput(this, input, options));
+}
+
+// Capture the exact instruction and metadata JSON once, before an external
+// signer waits for a quote. Replaying the builder must not consult caller state.
+function prepareTransactionInput(context, input, options) {
   const wire = normalizeNativeCodecOptions(options);
   const networkId = transactionNetworkIdBytes(input, "input");
-  const native = resolveNativeBinding(this);
+  const native = resolveNativeBinding(context);
   if (!native || typeof native.buildTransactionPayload !== "function") {
     throw new Error("native binding 'build_transaction_payload' is unavailable");
   }
@@ -996,16 +1017,31 @@ export function buildTransactionPayload(input, options = {}) {
     ttlMs = null,
     nonce = null,
   } = input;
-  const result = native.buildTransactionPayload(
+  return {
+    native,
     networkId,
-    normalizeAuthority(authority),
-    serializeInstructionPayloads(instructions, "instructions"),
-    feePaymentIntentToNoritoJson(feePayment),
-    normalizeMetadataPayload(metadata, "transaction metadata"),
+    authority: normalizeAuthority(authority),
+    instructions: serializeInstructionPayloads(instructions, "instructions"),
+    feePayment: feePaymentIntentToNoritoJson(feePayment),
+    metadata: normalizeMetadataPayload(metadata, "transaction metadata"),
     creationTimeMs,
     ttlMs,
     nonce,
-    wire.layout,
+    layout: wire.layout,
+  };
+}
+
+function buildPreparedTransactionPayload(prepared) {
+  const result = prepared.native.buildTransactionPayload(
+    prepared.networkId,
+    prepared.authority,
+    prepared.instructions,
+    prepared.feePayment,
+    prepared.metadata,
+    prepared.creationTimeMs,
+    prepared.ttlMs,
+    prepared.nonce,
+    prepared.layout,
   );
   const payloadJson = result?.payload_json ?? result?.payloadJson ?? null;
   const payloadBytes = result?.payload_bytes ?? result?.payloadBytes ?? null;
@@ -1133,6 +1169,33 @@ export function signQuotedTransactionPayload(input, options = {}) {
   };
 }
 
+// Delegated clients can keep or change their request. Keep the validation and
+// signing draft private, including its byte buffers and nested fee selection.
+async function requestDraftQuote(client, draft, canonicalAuth, authorityWitness, cancellation) {
+  const request = {
+    payload: structuredClone(draft.payload),
+    payloadJson: draft.payloadJson,
+    payloadBytes: Buffer.from(draft.payloadBytes),
+    payloadHash: Buffer.from(draft.payloadHash),
+  };
+  cancellation?.throwIfAborted();
+  try {
+    const pending = client.quoteFees(request, {
+      canonicalAuth,
+      authorityWitness,
+      signal: followAbortSignal(cancellation),
+    });
+    const quote = await awaitWithSignal(pending, cancellation);
+    cancellation?.throwIfAborted();
+    // Validate and apply one observation, even if the client reuses its
+    // response object or implements a property as a computed value.
+    return structuredClone(quote);
+  } catch (error) {
+    cancellation?.throwIfAborted();
+    throw error;
+  }
+}
+
 /**
  * Guided fee flow: freeze one unsigned payload, quote it through Torii, replace
  * only the fee limits, and sign the exact result. Optional `feeLimitMarginBps`
@@ -1147,7 +1210,9 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
   if (!client || typeof client.quoteFees !== "function") {
     throw new TypeError("client must provide quoteFees(payload, options)");
   }
-  const { feeLimitMarginBps = 10_000 } = options;
+  const { feeLimitMarginBps = 10_000, signal } = options;
+  const cancellation = followAbortSignal(signal);
+  cancellation?.throwIfAborted();
   if (!Number.isSafeInteger(feeLimitMarginBps) || feeLimitMarginBps < 10_000) {
     throw new RangeError("options.feeLimitMarginBps must be a safe integer >= 10000");
   }
@@ -1157,26 +1222,43 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
     ...draftInput
   } = input ?? {};
   const draft = buildTransactionPayload.call(this, draftInput);
-  const canonicalAuth = options.canonicalAuth ?? {
-    accountId: draftInput.authority,
-    privateKey,
-  };
-  const quote = ToriiClient._validateFeeQuoteForDraft(
-    draft,
-    await client.quoteFees(draft, {
-      canonicalAuth,
-      signal: options.signal,
-    }),
-    "quoteAndSignTransaction fee quote",
-  );
-  const signed = signQuotedTransactionPayload.call(this, {
-    networkId: draftInput.networkId,
-    payload: draft,
-    quotedFeePayment: feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps }),
-    privateKey,
+  // The signed transaction carries the signer's single-key witness; the quote
+  // bills those bytes (specs/account_id_commitment.md section 5.8).
+  const signerAlgorithm = normalizePrivateKeyAlgorithm(
     privateKeyAlgorithm,
-  });
-  return { ...signed, draft, quote };
+    "input.privateKeyAlgorithm",
+    CRYPTO_ALGORITHMS.ED25519,
+  );
+  const signingKey = toBuffer(privateKey, "input.privateKey");
+  try {
+    const canonicalAuth = options.canonicalAuth ?? {
+      accountId: draft.payload.authority,
+      privateKey: Buffer.from(signingKey),
+    };
+    const authorityWitness = authorityWitnessJson(singleAuthorityWitness(
+      signerAlgorithm,
+      transactionContext(this).crypto.publicKeyFromPrivate(signingKey, { algorithm: signerAlgorithm }),
+    ));
+    const response = await requestDraftQuote(
+      client, draft, canonicalAuth, authorityWitness, cancellation,
+    );
+    cancellation?.throwIfAborted();
+    const quote = ToriiClient.validateFeeQuoteForDraft(
+      draft, response, "quoteAndSignTransaction fee quote",
+    );
+    const quotedFeePayment = feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps });
+    cancellation?.throwIfAborted();
+    const signed = signQuotedTransactionPayload.call(this, {
+      networkId: draftInput.networkId,
+      payload: draft,
+      quotedFeePayment,
+      privateKey: signingKey,
+      privateKeyAlgorithm,
+    });
+    return { ...signed, draft, quote };
+  } finally {
+    signingKey.fill(0);
+  }
 }
 
 /**
@@ -1251,17 +1333,14 @@ const FEE_LIMIT_MARGIN_BPS_DEFAULT = 20_000;
 
 /** Scale one canonical positive quantity by `marginBps / 10000`, rounding up. */
 function scaleFeeLimit(maxAmount, marginBps, context) {
-  const match = /^(0|[1-9]\d*)(?:\.(\d*[1-9]))?$/u.exec(String(maxAmount));
-  if (!match) {
-    throw new TypeError(`${context} must be a canonical positive quantity`);
-  }
-  const fraction = match[2] ?? "";
-  const mantissa = BigInt(match[1] + fraction);
+  const { mantissa, scale } = parseFeeQuantity(maxAmount, context);
   const scaled = (mantissa * BigInt(marginBps) + 9_999n) / 10_000n;
-  const digits = scaled.toString().padStart(fraction.length + 1, "0");
-  const whole = digits.slice(0, digits.length - fraction.length);
-  const decimals = digits.slice(digits.length - fraction.length).replace(/0+$/u, "");
-  return decimals.length === 0 ? whole : `${whole}.${decimals}`;
+  try {
+    return new KotodamaQuantity(scaled, scale).toString();
+  } catch (error) {
+    if (!(error instanceof NumericV1Error)) throw error;
+    throw new RangeError(`${context} exceeds the quantity range after scaling`);
+  }
 }
 
 /**
@@ -1288,15 +1367,23 @@ export function feePaymentFromQuote(quote, options = {}) {
   }
   const feePayment = {
     payer: intent.payer,
-    chargeLimits: value.charge_limits.map((limit, index) => ({
-      kind: limit?.kind?.kind === "pipeline_gas" ? "pipelineGas" : "nexus",
-      assetDefinitionId: limit?.asset_definition_id,
-      maxAmount: scaleFeeLimit(
-        limit?.max_amount,
-        marginBps,
-        `quote.intent.value.charge_limits[${index}].max_amount`,
-      ),
-    })),
+    chargeLimits: value.charge_limits.map((limit, index) => {
+      const kind = limit?.kind?.kind;
+      if ((kind !== "nexus" && kind !== "pipeline_gas") || limit.kind.value !== null) {
+        throw new TypeError(
+          `quote.intent.value.charge_limits[${index}].kind must tag nexus or pipeline_gas with a null value`,
+        );
+      }
+      return {
+        kind: kind === "pipeline_gas" ? "pipelineGas" : "nexus",
+        assetDefinitionId: limit.asset_definition_id,
+        maxAmount: scaleFeeLimit(
+          limit.max_amount,
+          marginBps,
+          `quote.intent.value.charge_limits[${index}].max_amount`,
+        ),
+      };
+    }),
   };
   if (value.gas_limit !== null && value.gas_limit !== undefined) {
     feePayment.gasLimit = value.gas_limit;
@@ -1311,29 +1398,30 @@ export function feePaymentFromQuote(quote, options = {}) {
 /**
  * Build an unsigned payload for an external wallet whose key the caller does not hold.
  *
- * Torii quotes only payloads whose authority signs the quote request, and
- * admission only requires each computed fee charge to be covered by a signed
- * limit of the same kind and asset whose maximum is at least the computed
- * amount (only the computed amount is debited). This quotes an otherwise
- * identical payload authored by `options.canonicalAuth.accountId`, keeps every
- * quoted charge kind and asset, multiplies each maximum by
- * `options.feeLimitMarginBps / 10000` (default 20000, i.e. 2x, rounded up) and
- * builds the wallet-authored payload with those limits and the quoted gas
- * bound. The wallet signs `signingHash`; pass its signature to
- * {@link finalizeSignedTransaction}. The wallet account pays the fee.
+ * Authenticate the quote as the wallet, using its registered off-chain signing
+ * key when applicable. The wallet's transaction witness must bind the draft
+ * authority. Scale the quoted maxima by feeLimitMarginBps / 10000 (default
+ * 20000, rounded up) before asking the wallet to sign signingHash.
  *
  * @param {ToriiClient} client
- * @param {object} input {@link buildTransactionPayload} fields; `authority` is the wallet account
- * @param {{canonicalAuth: {accountId: string, privateKey: ArrayBufferView | ArrayBuffer | Buffer}, feeLimitMarginBps?: number, signal?: AbortSignal}} options
+ * @param {object} input {@link buildTransactionPayload} fields with the wallet as authority
+ * @param {{canonicalAuth: object, authorityWitness: object, feeLimitMarginBps?: number, signal?: AbortSignal}} options
  * @returns {Promise<{payload: object, payloadJson: string, payloadBytes: Buffer, payloadHash: Buffer, signingHash: Buffer, feePayment: object, quote: object}>}
  */
 export async function prepareExternalSignerTransactionPayload(client, input, options = {}) {
   if (!client || typeof client.quoteFees !== "function") {
     throw new TypeError("client must provide quoteFees(payload, options)");
   }
-  const { canonicalAuth, feeLimitMarginBps = FEE_LIMIT_MARGIN_BPS_DEFAULT, signal } = options;
+  const {
+    canonicalAuth, authorityWitness, feeLimitMarginBps = FEE_LIMIT_MARGIN_BPS_DEFAULT, signal,
+  } = options;
+  const cancellation = followAbortSignal(signal);
+  cancellation?.throwIfAborted();
   if (!canonicalAuth || typeof canonicalAuth !== "object") {
-    throw new TypeError("options.canonicalAuth is required to quote the service-authored twin");
+    throw new TypeError("options.canonicalAuth is required to quote the wallet payload");
+  }
+  if (authorityWitness === undefined) {
+    throw new TypeError("options.authorityWitness (the wallet's witness) is required to quote its bytes");
   }
   if (!Number.isSafeInteger(feeLimitMarginBps) || feeLimitMarginBps < 10_000) {
     throw new RangeError("options.feeLimitMarginBps must be a safe integer >= 10000");
@@ -1341,20 +1429,25 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
   if (input?.feePayment?.payer !== "authority") {
     throw new TypeError("input.feePayment must use payer authority for an external signer");
   }
-  const twin = buildTransactionPayload.call(this, {
-    ...input,
-    authority: canonicalAuth.accountId,
-  });
-  const quote = ToriiClient._validateFeeQuoteForDraft(
-    twin,
-    await client.quoteFees(twin, { canonicalAuth, signal }),
-    "prepareExternalSignerTransactionPayload fee quote",
+  const prepared = prepareTransactionInput(this, input, {});
+  const walletDraft = buildPreparedTransactionPayload(prepared);
+  const response = await requestDraftQuote(
+    client, walletDraft, canonicalAuth, authorityWitness, cancellation,
+  );
+  cancellation?.throwIfAborted();
+  const quote = ToriiClient.validateFeeQuoteForDraft(
+    walletDraft, response, "prepareExternalSignerTransactionPayload fee quote",
   );
   if (quote.intent?.payer !== "authority") {
     throw new Error("fee quote did not return an authority-paid intent");
   }
   const feePayment = feePaymentFromQuote(quote, { marginBps: feeLimitMarginBps });
-  const draft = buildTransactionPayload.call(this, { ...input, feePayment });
+  cancellation?.throwIfAborted();
+  const draft = buildPreparedTransactionPayload({
+    ...prepared,
+    creationTimeMs: prepared.creationTimeMs ?? walletDraft.payload.creation_time_ms,
+    feePayment: feePaymentIntentToNoritoJson(feePayment),
+  });
   return {
     ...draft,
     signingHash: transactionPayloadSigningHash.call(this, draft.payloadBytes),
@@ -1805,19 +1898,13 @@ export function buildPrecommitTriggerAction(options) {
   );
 }
 
-/**
- * Convenience helper to build a transaction with a single `Mint::Asset` instruction.
- * Additional transaction parameters mirror {@link buildTransaction}.
- */
-export function buildMintAssetTransaction(input, options = {}) {
+// Read only the declared fields, in order, before running instruction validation.
+// The input may expose getters, including on unrelated properties.
+function buildSingleInstructionTransaction(receiver, input, options, buildInstruction, selectFields) {
   transactionNetworkIdBytes(input, "input");
+  const { networkId, authority, feePayment } = input;
+  const fields = selectFields(input);
   const {
-    networkId,
-    authority,
-    feePayment,
-    assetHoldingId,
-    assetId,
-    quantity,
     metadata = null,
     creationTimeMs = null,
     ttlMs = null,
@@ -1825,11 +1912,8 @@ export function buildMintAssetTransaction(input, options = {}) {
     privateKey,
     privateKeyAlgorithm,
   } = input;
-  const instruction = buildMintAssetInstruction({
-    assetHoldingId: assetHoldingId ?? assetId,
-    quantity,
-  });
-  return buildTransaction.call(this, {
+  const instruction = buildInstruction(fields);
+  return buildTransaction.call(receiver, {
     networkId,
     authority,
     feePayment,
@@ -1841,6 +1925,20 @@ export function buildMintAssetTransaction(input, options = {}) {
     privateKey,
     privateKeyAlgorithm,
   }, options);
+}
+
+/**
+ * Convenience helper to build a transaction with a single `Mint::Asset` instruction.
+ * Additional transaction parameters mirror {@link buildTransaction}.
+ */
+export function buildMintAssetTransaction(input, options = {}) {
+  return buildSingleInstructionTransaction(
+    this, input, options, buildMintAssetInstruction,
+    ({ assetHoldingId, assetId, quantity }) => ({
+      assetHoldingId: assetHoldingId ?? assetId,
+      quantity,
+    }),
+  );
 }
 
 /**
@@ -1848,148 +1946,47 @@ export function buildMintAssetTransaction(input, options = {}) {
  * Additional transaction parameters mirror {@link buildTransaction}.
  */
 export function buildBurnAssetTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    assetHoldingId,
-    assetId,
-    quantity,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildBurnAssetInstruction({
-    assetHoldingId: assetHoldingId ?? assetId,
-    quantity,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildBurnAssetInstruction,
+    ({ assetHoldingId, assetId, quantity }) => ({
+      assetHoldingId: assetHoldingId ?? assetId,
+      quantity,
+    }),
+  );
 }
 
 /**
  * Build a transaction containing a `Burn::TriggerRepetitions` instruction.
  */
 export function buildBurnTriggerTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    triggerId,
-    repetitions,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildBurnTriggerRepetitionsInstruction({
-    triggerId,
-    repetitions,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildBurnTriggerRepetitionsInstruction,
+    ({ triggerId, repetitions }) => ({ triggerId, repetitions }),
+  );
 }
 
 /**
  * Build a transaction containing a `Mint::TriggerRepetitions` instruction.
  */
 export function buildMintTriggerTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    triggerId,
-    repetitions,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildMintTriggerRepetitionsInstruction({
-    triggerId,
-    repetitions,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildMintTriggerRepetitionsInstruction,
+    ({ triggerId, repetitions }) => ({ triggerId, repetitions }),
+  );
 }
 
 /**
  * Build a transaction containing a `Transfer::Asset` instruction.
  */
 export function buildTransferAssetTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    sourceAssetHoldingId,
-    sourceAssetId,
-    quantity,
-    destinationAccountId,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildTransferAssetInstruction({
-    sourceAssetHoldingId: sourceAssetHoldingId ?? sourceAssetId,
-    quantity,
-    destinationAccountId,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildTransferAssetInstruction,
+    ({ sourceAssetHoldingId, sourceAssetId, quantity, destinationAccountId }) => ({
+      sourceAssetHoldingId: sourceAssetHoldingId ?? sourceAssetId,
+      quantity,
+      destinationAccountId,
+    }),
+  );
 }
 
 /**
@@ -2052,33 +2049,10 @@ function buildRegisterAccountInstructions({ account, transfers = [] }) {
  * Build a transaction containing a multisig registration (custom instruction).
  */
 export function buildRegisterMultisigTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    accountId,
-    spec,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRegisterMultisigInstruction({ accountId, spec });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRegisterMultisigInstruction,
+    ({ accountId, spec }) => ({ accountId, spec }),
+  );
 }
 
 /**
@@ -2411,38 +2385,14 @@ export function buildRegisterAccountAndTransferTransaction(input, options = {}) 
  * Build a transaction containing a `Transfer::AssetDefinition` instruction.
  */
 export function buildTransferAssetDefinitionTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    sourceAccountId,
-    assetDefinitionId,
-    destinationAccountId,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildTransferAssetDefinitionInstruction({
-    sourceAccountId,
-    assetDefinitionId,
-    destinationAccountId,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildTransferAssetDefinitionInstruction,
+    ({ sourceAccountId, assetDefinitionId, destinationAccountId }) => ({
+      sourceAccountId,
+      assetDefinitionId,
+      destinationAccountId,
+    }),
+  );
 }
 
 /**
@@ -2616,1193 +2566,364 @@ export function buildRegisterAssetDefinitionMintAndTransferTransaction(input, op
  * Build a transaction containing a `Transfer::Domain` instruction.
  */
 export function buildTransferDomainTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    sourceAccountId,
-    domainId,
-    destinationAccountId,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildTransferDomainInstruction({
-    sourceAccountId,
-    domainId,
-    destinationAccountId,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildTransferDomainInstruction,
+    ({ sourceAccountId, domainId, destinationAccountId }) => ({
+      sourceAccountId,
+      domainId,
+      destinationAccountId,
+    }),
+  );
 }
 
 /**
  * Build a transaction containing a `Transfer::Nft` instruction.
  */
 export function buildTransferNftTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    sourceAccountId,
-    nftId,
-    destinationAccountId,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildTransferNftInstruction({
-    sourceAccountId,
-    nftId,
-    destinationAccountId,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildTransferNftInstruction,
+    ({ sourceAccountId, nftId, destinationAccountId }) => ({
+      sourceAccountId,
+      nftId,
+      destinationAccountId,
+    }),
+  );
 }
 
 /**
  * Build a transaction containing a `RegisterRwa` instruction.
  */
 export function buildRegisterRwaTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwa,
-    rwaJson,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRegisterRwaInstruction({ rwa, rwaJson });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRegisterRwaInstruction,
+    ({ rwa, rwaJson }) => ({ rwa, rwaJson }),
+  );
 }
 
 /**
  * Build a transaction containing a `TransferRwa` instruction.
  */
 export function buildTransferRwaTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    sourceAccountId,
-    rwaId,
-    quantity,
-    destinationAccountId,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildTransferRwaInstruction({
-    sourceAccountId,
-    rwaId,
-    quantity,
-    destinationAccountId,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildTransferRwaInstruction,
+    ({ sourceAccountId, rwaId, quantity, destinationAccountId }) => ({
+      sourceAccountId,
+      rwaId,
+      quantity,
+      destinationAccountId,
+    }),
+  );
 }
 
 /**
  * Build a transaction containing a `MergeRwas` instruction.
  */
 export function buildMergeRwasTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    merge,
-    mergeJson,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildMergeRwasInstruction({ merge, mergeJson });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildMergeRwasInstruction,
+    ({ merge, mergeJson }) => ({ merge, mergeJson }),
+  );
 }
 
 /**
  * Build a transaction containing a `RedeemRwa` instruction.
  */
 export function buildRedeemRwaTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwaId,
-    quantity,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRedeemRwaInstruction({ rwaId, quantity });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRedeemRwaInstruction,
+    ({ rwaId, quantity }) => ({ rwaId, quantity }),
+  );
 }
 
 /**
  * Build a transaction containing a `FreezeRwa` instruction.
  */
 export function buildFreezeRwaTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwaId,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildFreezeRwaInstruction({ rwaId });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildFreezeRwaInstruction,
+    ({ rwaId }) => ({ rwaId }),
+  );
 }
 
 /**
  * Build a transaction containing an `UnfreezeRwa` instruction.
  */
 export function buildUnfreezeRwaTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwaId,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildUnfreezeRwaInstruction({ rwaId });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildUnfreezeRwaInstruction,
+    ({ rwaId }) => ({ rwaId }),
+  );
 }
 
 /**
  * Build a transaction containing a `HoldRwa` instruction.
  */
 export function buildHoldRwaTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwaId,
-    quantity,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildHoldRwaInstruction({ rwaId, quantity });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildHoldRwaInstruction,
+    ({ rwaId, quantity }) => ({ rwaId, quantity }),
+  );
 }
 
 /**
  * Build a transaction containing a `ReleaseRwa` instruction.
  */
 export function buildReleaseRwaTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwaId,
-    quantity,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildReleaseRwaInstruction({ rwaId, quantity });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildReleaseRwaInstruction,
+    ({ rwaId, quantity }) => ({ rwaId, quantity }),
+  );
 }
 
 /**
  * Build a transaction containing a `ForceTransferRwa` instruction.
  */
 export function buildForceTransferRwaTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwaId,
-    quantity,
-    destinationAccountId,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildForceTransferRwaInstruction({
-    rwaId,
-    quantity,
-    destinationAccountId,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildForceTransferRwaInstruction,
+    ({ rwaId, quantity, destinationAccountId }) => ({ rwaId, quantity, destinationAccountId }),
+  );
 }
 
 /**
  * Build a transaction containing a `SetRwaControls` instruction.
  */
 export function buildSetRwaControlsTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwaId,
-    controls,
-    controlsJson,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildSetRwaControlsInstruction({
-    rwaId,
-    controls,
-    controlsJson,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildSetRwaControlsInstruction,
+    ({ rwaId, controls, controlsJson }) => ({ rwaId, controls, controlsJson }),
+  );
 }
 
 /**
  * Build a transaction containing a `SetRwaKeyValue` instruction.
  */
 export function buildSetRwaKeyValueTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwaId,
-    key,
-    value,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildSetRwaKeyValueInstruction({ rwaId, key, value });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildSetRwaKeyValueInstruction,
+    ({ rwaId, key, value }) => ({ rwaId, key, value }),
+  );
 }
 
 /**
  * Build a transaction containing a `RemoveRwaKeyValue` instruction.
  */
 export function buildRemoveRwaKeyValueTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    rwaId,
-    key,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRemoveRwaKeyValueInstruction({ rwaId, key });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRemoveRwaKeyValueInstruction,
+    ({ rwaId, key }) => ({ rwaId, key }),
+  );
 }
 
 /**
  * Build a transaction containing a `Kaigi::CreateKaigi` instruction.
  */
 export function buildCreateKaigiTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    call,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildCreateKaigiInstruction(call);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildCreateKaigiInstruction,
+    ({ call }) => call,
+  );
 }
 
 /**
  * Build a transaction containing a `Kaigi::JoinKaigi` instruction.
  */
 export function buildJoinKaigiTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    join,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildJoinKaigiInstruction(join);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildJoinKaigiInstruction,
+    ({ join }) => join,
+  );
 }
 
 /**
  * Build a transaction containing a `Kaigi::LeaveKaigi` instruction.
  */
 export function buildLeaveKaigiTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    leave,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildLeaveKaigiInstruction(leave);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildLeaveKaigiInstruction,
+    ({ leave }) => leave,
+  );
 }
 
 /**
  * Build a transaction containing a `Kaigi::EndKaigi` instruction.
  */
 export function buildEndKaigiTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    end,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildEndKaigiInstruction(end);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildEndKaigiInstruction,
+    ({ end }) => end,
+  );
 }
 
 /**
  * Build a transaction containing a `Kaigi::RecordKaigiUsage` instruction.
  */
 export function buildRecordKaigiUsageTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    usage,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRecordKaigiUsageInstruction(usage);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRecordKaigiUsageInstruction,
+    ({ usage }) => usage,
+  );
 }
 
 /**
  * Build a transaction containing a `Kaigi::SetKaigiRelayManifest` instruction.
  */
 export function buildSetKaigiRelayManifestTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    manifest,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildSetKaigiRelayManifestInstruction(manifest);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildSetKaigiRelayManifestInstruction,
+    ({ manifest }) => manifest,
+  );
 }
 
 /**
  * Build a transaction containing a `Kaigi::RegisterKaigiRelay` instruction.
  */
 export function buildRegisterKaigiRelayTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    relay,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRegisterKaigiRelayInstruction(relay);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRegisterKaigiRelayInstruction,
+    ({ relay }) => relay,
+  );
 }
 
 /**
  * Build a transaction containing a `Kaigi::UnregisterKaigiRelay` instruction.
  */
 export function buildUnregisterKaigiRelayTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    relayId,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildUnregisterKaigiRelayInstruction({ relayId });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildUnregisterKaigiRelayInstruction,
+    ({ relayId }) => ({ relayId }),
+  );
 }
 
 /**
  * Build a transaction containing a `Kaigi::ReportKaigiRelayHealth` instruction.
  */
 export function buildReportKaigiRelayHealthTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    report,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildReportKaigiRelayHealthInstruction(report);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildReportKaigiRelayHealthInstruction,
+    ({ report }) => report,
+  );
 }
 
 /**
  * Build a transaction containing a `ProposeDeployContract` instruction.
  */
 export function buildProposeDeployContractTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    proposal,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildProposeDeployContractInstruction(proposal);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildProposeDeployContractInstruction,
+    ({ proposal }) => proposal,
+  );
 }
 
 /**
  * Build a transaction containing a `CastZkBallot` instruction.
  */
 export function buildCastZkBallotTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    ballot,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildCastZkBallotInstruction(ballot);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildCastZkBallotInstruction,
+    ({ ballot }) => ballot,
+  );
 }
 
 /**
  * Build a transaction containing a `CastPlainBallot` instruction.
  */
 export function buildCastPlainBallotTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    ballot,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildCastPlainBallotInstruction(ballot);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildCastPlainBallotInstruction,
+    ({ ballot }) => ballot,
+  );
 }
 
 /**
  * Build a transaction containing one choice-free `UpdatePlainConviction` instruction.
  */
 export function buildUpdatePlainConvictionTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    update,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildUpdatePlainConvictionInstruction(update);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildUpdatePlainConvictionInstruction,
+    ({ update }) => update,
+  );
 }
 
 export function buildRegisterZkAssetTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    registration,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRegisterZkAssetInstruction(registration);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRegisterZkAssetInstruction,
+    ({ registration }) => registration,
+  );
 }
 
 export function buildScheduleConfidentialPolicyTransitionTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    transition,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction =
-    buildScheduleConfidentialPolicyTransitionInstruction(transition);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildScheduleConfidentialPolicyTransitionInstruction,
+    ({ transition }) => transition,
+  );
 }
 
 export function buildCancelConfidentialPolicyTransitionTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    cancellation,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction =
-    buildCancelConfidentialPolicyTransitionInstruction(cancellation);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildCancelConfidentialPolicyTransitionInstruction,
+    ({ cancellation }) => cancellation,
+  );
 }
 
 export function buildCreateElectionTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    election,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildCreateElectionInstruction(election);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildCreateElectionInstruction,
+    ({ election }) => election,
+  );
 }
 
 export function buildSubmitBallotTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    ballot,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildSubmitBallotInstruction(ballot);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildSubmitBallotInstruction,
+    ({ ballot }) => ballot,
+  );
 }
 
 export function buildFinalizeElectionTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    finalization,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildFinalizeElectionInstruction(finalization);
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildFinalizeElectionInstruction,
+    ({ finalization }) => finalization,
+  );
 }
 
 /**
  * Build a transaction containing a `RegisterSmartContractCode` instruction.
  */
 export function buildRegisterSmartContractCodeTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    artifactId,
-    manifest,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRegisterSmartContractCodeInstruction({ artifactId, manifest });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRegisterSmartContractCodeInstruction,
+    ({ artifactId, manifest }) => ({ artifactId, manifest }),
+  );
 }
 
 /**
  * Build a transaction containing a `RegisterSmartContractBytes` instruction.
  */
 export function buildRegisterSmartContractBytesTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    artifactId,
-    code,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRegisterSmartContractBytesInstruction({
-    artifactId,
-    code,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRegisterSmartContractBytesInstruction,
+    ({ artifactId, code }) => ({ artifactId, code }),
+  );
 }
 
 /**
  * Build a transaction containing a `RemoveSmartContractBytes` instruction.
  */
 export function buildRemoveSmartContractBytesTransaction(input, options = {}) {
-  transactionNetworkIdBytes(input, "input");
-  const {
-    networkId,
-    authority,
-    feePayment,
-    artifactId,
-    reason = null,
-    metadata = null,
-    creationTimeMs = null,
-    ttlMs = null,
-    nonce = null,
-    privateKey,
-    privateKeyAlgorithm,
-  } = input;
-  const instruction = buildRemoveSmartContractBytesInstruction({
-    artifactId,
-    reason,
-  });
-  return buildTransaction.call(this, {
-    networkId,
-    authority,
-    feePayment,
-    instructions: [instruction],
-    metadata,
-    creationTimeMs,
-    ttlMs,
-    nonce,
-    privateKey,
-    privateKeyAlgorithm,
-  }, options);
+  return buildSingleInstructionTransaction(
+    this, input, options, buildRemoveSmartContractBytesInstruction,
+    ({ artifactId, reason = null }) => ({ artifactId, reason }),
+  );
 }
 
 /**
  * Submit an exact canonical VersionedSignedTransaction V1 wire and optionally
- * wait for authoritative Applied finality.
+ * wait for authoritative Applied finality. When waiting, a duplicate HTTP 409
+ * for the same transaction supplies no receipt and returns `submission: null`.
  * @param {ToriiClient} client
  * @param {ArrayBufferView | ArrayBuffer | Buffer} signedTransaction
- * @param {{ waitForCommit?: boolean, pollIntervalMs?: number, timeoutMs?: number, networkId?: import("./networkId.js").NetworkId, privateKey?: ArrayBufferView | ArrayBuffer | Buffer }} [options]
+ * @param {{ waitForCommit?: boolean, pollIntervalMs?: number, timeoutMs?: number | null, signal?: AbortSignal, networkId?: import("./networkId.js").NetworkId, privateKey?: ArrayBufferView | ArrayBuffer | Buffer }} [options]
  * @returns {Promise<{hash: string, submission: any, status?: any}>}
  */
 export async function submitSignedTransaction(
@@ -3813,6 +2934,7 @@ export async function submitSignedTransaction(
   if (!(client instanceof ToriiClient)) {
     throw new TypeError("client must be an instance of ToriiClient");
   }
+  ToriiClient._requirePlainObject(options, "submitSignedTransaction options");
   rejectRetiredTransactionFinalityFields(options, "options");
   for (const field of RETIRED_TRANSACTION_DOMAIN_FIELDS) {
     if (Object.prototype.hasOwnProperty.call(options, field)) {
@@ -3821,32 +2943,46 @@ export async function submitSignedTransaction(
       );
     }
   }
-  let txBuffer = toBuffer(signedTransaction);
+  // Validate and retain the wait policy before signing or sending any bytes.
+  const { waitForCommit = false, pollIntervalMs, timeoutMs = 30_000, signal } = options;
+  if (typeof waitForCommit !== "boolean") {
+    throw new TypeError("submitSignedTransaction options.waitForCommit must be boolean");
+  }
+  const cancellation = followAbortSignal(signal);
+  const pollOptions = ToriiClient._normalizeTransactionStatusPollOptions(
+    { intervalMs: pollIntervalMs ?? 500, timeoutMs, signal: cancellation },
+    "submitSignedTransaction options",
+  );
+  cancellation?.throwIfAborted();
+  let txBuffer = Buffer.from(toBuffer(signedTransaction));
+  const wait = waitForCommit ? ToriiClient._captureTransactionWaiter(client) : null;
+  const submit = client.submitTransaction;
+  cancellation?.throwIfAborted();
+  if (typeof submit !== "function") throw new TypeError("submitTransaction is required");
   if (Object.prototype.hasOwnProperty.call(options, "privateKey")) {
-    txBuffer = resignSignedTransaction.call(
-      this,
-      options.networkId,
-      txBuffer,
-      options.privateKey,
-    );
+    const { networkId, privateKey } = options;
+    cancellation?.throwIfAborted();
+    txBuffer = resignSignedTransaction.call(this, networkId, txBuffer, privateKey);
   }
   const hashHex = hashSignedTransaction.call(this, txBuffer);
-  const submission = await client.submitTransaction(txBuffer);
+  cancellation?.throwIfAborted();
+  let submission = null;
+  try {
+    // Let the delegate observe cancellation without sharing the guard's listener.
+    const args = [txBuffer];
+    if (cancellation) args.push({ signal: followAbortSignal(cancellation) });
+    submission = await awaitWithSignal(Reflect.apply(submit, client, args), cancellation);
+  } catch (error) {
+    cancellation?.throwIfAborted();
+    if (!waitForCommit || !isIdempotentSubmissionRejection(error, hashHex)) throw error;
+  }
 
-  if (!options.waitForCommit) {
+  if (!wait) {
     return { hash: hashHex, submission };
   }
 
-  const status = await waitForAuthoritativeApplied(client, hashHex, options);
+  const status = await wait(hashHex, pollOptions);
   return { hash: hashHex, submission, status };
-}
-
-async function waitForAuthoritativeApplied(client, hashHex, options) {
-  const pollOptions = {
-    intervalMs: options.pollIntervalMs ?? 500,
-    timeoutMs: options.timeoutMs ?? 30_000,
-  };
-  return client.waitForTransactionStatus(hashHex, pollOptions);
 }
 
 /** @internal Source-level test facade; intentionally absent from package exports. */

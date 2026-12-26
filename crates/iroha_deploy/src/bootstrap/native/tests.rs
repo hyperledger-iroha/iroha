@@ -92,15 +92,13 @@ fn capabilities(fixture: &NativeFinalityFixture) -> AccountCapabilitiesV1 {
 }
 
 fn faucet(fixture: &NativeFinalityFixture) -> AccountFaucetAdvertisement {
+    let authority = KeyPair::from_seed(vec![45; 32], Algorithm::Ed25519);
     AccountFaucetAdvertisement {
         schema_version: 1,
         network_id: fixture.network_id(),
         network_prefix: 369,
-        authority: iroha_data_model::account::AccountId::new(
-            KeyPair::from_seed(vec![45; 32], Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        ),
+        authority: iroha_data_model::account::AccountId::new(authority.public_key().clone()),
+        authority_public_key: authority.public_key().clone(),
         asset_definition_id: "6TEAJqbb8oEPmLncoNiMRbLEK6tw".parse().unwrap(),
         amount: "25000".parse().unwrap(),
     }
@@ -172,6 +170,40 @@ fn native_bootstrap_skips_ordinary_history_and_preserves_exact_transport_and_pol
                 .is_some_and(|timeout| timeout <= Duration::from_secs(30))
         );
         assert!(request.max_response_bytes <= MAX_PROOF_RESPONSE_BYTES);
+    }
+}
+
+#[test]
+fn native_bootstrap_reuses_the_selecting_proof_across_a_voting_upgrade() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_voting_upgrade_chain();
+    for (height, expected) in [(9, vec![1, 3, 6, 7, 8, 9]), (10, vec![1, 3, 6, 9, 8, 10])] {
+        let (client, raw) = transport(height, &proofs);
+        let verified = read_parent_checkpoint(
+            &profile(&fixture),
+            fixture.network_id(),
+            deadline(),
+            &client,
+        )
+        .unwrap();
+        assert_eq!(verified.checkpoint().height(), height);
+        assert_eq!(
+            verified.checkpoint().block_hash(),
+            proofs[height as usize - 1].block_header.hash()
+        );
+        let requests: Vec<u64> = raw
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|request| {
+                request
+                    .url
+                    .path()
+                    .strip_prefix("/native/v1/bridge/finality/")
+            })
+            .map(|height| height.parse().unwrap())
+            .collect();
+        assert_eq!(requests, expected);
     }
 }
 

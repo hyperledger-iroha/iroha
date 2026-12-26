@@ -149,6 +149,30 @@ def Tracker.next (c : Crypto) (t : Tracker) (b : Block) : Option Epoch :=
     if b.height = t.current.last ∧ n.number = t.current.number + 1 ∧ n.first = t.current.last + 1 ∧
         c.successor t.current n = true then some n else none
 
+/-- A stale handoff must pass the original boundary check against the previous
+epoch and name the exact installed successor. The caller verifies the certificate. -/
+def Tracker.replaysBoundary (c : Crypto) (t : Tracker) (b : Block) : Bool :=
+  t.previous.any fun p =>
+    decide (b.epoch = p.number ∧
+      ({ t with current := p, previous := none } : Tracker).next c b = some t.current)
+
+theorem Tracker.replaysBoundary_iff {c : Crypto} {t : Tracker} {b : Block} :
+    t.replaysBoundary c b = true ↔
+      ∃ p, t.previous = some p ∧ b.epoch = p.number ∧ b.height = p.last ∧
+        b.boundary = some t.current ∧ t.current.number = p.number + 1 ∧
+        t.current.first = p.last + 1 ∧ c.successor p t.current = true := by
+  simp only [replaysBoundary, Option.any_eq_true, decide_eq_true_eq, next,
+    Option.bind_eq_some_iff]
+  constructor
+  · rintro ⟨p, hp, he, n, hn, h⟩
+    split at h
+    · rename_i valid
+      cases h
+      exact ⟨p, hp, he, valid.1, hn, valid.2⟩
+    · cases h
+  · rintro ⟨p, hp, he, height, boundary, valid⟩
+    exact ⟨p, hp, he, t.current, boundary, if_pos ⟨height, valid⟩⟩
+
 def Tracker.advance (t : Tracker) (n : Epoch) : Tracker :=
   { t with current := n, previous := some t.current }
 

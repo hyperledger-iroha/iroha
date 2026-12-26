@@ -22,10 +22,12 @@ import {
   KAIGI_EMPTY_ROSTER_ROOT_HEX_V1,
   sampleKaigiBlindingV1,
 } from "./kaigiScalarV1.js";
+import { kaigiStaleStateV1 } from "./kaigiStaleStateV1.js";
 
 export {
   CRYPTO_ALGORITHMS,
   KAIGI_EMPTY_ROSTER_ROOT_HEX_V1,
+  kaigiStaleStateV1,
   normalizeCryptoAlgorithm,
 };
 
@@ -47,7 +49,7 @@ export const SM2_PUBLIC_KEY_LENGTH = 65;
 export const SM2_SIGNATURE_LENGTH = 64;
 export const SM2_DEFAULT_DISTINGUISHED_ID = "1234567812345678";
 export const PRIVACY_FFI_VERSION_V1 = 1;
-export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 33;
+export const PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 34;
 export const PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES = 256 * 1024;
 export const PRIVACY_COMPILED_PROFILE_CATALOG_VALIDATION_STATUS_V1 = Object.freeze({
   VALID: 0,
@@ -442,6 +444,10 @@ export function buildKaigiUsageProofV1(options) {
   const blinding = options?.blinding;
   if (blinding instanceof Uint8Array) Reflect.apply(clearKaigiBlindingV1, blinding, [0]);
   return unsupported("buildKaigiUsageProofV1");
+}
+
+export function verifyKaigiProofV1() {
+  return unsupported("verifyKaigiProofV1");
 }
 
 export function deriveConfidentialKeyset() {

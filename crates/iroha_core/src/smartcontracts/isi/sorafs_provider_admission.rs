@@ -61,7 +61,7 @@ fn apply_inner(
     tx: &mut StateTransaction<'_, '_>,
     genesis_origin: Option<native::GenesisAdmissionOriginV1>,
 ) -> Result<bool, ProviderAdmissionErrorV1> {
-    let invalid = ProviderAdmissionErrorV1;
+    let invalid = ProviderAdmissionErrorV1::Rejected;
     let subject = match (action, &genesis_origin) {
         (Action::Admit(bytes), Some(_)) => {
             let projection: ProviderAdmissionEnvelopeV1 =

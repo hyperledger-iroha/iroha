@@ -29,6 +29,11 @@ use iroha_sumeragi::types::{Committee, PublicKey};
 /// The schedule lag: the state after `h` schedules height `h + LAG` (§10.1).
 pub const LAG: u64 = 2;
 
+pub use super::epoch_election::{
+    UpgradeElectionRehearsal, UpgradeRotation, UpgradeSeatSupport, assess_upgrade_rotation,
+    rehearse_upgrade_election,
+};
+
 pub use iroha_data_model::sumeragi_finality::{
     CHAIN_TRANSPORT_FRAME_LIMIT, ChainParamsRecord, GenesisCommitteeError, ScheduleError,
     consensus_key, genesis_registrations, global_committee,
@@ -40,7 +45,8 @@ mod execution;
 #[cfg(test)]
 pub(crate) use execution::authenticate_successor_context;
 pub(crate) use execution::{
-    compare_portable_successor_context, compare_successor_context, require_successor_cut,
+    boundary_capture_attempt_error, compare_portable_successor_context, compare_successor_context,
+    require_successor_cut,
 };
 mod retained;
 #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -55,9 +61,14 @@ pub use retained::RetainedConsensusSchedule;
 /// The peer of a core consensus key (inverse of [`consensus_key`]).
 ///
 /// # Errors
-/// [`ScheduleError::NotBlsNormal`] if the bytes are not a BLS-normal public key.
+/// [`ScheduleError::NotBlsNormal`] if the bytes are not a supported consensus public key.
 pub fn peer_of(key: &PublicKey) -> Result<PeerId, ScheduleError> {
-    iroha_crypto::PublicKey::from_bytes(Algorithm::BlsNormal, key.as_bytes())
+    let suite = match key.as_bytes().len() {
+        1952 => Algorithm::MlDsa,
+        48 => Algorithm::BlsNormal,
+        _ => return Err(ScheduleError::NotBlsNormal(format!("{key:?}"))),
+    };
+    iroha_crypto::PublicKey::from_bytes(suite, key.as_bytes())
         .map(PeerId::new)
         .map_err(|_| ScheduleError::NotBlsNormal(format!("{key:?}")))
 }
@@ -65,7 +76,7 @@ pub fn peer_of(key: &PublicKey) -> Result<PeerId, ScheduleError> {
 /// Peers in the core's canonical committee order, deduplicated.
 ///
 /// # Errors
-/// A peer without a BLS-normal key.
+/// A peer without a supported consensus key.
 pub fn canonical_committee(
     peers: impl IntoIterator<Item = PeerId>,
 ) -> Result<Vec<PeerId>, ScheduleError> {
@@ -187,13 +198,13 @@ pub fn validate_parameter_change(
 /// the schedule only with a valid `PoP`). Lane-committee registrations are not validators.
 ///
 /// # Errors
-/// A non-instruction transaction, a non-BLS-normal key, an invalid `PoP` or a duplicate.
+/// A non-instruction transaction, a non-supported consensus key, an invalid `PoP` or a duplicate.
 pub fn genesis_validators(
     genesis: &GenesisBlock,
 ) -> Result<BTreeMap<PeerId, Vec<u8>>, GenesisCommitteeError> {
     let validators = genesis_registrations(&genesis.0)?;
     for (peer, pop) in &validators {
-        iroha_crypto::bls_normal_pop_verify(peer.public_key(), pop)
+        iroha_crypto::consensus_pop_verify(peer.public_key(), pop)
             .map_err(|_| GenesisCommitteeError::InvalidProofOfPossession(peer.to_string()))?;
     }
     Ok(validators)

@@ -13,6 +13,7 @@ pub struct PreparedNative {
     pub(super) stored_genesis_block: Option<iroha_data_model::block::SharedSignedBlock>,
     pub(super) block_count: iroha_core::kura::BlockCount,
     pub(super) fastpq_replay_seed: Option<iroha_core::sumeragi::node::NativeReplaySeed>,
+    pub(super) provider_replay_seed: Option<iroha_core::sumeragi::node::NativeReplaySeed>,
     pub(super) prepared_sumeragi: Option<iroha_core::sumeragi::node::Prepared>,
     pub(super) signed_consensus_mode: iroha_data_model::block::consensus::ConsensusMode,
     pub(super) frozen_startup_lane_manifests: LaneManifestRegistryHandle,
@@ -65,10 +66,13 @@ impl PreparedStartup {
     pub(super) async fn prepare(
         config: Config,
         genesis: Option<GenesisBlock>,
+        pq_runtime: Option<&dyn PqFinalityRuntimeV1>,
     ) -> ReportResult<Self, StartError> {
         // Before any process-wide reservation, so a refused build leaves nothing to clean up.
-        let pairing = iroha_core::sumeragi::crypto::BlsCrypto::check_pairing_geometry();
-        refuse_unsupported_consensus_pairing(pairing)?;
+        if config.common.key_pair.algorithm() == iroha_crypto::Algorithm::BlsNormal {
+            let pairing = iroha_core::sumeragi::crypto::BlsCrypto::check_pairing_geometry();
+            refuse_unsupported_consensus_pairing(pairing)?;
+        }
         let nts_reservation = iroha_core::time::reserve(iroha_core::time::Params::from(
             &config.nts,
         ))
@@ -82,7 +86,7 @@ impl PreparedStartup {
             state: None,
         };
         let mut supervisor = Supervisor::new();
-        match Self::prepare_inner(config, genesis, &mut supervisor, &mut lifetime) {
+        match Self::prepare_inner(config, genesis, pq_runtime, &mut supervisor, &mut lifetime) {
             Ok(native) => Ok(Self {
                 native,
                 lifetime,
@@ -110,6 +114,7 @@ impl PreparedStartup {
     fn prepare_inner(
         config: Config,
         genesis: Option<GenesisBlock>,
+        pq_runtime: Option<&dyn PqFinalityRuntimeV1>,
         supervisor: &mut Supervisor,
         lifetime: &mut StartupLifetime,
     ) -> ReportResult<Box<PreparedNative>, StartError> {
@@ -143,11 +148,70 @@ impl PreparedStartup {
             };
         let startup_trace_started_at = Instant::now();
         log_startup_trace("irohad.start.enter", startup_trace_started_at);
-        let (kura, mut block_count) = Kura::new_with_configured_lane_catalog(
-            &config.kura,
-            &config.nexus.lane_config,
-            &config.nexus.configured_lane_catalog,
-        )
+        let genesis = load_configured_startup_genesis(genesis, config.genesis.file.as_ref())?;
+        // Resolve the trust source before reading a genesis body from Kura. The on-disk block may
+        // satisfy an already resolved exact hash, but it can never choose its own trust anchor.
+        let startup_trust_root = ResolvedGenesisTrustAnchor::resolve(
+            &config.genesis.public_key,
+            config.genesis.expected_hash,
+            genesis.as_ref(),
+        )?;
+        let state_execution_budget =
+            iroha_allocation::AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
+        // Blocks at or below an upgrade checkpoint are the predecessor release's history, which
+        // this release never re-executes: it restores a snapshot of its own above them.
+        let upgrade_checkpoint = config
+            .snapshot
+            .upgrade_checkpoint
+            .checkpoint()
+            .map_err(|error| Report::new(StartError::InitKura).attach(error))?
+            .map(|checkpoint| {
+                iroha_core::state::upgrade_checkpoint::UpgradeCheckpointV1::from_config(&checkpoint)
+            });
+        let taira = NetworkId::from_genesis_hash(config.genesis.expected_hash).as_bytes()
+            == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
+        let (archive, archive_context) = if taira {
+            if genesis.is_some()
+                || emergency_fast
+                || !snapshot_mode_allows_restore(config.snapshot.mode)
+            {
+                return Err(Report::new(StartError::InitKura).attach(
+                    "Taira adoption requires strict restore without a replacement genesis",
+                ));
+            }
+            let checkpoint = upgrade_checkpoint.ok_or_else(|| {
+                Report::new(StartError::InitKura)
+                    .attach("Taira requires its original foundation checkpoint")
+            })?;
+            let archive = authenticate_taira_startup(&config, &startup_trust_root, checkpoint)?;
+            let context = archive
+                .origin()
+                .handshake()
+                .map_err(|e| Report::new(StartError::InitKura).attach(e.to_string()))?;
+            (
+                Some(archive),
+                Some((
+                    iroha_data_model::block::consensus::ConsensusMode::Npos,
+                    context.sumeragi_context,
+                )),
+            )
+        } else {
+            (None, None)
+        };
+        let (kura, mut block_count) = if let Some(archive) = archive {
+            Kura::new_with_taira_history(
+                &config.kura,
+                &config.nexus.lane_config,
+                &config.nexus.configured_lane_catalog,
+                archive,
+            )
+        } else {
+            Kura::new_with_configured_lane_catalog(
+                &config.kura,
+                &config.nexus.lane_config,
+                &config.nexus.configured_lane_catalog,
+            )
+        }
         .map_err(|err| {
             let resolved = config.kura.store_dir.resolve_relative_path();
             Report::new(err).attach(format!(
@@ -165,7 +229,7 @@ impl PreparedStartup {
             live_query_store.into_inert_handle()
         } else {
             let (handle, child) = live_query_store.start();
-            supervisor.monitor(child);
+            supervisor.monitor_named("live_queries", child);
             handle
         };
         let telemetry_profile = if emergency_fast {
@@ -197,37 +261,34 @@ impl PreparedStartup {
             .verification_public_key
             .as_ref()
             .unwrap_or_else(|| config.common.key_pair.public_key());
-        let genesis = load_configured_startup_genesis(genesis, config.genesis.file.as_ref())?;
-        // Resolve the trust source before reading a genesis body from Kura. The on-disk block may
-        // satisfy an already resolved exact hash, but it can never choose its own trust anchor.
-        let startup_trust_root = ResolvedGenesisTrustAnchor::resolve(
-            &config.genesis.public_key,
-            config.genesis.expected_hash,
-            genesis.as_ref(),
-        )?;
-        let state_execution_budget =
-            iroha_allocation::AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
-        let stored_genesis_block =
-            read_stored_genesis_block(kura.as_ref(), block_count, &state_execution_budget)?;
+        let stored_genesis_block = if taira {
+            None
+        } else {
+            read_stored_genesis_block(kura.as_ref(), block_count, &state_execution_budget)?
+        };
         let effective_genesis = stored_genesis_block
             .as_ref()
             .map(AsRef::as_ref)
             .or_else(|| genesis.as_ref().map(|genesis| &genesis.0));
-        let genesis_to_verify = effective_genesis.ok_or_else(|| {
+        let signed_genesis_context = if let Some(context) = archive_context {
+            Some(context)
+        } else {
+            let genesis_to_verify = effective_genesis.ok_or_else(|| {
             Report::new(StartError::InitKura).attach(
                 "startup has an exact genesis trust anchor but no local or stored signed genesis body; peer genesis retrieval is not supported",
             )
         })?;
-        startup_trust_root.verify(genesis_to_verify)?;
-        require_authenticated_genesis_crypto_implementations(
-            genesis_to_verify,
-            &config.genesis.public_key,
-        )
-        .change_context(StartError::InitKura)?;
-        let signed_genesis_context = Some(
-            signed_genesis_context_metadata(genesis_to_verify)
-                .map_err(|error| Report::new(StartError::InitKura).attach(error))?,
-        );
+            startup_trust_root.verify(genesis_to_verify)?;
+            require_authenticated_genesis_crypto_implementations(
+                genesis_to_verify,
+                &config.genesis.public_key,
+            )
+            .change_context(StartError::InitKura)?;
+            Some(
+                signed_genesis_context_metadata(genesis_to_verify)
+                    .map_err(|error| Report::new(StartError::InitKura).attach(error))?,
+            )
+        };
         let effective_genesis_public_key = config.genesis.public_key.clone();
         // Freeze configured sources before deserialization creates its first State
         // view, then retain the same baseline through replay and runtime handoff.
@@ -240,16 +301,6 @@ impl PreparedStartup {
                     report.attach("lane manifest registry is not ready before snapshot restoration")
                 })?
         };
-        // Blocks at or below an upgrade checkpoint are the predecessor release's history, which
-        // this release never re-executes: it restores a snapshot of its own above them.
-        let upgrade_checkpoint = config
-            .snapshot
-            .upgrade_checkpoint
-            .checkpoint()
-            .map_err(|error| Report::new(StartError::InitKura).attach(error))?
-            .map(|checkpoint| {
-                iroha_core::state::upgrade_checkpoint::UpgradeCheckpointV1::from_config(&checkpoint)
-            });
         if let Some(checkpoint) = &upgrade_checkpoint {
             kura.set_upgrade_checkpoint(checkpoint)
                 .map_err(|error| Report::new(StartError::InitKura).attach(error))?;
@@ -309,7 +360,10 @@ impl PreparedStartup {
                     "blocks up to the runtime history boundary at height {height} are never re-executed; restore needs an authenticated snapshot at or above the boundary"
                 )));
             }
-            Err(error) if snapshot_failure_allows_empty_state_fallback(&error, emergency_fast) => {
+            Err(error)
+                if !taira
+                    && snapshot_failure_allows_empty_state_fallback(&error, emergency_fast) =>
+            {
                 if matches!(&error, TryReadSnapshotError::NotFound) {
                     iroha_logger::info!("Didn't find a state snapshot; creating an empty state");
                 } else {
@@ -386,15 +440,22 @@ impl PreparedStartup {
             ));
         }
         {
-            // The adoption anchor a network ratified is the checkpoint its nodes were configured
-            // to adopt the foundation at, so a configured checkpoint must name the same block.
+            // The ratified foundation checkpoint must match the configured anchor.
+            // On Taira this is F, even after the encoding boundary A or the last BLS vote H.
             // Node preparation advances the durable store boundary only after the
             // complete restored State matches its certified successor.
             let world = state.world_view();
-            if let (Some(anchor), Some(configured)) = (
-                iroha_core::runtime::checkpoint::committed_anchor(&world),
-                &upgrade_checkpoint,
-            ) {
+            let anchor = iroha_core::runtime::checkpoint::committed_anchor(&world);
+            if taira
+                && (!loaded_state_from_snapshot
+                    || anchor.is_none()
+                    || kura.taira_origin().is_none())
+            {
+                return Err(Report::new(StartError::InitKura).attach(
+                    "Taira adoption requires an authenticated snapshot with its ratified adoption anchor",
+                ));
+            }
+            if let (Some(anchor), Some(configured)) = (anchor, &upgrade_checkpoint) {
                 let configured_hash: &[u8; 32] = configured.block_hash.as_ref();
                 if anchor.record.height != configured.height
                     || anchor.record.block_hash != *configured_hash
@@ -497,38 +558,73 @@ impl PreparedStartup {
                 startup_trace_started_at,
             );
         }
-        let fastpq_replay_seed = if emergency_fast {
-            None
-        } else if loaded_state_from_snapshot {
-            // The isolated FASTPQ replay starts again from signed genesis, so it takes the
-            // configured pre-genesis lane policy, not the catalogs of the restored height.
-            let (nexus, manifests) = iroha_core::state::pregenesis_lane_policy(
-                config.nexus.clone(),
-                &configured_lane_manifests,
-            )
-            .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
-            Some(
-                iroha_core::sumeragi::node::NativeReplaySeed::capture_restored(
-                    &state,
-                    config.kura.clone(),
-                    AccountId::new(effective_genesis_public_key.clone()),
-                    signed_consensus_mode,
-                    nexus,
-                    manifests,
-                    frozen_startup_lane_compliance.clone(),
+        // Select the public source from the verified signed genesis before
+        // capturing either isolated replay seed. A fresh State has no epoch
+        // yet. Each seed retains only the original public directory owners.
+        if !emergency_fast
+            && !taira
+            && signed_consensus_mode == iroha_data_model::block::consensus::ConsensusMode::Npos
+            && let Some(runtime) = pq_runtime
+            && let Some(block) = effective_genesis
+        {
+            let (epoch, _) = iroha_data_model::sumeragi_finality::authenticated_genesis(block)
+                .map_err(|error| Report::new(StartError::InitKura).attach(error.to_string()))?
+                .into_parts();
+            if epoch.authorization.beacon
+                == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1
+            {
+                runtime
+                    .attach_beacon_inbox(&state)
+                    .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
+            }
+        }
+        let capture_replay_seed = || -> ReportResult<_, StartError> {
+            Ok(if emergency_fast {
+                None
+            } else if loaded_state_from_snapshot {
+                // The isolated FASTPQ replay starts again from signed genesis, so it takes the
+                // configured pre-genesis lane policy, not the catalogs of the restored height.
+                let (nexus, manifests) = iroha_core::state::pregenesis_lane_policy(
+                    config.nexus.clone(),
+                    &configured_lane_manifests,
                 )
-                .map_err(|error| Report::new(error).change_context(StartError::InitKura))?,
-            )
+                .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
+                Some(
+                    iroha_core::sumeragi::node::NativeReplaySeed::capture_restored(
+                        &state,
+                        config.kura.clone(),
+                        AccountId::new(effective_genesis_public_key.clone()),
+                        signed_consensus_mode,
+                        nexus,
+                        manifests,
+                        frozen_startup_lane_compliance.clone(),
+                    )
+                    .map_err(|error| Report::new(error).change_context(StartError::InitKura))?,
+                )
+            } else {
+                Some(
+                    iroha_core::sumeragi::node::NativeReplaySeed::capture(
+                        &state,
+                        config.kura.clone(),
+                        AccountId::new(effective_genesis_public_key.clone()),
+                        signed_consensus_mode,
+                    )
+                    .map_err(|error| Report::new(error).change_context(StartError::InitKura))?,
+                )
+            })
+        };
+        let fastpq_replay_seed = capture_replay_seed()?;
+        // Each replay owner captures its own pre-genesis inputs. Neither seed can be
+        // cloned or reconstructed from the subsequently published live World.
+        let provider_replay_seed = if config
+            .torii
+            .sorafs_storage
+            .provider_ingest_runtime
+            .is_some()
+        {
+            capture_replay_seed()?
         } else {
-            Some(
-                iroha_core::sumeragi::node::NativeReplaySeed::capture(
-                    &state,
-                    config.kura.clone(),
-                    AccountId::new(effective_genesis_public_key.clone()),
-                    signed_consensus_mode,
-                )
-                .map_err(|error| Report::new(error).change_context(StartError::InitKura))?,
-            )
+            None
         };
         // Delay Arc wrapping until after we tweak state with config
         let events_buffer_capacity = if emergency_fast {
@@ -575,8 +671,9 @@ impl PreparedStartup {
                 None => iroha_core::sumeragi::node::prepare(inputs),
             }
             .map_err(|error| {
-                Report::new(StartError::InitKura)
-                    .attach(format!("Sumeragi could not rebuild the state: {error}"))
+                Report::new(error)
+                    .change_context(StartError::InitKura)
+                    .attach("Sumeragi could not rebuild the state")
             })?;
             iroha_logger::info!(
                 height = state.committed_height(),
@@ -616,6 +713,7 @@ impl PreparedStartup {
             block_count,
             prepared_sumeragi,
             fastpq_replay_seed,
+            provider_replay_seed,
             signed_consensus_mode,
             frozen_startup_lane_manifests,
             frozen_startup_lane_compliance,
@@ -651,4 +749,67 @@ impl PreparedStartup {
         drop(listeners);
         result
     }
+}
+
+// Historical startup has the same configured trust source as current genesis.
+// An independently pinned proposal and its original index-zero signature select
+// the policies. No current-format genesis or caller-provided epoch is synthesized.
+pub(super) fn authenticate_taira_startup(
+    config: &Config,
+    trust: &ResolvedGenesisTrustAnchor,
+    checkpoint: iroha_core::state::upgrade_checkpoint::UpgradeCheckpointV1,
+) -> ReportResult<iroha_core::kura::TairaArchiveV1, StartError> {
+    use iroha_data_model::{
+        block::consensus::SumeragiRootScope, parameter::system::SumeragiConsensusMode,
+    };
+    let invalid = |message: String| Report::new(StartError::InitKura).attach(message);
+    // The predecessor prefix has BLS votes even for an upgraded local signer.
+    refuse_unsupported_consensus_pairing(
+        iroha_core::sumeragi::crypto::BlsCrypto::check_pairing_geometry(),
+    )?;
+    trust
+        .public_key
+        .try_algorithm()
+        .map_err(|e| invalid(e.to_string()))?
+        .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
+        .map_err(|e| invalid(e.to_string()))?;
+    let root = std::env::current_dir()
+        .and_then(|cwd| iroha_fs::OwnerDirectory::open(&cwd))
+        .and_then(|root| root.open_private_child("pq-finality"))
+        .map_err(|e| invalid(format!("Taira commissioning directory: {e}")))?;
+    let archive = iroha_core::kura::TairaArchiveV1::open(
+        NetworkId::from_genesis_hash(trust.consensus_header_hash),
+        config.common.chain.as_ref(),
+        &trust.public_key,
+        checkpoint,
+        &root,
+    )
+    .map_err(invalid)?;
+    let origin = archive.origin();
+    let policy = origin
+        .signing_policy()
+        .map_err(|e| invalid(e.to_string()))?;
+    require_crypto_verification_implementations(&policy).map_err(|e| invalid(e.to_string()))?;
+    let metadata = origin.handshake().map_err(|e| invalid(e.to_string()))?;
+    if trust.public_key != *origin.authority()
+        || trust.consensus_header_hash != origin.header().hash()
+        || config
+            .nexus
+            .legacy_genesis
+            .as_ref()
+            .is_some_and(|old| old.crypto.policy != policy)
+        || metadata.mode != SumeragiConsensusMode::Npos
+        || metadata.wire_protocol_version != u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION)
+        || metadata.sumeragi_context.root_scope != SumeragiRootScope::Global
+        || metadata.sumeragi_context.da_layout != origin.initial_epoch().da_layout
+    {
+        return Err(invalid(
+            "signed Taira genesis differs from the selected startup policies".into(),
+        ));
+    }
+    origin.fee_policy().map_err(|e| invalid(e.to_string()))?;
+    origin
+        .config_fingerprint()
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(archive)
 }

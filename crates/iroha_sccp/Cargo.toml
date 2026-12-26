@@ -9,9 +9,10 @@ license.workspace = true
 workspace = true
 
 [features]
+# Synthetic external source chains use the normal model construction APIs.
+# Native finality unit tests select model fixtures on the dev edge below.
 test-fixtures = [
     "dep:halo2curves",
-    "iroha_data_model/test-fixtures",
     "iroha_data_model/transparent_api",
 ]
 
@@ -30,13 +31,14 @@ group = { version = "0.13", default-features = false }
 iroha_crypto = { path = "../iroha_crypto", features = ["node-crypto"], default-features = false }
 iroha_data_model = { path = "../iroha_data_model", default-features = false }
 
+# The bounded V1 result reader returns the same native core digest type.
+iroha_sumeragi = { workspace = true }
+
 [dev-dependencies]
 # The reference generators (`tests/reference_support/bls_support.rs`) build a point of the
 # curve outside the G2 subgroup with its BLS12-381 base-field arithmetic: `blstrs` does not
 # export the field, and every hash-to-curve API clears the cofactor.
 halo2curves = { workspace = true }
-# The Commit preimage of `v1::finality` is tested against the Sumeragi core's `vote_preimage`.
-iroha_sumeragi = { workspace = true }
 # Integration tests use the synthetic source chains of `test_support`.
 iroha_sccp = { path = ".", features = ["test-fixtures"] }
 # Unit-test builds compile the deterministic fixture module under `cfg(test)`.

@@ -1,0 +1,931 @@
+--- a/src/fri/mod.rs
++++ b/src/fri/mod.rs
+@@ -19,6 +19,8 @@
+ pub mod prover;
+ pub mod recursive_verifier;
+ pub mod structure;
++pub(crate) mod leaf;
++mod striped;
+ pub(crate) mod validate_shape;
+ pub mod verifier;
+ pub mod witness_util;
+--- a/src/fri/oracle.rs
++++ b/src/fri/oracle.rs
+@@ -37,6 +37,9 @@
+     pub degree_log: usize,
+     pub rate_bits: usize,
+     pub blinding: bool,
++    /// None for dense storage. Compact batches retain a local salt
++    /// source and require open_row even for unsalted commitments.
++    pub(crate) compact_salts: Option<super::striped::Salts>,
+ }
+
+ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize> Default
+@@ -49,6 +52,7 @@
+             degree_log: 0,
+             rate_bits: 0,
+             blinding: false,
++            compact_salts: None,
+         }
+     }
+ }
+@@ -216,6 +220,7 @@
+         Self {
+             polynomials,
+             merkle_tree,
++            compact_salts: None,
+             degree_log: log2_strict(degree),
+             rate_bits,
+             blinding,
+@@ -284,6 +289,10 @@
+
+     /// Fetches LDE values at the `index * step`th point.
+     pub fn get_lde_values(&self, index: usize, step: usize) -> &[F] {
++        assert!(
++            self.compact_salts.is_none(),
++            "use stripe on a retained commitment"
++        );
+         let index = index * step;
+         let index = reverse_bits(index, self.degree_log + self.rate_bits);
+         let slice = &self.merkle_tree.leaves[index];
+@@ -338,15 +347,12 @@
+         let lde_coeffs = final_poly_coeffs.padded(lde_size);
+         let lde_values = timed!(
+             timing,
+             &format!("perform final FFT {}", lde_size),
+-            lde_coeffs.coset_fft(F::coset_shift().into())
++            Self::fri_lde(&lde_coeffs, fri_params.config.rate_bits)
+         );
+
+         fri_proof::<F, C, D>(
+-            &oracles
+-                .par_iter()
+-                .map(|c| &c.merkle_tree)
+-                .collect::<Vec<_>>(),
++            oracles,
+             lde_coeffs,
+             lde_values,
+             challenger,
+--- a/src/fri/prover.rs
++++ b/src/fri/prover.rs
+@@ -8,6 +8,7 @@
+
+ use crate::field::extension::{flatten, unflatten, Extendable};
+ use crate::field::polynomial::{PolynomialCoeffs, PolynomialValues};
++use crate::fri::oracle::PolynomialBatch;
+ use crate::fri::proof::{FriInitialTreeProof, FriProof, FriQueryRound, FriQueryStep};
+ use crate::fri::{FriConfig, FriParams};
+ use crate::hash::hash_types::{RichField, NUM_HASH_OUT_ELTS};
+@@ -22,7 +23,7 @@
+
+ /// Builds a FRI proof.
+ pub fn fri_proof<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>(
+-    initial_merkle_trees: &[&MerkleTree<F, C::Hasher>],
++    initial_oracles: &[&PolynomialBatch<F, C, D>],
+     // Coefficients of the polynomial on which the LDT is performed. Only the first `1/rate` coefficients are non-zero.
+     lde_polynomial_coeffs: PolynomialCoeffs<F::Extension>,
+     // Evaluation of the polynomial on the large domain.
+@@ -60,7 +61,7 @@
+
+     // Query phase
+     let (_query_indices, query_round_proofs) =
+-        fri_prover_query_rounds::<F, C, D>(initial_merkle_trees, &trees, challenger, n, fri_params);
++        fri_prover_query_rounds::<F, C, D>(initial_oracles, &trees, challenger, n, fri_params);
+
+     FriProof {
+         commit_phase_merkle_caps: trees.iter().map(|t| t.cap.clone()).collect(),
+@@ -212,7 +213,7 @@
+     C: GenericConfig<D, F = F>,
+     const D: usize,
+ >(
+-    initial_merkle_trees: &[&MerkleTree<F, C::Hasher>],
++    initial_oracles: &[&PolynomialBatch<F, C, D>],
+     trees: &[MerkleTree<F, C::Hasher>],
+     challenger: &mut Challenger<F, C::Hasher>,
+     n: usize,
+@@ -226,7 +227,7 @@
+     let query_round_proofs = query_indices
+         .par_iter()
+         .map(|&x_index| {
+-            fri_prover_query_round::<F, C, D>(initial_merkle_trees, trees, x_index, fri_params)
++            fri_prover_query_round::<F, C, D>(initial_oracles, trees, x_index, fri_params)
+         })
+         .collect();
+     (query_indices, query_round_proofs)
+@@ -237,15 +238,15 @@
+     C: GenericConfig<D, F = F>,
+     const D: usize,
+ >(
+-    initial_merkle_trees: &[&MerkleTree<F, C::Hasher>],
++    initial_oracles: &[&PolynomialBatch<F, C, D>],
+     trees: &[MerkleTree<F, C::Hasher>],
+     mut x_index: usize,
+     fri_params: &FriParams,
+ ) -> FriQueryRound<F, C::Hasher, D> {
+     let mut query_steps = Vec::new();
+-    let initial_proof = initial_merkle_trees
++    let initial_proof = initial_oracles
+         .iter()
+-        .map(|t| (t.get(x_index).to_vec(), t.prove(x_index)))
++        .map(|t| t.open_row(x_index))
+         .collect::<Vec<_>>();
+     for (i, tree) in trees.iter().enumerate() {
+         let arity_bits = fri_params.reduction_arity_bits[i];
+--- a/src/plonk/circuit_builder.rs
++++ b/src/plonk/circuit_builder.rs
+@@ -1058,7 +1058,6 @@
+
+     fn sigma_vecs(&self, k_is: &[F], subgroup: &[F]) -> (Vec<PolynomialValues<F>>, Forest) {
+         let degree = self.gate_instances.len();
+-        let degree_log = log2_strict(degree);
+         let config = &self.config;
+         let mut forest = Forest::new(
+             config.num_wires,
+@@ -1086,11 +1085,7 @@
+
+         forest.compress_paths();
+
+-        let wire_partition = forest.wire_partition();
+-        (
+-            wire_partition.get_sigma_polys(degree_log, k_is, subgroup),
+-            forest,
+-        )
++        (forest.sigma_polys(k_is, subgroup), forest)
+     }
+
+     pub fn print_gate_counts(&self, min_delta: usize) {
+@@ -1243,9 +1238,9 @@
+         );
+
+         let constants_sigmas_commitment = if commit_to_sigma {
+-            let constants_sigmas_vecs = [constant_vecs, sigma_vecs.clone()].concat();
+-            let constants_sigmas_coeffs = constants_sigmas_vecs
++            let constants_sigmas_coeffs = constant_vecs
+                 .into_iter()
++                .chain(sigma_vecs.iter().cloned())
+                 .map(|poly| {
+                     let mut coeffs = poly.ifft();
+                     coeffs
+@@ -1254,13 +1249,11 @@
+                     coeffs
+                 })
+                 .collect::<Vec<_>>();
+-            PolynomialBatch::<F, C, D>::from_coeffs(
++            PolynomialBatch::<F, C, D>::from_stripes(
+                 constants_sigmas_coeffs,
+                 rate_bits,
+                 PlonkOracle::CONSTANTS_SIGMAS.blinding,
+                 cap_height,
+-                &mut timing,
+-                None,
+             )
+         } else {
+             PolynomialBatch::<F, C, D>::default()
+--- a/src/plonk/permutation_argument.rs
++++ b/src/plonk/permutation_argument.rs
+@@ -1,8 +1,5 @@
+ #[cfg(not(feature = "std"))]
+ use alloc::vec::Vec;
+-
+-use hashbrown::HashMap;
+-use plonky2_maybe_rayon::*;
+
+ use crate::field::polynomial::PolynomialValues;
+ use crate::field::types::Field;
+@@ -86,71 +83,36 @@
+         }
+     }
+
+-    /// Assumes `compress_paths` has already been called.
+-    pub fn wire_partition(&mut self) -> WirePartition {
+-        let mut partition = HashMap::<_, Vec<_>>::new();
+-
+-        // Here we keep just the Wire targets, filtering out everything else.
+-        for row in 0..self.degree {
+-            for column in 0..self.num_routed_wires {
+-                let w = Wire { row, column };
+-                let t = Target::Wire(w);
+-                let x_parent = self.parents[self.target_index(t)];
+-                partition.entry(x_parent).or_default().push(w);
+-            }
+-        }
+-
+-        let partition = partition.into_values().collect();
+-        WirePartition { partition }
+-    }
+-}
+-
+-pub struct WirePartition {
+-    partition: Vec<Vec<Wire>>,
+-}
+-
+-impl WirePartition {
+-    pub(crate) fn get_sigma_polys<F: Field>(
++    /// Build the exact row-ordered copy cycles without per-class vectors
++    /// or a wire-to-wire hash table. Call after compress_paths. A class
++    /// representative may itself be virtual, so index by the whole forest.
++    pub(crate) fn sigma_polys<F: Field>(
+         &self,
+-        degree_log: usize,
+         k_is: &[F],
+         subgroup: &[F],
+     ) -> Vec<PolynomialValues<F>> {
+-        let degree = 1 << degree_log;
+-        let sigma = self.get_sigma_map(degree, k_is.len());
+-
+-        sigma
+-            .chunks(degree)
+-            .map(|chunk| {
+-                let values = chunk
+-                    .par_iter()
+-                    .map(|&x| k_is[x / degree] * subgroup[x % degree])
+-                    .collect::<Vec<_>>();
+-                PolynomialValues::new(values)
+-            })
+-            .collect()
+-    }
+-
+-    /// Generates sigma in the context of Plonk, which is a map from `[kn]` to `[kn]`, where `k` is
+-    /// the number of routed wires and `n` is the number of gates.
+-    fn get_sigma_map(&self, degree: usize, num_routed_wires: usize) -> Vec<usize> {
+-        // Find a wire's "neighbor" in the context of Plonk's "extended copy constraints" check. In
+-        // other words, find the next wire in the given wire's partition. If the given wire is last in
+-        // its partition, this will loop around. If the given wire has a partition all to itself, it
+-        // is considered its own neighbor.
+-        let mut neighbors = HashMap::with_capacity(self.partition.len());
+-        for subset in &self.partition {
+-            for n in 0..subset.len() {
+-                neighbors.insert(subset[n], subset[(n + 1) % subset.len()]);
++        assert_eq!(k_is.len(), self.num_routed_wires);
++        assert_eq!(subgroup.len(), self.degree);
++        let representative =
++            |row, column| self.parents[self.target_index(Target::Wire(Wire { row, column }))];
++        // Seed each cycle with its last routed wire. Virtual-only classes
++        // have no output. Indices in sigma are column-major.
++        let mut previous = vec![0usize; self.parents.len()];
++        for row in 0..self.degree {
++            for col in 0..self.num_routed_wires {
++                previous[representative(row, col)] = col * self.degree + row;
+             }
+         }
+-
+-        let mut sigma = Vec::with_capacity(num_routed_wires * degree);
+-        for column in 0..num_routed_wires {
+-            for row in 0..degree {
+-                let wire = Wire { row, column };
+-                let neighbor = neighbors[&wire];
+-                sigma.push(neighbor.column * degree + neighbor.row);
++        let mut sigma: Vec<_> = (0..self.num_routed_wires)
++            .map(|_| PolynomialValues::new(vec![F::ZERO; self.degree]))
++            .collect();
++        // First visit writes the wraparound edge. Every subsequent visit
++        // writes its predecessor's value, including singleton self-loops.
++        for (row, &x) in subgroup.iter().enumerate() {
++            for (col, &k) in k_is.iter().enumerate() {
++                let last = &mut previous[representative(row, col)];
++                sigma[*last / self.degree].values[*last % self.degree] = k * x;
++                *last = col * self.degree + row;
+             }
+         }
+         sigma
+--- a/src/plonk/prover.rs
++++ b/src/plonk/prover.rs
+@@ -204,13 +204,11 @@
+     let wires_commitment = timed!(
+         timing,
+         "compute wires commitment",
+-        PolynomialBatch::<F, C, D>::from_values(
+-            wires_values,
++        PolynomialBatch::<F, C, D>::from_stripes(
++            wires_values.into_par_iter().map(|v| v.ifft()).collect(),
+             config.fri_config.rate_bits,
+             config.zero_knowledge && PlonkOracle::WIRES.blinding,
+             config.fri_config.cap_height,
+-            timing,
+-            prover_data.fft_root_table.as_ref(),
+         )
+     );
+
+@@ -255,32 +253,31 @@
+     );
+
+     // Z is expected at the front of our batch; see `zs_range` and `partial_products_range`.
+-    let plonk_z_vecs = partial_products_and_zs
++    let mut zs_partial_products_lookups: Vec<_> = partial_products_and_zs
+         .iter_mut()
+         .map(|partial_products_and_z| partial_products_and_z.pop().unwrap())
+         .collect();
+-    let zs_partial_products = [plonk_z_vecs, partial_products_and_zs.concat()].concat();
+-
+-    // All lookup polys: RE and partial SLDCs.
+-    let lookup_polys =
+-        compute_all_lookup_polys(&witness, &deltas, prover_data, common_data, has_lookup);
+-
+-    let zs_partial_products_lookups = if has_lookup {
+-        [zs_partial_products, lookup_polys].concat()
+-    } else {
+-        zs_partial_products
+-    };
++    zs_partial_products_lookups.extend(partial_products_and_zs.into_iter().flatten());
++    zs_partial_products_lookups.extend(compute_all_lookup_polys(
++        &witness,
++        &deltas,
++        prover_data,
++        common_data,
++        has_lookup,
++    ));
++    drop(witness);
+
+     let partial_products_zs_and_lookup_commitment = timed!(
+         timing,
+         "commit to partial products, Z's and, if any, lookup polynomials",
+-        PolynomialBatch::<F, C, D>::from_values(
+-            zs_partial_products_lookups,
++        PolynomialBatch::<F, C, D>::from_stripes(
++            zs_partial_products_lookups
++                .into_par_iter()
++                .map(|v| v.ifft())
++                .collect(),
+             config.fri_config.rate_bits,
+             config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
+             config.fri_config.cap_height,
+-            timing,
+-            prover_data.fft_root_table.as_ref(),
+         )
+     );
+
+@@ -322,13 +319,11 @@
+     let quotient_polys_commitment = timed!(
+         timing,
+         "commit to quotient polys",
+-        PolynomialBatch::<F, C, D>::from_coeffs(
++        PolynomialBatch::<F, C, D>::from_stripes(
+             all_quotient_poly_chunks,
+             config.fri_config.rate_bits,
+             config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
+             config.fri_config.cap_height,
+-            timing,
+-            None,
+         )
+     );
+
+@@ -668,8 +663,11 @@
+     // error instead of panicking when we eagerly expand the two-adic subgroup below.
+     let z_h_on_coset = ZeroPolyOnCoset::try_new(common_data.degree_bits(), quotient_degree_bits)?;
+
+-    // We reuse the LDE computed in `PolynomialBatch` and extract every `step` points to get
+-    // an LDE matching `max_filtered_constraint_degree`.
++    // The mobile profile evaluates stripes on the trace-sized subgroup.
++    ensure!(
++        common_data.public_initial_degree_bits() == common_data.degree_bits(),
++        "mobile quotient requires equal trace and public degree"
++    );
+     let step = 1
+         << (common_data.public_initial_degree_bits() - common_data.degree_bits()
+             + common_data.config.fri_config.rate_bits
+@@ -717,148 +715,120 @@
+     let lut_re_poly_evals_refs: Vec<&[F]> =
+         lut_re_poly_evals.iter().map(|v| v.as_slice()).collect();
+
+-    let points_batches = points.par_chunks(BATCH_SIZE);
+-    let num_batches = points.len().div_ceil(BATCH_SIZE);
+-
+-    let quotient_values: Vec<Vec<F>> = points_batches
+-        .enumerate()
+-        .flat_map(|(batch_i, xs_batch)| {
+-            // Each batch must be the same size, except the last one, which may be smaller.
+-            debug_assert!(
+-                xs_batch.len() == BATCH_SIZE
+-                    || (batch_i == num_batches - 1 && xs_batch.len() <= BATCH_SIZE)
+-            );
+-
+-            let indices_batch: Vec<usize> =
+-                (BATCH_SIZE * batch_i..BATCH_SIZE * batch_i + xs_batch.len()).collect();
+-
+-            let mut shifted_xs_batch = Vec::with_capacity(xs_batch.len());
+-            let mut local_zs_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-            let mut next_zs_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-
+-            let mut local_lookup_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-            let mut next_lookup_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-
+-            let mut partial_products_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-            let mut s_sigmas_batch = Vec::<Vec<F>>::with_capacity(xs_batch.len());
+-
+-            let mut local_constants_batch_refs = Vec::with_capacity(xs_batch.len());
+-            let mut local_wires_batch_refs = Vec::with_capacity(xs_batch.len());
+-
+-            for (&i, &x) in indices_batch.iter().zip(xs_batch) {
+-                let shifted_x = F::coset_shift() * x;
+-                let i_next = (i + next_step) % lde_size;
+-                let local_constants_sigmas = prover_data
+-                    .constants_sigmas_commitment
+-                    .get_lde_values(i, step);
+-                let local_constants = &local_constants_sigmas[common_data.constants_range()];
+-                let s_sigmas = &local_constants_sigmas[common_data.sigmas_range()];
+-                let local_wires = wires_commitment.get_lde_values(i, step);
+-                let local_zs_partial_and_lookup =
+-                    zs_partial_products_and_lookup_commitment.get_lde_values(i, step);
+-                let next_zs_partial_and_lookup =
+-                    zs_partial_products_and_lookup_commitment.get_lde_values(i_next, step);
+-
+-                let local_zs = &local_zs_partial_and_lookup[common_data.zs_range()];
+-
+-                let next_zs = &next_zs_partial_and_lookup[common_data.zs_range()];
+-
+-                let partial_products =
+-                    &local_zs_partial_and_lookup[common_data.partial_products_range()];
+-
+-                if has_lookup {
+-                    let local_lookup_zs = &local_zs_partial_and_lookup[common_data.lookup_range()];
+-
+-                    let next_lookup_zs = &next_zs_partial_and_lookup[common_data.lookup_range()];
+-                    debug_assert_eq!(local_lookup_zs.len(), common_data.num_all_lookup_polys());
+-
+-                    local_lookup_batch.push(local_lookup_zs.to_vec());
+-                    next_lookup_batch.push(next_lookup_zs.to_vec());
++    // i = residue + next_step*j. PLONK's next row remains in this stripe
++    // even at the subgroup boundary. Restore natural order before the IFFT.
++    let degree = common_data.degree();
++    let mut quotient_columns = vec![vec![F::ZERO; lde_size]; num_challenges];
++    for residue in 0..next_step {
++        let constants = prover_data
++            .constants_sigmas_commitment
++            .stripe(residue * step);
++        let wires = wires_commitment.stripe(residue * step);
++        let partials = zs_partial_products_and_lookup_commitment.stripe(residue * step);
++        let batches = (0..degree.div_ceil(BATCH_SIZE))
++            .into_par_iter()
++            .map(|batch_i| {
++                let start = BATCH_SIZE * batch_i;
++                let end = min(start + BATCH_SIZE, degree);
++                let indices_batch: Vec<_> =
++                    (start..end).map(|row| residue + row * next_step).collect();
++                let shifted_xs_batch: Vec<_> = indices_batch
++                    .iter()
++                    .map(|&i| F::coset_shift() * points[i])
++                    .collect();
++                let rows = |columns: &[Vec<F>], offset: usize| -> Vec<Vec<F>> {
++                    (start..end)
++                        .map(|row| {
++                            columns
++                                .iter()
++                                .map(|col| col[(row + offset) % degree])
++                                .collect()
++                        })
++                        .collect()
++                };
++                let local_zs_batch = rows(&partials[common_data.zs_range()], 0);
++                let next_zs_batch = rows(&partials[common_data.zs_range()], 1);
++                let partial_products_batch =
++                    rows(&partials[common_data.partial_products_range()], 0);
++                let s_sigmas_batch = rows(&constants[common_data.sigmas_range()], 0);
++                let (local_lookup_batch, next_lookup_batch) = if has_lookup {
++                    let lookups = &partials[common_data.lookup_range()];
++                    (rows(lookups, 0), rows(lookups, 1))
++                } else {
++                    (vec![], vec![])
++                };
++                let flatten = |columns: &[Vec<F>]| {
++                    let mut result = Vec::with_capacity(columns.len() * (end - start));
++                    for col in columns {
++                        result.extend_from_slice(&col[start..end]);
++                    }
++                    result
++                };
++                let local_constants_batch = flatten(&constants[common_data.constants_range()]);
++                let local_wires_batch = flatten(&wires);
++                let vars_batch = EvaluationVarsBaseBatch::new(
++                    end - start,
++                    &local_constants_batch,
++                    &local_wires_batch,
++                    public_inputs_hash,
++                );
++                let local_zs_batch_refs =
++                    local_zs_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
++                let next_zs_batch_refs =
++                    next_zs_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
++                let local_lookup_batch_refs = local_lookup_batch
++                    .iter()
++                    .map(Vec::as_slice)
++                    .collect::<Vec<_>>();
++                let next_lookup_batch_refs = next_lookup_batch
++                    .iter()
++                    .map(Vec::as_slice)
++                    .collect::<Vec<_>>();
++                let partial_products_batch_refs = partial_products_batch
++                    .iter()
++                    .map(Vec::as_slice)
++                    .collect::<Vec<_>>();
++                let s_sigmas_batch_refs =
++                    s_sigmas_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
++
++                let mut quotient_values_batch = eval_vanishing_poly_base_batch::<F, D>(
++                    common_data,
++                    &indices_batch,
++                    &shifted_xs_batch,
++                    vars_batch,
++                    &local_zs_batch_refs,
++                    &next_zs_batch_refs,
++                    &local_lookup_batch_refs,
++                    &next_lookup_batch_refs,
++                    &partial_products_batch_refs,
++                    &s_sigmas_batch_refs,
++                    betas,
++                    gammas,
++                    deltas,
++                    alphas,
++                    &z_h_on_coset,
++                    &lut_re_poly_evals_refs,
++                );
++
++                for (&i, quotient_values) in
++                    indices_batch.iter().zip(quotient_values_batch.iter_mut())
++                {
++                    let denominator_inv = z_h_on_coset.eval_inverse(i);
++                    quotient_values
++                        .iter_mut()
++                        .for_each(|v| *v *= denominator_inv);
+                 }
+-
+-                debug_assert_eq!(local_wires.len(), common_data.config.num_wires);
+-                debug_assert_eq!(local_zs.len(), num_challenges);
+-
+-                local_constants_batch_refs.push(local_constants);
+-                local_wires_batch_refs.push(local_wires);
+-
+-                shifted_xs_batch.push(shifted_x);
+-                local_zs_batch.push(local_zs.to_vec());
+-                next_zs_batch.push(next_zs.to_vec());
+-                partial_products_batch.push(partial_products.to_vec());
+-                s_sigmas_batch.push(s_sigmas.to_vec());
++                quotient_values_batch
++            })
++            .collect::<Vec<_>>();
++        for (row, values) in batches.into_iter().flatten().enumerate() {
++            let i = residue + next_step * row;
++            for (column, value) in quotient_columns.iter_mut().zip(values) {
++                column[i] = value;
+             }
+-
+-            // NB (JN): I'm not sure how (in)efficient the below is. It needs measuring.
+-            let mut local_constants_batch =
+-                vec![F::ZERO; xs_batch.len() * local_constants_batch_refs[0].len()];
+-            for i in 0..local_constants_batch_refs[0].len() {
+-                for (j, constants) in local_constants_batch_refs.iter().enumerate() {
+-                    local_constants_batch[i * xs_batch.len() + j] = constants[i];
+-                }
+-            }
+-
+-            let mut local_wires_batch =
+-                vec![F::ZERO; xs_batch.len() * local_wires_batch_refs[0].len()];
+-            for i in 0..local_wires_batch_refs[0].len() {
+-                for (j, wires) in local_wires_batch_refs.iter().enumerate() {
+-                    local_wires_batch[i * xs_batch.len() + j] = wires[i];
+-                }
+-            }
+-
+-            let vars_batch = EvaluationVarsBaseBatch::new(
+-                xs_batch.len(),
+-                &local_constants_batch,
+-                &local_wires_batch,
+-                public_inputs_hash,
+-            );
+-            let local_zs_batch_refs = local_zs_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
+-            let next_zs_batch_refs = next_zs_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
+-            let local_lookup_batch_refs = local_lookup_batch
+-                .iter()
+-                .map(Vec::as_slice)
+-                .collect::<Vec<_>>();
+-            let next_lookup_batch_refs = next_lookup_batch
+-                .iter()
+-                .map(Vec::as_slice)
+-                .collect::<Vec<_>>();
+-            let partial_products_batch_refs = partial_products_batch
+-                .iter()
+-                .map(Vec::as_slice)
+-                .collect::<Vec<_>>();
+-            let s_sigmas_batch_refs = s_sigmas_batch.iter().map(Vec::as_slice).collect::<Vec<_>>();
+-
+-            let mut quotient_values_batch = eval_vanishing_poly_base_batch::<F, D>(
+-                common_data,
+-                &indices_batch,
+-                &shifted_xs_batch,
+-                vars_batch,
+-                &local_zs_batch_refs,
+-                &next_zs_batch_refs,
+-                &local_lookup_batch_refs,
+-                &next_lookup_batch_refs,
+-                &partial_products_batch_refs,
+-                &s_sigmas_batch_refs,
+-                betas,
+-                gammas,
+-                deltas,
+-                alphas,
+-                &z_h_on_coset,
+-                &lut_re_poly_evals_refs,
+-            );
+-
+-            for (&i, quotient_values) in indices_batch.iter().zip(quotient_values_batch.iter_mut())
+-            {
+-                let denominator_inv = z_h_on_coset.eval_inverse(i);
+-                quotient_values
+-                    .iter_mut()
+-                    .for_each(|v| *v *= denominator_inv);
+-            }
+-            quotient_values_batch
+-        })
+-        .collect();
+-
+-    Ok(transpose(&quotient_values)
++        }
++    }
++    Ok(quotient_columns
+         .into_par_iter()
+         .map(PolynomialValues::new)
+         .map(|values| values.coset_ifft(F::coset_shift()))
+--- a/src/util/serialization/mod.rs
++++ b/src/util/serialization/mod.rs
+@@ -775,6 +775,7 @@
+         let blinding = self.read_bool()?;
+
+         Ok(PolynomialBatch {
++            compact_salts: None,
+             polynomials,
+             merkle_tree,
+             degree_log,
+@@ -1815,6 +1816,11 @@
+         &mut self,
+         poly_batch: &PolynomialBatch<F, C, D>,
+     ) -> IoResult<()> {
++        // A mobile commitment contains no dense leaves. Never persist it
++        // as an ordinary prover parameter set.
++        if poly_batch.compact_salts.is_some() {
++            return Err(IoError);
++        }
+         self.write_usize(poly_batch.polynomials.len())?;
+         for i in 0..poly_batch.polynomials.len() {
+             self.write_usize(poly_batch.polynomials[i].coeffs.len())?;
+--- a/src/gates/poseidon2.rs
++++ b/src/gates/poseidon2.rs
+@@ -13,6 +13,7 @@
+ use core::marker::PhantomData;
+
+ use plonky2_field::extension::Extendable;
++use plonky2_field::goldilocks_field::GoldilocksField as GL;
+ use qp_poseidon_core::poseidon2::{
+     EXTERNAL_ROUNDS as POSEIDON2_EXTERNAL_ROUNDS, INITIAL_EXTERNAL_CONSTANTS, INTERNAL_CONSTANTS,
+     INTERNAL_ROUNDS as POSEIDON2_INTERNAL_ROUNDS, MATRIX_DIAG, TERMINAL_EXTERNAL_CONSTANTS,
+@@ -147,6 +148,15 @@
+ /// Returns a new state array.
+ #[inline(always)]
+ fn mds_light_optimized<F: PrimeField64>(state: &[F; SPONGE_WIDTH]) -> [F; SPONGE_WIDTH] {
++    mds_light_with_constants(state, &[0; SPONGE_WIDTH])
++}
++
++/// Add the *next* round's constants after the linear map, before reduction.
++#[inline(always)]
++fn mds_light_with_constants<F: PrimeField64>(
++    state: &[F; SPONGE_WIDTH],
++    constants: &[u64; SPONGE_WIDTH],
++) -> [F; SPONGE_WIDTH] {
+     // Convert to raw u64
+     let s: [u64; SPONGE_WIDTH] = core::array::from_fn(|i| state[i].to_noncanonical_u64());
+
+@@ -172,20 +182,26 @@
+     let sum2 = y2 + y6 + y10;
+     let sum3 = y3 + y7 + y11;
+
+-    // Final values and reduce
++    // Each 4x4 row has weight 7. Each output combines four such rows and
++    // one constant, so even noncanonical inputs give n <= 29 * u64::MAX.
++    // Only the low 5 bits of the high limb can be nonzero.
++    let reduce = |value: u128, constant: u64| {
++        let n = value + u128::from(constant);
++        F::from_noncanonical_u96((n as u64, (n >> 64) as u32))
++    };
+     [
+-        F::from_noncanonical_u128(y0 + sum0),
+-        F::from_noncanonical_u128(y1 + sum1),
+-        F::from_noncanonical_u128(y2 + sum2),
+-        F::from_noncanonical_u128(y3 + sum3),
+-        F::from_noncanonical_u128(y4 + sum0),
+-        F::from_noncanonical_u128(y5 + sum1),
+-        F::from_noncanonical_u128(y6 + sum2),
+-        F::from_noncanonical_u128(y7 + sum3),
+-        F::from_noncanonical_u128(y8 + sum0),
+-        F::from_noncanonical_u128(y9 + sum1),
+-        F::from_noncanonical_u128(y10 + sum2),
+-        F::from_noncanonical_u128(y11 + sum3),
++        reduce(y0 + sum0, constants[0]),
++        reduce(y1 + sum1, constants[1]),
++        reduce(y2 + sum2, constants[2]),
++        reduce(y3 + sum3, constants[3]),
++        reduce(y4 + sum0, constants[4]),
++        reduce(y5 + sum1, constants[5]),
++        reduce(y6 + sum2, constants[6]),
++        reduce(y7 + sum3, constants[7]),
++        reduce(y8 + sum0, constants[8]),
++        reduce(y9 + sum1, constants[9]),
++        reduce(y10 + sum2, constants[10]),
++        reduce(y11 + sum3, constants[11]),
+     ]
+ }
+
+@@ -220,6 +236,143 @@
+             state[i] = sbox7_base(state[i]);
+         }
+     }
++}
++
++// The internal linear layer still needs the full 128-bit reduction.
++// For any noncanonical state the product, state sum and next constant
++// total at most (diag[i] + SPONGE_WIDTH + 1) * u64::MAX. This also
++// bounds the lane-zero product with its extra diagonal unit.
++const _: () = {
++    assert!(SPONGE_WIDTH == 12);
++    let mut i = 0;
++    while i < SPONGE_WIDTH {
++        assert!(MATRIX_DIAG[i] <= u64::MAX - SPONGE_WIDTH as u64 - 1);
++        i += 1;
++    }
++};
++
++// With B = 2^32 and p = B² - B + 1, we have B² = B - 1 and
++// B³ = -1 modulo p. For a high word a + B*b, fold the product to
++// lo + B*a - (a + b). Correct its net carry in one step. A carry
++// alone leaves at most B² - B - 1, a borrow alone leaves at least
++// B² - 2*B + 2, so adding or subtracting B - 1 needs no further fold.
++// This removes the field library's rare-borrow branch on AArch64.
++#[inline(always)]
++fn mobile_reduce128(value: u128) -> GL {
++    let hi = (value >> 64) as u64;
++    let (lo, carry) = (value as u64).overflowing_add(hi << 32);
++    let (lo, borrow) = lo.overflowing_sub((hi >> 32) + u64::from(hi as u32));
++    let delta = u64::from(carry).wrapping_sub(u64::from(borrow));
++    GL(lo.wrapping_add(delta << 32).wrapping_sub(delta))
++}
++
++// Make the exact arithmetic available to the staged differential tests
++// even when they run on a host using the portable permutation.
++#[cfg(feature = "formal-export")]
++#[doc(hidden)]
++pub fn check_mobile_reduction(value: u128) -> GL {
++    mobile_reduce128(value)
++}
++
++#[inline(always)]
++fn mobile_sbox7(x: GL) -> GL {
++    if !cfg!(target_arch = "aarch64") {
++        return sbox7_base(x);
++    }
++    let mul = |a: GL, b: GL| mobile_reduce128(u128::from(a.0) * u128::from(b.0));
++    let x2 = mul(x, x);
++    mul(mul(x, x2), mul(x2, x2))
++}
++
++// The first word already includes this round's constant. Sum the
++// untouched lanes independently of its S-box. Fold the S-box output's
++// contribution to lane zero into the diagonal product, and add the next
++// constants before reduction. Only the last mix has nonzero next[1..].
++#[inline(always)]
++#[unroll_for_loops]
++fn mobile_internal_round(
++    mut state: [GL; SPONGE_WIDTH],
++    diagonal: &[u64; SPONGE_WIDTH],
++    next: &[u64; SPONGE_WIDTH],
++) -> [GL; SPONGE_WIDTH] {
++    let tail: u128 = state[1..].iter().map(|v| u128::from(v.0)).sum();
++    let x = u128::from(mobile_sbox7(state[0]).0);
++    let sum = tail + x;
++    state[0] = mobile_reduce128(x * u128::from(diagonal[0] + 1) + (tail + u128::from(next[0])));
++    for i in 1..12 {
++        let product = u128::from(state[i].0) * u128::from(diagonal[i]);
++        state[i] = mobile_reduce128(product + sum + u128::from(next[i]));
++    }
++    state
++}
++
++#[test]
++fn mobile_internal_round_handles_noncanonical_words_and_both_constant_schedules() {
++    let mut partial = [0; SPONGE_WIDTH];
++    partial[0] = INTERNAL_CONSTANTS[1];
++    for next in [partial, TERMINAL_EXTERNAL_CONSTANTS[0]] {
++        for mask in 0..(1_u16 << SPONGE_WIDTH) {
++            let mut state = core::array::from_fn(|i| {
++                if mask & (1 << i) == 0 {
++                    GL::ZERO
++                } else {
++                    GL(u64::MAX)
++                }
++            });
++            let actual = mobile_internal_round(state, &MATRIX_DIAG, &next);
++            state[0] = sbox7_base(state[0]);
++            let mixed = internal_mix_optimized(&state);
++            for i in 0..SPONGE_WIDTH {
++                assert_eq!(actual[i], mixed[i] + GL::from_canonical_u64(next[i]));
++            }
++        }
++    }
++}
++
++pub(crate) fn permute_goldilocks(mut state: [GL; SPONGE_WIDTH]) -> [GL; SPONGE_WIDTH] {
++    #[inline(always)]
++    fn external_half(
++        state: &mut [GL; SPONGE_WIDTH],
++        remaining: &[[u64; SPONGE_WIDTH]],
++        next: &[u64; SPONGE_WIDTH],
++    ) {
++        // The first constants are already in the state. Each subsequent
++        // addition folds into the MDS immediately before its S-box layer.
++        for constants in remaining {
++            *state = state.map(mobile_sbox7);
++            *state = mds_light_with_constants(state, constants);
++        }
++        *state = state.map(mobile_sbox7);
++        *state = mds_light_with_constants(state, next);
++    }
++
++    state = mds_light_with_constants(&state, &INITIAL_EXTERNAL_CONSTANTS[0]);
++    let zero = [0; SPONGE_WIDTH];
++    if cfg!(target_arch = "aarch64") {
++        let mut next = zero;
++        next[0] = INTERNAL_CONSTANTS[0];
++        external_half(&mut state, &INITIAL_EXTERNAL_CONSTANTS[1..], &next);
++        // Materialize the diagonal once. The Android compiler otherwise
++        // synthesizes twelve 64-bit immediates inside every internal round.
++        let diagonal = core::hint::black_box(&MATRIX_DIAG);
++        for &constant in &INTERNAL_CONSTANTS[1..] {
++            next[0] = constant;
++            state = mobile_internal_round(state, diagonal, &next);
++        }
++        state = mobile_internal_round(state, diagonal, &TERMINAL_EXTERNAL_CONSTANTS[0]);
++    } else {
++        external_half(&mut state, &INITIAL_EXTERNAL_CONSTANTS[1..], &zero);
++        for &constant in &INTERNAL_CONSTANTS {
++            state[0] = mobile_sbox7(state[0] + GL::from_canonical_u64(constant));
++            state = internal_mix_optimized(&state);
++        }
++        for (word, &constant) in state.iter_mut().zip(&TERMINAL_EXTERNAL_CONSTANTS[0]) {
++            *word += GL::from_canonical_u64(constant);
++        }
++    }
++    external_half(&mut state, &TERMINAL_EXTERNAL_CONSTANTS[1..], &zero);
++    // Preserve the reference's canonical representation at the boundary.
++    state.map(|word| word.to_canonical())
+ }
+
+ // Keep old functions for non-optimized paths (circuit evaluation, etc.)
+--- a/src/hash/poseidon2.rs
++++ b/src/hash/poseidon2.rs
+@@ -7,13 +7,18 @@
+ #[cfg(not(feature = "std"))]
+ use core::fmt::Debug;
+
++#[cfg(feature = "formal-export")]
+ use once_cell::sync::Lazy;
+ use plonky2_field::extension::Extendable;
+ // We only support Goldilocks for now, which matches your Poseidon2Core.
+ use plonky2_field::goldilocks_field::GoldilocksField as GL;
+-use qp_poseidon_core::{Goldilocks as QpG, Poseidon2, SPONGE_RATE, SPONGE_WIDTH};
++#[cfg(feature = "formal-export")]
++use qp_poseidon_core::{Goldilocks as QpG, Poseidon2};
++use qp_poseidon_core::{SPONGE_RATE, SPONGE_WIDTH};
+
+-use crate::field::types::{Field, PrimeField64};
++#[cfg(any(test, feature = "formal-export"))]
++use crate::field::types::Field;
++use crate::field::types::PrimeField64;
+ use crate::gates::poseidon2::Poseidon2Gate;
+ use crate::hash::hash_types::{HashOut, RichField, NUM_HASH_OUT_ELTS};
+ use crate::hash::hashing::{hash_leaf_p2, hash_n_to_hash_no_pad_p2, PlonkyPermutation};
+@@ -23,11 +28,13 @@
+
+ /// Static Poseidon2 instance, initialized once and reused across all calls.
+ /// The instance is determined entirely by compile-time constants and is safe to share.
++#[cfg(feature = "formal-export")]
+ static POSEIDON2: Lazy<Poseidon2> = Lazy::new(Poseidon2::new);
+
+-/// ---------- Internal helper: qp-poseidon-core permutation on Goldilocks ----------
+-#[inline(always)]
+-fn p2_permute_gl(mut state: [GL; SPONGE_WIDTH]) -> [GL; SPONGE_WIDTH] {
++/// Original qp-poseidon-core permutation for differential checks.
++#[cfg(feature = "formal-export")]
++#[doc(hidden)]
++pub fn reference_permutation(mut state: [GL; SPONGE_WIDTH]) -> [GL; SPONGE_WIDTH] {
+     // Convert to qp-poseidon-core Goldilocks.
+     let mut s_qp = [QpG::ZERO; SPONGE_WIDTH];
+     for i in 0..SPONGE_WIDTH {
+@@ -49,10 +56,10 @@
+     fn permute(input: [Self; SPONGE_WIDTH]) -> [Self; SPONGE_WIDTH];
+ }
+
+-// CPU: use the canonical p3 Poseidon2 GL permutation.
++// CPU: use the gate arithmetic for the same Goldilocks permutation.
+ impl P2Permuter for GL {
+     #[inline(always)]
+     fn permute(input: [Self; SPONGE_WIDTH]) -> [Self; SPONGE_WIDTH] {
+-        p2_permute_gl(input)
++        crate::gates::poseidon2::permute_goldilocks(input)
+     }
+ }

@@ -13,10 +13,20 @@ import sys
 from pathlib import Path
 from typing import BinaryIO
 
+if __package__:
+    from .check_sorafs_release_version_map import is_release_version
+else:
+    from check_sorafs_release_version_map import is_release_version
+
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10 uses the pinned backport.
     import tomli as tomllib
+
+if __package__:
+    from .package_sorafs_cli_candidate import _signer_inventory
+else:
+    from package_sorafs_cli_candidate import _signer_inventory
 
 
 SCHEMA = "sorafs.cli.release-manifest.v1"
@@ -47,14 +57,9 @@ COMMON_TARGET_FILES = (
     "sorafs-release-vulnerabilities.sarif",
 )
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
-VERSION_RE = re.compile(
-    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
-)
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 REPOSITORY_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-REF_RE = re.compile(r"refs/(?:heads|tags)/[A-Za-z0-9._/-]{1,240}")
+BRANCH_RE = re.compile(r"refs/heads/[A-Za-z0-9._/-]{1,240}")
 
 
 class ManifestError(RuntimeError):
@@ -68,6 +73,7 @@ def required_candidate_payload_paths(version: str, target: str) -> set[str]:
     validator_package = f"iroha-{version}-{target}"
     cli_package = f"sorafs-cli-{version}-{target}"
     return {
+        *_signer_inventory(target),
         f"sorafs_cli{suffix}",
         f"sorafs_fetch{suffix}",
         f"iroha{suffix}",
@@ -108,13 +114,16 @@ def required_candidate_payload_paths(version: str, target: str) -> set[str]:
 
 
 def _validate_metadata(version: str, commit: str, repository: str, ref: str) -> None:
-    if VERSION_RE.fullmatch(version) is None:
-        raise ManifestError("version must be canonical SemVer")
+    if not is_release_version(version):
+        raise ManifestError("version must be canonical SemVer of at most 128 bytes")
     if COMMIT_RE.fullmatch(commit) is None:
         raise ManifestError("commit must be a full lowercase 40-hex Git commit")
     if REPOSITORY_RE.fullmatch(repository) is None:
         raise ManifestError("repository must be an owner/name pair")
-    if REF_RE.fullmatch(ref) is None or "//" in ref or ref.endswith("/"):
+    if ref.startswith("refs/tags/"):
+        if ref != f"refs/tags/sorafs-cli-v{version}":
+            raise ManifestError("release tag must match the exact candidate version")
+    elif BRANCH_RE.fullmatch(ref) is None or "//" in ref or ref.endswith("/"):
         raise ManifestError("ref must be a canonical branch or tag reference")
 
 
@@ -138,7 +147,7 @@ def _open_regular(path: Path, label: str) -> tuple[BinaryIO, os.stat_result]:
         raise ManifestError(f"{label} must be a regular file")
     if before.st_nlink != 1:
         raise ManifestError(f"{label} must have exactly one hard link")
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
@@ -245,7 +254,9 @@ def _candidate_files(candidate_dir: Path, target: str) -> list[Path]:
             entry_prefix = (*prefix, entry.name)
             relative = "/".join(entry_prefix)
             try:
-                metadata = entry.stat(follow_symlinks=False)
+                # Windows DirEntry.stat omits inode and link-count information.
+                # Inspect the actual child before checking identity and links.
+                metadata = os.lstat(entry.path)
             except OSError as exc:
                 raise ManifestError(
                     f"candidate path changed during enumeration: {relative}"
@@ -497,7 +508,8 @@ def canonical_payload(manifest: dict[str, object]) -> bytes:
 
 def _write_new(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    # os.write must preserve the canonical LF bytes used for the manifest digest.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:

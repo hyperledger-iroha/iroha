@@ -13,7 +13,7 @@ use crate::light_client::{
 };
 use iroha_data_model::bridge::SccpNetworkV1;
 use iroha_data_model::sccp::light_client::{
-    SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcFreezeReasonV1, SccpLcInitExpectationV1,
+    SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcFreezeReasonV1, SccpLcInitExpectationV1, SccpLcPointV1,
     SccpLightClientParamsV1, SccpLightClientV1,
 };
 
@@ -50,6 +50,71 @@ impl PreparedLcFrameV1<SccpLcBootstrapDataV1> {
             ..Default::default()
         }
         .with_frame_bytes(self.encoded_len)
+    }
+
+    /// Check the proposed TON signing set through an inclusive Parliament deadline.
+    /// The key block and config proofs are opened at the current time, in the original pool.
+    /// Enactment must still verify the full initialization against its own state and time.
+    ///
+    /// # Errors
+    /// Returns a malformed, wrong-network, future or stale bootstrap rejection, or the
+    /// original physical refusal.
+    pub fn verify_ton_bootstrap_through(
+        &self,
+        profiles: &SccpChainProfilesV1,
+        network: SccpNetworkV1,
+        now_ms: u64,
+        through_ms: u64,
+    ) -> Result<(), SccpLcAttemptErrorV1> {
+        super::super::check_frame_len(
+            "bootstrap",
+            self.encoded_len,
+            SCCP_LC_BOOTSTRAP_MAX_BYTES_V1,
+        )?;
+        self.value.expect_network(network)?;
+        let profile = profiles
+            .ton_for(network)
+            .ok_or(SccpLcError::UnsupportedNetwork(network))?;
+        let (SccpLcBootstrapDataV1::Ton(bootstrap) | SccpLcBootstrapDataV1::TonTestnet(bootstrap)) =
+            &self.value
+        else {
+            return Err(SccpLcError::UnsupportedNetwork(network).into());
+        };
+        ton::open_bootstrap_through(
+            profile,
+            bootstrap,
+            now_ms,
+            through_ms,
+            &LcMemory::admitted(&self.budget, self.maximum),
+        )?;
+        Ok(())
+    }
+
+    /// First millisecond at which a verified replacement must stay frozen if cleanup
+    /// has not completed. The executing transaction has already written the authenticated
+    /// bootstrap set. Reopening its TON epoch retains the original verifier budget.
+    ///
+    /// # Errors
+    /// Rejects missing or malformed bootstrap state, a wrong network, an unrepresentable
+    /// support horizon or an original local resource refusal.
+    pub fn recovery_deadline_ms<V: SccpLcStateView + ?Sized>(
+        &self,
+        profiles: &SccpChainProfilesV1,
+        view: &V,
+        client: &SccpLightClientV1,
+    ) -> Result<u64, SccpLcAttemptErrorV1> {
+        let network = client.params.network;
+        self.value.expect_network(network)?;
+        let set = view
+            .consensus_set(network, client.head.latest_set_id)
+            .ok_or(SccpLcAttemptErrorV1::Invariant("missing bootstrap set"))?;
+        super::super::recovery_deadline_ms_admitted(
+            profiles,
+            client,
+            set,
+            &self.budget,
+            self.maximum,
+        )
     }
 
     /// Verify the governance expectation, bootstrap and retained conflicts in the same pool.
@@ -330,6 +395,9 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
 /// Verified fixed event fields and originally admitted proof checkpoints.
 #[derive(Debug)]
 pub struct SccpAdmittedProofV1 {
+    /// Authenticated event block, comparable with the light-client head. For TON
+    /// use the registering masterchain block, never a shard or fresh backlink tip.
+    pub finality: SccpLcPointV1,
     /// Authenticated source event; payload data never escapes its original proof owner.
     pub event: SccpNativeEventV1,
     /// Borrow-only checkpoint output with original allocation custody.
@@ -350,8 +418,9 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
         .with_frame_bytes(self.encoded_len)
     }
 
-    /// Verify a proof against its immutable source/overlay with scratch and outputs charged
-    /// to the same original pool that admitted this frame.
+    /// Verify a proof of `route` against its immutable source/overlay with scratch and outputs
+    /// charged to the same original pool that admitted this frame. The light client and the
+    /// proof frame are those of the route's source chain.
     ///
     /// # Errors
     /// Returns a protocol rejection or the original local physical refusal.
@@ -359,9 +428,10 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
         &self,
         profiles: &SccpChainProfilesV1,
         view: &V,
-        network: SccpNetworkV1,
+        route: SccpNetworkV1,
         now: u64,
     ) -> Result<SccpAdmittedProofV1, SccpLcAttemptErrorV1> {
+        let network = route.source_chain();
         super::super::ensure_supported(network)?;
         let lc = super::super::usable_light_client(view, network)?;
         super::super::check_frame_len(
@@ -387,7 +457,7 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
             &self.budget,
         )?;
         let memory = LcMemory::admitted(&self.budget, self.maximum);
-        let event = match &self.value {
+        let (event, finality) = match &self.value {
             SccpSourceProofV1::Ethereum(value) => ethereum::verify_proof_native(
                 &profiles.ethereum,
                 view,
@@ -412,6 +482,7 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
                         .ton_for(network)
                         .ok_or(SccpLcError::UnsupportedNetwork(network))?,
                     view,
+                    route,
                     value,
                     now,
                     &memory,
@@ -419,6 +490,7 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
             }
         };
         Ok(SccpAdmittedProofV1 {
+            finality,
             event,
             checkpoints: output.finish(None),
         })

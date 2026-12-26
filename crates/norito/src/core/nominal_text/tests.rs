@@ -7,7 +7,7 @@ use crate::core::{
 
 #[derive(crate::NoritoSchema)]
 #[norito_schema(name = "norito.tests.NominalText")]
-#[repr(align(32))]
+#[repr(align(128))]
 struct Text(String);
 
 impl SerializePayload for Text {

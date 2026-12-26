@@ -22,6 +22,7 @@ use iroha_data_model::{
     },
 };
 use iroha_schema::IntoSchema;
+use sha3::{Digest as _, Sha3_384};
 use std::{collections::BTreeSet, fmt};
 
 fn program(multiplier: u64) -> HiddenRamFheProgram {
@@ -209,22 +210,29 @@ fn replay_domain_decoding_rejects_every_unknown_discriminant() {
 
 #[test]
 fn receipt_and_opening_commitments_are_the_documented_framing() {
+    let digest = |domain: &[u8], frame: &[u8]| -> [u8; 48] {
+        Sha3_384::digest([domain, frame].concat()).into()
+    };
     let receipt = receipt();
-    let frame = norito::encode_canonical(&receipt).unwrap();
+    let receipt_frame = norito::encode_canonical(&receipt).unwrap();
     assert_eq!(
         receipt.commitment().unwrap().as_hash(),
-        &Hash::new([b"iroha.ram_lfe.v1.receipt".as_slice(), &frame].concat())
+        &digest(b"iroha.ram_lfe.v1.receipt", &receipt_frame)
     );
     let opening = opening();
-    let frame = norito::encode_canonical(&opening).unwrap();
+    let opening_frame = norito::encode_canonical(&opening).unwrap();
     assert_eq!(
         opening.commitment().unwrap().as_hash(),
-        &Hash::new([b"iroha.ram_lfe.v1.opening".as_slice(), &frame].concat())
+        &digest(b"iroha.ram_lfe.v1.opening", &opening_frame)
     );
     // The same bytes under the other role give another digest.
     assert_ne!(
         receipt.commitment().unwrap().as_hash(),
-        &Hash::new([b"iroha.ram_lfe.v1.opening".as_slice(), &frame].concat())
+        &digest(b"iroha.ram_lfe.v1.opening", &receipt_frame)
+    );
+    assert_ne!(
+        opening.commitment().unwrap().as_hash(),
+        &digest(b"iroha.ram_lfe.v1.receipt", &opening_frame)
     );
 }
 
@@ -833,14 +841,14 @@ fn opening_rejects_another_policys_receipt_and_another_receipts_opening() {
 fn canonical_model_vectors_are_pinned() {
     assert_eq!(
         [
-            hex::encode(context().id().unwrap().as_hash().as_ref()),
-            hex::encode(receipt().commitment().unwrap().as_hash().as_ref()),
-            hex::encode(opening().commitment().unwrap().as_hash().as_ref()),
+            hex::encode(context().id().unwrap().as_hash()),
+            hex::encode(receipt().commitment().unwrap().as_hash()),
+            hex::encode(opening().commitment().unwrap().as_hash()),
         ],
         [
-            "0de460773668037e8b4241ec4becd05ae486884589afc126f533593166eb94f9",
-            "5e0e07f417d9ec7055433f7aa7ffb9d817068cebc2e7f4c60b5bd038cc43de87",
-            "d7d59b3f20cd4efd6c09d2ca1f6441e505ec5d4103fe6885b2e32582f2ea70bb"
+            "3fd1f46323fb1939abdad4c54b2858c7e386e789bb27896b7250876ef48ab13dc367e4187596a704e33158375ce0a02a",
+            "bfc826beddef9a6b1fd82ca1f9c226d454d4e2b617403da4498848ab6e680555f106436a82c89424e7a3dff1526c8c72",
+            "e0ffed9f63ba7f6ae4f2f775129c535bf9578f638244720a3585501c5a24768f0ac66b6c7521d2ee702206388b31bf18"
         ]
     );
 }

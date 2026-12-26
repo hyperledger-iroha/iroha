@@ -74,6 +74,7 @@ const FINALITY_RUST = load("finality_rust_v1.json");
 const TRANSITIONS = load("committee_transitions_v1.json");
 const CONTROL = load("control_v1.json");
 const CALLDATA = load("evm_calldata_v1.json");
+const PAYLOAD = load("payload_v1.json");
 
 const CONTEXT = FINALITY.verification_context;
 const EVM_SCENARIOS = TRANSITIONS.scenarios.filter((scenario) => scenario.flavor === "evm");
@@ -113,7 +114,7 @@ const ROW_COUNTS = Object.freeze({
   "control.steps": 42,
   "control.certificates": 11,
   "control.spec_examples": 4,
-  "control.controls": 48,
+  "control.controls": 60,
   "control.controls of an EVM target": 24,
   "control.rejected": 9,
   "control.rejected with a destination outcome": 8,
@@ -340,6 +341,16 @@ function deployerCalldata(init) {
   return ethers.concat([m.SCCP_EVM_SALT, init]);
 }
 
+/** Public Ed25519 account commitments shared by the P4 and direction fixtures. */
+function goldenTairaAccount(source, directions = PAYLOAD.directions) {
+  const rows = directions.filter((row) => row.source === source && row.target === "sora-taira");
+  assert.equal(rows.length, 1, `one ${source} fixture account`);
+  const [row] = rows;
+  assert.equal(row.recipient_codec, 3);
+  assert.match(row.recipient, /^0x0401[0-9a-f]{96}$/, "fixed Ed25519 account commitment");
+  return row.recipient;
+}
+
 /** Rebuild the Rust golden scenario with the independent model's trees and ABI. */
 function rustGoldenScenario() {
   const scenario = CALLDATA.scenario;
@@ -363,7 +374,8 @@ function rustGoldenScenario() {
   const proof2 = [scenario.payloads[2].payload, 1n, m.merklePath(leaves, 1), historical];
   const controlProof = (block) => [control.control_nonce, control.track, control.parliament_paused,
     control.fast_pause_until_ms, control.certificate_id, control.effect_hash, 2n, m.merklePath(leaves, 2), block];
-  const account = (seed) => ethers.concat(["0x020120", ethers.keccak256(ethers.concat([m.ascii("SCCP/FIXTURE/TAIRA/V1"), m.be(seed, 1)]))]);
+  const tairaSender = goldenTairaAccount(BSC.network);
+  const tairaRecipient = goldenTairaAccount("ton-mainnet");
   const recipient = ethers.getAddress(ethers.dataSlice(ethers.keccak256(ethers.concat([m.ascii("SCCP/FIXTURE/EXTERNAL/V1"), "0x02"])), 12));
   const args = {
     finalize_direct: [c100, proof1], finalize_historical: [c200, proof2],
@@ -372,9 +384,9 @@ function rustGoldenScenario() {
     apply_control_direct: [c100, controlProof(direct)], apply_control_historical: [c200, controlProof(historical)],
     apply_control_checkpoint: [[c200[1]], controlProof(historical)],
     void_expired: [1n, c100, proof1], void_expired_checkpoint: [2n, [c200[1]], proof2],
-    void_frozen: [4n, 3n], transfer_to_taira: [account(9), 1_500_000_000n, 0n],
+    void_frozen: [4n, 3n], transfer_to_taira: [tairaRecipient, 1_500_000_000n, 0n],
   };
-  return { scenario, deployment, c100, c150, c200, leaves, transferLeaves, args, account, recipient };
+  return { scenario, deployment, c100, c150, c200, leaves, transferLeaves, args, tairaSender, tairaRecipient, recipient };
 }
 
 // ---------------------------------------------------------------------------
@@ -712,7 +724,7 @@ describe("SCCP v1 fixtures: the JavaScript model reproduces the reference", () =
   it("rebuilds every control leaf with its 199-byte preimage, and the constraint verdict of every rejected one", () => {
     for (const row of [...CONTROL.spec_examples, ...CONTROL.controls]) {
       const what = `${row.target} r${row.route_revision} n${row.control_nonce} t${row.track}`;
-      const profile = row.target === "ton-mainnet" || row.target === "ton-testnet" ? null : m.profileOf(row.target);
+      const profile = row.target.startsWith("ton-") ? null : m.profileOf(row.target);
       assert.equal(row.destination_word, CONTROL.destination_words[row.target], what);
       const fields = {
         laneBytes: row.lane_bytes,
@@ -749,12 +761,22 @@ describe("SCCP v1 fixtures: the JavaScript model reproduces the reference", () =
     assert.equal(BigInt(CONTROL.max_fast_pause_ms), m.MAX_FAST_PAUSE_MS);
   });
 
+  it("requires unique fixed Ed25519 commitments for both Rust P4 fixture accounts", () => {
+    assert.notEqual(goldenTairaAccount(BSC.network), goldenTairaAccount("ton-mainnet"));
+    const row = PAYLOAD.directions.find((item) => item.source === BSC.network);
+    for (const rows of [[], [row, row], [{ ...row, target: BSC.network }],
+      [{ ...row, recipient_codec: 2 }], [{ ...row, recipient: ethers.dataSlice(row.recipient, 0, 35) }],
+      [{ ...row, recipient: ethers.concat(["0x0402", ethers.dataSlice(row.recipient, 2)]) }]]) {
+      assert.throws(() => goldenTairaAccount(BSC.network, rows));
+    }
+  });
+
   it("rebuilds every Rust revision-5 calldata, view, log and P4 deployment row", () => {
     assert.equal(CALLDATA.schema, "iroha.sccp.evm-calldata.v1");
     assert.match(CALLDATA.spec, /revision 5/);
     const compiled = h.loadArtifacts();
     const golden = rustGoldenScenario();
-    const { scenario, deployment, leaves, transferLeaves, args, account, recipient } = golden;
+    const { scenario, deployment, leaves, transferLeaves, args, tairaSender, recipient } = golden;
     const pin = CALLDATA.deployment;
     assert.equal(pin.network, scenario.destination.target);
     assert.equal(pin.taira_network_id, scenario.taira_network_id);
@@ -794,7 +816,7 @@ describe("SCCP v1 fixtures: the JavaScript model reproduces the reference", () =
     for (const row of scenario.payloads) {
       assert.equal(row.payload, m.encodePayload(m.outboundFields(ETHEREUM, {
         nonce: row.nonce, revision: scenario.destination.route_revision, deadlineMs: scenario.deadline_ms,
-        amount: 1_000_000_000n + BigInt(row.nonce), sender: account(1), recipient,
+        amount: 1_000_000_000n + BigInt(row.nonce), sender: tairaSender, recipient,
       })));
       assert.equal(row.message_id, m.outboundMessageId(scenario.taira_network_id, ETHEREUM, row.payload));
     }
@@ -1977,7 +1999,7 @@ for (const hardfork of HARDFORKS) {
     });
 
     it("runs the chain-1 corridor continuously at the actual CREATE2 destination", async () => {
-      const { scenario, deployment, recipient } = rustGoldenScenario();
+      const { scenario, deployment, recipient, tairaRecipient } = rustGoldenScenario();
       const chain = await h.Chain.open(ETHEREUM, { hardfork, allowBlocksWithSameTimestamp: true });
       try {
         assert.equal(BigInt(await chain.rpc("eth_chainId", [])), 1n);
@@ -2007,7 +2029,7 @@ for (const hardfork of HARDFORKS) {
         await raw("apply_control_checkpoint");
         assert.equal(await destination.view("mintingPaused"), true);
         // Destination pause preserves both the user's return path and expiry recovery.
-        await destination.tx("transferToTaira", [rustGoldenScenario().account(9), 1n, 1n], { from: sender, at });
+        await destination.tx("transferToTaira", [tairaRecipient, 1n, 1n], { from: sender, at });
         assert.equal(await destination.view("transferNonces", [sender]), 2n);
         await raw("void_frozen", { at: T0 + 15n * 86_400n });
         for (const nonce of [1, 2, 4, 5, 6]) assert.equal(await destination.view("isConsumed", [nonce]), true);

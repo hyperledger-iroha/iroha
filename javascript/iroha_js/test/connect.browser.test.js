@@ -25,6 +25,7 @@ import {
   offchainPurposeForConnectRawTag,
   buildConnectWebSocketUrl,
   createConnectAppSession,
+  createConnectPairingSession,
   createConnectCanonicalRequestAuth,
   createConnectSessionPreview,
   deleteConnectSession,
@@ -37,6 +38,7 @@ import {
   toHex,
 } from "../src/connect.browser.js";
 import { AccountAddress } from "../src/address.js";
+import { getCurveEntryByAlgorithm } from "../src/curveRegistry.js";
 import { inspectToriiAccountIdentityViaNativeTransport } from "../src/nativeAccountInspection.js";
 import {
   buildCanonicalJsonRequest,
@@ -233,11 +235,14 @@ test("Connect session vector fixture matches browser crypto helpers", () => {
     connectVectors.token_hashes.management,
   );
   const approval = connectVectors.approval;
+  // TODO(account-id phase 4): the vector gains the Approve key at regeneration;
+  // until then this expected-red comparison uses the vector's ML-DSA-65 key.
   const preimage = approvalPreimage(
     preview,
     Buffer.from(approval.wallet_ct_hex, "hex"),
     approval.account_id,
     connectVectors.tokens.relay,
+    { wireTag: 4, publicKey: Buffer.from(approval.account_public_key_hex, "hex") },
   );
   assert.equal(preimage.toString("hex"), approval.approve_preimage_hex);
   assert.equal(
@@ -260,7 +265,7 @@ test("Connect rejects a substituted preview or relay SID before opening a socket
   assert.equal(RecordingWebSocket.instances.length, count);
 });
 
-function approvalPreimage(preview, walletCiphertext, accountId, relayToken) {
+function approvalPreimage(preview, walletCiphertext, accountId, relayToken, accountPublicKey) {
   const constraints = encodeStruct([Buffer.from(preview.networkId.toBytes())]);
   return Buffer.concat([
     taggedApproveField("domain", APPROVE_DOMAIN),
@@ -271,30 +276,40 @@ function approvalPreimage(preview, walletCiphertext, accountId, relayToken) {
     taggedApproveField("app_pk", preview.appKeyPair.publicKey),
     taggedApproveField("wallet_ct", walletCiphertext),
     taggedApproveField("account_id", Buffer.from(accountId, "utf8")),
+    taggedApproveField("account_public_key", canonicalPublicKeyFrame(accountPublicKey)),
     taggedApproveField("relay_auth", relayAuthHash(preview, relayToken)),
   ]);
 }
 
-function encodeApproveControlWithSignature(walletCiphertext, accountId, signature, encodeSignature = encodeRelayWalletSignature) {
+function encodeApproveControlWithSignature(
+  walletCiphertext,
+  accountId,
+  accountPublicKey,
+  signature,
+  encodeSignature = encodeRelayWalletSignature,
+  signatureAlgorithm = 0,
+) {
   const body = encodeStruct([
     Buffer.from(walletCiphertext),
     encodeString(accountId),
+    encodeApprovePublicKey(accountPublicKey),
     Buffer.from([0]),
     Buffer.from([0]),
     encodeSignature({
-      algorithm: 0,
+      algorithm: signatureAlgorithm,
       signature,
     }),
   ]);
   return Buffer.concat([u32(1), u64(body.length), body]);
 }
 
-function encodeApproveControl(preview, walletCiphertext, accountId, accountPrivateKey, relayToken) {
+function encodeApproveControl(preview, walletCiphertext, accountId, accountPrivateKey, relayToken, accountPublicKey = ed25519.getPublicKey(accountPrivateKey)) {
   return encodeApproveControlWithSignature(
     walletCiphertext,
     accountId,
+    accountPublicKey,
     ed25519.sign(
-      approvalPreimage(preview, walletCiphertext, accountId, relayToken),
+      approvalPreimage(preview, walletCiphertext, accountId, relayToken, accountPublicKey),
       accountPrivateKey,
     ),
   );
@@ -385,7 +400,7 @@ function crc64Ecma(bytes) {
   return BigInt.asUintN(64, crc ^ ((1n << 64n) - 1n));
 }
 
-function frameNorito(typeName, payload) {
+function frameNorito(typeName, payload, flags = 0) {
   return Buffer.concat([
     Buffer.from("NRT0", "ascii"),
     Buffer.from([0, 0]),
@@ -393,9 +408,35 @@ function frameNorito(typeName, payload) {
     Buffer.from([0]),
     u64(payload.length),
     u64(crc64Ecma(payload)),
-    Buffer.from([0]),
+    Buffer.from([flags]),
     payload,
   ]);
+}
+
+// An Approve key (specs/account_id_commitment.md section 6.4) as
+// `{ wireTag, publicKey }`: the `Algorithm` wire tag and the key bytes. A bare
+// byte array is an Ed25519 key (wire tag 0).
+function approveKey(key) {
+  return key instanceof Uint8Array ? { wireTag: 0, publicKey: key } : key;
+}
+
+/** The Connect frame field: a Norito `PublicKey`, a `ConstVec<u8>` with u64-framed elements. */
+function encodeApprovePublicKey(key) {
+  const { wireTag, publicKey } = approveKey(key);
+  const elements = Buffer.concat([Buffer.of(wireTag), Buffer.from(publicKey)]);
+  return Buffer.concat([u64(elements.length), elementFramed(elements)]);
+}
+
+/**
+ * `norito::encode_canonical(&PublicKey)`: the 40-byte header with the
+ * COMPACT_LEN flag (0x02), then a u64 count and each byte behind a one-byte
+ * varint length.
+ */
+function canonicalPublicKeyFrame(key) {
+  const { wireTag, publicKey } = approveKey(key);
+  const elements = Buffer.concat([Buffer.of(wireTag), Buffer.from(publicKey)]);
+  const payload = Buffer.concat([u64(elements.length), ...[...elements].map((byte) => Buffer.of(1, byte))]);
+  return frameNorito("iroha_crypto::PublicKey", payload, 0x02);
 }
 
 function transactionDigest(bytes) {
@@ -658,10 +699,7 @@ async function createApprovedTestSession({
       networkId: preview.networkId, baseUrl: "https://taira.sora.org", accountId: account.accountId,
     }, async ({ body }) => ({
       ...JSON.parse(body),
-      canonical_hex: account.canonicalHex,
-      controller: {
-        kind: "single", algorithm: "ed25519", public_key_hex: Buffer.from(account.publicKey).toString("hex"),
-      },
+      ...inspectedSingleKey(account.canonicalHex),
     })) : undefined,
   });
   const socket = RecordingWebSocket.instances[0];
@@ -928,6 +966,58 @@ function relaySession(preview) {
   return { session, socket };
 }
 
+test("pairing proves a commitment without an account record or a signing interface", async () => {
+  const vectors = connectVectors;
+  function options() {
+    const preview = createConnectSessionPreview({
+      networkId: NetworkId.parse(vectors.network_id), nonce: Buffer.from(vectors.nonce_hex, "hex"),
+      node: "https://taira.sora.org",
+      appKeyPair: {
+        publicKey: Buffer.from(vectors.app_pk_hex, "hex"), privateKey: Buffer.from(vectors.app_sk_hex, "hex"),
+      },
+    });
+    return {
+      preview, baseUrl: preview.node, webSocketImpl: RecordingWebSocket, networkPrefix: 753,
+      session: { sid: preview.sidBase64Url, token_app: vectors.tokens.app, token_relay: vectors.tokens.relay },
+    };
+  }
+  for (const bad of [{ networkPrefix: undefined }, { permissions: { methods: ["sign_transaction"] } },
+    { inspectAccountIdentity() {} }, { resolveAccountSigningKey() {} }]) {
+    assert.throws(() => createConnectPairingSession({ ...options(), ...bad }), TypeError);
+  }
+  for (const scenario of ["valid", "prefix", "relay", "controller"]) {
+    const inputs = options();
+    if (scenario === "prefix") inputs.networkPrefix = 369;
+    if (scenario === "relay") inputs.session.token_relay = vectors.tokens.app;
+    const session = createConnectPairingSession(inputs);
+    assert.deepEqual(Object.keys(session).sort(), ["close", "waitForApproval"]);
+    const socket = RecordingWebSocket.instances.at(-1);
+    socket.open();
+    if (scenario === "controller") {
+      const account = makeNativeInspectionFixtureAccount();
+      const ciphertext = ml_kem768.encapsulate(inputs.preview.appKeyPair.publicKey).cipherText;
+      socket.receive(encodeControlFrame({
+        sidBytes: inputs.preview.sidBytes, dir: 1, seq: 1,
+        control: encodeApproveControl(inputs.preview, ciphertext, account.accountId,
+          Buffer.alloc(32, 87), vectors.tokens.relay),
+      }));
+      await assert.rejects(session.waitForApproval(), /key does not control/);
+    } else {
+      socket.receive(Buffer.from(relayFrames.approve.hex, "hex"));
+      if (scenario === "valid") {
+        const approval = await session.waitForApproval();
+        assert.equal(approval.accountId, vectors.approval.account_id);
+        assert.equal(toHex(approval.signingPublicKey), vectors.approval.account_public_key_hex);
+        assert.equal(approval.nativeIdentity, undefined);
+      } else {
+        await assert.rejects(session.waitForApproval(), scenario === "relay" ? /signature verification/ : /discriminant/);
+      }
+    }
+    socket.close();
+    await session.close();
+  }
+});
+
 test("browser opens the Rust ML-DSA account approval and decrypts its wallet reply", async () => {
   const vectors = connectVectors;
   const publicKey = Buffer.from(vectors.app_pk_hex, "hex");
@@ -943,8 +1033,7 @@ test("browser opens the Rust ML-DSA account approval and decrypts its wallet rep
     inspectAccountIdentity: (accountId) => inspectToriiAccountIdentityViaNativeTransport({
       accountId, networkId: preview.networkId, baseUrl: preview.node,
     }, async ({ body }) => ({
-      ...JSON.parse(body), canonical_hex: account.account_canonical_hex,
-      controller: { kind: "single", algorithm: account.signature_algorithm, public_key_hex: account.account_public_key_hex },
+      ...JSON.parse(body), ...inspectedSingleKey(account.account_canonical_hex, account.signature_algorithm),
     })),
   });
   const socket = RecordingWebSocket.instances.at(-1);
@@ -1176,7 +1265,7 @@ test("createConnectAppSession handles approval and sign success", async () => {
   const walletPrivateKey = new Uint8Array(32).fill(0x55);
   const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const approvalSignature = ed25519.sign(
-    approvalPreimage(preview, walletCiphertext, account.accountId, relayToken),
+    approvalPreimage(preview, walletCiphertext, account.accountId, relayToken, account.publicKey),
     account.privateKey,
   );
   const keys = deriveKeys(preview, walletPrivateKey);
@@ -1268,10 +1357,10 @@ test("the compact encrypted signature layout is excluded from plaintext approval
   const socket = RecordingWebSocket.instances.at(-1);
   socket.open();
   const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, new Uint8Array(32).fill(0x55)).cipherText;
-  const signature = ed25519.sign(approvalPreimage(preview, walletCiphertext, account.accountId, "relay-token"), account.privateKey);
+  const signature = ed25519.sign(approvalPreimage(preview, walletCiphertext, account.accountId, "relay-token", account.publicKey), account.privateKey);
   const approval = session.waitForApproval();
   socket.receive(encodeControlFrame({ sidBytes: preview.sidBytes, dir: 1, seq: 1,
-    control: encodeApproveControlWithSignature(walletCiphertext, account.accountId, signature, encodeCompactWalletSignature) }));
+    control: encodeApproveControlWithSignature(walletCiphertext, account.accountId, account.publicKey, signature, encodeCompactWalletSignature) }));
   await assert.rejects(approval, /approve\.sig_wallet\.algorithm must be a 4-byte discriminant/u);
 });
 
@@ -1341,7 +1430,7 @@ test("Connect capacity preflight rejects default or contradictory large-transact
     assert.throws(() => validateConnectTransactionTransportStatus({ ...status, policy: { ...status.policy, [field]: length + 471 } }, length), /execution-qualified/);
     assert.equal(validateConnectTransactionTransportStatus({ ...status, policy: { ...status.policy, [field]: length + 472 } }, length).frameBytes, length + 472);
   }
-  for (const value of [null, { ...status, enabled: false }, { enabled: true, policy: { frame_max_bytes: 64_000, session_buffer_max_bytes: 262_144 } }, { ...status, policy: { ...status.policy, session_buffer_max_bytes: 1 } }]) assert.throws(() => validateConnectTransactionTransportStatus(value, length), /execution-qualified/);
+  for (const value of [null, { ...status, enabled: false }, { enabled: true, policy: { frame_max_bytes: 96_000, session_buffer_max_bytes: 262_144 } }, { ...status, policy: { ...status.policy, session_buffer_max_bytes: 1 } }]) assert.throws(() => validateConnectTransactionTransportStatus(value, length), /execution-qualified/);
   assert.throws(() => validateConnectTransactionTransportStatus(status, Number.MAX_SAFE_INTEGER), /length/);
 });
 
@@ -1369,6 +1458,7 @@ test("createConnectAppSession rejects a mixed-torsion approval signature", async
     walletCiphertext,
     account.accountId,
     relayToken,
+    account.publicKey,
   );
   socket.receive(
     encodeControlFrame({
@@ -1378,6 +1468,7 @@ test("createConnectAppSession rejects a mixed-torsion approval signature", async
       control: encodeApproveControlWithSignature(
         walletCiphertext,
         account.accountId,
+        account.publicKey,
         mixedTorsionSignature(preimage, account.privateKey),
       ),
     }),
@@ -1385,6 +1476,75 @@ test("createConnectAppSession rejects a mixed-torsion approval signature", async
 
   await assert.rejects(session.waitForApproval(), /approval signature verification failed/u);
   assert.equal(session.approvedAccountId, null);
+});
+
+test("Connect approval names one canonical key that controls the account before its signature is checked", async () => {
+  const account = makeNativeInspectionFixtureAccount();
+  const relayToken = "relay-token";
+  const foreignPrivateKey = new Uint8Array(32).fill(0x42);
+  const foreignPublicKey = ed25519.getPublicKey(foreignPrivateKey);
+  const approve = async (control) => {
+    RecordingWebSocket.instances.length = 0;
+    const preview = makePreview();
+    const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, new Uint8Array(32).fill(0x55)).cipherText;
+    const session = createConnectAppSession({
+      baseUrl: "https://taira.sora.org",
+      preview,
+      session: { sid: preview.sidBase64Url, token_app: "token-app", token_relay: relayToken },
+      webSocketImpl: RecordingWebSocket,
+      resolveAccountSigningKey: signingKeyResolver(makeSigningKey()),
+      inspectAccountIdentity: async () => inspectToriiAccountIdentityViaNativeTransport({
+        networkId: preview.networkId, baseUrl: "https://taira.sora.org", accountId: account.accountId,
+      }, async ({ body }) => ({
+        ...JSON.parse(body),
+        ...inspectedSingleKey(account.canonicalHex),
+      })),
+    });
+    const socket = RecordingWebSocket.instances[0];
+    socket.open();
+    socket.receive(encodeControlFrame({ sidBytes: preview.sidBytes, dir: 1, seq: 1, control: control(preview, walletCiphertext) }));
+    return session.waitForApproval();
+  };
+  const signedBy = (key, privateKey) => (preview, walletCiphertext) => encodeApproveControlWithSignature(
+    walletCiphertext,
+    account.accountId,
+    key,
+    ed25519.sign(approvalPreimage(preview, walletCiphertext, account.accountId, relayToken, key), privateKey),
+  );
+
+  const approval = await approve(signedBy(account.publicKey, account.privateKey));
+  assert.deepEqual(Buffer.from(approval.signingPublicKey), Buffer.from(account.publicKey));
+  // The preimage carries the key's complete default-layout frame.
+  const frame = canonicalPublicKeyFrame(account.publicKey);
+  assert.equal(frame.length, 40 + 8 + 2 * 33);
+  assert.equal(toHex(frame.subarray(6, 22)), "b6b01d0a3d2b9cfe06ff97af6ba0f622");
+  assert.equal(frame[39], 0x02);
+
+  // A key that signs its own preimage but does not control the account.
+  await assert.rejects(approve(signedBy(foreignPublicKey, foreignPrivateKey)), /approval key does not control the account/u);
+  // The account's own signature does not rescue a foreign key: the binding comes first.
+  await assert.rejects(approve(signedBy(foreignPublicKey, account.privateKey)), /approval key does not control the account/u);
+  const secp256k1Key = { wireTag: 1, publicKey: Buffer.concat([Buffer.of(2), Buffer.alloc(32, 7)]) };
+  await assert.rejects(approve(signedBy(secp256k1Key, account.privateKey)), /algorithm does not match the approval key/u);
+  for (const key of [
+    new Uint8Array(32),
+    account.publicKey.subarray(1),
+    { wireTag: 13, publicKey: account.publicKey },
+  ]) {
+    await assert.rejects(approve(signedBy(key, account.privateKey)), /approve\.account_public_key is not a canonical public key/u);
+  }
+  // A five-field Approve frame that names no key.
+  await assert.rejects(approve((preview, walletCiphertext) => {
+    const signature = ed25519.sign(approvalPreimage(preview, walletCiphertext, account.accountId, relayToken, account.publicKey), account.privateKey);
+    const body = encodeStruct([
+      Buffer.from(walletCiphertext),
+      encodeString(account.accountId),
+      Buffer.from([0]),
+      Buffer.from([0]),
+      encodeRelayWalletSignature({ algorithm: 0, signature }),
+    ]);
+    return Buffer.concat([u32(1), u64(body.length), body]);
+  }), /approve\.account_public_key/u);
 });
 
 test("createConnectAppSession requests sign_raw permission and signs raw bytes under the exact domain", async () => {
@@ -1553,6 +1713,8 @@ test("createConnectCanonicalRequestAuth signs the exact canonical message with t
   });
   assert.equal(Object.isFrozen(auth), true);
   assert.equal(auth.authAccountId, account.accountId);
+  // The adapter names the off-chain signing key that canonical requests carry.
+  assert.deepEqual(Buffer.from(auth.publicKey), Buffer.from(signingKey.publicKey));
 
   const body = { multisig_account_id: account.accountId };
   const timestampMs = 123456;
@@ -1564,6 +1726,7 @@ test("createConnectCanonicalRequestAuth signs the exact canonical message with t
     path: "/v1/multisig/spec",
     body,
     sign: auth.sign,
+    publicKey: auth.publicKey,
     timestampMs,
     nonce,
   });
@@ -1966,12 +2129,23 @@ test("createConnectCanonicalRequestAuth authenticates multisig and non-Ed25519 a
   }
 });
 
+/**
+ * The step-6 `POST /v1/accounts/inspect` fields of a single-key account
+ * (`specs/account_id_commitment.md` section 6.3): the ID's header, no key, and
+ * a controller read that nothing here has recorded.
+ */
+function inspectedSingleKey(accountIdHex, algorithm = "ed25519") {
+  return {
+    account_id_hex: accountIdHex.toLowerCase(), kind: "single_key",
+    curve_id: getCurveEntryByAlgorithm(algorithm).id, algorithm, controller: { status: "absent" },
+  };
+}
+
 async function inspectedTestIdentity(account, networkId = CANONICAL_NETWORK_ID) {
   return inspectToriiAccountIdentityViaNativeTransport({
     networkId, baseUrl: "https://taira.sora.org", accountId: account.accountId,
   }, async ({ body }) => ({
-    ...JSON.parse(body), canonical_hex: AccountAddress.fromI105(account.accountId).canonicalHex().toLowerCase(),
-    controller: { kind: "single", algorithm: "ed25519", public_key_hex: Buffer.from(account.publicKey).toString("hex") },
+    ...JSON.parse(body), ...inspectedSingleKey(AccountAddress.fromI105(account.accountId).canonicalHex()),
   }));
 }
 
@@ -1990,7 +2164,10 @@ function nativeInspectedTestSession(inspectAccountIdentity) {
   socket.open();
   const approve = (sequence = 1, privateKey = account.privateKey) => socket.receive(encodeControlFrame({
     sidBytes: preview.sidBytes, dir: 1, seq: sequence,
-    control: encodeApproveControl(preview, walletCiphertext, account.accountId, privateKey, "relay-token"),
+    // Keep the account witness bound when testing a signature made by another key.
+    control: encodeApproveControl(
+      preview, walletCiphertext, account.accountId, privateKey, "relay-token", account.publicKey,
+    ),
   }));
   return { account, preview, session, socket, approve };
 }
@@ -2093,6 +2270,27 @@ test("explicit native inspector cannot silently use a local codec on empty resul
   await assert.rejects(session.waitForApproval(), /must be inspected/u);
 });
 
+test("the browser Connect package journals frames without a Node buffer polyfill", async () => {
+  const compiled = await build({
+    stdin: {
+      contents: 'export { ConnectQueueJournal, ConnectJournalRecord, ConnectJournalError, ConnectDirection } from "@iroha/iroha-js/connect-browser";',
+      resolveDir: process.cwd(),
+    },
+    platform: "browser", format: "esm", bundle: true, write: false,
+  });
+  const browser = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`);
+  const options = { storage: "memory" };
+  const journal = new browser.ConnectQueueJournal("-_8", options);
+  const binary = new browser.ConnectQueueJournal(Uint8Array.of(251, 255), options);
+  assert.equal(journal.sessionKey, binary.sessionKey);
+  assert.throws(() => new browser.ConnectQueueJournal("-_9", options), browser.ConnectJournalError);
+  const direction = browser.ConnectDirection.APP_TO_WALLET;
+  await journal.append(direction, 42, [1, 2]);
+  const [record] = await journal.popOldest(direction);
+  assert.ok(record instanceof browser.ConnectJournalRecord);
+  assert.equal(record.sequence, 42n);
+});
+
 test("browser-only Connect verifies approval and raw signature using native Torii inspection", async () => {
   const compiled = await build({
     stdin: { contents: [
@@ -2113,8 +2311,7 @@ test("browser-only Connect verifies approval and raw signature using native Tori
   const publicClient = new browser.ToriiBrowserClient("https://taira.sora.org", {
     networkId: preview.networkId,
     fetchImpl: async (_url, init) => new Response(JSON.stringify({
-      ...JSON.parse(init.body), canonical_hex: account.canonicalHex,
-      controller: { kind: "single", algorithm: "ed25519", public_key_hex: Buffer.from(account.publicKey).toString("hex") },
+      ...JSON.parse(init.body), ...inspectedSingleKey(account.canonicalHex),
     }), { headers: { "content-type": "application/json" } }),
   });
   RecordingWebSocket.instances.length = 0;
@@ -2234,4 +2431,170 @@ test("the default resolver reads the account signing key from Torii", async () =
   });
   await assert.rejects(missing.session.signRaw("iroha-connect/v1/login", message), (error) => error.code === "SIGNING_KEY_REQUIRED");
   missing.session.close();
+});
+
+// Exercise the source recipe through the published SDK entry points with a fresh
+// ML-KEM keypair. Only Torii, transport and the wallet's local ledger are doubles.
+let bundledStock;
+async function stockBrowserRecipe() {
+  const compiled = await build({
+    entryPoints: ["recipes/stock_connect.mjs"], platform: "browser",
+    format: "esm", bundle: true, write: false, metafile: true,
+  });
+  assert.ok(!Object.keys(compiled.metafile.inputs).some(path => /(?:^|\/)native\.js$/u.test(path)));
+  const source = compiled.outputFiles[0].text + "\n//# sourceURL=browser-stock-connect.mjs";
+  return import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+}
+
+async function stockPairing(f, overrides = {}) {
+  bundledStock ??= stockBrowserRecipe();
+  const { connectStockClaimV1, connectStockSettlementV1 } = await bundledStock;
+  const { baseUrl, networkId, networkPrefix, sessionId, xorAssetDefinition, maxFee, owner, slot, amount } = f.pins;
+  let registered;
+  const inspected = [];
+  const opts = {
+    baseUrl, networkId: networkId.toString(), networkPrefix, sessionId, xorAssetDefinition, maxFee,
+    webSocketImpl: RecordingWebSocket,
+    async fetchImpl(url, init) {
+      const { origin, pathname } = new URL(url);
+      assert.equal(origin, baseUrl);
+      assert.equal(init.method, "POST");
+      assert.equal(init.credentials, "omit");
+      assert.equal(init.redirect, "error");
+      const body = JSON.parse(init.body);
+      if (pathname === "/v1/accounts/inspect") {
+        inspected.push(body.account_id);
+        const hex = body.account_id === owner ? f.ownerHex : connectVectors.approval.account_canonical_hex;
+        return Response.json({ ...body, ...inspectedSingleKey(hex, "ml-dsa") });
+      }
+      assert.equal(pathname, "/v1/connect/session");
+      assert.equal(registered, undefined);
+      registered = body;
+      const { node, ...identity } = registered;
+      assert.equal(node, baseUrl);
+      const uri = (role, token) => "iroha://connect?" + new URLSearchParams({
+        ...identity, node, v: "1", role, token, relay: REGISTER_TOKEN_RELAY,
+      });
+      return Response.json({
+        ...identity, wallet_uri: uri("wallet", REGISTER_TOKEN_WALLET), app_uri: uri("app", REGISTER_TOKEN_APP),
+        token_app: REGISTER_TOKEN_APP, token_wallet: REGISTER_TOKEN_WALLET,
+        token_management: REGISTER_TOKEN_MANAGEMENT, token_relay: REGISTER_TOKEN_RELAY,
+      });
+    },
+  };
+  const request = owner
+    ? await connectStockClaimV1({ ...opts, owner, slot, amount, ...overrides })
+    : await connectStockSettlementV1({ ...opts, sessionRecordBytes: f.record, settlement: f.settlement, ...overrides });
+  const launch = new URL(request.walletUri);
+  assert.equal(launch.searchParams.get("token"), REGISTER_TOKEN_WALLET);
+  assert.equal(launch.searchParams.get("sid"), registered.sid);
+  assert.ok(Object.isFrozen(request.terms));
+  const preview = {
+    sidBytes: Buffer.from(registered.sid, "base64url"),
+    appKeyPair: { publicKey: Buffer.from(registered.app_pk, "base64url") },
+    networkId: NetworkId.parse(registered.network_id),
+  };
+  const socket = RecordingWebSocket.instances.at(-1);
+  socket.open();
+  const coins = new Uint8Array(32).fill(42);
+  const { cipherText } = ml_kem768.encapsulate(preview.appKeyPair.publicKey, coins);
+  const keys = deriveKeys(preview, coins);
+  const { stockAuthority } = await import("./helpers/stockAuthority.js");
+  const signer = await stockAuthority();
+  const key = { wireTag: 4, publicKey: signer.publicKey };
+  const signature = ml_dsa65.sign(
+    approvalPreimage(preview, cipherText, signer.authority, REGISTER_TOKEN_RELAY, key), signer.privateKey,
+  );
+  function approve() {
+    socket.receive(encodeControlFrame({
+      sidBytes: preview.sidBytes, dir: 1, seq: 1,
+      control: encodeApproveControlWithSignature(cipherText, signer.authority, key, signature, encodeRelayWalletSignature, 4),
+    }));
+  }
+  return { request, preview, keys, socket, approve, inspected };
+}
+
+test("Stock Connect verifies and finalizes one ML-DSA-65 settlement or independent payer claim", async () => {
+  const { fixture, claimFixture } = await import("./helpers/stockWallet.js");
+  const { approveStockSettlementV1, approveStockClaimV1 } = await import("../src/stockSettlement.js");
+  for (const f of [fixture(), await claimFixture()]) {
+    const claim = Boolean(f.pins.owner);
+    const candidate = structuredClone(f.settlement);
+    const { request, preview, keys, socket, approve, inspected } = await stockPairing(f, { settlement: candidate });
+    assert.equal(request.terms.operation, claim ? "ClaimGamePayoutV1" : "SettleStockSessionV1");
+    // The app cannot change transaction terms between launch and approval.
+    candidate.outcome.winner_slots.splice(0);
+    if (!claim) assert.deepEqual(request.terms.winnerSlots, [0, 2]);
+    const result = request.sign();
+    await assert.rejects(request.sign(), /single use/u);
+    approve();
+    await Promise.race([new Promise(resolve => setImmediate(resolve)), result]);
+    const { kind, txBytes } = decodeAppSignRequest(preview, keys, socket.sent[1]);
+    assert.equal(kind, "transaction");
+    const approved = await (claim ? approveStockClaimV1 : approveStockSettlementV1)(txBytes, f.pins, f.wallet);
+    socket.receive(encodeSignResultOk(preview, keys, 2, approved.signature, 4));
+    const finalized = await result;
+    assert.equal(finalized.hashHex, approved.hashHex);
+    assert.equal(finalized.authority, f.pins.authority);
+    assert.deepEqual(Buffer.from(finalized.signedTransaction), Buffer.from(approved.signedTransaction));
+    assert.deepEqual(inspected, claim ? [f.pins.authority, f.pins.owner] : [f.pins.authority]);
+    socket.close();
+  }
+});
+
+test("Stock Connect rejects a substituted candidate or invalid terms before registration", async () => {
+  const { fixture, claimFixture, hash } = await import("./helpers/stockWallet.js");
+  const f = fixture();
+  const noNetwork = { fetchImpl() { assert.fail("invalid draft reached Torii"); } };
+  for (const changes of [
+    { sessionRecordBytes: Uint8Array.of(3, 2, 1) }, { networkId: hash(5) }, { sessionId: hash(5) },
+    { maxFee: "0" }, { networkPrefix: undefined }, { baseUrl: "http://torii.example" },
+  ]) {
+    await assert.rejects(stockPairing(f, { ...changes, ...noNetwork }), /Stock/u);
+  }
+  f.settlement.outcome.terminal_tick++;
+  await assert.rejects(stockPairing(f, noNetwork), /SCP1/u);
+  const claim = await claimFixture();
+  for (const changes of [{ owner: "" }, { slot: 8 }, { amount: "0" }]) {
+    await assert.rejects(stockPairing(claim, { ...changes, ...noNetwork }), /Stock claim/u);
+  }
+});
+
+test("Stock Connect refuses changed payers, aborted approvals and bad ML-DSA signatures", async () => {
+  const { fixture, accounts } = await import("./helpers/stockWallet.js");
+  const f = fixture();
+  const changed = await stockPairing(f, { expectedAuthority: accounts[0] });
+  changed.approve();
+  await assert.rejects(changed.request.sign(), /selected direct ML-DSA/u);
+  changed.socket.close();
+  const controller = new AbortController();
+  const aborted = await stockPairing(f, { signal: controller.signal });
+  const pending = aborted.request.sign();
+  controller.abort();
+  await assert.rejects(pending, /closed/u);
+  assert.equal(aborted.socket.readyState, 3);
+  const { request, socket, preview, keys, approve } = await stockPairing(f);
+  const tampered = request.sign();
+  approve();
+  await Promise.race([new Promise(resolve => setImmediate(resolve)), tampered]);
+  socket.receive(encodeSignResultOk(preview, keys, 2, new Uint8Array(3309), 4));
+  await assert.rejects(tampered, error => error.code === "INVALID_SIGNATURE");
+  socket.close();
+});
+
+
+test("Stock Connect discards an otherwise valid signature received after transaction expiry", async t => {
+  const { fixture } = await import("./helpers/stockWallet.js");
+  const { approveStockSettlementV1 } = await import("../src/stockSettlement.js");
+  const f = fixture();
+  const { request, socket, preview, keys, approve } = await stockPairing(f);
+  const result = request.sign();
+  approve();
+  await Promise.race([new Promise(resolve => setImmediate(resolve)), result]);
+  const { txBytes } = decodeAppSignRequest(preview, keys, socket.sent[1]);
+  const { review, signature } = await approveStockSettlementV1(txBytes, f.pins, f.wallet);
+  t.mock.method(Date, "now", () => Number(review.expiresAtMs));
+  socket.receive(encodeSignResultOk(preview, keys, 2, signature, 4));
+  await assert.rejects(result, /expired/u);
+  socket.close();
 });

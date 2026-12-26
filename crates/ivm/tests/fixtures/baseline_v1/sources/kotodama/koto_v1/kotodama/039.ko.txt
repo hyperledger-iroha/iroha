@@ -1,5 +1,0 @@
-
-        module InvalidScalarTupleIndex {
-        fn f() { let n = 1; let v = n.0; }
-        }
-    

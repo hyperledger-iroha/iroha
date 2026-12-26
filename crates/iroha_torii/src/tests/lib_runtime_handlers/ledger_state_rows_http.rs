@@ -11,6 +11,13 @@ fn configured_pool_proof_fixture(
     keyed: bool,
     configure: impl FnOnce(&mut iroha_config::parameters::actual::Root),
 ) -> PoolProofFixture {
+    configured_pool_proof_world(keyed, configure, |_| {})
+}
+fn configured_pool_proof_world(
+    keyed: bool,
+    configure: impl FnOnce(&mut iroha_config::parameters::actual::Root),
+    configure_world: impl FnOnce(&mut World),
+) -> PoolProofFixture {
     use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
     use iroha_data_model::{
         asset::{AssetBalancePolicy, AssetBalanceScope, AssetDefinition},
@@ -42,6 +49,7 @@ fn configured_pool_proof_fixture(
     if keyed {
         iroha_core::runtime::keyed_state::install_for_test(&mut world);
     }
+    configure_world(&mut world);
     let mut config = TestChainConfig::new(world, 1_000);
     config.chain_id = ChainId::from("ironwood-http-cut");
     config.genesis_instructions = vec![
@@ -293,8 +301,5 @@ async fn ledger_state_rows_http_authenticates_once_and_rejects_replayed_nonce() 
 
 mod makoto_keyed_cut {
     use super::*;
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/interop/makoto/keyed_cut.rs"
-    ));
+    include!("makoto_keyed_cut.rs");
 }

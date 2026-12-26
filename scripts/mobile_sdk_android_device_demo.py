@@ -100,7 +100,7 @@ def validate(artifact, root, ndk, allow_source_head_drift=False):
     require(m['schema'] == SCHEMA and m['artifact_scope'] == 'physical-device-demo' and
             m['status'] == 'qualified-arm64-device-demo', 'Wrong artifact type/status')
     require(m['abi'] == ABI and m['target'] == TARGET and
-            type(m['native_bridge_abi_version']) is int and m['native_bridge_abi_version'] == 33 and
+            type(m['native_bridge_abi_version']) is int and m['native_bridge_abi_version'] == 34 and
             m['native_signer_contract_revision'] == 7, 'Wrong native ABI/signer contract')
     require(m['source_root'] == str(root), 'Different source checkout')
     commit = m['source_commit']
@@ -199,7 +199,7 @@ def capture(args):
                    env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'})
     stripped = original(destination / LIB)
     m = {'schema': SCHEMA, 'artifact_scope': 'physical-device-demo', 'status': 'qualified-arm64-device-demo',
-         'abi': ABI, 'target': TARGET, 'native_bridge_abi_version': 33, 'native_signer_contract_revision': 7,
+         'abi': ABI, 'target': TARGET, 'native_bridge_abi_version': 34, 'native_signer_contract_revision': 7,
          'source_root': str(root), 'source_commit': seal['source_commit'],
          'source_fingerprint_sha256': seal['source_fingerprint_sha256'], 'producer_artifact_root': str(producer),
          'producer_stage': 'arm64-promoted-full-producer-continues',

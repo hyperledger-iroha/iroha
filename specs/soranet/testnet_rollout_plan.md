@@ -29,7 +29,8 @@ Every relay operator receives a deterministic package with the following files:
 |----------|-------------|
 | `01-readme.md` | Overview, contact points, and timeline. |
 | `02-checklist.md` | Pre-flight checklist (hardware, network reachability, guard policy verification). |
-| `03-config-example.toml` | Minimal SoraNet relay + orchestrator configuration aligned with SNNet-9 compliance blocks, including a `guard_directory` block that pins the latest guard snapshot hash. |
+| `03-relay.entry.json` | Sample configuration of an entry relay, including the `guard_directory` block that pins the guard snapshot. |
+| `03-orchestrator.json` | Sample configuration of the orchestrator with the SNNet-9 compliance block. |
 | `04-telemetry.md` | Instructions for wiring the SoraNet privacy metrics dashboards and alert thresholds. |
 | `05-incident-playbook.md` | Brownout/downgrade response procedure with escalation matrix. |
 | `06-verification-report.md` | Template operators complete and return once smoke tests pass. |
@@ -60,10 +61,15 @@ minimum of two weeks:
   sessions per day trigger brownout outside scheduled drills.
 - `soranet_privacy_gar_reports_total`: variance within ±10% of expected GAR
   category mix; spikes must be explained by approved policy updates.
-- PoW ticket success rate: ≥99% within 3s target window; reported via
-  `soranet_privacy_throttles_total{scope="congestion"}`.
+- PoW ticket success rate: ≥99% within 3s target window; measured by the operator's
+  own client, because a relay does not see how long a client solves a puzzle. The
+  relay counts refused tickets in
+  `soranet_privacy_circuit_events_total{kind="pow_rejected"}`, and a collector in
+  `soranet_privacy_pow_rejects_total`.
 - Latency (95th percentile) per region: <200 ms once circuits are fully built,
-  captured via `soranet_privacy_rtt_millis{percentile="p95"}`.
+  captured via `soranet_privacy_rtt_millis{percentile="p99"}`. Relays publish the 50th,
+  90th and 99th percentile only. Report the 99th as `latency_ms.p95`: it is never lower
+  than the 95th.
 
 Dashboard and alert templates live in `dashboard_templates/` and
 `alert_templates/`; mirror them into your telemetry repository and add them to
@@ -80,7 +86,8 @@ ready-to-copy Markdown form stored under
 Operators must sign off on the following before entering each phase:
 
 - ✅ Relay advert signed with current admission envelope.
-- ✅ Guard rotation smoke test (`tools/soranet-relay --check-rotation`) passes.
+- ✅ Guard rotation smoke test passes: `soranet-directory rotate` on a test snapshot, then
+  `iroha app sorafs guard-directory verify` on the result with its new digest.
 - ✅ `guard_directory` points at the latest `GuardDirectorySnapshotV2` artefact
   and `expected_snapshot_digest_hex` matches the exact domain-separated digest
   distributed through the independent governance channel (relay startup also
@@ -88,7 +95,8 @@ Operators must sign off on the following before entering each phase:
 - ✅ PQ ratchet metrics (`sorafs_orchestrator_pq_ratio`) stay above target
   thresholds for the requested stage.
 - ✅ GAR compliance config matches latest tag (see SNNet-9 catalogue).
-- ✅ Downgrade alarm simulation (disable collectors, expect alert within 5 min).
+- ✅ Collector alarm simulation (block the collector's access to every relay, expect
+  `SoranetPrivacyCollectorIdle` after about 10 minutes).
 - ✅ PoW/DoS drill executed with documented mitigation steps.
 
 A pre-filled template is included in the onboarding kit. Operators submit the

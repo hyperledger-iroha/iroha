@@ -287,6 +287,199 @@ fn sccp_panel_draw_reads_the_original_pulse_at_its_actual_carrying_height() {
     assert_no_pulse(&predecessor);
 }
 
+/// Reuse the exact carrier and parent on retry. A wrong pulse is invalid in
+/// the pristine stage. Exhausting the original pool at G0 is a local refusal.
+fn refuse_bad_pulse_and_unfunded_draw(
+    chain: &CertifiedTestChain,
+    source: &iroha_data_model::block::SignedBlock,
+    pulse: Pulse,
+) {
+    use crate::{
+        execution_attempt::ExecutionAttemptError,
+        smartcontracts::isi::sccp::{fast_pause::draw, store},
+        state::StateBlockStartError,
+    };
+    let mut wrong = pulse;
+    wrong.height += 1;
+    let rejected = chain
+        .state()
+        .block_with_pristine_stage(source.header(), |block| {
+            block.request_sumeragi_schedule_with_preparation(
+                1,
+                source,
+                Some(wrong),
+                Some(pulse.context),
+                None,
+            )
+        });
+    assert!(matches!(
+        rejected,
+        Err(StateBlockStartError::Stage(
+            ExecutionAttemptError::Rejected(_)
+        ))
+    ));
+    drop(rejected);
+    assert_no_pulse(chain);
+
+    // Apply pressure only after authenticating the real pulse. Holding the
+    // epoch guard prevents asynchronous retirement from refunding this pool.
+    let mut refused = chain.state().block(source.header());
+    refused
+        .request_sumeragi_schedule_with_preparation(
+            1,
+            source,
+            Some(pulse),
+            Some(pulse.context),
+            None,
+        )
+        .unwrap();
+    let old = store::pause_panel::get(&refused.world).clone();
+    let events = refused.world.pending_external_events().len();
+    let _pin = crossbeam_epoch::pin();
+    let budget = refused.execution_budget();
+    let pressure = budget
+        .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+        .unwrap();
+    let refusal = draw::at_boundary::<()>(&mut refused).unwrap_err();
+    drop(pressure);
+    assert!(
+        matches!(refusal, StateBlockStartError::Storage(_)),
+        "{refusal:?}"
+    );
+    assert_eq!(store::pause_panel::get(&refused.world), &old);
+    assert_eq!(refused.world.pending_external_events().len(), events);
+    drop(refused);
+    assert_no_pulse(chain);
+}
+
+#[test]
+fn sccp_native_g0_seats_the_parent_electorate_only_at_term_without_due_work() {
+    use crate::smartcontracts::isi::sccp::{
+        pause_record::RetainedSccpPausePanel,
+        store,
+        test_support::{authority, sample_pause_panel},
+    };
+    use iroha_data_model::{
+        IntoKeyValue, Registrable,
+        account::Account,
+        events::{EventBox, data::DataEvent},
+        sccp::{
+            events::{SccpEvent, SccpPausePanelUnavailableReasonV1},
+            params::SccpParametersV1,
+        },
+    };
+
+    let (mut fixture, witness) = completed();
+    let predecessor = same_predecessor(&fixture, true);
+    let pulse = control::decode(&witness).unwrap().unwrap();
+    fixture
+        .chain
+        .commit_with_control(Some(50_000), Vec::new(), Signers::Quorum, witness);
+    let stored = fixture.chain.committed(9);
+    let parameters = SccpParametersV1::taira_default();
+    let slots = slot_index(&predecessor);
+    // Vary the component prestate independently of the certified pulse. Each dropped
+    // attempt must leave the parent panel, the pulse journal and Parliament unchanged.
+    for (end, count) in [(50_000, 17_u8), (50_001, 19), (50_000, 19)] {
+        predecessor.setup_world_at(50_000, |tx| {
+            store::parameters::set(tx, Some(parameters));
+            let mut old = sample_pause_panel(1);
+            old.term_ends_at_ms = end;
+            let old =
+                RetainedSccpPausePanel::admit(&old, tx.sccp_evidence_preparation_budget()).unwrap();
+            store::pause_panel::set(tx, Some(old));
+            for id in (1..=count).map(authority) {
+                let (_, account) = Account::new(id.clone()).build(&id).into_key_value();
+                tx.world.accounts.insert(id.clone(), account);
+                tx.world.citizens.insert(
+                    id.clone(),
+                    crate::state::CitizenshipRecord {
+                        owner: id,
+                        amount: tx.gov.citizenship_bond_amount.clone(),
+                        bonded_height: 1,
+                    },
+                );
+            }
+        });
+        if count >= 18 && end <= 50_000 {
+            refuse_bad_pulse_and_unfunded_draw(&predecessor, stored.block(), pulse);
+            assert_eq!(slot_index(&predecessor), slots);
+        }
+        let block = predecessor
+            .state()
+            .block_with_pristine_stage(stored.block().header(), |block| {
+                block.request_sumeragi_schedule_with_preparation(
+                    1,
+                    stored.block(),
+                    Some(pulse),
+                    Some(pulse.context),
+                    None,
+                )
+            })
+            .unwrap();
+        let panel = store::pause_panel::get(&block.world).as_ref().unwrap();
+        let events: Vec<_> = block
+            .world
+            .pending_external_events()
+            .iter()
+            .filter_map(|item| {
+                if let EventBox::Data(data) = item
+                    && let DataEvent::Sccp(event) = data.as_ref()
+                {
+                    Some(event)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if count < 18 {
+            assert_eq!(panel.panel_seq, 1);
+            assert!(
+                matches!(events.as_slice(), [SccpEvent::PausePanelUnavailable(e)]
+                if e.reason == SccpPausePanelUnavailableReasonV1::InsufficientCandidates && e.pulse_id == pulse.pulse_id)
+            );
+        } else if end > 50_000 {
+            assert_eq!(panel.panel_seq, 1);
+            assert!(events.is_empty());
+        } else {
+            assert_eq!(
+                (panel.panel_seq, panel.seated_height, panel.seated_at_ms),
+                (2, 9, 50_000)
+            );
+            assert_eq!(panel.pulse_id, pulse.pulse_id);
+            assert_eq!(
+                panel.accept_until_ms,
+                50_000 + parameters.fast_pause_seat_accept_window_ms
+            );
+            assert_eq!(
+                panel.term_ends_at_ms,
+                50_000 + parameters.fast_pause_panel_term_ms
+            );
+            assert!(panel.accepted.is_empty());
+            assert_eq!(panel.drawn.len(), 19);
+            assert_eq!(
+                panel.drawn.iter().cloned().collect::<BTreeSet<_>>(),
+                (1..=count).map(authority).collect()
+            );
+            assert_ne!(panel.primary_id, panel.backup_id);
+            assert!(matches!(events.as_slice(), [SccpEvent::PausePanelSeated(e)]
+                if e.panel_seq == 2 && e.drawn_count == 19 && e.pulse_id == pulse.pulse_id));
+        }
+        assert!(!block.governance_due_applied());
+        drop(block);
+        assert_no_pulse(&predecessor);
+        assert_eq!(slot_index(&predecessor), slots);
+        let view = predecessor.state().view();
+        assert_eq!(
+            store::pause_panel::get(view.world())
+                .as_ref()
+                .unwrap()
+                .panel_seq,
+            1
+        );
+    }
+}
+
 #[test]
 fn transported_pulse_executes_once_and_cold_replay_reproduces_the_certified_result() {
     let (mut fixture, witness) = completed();
@@ -556,14 +749,7 @@ fn assert_no_demand_at_next_height(chain: &CertifiedTestChain) {
     }
     let context = context(chain);
     let applied = (chain.height(), context.parent_hash);
-    let key: [u8; 48] = chain.validators()[0]
-        .0
-        .public_key()
-        .try_to_bytes()
-        .unwrap()
-        .1
-        .try_into()
-        .unwrap();
+    let key = crate::sumeragi::schedule::consensus_key(&chain.validators()[0].0).unwrap();
     let mut producer = NativeBeaconProducer::new(chain.instance(), Some(key), None);
     assert!(
         producer

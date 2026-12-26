@@ -14,6 +14,16 @@ use iroha_data_model::{
 use iroha_executor_data_model::permission::account::CanDelegateAccountAliasResolution;
 use norito::{json, literal};
 
+// Retain the generated root's native spelling. Windows canonicalization adds a
+// verbatim drive prefix, which must not leak into configs for ordinary drive paths.
+fn generated_root(path: &std::path::Path) -> std::path::PathBuf {
+    let directory = iroha_fs::PrivateDirectory::open(path).expect("generated private directory");
+    let root = directory.path().to_owned();
+    assert!(root.is_absolute());
+    assert_eq!(root.canonicalize().unwrap(), path.canonicalize().unwrap());
+    root
+}
+
 include!("tests/part_01.rs");
 include!("tests/part_02.rs");
 

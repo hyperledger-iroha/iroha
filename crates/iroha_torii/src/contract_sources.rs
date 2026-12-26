@@ -461,9 +461,8 @@ fn canonical_code_hash(code_bytes: &[u8]) -> Result<Hash, Error> {
         .map_err(|err| conversion_error(format!("invalid contract artifact: {err}")))
 }
 
-/// Exact source-reproduction profile (engine and host policy) from immutable deployed code or its
-/// bound manifest. This is inspection authority only; it neither selects a runtime profile nor
-/// authorizes a call.
+/// Resolve the host policy for source reproduction from immutable deployed code or
+/// its bound manifest. Inspection grants no execution authority.
 pub(crate) fn verified_source_host_policy(
     world: &impl WorldReadOnly,
     artifact_id: ContractArtifactId,
@@ -500,9 +499,8 @@ pub(crate) fn verified_source_host_policy(
                 conversion_error("retained source manifest names no implemented host profile")
             });
     }
-    // Existing submissions before upload explicitly compile the interface profile (the frozen
-    // baseline). A named profile needs its immutable artifact or exact bound manifest first; the
-    // requested code hash selects none.
+    // Compile pre-upload submissions under the ordinary ABI V1 profile.
+    // A named profile needs its immutable artifact or exact bound manifest first.
     Ok(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1))
 }
 
@@ -516,8 +514,7 @@ fn recorded_source_host_policy(
         .ok_or_else(|| storage_error("stored source ABI identity is absent"))?;
     hex::decode_to_slice(encoded, &mut hash)
         .map_err(|_| storage_error("stored source ABI identity is malformed"))?;
-    // The recorded ABI identity names the engine as well as the policy: the source recompiles
-    // under exactly that engine.
+    // Recompile under the exact recorded host policy.
     ivm::IvmProfileId::of_abi_hash(&hash)
         .ok_or_else(|| storage_error("stored source ABI identity is not implemented"))
 }
@@ -1258,29 +1255,64 @@ fn write_immutable_file(
         ));
     }
     revalidate_windows_storage_directories(&pinned_directories, label)?;
+    temporary.write_all(bytes).map_err(|error| {
+        map_io_error(&(error), "failed to write contract source temporary file")
+    })?;
+    // On Windows tempfile clears FILE_ATTRIBUTE_TEMPORARY on publication. Apply
+    // that change before flushing and sampling the revision so the full metadata
+    // comparison across the no-clobber rename remains meaningful.
+    let (file, path) = temporary.keep().map_err(|error| {
+        map_io_error(
+            &error.error,
+            "failed to finalize contract source temporary attributes",
+        )
+    })?;
+    let temporary = tempfile::NamedTempFile::from_parts(
+        file,
+        tempfile::TempPath::try_from_path(path).map_err(|error| {
+            map_io_error(&error, "failed to retain contract source temporary path")
+        })?,
+    );
     temporary
-        .write_all(bytes)
-        .and_then(|()| temporary.as_file().sync_all())
+        .as_file()
+        .sync_all()
         .map_err(|error| map_io_error(&(error), "failed to sync contract source temporary file"))?;
-    let temporary_ready =
-        crate::secure_file_metadata::from_file(temporary.as_file()).map_err(|error| {
-            map_io_error(
-                &(error),
-                "failed to inspect synced contract source temporary file",
-            )
-        })?;
+    let written = crate::secure_file_metadata::from_file(temporary.as_file()).map_err(|error| {
+        map_io_error(
+            &(error),
+            "failed to inspect synced contract source temporary file",
+        )
+    })?;
+    let temporary_ready = crate::secure_file_metadata::from_path(temporary.path())
+        .map_err(|error| map_io_error(&error, "failed to inspect named source temporary file"))?;
+    validate_windows_storage_file(&written, temporary.path(), label)?;
     validate_windows_storage_file(&temporary_ready, temporary.path(), label)?;
-    if !crate::secure_file_metadata::same_file(&temporary_before, &temporary_ready)
+    if !crate::secure_file_metadata::same_file(&temporary_before, &written)
+        || !crate::secure_file_metadata::unchanged(&written, &temporary_ready)
         || usize::try_from(temporary_ready.len()).ok() != Some(bytes.len())
     {
         return Err(conversion_error(
             "contract source temporary file changed unexpectedly while being written",
         ));
     }
+    // from_file snapshots duplicate the writable handle. Release all writers
+    // before publication so the strict reader can deny write sharing. The
+    // named snapshot pins the original across the handoff to a read handle.
+    let temporary = temporary.into_temp_path();
+    drop((temporary_before, written));
+    let published_file = crate::secure_file_metadata::open_direct_file(&temporary)
+        .map_err(|error| map_io_error(&error, "failed to reopen synced source temporary file"))?;
+    let sealed = crate::secure_file_metadata::from_file(&published_file).map_err(|error| {
+        map_io_error(&error, "failed to inspect reopened source temporary file")
+    })?;
+    if !crate::secure_file_metadata::unchanged(&temporary_ready, &sealed) {
+        return Err(conversion_error(
+            "contract source changed before publication",
+        ));
+    }
     revalidate_windows_storage_directories(&pinned_directories, label)?;
-
-    let published_file = match temporary.persist_noclobber(&destination) {
-        Ok(file) => file,
+    match temporary.persist_noclobber(&destination) {
+        Ok(()) => {}
         Err(error) => {
             if error.error.kind() == io::ErrorKind::AlreadyExists
                 && read_bounded_file(&destination, maximum_bytes, label)?
@@ -1348,8 +1380,9 @@ fn write_immutable_file(
         )));
     }
     revalidate_windows_storage_directories(&pinned_directories, label)?;
-    let readback = read_bounded_file(&destination, maximum_bytes, label)?
-        .ok_or_else(|| conversion_error(format!("published {label} disappeared")))?;
+    let readback =
+        read_bounded_windows_file(&destination, maximum_bytes, label, Some(&published_after))?
+            .ok_or_else(|| conversion_error(format!("published {label} disappeared")))?;
     revalidate_windows_storage_directories(&pinned_directories, label)?;
     if readback != bytes {
         return Err(conversion_error(format!(
@@ -1389,6 +1422,16 @@ fn read_bounded_file(
     maximum_bytes: usize,
     label: &str,
 ) -> Result<Option<Vec<u8>>, Error> {
+    read_bounded_windows_file(path, maximum_bytes, label, None)
+}
+
+#[cfg(windows)]
+fn read_bounded_windows_file(
+    path: &Path,
+    maximum_bytes: usize,
+    label: &str,
+    published: Option<&crate::secure_file_metadata::SecureMetadata>,
+) -> Result<Option<Vec<u8>>, Error> {
     use crate::secure_file_metadata::{from_file, from_path, same_file, unchanged};
 
     let (parent, name) = storage_parent(path)?;
@@ -1410,6 +1453,12 @@ fn read_bounded_file(
         }
     };
     validate_windows_storage_file(&before, &path, label)?;
+    if published.is_some_and(|original| !unchanged(original, &before)) {
+        return Err(conversion_error(format!(
+            "published {label} changed before readback: {}",
+            path.display()
+        )));
+    }
     revalidate_windows_storage_directories(&pinned_directories, label)?;
     if before.len() > maximum_u64 {
         return Err(conversion_error(format!(
@@ -2644,7 +2693,6 @@ fn compile_verified_source_for_profile(
     let session =
         kotodama_lang::session::CompilerSession::new(kotodama_lang::compiler::CompilerOptions {
             host_policy: profile.policy(),
-            engine: profile.engine(),
             ..Default::default()
         });
     if sources.is_empty() && artifacts.is_empty() && imports.is_empty() && packages.is_empty() {
@@ -3559,6 +3607,30 @@ mod tests {
             .is_err()
         );
         assert!(!rejected_parent.exists());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn verified_source_readback_requires_the_published_file_and_excludes_writers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("record.json");
+        let label = "verified source readback";
+        write_immutable_file(&path, b"null", 4, label).unwrap();
+        let original = crate::secure_file_metadata::from_path(&path).unwrap();
+        let readback = || read_bounded_windows_file(&path, 4, label, Some(&original));
+        assert_eq!(readback().unwrap().unwrap(), b"null");
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(readback().is_err());
+        drop(writer);
+        fs::rename(&path, directory.path().join("displaced.json")).unwrap();
+        fs::write(&path, b"null").unwrap();
+        assert_eq!(
+            read_bounded_file(&path, 4, label).unwrap().unwrap(),
+            b"null"
+        );
+        assert!(
+            readback().is_err(),
+            "identical bytes cannot replace the original"
+        );
     }
     #[test]
     fn verified_source_file_reader_enforces_its_byte_bound() {

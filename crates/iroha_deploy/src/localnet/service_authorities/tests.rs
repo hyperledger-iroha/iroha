@@ -15,7 +15,29 @@ fn prepared(root: &Path) -> PreparedLocalnet {
 }
 
 #[test]
-fn reserve_accounts_are_distinct_non_signing_public_points_bound_to_network_operations() {
+fn configured_execution_policy_binds_the_chain_and_tle_limits() {
+    let mut config = crate::sora_network::parse_localnet_peer_config(
+        include_str!("../../../../iroha_config/tests/fixtures/base.toml"),
+        None,
+    )
+    .expect("parse the shared node fixture");
+    let fees = &config.nexus.fees;
+    let signed = configured_execution_policy(&config, fees).unwrap();
+    let original = config.common.chain.clone();
+    config.common.chain = iroha_model_base::chain::ChainId::from("relabeled");
+    assert_ne!(configured_execution_policy(&config, fees).unwrap(), signed);
+    config.common.chain = original;
+    config
+        .gov
+        .parliament_tle_key_lifecycle
+        .session_lifetime_blocks += 1;
+    assert_ne!(configured_execution_policy(&config, fees).unwrap(), signed);
+}
+
+#[test]
+fn reserve_accounts_are_distinct_protocol_identities_bound_to_network_operations() {
+    use iroha_data_model::account::{AccountAlgorithmError, AccountClass, protocol_domains};
+
     let seed = [0x73; 32];
     let pair = KeyPair::try_from_seed(seed.to_vec(), iroha_crypto::Algorithm::Ed25519).unwrap();
     let operations = AccountId::new(pair.public_key().clone());
@@ -27,10 +49,27 @@ fn reserve_accounts_are_distinct_non_signing_public_points_bound_to_network_oper
         accounts,
         reserve_accounts(&AccountId::new(other.public_key().clone())).unwrap()
     );
-    for account in [&accounts.custody, &accounts.treasury] {
+    assert_eq!(
+        operations.single_key_algorithm(),
+        Ok(iroha_crypto::Algorithm::Ed25519)
+    );
+    let selection = norito::encode_canonical(&operations).unwrap();
+    for (account, domain) in [
+        (
+            &accounts.custody,
+            protocol_domains::LOCALNET_STREAM_TOKEN_RESERVE_CUSTODY,
+        ),
+        (
+            &accounts.treasury,
+            protocol_domains::LOCALNET_STREAM_TOKEN_RESERVE_TREASURY,
+        ),
+    ] {
+        assert_eq!(account, &AccountId::protocol(domain, &[&selection]));
+        assert_eq!(account.class(), AccountClass::Protocol);
+        assert_eq!(account.curve_id(), None);
         assert_eq!(
-            account.try_signatory().unwrap().algorithm(),
-            iroha_crypto::Algorithm::Ed25519
+            account.single_key_algorithm(),
+            Err(AccountAlgorithmError::NotSingleKey)
         );
         assert_ne!(account, &operations);
     }
@@ -38,6 +77,27 @@ fn reserve_accounts_are_distinct_non_signing_public_points_bound_to_network_oper
         Json::new(ReserveAccountRole::ReserveCustody),
         Json::new(ReserveAccountRole::ReserveTreasury)
     );
+}
+
+#[test]
+fn reserve_accounts_are_distinct_protocol_commitments_to_operations() {
+    let derive = |seed| {
+        let pair =
+            KeyPair::try_from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519).unwrap();
+        reserve_accounts(&AccountId::new(pair.public_key().clone())).unwrap()
+    };
+    let accounts = derive(0x75);
+    assert_eq!(accounts, derive(0x75));
+    assert_ne!(accounts.custody, accounts.treasury);
+    let other = derive(0x76);
+    assert_ne!(accounts.custody, other.custody);
+    assert_ne!(accounts.treasury, other.treasury);
+    for account in [&accounts.custody, &accounts.treasury] {
+        assert_eq!(
+            account.class(),
+            iroha_data_model::account::AccountClass::Protocol
+        );
+    }
 }
 
 #[test]

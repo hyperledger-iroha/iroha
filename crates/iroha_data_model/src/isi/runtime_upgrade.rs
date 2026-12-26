@@ -9,35 +9,22 @@
 use super::*;
 use crate::runtime::lifecycle::{ContainmentV1, EndorsementV1, SignedSupportAttestationV1};
 
-use norito::json::{FastJsonWrite, JsonSerialize};
 isi! {
     /// Record one validator's signed support for a scheduled change set.
     ///
     /// Any account may submit it; the signature of a current validator's key authenticates it,
     /// and a newer attestation of the same validator replaces its earlier one.
     #[norito_schema(name = "iroha_data_model::isi::runtime_upgrade::AttestRuntimeSupportV1")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct AttestRuntimeSupportV1 {
         /// The validator's signed attestation.
         pub attestation: SignedSupportAttestationV1,
     }
 }
 impl crate::seal::Instruction for AttestRuntimeSupportV1 {}
-impl<'a> norito::core::DecodeFromSlice<'a> for AttestRuntimeSupportV1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let attestation = super::decode_aos_canonical_field::<SignedSupportAttestationV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { attestation }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(AttestRuntimeSupportV1 {
+    attestation: SignedSupportAttestationV1,
+});
 impl AttestRuntimeSupportV1 {
     /// Norito wire identifier.
     pub const WIRE_ID: &'static str = "iroha.runtime.support.attest.v1";
@@ -50,6 +37,7 @@ isi! {
     /// Any account may submit it; the endorsements of the committed runtime emergency panel
     /// authorize it.
     #[norito_schema(name = "iroha_data_model::isi::runtime_upgrade::ContainRuntimeV1")]
+    #[derive(crate::DeriveJsonSerialize)]
     pub struct ContainRuntimeV1 {
         /// The containment.
         pub containment: ContainmentV1,
@@ -58,87 +46,13 @@ isi! {
     }
 }
 impl crate::seal::Instruction for ContainRuntimeV1 {}
-impl<'a> norito::core::DecodeFromSlice<'a> for ContainRuntimeV1 {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = norito::core::effective_decode_flags()
-            .unwrap_or_else(norito::core::default_encode_flags);
-        let mut offset = 0usize;
-        let containment = super::decode_aos_canonical_field::<ContainmentV1>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let endorsements = super::decode_aos_canonical_field::<Vec<EndorsementV1>>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((
-            Self {
-                containment,
-                endorsements,
-            },
-            offset,
-        ))
-    }
-}
+super::impl_aos_decode_from_slice!(ContainRuntimeV1 {
+    containment: ContainmentV1,
+    endorsements: Vec<EndorsementV1>,
+});
 impl ContainRuntimeV1 {
     /// Norito wire identifier.
     pub const WIRE_ID: &'static str = "iroha.runtime.contain.v1";
-}
-
-impl FastJsonWrite for ContainRuntimeV1 {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"containment\":");
-        JsonSerialize::json_serialize(&self.containment, out);
-        out.push_str(",\"endorsements\":");
-        JsonSerialize::json_serialize(&self.endorsements, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"containment\":")?;
-            JsonSerialize::json_serialize_to(&self.containment, out)?;
-            out.push_str(",\"endorsements\":")?;
-            JsonSerialize::json_serialize_to(&self.endorsements, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
-}
-
-impl FastJsonWrite for AttestRuntimeSupportV1 {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"attestation\":");
-        JsonSerialize::json_serialize(&self.attestation, out);
-        out.push('}');
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn norito::json::JsonWriteSink,
-    ) -> Result<(), norito::json::BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push_str("{\"attestation\":")?;
-            JsonSerialize::json_serialize_to(&self.attestation, out)?;
-            out.push('}')?;
-            Ok(())
-        })();
-        out.end_container();
-        result?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -161,7 +75,6 @@ mod tests {
             change_set: ChangeSetId([1; 32]),
             predecessor: SelectionId([2; 32]),
             successor: SelectionId([3; 32]),
-            committee: [4; 32],
             tested_checkpoint: 10,
             valid_from: 11,
             valid_until: 20,
@@ -174,17 +87,11 @@ mod tests {
     }
 
     #[test]
-    fn attestation_json_has_an_exact_checked_bound() {
-        let value = attest();
-        let json = norito::json::to_json(&value).expect("JSON");
-        assert_eq!(
-            norito::json::to_json_bounded(&value, json.len()).expect("exact bound"),
-            json
-        );
-        assert_eq!(
-            norito::json::to_json_bounded(&value, json.len() - 1),
-            Err(norito::json::BoundedJsonError::BodyTooLarge)
-        );
+    fn runtime_instruction_json_keeps_exact_bytes_and_every_checked_bound() {
+        use crate::checked_container_refusal_controls::audit_object;
+
+        audit_object!(attest(), attestation);
+        audit_object!(contain(), containment, endorsements);
     }
 
     fn contain() -> ContainRuntimeV1 {

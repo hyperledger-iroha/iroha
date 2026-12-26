@@ -496,6 +496,7 @@ async fn routed_read_single_route_pipeline_status_keeps_original_json_graph_and_
             response,
             ToriiProxyResponseFormatV1::Json,
             &mut budget,
+            None,
         )
         .await
         .expect("real pipeline status survives the original proxied JSON accounting");

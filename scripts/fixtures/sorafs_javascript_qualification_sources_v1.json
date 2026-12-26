@@ -3,7 +3,7 @@
   "source_files": [
     {
       "path": "javascript/iroha_js/package.json",
-      "sha256": "67db44d5a71921061865d980f467270e9efa57a056f4c4bc63b571b5876e6e6d"
+      "sha256": "7d9dbe8895344ca761772113de0227e53da5058daf1fa1359670a15d616ea561"
     },
     {
       "path": "javascript/iroha_js/test/fixtures/sorafs_native_suite_contract_v1.json",

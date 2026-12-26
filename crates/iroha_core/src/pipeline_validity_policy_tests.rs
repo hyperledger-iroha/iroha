@@ -412,7 +412,7 @@ fn install_node_pipeline_keeps_local_resources_and_ignores_validity_values() {
     );
     // The ZK trace-bound ceiling is the committed policy value alone; fuel does not narrow it.
     assert_eq!(
-        state.ivm_admission_cycle_limit().get(),
+        state.pipeline_snapshot().ivm_max_cycles_upper_bound.get(),
         PipelineValidityPolicyV1::protocol_default().ivm_max_cycles_upper_bound
     );
     // The stateless cache follows the node's own setting.
@@ -455,7 +455,7 @@ fn committed_policy_decides_every_view_and_block_under_divergent_node_configurat
         );
         drop(block);
         assert_eq!(
-            state.ivm_admission_cycle_limit().get(),
+            state.pipeline_snapshot().ivm_max_cycles_upper_bound.get(),
             policy.ivm_max_cycles_upper_bound
         );
     }
@@ -748,14 +748,15 @@ fn authorized_change_governs_the_next_block_identically_on_every_node() {
 
 /// An IVM program of `syscalls` system calls and `loads` 64-bit loads, then `HALT`.
 fn amx_program(syscalls: usize, loads: usize) -> Vec<u8> {
-    use ivm_abi::baseline::encoding::wide as encode;
-    use ivm_abi::baseline::instruction::wide;
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    use ivm_abi::encoding::wide as encode;
+    use ivm_abi::instruction::wide;
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default_for(1, 1, 1)
-    });
+    }
+    .encode();
     for _ in 0..syscalls {
-        program.extend_from_slice(&crate::ivm_test_support::baseline_syscall(0).to_le_bytes());
+        program.extend_from_slice(&ivm::encoding::wide::encode_scall(0).to_le_bytes());
     }
     for _ in 0..loads {
         program
@@ -1034,6 +1035,8 @@ fn committed_fees_use_one_predecessor_for_quotes_execution_and_effects() {
             view.pipeline(),
             &view.zk().gas,
             draft.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(ALICE_KEYPAIR.public_key())
+                .expect("signer witness"),
             view.query_ledger_time_ms(),
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture clock"),

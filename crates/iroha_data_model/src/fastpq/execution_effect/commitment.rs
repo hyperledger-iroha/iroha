@@ -286,14 +286,30 @@ pub struct FastpqExecutionEffectCommitmentV1 {
     count: u32,
     chain: Hash,
 }
+/// Rebuild the complete ordered commitment from the original tape. No
+/// authority or coverage is inferred from a successful reconstruction.
+impl TryFrom<&FastpqExecutionEffectsV1> for FastpqExecutionEffectCommitmentV1 {
+    type Error = norito::Error;
+
+    fn try_from(effects: &FastpqExecutionEffectsV1) -> Result<Self, Self::Error> {
+        let mut journal = Self::new(effects.context);
+        for effect in &effects.effects {
+            journal.append(FastpqExecutionEffectRefV1::from(effect))?;
+        }
+        Ok(journal)
+    }
+}
+
 impl FastpqExecutionEffectCommitmentV1 {
     /// Start an empty journal for the exact independently selected source context.
     #[must_use]
     pub fn new(context: FastpqExecutionEffectContextV1) -> Self {
+        static EMPTY: std::sync::LazyLock<Hash> =
+            std::sync::LazyLock::new(|| Hash::new(b"fastpq:execution-effects:v1:empty|"));
         Self {
             context,
             count: 0,
-            chain: Hash::new(b"fastpq:execution-effects:v1:empty|"),
+            chain: *EMPTY,
         }
     }
     /// Borrow the original source context without altering the chain.
@@ -312,6 +328,21 @@ impl FastpqExecutionEffectCommitmentV1 {
     /// Refuses ordinal mismatch, count overflow, or canonical framing failure.
     /// Failure leaves both original count and chain unchanged.
     pub fn append(&mut self, effect: FastpqExecutionEffectRefV1<'_>) -> Result<(), norito::Error> {
+        self.append_measured(effect).map(|_| ())
+    }
+
+    /// Append as in [`Self::append`], returning the standalone canonical frame
+    /// length when a complete unmetered scratch encoding supplied the digest.
+    /// Reuse requires the same immutable effect, including its ordinal, and an
+    /// unmetered root. A successful streaming append returns `None`.
+    ///
+    /// # Errors
+    /// Refuses the same ordinal, count and framing errors as [`Self::append`]
+    /// without changing the original journal.
+    pub fn append_measured(
+        &mut self,
+        effect: FastpqExecutionEffectRefV1<'_>,
+    ) -> Result<Option<usize>, norito::Error> {
         if effect.ordinal != self.count {
             return Err(norito::Error::NonCanonicalEncoding);
         }
@@ -319,7 +350,7 @@ impl FastpqExecutionEffectCommitmentV1 {
             .count
             .checked_add(1)
             .ok_or(norito::Error::LengthMismatch)?;
-        let effect_digest = immutable_effect_digest(
+        let (effect_digest, frame_len) = immutable_effect_digest(
             b"fastpq:execution-effects:v1:effect|",
             &Effect::from(effect),
         )?;
@@ -331,14 +362,14 @@ impl FastpqExecutionEffectCommitmentV1 {
         ]);
         self.chain = chain;
         self.count = next_count;
-        Ok(())
+        Ok(frame_len)
     }
     /// Bind the complete source context, exact count and final ordered chain.
     ///
     /// # Errors
     /// Returns the canonical context encoding failure without a partial digest.
     pub fn digest(&self) -> Result<Hash, norito::Error> {
-        let context =
+        let (context, _) =
             immutable_effect_digest(b"fastpq:execution-effects:v1:context|", &self.context)?;
         Ok(Hash::new_from_chunks(&[
             b"fastpq:execution-effects:v1:source|",

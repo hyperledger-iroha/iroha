@@ -11,7 +11,8 @@
 //! this height. Every such rule reads the committed pre-state and the block alone, so every
 //! honest node executes the same entrypoints. Only a malformed reference (a lane that is not
 //! active, a gap, an oversized range, a tip that differs from the lane's committed block, or
-//! more transactions than the block may execute) makes the global block invalid.
+//! more work than the block's input slots, `MergeBudget`) makes the global block invalid.
+//! A fresh lane block too large for any global block is merged without effect.
 
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 
@@ -21,7 +22,10 @@ use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedBufferError};
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     block::{ExternalExecutionContext, SignedBlock},
-    sumeragi_lanes::{SumeragiLaneMerge, SumeragiLanePolicy, SumeragiLaneState},
+    parameter::execution_output::MERGED_INPUT_OVERHEAD_BYTES,
+    sumeragi_lanes::{
+        SumeragiLaneMerge, SumeragiLanePolicy, SumeragiLaneRecord, SumeragiLaneState,
+    },
     transaction::{SignedTransaction, TransactionEntrypoint},
 };
 use iroha_model_base::topology::LaneId;
@@ -34,7 +38,7 @@ use crate::{
         State, StateReadOnly, StateReadOnlyWithTransactions, StateView, WorldReadOnly,
         is_stable_state_view_generation,
     },
-    tx::AcceptedTransaction,
+    tx::{AcceptedTransaction, HeldBlockInputs},
 };
 
 /// A committed lane block as the node's lane store holds it.
@@ -44,6 +48,9 @@ pub struct CommittedLaneBlock {
     pub block_hash: Hash32,
     /// Certified result `R`.
     pub result: Hash32,
+    /// The authenticated `len(payload)` of the lane block header: an upper bound on the bytes
+    /// its merged transactions occupy in the executed global block (§4.2).
+    pub payload_len: u32,
     /// The decoded payload; `None` when a (Byzantine) lane committee certified bytes that are
     /// not a lane batch — such a block is merged without effect.
     pub batch: Option<LaneBatch>,
@@ -222,6 +229,9 @@ pub enum MergeError {
 /// What the lane step of a global block reads (§4.3 step 4, §6.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaneStepInput {
+    /// Elastic IDs in the authenticated parent used for routing this block. Execution
+    /// can replace the policy before the lane step runs, even without a merge section.
+    pub parent_elastic: Option<std::ops::Range<LaneId>>,
     /// The block's merges.
     pub merges: Vec<SumeragiLaneMerge>,
     /// Executed transactions per carrying lane (lane `0`: the block's own).
@@ -241,6 +251,8 @@ pub struct Expansion<'state> {
     entrypoints: Vec<TransactionEntrypoint>,
     contexts: Vec<ExternalExecutionContext>,
     step: LaneStepInput,
+    // Refused global inputs prevent both duplicate hashing and root materialization.
+    held: HeldBlockInputs,
 }
 impl std::fmt::Debug for Expansion<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -272,16 +284,18 @@ impl Expansion<'_> {
     }
     /// Consume the original expansion after native proposal-wire validation, preserving
     /// the original proposal on refusal and moving the exact lane step into execution.
+    /// A held input leaves the original proposal intact. Its refusal must go to the
+    /// static gate before execution and can never stand for an empty lane suffix.
     #[expect(
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     pub(crate) fn apply(
-        self,
+        mut self,
         proposal: SignedBlock,
         state: &State,
         generation: u64,
-    ) -> Result<(SignedBlock, LaneStepInput), (SignedBlock, MergeError)> {
+    ) -> Result<(SignedBlock, LaneStepInput, HeldBlockInputs), (SignedBlock, MergeError)> {
         if let Err(error) = self.validate_publication(state) {
             return Err((proposal, error));
         }
@@ -310,10 +324,61 @@ impl Expansion<'_> {
                     MergeError::Invalid("expansion invents an unsigned merge".into()),
                 ));
             }
-            return Ok((proposal, self.step));
+            return Ok((proposal, self.step, self.held));
+        }
+        // Recheck the borrowed inputs of the exact consuming proposal. The expansion
+        // owns no transferable permission to hash. with_merged_entrypoints hashes the
+        // entire prefix and replaces its original Merkle root, even for an empty suffix.
+        if self.held.is_empty() {
+            let view = state.query_view();
+            let Some(checked) = crate::block::ValidBlock::gate_inputs_before_validation(
+                &proposal,
+                &view,
+                state.pipeline_parallelism().pool().as_deref(),
+            ) else {
+                return Err((
+                    proposal,
+                    MergeError::RoutingDeferred(
+                        ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+                    ),
+                ));
+            };
+            if proposal.header().height().get() > 2
+                && let Err(reason) =
+                    crate::block::ValidBlock::validate_proposal_commitments_after_gate(
+                        &proposal,
+                        Some(&checked),
+                    )
+            {
+                return Err((proposal, MergeError::Invalid(reason)));
+            }
+            self.held = checked.into_refusals();
+        }
+        if !self.held.is_empty() {
+            // Preserve the structural failures of with_merged_entrypoints. All lane
+            // candidates and reads have already been checked, but no execution may run.
+            if !proposal.is_resultless_proposal() {
+                return Err((
+                    proposal,
+                    MergeError::Invalid(
+                        "only a resultless proposal takes merged entrypoints".into(),
+                    ),
+                ));
+            }
+            if proposal.execution_context().is_none_or(|context| {
+                context.external.len() != proposal.external_entrypoint_count()
+            }) {
+                return Err((
+                    proposal,
+                    MergeError::Invalid(
+                        "existing contexts do not align with the entrypoints".into(),
+                    ),
+                ));
+            }
+            return Ok((proposal, self.step, self.held));
         }
         match proposal.with_merged_entrypoints(self.entrypoints, self.contexts) {
-            Ok(executed) => Ok((executed, self.step)),
+            Ok(executed) => Ok((executed, self.step, self.held)),
             Err((proposal, _merged, _contexts, reason)) => {
                 Err((proposal, MergeError::Invalid(reason.to_owned())))
             }
@@ -333,6 +398,142 @@ pub(super) fn block_capacity(world: &impl WorldReadOnly) -> usize {
         .unwrap_or(usize::MAX)
         .min(inputs)
 }
+
+/// The input slots of one global block (`specs/sumeragi_lanes.md` §4.2). Each own transaction
+/// takes one slot; a fresh merged lane block takes [`MergeBudget::frame_cost`] slots, so the
+/// merged bytes never exceed the executed-wire room a full proposal and full outputs leave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MergeBudget {
+    /// Slots of the block: [`block_capacity`].
+    pub(super) capacity: usize,
+    /// Executed-wire bytes of merged work one slot carries.
+    pub(super) slot_bytes: u64,
+}
+
+impl MergeBudget {
+    /// Bound extra routing work to four block widths, even on a saturated
+    /// lane-only page. The ordinary candidate scan keeps its full lookahead.
+    pub(super) fn direct_scan_limit(self) -> std::num::NonZeroUsize {
+        crate::sumeragi::payload::queue_scan_limit(self.capacity).min(
+            std::num::NonZeroUsize::new(self.capacity.saturating_mul(4))
+                .unwrap_or(std::num::NonZeroUsize::MIN),
+        )
+    }
+
+    /// A local packing hint for ordinary Global work sharing a block with
+    /// certified lanes. Count only ready, directly routed inputs on this page.
+    /// A hint neither authorizes execution nor advances the Global FIFO cursor.
+    pub(super) fn direct_share<'a>(
+        self,
+        inputs: &super::routing::RoutingInputs<'a, impl WorldReadOnly>,
+        height: u64,
+        pending: &[crate::queue::QueuedTransaction],
+        now: Duration,
+        literals: &mut super::routing::QueueLiterals<'a>,
+    ) -> Result<usize, crate::execution_attempt::ExecutionDeferred> {
+        let lanes = inputs
+            .lanes
+            .lanes
+            .iter()
+            .filter(|record| record.admits_anchor(height.saturating_sub(1)))
+            .count();
+        if lanes == 0 || self.capacity < 2 || cfg!(all(test, sumeragi_core_mutation = "HC1039")) {
+            return Ok(0);
+        }
+        let share = self.capacity.div_ceil(lanes.saturating_add(1));
+        let mut direct = 0;
+        for tx in pending.iter().take(self.direct_scan_limit().get()) {
+            let created = tx.entrypoint().creation_time_ms();
+            if matches!(tx.entrypoint(), TransactionEntrypoint::AnonymousBallot(_))
+                || created.is_some_and(|ms| Duration::from_millis(ms) > now)
+            {
+                continue;
+            }
+            if let Some(lane) = inputs.route_with_literals(tx.as_accepted(), height, literals)?
+                && inputs.global_candidate(lane, created)
+            {
+                direct += 1;
+                if direct == share {
+                    break;
+                }
+            }
+        }
+        Ok(direct)
+    }
+
+    /// The budget of the global block at `height` over the committed `world`: the
+    /// executed-wire room ([`ExecutionOutputPolicyV1::merged_wire_budget`] at the block's
+    /// scheduled `max_block_bytes`) divided evenly among [`block_capacity`] slots. `None`
+    /// while `height` has no scheduled parameters.
+    ///
+    /// [`ExecutionOutputPolicyV1::merged_wire_budget`]:
+    ///     iroha_data_model::parameter::execution_output::ExecutionOutputPolicyV1::merged_wire_budget
+    pub(super) fn at(world: &impl WorldReadOnly, height: u64) -> Option<Self> {
+        let max_block_bytes = world
+            .consensus_schedule()
+            .get(height)?
+            .params()
+            .max_block_bytes;
+        let merged_bytes = world
+            .parameters()
+            .block()
+            .execution_output()
+            .merged_wire_budget(max_block_bytes);
+        Some(Self::new(block_capacity(world), merged_bytes))
+    }
+
+    fn new(capacity: usize, merged_bytes: u64) -> Self {
+        let slot_bytes = u64::try_from(capacity)
+            .ok()
+            .filter(|slots| *slots != 0)
+            .map_or(0, |slots| merged_bytes / slots);
+        Self {
+            capacity,
+            slot_bytes,
+        }
+    }
+
+    /// Target for fresh lane frames and additional merge work. Give the
+    /// verified ballot partition its reserved slots and keep one direct input
+    /// opportunity alongside it. This never reprices an already certified
+    /// frame or changes the validation budget or bytes per slot.
+    pub(super) fn fresh_capacity(self, slots: usize) -> usize {
+        if slots == 0 {
+            self.capacity
+        } else {
+            self.capacity.saturating_sub(slots.saturating_add(1))
+        }
+    }
+
+    /// Slots a fresh merged lane block with `transactions` inputs and lane payload length
+    /// `payload_len` takes: its inputs, or its executed bytes (`payload_len` and
+    /// [`MERGED_INPUT_OVERHEAD_BYTES`] per input) in slots, whichever is larger. A block without
+    /// inputs adds no executed bytes and takes none.
+    pub(super) fn frame_cost(self, transactions: usize, payload_len: u64) -> usize {
+        if transactions == 0 {
+            return 0;
+        }
+        let bytes = u64::try_from(transactions)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(MERGED_INPUT_OVERHEAD_BYTES)
+            .saturating_add(payload_len);
+        let byte_slots = if self.slot_bytes == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(bytes.div_ceil(self.slot_bytes)).unwrap_or(usize::MAX)
+        };
+        transactions.max(byte_slots)
+    }
+
+    /// Slots the transactions of the fresh merged lane `block` with `batch` take, or `None`
+    /// when they cannot fit even an otherwise empty global block: such a block is merged
+    /// without effect, like a stale one, so no certified lane block stalls its lane.
+    pub(super) fn slots(self, block: &CommittedLaneBlock, batch: &LaneBatch) -> Option<usize> {
+        let cost = self.frame_cost(batch.transactions.len(), u64::from(block.payload_len));
+        // SPEC: §13.4 HC820 — a frame too large for any global block is merged without effect.
+        (cost <= self.capacity || cfg!(all(test, sumeragi_core_mutation = "HC820"))).then_some(cost)
+    }
+}
 /// Check the merge references of `proposal` (global height `h`) against the committed
 /// pre-state and the node's lane stores, waiting up to `wait` for lane blocks, and expand them.
 /// The exact State owner and stable publication are retained before releasing the read view.
@@ -348,12 +549,34 @@ pub fn expand<'state>(
     wait: Duration,
     request: &mut ProposalReadScope,
 ) -> Result<Expansion<'state>, MergeError> {
+    expand_for_validation(
+        state,
+        proposal,
+        source,
+        wait,
+        request,
+        HeldBlockInputs::default(),
+    )
+}
+
+/// Preserve the driver's original gate refusals through every lane check, without
+/// imposing them before any independent source, routing, capacity or timing check.
+pub(crate) fn expand_for_validation<'state>(
+    state: &'state State,
+    proposal: &SignedBlock,
+    source: &dyn LaneBlockSource,
+    wait: Duration,
+    request: &mut ProposalReadScope,
+    held: HeldBlockInputs,
+) -> Result<Expansion<'state>, MergeError> {
     let budget = state.ivm_execution_budget();
     budget.with_deferred_refund_notifications(|_| {
         let publication = state.view_publication_release();
         let generation = state.state_view_generation();
         let view = state.try_view_once()?;
-        let expanded = expand_from_view(state, generation, &view, proposal, source, wait, request);
+        let expanded = expand_from_view(
+            state, generation, &view, proposal, source, wait, request, held,
+        );
         drop(view);
         if !is_stable_state_view_generation(generation, state.state_view_generation()) {
             return Err(MergeError::StateView(crate::state::StateViewError::Busy(
@@ -364,6 +587,7 @@ pub fn expand<'state>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_from_view<'state>(
     state: &'state State,
     generation: u64,
@@ -372,6 +596,7 @@ fn expand_from_view<'state>(
     source: &dyn LaneBlockSource,
     wait: Duration,
     request: &mut ProposalReadScope,
+    mut held: HeldBlockInputs,
 ) -> Result<Expansion<'state>, MergeError> {
     let height = proposal.header().height().get();
     let time_ms = u64::try_from(proposal.header().creation_time().as_millis()).unwrap_or(u64::MAX);
@@ -381,13 +606,33 @@ fn expand_from_view<'state>(
     let inputs = routing.inputs(view.world());
     let own = proposal.external_entrypoints_slice();
     let mut step = LaneStepInput {
+        parent_elastic: policy
+            .and_then(|policy| policy.autoscale.as_ref())
+            .map(|scale| scale.min_lane..scale.max_lane_exclusive),
         time_ms,
         ..LaneStepInput::default()
     };
     step.executed
         .insert(GLOBAL_LANE, u64::try_from(own.len()).unwrap_or(u64::MAX));
+    // The block's gate over its own signed inputs, before routing derives any digest from
+    // one (`specs/account_id_commitment.md` section 9.4, D2). Only an input it covers is
+    // routed. With the caller's held refusals, or with no gate (an unreadable policy, which
+    // the merge below or validation refuses at its own place), no own signed input is
+    // routed: such a block is never accepted, so its rescue counts are never used.
+    let checked = if held.is_empty() && (routing.has_lanes() || proposal.lane_merge().is_some()) {
+        crate::block::ValidBlock::gate_inputs_before_validation(
+            proposal,
+            view,
+            state.pipeline_parallelism().pool().as_deref(),
+        )
+    } else {
+        None
+    };
     if routing.has_lanes() {
         for entrypoint in own {
+            if !own_input_covered(entrypoint, checked.as_ref()) {
+                continue;
+            }
             let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(entrypoint));
             let lane = inputs.route(&accepted, height)?.ok_or_else(|| {
                 MergeError::Invalid("concrete dataspace has no active native execution lane".into())
@@ -398,6 +643,11 @@ fn expand_from_view<'state>(
         }
     }
     let Some(section) = proposal.lane_merge() else {
+        // The fresh gate's refusals are the block's held refusals without a merge too, so the
+        // rescue counts above and static validation see the same refusals.
+        if let Some(inputs) = checked {
+            held = inputs.into_refusals();
+        }
         return Ok(Expansion {
             state,
             generation,
@@ -405,6 +655,7 @@ fn expand_from_view<'state>(
             entrypoints: Vec::new(),
             contexts: Vec::new(),
             step,
+            held,
         });
     };
     if section.merged_count != 0 {
@@ -431,16 +682,37 @@ fn expand_from_view<'state>(
         request,
     )?;
     step.merges.clone_from(&section.merges);
-    // Candidates: the transactions of fresh merged blocks, in execution order.
-    let candidates = blocks
-        .into_iter()
-        .filter(|(_, stale, _)| !stale)
-        .filter_map(|(lane, _, block)| block.batch.map(|batch| (lane, batch.transactions)))
-        .flat_map(|(lane, transactions)| transactions.into_iter().map(move |tx| (lane, tx)))
-        .collect::<Vec<_>>();
-    if own.len().saturating_add(candidates.len()) > block_capacity(view.world()) {
+    let budget = MergeBudget::at(view.world(), height).ok_or_else(|| {
+        MergeError::Pending(format!(
+            "global height {height} has no scheduled parameters"
+        ))
+    })?;
+    // Candidates: the transactions of fresh merged blocks that fit a global block, in
+    // execution order. Own transactions and those blocks must fit the block's input slots.
+    let mut slots = own.len();
+    let mut candidates = Vec::new();
+    for (lane, stale, block) in blocks {
+        let Some(cost) = block
+            .batch
+            .as_ref()
+            .filter(|_| !stale)
+            .and_then(|batch| budget.slots(&block, batch))
+        else {
+            continue;
+        };
+        slots = slots.saturating_add(cost);
+        let transactions = block.batch.into_iter().flat_map(|batch| batch.transactions);
+        candidates.extend(transactions.map(|tx| (lane, tx)));
+    }
+    // SPEC: §13.4 HC818 — expansion bounds merged work by input slots, not inputs alone.
+    let slots = if cfg!(all(test, sumeragi_core_mutation = "HC818")) {
+        own.len().saturating_add(candidates.len())
+    } else {
+        slots
+    };
+    if slots > budget.capacity {
         return Err(MergeError::Invalid(
-            "the merged transactions exceed the block's capacity".into(),
+            "the merged work exceeds the block's input slots".into(),
         ));
     }
     let floor = candidates
@@ -454,8 +726,26 @@ fn expand_from_view<'state>(
             section.time_floor_ms
         )));
     }
-    let mut identities = MergeIdentityIndex::new(own, &candidates, &state.ivm_execution_budget())?;
+    // Certified lane candidates are independent of the proposed global prefix.
+    // Keep the full original scratch charge and all candidate checks, even when
+    // the prefix is refused. No candidate in that case can ever be materialized.
     let admission = Admissibility::of(view)?;
+    // Each candidate's own checks before its identity (time, L, W1 to W4, bundle and A)
+    // run before anything hashes or routes it. A refused candidate is dropped unhashed.
+    let mut identities = MergeIdentityIndex::new(
+        own,
+        &candidates,
+        |tx| admission.checks_before_identity(tx, proposal),
+        &state.ivm_execution_budget(),
+        checked.as_ref(),
+    )?;
+    if let Some(inputs) = checked {
+        held = inputs.into_refusals();
+    } else if held.is_empty() {
+        return Err(MergeError::RoutingDeferred(
+            ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+        ));
+    }
     let mut expansion = Expansion {
         state,
         generation,
@@ -463,13 +753,17 @@ fn expand_from_view<'state>(
         entrypoints: Vec::new(),
         contexts: Vec::new(),
         step,
+        held,
     };
     for (index, (lane, tx)) in candidates.into_iter().enumerate() {
-        // A signerless ballot routes to lane zero of the global chain only, so one a lane
-        // block carried fails the route check below and is dropped like any other
-        // inadmissible merged input (`specs/parliament_private_ballot_design.md` §3.6).
+        // A candidate refused before its identity was never hashed: drop it. A signerless
+        // ballot executes on lane zero of the global chain only, so one a lane block carried
+        // is dropped there like any other inadmissible merged input
+        // (`specs/parliament_private_ballot_design.md` §3.6).
+        let Some(cached) = identities.candidates.as_slice()[index] else {
+            continue;
+        };
         let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(&tx));
-        let cached = identities.candidates.as_slice()[index];
         let hash = cached.carrier;
         if inputs.route(&accepted, height)? != Some(lane)
             || view.has_entrypoint(hash)
@@ -514,6 +808,24 @@ fn expand_from_view<'state>(
     Ok(expansion)
 }
 
+/// Whether an own input of the proposal may be routed or hashed in the merge: a signed input
+/// (an external transaction or a reveal's inner transaction) only if `prefix`, the block's gate
+/// over the proposal's own signed inputs, covered it; a sealed commitment or a ballot always.
+fn own_input_covered(
+    entrypoint: &TransactionEntrypoint,
+    prefix: Option<&crate::tx::BlockInputsChecked<'_>>,
+) -> bool {
+    match entrypoint {
+        TransactionEntrypoint::External(tx) => prefix.is_some_and(|gate| gate.covers(tx)),
+        TransactionEntrypoint::SealedReveal(reveal) => {
+            prefix.is_some_and(|gate| gate.covers(reveal.signed_transaction()))
+        }
+        TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => {
+            true
+        }
+    }
+}
+
 /// The work identity checked by global static validation. This is distinct from
 /// the original carrier hash retained in `LaneResult` and Expansion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -548,15 +860,21 @@ struct MergeCandidateIdentity {
 
 /// Fixed original-budget scratch: linear source hashing, in-place O(N log N)
 /// key ordering and logarithmic lookups. No key or backing grows during admission.
+///
+/// Only inputs whose checks before identity passed are hashed: an own signed input the
+/// prefix gate covered, and a candidate that `gate` admits
+/// ([`Admissibility::checks_before_identity`]). Every other candidate has no identity.
 struct MergeIdentityIndex {
     rows: ChargedBuffer<(MergeWorkIdentity, bool)>,
-    candidates: ChargedBuffer<MergeCandidateIdentity>,
+    candidates: ChargedBuffer<Option<MergeCandidateIdentity>>,
 }
 impl MergeIdentityIndex {
     fn new(
         own: &[TransactionEntrypoint],
         candidates: &[(LaneId, TransactionEntrypoint)],
+        mut gate: impl FnMut(&TransactionEntrypoint) -> Result<bool, MergeError>,
         budget: &AllocationBudget,
+        prefix: Option<&crate::tx::BlockInputsChecked<'_>>,
     ) -> Result<Self, MergeError> {
         let count = own.len().checked_add(candidates.len()).ok_or_else(|| {
             MergeError::ResourceDeferred(iroha_allocation::AllocationRefusal::DemandOverflow.into())
@@ -565,9 +883,15 @@ impl MergeIdentityIndex {
         let mut cached =
             ChargedBuffer::new(candidates.len(), budget).map_err(merge_buffer_refusal)?;
         for entrypoint in own {
-            rows.push_reserved((MergeWorkIdentity::of(entrypoint), true));
+            if own_input_covered(entrypoint, prefix) {
+                rows.push_reserved((MergeWorkIdentity::of(entrypoint), true));
+            }
         }
         for (_, entrypoint) in candidates {
+            if !gate(entrypoint)? {
+                cached.push_reserved(None);
+                continue;
+            }
             let identity = MergeWorkIdentity::of(entrypoint);
             let replay_alias = match entrypoint {
                 TransactionEntrypoint::SealedReveal(reveal) => {
@@ -577,11 +901,11 @@ impl MergeIdentityIndex {
                 | TransactionEntrypoint::SealedCommitment(_)
                 | TransactionEntrypoint::AnonymousBallot(_) => None,
             };
-            cached.push_reserved(MergeCandidateIdentity {
+            cached.push_reserved(Some(MergeCandidateIdentity {
                 carrier: entrypoint.hash(),
                 work: identity,
                 replay_alias,
-            });
+            }));
             rows.push_reserved((identity, false));
         }
         rows.as_mut_slice().sort_unstable_by_key(|row| row.0);
@@ -626,11 +950,24 @@ fn merge_buffer_refusal(error: ChargedBufferError) -> MergeError {
     })
 }
 
+/// The original retirement carrier may still merge a prefix. A settlement hold
+/// keeps the record visible beyond that carrier without extending the window.
+fn merge_window_closed(record: &SumeragiLaneRecord, height: u64) -> bool {
+    !cfg!(all(test, sumeragi_core_mutation = "HC894"))
+        && record.retirement_height().is_some_and(|end| height > end)
+}
+
+/// The next merge rotation includes draining lanes until their final carrier.
+pub(super) fn in_merge_rotation(record: &SumeragiLaneRecord, height: u64) -> bool {
+    height > record.active_from && !merge_window_closed(record, height)
+}
+
 /// The merges a leader proposes at global height `height` over the committed state `view`
 /// (§4.2): per active lane, the next contiguous blocks its local store has committed, up to
-/// `max_merge_blocks` and the block's transaction capacity, and the merged transactions they
-/// reserve. Lanes take turns filling the capacity (rotating by height) so none starves; the
-/// merges themselves are listed in ascending lane order.
+/// `max_merge_blocks` and the block's input slots (`MergeBudget`), and the slots they
+/// reserve. Lanes take turns filling the slots (rotating by height) so none starves; the
+/// merges themselves are listed in ascending lane order. A fresh block too large for any
+/// global block takes no slot: it is merged without effect.
 ///
 /// # Errors
 /// Local storage, unavailable authenticated authority or resource refusal. Scheduler callers
@@ -651,22 +988,45 @@ pub fn propose<V: StateReadOnly>(
     else {
         return Ok(MergeProposal::default());
     };
-    let capacity = block_capacity(view.world());
     let lanes = view.world().sumeragi_lanes();
     let active = lanes
         .lanes
         .iter()
-        .filter(|record| height > record.active_from)
+        .filter(|record| in_merge_rotation(record, height))
         .collect::<Vec<_>>();
     if active.is_empty() {
         return Ok(MergeProposal::default());
     }
+    // A height without scheduled parameters has no proposal; its caller refuses to build.
+    let Some(budget) = MergeBudget::at(view.world(), height) else {
+        return Ok(MergeProposal::default());
+    };
+    let capacity = budget.capacity;
+    let fresh_capacity = capacity.saturating_sub(request.direct_inputs.unwrap_or_default());
     request.admit(&view.execution_budget())?;
     let start = usize::try_from(height % u64::try_from(active.len()).unwrap_or(1)).unwrap_or(0);
+    // Each authenticated frame costs a read even when its inputs have gone stale.
+    // Growing the backlog on every retry can exhaust the fixed build deadline
+    // indefinitely. A fresh replacement narrows the total prefix, preserving
+    // the rotating first lane's full input capacity for at least one frame.
+    // Never change the prefix budget on a retry of the same build request.
+    let per_lane = u64::from(policy.max_merge_blocks);
+    let mut remaining =
+        if request.build_view == 0 || cfg!(all(test, sumeragi_core_mutation = "HC883")) {
+            u64::MAX
+        } else {
+            per_lane
+                .checked_shr(u32::try_from(request.build_view).unwrap_or(u32::MAX))
+                .unwrap_or(0)
+                .max(1)
+        };
     let mut used = 0usize;
     let mut time_floor_ms = 0u64;
     let mut merges = Vec::new();
     for offset in 0..active.len() {
+        if remaining == 0 {
+            break;
+        }
         let record = active[(start + offset) % active.len()];
         let Some(from) = record.merged.height.checked_add(1) else {
             continue;
@@ -674,12 +1034,7 @@ pub fn propose<V: StateReadOnly>(
         let Some(tip) = source.tip(record.lane, &record.incarnation)? else {
             continue;
         };
-        let last = tip.min(
-            record
-                .merged
-                .height
-                .saturating_add(u64::from(policy.max_merge_blocks)),
-        );
+        let last = tip.min(record.merged.height.saturating_add(per_lane.min(remaining)));
         let mut end = None;
         for lane_height in from..=last {
             let Some(block) =
@@ -690,23 +1045,38 @@ pub fn propose<V: StateReadOnly>(
             let fresh = block
                 .batch
                 .as_ref()
-                .filter(|batch| !record.is_stale(batch.anchor_height, height))
-                .map_or(&[][..], |batch| batch.transactions.as_slice());
-            if used.saturating_add(fresh.len()) > capacity {
+                .filter(|batch| !record.is_stale(batch.anchor_height, height));
+            let fitting = fresh.and_then(|batch| Some((budget.slots(&block, batch)?, batch)));
+            let (cost, fresh) = match fitting {
+                // SPEC: §13.4 HC817 — the builder reserves a frame's bytes, not its inputs alone.
+                Some((_, batch)) if cfg!(all(test, sumeragi_core_mutation = "HC817")) => {
+                    (batch.transactions.len(), batch.transactions.as_slice())
+                }
+                Some((cost, batch)) => (cost, batch.transactions.as_slice()),
+                None => (0, &[][..]),
+            };
+            // Honor the first indivisible certified frame even when it was
+            // created before the reservation. Leave the rest of the prefix
+            // in its lane for later heights. Stale frames still cost no slots.
+            let next = used.saturating_add(cost);
+            if next > capacity || (used != 0 && cost != 0 && next > fresh_capacity) {
                 break;
             }
-            used = used.saturating_add(fresh.len());
+            used = next;
             time_floor_ms = time_floor_ms.max(time_floor(fresh));
-            end = Some((lane_height, block));
+            // Only the certified tip enters the proposal. Release this decoded batch
+            // before the next frame's independent authentication and decode.
+            end = Some((lane_height, block.block_hash.0, block.result.0));
         }
-        if let Some((to, block)) = end {
+        if let Some((to, tip_hash, tip_result)) = end {
+            remaining -= to - record.merged.height;
             merges.push(SumeragiLaneMerge {
                 lane: record.lane,
                 incarnation: record.incarnation,
                 from,
                 to,
-                tip_hash: block.block_hash.0,
-                tip_result: block.result.0,
+                tip_hash,
+                tip_result,
             });
         }
     }
@@ -741,8 +1111,9 @@ fn load(
 ) -> Result<Vec<(LaneId, bool, CommittedLaneBlock)>, MergeError> {
     let invalid =
         |lane: LaneId, reason: &str| MergeError::Invalid(format!("lane {lane}: {reason}"));
+    // Check the entire list before consulting storage. A missing earlier
+    // prefix must not mask a later reference past its retirement carrier.
     let mut previous: Option<LaneId> = None;
-    let mut blocks = Vec::new();
     for merge in merges {
         let lane = merge.lane;
         if previous.is_some_and(|previous| previous >= lane) {
@@ -758,6 +1129,9 @@ fn load(
         if height <= record.active_from {
             return Err(invalid(lane, "the lane is not active yet"));
         }
+        if merge_window_closed(record, height) {
+            return Err(invalid(lane, "the lane merge window has closed"));
+        }
         if record.merged.height.checked_add(1) != Some(merge.from) || merge.is_empty() {
             return Err(invalid(
                 lane,
@@ -767,6 +1141,13 @@ fn load(
         if merge.len() > u64::from(policy.max_merge_blocks) {
             return Err(invalid(lane, "the range exceeds max_merge_blocks"));
         }
+    }
+    let mut blocks = Vec::new();
+    for merge in merges {
+        let lane = merge.lane;
+        let record = lanes
+            .lane(lane)
+            .ok_or_else(|| invalid(lane, "no such lane"))?;
         if !source
             .execution_wait_for(lane, &merge.incarnation, merge.to, wait, request)
             .map_err(MergeError::Storage)?
@@ -825,6 +1206,65 @@ impl<'policy> Admissibility<'policy> {
         })
     }
 
+    /// The candidate's checks that precede its identity at the block's creation time
+    /// (`specs/account_id_commitment.md` section 9.4, D2): its creation time, then for a
+    /// signed transaction or a reveal's inner transaction the checks before step S (the
+    /// envelope checks, L, W1 to W4 with the bundle checks, and A), for a sealed commitment
+    /// its checks before its key is decoded. No lane carries a ballot, so one is refused here,
+    /// unhashed. `Ok(false)` drops the candidate; a local refusal defers the merge.
+    fn checks_before_identity(
+        &self,
+        tx: &TransactionEntrypoint,
+        block: &SignedBlock,
+    ) -> Result<bool, MergeError> {
+        let now = block.header().creation_time();
+        if tx
+            .creation_time_ms()
+            .is_some_and(|created| Duration::from_millis(created) >= now)
+        {
+            return Ok(false);
+        }
+        let verdict = match tx {
+            TransactionEntrypoint::AnonymousBallot(_) => return Ok(false),
+            TransactionEntrypoint::External(signed) => AcceptedTransaction::pre_signature_checks(
+                crate::tx::Candidate::bare(signed),
+                &self.network,
+                self.max_clock_drift,
+                self.limits,
+                self.policy,
+                now,
+            )
+            .map(drop),
+            TransactionEntrypoint::SealedReveal(reveal) => {
+                AcceptedTransaction::pre_signature_checks(
+                    crate::tx::Candidate::bare(reveal.signed_transaction()),
+                    &self.network,
+                    self.max_clock_drift,
+                    self.limits,
+                    self.policy,
+                    now,
+                )
+                .map(drop)
+            }
+            TransactionEntrypoint::SealedCommitment(commitment) => {
+                crate::tx::sealed_commitment_checks_before_identity(
+                    commitment,
+                    &self.network,
+                    self.policy,
+                )
+            }
+        };
+        match verdict {
+            Ok(()) => Ok(true),
+            Err(error) => match error.into_execution_deferred() {
+                Ok(original) => Err(MergeError::RoutingDeferred(original)),
+                Err(_completed) => Ok(false),
+            },
+        }
+    }
+
+    /// Full admission of a candidate whose checks before identity passed
+    /// ([`Self::checks_before_identity`]), at the block's creation time.
     fn admits(&self, tx: &TransactionEntrypoint, block: &SignedBlock) -> Result<bool, MergeError> {
         let now = block.header().creation_time();
         if tx
@@ -840,7 +1280,7 @@ impl<'policy> Admissibility<'policy> {
             self.limits,
             self.policy,
             now,
-            false,
+            None,
         ) {
             Ok(_) => {}
             Err(error) => match error.into_execution_deferred() {
@@ -865,6 +1305,10 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use tests::with_original_lane_merge_fixture;
+#[cfg(test)]
+pub(in crate::sumeragi) use tests::{
+    advance_retirement, assert_original_burn, paid_instruction, retirement_fixture,
+};
 
 #[cfg(test)]
 #[path = "merge_storage_tests.rs"]

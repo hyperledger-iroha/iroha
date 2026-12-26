@@ -34,6 +34,8 @@ macro_rules! spec {
 spec!(ACCOUNTS, "explorer_accounts", 40, ["id"], true, [
     "id" => Text, "network_prefix" => Number, "owned_domains" => Number,
     "owned_assets" => Number, "owned_nfts" => Number,
+    // The three-state controller object (`specs/account_id_commitment.md` section 7.1).
+    "controller" => Json,
 ]);
 spec!(DOMAINS, "explorer_domains", 41, ["id"], true, [
     "id" => Text, "logo" => Text, "owned_by" => Text, "accounts" => Number,
@@ -1132,13 +1134,77 @@ mod tests {
         assert_eq!(finished.next_cursor, None);
         assert!(!finished.owner_refused && !finished.retried_with_a_larger_owner);
 
-        // A budget that cannot read even the first row is the request's own refusal,
-        // never an empty advancing page, and it marks the owner as well.
-        assert!(
-            serve_block_feed(&state, &request, Some(cost[0] / 2))
+        // A first block larger than a full page's source share is a one-row page whose
+        // continuation passes it. The owner is marked, so a larger one is tried first.
+        let large = serve_block_feed(&state, &request, Some(cost[0] / 2))
+            .await
+            .expect("the first row borrows the unused output reserve");
+        assert_eq!(large.heights, [3]);
+        assert!(large.owner_refused && large.retried_with_a_larger_owner);
+        let passed = serve_block_feed(
+            &state,
+            &request
+                .clone()
+                .cursor(large.next_cursor.expect("continuation at height 2")),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(passed.heights, [2, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_block_walk_by_cursor_passes_a_large_block_in_the_middle_of_the_chain() {
+        use crate::history_producer::HistoryProducerOwner;
+        use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+        use iroha_data_model::Registrable as _;
+        use std::num::NonZeroUsize;
+
+        let alice = iroha_test_samples::ALICE_ID.clone();
+        let account = iroha_data_model::account::Account::new(alice.clone()).build(&alice);
+        let world = iroha_core::state::World::with([], [account], []);
+        let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
+        chain.commit(Vec::new());
+        let large =
+            chain.sign(
+                &iroha_test_samples::ALICE_KEYPAIR,
+                [iroha_data_model::isi::Log::new(
+                    iroha_data_model::Level::INFO,
+                    "x".repeat(16 * 1024),
+                )
+                .into()],
+                2_500,
+            );
+        chain.commit(vec![large]);
+        chain.commit(Vec::new());
+        chain.commit(Vec::new());
+        let state = Arc::clone(chain.state());
+        let measured = HistoryProducerOwner::for_test();
+        measured
+            .scope(|| {
+                state.read_canonical_history_block(
+                    NonZeroUsize::new(3).unwrap(),
+                    &measured.canonical_history_budget(),
+                )
+            })
+            .unwrap();
+        let cost =
+            usize::try_from(measured.allocation_context().consumed_allocated_bytes()).unwrap();
+
+        // A full page's source share is one byte too small for the block at height 3.
+        let mut request = ListQuery::new().limit(100);
+        let mut heights = Vec::new();
+        for _page in 0..5 {
+            let page = serve_block_feed(&state, &request, Some(cost - 1))
                 .await
-                .is_err()
-        );
+                .expect("no block of the chain ends the walk");
+            heights.extend(page.heights);
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            request = request.cursor(cursor);
+        }
+        assert_eq!(heights, [5, 4, 3, 2, 1]);
     }
 
     #[tokio::test]
@@ -1443,7 +1509,7 @@ mod tests {
             "items": [
                 {"id":"direct", "owning_domain":null, "owning_dataspace":"8648377547929788715"},
                 {"id":"adjacent", "owning_domain":null, "owning_dataspace":"8648377547929788716"},
-                {"id":"domain", "owning_domain":"treasury.bpng", "owning_dataspace":null}
+                {"id":"domain", "owning_domain":"treasury.paynet", "owning_dataspace":null}
             ],
             "pagination":{"next_cursor":null}
         })).expect("filtered definitions");

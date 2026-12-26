@@ -5,7 +5,7 @@ use crate::session::{CompileOutput, CompileRequest, CompilerSession};
 pub(super) fn compile(source: &str, original: bool) -> CompileOutput {
     crate::session::run_with_compiler_stack(|| {
         let build = || {
-            CompilerSession::c10()
+            CompilerSession::default()
                 .build(CompileRequest {
                     source,
                     source_name: Some("numeric_zero.ko"),
@@ -59,8 +59,8 @@ pub(super) fn assert_metadata(before: &CompileOutput, after: &CompileOutput) {
         after.report.access_hint_diagnostics
     );
 }
-fn seed(isa: Isa) -> (Block, Vec<u8>) {
-    let mut block = Block::new(isa, 0);
+fn seed() -> (Block, Vec<u8>) {
+    let mut block = Block::new(0);
     let mut code = Vec::new();
     block.emit_trap_inputs(&mut code).unwrap();
     assert_eq!(code.len(), 12);
@@ -68,11 +68,11 @@ fn seed(isa: Isa) -> (Block, Vec<u8>) {
 }
 #[test]
 fn same_block_reuses_only_exact_zero_inputs_across_original_numeric_kernel_and_stores() {
-    let (mut block, mut code) = seed(Isa::C10);
-    push_syscall(Isa::C10, &mut code, syscalls::SYSCALL_QUANTITY_ADD);
+    let (mut block, mut code) = seed();
+    push_syscall(&mut code, syscalls::SYSCALL_QUANTITY_ADD);
     push_word(&mut code, encode_addi(10, 11, 0).unwrap());
     push_word(&mut code, encode_store64_rv(2, 10, 0).unwrap());
-    push_syscall(Isa::C10, &mut code, syscalls::SYSCALL_QUANTITY_LT);
+    push_syscall(&mut code, syscalls::SYSCALL_QUANTITY_LT);
     let end = code.len();
     block.emit_trap_inputs(&mut code).unwrap();
     assert_eq!(code.len(), end);
@@ -86,7 +86,7 @@ fn actual_alu_split_spill_and_parallel_move_destinations_invalidate_each_allocat
             encode_load64_rv(register, 2, 0).unwrap(),
             encoding::wide::encode_rr(instruction::wide::arithmetic::CMOV, register, 10, 11),
         ] {
-            let (mut block, mut code) = seed(Isa::C10);
+            let (mut block, mut code) = seed();
             push_word(&mut code, word);
             let end = code.len();
             block.emit_trap_inputs(&mut code).unwrap();
@@ -100,14 +100,14 @@ fn actual_alu_split_spill_and_parallel_move_destinations_invalidate_each_allocat
 }
 #[test]
 fn literal_loads_invalidate_their_exact_destination() {
-    for isa in [Isa::Baseline, Isa::C10] {
-        let literals = LiteralPool::new(isa);
+    {
+        let literals = LiteralPool::new();
         for key in [
             DataKey::I64(9),
             DataKey::Pointer(DataRefKind::Int, "9".into()),
         ] {
             for register in [10, 12, 13, 14, 27] {
-                let (mut block, mut code) = seed(isa);
+                let (mut block, mut code) = seed();
                 emit_literal_load(&mut code, &literals, register, key.clone());
                 let end = code.len();
                 block.emit_trap_inputs(&mut code).unwrap();
@@ -128,15 +128,15 @@ fn pending_calls_control_unknown_syscalls_and_new_blocks_keep_all_original_zero_
         encoding::wide::encode_scall(syscalls::SYSCALL_STATE_GET),
         0xff00_0000,
     ] {
-        let (mut block, mut code) = seed(Isa::C10);
+        let (mut block, mut code) = seed();
         push_word(&mut code, word);
         let end = code.len();
         block.emit_trap_inputs(&mut code).unwrap();
         assert_eq!(code.len() - end, 12);
     }
-    let (_, mut code) = seed(Isa::C10);
+    let (_, mut code) = seed();
     let end = code.len();
-    let mut next = Block::new(Isa::C10, end);
+    let mut next = Block::new(end);
     next.emit_trap_inputs(&mut code).unwrap();
     assert_eq!(code.len() - end, 12);
 }
@@ -208,7 +208,7 @@ fn actual_dlmm_zero_staging_measures_complete_artifact_and_preserves_full_fee_ca
 #[test]
 fn literal_loads_invalidate_new_writes_after_many_prior_loads() {
     let mut code = Vec::new();
-    let literals = LiteralPool::new(Isa::C10);
+    let literals = LiteralPool::new();
     // These earlier literal loads precede this block's first public-zero fact.
     for value in 0..128 {
         emit_literal_load(
@@ -218,7 +218,7 @@ fn literal_loads_invalidate_new_writes_after_many_prior_loads() {
             DataKey::Pointer(DataRefKind::Int, value.to_string()),
         );
     }
-    let mut block = Block::new(Isa::C10, code.len());
+    let mut block = Block::new(code.len());
     block.emit_trap_inputs(&mut code).unwrap();
     for register in [10, 12, 27, 14] {
         emit_literal_load(
@@ -249,7 +249,7 @@ fn literal_loads_invalidate_new_writes_after_many_prior_loads() {
         13,
         DataKey::Pointer(DataRefKind::Int, "0".to_owned()),
     );
-    push_syscall(Isa::C10, &mut code, syscalls::SYSCALL_QUANTITY_LT);
+    push_syscall(&mut code, syscalls::SYSCALL_QUANTITY_LT);
     let second = code.len();
     block.emit_trap_inputs(&mut code).unwrap();
     assert_eq!(code.len() - second, 4);
@@ -257,7 +257,7 @@ fn literal_loads_invalidate_new_writes_after_many_prior_loads() {
         u32::from_le_bytes(code[second..].try_into().unwrap()),
         encode_addi(13, 0, 0).unwrap()
     );
-    push_syscall(Isa::C10, &mut code, syscalls::SYSCALL_QUANTITY_ADD);
+    push_syscall(&mut code, syscalls::SYSCALL_QUANTITY_ADD);
     let third = code.len();
     block.emit_trap_inputs(&mut code).unwrap();
     assert_eq!(code.len(), third);
@@ -265,7 +265,7 @@ fn literal_loads_invalidate_new_writes_after_many_prior_loads() {
 
 #[test]
 fn scanned_public_zero_writes_never_establish_trap_input_facts() {
-    let (mut block, mut code) = seed(Isa::C10);
+    let (mut block, mut code) = seed();
     for register in 12..=14 {
         push_word(&mut code, encode_addi(register, 0, 0).unwrap());
     }
@@ -286,7 +286,7 @@ fn skipped_path_zero_writes_cannot_reestablish_facts_after_control_or_pending_ca
         encode_nop(),
         0xff00_0000,
     ] {
-        let (mut block, mut code) = seed(Isa::C10);
+        let (mut block, mut code) = seed();
         push_word(&mut code, encode_addi(12, 0, 5).unwrap());
         // The taken BEQ targets the end of these three zero assignments. A
         // linear byte scan encounters them, but actual execution skips them.
@@ -294,13 +294,13 @@ fn skipped_path_zero_writes_cannot_reestablish_facts_after_control_or_pending_ca
         for register in 12..=14 {
             push_word(&mut code, encode_addi(register, 0, 0).unwrap());
         }
-        push_syscall(Isa::C10, &mut code, syscalls::SYSCALL_QUANTITY_LT);
+        push_syscall(&mut code, syscalls::SYSCALL_QUANTITY_LT);
         let end = code.len();
         block.emit_trap_inputs(&mut code).unwrap();
         assert_eq!(code.len() - end, 12);
         assert_eq!(code[end..], code[..12]);
         assert_eq!(block.zero, 7);
-        push_syscall(Isa::C10, &mut code, syscalls::SYSCALL_QUANTITY_ADD);
+        push_syscall(&mut code, syscalls::SYSCALL_QUANTITY_ADD);
         let next = code.len();
         block.emit_trap_inputs(&mut code).unwrap();
         assert_eq!(code.len(), next);

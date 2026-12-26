@@ -9,28 +9,24 @@ This document describes the first-release implementation. ABI version 1 is the o
 ## Program format
 
 - Every executable instruction is one naturally aligned 32-bit little-endian word.
-- Program loading validates metadata, instruction boundaries, opcodes, indexed literals, syscall
-  policy, and the terminating HALT before execution.
+- Program loading validates metadata, instruction boundaries, opcodes, indexed literals and
+  syscall policy. Generic programs can terminate with `HALT`. Contracts must return through
+  `JALR r0, r1, 0`. Executing `HALT` in a protected contract raises `ControlFlowViolation`.
 - Compact 16-bit and mixed-width instruction streams are rejected.
-- Two engines share this format, each selected by an authenticated profile
-  ([profiles record](../../../specs/runtime/ivm_baseline_and_c10_profiles.md)). ABI V1 as every root
-  selects it runs the frozen baseline engine: a 49-byte header whose mode bits are ZK and VECTOR
-  (unknown bits are invalid metadata) and whose positive `max_cycles` is the invocation's cycle
-  budget; 256 registers; 8-bit `SCALL` plus the 24-bit `SYSTEM`/`SCALLX` form; 90 opcodes including
-  vector, cryptographic and zero-knowledge ones ([opcodes](opcodes.md)).
-- The C10 profile (the runtime lifecycle profile now, its own ABI V1 addition in phase 5) has a
-  48-byte header whose only mode bit is ZK and whose `max_cycles` field is the ZK trace bound,
+- All [host profiles](../../../specs/runtime/ivm_host_profiles.md) share one
+  48-byte header. Its only mode bit is ZK and `max_cycles` is the ZK trace bound,
   nonzero exactly when the ZK bit is set; gas, supplied by the caller, is its only execution budget.
   It has 32 registers; five-bit register fields; signed 14-bit immediates, displacements and branch
   offsets; signed 19-bit `JAL` and 24-bit `JMP`/`JALS` word offsets; one 24-bit `SCALL`; reserved
   operand bits must be zero. It admits 58 opcodes (scalar arithmetic, 64-bit memory, typed
   literals, control flow and host calls); hashing and signature verification are syscalls.
-- Prepared programs cache validated decode results. The execution loop consumes the canonical
-  prepared representation directly; there is no compatibility decoder or alternate interpreter.
+- Prepared programs cache validated decode results. Transaction admission checks the committed
+  byte and instruction limits against the executable region, excluding the header, contract
+  interface and literal table. It counts each four-byte word once, including on cache hits.
 
 ## Registers and memory
 
-IVM has 256 64-bit registers. r0 is hardwired to zero. In ZK mode each register also carries a
+IVM has 32 64-bit registers. r0 is hardwired to zero. In ZK mode each register also carries a
 privacy tag, and instructions either propagate compatible tags or trap before a private value can
 affect a public control-flow or host boundary.
 
@@ -54,8 +50,11 @@ owner. Dropping a cache entry does not refund another VM's live borrower. Native
 collection capacities and conservative B-tree node bounds account for cache
 indexes; index storage is physically freed when retention is denied.
 
-Contract and user-provided executor runtime leases restore their baseline on
-return, error and unwind. Pooled memory
+Core skips the runtime snapshot for contract and generic checkouts when
+retention is disabled, the artifact or summary is absent, or the idle slot
+is already occupied. These VMs are dropped after use. Eligible checkouts
+still propagate template allocation failures as local deferrals. Reusable
+leases restore their baseline on return, error and unwind. Pooled memory
 images, register/memory Merkle arrays and call-frame storage carry independent
 owners. Checkout moves uniquely owned runtime storage into active accounting;
 shared immutable owners keep their retention charge. Admission never waits for
@@ -89,7 +88,8 @@ resident total, the peak measured reservation, and the number of active owners
 with an unmeasured dynamic footprint. Metadata which cannot be
 normalized into a measured Norito owner remains valid and uncacheable. Embedded
 trigger descriptors currently remain uncacheable because independently cloned
-JSON backing can outlive their aggregate metadata owner.
+JSON backing can outlive their aggregate metadata owner. Core skips insertion
+of unmeasured contracts before evicting unrelated prepared artifacts or idle VMs.
 Cache-control blocks, shard arrays and eviction-registry capacity remain active
 infrastructure when retention is disabled. TODO: Complete active scratch
 ownership/admission and borrowed/evicted observability before treating these
@@ -114,10 +114,7 @@ Each opcode has one gas rule in its engine's schedule ([gas model](../../../spec
 Cryptographic and staged syscall work is charged before bounded parsing or expensive host work.
 Hardware selection and block scheduling are never consensus-metered.
 
-Under the baseline engine (ABI V1) the header `max_cycles` is required, bounded by the available
-fuel and the committed ceiling, and converted into the invocation's gas limit; vector costs scale
-with the declared logical vector length, and nested calls share the parent's cycle allowance.
-Under the C10 profile gas is the only execution budget: the caller supplies it (transaction limit
+The caller supplies the gas budget (transaction limit
 within the remaining block budget) and a nested invocation draws from its parent's remaining gas;
 no header field converts into gas, only the terminating HALT is free, and the header `max_cycles`
 field is the ZK trace bound only: a ZK run traps `ExceededMaxCycles` when its cycles reach it and
@@ -137,11 +134,9 @@ release gates remain open in the [completion record](../../../specs/kotodama_ivm
 
 ## Hardware acceleration
 
-The baseline engine's VECTOR mode enables logical vector opcodes, whose lane count is part of
-program metadata and capped by ABI policy; the C10 instruction set has no vector or cryptographic
-opcodes. Scalar, SIMD, Metal and CUDA implementations, whether behind opcodes or host-side helpers
-(Merkle hashing, syscall primitives, proof tooling), must return byte-for-byte identical outputs. Runtime feature detection selects only a
-throughput implementation; a deterministic scalar fallback remains authoritative.
+SIMD, Metal and CUDA accelerate host-side hashing, syscall primitives and proof tooling.
+Each run scopes its SIMD selection to the current thread and restores the previous selection
+on return or unwind. Accelerated paths must match the deterministic scalar implementation.
 
 Optional acceleration can fail closed or fall back without changing opcodes, gas, traps, register
 values, memory, or proofs. Qualification tests compare available accelerated paths with the scalar
@@ -184,9 +179,22 @@ as alternate execution paths.
 - Runtime state mutation uses safe Rust; acceleration-specific unsafe code is isolated behind
   parity-tested helpers and deterministic fallbacks.
 
+### Optional memory access histories
+
+Production VMs retain no read ranges or write payloads per access. Tests and
+diagnostic tools can call `IVM::attach_access_logs()` or
+`Memory::attach_access_logs()` before the accesses they need to inspect.
+Unattached memories return empty read and write snapshots. Reattaching keeps
+the current rows. Clearing the histories preserves the observer, so observed
+VMs cannot return to a production runtime pool.
+
+These histories grow with the number of accesses. They are independent of
+call-frame initialization, Merkle dirty tracking, physical access diagnostics,
+gas and protocol trace commitments.
+
 ### Write-log allocation custody
 
-Memory records writes through private row and payload owners. Row growth and payload
+An attached log records writes through private row and payload owners. Row growth and payload
 copying are reserved before guest bytes or output cursors change. Each payload is
 scrubbed on final drop, and clearing the log retains the charged row capacity.
 `Memory::try_write_log_snapshot` returns an independently owned immutable snapshot;
@@ -225,7 +233,7 @@ resume it as though the failed attempt were a successful instruction.
 
 ### Read-log allocation custody
 
-Reads use a specific row owner. State-owned Memory reserves the complete next
+An attached read log has a row owner. State-owned Memory reserves the next
 row array from its original finite execution pool before allocation, diagnostic
 publication or caller output. The old array stays charged while its initialized
 ranges are copied to the replacement. Diagnostic refusal discards that replacement
@@ -243,9 +251,9 @@ charge, and budget shrink or eviction cannot refund live backing.
 
 Memory defers allocation-release callbacks until the read-log mutex has released,
 including diagnostic refusal and unwind. Invalid address/alignment errors still
-precede row admission. Ordinary guest loads, unprepared instruction fetches and
-trusted call-result reads retain their existing tracking rules; quote-only
-inspection and prepared diagnostic fetches remain separate. Allocation refusal
+precede row admission. Attached logs track ordinary guest loads, unprepared
+instruction fetches and trusted call-result reads. Quote-only inspection and
+prepared diagnostic fetches remain separate. Allocation refusal
 uses the existing operational deferral and attempt rollback boundary, without
 changing gas schedules or transaction validity. TLV/numeric decoders and signature
 preflight/verification retain the complete operational error instead of reporting

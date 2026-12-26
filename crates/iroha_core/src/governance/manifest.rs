@@ -2677,11 +2677,20 @@ mod tests {
     };
     use iroha_model_base::name::Name;
     use iroha_primitives::nonzero;
-    use iroha_test_samples::{ALICE_ID, BOB_ID};
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
     use std::{path::PathBuf, str::FromStr};
     use tempfile::tempdir;
     fn account_id_literal(account: &AccountId) -> String {
         account.to_string()
+    }
+    /// The consensus peer of a sample validator, from its sample key pair: the account ID
+    /// commits to the key, so the key is not read from it.
+    fn sample_validator_peer(validator: &AccountId) -> PeerId {
+        [&*ALICE_KEYPAIR, &*BOB_KEYPAIR]
+            .into_iter()
+            .find(|pair| validator.bind_signer_key(pair.public_key()).is_ok())
+            .map(|pair| PeerId::from(pair.public_key().clone()))
+            .expect("manifest test validators are sample accounts")
     }
     fn authority_rules_for_test(
         validators: Vec<AccountId>,
@@ -2691,7 +2700,7 @@ mod tests {
             .iter()
             .map(|validator| ManifestValidatorBinding {
                 validator: validator.clone(),
-                peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+                peer_id: sample_validator_peer(validator),
                 torii_url: None,
             })
             .collect();
@@ -2726,7 +2735,7 @@ mod tests {
         quorum: u32,
         allow_runtime_upgrade: bool,
     ) -> LaneManifestRegistry {
-        let peer_id = PeerId::from(validator.expect_single_signatory().clone());
+        let peer_id = sample_validator_peer(&validator);
         let rules = GovernanceRules {
             version: 1,
             validators: vec![validator.clone()],
@@ -3558,7 +3567,7 @@ mod tests {
             .insert("parliament".to_string(), ConfigGovernanceModule::default());
         let dir = tempdir().expect("tmp dir");
         let path = dir.path().join("gov.manifest.json");
-        let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
+        let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
         fs::write(
             &path,
             format!(
@@ -3592,7 +3601,7 @@ mod tests {
         let dir = tempdir().expect("tmp dir");
         let path = dir.path().join("gov.manifest.json");
         let alice = account_id_literal(&ALICE_ID);
-        let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
+        let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
         fs::write(
             &path,
             format!(
@@ -3641,7 +3650,7 @@ mod tests {
             .modules
             .insert("parliament".to_string(), ConfigGovernanceModule::default());
         let alice = account_id_literal(&ALICE_ID);
-        let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
+        let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
         let cases = [
             r#"{"lane":"gov","governance":"parliament","validatorz":[]}"#.to_owned(),
             format!(
@@ -3688,8 +3697,8 @@ mod tests {
         let path = dir.path().join("gov.manifest.json");
         let alice = account_id_literal(&ALICE_ID);
         let bob = account_id_literal(&BOB_ID);
-        let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        let bob_peer = PeerId::from(BOB_ID.expect_single_signatory().clone());
+        let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
+        let bob_peer = PeerId::from(BOB_KEYPAIR.public_key().clone());
         fs::write(
             &path,
             format!(
@@ -3836,8 +3845,8 @@ mod tests {
         let dir = tempdir().expect("tmp dir");
         let alice = account_id_literal(&ALICE_ID);
         let bob = account_id_literal(&BOB_ID);
-        let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        let bob_peer = PeerId::from(BOB_ID.expect_single_signatory().clone());
+        let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
+        let bob_peer = PeerId::from(BOB_KEYPAIR.public_key().clone());
         let manifest_body = format!(
             r#"{{
             "lane": "%ALIAS%",
@@ -4108,7 +4117,7 @@ mod tests {
         let dir = tempdir().expect("tmp dir");
         let path = dir.path().join("gov.manifest.json");
         let alice = account_id_literal(&ALICE_ID);
-        let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
+        let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
         for rejected in [
             "not-a-url-REJECTED_INPUT_MARKER",
             "https://operator:REJECTED_INPUT_MARKER@validator.example",
@@ -4185,8 +4194,8 @@ mod tests {
         let dir = tempdir().expect("tmp dir");
         let path = dir.path().join("gov.manifest.json");
         let alice = account_id_literal(&ALICE_ID);
-        let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
-        let bob_peer = PeerId::from(BOB_ID.expect_single_signatory().clone());
+        let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
+        let bob_peer = PeerId::from(BOB_KEYPAIR.public_key().clone());
         fs::write(
             &path,
             format!(
@@ -4221,7 +4230,7 @@ mod tests {
         let path = dir.path().join("gov.manifest.json");
         let alice = account_id_literal(&ALICE_ID);
         let bob = account_id_literal(&BOB_ID);
-        let alice_peer = PeerId::from(ALICE_ID.expect_single_signatory().clone());
+        let alice_peer = PeerId::from(ALICE_KEYPAIR.public_key().clone());
         fs::write(
             &path,
             format!(

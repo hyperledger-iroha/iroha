@@ -1,4 +1,4 @@
-//! G3 runtime preparation and its distinct selected, bounded result owner (N14).
+//! G3 Parliament preparation and its distinct selected, bounded result owner (N14).
 //!
 //! Candidate certificates are never listed and are refused again before reading an effect.
 //! The native output grammar has no G3 receipt. A production certificate's effect is
@@ -19,11 +19,25 @@
 //! table, so a root that installed an older family descriptor keeps the original refusal.
 //!
 //! Execution still needs, all together: a production purpose (the qualified ballot authority,
-//! P1, or a deployment's network-bootstrap authority) and the composed service.
+//! P1, or a deployment's network-bootstrap authority for runtime upgrades only) and the
+//! composed service. SCCP additionally checks its own selected accounting and authority.
 
 use super::*;
 use crate::execution_attempt::ExecutionAttemptError;
+use crate::governance::parliament_anonymous::supports_production_effect;
 use iroha_data_model::governance::types::ProposalKind;
+
+mod sccp;
+
+/// The same eligibility for the keeper, the segment snapshot and the live recheck.
+pub(super) fn due_ms(attempt: &Attempt) -> Option<u64> {
+    if !supports_production_effect(attempt.proposal()) {
+        return None;
+    }
+    attempt.purpose().admits(attempt.proposal()).ok()?;
+    attempt.purpose().require_production().ok()?;
+    attempt.enactment_due_ms()
+}
 
 pub(super) fn items(
     attempts: &[(GovernanceAttemptId, &Attempt)],
@@ -32,10 +46,7 @@ pub(super) fn items(
     attempts
         .iter()
         .filter_map(|(id, attempt)| {
-            if !matches!(attempt.proposal(), ProposalKind::RuntimeUpgrade(_)) {
-                return None;
-            }
-            let due_ms = attempt.enactment_due_ms()?;
+            let due_ms = due_ms(attempt)?;
             (due_ms <= now_ms).then_some(GovernancePassItemV1::EnactParliament {
                 due_ms,
                 attempt: *id,
@@ -44,9 +55,8 @@ pub(super) fn items(
         .collect()
 }
 
-pub(super) fn live(attempt: &Attempt, due_ms: u64) -> bool {
-    matches!(attempt.proposal(), ProposalKind::RuntimeUpgrade(_))
-        && attempt.enactment_due_ms() == Some(due_ms)
+pub(super) fn live(attempt: &Attempt, due: u64) -> bool {
+    due_ms(attempt) == Some(due)
 }
 
 /// The root selects no G3 result owner, so no current result profile can commit the
@@ -220,24 +230,43 @@ fn with_prepared<'state, R>(
             "a network-bootstrap attempt names no activated bootstrap certificate",
         ));
     }
-    let ProposalKind::RuntimeUpgrade(proposal) = attempt.proposal() else {
-        return Err(PassError::World(
-            "G3 runtime item names another proposal kind",
-        ));
+    enum Effect<'a> {
+        Runtime(&'a iroha_data_model::governance::types::RuntimeUpgradeProposal),
+        Sccp(sccp::Authenticated<'a>),
+    }
+    let (head, effect) = match attempt.proposal() {
+        ProposalKind::RuntimeUpgrade(proposal) => (
+            crate::runtime::change_set::anonymous::expected_head(proposal, &tx),
+            Effect::Runtime(proposal),
+        ),
+        ProposalKind::SccpRouteGovernance(_) => {
+            let effect = sccp::authenticate(&mut tx, &attempt, id, at)?;
+            (
+                crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(
+                    attempt.proposal(),
+                    &tx,
+                ),
+                Effect::Sccp(effect),
+            )
+        }
+        _ => return Err(PassError::World("no G3 owner for this proposal kind")),
     };
-    let observed =
-        crate::runtime::change_set::anonymous::expected_head(proposal, &tx).map_err(|error| {
-            match error {
-                ExecutionAttemptError::Deferred(original) => PassError::Execution(original),
-                ExecutionAttemptError::Rejected(_) => {
-                    PassError::World("runtime certificate subject head is invalid")
-                }
-            }
-        })?;
+    let observed = head.map_err(|error| match error {
+        ExecutionAttemptError::Deferred(original) => PassError::Execution(original),
+        ExecutionAttemptError::Rejected(_) => {
+            PassError::World("Parliament certificate subject head is invalid")
+        }
+    })?;
     if observed != attempt.expected_head() {
         attempt.mark_superseded(id, at, observed)?;
     } else {
-        match crate::runtime::change_set::anonymous::enact(&mut tx, proposal) {
+        let result = match effect {
+            Effect::Runtime(proposal) => {
+                crate::runtime::change_set::anonymous::enact(&mut tx, proposal)
+            }
+            Effect::Sccp(approved) => approved.enact(&mut tx)?,
+        };
+        match result {
             Ok(()) => attempt.mark_enacted(id, at)?,
             Err(ExecutionAttemptError::Deferred(original)) => {
                 return Err(PassError::Execution(original));
@@ -260,7 +289,7 @@ fn with_prepared<'state, R>(
     receipt
         .validate()
         .map_err(|_| PassError::World("runtime enactment produced an invalid receipt"))?;
-    store_attempt(&mut tx.world, id, attempt);
+    store_pass_attempt(&mut tx, id, attempt)?;
     tx.require_storage_admission().map_err(PassError::Storage)?;
     // Deliberately no tx.apply(): only the selected result owner applies it, after admission.
     consume(PreparedRuntimeEnactment {
@@ -310,7 +339,7 @@ mod tests {
     // The separate candidate test below exercises the original certificate owner itself.
     fn cursor_before_g3(block: &mut StateBlock<'_>, exhaust: bool) -> SharedGovernancePassV1 {
         use GovernancePassSegmentV1 as Segment;
-        let mut pass = SharedGovernancePassV1::begin::<PassError>(block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(block).unwrap();
         pass.run_segment::<PassError>(
             block,
             Segment::G1,
@@ -471,7 +500,7 @@ mod tests {
         drop(block);
 
         let mut block = state.block(header(5, 300_000));
-        let mut pass = SharedGovernancePassV1::begin::<PassError>(&block).unwrap();
+        let mut pass = SharedGovernancePassV1::begin(&block).unwrap();
         let remaining = pass.remaining();
         let ordinary = GovernancePassItemV1::HeightProgress;
         assert_eq!(
@@ -582,6 +611,36 @@ mod tests {
     }
 
     #[test]
+    fn sccp_g3_effect_support_does_not_confer_production_authority() {
+        use crate::{
+            governance::parliament_anonymous::test_driver::{network, proposal},
+            smartcontracts::isi::sccp::test_support::sample_proposal,
+        };
+        use iroha_data_model::governance::types::SccpRouteGovernanceProposal;
+
+        let sccp = ProposalKind::SccpRouteGovernance(SccpRouteGovernanceProposal {
+            proposal: Box::new(sample_proposal(network())),
+        });
+        assert!(supports_production_effect(&sccp));
+        assert_eq!(
+            due_ms(&Driver::for_proposal(sccp, RiskTierV1::Constitutional).state),
+            None
+        );
+        // A candidate deployment can still finish at certification. No G3 handler
+        // could free the same slot for a certified production deployment.
+        let deployment = proposal();
+        assert!(!supports_production_effect(&deployment));
+        let mut driver =
+            Driver::for_proposal(deployment, RiskTierV1::Standard).drive_to_policy_reflection();
+        assert_eq!(
+            driver.close_ballot(ParliamentBody::PolicyJury, (20, 5, 0)),
+            Ok(AnonymousBallotDecisionV1::Certified)
+        );
+        assert!(driver.state.is_terminal());
+        assert_eq!(due_ms(&driver.state), None);
+    }
+
+    #[test]
     fn candidate_certificate_never_lists_a_runtime_enactment() {
         use iroha_data_model::{
             governance::types::RuntimeUpgradeProposal,
@@ -597,6 +656,7 @@ mod tests {
             },
             proposed_ms: 1_000_000,
         });
+        assert!(supports_production_effect(&proposal));
         let mut driver =
             Driver::for_proposal(proposal, RiskTierV1::Standard).drive_to_policy_reflection();
         assert_eq!(
@@ -1019,7 +1079,7 @@ mod tests {
     ) {
         use crate::{
             governance::parliament_anonymous::test_driver::{network, operator},
-            runtime::change_set::{self, test_support::release_signers},
+            runtime::change_set::{self, test_support::install_support_committee},
         };
         use iroha_data_model::{
             governance::{
@@ -1031,10 +1091,10 @@ mod tests {
                 lifecycle::{
                     ChangeSetV1, RestrictionKindV1, RootScopeV1, RuntimeNoticeV1,
                     RuntimeUpgradeActionV1, SelectionTransitionV1, SupportAttestationV1,
-                    committee_digest,
                 },
             },
         };
+        let validators = install_support_committee(state, effective_height);
         let mut block = state.block(header(1, 1));
         let mut tx = block.transaction();
         tx.world
@@ -1069,6 +1129,10 @@ mod tests {
             }],
             qualification: [0x4a; 32],
         };
+        change_set::test_support::commit_policy(
+            &mut tx,
+            &change_set::test_support::short_policy(1),
+        );
         change_set::enact(
             &mut tx,
             &RuntimeUpgradeProposal {
@@ -1085,7 +1149,6 @@ mod tests {
         .expect("the change is scheduled while there is no production attempt");
         let id = change.id().unwrap();
         let record = tx.world.runtime_change_sets.get_mut(&id).unwrap();
-        let validators = release_signers(4);
         let committee: Vec<_> = validators
             .iter()
             .map(|key| key.public_key().clone())
@@ -1097,7 +1160,6 @@ mod tests {
                 change_set: id,
                 predecessor: change.predecessor,
                 successor: change.successor,
-                committee: committee_digest(&committee).unwrap(),
                 tested_checkpoint: 1,
                 valid_from: 1,
                 valid_until: effective_height + 1,
@@ -1149,11 +1211,15 @@ mod tests {
         // The signed creation fixture installs three ready slots in its 100-block genesis epoch.
         let mut creation = state.block(header(5, 1_000_000));
         let mut tx = creation.transaction();
+        let activation_schedule = tx.world.consensus_schedule.get().clone();
         let driver = create_bootstrap_driver(
             &mut tx,
             RuntimeUpgradeActionV1::Cancel(competing),
             &crate::governance::parliament_anonymous::test_driver::lifecycle_parameters(),
         );
+        // The creation fixture only needs its NPoS cadence at height 5. Use the control's
+        // exact signed window again for the independent activation-height block.
+        *tx.world.consensus_schedule.get_mut() = activation_schedule;
         tx.apply();
         creation.commit_world_overlay_for_testing().unwrap();
         let mut driver = driver.drive_to_policy_reflection();
@@ -1320,7 +1386,6 @@ mod tests {
                 change_set,
                 predecessor: spartan.predecessor,
                 successor: spartan.successor,
-                committee: [0x31; 32],
                 tested_checkpoint: at.height,
                 valid_from: at.height,
                 valid_until: spartan.effective_height + 1,

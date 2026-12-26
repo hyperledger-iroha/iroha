@@ -11,21 +11,19 @@
 //!   helpers use compact, ad-hoc AoS formats that honor runtime decode flags
 //!   (`COMPACT_LEN` varints when enabled; u64 otherwise).
 //!
-//! Checksum: payloads carry a CRC64-XZ checksum (ECMA polynomial `0x42F0E1EBA9EA3693`, reflected
+//! Framed payloads carry a CRC64-XZ checksum (ECMA polynomial `0x42F0E1EBA9EA3693`, reflected
 //! with init/xor all ones) computed by [`core::simd_crc64`].
 //! [`hardware_crc64`] enables the SIMD-accelerated path when available, while
 //! [`crc64_fallback`] forces the portable table implementation.
 //!
 //! V1 layout selection
-//! - Header-framed decoders (`deserialize_stream`, `decode_from_bytes`,
-//!   `decode_from_reader`) validate the Norito header, require the fixed v1
-//!   minor (`VERSION_MINOR = 0x00`), and apply the header flag byte as the
-//!   authoritative layout selection (unknown bits are rejected). Bare,
-//!   headerless decoders (`codec::Decode`) are internal-only for hashing/bench
-//!   scenarios and use the fixed v1 default flags.
-//! - V1 has exactly two layouts: `COMPACT_LEN` (`0x02`, default) and
-//!   fixed-width per-value prefixes (`0x00`). Every other header bit is
-//!   rejected. Sequence count headers are always fixed `u64`.
+//! - Framed decoders select the layout from the header's minor version and
+//!   flags together. Minor 0 admits fixed-width (`0x00`) or compact (`0x02`,
+//!   default) length prefixes and always uses `u64` sequence counts. Minor 1
+//!   declares the dense layout with zero flags, varint lengths and counts,
+//!   and no alignment padding. Other combinations are rejected.
+//! - Use [`core::WireLayout::code`] to select a layout in a decoder. Fixed and
+//!   dense frames share the same flags byte.
 //!
 //! Helpers
 //! - [`SerializePayload`] owns object-safe bare serialization and size hints.
@@ -34,11 +32,20 @@
 //! - [`encode_canonical`], [`decode_canonical`], and
 //!   [`decode_canonical_with_limits`] provide exact uncompressed V1 boundaries
 //!   with payload-derived decode budgets and byte-for-byte re-encoding checks.
-//! - `norito::core::frame_bare_with_header_flags<T>(payload, flags)` prefixes a
-//!   headerless (“bare”) payload with a Norito header that exactly matches the
-//!   supplied layout flags. `norito::codec::encode_with_header_flags(value)`
-//!   returns both the bare payload and the recorded flags so callers can persist
-//!   the metadata alongside the bytes without relying on thread-local state.
+//! - [`codec::encode_with_header_flags`] returns the bare payload and its
+//!   layout code. Pass both to [`core::frame_bare_with_header_flags`] to write
+//!   the matching header. The dense code selects minor 1 with zero flags.
+#[cfg(any(
+    feature = "metal-crc64",
+    feature = "cuda-crc64",
+    feature = "metal-stage1",
+    feature = "cuda-stage1",
+    all(
+        feature = "gpu-compression",
+        not(all(target_os = "macos", target_arch = "aarch64"))
+    )
+))]
+mod accelerator;
 mod norito_mutation_guard;
 
 extern crate self as norito;
@@ -185,7 +192,7 @@ pub mod codec {
         }
     }
     impl<T> Decode for T where T: for<'de> DeserializePayload<'de> + SerializePayload + Sized {}
-    /// Bare encode using the fixed v1 layout flags.
+    /// Bare encode using the default compact layout.
     pub fn encode_adaptive<T: SerializePayload>(value: &T) -> Vec<u8> {
         encode_adaptive_with_flags(value, core::default_encode_flags())
     }
@@ -204,7 +211,7 @@ pub mod codec {
         }
         payload
     }
-    /// Bare encode into the provided writer using the fixed v1 layout flags.
+    /// Bare encode into the provided writer using the default compact layout.
     ///
     /// Returns the number of payload bytes written.
     pub fn encode_adaptive_into<T: SerializePayload, W: Write>(
@@ -231,6 +238,23 @@ pub mod codec {
         }
         let payload_len = counting.bytes_written();
         Ok(payload_len)
+    }
+    /// Try a single in-place encoding of an immutable value in the fixed V1 bare layout.
+    ///
+    /// Only `Ok(Some(n))` makes the first `n` bytes usable. `Ok(None)` means the
+    /// destination filled or a decode, count or work scope requires the ordinary
+    /// path. Discard the scratch on any miss. The caller must be able to repeat
+    /// the original encoding unchanged, including after a partial traversal.
+    /// The codec allocates no output storage here. A custom serializer may allocate.
+    ///
+    /// # Errors
+    /// Returns serialization failures encountered while the destination still fits.
+    #[doc(hidden)]
+    pub fn encode_adaptive_into_scratch<T: SerializePayload>(
+        value: &T,
+        scratch: &mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        Ok(core::Encoder::try_scratch(value, scratch)?.map(|(len, _)| len))
     }
     /// Verify that a value emits exactly the supplied fixed V1 bare payload.
     ///
@@ -265,14 +289,7 @@ pub mod codec {
             let _flags = core::DecodeFlagsGuard::enter(layout.code());
             core::compare_payload(value, expected)
         };
-        if exact.mismatched() {
-            return Err(Error::NonCanonicalEncoding);
-        }
-        result?;
-        if !exact.is_complete() {
-            return Err(Error::NonCanonicalEncoding);
-        }
-        Ok(())
+        exact.finish_exact(result)
     }
     #[cfg(test)]
     #[allow(clippy::items_after_test_module)]
@@ -433,14 +450,14 @@ pub mod codec {
             assert!(out.is_empty());
         }
     }
-    /// Encode `value` and return both the bare payload and the exact header flags required
-    /// to frame it for header-based decoding.
+    /// Return the bare payload and its finalized layout code for
+    /// [`core::frame_bare_with_header_flags`]. Dense frames carry zero flags on the wire.
     pub fn encode_with_header_flags<T: SerializePayload>(value: &T) -> (Vec<u8>, u8) {
         let (payload, flags) =
             core::encode_bare_with_flags(value).expect("encode_with_header_flags should succeed");
         (payload, flags)
     }
-    /// Bare decode using the fixed v1 layout flags.
+    /// Bare decode using the default compact layout.
     pub fn decode_adaptive<T>(bytes: &[u8]) -> Result<T, Error>
     where
         T: for<'de> DeserializePayload<'de> + SerializePayload,
@@ -458,7 +475,7 @@ pub mod codec {
         let _reset = DecodeResetGuard;
         let _flags = core::DecodeFlagsGuard::enter(flags);
         crate::with_decode_limits(crate::canonical_decode_limits(bytes.len()), || {
-            super::decode_payload_exact(bytes)
+            super::core::decode_canonical_value(bytes)
         })
     }
     /// Bare encode in an explicit layout.
@@ -491,7 +508,7 @@ pub mod codec {
         let _reset = DecodeResetGuard;
         let _flags = core::DecodeFlagsGuard::enter(layout.code());
         crate::with_decode_limits(crate::canonical_decode_limits(bytes.len()), || {
-            super::decode_payload_exact(bytes)
+            super::core::decode_canonical_value(bytes)
         })
     }
     /// Bare decode from an exact slice using a type-provided slice decoder.
@@ -500,7 +517,7 @@ pub mod codec {
     /// in memory. The type's [`core::DecodeFromSlice`] implementation must prove that all bytes are
     /// consumed. Payload-derived resource limits are always active, so an encoded sequence length
     /// cannot request more elements or allocation than the complete input can justify.
-    /// The fixed-layout decode restores the caller's payload context and layout state;
+    /// The compact-layout decode restores the caller's payload context and layout state;
     /// enclosing resource scopes remain active throughout the attempt.
     pub fn decode_exact_from_slice<T>(bytes: &[u8]) -> Result<T, Error>
     where
@@ -558,59 +575,7 @@ pub mod codec {
     }
     impl<T: Decode> DecodeAll for T {}
 }
-/// Telemetry helpers aggregating Norito metrics for easy ingestion.
-pub mod telemetry {
-    /// Reset all Norito telemetry buckets (columnar and compression).
-    /// Intended for examples/benches/tests.
-    pub fn reset_all() {
-        crate::columnar::adaptive_metrics_reset();
-        crate::core::compression_metrics_reset();
-    }
-    /// Build a compact JSON value aggregating columnar and compression telemetry.
-    pub fn snapshot_json_value() -> crate::json::Value {
-        let mut root = crate::json::Map::new();
-        root.insert(
-            "columnar".into(),
-            crate::columnar::adaptive_metrics_json_value(),
-        );
-        root.insert(
-            "compression".into(),
-            crate::core::compression_metrics_json_value(),
-        );
-        crate::json::Value::Object(root)
-    }
-    /// Serialize the aggregated telemetry snapshot into a compact JSON string.
-    pub fn snapshot_json_string() -> String {
-        let v = snapshot_json_value();
-        crate::json::to_string(&v).unwrap_or_else(|_| String::from("{}"))
-    }
-    /// JSON: compute fieldwise delta for the aggregated telemetry map.
-    pub fn snapshot_delta_json(
-        prev: &crate::json::Value,
-        curr: &crate::json::Value,
-    ) -> crate::json::Value {
-        use crate::json::Value;
-        let mut out = crate::json::Map::new();
-        let empty = crate::json::Map::new();
-        let p = prev.as_object().unwrap_or(&empty);
-        let c = curr.as_object().unwrap_or(&empty);
-        out.insert(
-            "columnar".into(),
-            crate::columnar::adaptive_metrics_delta_json(
-                p.get("columnar").unwrap_or(&Value::Null),
-                c.get("columnar").unwrap_or(&Value::Null),
-            ),
-        );
-        out.insert(
-            "compression".into(),
-            crate::core::compression_metrics_delta_json(
-                p.get("compression").unwrap_or(&Value::Null),
-                c.get("compression").unwrap_or(&Value::Null),
-            ),
-        );
-        Value::Object(out)
-    }
-}
+pub mod telemetry;
 /// Minimal JSON serialization/deserialization helpers without `serde`.
 ///
 /// This module implements a compact JSON writer and a simple, recursive-descent
@@ -635,7 +600,10 @@ pub mod telemetry {
 /// - Number parsing is conservative and aims for correctness over breadth for
 ///   benchmarking scenarios.
 pub mod json {
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    };
     use url::Url;
     #[cfg(test)]
     mod decode_depth_tests;
@@ -1014,8 +982,11 @@ pub mod json {
     mod canonical;
     mod canonical_base64;
     mod escape;
+    mod schema_support;
     #[doc(hidden)]
     pub use canonical::validate_canonical_json_with_buffer;
+    mod structure;
+    use structure::{document_json_value_depth, pretty_format_minified_json};
     mod validated;
     pub use bounded::{
         BoundedJsonError, FastJsonWrite, JsonWriteSink, bounded_json_value_len_at_depth,
@@ -1027,24 +998,19 @@ pub mod json {
     pub use bounded::{
         write_json_container, write_json_field_prefix, write_json_field_value,
         write_json_named_field, write_json_unit_variant, write_json_variant_header,
+        write_with_unbounded_sink,
     };
+    #[doc(hidden)]
+    pub use bounded_frame_hex::write_upper_hex_json_string_to;
     pub use bounded_frame_hex::{write_canonical_json_hex_to, write_frame_json_hex_to};
     #[doc(hidden)]
     pub use canonical_base64::{
         write_bare_norito_base64_json, write_bare_norito_base64_json_to, write_base64_json,
         write_base64_json_to, write_canonical_base64_json, write_canonical_base64_json_to,
-        write_frame_base64_json_to, write_with_unbounded_sink,
+        write_frame_base64_json_to,
     };
     #[doc(hidden)]
     pub use validated::write_validated_json_to;
-    /// Stream bytes as one uppercase-hex JSON string through a checked sink.
-    #[doc(hidden)]
-    pub fn write_upper_hex_json_string_to(
-        bytes: &[u8],
-        output: &mut dyn JsonWriteSink,
-    ) -> Result<(), BoundedJsonError> {
-        bounded::write_hex_to(bytes, output)
-    }
     impl From<String> for Error {
         fn from(s: String) -> Self {
             Error::Message(s)
@@ -1096,7 +1062,7 @@ pub mod json {
     pub mod native {
         use super::ValueIndex;
         use core::mem;
-        use std::{collections::BTreeMap, ops::Index};
+        use std::{borrow::Cow, collections::BTreeMap, ops::Index};
         #[derive(Debug, Clone, Copy)]
         pub enum Number {
             I64(i64),
@@ -1163,59 +1129,31 @@ pub mod json {
                 }
             }
             pub fn from_f64(v: f64) -> Option<Self> {
-                if v.is_finite() {
-                    Some(Number::F64(v))
-                } else {
-                    None
-                }
-            }
-        }
-        impl From<i64> for Number {
-            fn from(v: i64) -> Self {
-                Number::I64(v)
-            }
-        }
-        impl From<u64> for Number {
-            fn from(v: u64) -> Self {
-                Number::U64(v)
-            }
-        }
-        impl From<u128> for Number {
-            fn from(v: u128) -> Self {
-                Number::U128(v)
-            }
-        }
-        impl From<f64> for Number {
-            fn from(v: f64) -> Self {
-                Number::F64(v)
+                v.is_finite().then_some(Self::F64(v))
             }
         }
         impl PartialEq for Number {
             fn eq(&self, other: &Self) -> bool {
+                use Number::{F64, I64, U64, U128};
+
                 match (self, other) {
-                    (Number::I64(a), Number::I64(b)) => a == b,
-                    (Number::U64(a), Number::U64(b)) => a == b,
-                    (Number::U128(a), Number::U128(b)) => a == b,
-                    (Number::F64(a), Number::F64(b)) => a == b,
-                    (Number::I64(a), Number::U64(b)) => *a >= 0 && (*a as u64) == *b,
-                    (Number::U64(a), Number::I64(b)) => *b >= 0 && *a == (*b as u64),
-                    (Number::I64(a), Number::U128(b)) => *a >= 0 && (*a as u128) == *b,
-                    (Number::U128(a), Number::I64(b)) => *b >= 0 && *a == (*b as u128),
-                    (Number::U64(a), Number::U128(b)) => u128::from(*a) == *b,
-                    (Number::U128(a), Number::U64(b)) => *a == u128::from(*b),
-                    (Number::I64(a), Number::F64(b)) => i64_equals_f64(*a, *b),
-                    (Number::F64(a), Number::I64(b)) => i64_equals_f64(*b, *a),
-                    (Number::U64(a), Number::F64(b)) => u64_equals_f64(*a, *b),
-                    (Number::F64(a), Number::U64(b)) => u64_equals_f64(*b, *a),
-                    (Number::U128(a), Number::F64(b)) => u128_equals_f64(*a, *b),
-                    (Number::F64(a), Number::U128(b)) => u128_equals_f64(*b, *a),
+                    (I64(a), I64(b)) => a == b,
+                    (U64(a), U64(b)) => a == b,
+                    (U128(a), U128(b)) => a == b,
+                    (F64(a), F64(b)) => a == b,
+                    (I64(i), U64(u)) | (U64(u), I64(i)) => u64::try_from(*i) == Ok(*u),
+                    (I64(i), U128(u)) | (U128(u), I64(i)) => u128::try_from(*i) == Ok(*u),
+                    (U64(a), U128(b)) | (U128(b), U64(a)) => u128::from(*a) == *b,
+                    (I64(i), F64(f)) | (F64(f), I64(i)) => i64_equals_f64(*i, *f),
+                    (U64(u), F64(f)) | (F64(f), U64(u)) => u64_equals_f64(*u, *f),
+                    (U128(u), F64(f)) | (F64(f), U128(u)) => u128_equals_f64(*u, *f),
                 }
             }
         }
         pub type Map = BTreeMap<String, Value>;
-        fn decode_pointer_segment(segment: &str) -> Option<String> {
+        fn decode_pointer_segment(segment: &str) -> Option<Cow<'_, str>> {
             if !segment.contains('~') {
-                return Some(segment.to_owned());
+                return Some(Cow::Borrowed(segment));
             }
             let mut out = String::with_capacity(segment.len());
             let mut chars = segment.chars();
@@ -1230,8 +1168,25 @@ pub mod json {
                     out.push(ch);
                 }
             }
-            Some(out)
+            Some(Cow::Owned(out))
         }
+
+        // Split before unescaping so a ~1 stays within its object key. The
+        // empty path selects the root, while "/" selects an empty key.
+        fn walk_pointer<T>(
+            mut current: T,
+            path: &str,
+            mut step: impl FnMut(T, &str) -> Option<T>,
+        ) -> Option<T> {
+            if path.is_empty() {
+                return Some(current);
+            }
+            for segment in path.strip_prefix('/')?.split('/') {
+                current = step(current, &decode_pointer_segment(segment)?)?;
+            }
+            Some(current)
+        }
+
         /// One owned native JSON value.
         ///
         /// Parsing and parse-error cleanup are iterative, but the public derived `Clone`, `Debug`,
@@ -1322,79 +1277,39 @@ pub mod json {
                     None
                 }
             }
-            pub fn as_u64(&self) -> Option<u64> {
-                if let Value::Number(n) = self {
-                    n.as_u64()
-                } else {
-                    None
+            fn number(&self) -> Option<&Number> {
+                match self {
+                    Self::Number(number) => Some(number),
+                    _ => None,
                 }
+            }
+            pub fn as_u64(&self) -> Option<u64> {
+                self.number()?.as_u64()
             }
             pub fn as_u128(&self) -> Option<u128> {
-                if let Value::Number(n) = self {
-                    n.as_u128()
-                } else {
-                    None
-                }
+                self.number()?.as_u128()
             }
             pub fn as_i64(&self) -> Option<i64> {
-                if let Value::Number(n) = self {
-                    n.as_i64()
-                } else {
-                    None
-                }
+                self.number()?.as_i64()
             }
             pub fn as_f64(&self) -> Option<f64> {
-                if let Value::Number(n) = self {
-                    n.as_f64()
-                } else {
-                    None
-                }
+                self.number()?.as_f64()
             }
+            /// Resolve a JSON pointer, returning `None` for an invalid or missing path.
             pub fn pointer(&self, pointer: &str) -> Option<&Value> {
-                if pointer.is_empty() {
-                    return Some(self);
-                }
-                if !pointer.starts_with('/') {
-                    return None;
-                }
-                let mut current = self;
-                for segment in pointer.split('/').skip(1) {
-                    let key = decode_pointer_segment(segment)?;
-                    match current {
-                        Value::Object(map) => {
-                            current = map.get(key.as_str())?;
-                        }
-                        Value::Array(arr) => {
-                            let idx = key.parse::<usize>().ok()?;
-                            current = arr.get(idx)?;
-                        }
-                        _ => return None,
-                    }
-                }
-                Some(current)
+                walk_pointer(self, pointer, |value, key| match value {
+                    Value::Object(map) => map.get(key),
+                    Value::Array(items) => items.get(key.parse::<usize>().ok()?),
+                    _ => None,
+                })
             }
+            /// Mutably borrow the value selected by [`Self::pointer`].
             pub fn pointer_mut(&mut self, pointer: &str) -> Option<&mut Value> {
-                if pointer.is_empty() {
-                    return Some(self);
-                }
-                if !pointer.starts_with('/') {
-                    return None;
-                }
-                let mut current = self;
-                for segment in pointer.split('/').skip(1) {
-                    let key = decode_pointer_segment(segment)?;
-                    match current {
-                        Value::Object(map) => {
-                            current = map.get_mut(key.as_str())?;
-                        }
-                        Value::Array(arr) => {
-                            let idx = key.parse::<usize>().ok()?;
-                            current = arr.get_mut(idx)?;
-                        }
-                        _ => return None,
-                    }
-                }
-                Some(current)
+                walk_pointer(self, pointer, |value, key| match value {
+                    Value::Object(map) => map.get_mut(key),
+                    Value::Array(items) => items.get_mut(key.parse::<usize>().ok()?),
+                    _ => None,
+                })
             }
             pub fn take(&mut self) -> Value {
                 mem::replace(self, Value::Null)
@@ -1405,66 +1320,34 @@ pub mod json {
                 Value::Bool(v)
             }
         }
-        impl From<u64> for Value {
-            fn from(v: u64) -> Self {
-                Value::Number(Number::U64(v))
-            }
+        // Only Value accepts the narrower integer inputs. Keep its signed,
+        // unsigned and floating representations identical to Number's.
+        macro_rules! native_number {
+            ($variant:ident($stored:ty) $(, $narrow:ty)*) => {
+                impl From<$stored> for Number {
+                    fn from(value: $stored) -> Self {
+                        Self::$variant(value)
+                    }
+                }
+                impl From<$stored> for Value {
+                    fn from(value: $stored) -> Self {
+                        Self::Number(Number::from(value))
+                    }
+                }
+                $(
+                    impl From<$narrow> for Value {
+                        fn from(value: $narrow) -> Self {
+                            Self::from(value as $stored)
+                        }
+                    }
+                )*
+            };
         }
-        impl From<u128> for Value {
-            fn from(v: u128) -> Self {
-                Value::Number(Number::U128(v))
-            }
-        }
-        impl From<u32> for Value {
-            fn from(v: u32) -> Self {
-                Value::Number(Number::U64(v as u64))
-            }
-        }
-        impl From<u16> for Value {
-            fn from(v: u16) -> Self {
-                Value::Number(Number::U64(v as u64))
-            }
-        }
-        impl From<u8> for Value {
-            fn from(v: u8) -> Self {
-                Value::Number(Number::U64(v as u64))
-            }
-        }
-        impl From<i64> for Value {
-            fn from(v: i64) -> Self {
-                Value::Number(Number::I64(v))
-            }
-        }
-        impl From<i32> for Value {
-            fn from(v: i32) -> Self {
-                Value::Number(Number::I64(v as i64))
-            }
-        }
-        impl From<i16> for Value {
-            fn from(v: i16) -> Self {
-                Value::Number(Number::I64(v as i64))
-            }
-        }
-        impl From<i8> for Value {
-            fn from(v: i8) -> Self {
-                Value::Number(Number::I64(v as i64))
-            }
-        }
-        impl From<usize> for Value {
-            fn from(v: usize) -> Self {
-                Value::Number(Number::U64(v as u64))
-            }
-        }
-        impl From<isize> for Value {
-            fn from(v: isize) -> Self {
-                Value::Number(Number::I64(v as i64))
-            }
-        }
-        impl From<f64> for Value {
-            fn from(v: f64) -> Self {
-                Value::Number(Number::F64(v))
-            }
-        }
+        native_number!(U64(u64), u8, u16, u32, usize);
+        native_number!(U128(u128));
+        native_number!(I64(i64), i8, i16, i32, isize);
+        native_number!(F64(f64));
+
         impl From<String> for Value {
             fn from(v: String) -> Self {
                 Value::String(v)
@@ -1489,21 +1372,13 @@ pub mod json {
         impl Index<&str> for Value {
             type Output = Value;
             fn index(&self, index: &str) -> &Self::Output {
-                if let Value::Object(map) = self {
-                    map.get(index).unwrap_or(&NULL)
-                } else {
-                    &NULL
-                }
+                self.get(index).unwrap_or(&NULL)
             }
         }
         impl Index<usize> for Value {
             type Output = Value;
             fn index(&self, idx: usize) -> &Self::Output {
-                if let Value::Array(a) = self {
-                    a.get(idx).unwrap_or(&NULL)
-                } else {
-                    &NULL
-                }
+                self.get(idx).unwrap_or(&NULL)
             }
         }
     }
@@ -1513,50 +1388,26 @@ pub mod json {
     }
     impl ValueIndex for &str {
         fn index_into<'a>(&self, value: &'a Value) -> Option<&'a Value> {
-            if let Value::Object(map) = value {
-                map.get(*self)
-            } else {
-                None
-            }
+            value.as_object()?.get(*self)
         }
         fn index_into_mut<'a>(&self, value: &'a mut Value) -> Option<&'a mut Value> {
-            if let Value::Object(map) = value {
-                map.get_mut(*self)
-            } else {
-                None
-            }
+            value.as_object_mut()?.get_mut(*self)
         }
     }
     impl ValueIndex for String {
         fn index_into<'a>(&self, value: &'a Value) -> Option<&'a Value> {
-            if let Value::Object(map) = value {
-                map.get(self.as_str())
-            } else {
-                None
-            }
+            self.as_str().index_into(value)
         }
         fn index_into_mut<'a>(&self, value: &'a mut Value) -> Option<&'a mut Value> {
-            if let Value::Object(map) = value {
-                map.get_mut(self.as_str())
-            } else {
-                None
-            }
+            self.as_str().index_into_mut(value)
         }
     }
     impl ValueIndex for usize {
         fn index_into<'a>(&self, value: &'a Value) -> Option<&'a Value> {
-            if let Value::Array(arr) = value {
-                arr.get(*self)
-            } else {
-                None
-            }
+            value.as_array()?.get(*self)
         }
         fn index_into_mut<'a>(&self, value: &'a mut Value) -> Option<&'a mut Value> {
-            if let Value::Array(arr) = value {
-                arr.get_mut(*self)
-            } else {
-                None
-            }
+            value.as_array_mut()?.get_mut(*self)
         }
     }
     pub type Map = native::Map;
@@ -1581,332 +1432,6 @@ pub mod json {
             }
         }};
     }
-    mod schema_support {
-        use super::{JsonSerialize, Map, Number, Value};
-        use core::any::TypeId;
-        use iroha_schema::{
-            ArrayMeta, BitmapMask, BitmapMeta, EnumMeta, EnumVariant, FixedMeta, FloatMode, Ident,
-            IntMode, IntoSchema, MapMeta, MetaMap, MetaMapEntry, Metadata, NamedFieldsMeta,
-            ResultMeta, TypeId as SchemaTypeId, UnnamedFieldsMeta,
-        };
-        use std::collections::{BTreeMap, btree_map::Entry as BTreeEntry};
-        type EntryMap = BTreeMap<TypeId, MetaMapEntry>;
-        impl JsonSerialize for MetaMap {
-            fn json_serialize(&self, out: &mut String) {
-                let entries: EntryMap = self.clone().into_iter().collect();
-                let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
-                let mut duplicates: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-                for entry in entries.values() {
-                    let value = metadata_to_value(&entry.metadata, &entries);
-                    match sorted.entry(entry.type_name.clone()) {
-                        BTreeEntry::Vacant(slot) => {
-                            slot.insert(value);
-                        }
-                        BTreeEntry::Occupied(slot) => {
-                            if slot.get() != &value {
-                                let dup = duplicates
-                                    .entry(entry.type_name.clone())
-                                    .or_insert_with(|| vec![slot.get().clone()]);
-                                dup.push(value);
-                            }
-                        }
-                    }
-                }
-                assert!(
-                    duplicates.is_empty(),
-                    "Duplicate type names: {duplicates:#?}"
-                );
-                let mut map = Map::new();
-                for (type_name, value) in sorted {
-                    map.insert(type_name, value);
-                }
-                Value::Object(map).json_serialize(out);
-            }
-        }
-        fn metadata_to_value(meta: &Metadata, entries: &EntryMap) -> Value {
-            match meta {
-                Metadata::String => {
-                    Value::String(lookup(entries, TypeId::of::<String>(), "Metadata::String"))
-                }
-                Metadata::Bool => {
-                    Value::String(lookup(entries, TypeId::of::<bool>(), "Metadata::Bool"))
-                }
-                Metadata::Option(inner) => single_entry(
-                    "Option",
-                    Value::String(lookup(entries, *inner, "Metadata::Option")),
-                ),
-                Metadata::Int(mode) => single_entry("Int", int_mode_to_value(*mode)),
-                Metadata::Float(mode) => single_entry("Float", float_mode_to_value(*mode)),
-                Metadata::Tuple(tuple) => tuple_metadata_to_value(tuple, entries),
-                Metadata::Struct(named) => {
-                    single_entry("Struct", struct_fields_to_value(named, entries))
-                }
-                Metadata::Enum(enum_meta) => {
-                    single_entry("Enum", enum_variants_to_value(enum_meta, entries))
-                }
-                Metadata::FixedPoint(fixed) => {
-                    single_entry("FixedPoint", fixed_meta_to_value(fixed, entries))
-                }
-                Metadata::Array(array) => {
-                    single_entry("Array", array_meta_to_value(array, entries))
-                }
-                Metadata::Vec(vec_meta) => single_entry(
-                    "Vec",
-                    Value::String(lookup(entries, vec_meta.ty, "Metadata::Vec")),
-                ),
-                Metadata::Map(map_meta) => {
-                    single_entry("Map", map_meta_to_value(map_meta, entries))
-                }
-                Metadata::Result(result) => {
-                    single_entry("Result", result_meta_to_value(result, entries))
-                }
-                Metadata::Bitmap(bitmap) => {
-                    single_entry("Bitmap", bitmap_meta_to_value(bitmap, entries))
-                }
-            }
-        }
-        fn lookup(entries: &EntryMap, type_id: TypeId, context: &'static str) -> String {
-            entries
-                .get(&type_id)
-                .map(|entry| entry.type_name.clone())
-                .unwrap_or_else(|| {
-                    panic!("Failed to find type id `{type_id:?}` while serializing {context}")
-                })
-        }
-        fn tuple_metadata_to_value(meta: &UnnamedFieldsMeta, entries: &EntryMap) -> Value {
-            match meta.types.as_slice() {
-                [] => Value::Null,
-                [ty] => Value::String(lookup(entries, *ty, "Tuple::Single")),
-                types => {
-                    let items = types
-                        .iter()
-                        .map(|ty| Value::String(lookup(entries, *ty, "Tuple::Multi")))
-                        .collect();
-                    single_entry("Tuple", Value::Array(items))
-                }
-            }
-        }
-        fn struct_fields_to_value(meta: &NamedFieldsMeta, entries: &EntryMap) -> Value {
-            let mut out = Vec::with_capacity(meta.declarations.len());
-            for decl in &meta.declarations {
-                let mut field = Map::new();
-                field.insert("name".to_owned(), Value::String(decl.name.clone()));
-                field.insert(
-                    "type".to_owned(),
-                    Value::String(lookup(entries, decl.ty, "StructDecl")),
-                );
-                out.push(Value::Object(field));
-            }
-            Value::Array(out)
-        }
-        fn enum_variants_to_value(meta: &EnumMeta, entries: &EntryMap) -> Value {
-            let mut out = Vec::with_capacity(meta.variants.len());
-            for EnumVariant {
-                tag,
-                discriminant,
-                ty,
-            } in &meta.variants
-            {
-                let mut variant = Map::new();
-                variant.insert("tag".to_owned(), Value::String(tag.clone()));
-                variant.insert(
-                    "discriminant".to_owned(),
-                    Value::from(u64::from(*discriminant)),
-                );
-                if let Some(type_id) = ty {
-                    variant.insert(
-                        "type".to_owned(),
-                        Value::String(lookup(entries, *type_id, "EnumDecl")),
-                    );
-                }
-                out.push(Value::Object(variant));
-            }
-            Value::Array(out)
-        }
-        fn fixed_meta_to_value(meta: &FixedMeta, entries: &EntryMap) -> Value {
-            let mut obj = Map::new();
-            obj.insert(
-                "base".to_owned(),
-                Value::String(lookup(entries, meta.base, "FixedPoint::base")),
-            );
-            obj.insert(
-                "decimal_places".to_owned(),
-                Value::from(u64::from(meta.decimal_places)),
-            );
-            Value::Object(obj)
-        }
-        fn array_meta_to_value(meta: &ArrayMeta, entries: &EntryMap) -> Value {
-            let mut obj = Map::new();
-            obj.insert(
-                "type".to_owned(),
-                Value::String(lookup(entries, meta.ty, "ArrayMeta::type")),
-            );
-            obj.insert("len".to_owned(), u128_to_value(meta.len));
-            Value::Object(obj)
-        }
-        fn map_meta_to_value(meta: &MapMeta, entries: &EntryMap) -> Value {
-            let mut obj = Map::new();
-            obj.insert(
-                "key".to_owned(),
-                Value::String(lookup(entries, meta.key, "MapMeta::key")),
-            );
-            obj.insert(
-                "value".to_owned(),
-                Value::String(lookup(entries, meta.value, "MapMeta::value")),
-            );
-            Value::Object(obj)
-        }
-        fn result_meta_to_value(meta: &ResultMeta, entries: &EntryMap) -> Value {
-            let mut obj = Map::new();
-            obj.insert(
-                "ok".to_owned(),
-                Value::String(lookup(entries, meta.ok, "ResultMeta::ok")),
-            );
-            obj.insert(
-                "err".to_owned(),
-                Value::String(lookup(entries, meta.err, "ResultMeta::err")),
-            );
-            Value::Object(obj)
-        }
-        fn bitmap_meta_to_value(meta: &BitmapMeta, entries: &EntryMap) -> Value {
-            let mut obj = Map::new();
-            obj.insert(
-                "repr".to_owned(),
-                Value::String(lookup(entries, meta.repr, "BitmapMeta::repr")),
-            );
-            obj.insert("masks".to_owned(), bitmap_masks_to_value(&meta.masks));
-            Value::Object(obj)
-        }
-        fn bitmap_masks_to_value(masks: &[BitmapMask]) -> Value {
-            let mut out = Vec::with_capacity(masks.len());
-            for mask in masks {
-                let mut obj = Map::new();
-                obj.insert("name".to_owned(), Value::String(mask.name.clone()));
-                obj.insert("mask".to_owned(), Value::from(mask.mask));
-                out.push(Value::Object(obj));
-            }
-            Value::Array(out)
-        }
-        fn int_mode_to_value(mode: IntMode) -> Value {
-            match mode {
-                IntMode::FixedWidth => Value::String("FixedWidth".to_owned()),
-                IntMode::Compact => Value::String("Compact".to_owned()),
-            }
-        }
-        fn float_mode_to_value(mode: FloatMode) -> Value {
-            match mode {
-                FloatMode::Binary32 => Value::String("Binary32".to_owned()),
-                FloatMode::Binary64 => Value::String("Binary64".to_owned()),
-            }
-        }
-        #[inline]
-        fn type_name_of<T>() -> Ident {
-            core::any::type_name::<T>().to_owned()
-        }
-        impl SchemaTypeId for Number {
-            fn id() -> Ident {
-                type_name_of::<Self>()
-            }
-        }
-        impl IntoSchema for Number {
-            fn type_name() -> Ident {
-                type_name_of::<Self>()
-            }
-            fn update_schema_map(map: &mut MetaMap) {
-                if map.contains_key::<Self>() {
-                    return;
-                }
-                let variants = vec![
-                    EnumVariant {
-                        tag: "I64".to_owned(),
-                        discriminant: 0,
-                        ty: Some(TypeId::of::<i64>()),
-                    },
-                    EnumVariant {
-                        tag: "U64".to_owned(),
-                        discriminant: 1,
-                        ty: Some(TypeId::of::<u64>()),
-                    },
-                    EnumVariant {
-                        tag: "U128".to_owned(),
-                        discriminant: 2,
-                        ty: Some(TypeId::of::<u128>()),
-                    },
-                    EnumVariant {
-                        tag: "F64".to_owned(),
-                        discriminant: 3,
-                        ty: Some(TypeId::of::<f64>()),
-                    },
-                ];
-                map.insert::<Self>(Metadata::Enum(EnumMeta { variants }));
-                <i64 as IntoSchema>::update_schema_map(map);
-                <u64 as IntoSchema>::update_schema_map(map);
-                <u128 as IntoSchema>::update_schema_map(map);
-                <f64 as IntoSchema>::update_schema_map(map);
-            }
-        }
-        impl SchemaTypeId for Value {
-            fn id() -> Ident {
-                type_name_of::<Self>()
-            }
-        }
-        impl IntoSchema for Value {
-            fn type_name() -> Ident {
-                type_name_of::<Self>()
-            }
-            fn update_schema_map(map: &mut MetaMap) {
-                if map.contains_key::<Self>() {
-                    return;
-                }
-                let variants = vec![
-                    EnumVariant {
-                        tag: "Null".to_owned(),
-                        discriminant: 0,
-                        ty: None,
-                    },
-                    EnumVariant {
-                        tag: "Bool".to_owned(),
-                        discriminant: 1,
-                        ty: Some(TypeId::of::<bool>()),
-                    },
-                    EnumVariant {
-                        tag: "Number".to_owned(),
-                        discriminant: 2,
-                        ty: Some(TypeId::of::<Number>()),
-                    },
-                    EnumVariant {
-                        tag: "String".to_owned(),
-                        discriminant: 3,
-                        ty: Some(TypeId::of::<String>()),
-                    },
-                    EnumVariant {
-                        tag: "Array".to_owned(),
-                        discriminant: 4,
-                        ty: Some(TypeId::of::<Vec<Value>>()),
-                    },
-                    EnumVariant {
-                        tag: "Object".to_owned(),
-                        discriminant: 5,
-                        ty: Some(TypeId::of::<Map>()),
-                    },
-                ];
-                map.insert::<Self>(Metadata::Enum(EnumMeta { variants }));
-                <bool as IntoSchema>::update_schema_map(map);
-                <Number as IntoSchema>::update_schema_map(map);
-                <String as IntoSchema>::update_schema_map(map);
-                <Vec<Value> as IntoSchema>::update_schema_map(map);
-                <std::collections::BTreeMap<String, Value> as IntoSchema>::update_schema_map(map);
-            }
-        }
-        fn u128_to_value(len: u128) -> Value {
-            Value::from(len)
-        }
-        fn single_entry(key: &str, value: Value) -> Value {
-            let mut map = Map::new();
-            map.insert(key.to_owned(), value);
-            Value::Object(map)
-        }
-    }
     /// Compute a compile-time key hash for JSON object field dispatch.
     ///
     /// The hash function mirrors `TapeWalker::read_key_hash` on plain ASCII keys without escapes.
@@ -1917,146 +1442,6 @@ pub mod json {
         key_hash::hash_const(s)
     }
 
-    #[inline]
-    fn write_f64_json(x: f64, out: &mut String) {
-        if !x.is_finite() {
-            out.push_str("null");
-            return;
-        }
-        let mut buffer = ryu::Buffer::new();
-        let formatted = buffer.format_finite(x);
-        if let Some(exp_index) = formatted.as_bytes().iter().position(|byte| *byte == b'e') {
-            out.push_str(&formatted[..=exp_index]);
-            match formatted.as_bytes().get(exp_index + 1) {
-                Some(b'+') | Some(b'-') => out.push_str(&formatted[exp_index + 1..]),
-                Some(_) => {
-                    out.push('+');
-                    out.push_str(&formatted[exp_index + 1..]);
-                }
-                None => {}
-            }
-        } else {
-            out.push_str(formatted);
-        }
-    }
-    // Native variants for Value
-    fn write_value_to_string(v: &Value, out: &mut String, pretty: bool, depth: usize) {
-        use native::Value as V;
-        enum Task<'a> {
-            Value(&'a Value, usize),
-            Array {
-                values: &'a [Value],
-                index: usize,
-                depth: usize,
-            },
-            Object {
-                entries: std::collections::btree_map::Iter<'a, String, Value>,
-                first: bool,
-                depth: usize,
-            },
-        }
-        fn write_line_indent(out: &mut String, depth: usize) {
-            out.push('\n');
-            for _ in 0..depth {
-                out.push_str("  ");
-            }
-        }
-        let mut tasks = vec![Task::Value(v, depth)];
-        while let Some(task) = tasks.pop() {
-            match task {
-                Task::Value(value, depth) => match value {
-                    V::Null => out.push_str("null"),
-                    V::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-                    V::Number(value) => match value {
-                        native::Number::I64(value) => out.push_str(&value.to_string()),
-                        native::Number::U64(value) => out.push_str(&value.to_string()),
-                        native::Number::U128(value) => out.push_str(&value.to_string()),
-                        native::Number::F64(value) => write_f64_json(*value, out),
-                    },
-                    V::String(value) => write_json_string(value, out),
-                    V::Array(values) => {
-                        out.push('[');
-                        if values.is_empty() {
-                            out.push(']');
-                        } else {
-                            tasks.push(Task::Array {
-                                values,
-                                index: 0,
-                                depth,
-                            });
-                        }
-                    }
-                    V::Object(values) => {
-                        out.push('{');
-                        if values.is_empty() {
-                            out.push('}');
-                        } else {
-                            tasks.push(Task::Object {
-                                entries: values.iter(),
-                                first: true,
-                                depth,
-                            });
-                        }
-                    }
-                },
-                Task::Array {
-                    values,
-                    index,
-                    depth,
-                } => {
-                    let Some(value) = values.get(index) else {
-                        if pretty {
-                            write_line_indent(out, depth);
-                        }
-                        out.push(']');
-                        continue;
-                    };
-                    if index != 0 {
-                        out.push(',');
-                    }
-                    if pretty {
-                        write_line_indent(out, depth + 1);
-                    }
-                    tasks.push(Task::Array {
-                        values,
-                        index: index + 1,
-                        depth,
-                    });
-                    tasks.push(Task::Value(value, depth + 1));
-                }
-                Task::Object {
-                    mut entries,
-                    first,
-                    depth,
-                } => {
-                    let Some((key, value)) = entries.next() else {
-                        if pretty {
-                            write_line_indent(out, depth);
-                        }
-                        out.push('}');
-                        continue;
-                    };
-                    if !first {
-                        out.push(',');
-                    }
-                    if pretty {
-                        write_line_indent(out, depth + 1);
-                    }
-                    write_json_string(key, out);
-                    out.push(':');
-                    if pretty {
-                        out.push(' ');
-                    }
-                    tasks.push(Task::Object {
-                        entries,
-                        first: false,
-                        depth,
-                    });
-                    tasks.push(Task::Value(value, depth + 1));
-                }
-            }
-        }
-    }
     /// serde-style API: serialize any `JsonSerialize` payload to a compact string.
     pub fn to_string<T: JsonSerialize + ?Sized>(value: &T) -> Result<String, Error> {
         to_json(value)
@@ -2105,14 +1490,9 @@ pub mod json {
     }
     /// Convenience: parse a JSON `Value` from `&str` using Norito's parser.
     pub fn parse_value(s: &str) -> Result<Value, Error> {
-        let mut parser = super::json::Parser::new(s);
-        let mut value = IterativeValueDropGuard::new(parse_value_internal(&mut parser, 1)?);
-        parser.skip_ws();
-        if !parser.eof() {
-            let (byte, line, col) = parser.pos_meta(parser.position());
-            return Err(Error::TrailingCharacters { byte, line, col });
-        }
-        Ok(value.take())
+        let mut parser = Parser::new(s);
+        let value = Value::json_deserialize(&mut parser)?;
+        finish_decoded(value, parser.finish_document())
     }
     /// Validate one complete JSON document without constructing an owned recursive [`Value`] tree.
     ///
@@ -2129,19 +1509,9 @@ pub mod json {
     /// nesting limit remains enforceable without allocating the enclosing document.
     #[doc(hidden)]
     pub fn validate_json_at_depth(s: &str, root_depth: usize) -> Result<(), Error> {
-        if root_depth == 0 {
-            return Err(Error::Message(
-                "JSON root depth must be at least 1".to_owned(),
-            ));
-        }
         let mut parser = Parser::new(s);
         parser.skip_value_at_depth(root_depth)?;
-        parser.skip_ws();
-        if !parser.eof() {
-            let (byte, line, col) = parser.pos_meta(parser.position());
-            return Err(Error::TrailingCharacters { byte, line, col });
-        }
-        Ok(())
+        parser.finish_document()
     }
     fn ensure_json_value_depth(depth: usize) -> Result<(), Error> {
         if depth > MAX_JSON_VALUE_NESTING_DEPTH {
@@ -2182,50 +1552,58 @@ pub mod json {
         // SAFETY: `value` is UTF-8 and was copied without modification.
         Ok(unsafe { String::from_utf8_unchecked(decoded) })
     }
+    mod number;
     mod value_drop;
     pub use value_drop::drop_json_value_iteratively;
-    use value_drop::{IterativeValueDropGuard, ValueParseFrame, ValueParseState};
-    fn parse_object_key(p: &mut Parser<'_>) -> Result<String, Error> {
-        let key = p.parse_string()?;
-        p.skip_ws();
-        if p.peek() == Some(b':') {
-            p.bump();
-            Ok(key)
-        } else {
-            let (byte, line, col) = p.pos_meta(p.position());
-            Err(Error::ExpectedColon { byte, line, col })
+    use value_drop::{ValueParseFrame, ValueParseState};
+
+    // The iterative Value decoder visits every container in opening order.
+    // Typed visitors can skip subtrees, so they keep their own preflight.
+    struct ContainerCounts {
+        slots: [usize; preflight::COUNT_SLOTS],
+        unread: std::ops::Range<usize>,
+    }
+
+    impl ContainerCounts {
+        fn scan(&mut self, p: &mut Parser<'_>) -> Result<JsonPreflightProfile, Error> {
+            let (profile, _) = p.preflight_value(1, &mut self.slots)?;
+            self.unread = 0..self.slots.len().min(profile.arrays() + profile.objects());
+            Ok(profile)
+        }
+
+        fn next_entries(&mut self, p: &mut Parser<'_>) -> Result<usize, Error> {
+            if self.unread.is_empty() {
+                // Beyond the window, scan only the next unrecorded subtree.
+                self.scan(p)?;
+            }
+            let slot = self.unread.next().ok_or_else(|| p.err_unexpected_char())?;
+            let entries = self.slots[slot];
+            charge_json_entries(entries)?;
+            Ok(entries)
         }
     }
-    fn parse_value_internal(p: &mut Parser<'_>, depth: usize) -> Result<Value, Error> {
-        enum AttachAction {
-            ParseNext(usize),
-            Close,
-        }
-        p.skip_ws();
-        let (profile, _) = preflight::value_profile_at_depth(p.input(), p.position(), depth)
-            .map_err(|error| p.lexical_preflight_error(error))?;
-        ensure_json_value_depth(profile.max_nesting_depth())?;
-        let frame_capacity = profile.max_nesting_depth().saturating_sub(depth);
+
+    fn parse_value_container(p: &mut Parser<'_>) -> Result<Value, Error> {
+        use std::collections::btree_map::Entry;
+
+        let mut counts = ContainerCounts {
+            slots: [0; preflight::COUNT_SLOTS],
+            unread: 0..0,
+        };
+        let profile = counts.scan(p)?;
+        let frame_capacity = profile.max_nesting_depth().saturating_sub(1);
         let mut state = ValueParseState::with_frame_capacity(frame_capacity)?;
-        let mut next_depth = depth;
+        let mut next_depth = 1;
         'parse: loop {
             ensure_json_value_depth(next_depth)?;
             p.skip_ws();
             state.completed = match p.peek() {
-                Some(b'"') => Some(Value::String(p.parse_string()?)),
-                Some(b'n') => {
-                    p.parse_null()?;
-                    Some(Value::Null)
-                }
-                Some(b't') | Some(b'f') => Some(Value::Bool(p.parse_bool()?)),
                 Some(b'[') => {
-                    let entries = p.preflight_container_entries(b'[')?;
+                    let entries = counts.next_entries(p)?;
                     let values = try_decode_vec_with_capacity(entries)?;
                     p.bump();
-                    p.skip_ws();
-                    if p.peek() == Some(b']') {
-                        p.bump();
-                        Some(Value::Array(values))
+                    if p.try_consume_char(b']')? {
+                        Value::Array(values)
                     } else {
                         let child_depth = next_depth.saturating_add(1);
                         state.frames.push(ValueParseFrame::Array {
@@ -2237,225 +1615,69 @@ pub mod json {
                     }
                 }
                 Some(b'{') => {
-                    let entries = p.preflight_container_entries(b'{')?;
+                    let entries = counts.next_entries(p)?;
                     crate::core::reserve_decode_btree_allocation::<String, Value>(entries)
                         .map_err(Error::from_decode_resource)?;
                     p.bump();
-                    p.skip_ws();
-                    if p.peek() == Some(b'}') {
-                        p.bump();
-                        Some(Value::Object(Map::new()))
+                    if p.try_consume_char(b'}')? {
+                        Value::Object(Map::new())
                     } else {
-                        let key = parse_object_key(p)?;
+                        let key = p.parse_object_key()?;
                         let child_depth = next_depth.saturating_add(1);
                         state.frames.push(ValueParseFrame::Object {
                             values: Map::new(),
-                            key: Some(key),
+                            key,
                             child_depth,
                         });
                         next_depth = child_depth;
                         continue 'parse;
                     }
                 }
-                Some(b'-') | Some(b'0'..=b'9') => Some(parse_number_value(p)?),
-                Some(_) => return Err(p.err_unexpected_char()),
-                None => {
-                    let (byte, line, col) = p.pos_meta(p.position());
-                    return Err(Error::UnexpectedEof { byte, line, col });
-                }
+                _ => p.parse_scalar_value()?,
             };
             loop {
-                let mut completed = IterativeValueDropGuard::new(state.take_completed());
-                if state.frames.is_empty() {
-                    return Ok(completed.take());
-                }
-                let action = match state
-                    .frames
-                    .last_mut()
-                    .expect("non-empty iterative JSON frame stack")
-                {
+                let Some(frame) = state.frames.last_mut() else {
+                    return Ok(state.completed.take());
+                };
+                match frame {
                     ValueParseFrame::Array {
                         values,
                         child_depth,
                     } => {
-                        values.push(completed.take());
-                        p.skip_ws();
-                        match p.peek() {
-                            Some(b',') => {
-                                p.bump();
-                                p.skip_ws();
-                                AttachAction::ParseNext(*child_depth)
-                            }
-                            Some(b']') => {
-                                p.bump();
-                                AttachAction::Close
-                            }
-                            _ => {
-                                let (byte, line, col) = p.pos_meta(p.position());
-                                return Err(Error::ExpectedCommaOrArrayEnd { byte, line, col });
-                            }
+                        values.push(state.completed.take());
+                        if p.consume_separator_or_end(b']')? {
+                            next_depth = *child_depth;
+                            continue 'parse;
                         }
                     }
                     ValueParseFrame::Object {
                         values,
-                        key: pending_key,
+                        key,
                         child_depth,
                     } => {
-                        let key = pending_key
-                            .take()
-                            .expect("iterative JSON object frame has no pending key");
-                        if values.contains_key(&key) {
-                            return Err(Error::duplicate_field(key));
-                        }
-                        values.insert(key, completed.take());
-                        p.skip_ws();
-                        match p.peek() {
-                            Some(b',') => {
-                                p.bump();
-                                p.skip_ws();
-                                *pending_key = Some(parse_object_key(p)?);
-                                AttachAction::ParseNext(*child_depth)
+                        match values.entry(std::mem::take(key)) {
+                            Entry::Vacant(slot) => {
+                                slot.insert(state.completed.take());
                             }
-                            Some(b'}') => {
-                                p.bump();
-                                AttachAction::Close
-                            }
-                            _ => {
-                                let (byte, line, col) = p.pos_meta(p.position());
-                                return Err(Error::ExpectedCommaOrObjectEnd { byte, line, col });
+                            Entry::Occupied(slot) => {
+                                // Reuse the stored key for the error. Both values can
+                                // be deeply nested, so neither may drop recursively.
+                                let (name, previous) = slot.remove_entry();
+                                drop_json_value_iteratively(previous);
+                                return Err(Error::duplicate_field(name));
                             }
                         }
-                    }
-                };
-                match action {
-                    AttachAction::ParseNext(depth) => {
-                        next_depth = depth;
-                        continue 'parse;
-                    }
-                    AttachAction::Close => {
-                        let frame = state
-                            .frames
-                            .pop()
-                            .expect("iterative JSON frame stack became empty");
-                        state.completed = Some(frame.finish());
+                        if p.consume_separator_or_end(b'}')? {
+                            *key = p.parse_object_key()?;
+                            next_depth = *child_depth;
+                            continue 'parse;
+                        }
                     }
                 }
+                let frame = state.frames.pop().expect("completed JSON container");
+                state.completed = frame.finish();
             }
         }
-    }
-    fn parse_number_value(p: &mut super::json::Parser<'_>) -> Result<Value, Error> {
-        let s = p.input();
-        let bytes = s.as_bytes();
-        let start = p.position();
-        let mut i = start;
-        let len = bytes.len();
-        let mut neg = false;
-        if i < len && bytes[i] == b'-' {
-            neg = true;
-            i += 1;
-        }
-        let int_start = i;
-        let mut saw = false;
-        while i < len && bytes[i].is_ascii_digit() {
-            saw = true;
-            i += 1;
-        }
-        if !saw {
-            let (byte, line, col) = p.pos_meta(i.min(len));
-            return Err(Error::ExpectedDigits { byte, line, col });
-        }
-        if bytes[int_start] == b'0' && i > int_start + 1 {
-            return Err(p.err_at(int_start + 1, Parser::LEADING_ZERO_MSG));
-        }
-        let mut is_float = false;
-        if i < len && bytes[i] == b'.' {
-            is_float = true;
-            i += 1;
-            let mut has_frac = false;
-            while i < len && bytes[i].is_ascii_digit() {
-                has_frac = true;
-                i += 1;
-            }
-            if !has_frac {
-                let (byte, line, col) = p.pos_meta(i.min(len));
-                return Err(Error::ExpectedFracDigits { byte, line, col });
-            }
-        }
-        if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
-            is_float = true;
-            i += 1;
-            if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
-                i += 1;
-            }
-            let mut has_exp = false;
-            while i < len && bytes[i].is_ascii_digit() {
-                has_exp = true;
-                i += 1;
-            }
-            if !has_exp {
-                let (byte, line, col) = p.pos_meta(i.min(len));
-                return Err(Error::ExpectedExpDigits { byte, line, col });
-            }
-        }
-        let num_slice = &s[start..i];
-        p.i = i;
-        if is_float {
-            let v: f64 = num_slice.parse().map_err(|_| {
-                let (byte, line, col) = p.pos_meta(p.position());
-                Error::WithPos {
-                    msg: "float parse",
-                    byte,
-                    line,
-                    col,
-                }
-            })?;
-            let n = Number::from_f64(v).ok_or_else(|| {
-                let (byte, line, col) = p.pos_meta(p.position());
-                Error::WithPos {
-                    msg: "NaN/Inf",
-                    byte,
-                    line,
-                    col,
-                }
-            })?;
-            return Ok(Value::Number(n));
-        }
-        if neg && &s[int_start..i] == "0" {
-            let n = Number::from_f64(-0.0).ok_or_else(|| {
-                let (byte, line, col) = p.pos_meta(p.position());
-                Error::WithPos {
-                    msg: "NaN/Inf",
-                    byte,
-                    line,
-                    col,
-                }
-            })?;
-            return Ok(Value::Number(n));
-        }
-        let digits = &s[int_start..i];
-        if !neg {
-            if let Ok(u) = digits.parse::<u64>() {
-                return Ok(Value::Number(Number::from(u)));
-            }
-            if let Ok(u) = digits.parse::<u128>() {
-                return Ok(Value::Number(Number::from(u)));
-            }
-        } else if let Ok(u) = digits.parse::<u64>() {
-            if u == (i64::MAX as u64) + 1 {
-                return Ok(Value::Number(Number::from(i64::MIN)));
-            }
-            if u <= i64::MAX as u64 {
-                let v = -(u as i64);
-                return Ok(Value::Number(Number::from(v)));
-            }
-        }
-        let (byte, line, col) = p.pos_meta(p.position());
-        Err(Error::WithPos {
-            msg: "integer out of range",
-            byte,
-            line,
-            col,
-        })
     }
     /// Convenience: parse a JSON `Value` from a byte slice.
     pub fn from_slice_value(bytes: &[u8]) -> Result<Value, Error> {
@@ -2466,6 +1688,119 @@ pub mod json {
     mod tests {
         use super::*;
         use crate::json;
+
+        #[test]
+        fn scalar_values_keep_prefix_boundaries_and_preflight_errors() {
+            for input in ["null", "true", "false", "-21", "2.5", r#""\u2603""#] {
+                let text = format!("  {input} ,next");
+                let mut parser = Parser::new(&text);
+                let value = Value::json_deserialize(&mut parser).unwrap();
+                assert_eq!(parser.input_from_pos(), " ,next");
+                assert_eq!(value, parse_value(&format!("[{input}]")).unwrap()[0]);
+            }
+            for input in [" 01", " 2e-", " tru", r#" "\uD800""#] {
+                let mut parser = Parser::new(input);
+                let error = Value::json_deserialize(&mut parser).unwrap_err();
+                assert_eq!(parser.position(), 1);
+                assert_eq!(
+                    error.to_string(),
+                    validate_json(input).unwrap_err().to_string()
+                );
+            }
+        }
+
+        #[test]
+        fn value_counts_refill_without_changing_element_or_allocation_charges() {
+            use crate::core::{DecodeLimits, DecodeResourceError, with_decode_limits_measured};
+
+            // Cross the window before, inside and after a mixed subtree.
+            for n in preflight::COUNT_SLOTS - 5..=preflight::COUNT_SLOTS + 1 {
+                let input = format!(r#"[{}{{"a":[1,2],"b":{{}}}},[3,4,5]]"#, "[],".repeat(n));
+                let elements = n + 9;
+                let bytes = elements
+                    + (n + 7) * size_of::<Value>()
+                    + 3 * size_of::<ValueParseFrame>()
+                    + crate::core::owned_btree_allocation_bytes::<String, Value>(2).unwrap()
+                    + 2; // object keys
+                let parse = |limit| {
+                    let limits = DecodeLimits::new(n + 2, 1, limit, bytes, 3);
+                    with_decode_limits_measured(limits, || parse_value(&input))
+                };
+                let (value, usage) = parse(elements);
+                assert_eq!(to_json(&value.unwrap()).unwrap(), input);
+                assert_eq!(usage.total_elements(), elements);
+                assert_eq!(usage.total_allocated_bytes(), bytes);
+
+                let (result, usage) = parse(elements - 1);
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .into_core_error()
+                        .decode_resource_error(),
+                    Some(DecodeResourceError::TotalElementsExceeded {
+                        attempted: elements as u64,
+                        limit: (elements - 1) as u64,
+                    })
+                );
+                assert_eq!(usage.total_elements(), elements - 3);
+            }
+        }
+
+        #[test]
+        fn value_count_refill_keeps_duplicate_and_lexical_errors() {
+            let prefix = "[],".repeat(preflight::COUNT_SLOTS);
+            let input = format!(r#"[{prefix}{{"a":1,"\u0061":[2]}}]"#);
+            assert!(
+                matches!(parse_value(&input), Err(Error::DuplicateField { field }) if field == "a")
+            );
+            let malformed = format!(r#"[{prefix}{{"a":1,"\u0061":[2,]}}]"#);
+            let mut parser = Parser::new(&malformed);
+            assert!(matches!(
+                Value::json_deserialize(&mut parser),
+                Err(Error::WithPos { .. })
+            ));
+            assert_eq!(
+                parser.position(),
+                0,
+                "lexical refusal precedes construction"
+            );
+        }
+
+        #[test]
+        fn duplicate_keys_are_reported_after_the_complete_child() {
+            let input = r#" {"key":0, "\u006bey":[{}, 1]  }"#;
+            let mut owned = Parser::new(input);
+            let mut skipped = Parser::new(input);
+            for error in [
+                Value::json_deserialize(&mut owned).unwrap_err(),
+                skipped.skip_value().unwrap_err(),
+            ] {
+                assert!(matches!(error, Error::DuplicateField { field } if field == "key"));
+            }
+            assert_eq!(owned.input_from_pos(), "  }");
+            assert_eq!(skipped.input_from_pos(), "}");
+
+            // A lexical skip only finds the boundary. A typed reader owns key checks.
+            let mut lexical = Parser::new(input);
+            lexical.skip_value_lexical().unwrap();
+            lexical.finish_document().unwrap();
+        }
+
+        #[test]
+        fn separator_errors_leave_the_unexpected_byte_unread() {
+            for &end in b"]}" {
+                let mut parser = Parser::new(" , \n ?");
+                assert!(parser.consume_separator_or_end(end).unwrap());
+                let error = parser.consume_separator_or_end(end).unwrap_err();
+                assert!(matches!(
+                    (end, error),
+                    (b']', Error::ExpectedCommaOrArrayEnd { .. })
+                        | (b'}', Error::ExpectedCommaOrObjectEnd { .. })
+                ));
+                assert_eq!(parser.input_from_pos(), "?");
+            }
+        }
+
         #[test]
         fn core_resource_errors_roundtrip_exact_fields_without_fresh_scope() {
             use crate::core::{
@@ -2716,6 +2051,23 @@ pub mod json {
             ));
         }
         #[test]
+        fn tape_read_failure_leaves_both_cursors_available_for_retry() {
+            let mut walker = TapeWalker::new("[ null, false ]");
+            walker.expect_array_start().unwrap();
+            assert!(walker.try_consume_null().unwrap());
+            assert!(walker.consume_comma_if_present().unwrap());
+            let before = (walker.raw_pos(), walker.idx);
+            let failed = walker.with_parser(|parser| {
+                parser.parse_bool()?;
+                parser.expect(b',')
+            });
+            assert!(failed.is_err());
+            assert_eq!((walker.raw_pos(), walker.idx), before);
+            assert!(!walker.parse_bool_inline().unwrap());
+            walker.expect_array_end().unwrap();
+            assert_eq!(walker.raw_pos(), walker.input().len());
+        }
+        #[test]
         fn tape_typed_read_syncs_only_on_success_and_checks_the_enclosing_depth() {
             let mut walker = TapeWalker::new("[12,false]");
             walker.sync_to_raw(1);
@@ -2935,6 +2287,14 @@ pub mod json {
                         return Err("iterative JSON writer changed the boundary value".to_owned());
                     }
                     drop_json_value_iteratively(value);
+                    // Both branches reach the depth limit. Rejecting the second
+                    // key must dismantle the stored and the pending value safely.
+                    let child = &at_255[1..at_255.len() - 1];
+                    let duplicate = format!(r#"{{"key":{child},"\u006bey":{child}}}"#);
+                    let result = parse_value(&duplicate).map(drop_json_value_iteratively);
+                    if !matches!(result, Err(Error::DuplicateField { field }) if field == "key") {
+                        return Err("expected a duplicate after two deep children".into());
+                    }
                     let value = from_json::<Value>(&at_255).map_err(|error| error.to_string())?;
                     let raw = from_value::<RawValue>(value).map_err(|error| error.to_string())?;
                     if raw.get() != at_255 {
@@ -3157,17 +2517,28 @@ pub mod json {
             assert_eq!(rendered, "\"a\\u000bb\"");
         }
         #[test]
+        fn hex_digits_accept_only_ascii_hexadecimal_bytes() {
+            for byte in 0..=u8::MAX {
+                assert_eq!(
+                    hex_digit(byte).map(u32::from),
+                    char::from(byte).to_digit(16)
+                );
+            }
+        }
+        #[test]
         fn unicode_escapes_preserve_write_boundaries_and_error_positions() {
             let input = r#""A\u0062\uD83D\uDE80\u0000Z""#;
             let mut parser = Parser::new(input);
             let chunks = parser
-                .parse_string_with_output(
-                    |_| Ok(Vec::new()),
-                    |chunks, offset, bytes| {
-                        chunks.push((offset, bytes.to_vec()));
-                        Ok::<_, Error>(())
-                    },
-                )
+                .read_string(|text| {
+                    text.write(
+                        |_| Ok(Vec::new()),
+                        |chunks, offset, bytes| {
+                            chunks.push((offset, bytes.to_vec()));
+                            Ok::<_, Error>(())
+                        },
+                    )
+                })
                 .unwrap();
             assert_eq!(
                 chunks,
@@ -3253,7 +2624,7 @@ pub mod json {
         #[test]
         fn parse_i64_from_parser_rejects_leading_zero() {
             let mut parser = Parser::new("-012");
-            let err = parse_i64_from_parser(&mut parser)
+            let err = i64::json_deserialize(&mut parser)
                 .expect_err("leading zero in signed number should be rejected");
             match err {
                 Error::WithPos { msg, .. } => assert_eq!(msg, Parser::LEADING_ZERO_MSG),
@@ -3264,7 +2635,7 @@ pub mod json {
         fn parse_number_token_rejects_leading_zero() {
             for sample in ["01", "-012"] {
                 let mut parser = Parser::new(sample);
-                let err = parse_number_token(&mut parser)
+                let err = number::parse(&mut parser, number::Target::Visitor)
                     .expect_err("leading zero in Value parser should be rejected");
                 match err {
                     Error::WithPos { msg, .. } => assert_eq!(msg, Parser::LEADING_ZERO_MSG),
@@ -3314,30 +2685,19 @@ pub mod json {
             .map_err(|e| Error::Message(e.to_string()))?;
         from_str(&buf)
     }
-    /// Simple bump arena for unescaped string storage.
+    /// Reusable storage for decoded JSON strings containing escapes.
+    #[derive(Default)]
     pub struct Arena {
-        buf: Vec<u8>,
-    }
-    impl Default for Arena {
-        fn default() -> Self {
-            Self::new()
-        }
+        buf: String,
     }
     impl Arena {
+        /// Start with empty storage.
         pub fn new() -> Self {
-            Self { buf: Vec::new() }
+            Self::default()
         }
+        /// Release all stored text and retain capacity for reuse.
         pub fn clear(&mut self) {
             self.buf.clear();
-        }
-        fn alloc_str(&mut self, bytes: &[u8]) -> &str {
-            let start = self.buf.len();
-            self.buf.extend_from_slice(bytes);
-            let end = self.buf.len();
-            // SAFETY: callers must guarantee valid UTF‑8 bytes; we return an immutable
-            // slice to the exact range we just appended so future arena growth does not
-            // change the visible contents or rely on tail length.
-            unsafe { std::str::from_utf8_unchecked(&self.buf[start..end]) }
         }
     }
     /// Serialize a JSON string with canonical escaping into an existing destination.
@@ -3414,54 +2774,6 @@ pub mod json {
             Ok(())
         }
     }
-    #[inline]
-    fn encode_hex(bytes: &[u8], out: &mut String) {
-        const LOOKUP: &[u8; 16] = b"0123456789ABCDEF";
-        out.reserve(bytes.len() * 2 + 2);
-        out.push('"');
-        for &byte in bytes {
-            out.push(LOOKUP[(byte >> 4) as usize] as char);
-            out.push(LOOKUP[(byte & 0x0f) as usize] as char);
-        }
-        out.push('"');
-    }
-    fn decode_hex<const N: usize>(s: &str) -> Result<[u8; N], Error> {
-        if s.len() != N * 2 {
-            return Err(Error::Message(format!(
-                "expected {N} byte hex string, got length {}",
-                s.len()
-            )));
-        }
-        let mut out = [0u8; N];
-        let bytes = s.as_bytes();
-        for i in 0..N {
-            let hi = decode_nibble(bytes[2 * i]).ok_or_else(|| {
-                Error::Message(format!(
-                    "invalid hex digit `{}` at position {}",
-                    bytes[2 * i] as char,
-                    2 * i
-                ))
-            })?;
-            let lo = decode_nibble(bytes[2 * i + 1]).ok_or_else(|| {
-                Error::Message(format!(
-                    "invalid hex digit `{}` at position {}",
-                    bytes[2 * i + 1] as char,
-                    2 * i + 1
-                ))
-            })?;
-            out[i] = (hi << 4) | lo;
-        }
-        Ok(out)
-    }
-    #[inline]
-    const fn decode_nibble(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
     const U128_DECIMAL_DIGITS: usize = 39;
 
     /// Write digit pairs backwards, using one wide division per pair.
@@ -3495,17 +2807,11 @@ pub mod json {
         }
     }
     #[inline]
-    fn write_u64_json(out: &mut String, v: u64) {
-        write_u128_json(out, v as u128)
-    }
-    #[inline]
-    fn write_i64_json(out: &mut String, v: i64) {
-        if v >= 0 {
-            write_u64_json(out, v as u64);
-        } else {
+    fn write_i64_json(out: &mut String, value: i64) {
+        if value < 0 {
             out.push('-');
-            write_u64_json(out, v.unsigned_abs());
         }
+        write_u128_json(out, u128::from(value.unsigned_abs()));
     }
     impl<T: JsonDeserialize> JsonDeserialize for Box<T> {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
@@ -3595,224 +2901,8 @@ pub mod json {
         let minified = to_json(value)?;
         Ok(pretty_format_minified_json(&minified))
     }
-    /// Pretty-format a minified JSON string without reparsing.
-    fn pretty_format_minified_json(input: &str) -> String {
-        let bytes = input.as_bytes();
-        let mut out = String::with_capacity(input.len() + input.len() / 4);
-        let mut indent = 0usize;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b' ' | b'\n' | b'\r' | b'\t' => {
-                    i += 1; // drop whitespace
-                }
-                b'"' => {
-                    let start = i;
-                    i += 1;
-                    while i < bytes.len() {
-                        match bytes[i] {
-                            b'\\' => {
-                                i += 1;
-                                if i < bytes.len() {
-                                    i += 1;
-                                }
-                            }
-                            b'"' => {
-                                i += 1;
-                                break;
-                            }
-                            _ => i += 1,
-                        }
-                    }
-                    out.push_str(&input[start..i]);
-                }
-                b'{' | b'[' => {
-                    let open = bytes[i];
-                    let close = if open == b'{' { b'}' } else { b']' };
-                    if bytes.get(i + 1) == Some(&close) {
-                        out.push(open as char);
-                        out.push(close as char);
-                        i += 2;
-                        continue;
-                    }
-                    out.push(open as char);
-                    indent += 1;
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push_str("  ");
-                    }
-                    i += 1;
-                }
-                b'}' | b']' => {
-                    if indent > 0 {
-                        indent = indent.saturating_sub(1);
-                    }
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push_str("  ");
-                    }
-                    out.push(bytes[i] as char);
-                    i += 1;
-                }
-                b',' => {
-                    out.push(',');
-                    out.push('\n');
-                    for _ in 0..indent {
-                        out.push_str("  ");
-                    }
-                    i += 1;
-                }
-                b':' => {
-                    out.push(':');
-                    out.push(' ');
-                    i += 1;
-                }
-                other => {
-                    out.push(other as char);
-                    i += 1;
-                }
-            }
-        }
-        out
-    }
-    /// Unescape a borrowed JSON string (without surrounding quotes) into an owned `String`.
-    ///
-    /// Intended for use with `Reader` tokens (`StringBorrowed` and `KeyBorrowed`).
-    ///
-    /// Escapes → Code Points
-    /// - `\"` → `U+0022` (double quote)
-    /// - `\\` → `U+005C` (backslash)
-    /// - `\/` → `U+002F` (forward slash)
-    /// - `\b` → `U+0008` (backspace)
-    /// - `\f` → `U+000C` (form feed)
-    /// - `\n` → `U+000A` (line feed)
-    /// - `\r` → `U+000D` (carriage return)
-    /// - `\t` → `U+0009` (tab)
-    /// - `\uXXXX` → Unicode code unit; surrogate pairs (`\uD800..\uDBFF` + `\uDC00..\uDFFF`) are combined into a single scalar.
-    ///
-    /// Errors include invalid hex digits in `\uXXXX`, unexpected/isolated low surrogates, missing low surrogates after a high surrogate, and control
-    /// characters (`< 0x20`) appearing unescaped.
-    pub fn unescape_json_string(s: &str) -> Result<String, Error> {
-        let bytes = s.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            i += 1;
-            if b != b'\\' {
-                if b < 0x20 {
-                    return Err(Error::ControlInString {
-                        byte: i - 1,
-                        line: 1,
-                        col: 1,
-                    });
-                }
-                out.push(b);
-                continue;
-            }
-            if i >= bytes.len() {
-                return Err(Error::EofEscape {
-                    byte: i,
-                    line: 1,
-                    col: 1,
-                });
-            }
-            let esc = bytes[i];
-            i += 1;
-            match esc {
-                b'"' => out.push(b'"'),
-                b'\\' => out.push(b'\\'),
-                b'/' => out.push(b'/'),
-                b'b' => out.push(0x08),
-                b'f' => out.push(0x0C),
-                b'n' => out.push(b'\n'),
-                b'r' => out.push(b'\r'),
-                b't' => out.push(b'\t'),
-                b'u' => {
-                    let hex_to_u32 = |idx: &mut usize| -> Result<u32, Error> {
-                        let mut v: u32 = 0;
-                        for _ in 0..4 {
-                            if *idx >= bytes.len() {
-                                return Err(Error::EofHex {
-                                    byte: *idx,
-                                    line: 1,
-                                    col: 1,
-                                });
-                            }
-                            let c = bytes[*idx];
-                            *idx += 1;
-                            v = (v << 4)
-                                | match c {
-                                    b'0'..=b'9' => (c - b'0') as u32,
-                                    b'a'..=b'f' => (c - b'a' + 10) as u32,
-                                    b'A'..=b'F' => (c - b'A' + 10) as u32,
-                                    _ => {
-                                        return Err(Error::InvalidHex {
-                                            byte: *idx - 1,
-                                            line: 1,
-                                            col: 1,
-                                        });
-                                    }
-                                };
-                        }
-                        Ok(v)
-                    };
-                    let hi = hex_to_u32(&mut i)?;
-                    let cp = if (0xD800..=0xDBFF).contains(&hi) {
-                        if i + 6 > bytes.len() || bytes[i] != b'\\' || bytes[i + 1] != b'u' {
-                            return Err(Error::WithPos {
-                                msg: "expected low surrogate",
-                                byte: i,
-                                line: 1,
-                                col: 1,
-                            });
-                        }
-                        i += 2; // skip \\u
-                        let lo = hex_to_u32(&mut i)?;
-                        if !(0xDC00..=0xDFFF).contains(&lo) {
-                            return Err(Error::WithPos {
-                                msg: "invalid low surrogate",
-                                byte: i - 1,
-                                line: 1,
-                                col: 1,
-                            });
-                        }
-                        0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00))
-                    } else if (0xDC00..=0xDFFF).contains(&hi) {
-                        return Err(Error::WithPos {
-                            msg: "unexpected low surrogate",
-                            byte: i - 1,
-                            line: 1,
-                            col: 1,
-                        });
-                    } else {
-                        hi
-                    };
-                    if let Some(ch) = char::from_u32(cp) {
-                        let mut buf = [0u8; 4];
-                        let n = ch.encode_utf8(&mut buf).len();
-                        out.extend_from_slice(&buf[..n]);
-                    } else {
-                        return Err(Error::WithPos {
-                            msg: "invalid codepoint",
-                            byte: i - 1,
-                            line: 1,
-                            col: 1,
-                        });
-                    }
-                }
-                _ => {
-                    return Err(Error::WithPos {
-                        msg: "bad escape",
-                        byte: i - 1,
-                        line: 1,
-                        col: 1,
-                    });
-                }
-            }
-        }
-        String::from_utf8(out).map_err(|_| Error::InvalidUtf8)
-    }
+    mod string_decode;
+    pub use string_decode::unescape_json_string;
     /// A minimal JSON parser over `&str`.
     #[derive(Clone, Copy)]
     pub struct Parser<'a> {
@@ -3885,11 +2975,6 @@ pub mod json {
             Error::ExpectedDigits { byte, line, col }
         }
         #[inline]
-        fn err_u64_overflow(&self) -> Error {
-            let (byte, line, col) = self.pos_meta(self.i.min(self.s.len()));
-            Error::U64Overflow { byte, line, col }
-        }
-        #[inline]
         fn err_here(&self, msg: &'static str) -> Error {
             self.err_at(self.i.min(self.s.len()), msg)
         }
@@ -3952,15 +3037,9 @@ pub mod json {
             }
             b
         }
-        /// Skip any ASCII whitespace.
+        /// Skip JSON whitespace.
         pub fn skip_ws(&mut self) {
-            while let Some(b) = self.peek() {
-                if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
-                    self.i += 1;
-                } else {
-                    break;
-                }
-            }
+            self.i = skip_json_whitespace(self.s, self.i);
         }
         /// Expect the next non-whitespace byte to equal `b`.
         pub fn expect(&mut self, b: u8) -> Result<(), Error> {
@@ -3978,7 +3057,7 @@ pub mod json {
         pub fn consume_char(&mut self, b: u8) -> Result<(), Error> {
             self.expect(b)
         }
-        /// Compatibility: try to consume an expected byte, returning true if consumed.
+        /// Consume an expected byte after whitespace, returning whether it was present.
         pub fn try_consume_char(&mut self, b: u8) -> Result<bool, Error> {
             self.skip_ws();
             if self.peek() == Some(b) {
@@ -3988,14 +3067,31 @@ pub mod json {
                 Ok(false)
             }
         }
-        /// Compatibility: consume a comma if present after optional whitespace.
+        /// Consume a comma if present after optional whitespace.
         pub fn consume_comma_if_present(&mut self) -> Result<bool, Error> {
-            self.skip_ws();
-            if self.peek() == Some(b',') {
+            self.try_consume_char(b',')
+        }
+
+        /// After a complete child, consume the separator and stand at the
+        /// next item, or consume the closing delimiter and return false.
+        fn consume_separator_or_end(&mut self, end: u8) -> Result<bool, Error> {
+            if self.consume_comma_if_present()? {
+                self.skip_ws();
+                return Ok(true);
+            }
+            if self.peek() == Some(end) {
                 self.bump();
-                Ok(true)
+                return Ok(false);
+            }
+            Err(self.err_expected_separator_or_end(end))
+        }
+        #[cold]
+        fn err_expected_separator_or_end(&self, end: u8) -> Error {
+            let (byte, line, col) = self.pos_meta(self.i);
+            if end == b']' {
+                Error::ExpectedCommaOrArrayEnd { byte, line, col }
             } else {
-                Ok(false)
+                Error::ExpectedCommaOrObjectEnd { byte, line, col }
             }
         }
         /// Parse a JSON `null` token.
@@ -4043,214 +3139,7 @@ pub mod json {
         }
         /// Parse a non-negative integer into `u64`.
         pub fn parse_u64(&mut self) -> Result<u64, Error> {
-            self.skip_ws();
-            let bytes = self.s;
-            let start = self.i;
-            let Some(&first) = bytes.get(start).filter(|b| b.is_ascii_digit()) else {
-                return Err(self.err_expected_digits());
-            };
-            let mut val = u64::from(first - b'0');
-            let mut i = start + 1;
-            while let Some(&byte) = bytes.get(i).filter(|b| b.is_ascii_digit()) {
-                let digit = u64::from(byte - b'0');
-                let Some(next) = val.checked_mul(10).and_then(|v| v.checked_add(digit)) else {
-                    return Err(self.err_u64_overflow());
-                };
-                val = next;
-                i += 1;
-            }
-            if first == b'0' && i > start + 1 {
-                return Err(self.err_at(start + 1, Self::LEADING_ZERO_MSG));
-            }
-            self.i = i;
-            Ok(val)
-        }
-        /// Parse a JSON string with escaping support.
-        pub fn parse_string(&mut self) -> Result<String, Error> {
-            let bytes =
-                self.parse_string_with_output(exact_string::allocate, |bytes, _, chunk| {
-                    bytes.extend_from_slice(chunk);
-                    Ok(())
-                })?;
-            // SAFETY: the shared parser consumes UTF-8 input and validates every escape.
-            Ok(unsafe { String::from_utf8_unchecked(bytes) })
-        }
-        /// Decode a string into an exact caller-owned initialized byte destination.
-        ///
-        /// The ordinary string's exact length and active logical allocation charge are
-        /// determined in the same order before `allocate` runs. The callback may refuse
-        /// with its original typed local cause. Every byte is initialized through the
-        /// shared string decoder; the destination must expose exactly `length` bytes.
-        /// This funds no enclosing source, control, key or diagnostic allocation.
-        ///
-        /// # Errors
-        /// Preserves original JSON syntax/resource errors and callback refusals. A caller
-        /// destination with a different length is rejected before any copied byte.
-        pub fn parse_string_with_buffer<B, E>(
-            &mut self,
-            allocate: impl FnOnce(usize) -> Result<B, E>,
-        ) -> Result<B, E>
-        where
-            B: AsMut<[u8]>,
-            E: From<Error>,
-        {
-            self.parse_string_with_output(
-                |length| {
-                    let mut buffer = allocate(length)?;
-                    if buffer.as_mut().len() != length {
-                        return Err(Error::Message(
-                            "JSON string destination length differs".into(),
-                        )
-                        .into());
-                    }
-                    Ok(buffer)
-                },
-                |buffer: &mut B, start, chunk| {
-                    let end = start.checked_add(chunk.len()).ok_or_else(|| {
-                        E::from(Error::Message(
-                            "JSON string destination length overflow".into(),
-                        ))
-                    })?;
-                    let destination = buffer.as_mut().get_mut(start..end).ok_or_else(|| {
-                        E::from(Error::Message(
-                            "JSON string destination length differs".into(),
-                        ))
-                    })?;
-                    destination.copy_from_slice(chunk);
-                    Ok(())
-                },
-            )
-        }
-        fn parse_string_with_output<B, E: From<Error>>(
-            &mut self,
-            allocate: impl FnOnce(usize) -> Result<B, E>,
-            mut write: impl FnMut(&mut B, usize, &[u8]) -> Result<(), E>,
-        ) -> Result<B, E> {
-            self.skip_ws();
-            let token_start = self.i;
-            self.expect(b'"')?;
-            let start = self.i;
-            let bytes = self.s;
-            let mut i = start;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'"' {
-                    let slice = &bytes[start..i];
-                    self.i = i + 1;
-                    let text = std::str::from_utf8(slice)
-                        .map_err(|_| self.err_at(start, "invalid utf8"))?;
-                    check_json_string_length(text.len())?;
-                    crate::core::reserve_decode_allocation(text.len())
-                        .map_err(Error::from_decode_resource)?;
-                    let mut buffer = allocate(text.len())?;
-                    write(&mut buffer, 0, text.as_bytes())?;
-                    return Ok(buffer);
-                }
-                if b == b'\\' || b < 0x20 {
-                    break;
-                }
-                i += 1;
-            }
-            let decoded_bytes = {
-                let mut preflight = Parser::new_at(self.input(), token_start);
-                preflight.skip_string_bounded(usize::MAX)?
-            };
-            check_json_string_length(decoded_bytes)?;
-            crate::core::reserve_decode_allocation(decoded_bytes)
-                .map_err(Error::from_decode_resource)?;
-            let mut buffer = allocate(decoded_bytes)?;
-            self.decode_string_with_output(&mut buffer, write, decoded_bytes)?;
-            Ok(buffer)
-        }
-        fn decode_string_with_output<B, E: From<Error>>(
-            &mut self,
-            buffer: &mut B,
-            write: impl FnMut(&mut B, usize, &[u8]) -> Result<(), E>,
-            expected: usize,
-        ) -> Result<(), E> {
-            struct Output<'a, B, W, E> {
-                buffer: &'a mut B,
-                write: W,
-                written: usize,
-                expected: usize,
-                error: std::marker::PhantomData<E>,
-            }
-            impl<B, E: From<Error>, W: FnMut(&mut B, usize, &[u8]) -> Result<(), E>> Output<'_, B, W, E> {
-                fn push(&mut self, byte: u8) -> Result<(), E> {
-                    self.extend_from_slice(&[byte])
-                }
-                fn extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), E> {
-                    let end = self
-                        .written
-                        .checked_add(bytes.len())
-                        .filter(|end| *end <= self.expected)
-                        .ok_or_else(|| {
-                            E::from(Error::Message(
-                                "JSON string preflight length differs".into(),
-                            ))
-                        })?;
-                    (self.write)(self.buffer, self.written, bytes)?;
-                    self.written = end;
-                    Ok(())
-                }
-            }
-            let mut output = Output {
-                buffer,
-                write,
-                written: 0,
-                expected,
-                error: std::marker::PhantomData,
-            };
-            loop {
-                let b = self.bump().ok_or_else(|| {
-                    let (byte, line, col) = self.pos_meta(self.i);
-                    Error::UnterminatedString { byte, line, col }
-                })?;
-                match b {
-                    b'"' => break,
-                    b'\\' => {
-                        let esc = self.bump().ok_or_else(|| {
-                            let (byte, line, col) = self.pos_meta(self.i);
-                            Error::EofEscape { byte, line, col }
-                        })?;
-                        match esc {
-                            b'"' => output.push(b'"')?,
-                            b'\\' => output.push(b'\\')?,
-                            b'/' => output.push(b'/')?,
-                            b'b' => output.push(0x08)?,
-                            b'f' => output.push(0x0C)?,
-                            b'n' => output.push(b'\n')?,
-                            b'r' => output.push(b'\r')?,
-                            b't' => output.push(b'\t')?,
-                            b'u' => {
-                                let scalar = self.read_unicode_escape()?;
-                                let mut utf8 = [0; 4];
-                                output
-                                    .extend_from_slice(scalar.encode_utf8(&mut utf8).as_bytes())?;
-                            }
-                            _ => {
-                                let (byte, line, col) = self.pos_meta(self.i - 1);
-                                return Err((Error::WithPos {
-                                    msg: "bad escape",
-                                    byte,
-                                    line,
-                                    col,
-                                })
-                                .into());
-                            }
-                        }
-                    }
-                    b if b < 0x20 => {
-                        let (byte, line, col) = self.pos_meta(self.i - 1);
-                        return Err((Error::ControlInString { byte, line, col }).into());
-                    }
-                    b => output.push(b)?,
-                }
-            }
-            if output.written != expected {
-                return Err(Error::Message("JSON string preflight length differs".into()).into());
-            }
-            Ok(())
+            number::unsigned(self, number::Source::Parser)
         }
         /// Parse a JSON array into `Vec<T>` using `JsonDeserialize` for elements.
         pub fn parse_array<T: JsonDeserialize>(&mut self) -> Result<Vec<T>, Error> {
@@ -4291,10 +3180,7 @@ pub mod json {
                 match self.bump() {
                     Some(b',') => continue,
                     Some(b']') => break,
-                    _ => {
-                        let (byte, line, col) = self.pos_meta(self.i);
-                        return Err(Error::ExpectedCommaOrArrayEnd { byte, line, col }.into());
-                    }
+                    _ => return Err(self.err_expected_separator_or_end(b']').into()),
                 }
             }
             Ok(out)
@@ -4329,83 +3215,79 @@ pub mod json {
             &mut self,
             maximum_decoded_bytes: usize,
         ) -> Result<usize, Error> {
-            self.skip_ws();
             self.expect(b'"')?;
-            let mut decoded_bytes = 0usize;
+            self.skip_string_body(maximum_decoded_bytes)
+        }
+        // The opening quote has already been consumed.
+        fn skip_string_body(&mut self, maximum_decoded_bytes: usize) -> Result<usize, Error> {
+            let mut decoded = 0;
             loop {
-                let b = self.bump().ok_or_else(|| {
-                    let (byte, line, col) = self.pos_meta(self.i);
-                    Error::UnterminatedString { byte, line, col }
-                })?;
-                let added = match b {
-                    b'"' => break,
-                    b'\\' => {
-                        let esc = self.bump().ok_or_else(|| {
-                            let (byte, line, col) = self.pos_meta(self.i);
-                            Error::EofEscape { byte, line, col }
-                        })?;
-                        match esc {
-                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => 1,
-                            b'u' => self.read_unicode_escape()?.len_utf8(),
-                            _ => {
-                                let (byte, line, col) = self.pos_meta(self.i.saturating_sub(1));
-                                return Err(Error::WithPos {
-                                    msg: "bad escape",
-                                    byte,
-                                    line,
-                                    col,
-                                });
-                            }
+                // Stop at the first byte over budget. A refusal must still
+                // leave the parser at the end of that complete UTF-8 scalar.
+                let remaining = &self.s[self.i..];
+                let probe = remaining
+                    .len()
+                    .min((maximum_decoded_bytes - decoded).saturating_add(1));
+                let plain = preflight::plain_string_prefix(&remaining[..probe]);
+                self.i += plain;
+                decoded += plain;
+                if decoded > maximum_decoded_bytes {
+                    while !self.input().is_char_boundary(self.i) {
+                        self.i += 1;
+                    }
+                    break;
+                }
+                match self.bump() {
+                    Some(b'"') => return Ok(decoded),
+                    Some(b'\\') => {
+                        decoded += self.read_escape(None)?.len_utf8();
+                        if decoded > maximum_decoded_bytes {
+                            break;
                         }
                     }
-                    b if b < 0x20 => {
-                        let (byte, line, col) = self.pos_meta(self.i.saturating_sub(1));
+                    Some(_) => {
+                        let (byte, line, col) = self.pos_meta(self.i - 1);
                         return Err(Error::ControlInString { byte, line, col });
                     }
-                    raw if raw.is_ascii() => 1,
-                    _ => {
-                        // The scanner starts at a character boundary. Advance
-                        // over the complete raw scalar before checking the
-                        // limit so even an error leaves the public parser at a
-                        // valid UTF-8 boundary.
-                        let scalar_start = self.i - 1;
-                        let width = match b {
-                            0xC2..=0xDF => 2,
-                            0xE0..=0xEF => 3,
-                            0xF0..=0xF4 => 4,
-                            _ => return Err(Error::InvalidUtf8),
-                        };
-                        let scalar_end = scalar_start
-                            .checked_add(width)
-                            .ok_or_else(|| Error::InvalidUtf8)?;
-                        let scalar_bytes = self
-                            .s
-                            .get(scalar_start..scalar_end)
-                            .ok_or_else(|| Error::InvalidUtf8)?;
-                        debug_assert!(std::str::from_utf8(scalar_bytes).is_ok());
-                        self.i = scalar_end;
-                        width
+                    None => {
+                        let (byte, line, col) = self.pos_meta(self.i);
+                        return Err(Error::UnterminatedString { byte, line, col });
                     }
-                };
-                decoded_bytes = decoded_bytes.checked_add(added).ok_or_else(|| {
-                    Error::Message("decoded JSON string byte length overflow".into())
-                })?;
-                if decoded_bytes > maximum_decoded_bytes {
-                    return Err(Error::Message(format!(
-                        "decoded JSON string exceeds the {maximum_decoded_bytes}-byte limit"
-                    )));
                 }
             }
-            Ok(decoded_bytes)
+            Err(Error::Message(format!(
+                "decoded JSON string exceeds the {maximum_decoded_bytes}-byte limit"
+            )))
         }
-        // The introducer has been consumed. Both passes need the same scalar
-        // and must leave the cursor at the same byte on a malformed escape.
+        // The backslash has already been consumed. Streamed parsing can
+        // diagnose each missing byte. A known closing quote also bounds
+        // lookahead for the complete low-surrogate escape.
+        fn read_escape(&mut self, end: Option<usize>) -> Result<char, Error> {
+            let escape = self.bump().ok_or_else(|| {
+                let (byte, line, col) = self.pos_meta(self.i);
+                Error::EofEscape { byte, line, col }
+            })?;
+            match escape {
+                b'"' | b'\\' | b'/' => Ok(char::from(escape)),
+                b'b' => Ok('\u{8}'),
+                b'f' => Ok('\u{c}'),
+                b'n' => Ok('\n'),
+                b'r' => Ok('\r'),
+                b't' => Ok('\t'),
+                b'u' => self.read_unicode_escape(end),
+                _ => Err(self.err_at(self.i - 1, "bad escape")),
+            }
+        }
         #[inline(never)]
-        fn read_unicode_escape(&mut self) -> Result<char, Error> {
+        fn read_unicode_escape(&mut self, end: Option<usize>) -> Result<char, Error> {
             let first = self.read_hex_quad()?;
             let value = match first {
                 0xD800..=0xDBFF => {
-                    if self.peek() != Some(b'\\') {
+                    if self.peek() != Some(b'\\')
+                        || end.is_some_and(|end| {
+                            end.saturating_sub(self.i) < 6 || self.s[self.i + 1] != b'u'
+                        })
+                    {
                         return Err(self.err_at(self.i, "expected low surrogate"));
                     }
                     self.bump();
@@ -4432,20 +3314,15 @@ pub mod json {
                     let (byte, line, col) = self.pos_meta(self.i);
                     Error::EofHex { byte, line, col }
                 })?;
-                value = (value << 4)
-                    | match hex {
-                        b'0'..=b'9' => u32::from(hex - b'0'),
-                        b'a'..=b'f' => u32::from(hex - b'a' + 10),
-                        b'A'..=b'F' => u32::from(hex - b'A' + 10),
-                        _ => {
-                            let (byte, line, col) = self.pos_meta(self.i.saturating_sub(1));
-                            return Err(Error::InvalidHex { byte, line, col });
-                        }
-                    };
+                let nibble = hex_digit(hex).ok_or_else(|| {
+                    let (byte, line, col) = self.pos_meta(self.i - 1);
+                    Error::InvalidHex { byte, line, col }
+                })?;
+                value = (value << 4) | u32::from(nibble);
             }
             Ok(value)
         }
-        fn skip_object_key(&mut self) -> Result<String, Error> {
+        fn parse_object_key(&mut self) -> Result<String, Error> {
             let key = self.parse_string()?;
             self.skip_ws();
             if self.peek() == Some(b':') {
@@ -4470,10 +3347,7 @@ pub mod json {
                 .map_err(|error| self.lexical_preflight_error(error))?;
             ensure_json_value_depth(profile.max_nesting_depth())?;
             let entries = profile.root_container_entries();
-            crate::core::enforce_decode_sequence_length(
-                u64::try_from(entries).map_err(|_| Error::DecodeResourceLimit)?,
-            )
-            .map_err(Error::from_decode_resource)?;
+            charge_json_entries(entries)?;
             Ok(entries)
         }
         /// Count and charge the entries in the next object without allocating.
@@ -4593,11 +3467,8 @@ pub mod json {
         /// intended for typed dispatch (notably tagged enums) that immediately parses the borrowed
         /// fragment and therefore must not copy an attacker-sized `content` subtree first.
         pub fn raw_value_slice(&mut self) -> Result<&'a str, Error> {
-            self.skip_ws();
+            let (_, end) = self.preflight_value(1, &mut [])?;
             let start = self.i;
-            let (profile, end) = preflight::value_profile_at_depth(self.input(), start, 1)
-                .map_err(|error| self.lexical_preflight_error(error))?;
-            ensure_json_value_depth(profile.max_nesting_depth())?;
             self.i = end;
             Ok(&self.input()[start..end])
         }
@@ -4652,13 +3523,27 @@ pub mod json {
         /// decoder. The lexical walk validates the complete value grammar,
         /// including strings, numbers, delimiters, and nesting depth.
         pub fn skip_value_lexical(&mut self) -> Result<(), Error> {
+            self.raw_value_slice().map(|_| ())
+        }
+
+        /// Check the entire value and its inherited depth without advancing
+        /// past its first byte. Callers decide whether to consume or decode it.
+        fn preflight_value(
+            &mut self,
+            root_depth: usize,
+            counts: &mut [usize],
+        ) -> Result<(JsonPreflightProfile, usize), Error> {
+            if root_depth == 0 {
+                return Err(Error::Message(
+                    "JSON root depth must be at least 1".to_owned(),
+                ));
+            }
             self.skip_ws();
-            let start = self.i;
-            let (profile, end) = preflight::value_profile_at_depth(self.input(), start, 1)
-                .map_err(|error| self.lexical_preflight_error(error))?;
+            let (profile, end) =
+                preflight::value_profile_at_depth(self.input(), self.i, root_depth, counts)
+                    .map_err(|error| self.lexical_preflight_error(error))?;
             ensure_json_value_depth(profile.max_nesting_depth())?;
-            self.i = end;
-            Ok(())
+            Ok((profile, end))
         }
         fn lexical_preflight_error(&self, error: preflight::JsonPreflightError) -> Error {
             if error.resource_kind() == Some(preflight::JsonPreflightResource::NestingDepth) {
@@ -4693,6 +3578,34 @@ pub mod json {
                 col,
             }
         }
+        fn parse_scalar_value(&mut self) -> Result<Value, Error> {
+            if self.peek() == Some(b'"') {
+                self.parse_string().map(Value::String)
+            } else {
+                self.parse_primitive()
+            }
+        }
+
+        // Parsing and semantic skipping apply the same numeric range checks.
+        // Strings stay separate so skipping never allocates their contents.
+        fn parse_primitive(&mut self) -> Result<Value, Error> {
+            match self.peek() {
+                Some(b'n') => {
+                    self.parse_null()?;
+                    Ok(Value::Null)
+                }
+                Some(b't' | b'f') => self.parse_bool().map(Value::Bool),
+                Some(b'-' | b'0'..=b'9') => {
+                    number::parse(self, number::Target::Value).map(Value::Number)
+                }
+                Some(_) => Err(self.err_unexpected_char()),
+                None => {
+                    let (byte, line, col) = self.pos_meta(self.i);
+                    Err(Error::UnexpectedEof { byte, line, col })
+                }
+            }
+        }
+
         /// Skip over the next exact JSON value without constructing an owned
         /// recursive [`Value`] tree.
         ///
@@ -4704,226 +3617,67 @@ pub mod json {
         /// Skip an exact JSON value that will appear at `root_depth` in its enclosing document.
         #[doc(hidden)]
         pub fn skip_value_at_depth(&mut self, root_depth: usize) -> Result<(), Error> {
-            if root_depth == 0 {
-                return Err(Error::Message(
-                    "JSON root depth must be at least 1".to_owned(),
-                ));
-            }
             enum Frame {
-                Array {
-                    child_depth: usize,
-                },
+                Array,
                 Object {
-                    keys: std::collections::BTreeSet<String>,
-                    pending_key: Option<String>,
-                    child_depth: usize,
+                    keys: BTreeSet<String>,
+                    pending_key: String,
                 },
             }
-            enum Action {
-                ParseNext(usize),
-                Close,
-            }
-            self.skip_ws();
-            let (profile, _) =
-                preflight::value_profile_at_depth(self.input(), self.position(), root_depth)
-                    .map_err(|error| self.lexical_preflight_error(error))?;
-            ensure_json_value_depth(profile.max_nesting_depth())?;
-            let mut frames = Vec::<Frame>::new();
-            let mut next_depth = root_depth;
+
+            let (profile, _) = self.preflight_value(root_depth, &mut [])?;
+            let mut frames =
+                Vec::with_capacity(profile.max_nesting_depth().saturating_sub(root_depth));
             'parse: loop {
-                ensure_json_value_depth(next_depth)?;
+                ensure_json_value_depth(root_depth + frames.len())?;
                 self.skip_ws();
                 match self.peek() {
                     Some(b'{') => {
                         self.bump();
-                        self.skip_ws();
-                        if self.peek() == Some(b'}') {
-                            self.bump();
-                        } else {
-                            let pending_key = Some(self.skip_object_key()?);
-                            let child_depth = next_depth.saturating_add(1);
+                        if !self.try_consume_char(b'}')? {
                             frames.push(Frame::Object {
-                                keys: std::collections::BTreeSet::new(),
-                                pending_key,
-                                child_depth,
+                                keys: BTreeSet::new(),
+                                pending_key: self.parse_object_key()?,
                             });
-                            next_depth = child_depth;
                             continue 'parse;
                         }
                     }
                     Some(b'[') => {
                         self.bump();
-                        self.skip_ws();
-                        if self.peek() == Some(b']') {
-                            self.bump();
-                        } else {
-                            let child_depth = next_depth.saturating_add(1);
-                            frames.push(Frame::Array { child_depth });
-                            next_depth = child_depth;
+                        if !self.try_consume_char(b']')? {
+                            frames.push(Frame::Array);
                             continue 'parse;
                         }
                     }
                     Some(b'"') => self.skip_string()?,
-                    Some(b't') | Some(b'f') => {
-                        self.parse_bool()?;
-                    }
-                    Some(b'n') => self.parse_null()?,
-                    Some(b'-') | Some(b'0'..=b'9') => {
-                        parse_number_value(self)?;
-                    }
-                    Some(_) => return Err(self.err_unexpected_char()),
-                    None => {
-                        let (byte, line, col) = self.pos_meta(self.i);
-                        return Err(Error::UnexpectedEof { byte, line, col });
+                    _ => {
+                        self.parse_primitive()?;
                     }
                 }
-                loop {
-                    let Some(frame) = frames.last_mut() else {
-                        return Ok(());
-                    };
-                    self.skip_ws();
-                    let action = match frame {
-                        Frame::Array { child_depth } => match self.peek() {
-                            Some(b',') => {
-                                self.bump();
-                                self.skip_ws();
-                                Action::ParseNext(*child_depth)
-                            }
-                            Some(b']') => {
-                                self.bump();
-                                Action::Close
-                            }
-                            _ => {
-                                let (byte, line, col) = self.pos_meta(self.i);
-                                return Err(Error::ExpectedCommaOrArrayEnd { byte, line, col });
-                            }
-                        },
-                        Frame::Object {
-                            keys,
-                            pending_key,
-                            child_depth,
-                        } => {
-                            let key = pending_key
-                                .take()
-                                .expect("iterative JSON object frame has no pending key");
-                            if !keys.insert(key.clone()) {
-                                return Err(Error::duplicate_field(key));
-                            }
-                            match self.peek() {
-                                Some(b',') => {
-                                    self.bump();
-                                    self.skip_ws();
-                                    *pending_key = Some(self.skip_object_key()?);
-                                    Action::ParseNext(*child_depth)
-                                }
-                                Some(b'}') => {
-                                    self.bump();
-                                    Action::Close
-                                }
-                                _ => {
-                                    let (byte, line, col) = self.pos_meta(self.i);
-                                    return Err(Error::ExpectedCommaOrObjectEnd {
-                                        byte,
-                                        line,
-                                        col,
-                                    });
-                                }
+                while let Some(frame) = frames.last_mut() {
+                    match frame {
+                        Frame::Array => {
+                            if self.consume_separator_or_end(b']')? {
+                                continue 'parse;
                             }
                         }
-                    };
-                    match action {
-                        Action::ParseNext(depth) => {
-                            next_depth = depth;
-                            continue 'parse;
-                        }
-                        Action::Close => {
-                            frames.pop();
+                        Frame::Object { keys, pending_key } => {
+                            // A duplicate is reported only after its value and trailing
+                            // whitespace. The set returns the matching name without a copy.
+                            self.skip_ws();
+                            if let Some(duplicate) = keys.replace(std::mem::take(pending_key)) {
+                                return Err(Error::duplicate_field(duplicate));
+                            }
+                            if self.consume_separator_or_end(b'}')? {
+                                *pending_key = self.parse_object_key()?;
+                                continue 'parse;
+                            }
                         }
                     }
+                    frames.pop();
                 }
-            }
-        }
-        /// Read a JSON object key using the same hash as compile-time and tape dispatch.
-        /// The existing string parser borrows unescaped keys and validates/unescapes
-        /// escaped keys. The colon remains unconsumed, as with the tape reader.
-        pub fn read_key_hash(&mut self) -> Result<u64, Error> {
-            let mut arena = Arena::new();
-            let key = self.parse_string_ref(&mut arena)?;
-            Ok(key_hash_const(match key {
-                StrRef::Borrowed(value) | StrRef::Owned(value) => value,
-            }))
-        }
-        /// Parse a JSON object key and return a borrowed `&str` when no escapes are present,
-        /// or an owned `String` otherwise. This avoids allocating in the common fast path.
-        ///
-        /// After reading the key string, this function also consumes the mandatory colon `:`
-        /// delimiter (with optional surrounding whitespace), positioning the parser at the start of
-        /// the value. This matches the typical caller contract used across tests and benches.
-        pub fn parse_key(&mut self) -> Result<KeyRef<'a>, Error> {
-            self.parse_key_with_owned(|parser| parser.parse_string())
-        }
-        /// Read a key with an exact caller-owned destination for its escaped text.
-        ///
-        /// Unescaped keys remain original input borrows and never invoke `allocate`.
-        /// Escaped keys use the sole string/escape decoder and its logical charge
-        /// before the typed allocation callback. The same key/colon kernel preserves
-        /// syntax order; no ordinary String or intermediate Value is constructed.
-        /// The caller funds and retains its original destination and decoder context,
-        /// and scopes any refunds beyond enclosing State or storage guards.
-        ///
-        /// # Errors
-        /// Preserves original JSON errors and the callback's exact typed refusal.
-        /// The destination must expose exactly the decoded length. Refusal retains
-        /// no key progress across calls; the enclosing record/source owner controls retry.
-        pub fn parse_key_with_buffer<B, E>(
-            &mut self,
-            allocate: impl FnOnce(usize) -> Result<B, E>,
-        ) -> Result<KeyRef<'a, B>, E>
-        where
-            B: AsMut<[u8]>,
-            E: From<Error>,
-        {
-            self.parse_key_with_owned(|parser| parser.parse_string_with_buffer(allocate))
-        }
-        fn parse_key_with_owned<B, E: From<Error>>(
-            &mut self,
-            parse_owned: impl FnOnce(&mut Parser<'a>) -> Result<B, E>,
-        ) -> Result<KeyRef<'a, B>, E> {
-            self.expect(b'"')?;
-            let start = self.i;
-            let end = start + preflight::plain_string_prefix(&self.s[start..]);
-            if self.s.get(end) == Some(&b'"') {
-                self.i = end + 1;
-                self.consume_key_colon()?;
-                // Both endpoints adjoin ASCII quotes in the original UTF-8 input.
-                let key = &self.input()[start..end];
-                check_json_string_length(key.len())?;
-                return Ok(KeyRef::Borrowed(key));
-            }
-            // Slow path: re-parse from the opening quote using the general string parser
-            let mut tmp = Parser::new_at(self.input(), start - 1);
-            let s = parse_owned(&mut tmp)?;
-            self.i = tmp.i;
-            self.consume_key_colon()?;
-            Ok(KeyRef::Owned(s))
-        }
-        fn consume_key_colon(&mut self) -> Result<(), Error> {
-            // Compact JSON places the colon immediately after the closing quote.
-            if self.peek() == Some(b':') {
-                self.i += 1;
                 return Ok(());
             }
-            self.skip_ws();
-            if self.bump() == Some(b':') {
-                return Ok(());
-            }
-            let (byte, line, col) = self.pos_meta(self.i);
-            Err(Error::WithPos {
-                msg: "expected :",
-                byte,
-                line,
-                col,
-            })
         }
     }
     /// Trait for types that can be deserialized from JSON using the simple parser.
@@ -4952,14 +3706,19 @@ pub mod json {
             .map_err(|error| Error::from_decode_resource(error.into_core_error()))?;
         let mut parser = Parser::new(&json);
         let result = T::json_deserialize(&mut parser)?;
-        parser.skip_ws();
-        if !parser.eof() {
-            let (byte, line, col) = parser.pos_meta(parser.position());
-            result.json_drop_after_error();
-            return Err(Error::TrailingCharacters { byte, line, col });
-        }
-        Ok(result)
+        finish_decoded(result, parser.finish_document())
     }
+
+    // A typed value can own a recursive tree. Use its cleanup hook if the
+    // document is rejected after the value has been built.
+    fn finish_decoded<T: JsonDeserialize>(value: T, end: Result<(), Error>) -> Result<T, Error> {
+        if let Err(error) = end {
+            value.json_drop_after_error();
+            return Err(error);
+        }
+        Ok(value)
+    }
+
     impl JsonDeserialize for bool {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
             p.parse_bool()
@@ -4977,410 +3736,6 @@ pub mod json {
                 "false" => Ok(false),
                 _ => Err(Error::Message("expected bool".into())),
             }
-        }
-    }
-    fn parse_u128_from_parser(p: &mut Parser<'_>) -> Result<u128, Error> {
-        p.skip_ws();
-        let bytes = p.s;
-        let mut i = p.i;
-        if i < bytes.len() && bytes[i] == b'-' {
-            let (byte, line, col) = p.pos_meta(i);
-            return Err(Error::WithPos {
-                msg: "negative not allowed",
-                byte,
-                line,
-                col,
-            });
-        }
-        let mut val: u128 = 0;
-        let mut any = false;
-        while i < bytes.len() {
-            let c = bytes[i];
-            if c.wrapping_sub(b'0') <= 9 {
-                let d = (c - b'0') as u128;
-                if val > (u128::MAX - d) / 10 {
-                    let (byte, line, col) = p.pos_meta(i);
-                    return Err(Error::WithPos {
-                        msg: "u128 overflow",
-                        byte,
-                        line,
-                        col,
-                    });
-                }
-                val = val * 10 + d;
-                i += 1;
-                any = true;
-            } else {
-                break;
-            }
-        }
-        if !any {
-            let (byte, line, col) = p.pos_meta(p.i.min(bytes.len()));
-            return Err(Error::WithPos {
-                msg: "expected number",
-                byte,
-                line,
-                col,
-            });
-        }
-        if i < bytes.len() && (bytes[i] == b'.' || bytes[i] == b'e' || bytes[i] == b'E') {
-            let (byte, line, col) = p.pos_meta(i);
-            return Err(Error::WithPos {
-                msg: "expected integer",
-                byte,
-                line,
-                col,
-            });
-        }
-        p.i = i;
-        p.skip_ws();
-        Ok(val)
-    }
-    impl JsonDeserialize for u128 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            parse_u128_from_parser(p)
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Value::Number(number) = value
-                && let Some(u) = number.as_u128()
-            {
-                return Ok(u);
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for u128 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u128>()
-                .map_err(|_| Error::Message("expected u128".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroU128 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let value = parse_u128_from_parser(p)?;
-            core::num::NonZeroU128::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u128".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            let value = u128::json_from_value(value)?;
-            core::num::NonZeroU128::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u128".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroU128 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <u128 as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroU128::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u128".into()))
-        }
-    }
-    impl JsonDeserialize for u64 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            p.parse_u64()
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Some(n) = value.as_u64() {
-                return Ok(n);
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for u64 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u64>()
-                .map_err(|_| Error::Message("expected u64".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroU64 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let value = p.parse_u64()?;
-            core::num::NonZeroU64::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u64".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            let value = u64::json_from_value(value)?;
-            core::num::NonZeroU64::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u64".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroU64 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <u64 as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroU64::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u64".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroU32 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let value = p.parse_u64()?;
-            let value = u32::try_from(value).map_err(|_| Error::Message("u32 overflow".into()))?;
-            core::num::NonZeroU32::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u32".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            let value = u32::json_from_value(value)?;
-            core::num::NonZeroU32::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u32".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroU32 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <u32 as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroU32::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u32".into()))
-        }
-    }
-    impl JsonDeserialize for u32 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            u32::try_from(n).map_err(|_| Error::Message("u32 overflow".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Some(n) = value.as_u64() {
-                return u32::try_from(n).map_err(|_| Error::Message("u32 overflow".into()));
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for u32 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u32>()
-                .map_err(|_| Error::Message("u32 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for u16 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            u16::try_from(n).map_err(|_| Error::Message("u16 overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for u16 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u16>()
-                .map_err(|_| Error::Message("u16 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroU16 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            let value = u16::try_from(n).map_err(|_| Error::Message("u16 overflow".into()))?;
-            core::num::NonZeroU16::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u16".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroU16 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <u16 as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroU16::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero u16".into()))
-        }
-    }
-    impl JsonDeserialize for core::num::NonZeroUsize {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            let value = usize::try_from(n).map_err(|_| Error::Message("usize overflow".into()))?;
-            core::num::NonZeroUsize::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero usize".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            let value = usize::json_from_value(value)?;
-            core::num::NonZeroUsize::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero usize".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for core::num::NonZeroUsize {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            let value = <usize as JsonObjectKeyOwned>::from_json_key_text(key)?;
-            core::num::NonZeroUsize::new(value)
-                .ok_or_else(|| Error::Message("expected non-zero usize".into()))
-        }
-    }
-    impl JsonDeserialize for u8 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            u8::try_from(n).map_err(|_| Error::Message("u8 overflow".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Some(n) = value.as_u64() {
-                return u8::try_from(n).map_err(|_| Error::Message("u8 overflow".into()));
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for u8 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<u8>()
-                .map_err(|_| Error::Message("u8 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for usize {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let n = p.parse_u64()?;
-            usize::try_from(n).map_err(|_| Error::Message("usize overflow".into()))
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            if let Some(n) = value.as_u64() {
-                return usize::try_from(n).map_err(|_| Error::Message("usize overflow".into()));
-            }
-            json_from_value_via_string(value)
-        }
-    }
-    impl JsonObjectKeyOwned for usize {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<usize>()
-                .map_err(|_| Error::Message("usize overflow".into()))
-        }
-    }
-    fn parse_i64_from_parser(p: &mut Parser<'_>) -> Result<i64, Error> {
-        p.skip_ws();
-        let input = p.input();
-        let bytes = p.s;
-        let start = p.i;
-        let mut idx = start;
-        if idx >= bytes.len() {
-            let (byte, line, col) = pos_from_offset(input, idx);
-            return Err(Error::UnexpectedEof { byte, line, col });
-        }
-        if bytes[idx] == b'-' {
-            idx += 1;
-        }
-        let int_start = idx;
-        if idx >= bytes.len() || !bytes[idx].is_ascii_digit() {
-            return Err(p.err_at(idx, "expected integer"));
-        }
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        let int_end = idx;
-        if bytes[int_start] == b'0' && int_end > int_start + 1 {
-            return Err(p.err_at(int_start + 1, Parser::LEADING_ZERO_MSG));
-        }
-        if idx < bytes.len() && matches!(bytes[idx], b'.' | b'e' | b'E') {
-            return Err(p.err_at(idx, "expected integer"));
-        }
-        // A sign and ASCII digits always begin and end on UTF-8 boundaries.
-        let value = input[start..idx]
-            .parse::<i64>()
-            .map_err(|_| p.err_at(start, "i64 overflow"))?;
-        p.i = idx;
-        Ok(value)
-    }
-    impl JsonDeserialize for i64 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            parse_i64_from_parser(p)
-        }
-    }
-    impl JsonObjectKeyOwned for i64 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<i64>()
-                .map_err(|_| Error::Message("i64 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for i32 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let v = parse_i64_from_parser(p)?;
-            i32::try_from(v).map_err(|_| Error::Message("i32 overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for i32 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<i32>()
-                .map_err(|_| Error::Message("i32 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for i16 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let v = parse_i64_from_parser(p)?;
-            i16::try_from(v).map_err(|_| Error::Message("i16 overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for i16 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<i16>()
-                .map_err(|_| Error::Message("i16 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for i8 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let v = parse_i64_from_parser(p)?;
-            i8::try_from(v).map_err(|_| Error::Message("i8 overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for i8 {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<i8>()
-                .map_err(|_| Error::Message("i8 overflow".into()))
-        }
-    }
-    impl JsonDeserialize for isize {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let v = parse_i64_from_parser(p)?;
-            isize::try_from(v).map_err(|_| Error::Message("isize overflow".into()))
-        }
-    }
-    impl JsonObjectKeyOwned for isize {
-        fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse::<isize>()
-                .map_err(|_| Error::Message("isize overflow".into()))
-        }
-    }
-    impl JsonDeserialize for f64 {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            p.skip_ws();
-            let start = p.position();
-            // Reuse skip logic to locate the end of the number
-            // Minimal scan: [-]? digits [. digits]? ([eE] [+-]? digits)?
-            let mut i = start;
-            let s = p.input();
-            let bytes = p.s;
-            if i < bytes.len() && bytes[i] == b'-' {
-                i += 1;
-            }
-            let mut saw = false;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-                saw = true;
-            }
-            if i < bytes.len() && bytes[i] == b'.' {
-                i += 1;
-                let mut d = false;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                    d = true;
-                }
-                if !d {
-                    let (byte, line, col) = pos_from_offset(p.input(), i);
-                    return Err(Error::ExpectedFracDigits { byte, line, col });
-                }
-            }
-            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-                i += 1;
-                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-                    i += 1;
-                }
-                let mut d = false;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                    d = true;
-                }
-                if !d {
-                    let (byte, line, col) = pos_from_offset(p.input(), i);
-                    return Err(Error::ExpectedExpDigits { byte, line, col });
-                }
-            }
-            if !saw {
-                let (byte, line, col) = pos_from_offset(p.input(), start);
-                return Err(Error::ExpectedDigits { byte, line, col });
-            }
-            let num_str = &s[start..i];
-            let v: f64 = num_str
-                .parse()
-                .map_err(|e| Error::Message(format!("failed to parse float `{num_str}`: {e}")))?;
-            if !v.is_finite() {
-                return Err(p.err_at(start, "non-finite float"));
-            }
-            p.i = i;
-            Ok(v)
         }
     }
     impl JsonDeserialize for String {
@@ -5492,85 +3847,223 @@ pub mod json {
             }
         }
     }
+
+    fn charge_json_entries(entries: usize) -> Result<(), Error> {
+        let length = u64::try_from(entries).map_err(|_| Error::DecodeResourceLimit)?;
+        crate::core::enforce_decode_sequence_length(length).map_err(Error::from_decode_resource)
+    }
+
     impl<T: JsonDeserialize> JsonDeserialize for Vec<T> {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            p.parse_array::<T>()
+            p.parse_array()
         }
+
         fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Array(items) = value else {
+                return json_from_value_via_string(value);
+            };
             value_depth::ensure(value)?;
-            if let Value::Array(items) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC9")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(items.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                let mut out = try_decode_vec_with_capacity(items.len())?;
-                for item in items {
-                    out.push(T::json_from_value(item)?);
-                }
-                Ok(out)
-            } else {
-                json_from_value_via_string(value)
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC9")) {
+                charge_json_entries(items.len())?;
+            }
+            let mut out = try_decode_vec_with_capacity(items.len())?;
+            for item in items {
+                out.push(T::json_from_value(item)?);
+            }
+            Ok(out)
+        }
+    }
+
+    // The caller admits the set's storage and consumes '['. A duplicate
+    // stops the parser at the end of the element, before its delimiter.
+    fn parse_set_items<T: JsonDeserialize>(
+        parser: &mut Parser<'_>,
+        mut insert: impl FnMut(T) -> bool,
+    ) -> Result<(), Error> {
+        if parser.try_consume_char(b']')? {
+            return Ok(());
+        }
+        loop {
+            if !insert(T::json_deserialize(parser)?) {
+                return Err(Error::Message("duplicate element in set".into()));
+            }
+            if !parser.try_consume_char(b',')? {
+                return parser.expect(b']');
             }
         }
     }
-    impl<T> JsonDeserialize for std::collections::BTreeSet<T>
-    where
-        T: JsonDeserialize + Ord,
-    {
-        fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            let entries = p.preflight_container_entries(b'[')?;
+
+    fn convert_set_items<T: JsonDeserialize>(
+        items: &[Value],
+        mut insert: impl FnMut(T) -> bool,
+    ) -> Result<(), Error> {
+        for item in items {
+            if !insert(T::json_from_value(item)?) {
+                return Err(Error::Message("duplicate element in set".into()));
+            }
+        }
+        Ok(())
+    }
+
+    impl<T: JsonDeserialize + Ord> JsonDeserialize for BTreeSet<T> {
+        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
+            let entries = parser.preflight_array_entries()?;
             crate::core::reserve_decode_btree_allocation::<T, ()>(entries)
                 .map_err(Error::from_decode_resource)?;
-            let mut set = std::collections::BTreeSet::new();
-            p.skip_ws();
-            p.expect(b'[')?;
-            p.skip_ws();
-            if p.try_consume_char(b']')? {
-                return Ok(set);
-            }
-            loop {
-                let value = T::json_deserialize(p)?;
-                if !set.insert(value) {
-                    return Err(Error::Message("duplicate element in set".into()));
-                }
-                p.skip_ws();
-                if p.try_consume_char(b',')? {
-                    continue;
-                }
-                p.expect(b']')?;
-                break;
-            }
+            parser.expect(b'[')?;
+            let mut set = Self::new();
+            parse_set_items(parser, |value| set.insert(value))?;
             Ok(set)
         }
+
         fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Array(items) = value else {
+                return json_from_value_via_string(value);
+            };
             value_depth::ensure(value)?;
-            if let Value::Array(items) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC10")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(items.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                crate::core::reserve_decode_btree_allocation::<T, ()>(items.len())
-                    .map_err(Error::from_decode_resource)?;
-                let mut set = std::collections::BTreeSet::new();
-                for item in items {
-                    let v = T::json_from_value(item)?;
-                    if !set.insert(v) {
-                        return Err(Error::Message("duplicate element in set".into()));
-                    }
-                }
-                Ok(set)
-            } else {
-                json_from_value_via_string(value)
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC10")) {
+                charge_json_entries(items.len())?;
             }
+            crate::core::reserve_decode_btree_allocation::<T, ()>(items.len())
+                .map_err(Error::from_decode_resource)?;
+            let mut set = Self::new();
+            convert_set_items(items, |value| set.insert(value))?;
+            Ok(set)
         }
     }
+
+    impl<T: JsonDeserialize + Eq + core::hash::Hash> JsonDeserialize for HashSet<T> {
+        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
+            let entries = parser.preflight_array_entries()?;
+            crate::core::reserve_decode_hash_table_allocation::<T>(entries)
+                .map_err(Error::from_decode_resource)?;
+            parser.expect(b'[')?;
+            let mut set = Self::new();
+            set.try_reserve(entries)
+                .map_err(|_| Error::AllocationFailed)?;
+            parse_set_items(parser, |value| set.insert(value))?;
+            Ok(set)
+        }
+
+        fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Array(items) = value else {
+                return json_from_value_via_string(value);
+            };
+            value_depth::ensure(value)?;
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC11")) {
+                charge_json_entries(items.len())?;
+            }
+            crate::core::reserve_decode_hash_table_allocation::<T>(items.len())
+                .map_err(Error::from_decode_resource)?;
+            let mut set = Self::new();
+            set.try_reserve(items.len())
+                .map_err(|_| Error::AllocationFailed)?;
+            convert_set_items(items, |value| set.insert(value))?;
+            Ok(set)
+        }
+    }
+
+    // Convert the key before decoding the value, but detect duplicates only
+    // after both succeed. Report the second key's decoded spelling.
+    fn parse_map_entries<K: JsonObjectKeyOwned, V: JsonDeserialize>(
+        mut visitor: MapVisitor<'_, '_>,
+        mut insert: impl FnMut(K, V) -> Option<V>,
+    ) -> Result<(), Error> {
+        while let Some(key) = visitor.next_key()? {
+            let parsed = K::from_json_key_text(key.as_str())?;
+            if insert(parsed, visitor.parse_value()?).is_some() {
+                return Err(Error::duplicate_field(key.as_str()));
+            }
+        }
+        visitor.finish()
+    }
+
+    fn convert_map_entries<K: JsonObjectKeyOwned, V: JsonDeserialize>(
+        object: &Map,
+        mut insert: impl FnMut(K, V) -> Option<V>,
+    ) -> Result<(), Error> {
+        for (key, value) in object {
+            check_json_string_length(key.len())?;
+            let parsed = K::from_json_key_text(key)?;
+            if insert(parsed, V::json_from_value(value)?).is_some() {
+                return Err(Error::duplicate_field(key));
+            }
+        }
+        Ok(())
+    }
+
+    impl<K: JsonObjectKeyOwned + Ord, V: JsonDeserialize> JsonDeserialize for BTreeMap<K, V> {
+        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
+            let visitor = MapVisitor::new(parser)?;
+            crate::core::reserve_decode_btree_allocation::<K, V>(visitor.total_entries())
+                .map_err(Error::from_decode_resource)?;
+            let mut map = Self::new();
+            parse_map_entries(visitor, |k, v| map.insert(k, v))?;
+            Ok(map)
+        }
+
+        fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Object(object) = value else {
+                return json_from_value_via_string(value);
+            };
+            value_depth::ensure(value)?;
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC12")) {
+                charge_json_entries(object.len())?;
+            }
+            crate::core::reserve_decode_btree_allocation::<K, V>(object.len())
+                .map_err(Error::from_decode_resource)?;
+            let mut map = Self::new();
+            convert_map_entries(object, |k, v| map.insert(k, v))?;
+            Ok(map)
+        }
+    }
+
+    fn try_decode_hash_map<K: Eq + core::hash::Hash, V>(
+        entries: usize,
+    ) -> Result<HashMap<K, V>, Error> {
+        crate::core::reserve_decode_hash_table_allocation::<(K, V)>(entries)
+            .map_err(Error::from_decode_resource)?;
+        let mut map = HashMap::new();
+        map.try_reserve(entries)
+            .map_err(|_| Error::AllocationFailed)?;
+        Ok(map)
+    }
+
+    impl<K: JsonObjectKeyOwned + Eq + core::hash::Hash, V: JsonDeserialize> JsonDeserialize
+        for HashMap<K, V>
+    {
+        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
+            let visitor = MapVisitor::new(parser)?;
+            let mut map = try_decode_hash_map(visitor.total_entries())?;
+            parse_map_entries(visitor, |k, v| map.insert(k, v))?;
+            Ok(map)
+        }
+
+        fn json_from_value(value: &Value) -> Result<Self, Error> {
+            let Value::Object(object) = value else {
+                return json_from_value_via_string(value);
+            };
+            value_depth::ensure(value)?;
+            if !cfg!(all(test, sumeragi_norito_mutation = "NC13")) {
+                charge_json_entries(object.len())?;
+            }
+            let mut map = try_decode_hash_map(object.len())?;
+            convert_map_entries(object, |k, v| map.insert(k, v))?;
+            Ok(map)
+        }
+    }
+
     impl JsonDeserialize for Value {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            parse_value_internal(p, 1)
+            p.skip_ws();
+            if matches!(p.peek(), Some(b'[' | b'{')) {
+                return parse_value_container(p);
+            }
+            // Scalars need the same lexical and depth checks, but no container storage.
+            p.preflight_value(1, &mut [])?;
+            // The empty frame reservation still checks for a shared budget overrun.
+            crate::core::reserve_decode_allocation(0).map_err(Error::from_decode_resource)?;
+            p.parse_scalar_value()
         }
         fn json_drop_after_error(self) {
             drop_json_value_iteratively(self);
@@ -5590,1437 +4083,15 @@ pub mod json {
             }
         }
     }
-    /// Structural index (scalar) representing offsets of JSON structural characters
-    /// outside of strings. This is a scalar reference implementation; SIMD paths can
-    /// replace the builder without changing the downstream walker.
-    pub struct StructIndex {
-        pub offsets: Vec<u32>,
-    }
-    #[cfg(any(
-        all(feature = "metal-stage1", target_os = "macos", target_arch = "aarch64"),
-        feature = "cuda-stage1",
-        test
-    ))]
-    type Stage1HelperFn = unsafe extern "C" fn(
-        in_ptr: *const u8,
-        len: usize,
-        out_offsets: *mut u32,
-        out_capacity: usize,
-        out_len: *mut usize,
-    ) -> i32;
-    #[cfg(any(
-        all(feature = "metal-stage1", target_os = "macos", target_arch = "aarch64"),
-        feature = "cuda-stage1",
-        test
-    ))]
-    fn try_build_struct_index_with_helper(
-        input: &str,
-        func: Stage1HelperFn,
-    ) -> Option<StructIndex> {
-        let bytes = input.as_bytes();
-        let mut offsets: Vec<u32> = Vec::with_capacity(bytes.len());
-        let mut out_len: usize = 0;
-        let rc = unsafe {
-            func(
-                bytes.as_ptr(),
-                bytes.len(),
-                offsets.as_mut_ptr(),
-                offsets.capacity(),
-                &mut out_len,
-            )
-        };
-        if rc != 0 || out_len > offsets.capacity() {
-            return None;
-        }
-        unsafe {
-            offsets.set_len(out_len);
-        }
-        Some(StructIndex { offsets })
-    }
-    #[inline]
-    fn accel_tape_is_sane(input: &str, acc: &StructIndex) -> bool {
-        let bytes = input.as_bytes();
-        let mut prev: Option<usize> = None;
-        for &off in &acc.offsets {
-            let off = off as usize;
-            if off >= bytes.len() {
-                return false;
-            }
-            if let Some(prev) = prev
-                && off <= prev
-            {
-                return false;
-            }
-            match bytes[off] {
-                b'"' | b'{' | b'}' | b'[' | b']' | b':' | b',' => {}
-                _ => return false,
-            }
-            prev = Some(off);
-        }
-        true
-    }
-    #[cfg(any(
-        all(feature = "metal-stage1", target_os = "macos", target_arch = "aarch64"),
-        feature = "cuda-stage1",
-        test
-    ))]
-    fn stage1_helper_self_test<F>(mut build: F) -> bool
-    where
-        F: FnMut(&str) -> Option<StructIndex>,
-    {
-        const CASES: &[&str] = &[
-            "{\"a\":1}",
-            "{\"nested\":[{\"quote\":\"a\\\\\\\"b\"},2,3],\"tail\":true}",
-            "[{\"k\":\"v\"}, {\"esc\":\"\\\\\\\\\"}, [1,2,{\"z\":0}]]",
-        ];
-        for input in CASES {
-            let Some(acc) = build(input) else {
-                return false;
-            };
-            if !accel_tape_is_sane(input, &acc) {
-                return false;
-            }
-            if acc.offsets != build_struct_index_scalar(input).offsets {
-                return false;
-            }
-        }
-        true
-    }
-    /// Build a structural index for `input`.
-    ///
-    /// Attempts a SIMD (NEON) path on AArch64 when enabled via the `simd-accel`
-    /// feature and supported at runtime; otherwise falls back to a portable
-    /// scalar implementation. Both paths must produce identical results.
-    #[inline(always)]
-    fn debug_stage1_backend(tag: &str) {
-        #[cfg(debug_assertions)]
-        {
-            if crate::debug_trace_enabled() {
-                eprintln!("norito/json: stage1 backend = {tag}");
-            }
-        }
-        let _ = tag;
-    }
-    #[cfg(all(debug_assertions, feature = "stage1-validate"))]
-    #[inline]
-    fn validate_accel(tag: &str, input: &str, acc: StructIndex) -> StructIndex {
-        static BANNER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        BANNER.get_or_init(|| {
-            if crate::debug_trace_enabled() {
-                eprintln!("norito/json: stage1-validate enabled (debug), validating accelerated tapes against scalar for inputs ≤256KiB");
-            }
-        });
-        if !accel_tape_is_sane(input, &acc) {
-            if crate::debug_trace_enabled() {
-                eprintln!(
-                    "norito/json: stage1 {} returned malformed offsets; falling back to scalar",
-                    tag
-                );
-            }
-            return build_struct_index_scalar(input);
-        }
-        const VALIDATE_MAX_BYTES: usize = 256 * 1024;
-        if input.len() <= VALIDATE_MAX_BYTES {
-            let scalar = build_struct_index_scalar(input);
-            if scalar.offsets != acc.offsets {
-                if crate::debug_trace_enabled() {
-                    eprintln!(
-                        "norito/json: stage1 {} mismatch; falling back to scalar (acc={} vs scalar={})",
-                        tag,
-                        acc.offsets.len(),
-                        scalar.offsets.len()
-                    );
-                }
-                return scalar;
-            }
-        }
-        acc
-    }
-    #[cfg(not(all(debug_assertions, feature = "stage1-validate")))]
-    #[inline]
-    #[allow(dead_code)]
-    fn validate_accel(tag: &str, input: &str, acc: StructIndex) -> StructIndex {
-        if accel_tape_is_sane(input, &acc) {
-            return acc;
-        }
-        if crate::debug_trace_enabled() {
-            eprintln!(
-                "norito/json: stage1 {} returned malformed offsets; falling back to scalar",
-                tag
-            );
-        }
-        build_struct_index_scalar(input)
-    }
-    #[cfg(test)]
-    mod accel_tape_validation_tests {
-        #[cfg(feature = "parallel-stage1")]
-        use super::build_struct_index_parallel;
-        use super::{
-            StructIndex, build_struct_index_scalar, extend_struct_index_scalar,
-            stage1_helper_self_test, try_build_struct_index_with_helper, validate_accel,
-        };
-        use std::{ptr, slice};
-        #[test]
-        fn validate_accel_rejects_out_of_bounds_offsets() {
-            let input = "{\"a\":1}";
-            let got = validate_accel("test", input, StructIndex { offsets: vec![999] });
-            assert_eq!(got.offsets, build_struct_index_scalar(input).offsets);
-        }
-        #[test]
-        fn validate_accel_rejects_non_structural_offsets() {
-            let input = "{\"a\":1}";
-            let got = validate_accel("test", input, StructIndex { offsets: vec![2] });
-            assert_eq!(got.offsets, build_struct_index_scalar(input).offsets);
-        }
-        unsafe extern "C" fn stage1_helper_match(
-            in_ptr: *const u8,
-            len: usize,
-            out_offsets: *mut u32,
-            out_capacity: usize,
-            out_len: *mut usize,
-        ) -> i32 {
-            let input =
-                unsafe { std::str::from_utf8_unchecked(slice::from_raw_parts(in_ptr, len)) };
-            let tape = build_struct_index_scalar(input);
-            unsafe {
-                *out_len = tape.offsets.len();
-            }
-            if tape.offsets.len() > out_capacity {
-                return 2;
-            }
-            unsafe {
-                ptr::copy_nonoverlapping(tape.offsets.as_ptr(), out_offsets, tape.offsets.len());
-            }
-            0
-        }
-        unsafe extern "C" fn stage1_helper_mismatch(
-            in_ptr: *const u8,
-            len: usize,
-            out_offsets: *mut u32,
-            out_capacity: usize,
-            out_len: *mut usize,
-        ) -> i32 {
-            let input =
-                unsafe { std::str::from_utf8_unchecked(slice::from_raw_parts(in_ptr, len)) };
-            let mut tape = build_struct_index_scalar(input);
-            if let Some(first) = tape.offsets.first_mut() {
-                *first = first.saturating_add(1);
-            }
-            unsafe {
-                *out_len = tape.offsets.len();
-            }
-            if tape.offsets.len() > out_capacity {
-                return 2;
-            }
-            unsafe {
-                ptr::copy_nonoverlapping(tape.offsets.as_ptr(), out_offsets, tape.offsets.len());
-            }
-            0
-        }
-        unsafe extern "C" fn stage1_helper_error(
-            _in_ptr: *const u8,
-            _len: usize,
-            _out_offsets: *mut u32,
-            _out_capacity: usize,
-            _out_len: *mut usize,
-        ) -> i32 {
-            7
-        }
-        unsafe extern "C" fn stage1_helper_invalid_len(
-            _in_ptr: *const u8,
-            _len: usize,
-            _out_offsets: *mut u32,
-            out_capacity: usize,
-            out_len: *mut usize,
-        ) -> i32 {
-            unsafe {
-                *out_len = out_capacity.saturating_add(1);
-            }
-            0
-        }
-        #[test]
-        fn stage1_helper_self_test_accepts_matching_offsets() {
-            assert!(stage1_helper_self_test(|input| {
-                try_build_struct_index_with_helper(input, stage1_helper_match)
-            }));
-        }
-        #[test]
-        fn stage1_helper_self_test_rejects_mismatched_offsets() {
-            assert!(!stage1_helper_self_test(|input| {
-                try_build_struct_index_with_helper(input, stage1_helper_mismatch)
-            }));
-        }
-        #[test]
-        fn stage1_helper_self_test_rejects_helper_errors() {
-            assert!(!stage1_helper_self_test(|input| {
-                try_build_struct_index_with_helper(input, stage1_helper_error)
-            }));
-        }
-        #[test]
-        fn helper_builder_rejects_invalid_reported_length() {
-            let input = "{\"a\":1}";
-            assert!(try_build_struct_index_with_helper(input, stage1_helper_invalid_len).is_none());
-        }
-        #[cfg(feature = "cuda-stage1")]
-        #[test]
-        fn cuda_stage1_backend_matches_scalar_when_required_or_available() {
-            let mut input = String::from("{\"rows\":[");
-            for idx in 0..2048 {
-                if idx != 0 {
-                    input.push(',');
-                }
-                input.push_str("{\"id\":");
-                input.push_str(&idx.to_string());
-                input.push_str(",\"name\":\"row\\\\\\\"");
-                input.push_str(&(idx % 17).to_string());
-                input.push_str("\",\"values\":[1,2,3]}");
-            }
-            input.push_str("]}");
-            let got = super::cuda::build_struct_index_cuda(&input);
-            let Some(got) = got else {
-                if std::env::var_os("JSONSTAGE1_CUDA_REQUIRE").is_some() {
-                    panic!(
-                        "JSONSTAGE1_CUDA_REQUIRE requires Norito to load the CUDA Stage-1 helper"
-                    );
-                }
-                eprintln!("jsonstage1_cuda unavailable; skipping Norito CUDA Stage-1 assertion");
-                return;
-            };
-            assert_eq!(got.offsets, build_struct_index_scalar(&input).offsets);
-        }
-        #[test]
-        fn scalar_resume_matches_full_scan_across_mid_string_split() {
-            let input = r#"{"s":"abc\\\"def\\\\ghi"}"#;
-            let split = input.find("\\\"").expect("escape in input") + 1;
-            let mut resumed = Vec::new();
-            let (in_string, carry_bs_run_len) =
-                extend_struct_index_scalar(&input.as_bytes()[..split], 0, &mut resumed, false, 0);
-            let (tail_in_string, tail_carry_bs_run_len) = extend_struct_index_scalar(
-                &input.as_bytes()[split..],
-                split,
-                &mut resumed,
-                in_string,
-                carry_bs_run_len,
-            );
-            let full = build_struct_index_scalar(input);
-            assert_eq!(resumed, full.offsets);
-            assert!(!tail_in_string);
-            assert_eq!(tail_carry_bs_run_len, 0);
-        }
-        #[cfg(feature = "parallel-stage1")]
-        #[test]
-        fn parallel_stage1_matches_scalar_when_chunk_starts_inside_string() {
-            let mut input = String::from("{\"s\":\"");
-            input.push_str(&"a".repeat(300 * 1024));
-            input.push_str("\",\"x\":1,\"tail\":[true,false,null]}");
-            let scalar = build_struct_index_scalar(&input);
-            let parallel =
-                build_struct_index_parallel(&input).expect("parallel stage1 should plan chunks");
-            assert_eq!(parallel.offsets, scalar.offsets);
-        }
-        #[cfg(feature = "parallel-stage1")]
-        #[test]
-        fn parallel_stage1_matches_scalar_when_chunk_splits_escaped_quote() {
-            let chunk_goal = 256usize * 1024;
-            let mut input = String::from("{\"s\":\"");
-            let filler = chunk_goal
-                .checked_sub(input.len() + 1)
-                .expect("test prefix shorter than first chunk");
-            input.push_str(&"a".repeat(filler));
-            input.push('\\');
-            input.push('"');
-            input.push_str("still in string\",\"x\":1}");
-            let scalar = build_struct_index_scalar(&input);
-            let parallel =
-                build_struct_index_parallel(&input).expect("parallel stage1 should plan chunks");
-            assert_eq!(parallel.offsets, scalar.offsets);
-        }
-        #[cfg(target_arch = "x86_64")]
-        #[test]
-        fn avx2_tail_resume_matches_scalar_at_string_boundary() {
-            if !std::arch::is_x86_feature_detected!("avx2") {
-                return;
-            }
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklmnopqrstuvwxyz"}"#;
-                let target_sub = r#""}"#;
-                let width = 32;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let pad = (width - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
-            let scalar = build_struct_index_scalar(&doc);
-            let avx2 = unsafe { super::build_struct_index_avx2(&doc) }.expect("avx2 stage1");
-            assert_eq!(scalar.offsets, avx2.offsets, "doc: {doc}");
-        }
-        #[cfg(target_arch = "x86_64")]
-        #[test]
-        fn avx2_tail_resume_matches_scalar_with_backslash_carry() {
-            if !std::arch::is_x86_feature_detected!("avx2") {
-                return;
-            }
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklmnopqrstuvwx\\\\"}"#;
-                let target_sub = r#"\\\\"}"#;
-                let lane = 29;
-                let width = 32;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let want = lane % width;
-                let pad = (width + want - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
-            let scalar = build_struct_index_scalar(&doc);
-            let avx2 = unsafe { super::build_struct_index_avx2(&doc) }.expect("avx2 stage1");
-            assert_eq!(scalar.offsets, avx2.offsets, "doc: {doc}");
-        }
-        #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
-        #[test]
-        fn neon_tail_resume_matches_scalar_at_string_boundary() {
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklmnop"}"#;
-                let target_sub = r#""}"#;
-                let width = 16;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let pad = (width - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
-            let scalar = build_struct_index_scalar(&doc);
-            let neon = unsafe { super::build_struct_index_neon(&doc) }.expect("neon stage1");
-            assert_eq!(scalar.offsets, neon.offsets, "doc: {doc}");
-        }
-        #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
-        #[test]
-        fn neon_tail_resume_matches_scalar_with_backslash_carry() {
-            let doc = {
-                let doc = r#"{"s":"abcdefghijklm\\\\"}"#;
-                let target_sub = r#"\\\\"}"#;
-                let lane = 13;
-                let width = 16;
-                let bytes = doc.as_bytes();
-                let sub = target_sub.as_bytes();
-                let pos = bytes
-                    .windows(sub.len())
-                    .position(|w| w == sub)
-                    .expect("substring present");
-                let cur = pos % width;
-                let want = lane % width;
-                let pad = (width + want - cur) % width;
-                let mut padded = String::with_capacity(pad + doc.len());
-                for _ in 0..pad {
-                    padded.push(' ');
-                }
-                padded.push_str(doc);
-                padded
-            };
-            let scalar = build_struct_index_scalar(&doc);
-            let neon = unsafe { super::build_struct_index_neon(&doc) }.expect("neon stage1");
-            assert_eq!(scalar.offsets, neon.offsets, "doc: {doc}");
-        }
-    }
-    pub fn build_struct_index(input: &str) -> StructIndex {
-        // Small inputs: prefer the scalar reference to avoid accelerator overheads
-        // Benchmarks (`examples/stage1_cutover`) show SIMD wins start to dominate
-        // around 6–8 KiB, with a slight regression at ~4 KiB; set the cutover a
-        // bit higher than before to avoid thrashing on tiny payloads while still
-        // exercising accelerated paths for typical documents.
-        const SMALL_BYTES: usize = 4096;
-        if input.len() < SMALL_BYTES {
-            return build_struct_index_scalar(input);
-        }
-        #[cfg(feature = "parallel-stage1")]
-        {
-            // Parallel tape build for large inputs; deterministic merge.
-            if input.len() >= par_min_bytes()
-                && let Some(t) = build_struct_index_parallel(input)
-            {
-                debug_stage1_backend("parallel");
-                return t;
-            }
-        }
-        // Compile-time preferred paths when target features are enabled
-        #[cfg(all(
-            feature = "simd-accel",
-            target_arch = "aarch64",
-            target_feature = "neon"
-        ))]
-        {
-            if let Some(t) = unsafe { build_struct_index_neon(input) } {
-                debug_stage1_backend("neon-ct");
-                return validate_accel("neon-ct", input, t);
-            }
-        }
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        {
-            if let Some(t) = unsafe { build_struct_index_avx2(input) } {
-                debug_stage1_backend("avx2-ct");
-                return validate_accel("avx2-ct", input, t);
-            }
-        }
-        #[cfg(feature = "metal-stage1")]
-        {
-            if input.len() >= stage1_gpu_min_bytes()
-                && let Some(t) = metal::build_struct_index_metal(input)
-            {
-                debug_stage1_backend("metal");
-                return validate_accel("metal", input, t);
-            }
-        }
-        #[cfg(feature = "cuda-stage1")]
-        {
-            if input.len() >= stage1_gpu_min_bytes()
-                && let Some(t) = cuda::build_struct_index_cuda(input)
-            {
-                debug_stage1_backend("cuda");
-                return validate_accel("cuda", input, t);
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: guarded by runtime feature detection
-                if let Some(t) = unsafe { build_struct_index_avx2(input) } {
-                    debug_stage1_backend("avx2");
-                    return validate_accel("avx2", input, t);
-                }
-            }
-        }
-        #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
-        {
-            if std::arch::is_aarch64_feature_detected!("neon") {
-                // SAFETY: guarded by runtime feature detection
-                if let Some(t) = unsafe { build_struct_index_neon(input) } {
-                    debug_stage1_backend("neon");
-                    return validate_accel("neon", input, t);
-                }
-            }
-        }
-        debug_stage1_backend("scalar");
-        build_struct_index_scalar(input)
-    }
-    #[cfg(feature = "parallel-stage1")]
-    const PAR_STAGE1_MIN_BYTES_DEFAULT: usize = 1 << 20;
-    #[cfg(any(test, debug_assertions))]
-    #[cfg(feature = "parallel-stage1")]
-    fn par_min_bytes() -> usize {
-        use std::sync::OnceLock;
-        static V: OnceLock<usize> = OnceLock::new();
-        *V.get_or_init(|| {
-            std::env::var("NORITO_PAR_STAGE1_MIN")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(PAR_STAGE1_MIN_BYTES_DEFAULT) // 1 MiB default
-        })
-    }
-    #[cfg(all(feature = "parallel-stage1", not(any(test, debug_assertions))))]
-    fn par_min_bytes() -> usize {
-        PAR_STAGE1_MIN_BYTES_DEFAULT
-    }
-    #[cfg(any(feature = "metal-stage1", feature = "cuda-stage1", test))]
-    fn stage1_gpu_min_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .expect("stage1 gpu min mutex")
-    }
-    #[cfg(any(feature = "metal-stage1", feature = "cuda-stage1", test))]
-    const STAGE1_GPU_MIN_DEFAULT: usize = 192 * 1024;
-    #[cfg(any(feature = "metal-stage1", feature = "cuda-stage1", test))]
-    static STAGE1_GPU_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    #[cfg(any(feature = "metal-stage1", feature = "cuda-stage1", test))]
-    fn stage1_gpu_min_bytes_locked(_guard: &std::sync::MutexGuard<'static, ()>) -> usize {
-        use std::sync::atomic::Ordering;
-        let cached = STAGE1_GPU_MIN.load(Ordering::Relaxed);
-        if cached != 0 {
-            return cached;
-        }
-        let parsed = if cfg!(any(test, debug_assertions)) {
-            std::env::var("NORITO_STAGE1_GPU_MIN_BYTES")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|v| *v > 0)
-        } else {
-            None
-        };
-        // Tuned via `examples/stage1_cutover` runs (see `benchmarks/norito_stage1/cutover.csv`):
-        // SIMD catches up around 6–8 KiB and GPU tapers in around ~192 KiB once launch
-        // overheads and chunked CRC64/Stage1 kernels are amortised.
-        let min_bytes = parsed.unwrap_or(STAGE1_GPU_MIN_DEFAULT);
-        STAGE1_GPU_MIN.store(min_bytes, Ordering::Relaxed);
-        min_bytes
-    }
-    #[cfg(any(feature = "metal-stage1", feature = "cuda-stage1"))]
-    fn stage1_gpu_min_bytes() -> usize {
-        let guard = stage1_gpu_min_lock();
-        stage1_gpu_min_bytes_locked(&guard)
-    }
-    #[cfg(test)]
-    mod stage1_gpu_min_tests {
-        use super::{STAGE1_GPU_MIN, stage1_gpu_min_bytes_locked};
-        use std::sync::atomic::Ordering;
-        #[test]
-        fn defaults_when_env_missing() {
-            let guard = super::stage1_gpu_min_lock();
-            unsafe { std::env::remove_var("NORITO_STAGE1_GPU_MIN_BYTES") };
-            STAGE1_GPU_MIN.store(0, Ordering::Relaxed);
-            assert_eq!(stage1_gpu_min_bytes_locked(&guard), 192 * 1024);
-            STAGE1_GPU_MIN.store(0, Ordering::Relaxed);
-        }
-        #[test]
-        fn respects_env_override() {
-            let guard = super::stage1_gpu_min_lock();
-            unsafe { std::env::set_var("NORITO_STAGE1_GPU_MIN_BYTES", "65536") };
-            STAGE1_GPU_MIN.store(0, Ordering::Relaxed);
-            assert_eq!(stage1_gpu_min_bytes_locked(&guard), 65_536);
-            unsafe { std::env::remove_var("NORITO_STAGE1_GPU_MIN_BYTES") };
-            STAGE1_GPU_MIN.store(0, Ordering::Relaxed);
-        }
-    }
-    #[cfg(feature = "parallel-stage1")]
-    fn build_struct_index_parallel(input: &str) -> Option<StructIndex> {
-        let ncpu = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
-        let len = input.len();
-        let chunk_goal = 256 * 1024; // 256 KiB target
-        let max_chunks = ncpu * 4; // avoid oversharding
-        let chunks = len.div_ceil(chunk_goal).clamp(2, max_chunks);
-        // Partition input
-        let mut ranges = Vec::with_capacity(chunks);
-        let mut start = 0usize;
-        for _ in 0..chunks {
-            if start >= len {
-                break;
-            }
-            let end = (start + chunk_goal).min(len);
-            ranges.push((start, end));
-            start = end;
-        }
-        // Compute all incoming quote-state variants per chunk, then compose the
-        // states in chunk order. This keeps chunking parallel without assuming a
-        // chunk starts outside a string.
-        #[cfg(feature = "parallel-stage1-rayon")]
-        let mut parts: Vec<Stage1ChunkPlan> = {
-            use rayon::prelude::*;
-            ranges
-                .into_par_iter()
-                .map(|(s, e)| plan_stage1_chunk(s, &input.as_bytes()[s..e]))
-                .collect()
-        };
-        #[cfg(not(feature = "parallel-stage1-rayon"))]
-        let mut parts: Vec<Stage1ChunkPlan> = {
-            use std::thread;
-            let mut handles = Vec::new();
-            for (s, e) in ranges.into_iter() {
-                // Spawn with an owned slice to satisfy the 'static bound on thread::spawn.
-                let chunk = input.as_bytes()[s..e].to_vec();
-                handles.push(thread::spawn(move || plan_stage1_chunk(s, &chunk)));
-            }
-            let mut v = Vec::new();
-            for h in handles {
-                v.push(h.join().ok()?);
-            }
-            v
-        };
-        parts.sort_by_key(|part| part.base);
-        Some(compose_stage1_chunks(parts))
-    }
-    #[cfg(all(feature = "parallel-stage1", feature = "bench-internal"))]
-    pub fn build_struct_index_parallel_bench(input: &str) -> StructIndex {
-        build_struct_index_parallel(input).unwrap_or_else(|| build_struct_index_scalar(input))
-    }
-    #[cfg(all(feature = "parallel-stage1", feature = "bench-internal"))]
-    pub fn build_struct_index_parallel_with_chunks(
-        input: &str,
-        chunks_override: usize,
-    ) -> StructIndex {
-        use std::thread;
-        let len = input.len();
-        let chunks = chunks_override.max(1);
-        let step = len.div_ceil(chunks);
-        let mut handles = Vec::new();
-        for c in 0..chunks {
-            let start = c * step;
-            if start >= len {
-                break;
-            }
-            let end = ((c + 1) * step).min(len);
-            let chunk = input.as_bytes()[start..end].to_vec();
-            handles.push(thread::spawn(move || plan_stage1_chunk(start, &chunk)));
-        }
-        let mut parts = Vec::new();
-        for h in handles {
-            parts.push(h.join().unwrap());
-        }
-        parts.sort_by_key(|part| part.base);
-        compose_stage1_chunks(parts)
-    }
-    #[cfg(feature = "parallel-stage1")]
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum Stage1ChunkState {
-        Outside,
-        InsideEvenBackslash,
-        InsideOddBackslash,
-    }
-    #[cfg(feature = "parallel-stage1")]
-    impl Stage1ChunkState {
-        fn initial(self) -> (bool, usize) {
-            match self {
-                Self::Outside => (false, 0),
-                Self::InsideEvenBackslash => (true, 0),
-                Self::InsideOddBackslash => (true, 1),
-            }
-        }
-        fn from_end(in_string: bool, carry_bs_run_len: usize) -> Self {
-            if !in_string {
-                Self::Outside
-            } else if (carry_bs_run_len & 1) == 0 {
-                Self::InsideEvenBackslash
-            } else {
-                Self::InsideOddBackslash
-            }
-        }
-        fn index(self) -> usize {
-            match self {
-                Self::Outside => 0,
-                Self::InsideEvenBackslash => 1,
-                Self::InsideOddBackslash => 2,
-            }
-        }
-    }
-    #[cfg(feature = "parallel-stage1")]
-    struct Stage1ChunkVariant {
-        offsets: Vec<u32>,
-        end_state: Stage1ChunkState,
-    }
-    #[cfg(feature = "parallel-stage1")]
-    struct Stage1ChunkPlan {
-        base: usize,
-        variants: [Stage1ChunkVariant; 3],
-    }
-    #[cfg(feature = "parallel-stage1")]
-    fn plan_stage1_chunk(base: usize, input: &[u8]) -> Stage1ChunkPlan {
-        Stage1ChunkPlan {
-            base,
-            variants: [
-                scan_stage1_chunk_variant(base, input, Stage1ChunkState::Outside),
-                scan_stage1_chunk_variant(base, input, Stage1ChunkState::InsideEvenBackslash),
-                scan_stage1_chunk_variant(base, input, Stage1ChunkState::InsideOddBackslash),
-            ],
-        }
-    }
-    #[cfg(feature = "parallel-stage1")]
-    fn scan_stage1_chunk_variant(
-        base: usize,
-        input: &[u8],
-        state: Stage1ChunkState,
-    ) -> Stage1ChunkVariant {
-        let (in_string, carry_bs_run_len) = state.initial();
-        let mut offsets = Vec::new();
-        let (end_in_string, end_carry_bs_run_len) =
-            extend_struct_index_scalar(input, base, &mut offsets, in_string, carry_bs_run_len);
-        Stage1ChunkVariant {
-            offsets,
-            end_state: Stage1ChunkState::from_end(end_in_string, end_carry_bs_run_len),
-        }
-    }
-    #[cfg(feature = "parallel-stage1")]
-    fn compose_stage1_chunks(parts: Vec<Stage1ChunkPlan>) -> StructIndex {
-        let mut state = Stage1ChunkState::Outside;
-        let mut offsets = Vec::new();
-        for part in parts {
-            let variant = part
-                .variants
-                .into_iter()
-                .nth(state.index())
-                .expect("stage1 chunk variant index is valid");
-            offsets.extend(variant.offsets);
-            state = variant.end_state;
-        }
-        StructIndex { offsets }
-    }
-    // Continue the scalar structural scan from an arbitrary byte boundary while
-    // preserving quote state and a trailing run of backslashes from the prior chunk.
-    fn extend_struct_index_scalar(
-        input: &[u8],
-        base: usize,
-        offsets: &mut Vec<u32>,
-        mut in_string: bool,
-        mut carry_bs_run_len: usize,
-    ) -> (bool, usize) {
-        if !in_string {
-            carry_bs_run_len = 0;
-        }
-        for (idx, &byte) in input.iter().enumerate() {
-            let off = (base + idx) as u32;
-            if in_string {
-                match byte {
-                    b'\\' => {
-                        carry_bs_run_len += 1;
-                    }
-                    b'"' => {
-                        if (carry_bs_run_len & 1) == 0 {
-                            in_string = false;
-                            offsets.push(off);
-                        }
-                        carry_bs_run_len = 0;
-                    }
-                    _ => {
-                        carry_bs_run_len = 0;
-                    }
-                }
-                continue;
-            }
-            match byte {
-                b'"' => {
-                    in_string = true;
-                    offsets.push(off);
-                }
-                b'{' | b'}' | b'[' | b']' | b':' | b',' => offsets.push(off),
-                _ => {}
-            }
-        }
-        if !in_string {
-            carry_bs_run_len = 0;
-        }
-        (in_string, carry_bs_run_len)
-    }
-    /// Reference scalar builder used for correctness and as a fallback.
-    ///
-    /// The fast paths (`build_struct_index_neon` / `build_struct_index_avx2`) already
-    /// implement the nibble-LUT SIMD classification. This scalar implementation
-    /// remains the canonical, portable baseline.
-    fn build_struct_index_scalar(input: &str) -> StructIndex {
-        let mut offsets = Vec::new();
-        let _ = extend_struct_index_scalar(input.as_bytes(), 0, &mut offsets, false, 0);
-        StructIndex { offsets }
-    }
-    #[cfg(all(feature = "simd-accel", target_arch = "aarch64"))]
-    /// NEON-accelerated structural indexer with bitboard iteration.
-    ///
-    /// Computes quote/backslash/structural bitmasks per 16-byte block and iterates
-    /// bitboards (trailing-zeros) instead of per-byte scans. Maintains carry for
-    /// trailing backslash runs and in-string parity across blocks to match scalar.
-    unsafe fn build_struct_index_neon(input: &str) -> Option<StructIndex> {
-        use core::arch::aarch64::*;
-        unsafe {
-            let bytes = input.as_bytes();
-            let mut offsets: Vec<u32> = Vec::new();
-            let mut i = 0usize;
-            let mut in_string = false;
-            let mut carry_bs_run_len: usize = 0;
-            #[inline(always)]
-            fn to_mask(v: uint8x16_t) -> u16 {
-                unsafe {
-                    // Extract MSBs and pack into a 16-bit mask (LSB=lane0)
-                    let msb = vshrq_n_u8(v, 7);
-                    let mut tmp = [0u8; 16];
-                    vst1q_u8(tmp.as_mut_ptr(), msb);
-                    let mut m: u16 = 0;
-                    let mut j = 0;
-                    while j < 16 {
-                        m |= ((tmp[j] & 1) as u16) << j;
-                        j += 1;
-                    }
-                    m
-                }
-            }
-            while i + 16 <= bytes.len() {
-                let ptr = bytes.as_ptr().add(i);
-                let v = vld1q_u8(ptr);
-                // Quote predicate
-                let is_quote = vceqq_u8(v, vdupq_n_u8(b'"'));
-                let qmask = to_mask(is_quote);
-                // Nibble-LUT classification for structurals { } [ ] : ,
-                // Map low-nibble -> allowed high-nibble groups (bits: 1=>0x2, 2=>0x3, 4=>0x5, 8=>0x7)
-                const STRUCT_LO: [u8; 16] = [
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,  /*0xA ':' -> hi=0x3*/
-                    12, /*0xB '{' or '[' -> hi=0x7 or 0x5*/
-                    1,  /*0xC ',' -> hi=0x2*/
-                    12, /*0xD '}' or ']' -> hi=0x7 or 0x5*/
-                    0,  /*0xE */
-                    0,  /*0xF */
-                ];
-                // Map high-nibble -> group bitmask as above
-                const HI_GROUP: [u8; 16] = [0, 0, 1, 2, 0, 4, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
-                let lo = vandq_u8(v, vdupq_n_u8(0x0f));
-                let hi = vshrq_n_u8(v, 4);
-                let struct_lo_tbl = vld1q_u8(STRUCT_LO.as_ptr());
-                let hi_group_tbl = vld1q_u8(HI_GROUP.as_ptr());
-                let lo_map = vqtbl1q_u8(struct_lo_tbl, lo);
-                let hi_map = vqtbl1q_u8(hi_group_tbl, hi);
-                // Test for nonzero intersection per lane -> 0xFF where true
-                let structurals = vtstq_u8(lo_map, hi_map);
-                let smask = to_mask(structurals);
-                // Compute mask of unescaped quotes using quote and backslash bitboards.
-                let bslash = vceqq_u8(v, vdupq_n_u8(b'\\'));
-                let bmask = to_mask(bslash);
-                let mut unescaped: u16 = 0;
-                let mut qm: u16 = qmask;
-                while qm != 0 {
-                    let tz = qm.trailing_zeros() as usize;
-                    // Count immediate preceding backslashes via bitboard
-                    let mut run = 0usize;
-                    let mut p = tz as isize - 1;
-                    while p >= 0 {
-                        if ((bmask >> (p as usize)) & 1) == 1 {
-                            run += 1;
-                            p -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if p < 0 {
-                        run += carry_bs_run_len;
-                    }
-                    if (run & 1) == 0 {
-                        unescaped |= 1u16 << tz;
-                    }
-                    qm &= qm - 1; // clear lowest set bit
-                }
-                // Iterate union of unescaped quotes and structurals; toggle in_string on quotes
-                let mut union = unescaped | smask;
-                while union != 0 {
-                    let tz = union.trailing_zeros() as usize;
-                    let bit = 1u16 << tz;
-                    if (unescaped & bit) != 0 {
-                        in_string = !in_string;
-                        offsets.push((i + tz) as u32);
-                    } else if !in_string {
-                        // structural outside string
-                        offsets.push((i + tz) as u32);
-                    }
-                    union &= union - 1;
-                }
-                // Trailing backslash run length becomes carry for next block
-                // We still examine the block tail directly (cheaper than reconstructing a rank prefix)
-                let mut arr = [0u8; 16];
-                vst1q_u8(arr.as_mut_ptr(), v);
-                let mut t = 0usize;
-                let mut p = 15isize;
-                while p >= 0 && arr[p as usize] == b'\\' {
-                    t += 1;
-                    p -= 1;
-                }
-                carry_bs_run_len = t;
-                i += 16;
-            }
-            if i < bytes.len() {
-                let _ = extend_struct_index_scalar(
-                    &bytes[i..],
-                    i,
-                    &mut offsets,
-                    in_string,
-                    carry_bs_run_len,
-                );
-            }
-            Some(StructIndex { offsets })
-        }
-    }
-    /// Helper to access the scalar reference builder for parity tests.
-    ///
-    /// Exposed under the `json` feature for integration tests comparing
-    /// optimized builders to the scalar reference.
-    pub fn build_struct_index_scalar_test(input: &str) -> StructIndex {
-        build_struct_index_scalar(input)
-    }
+    mod stage1;
     #[cfg(feature = "bench-internal")]
-    /// Expose scalar builder to benchmarks to compare against NEON and future GPU paths.
-    pub fn build_struct_index_scalar_bench(input: &str) -> StructIndex {
-        build_struct_index_scalar(input)
-    }
-    /// AVX2 Stage-1 builder using nibble-LUT (vpshufb) and bitboard iteration.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    unsafe fn build_struct_index_avx2(input: &str) -> Option<StructIndex> {
-        use core::arch::x86_64::*;
-        unsafe {
-            let bytes = input.as_bytes();
-            let mut offsets: Vec<u32> = Vec::new();
-            let mut i = 0usize;
-            let mut in_string = false;
-            let mut carry_bs_run_len: usize = 0;
-            // Prepare 32-byte lookup tables (lo/hi replicated)
-            let lo_tbl_16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 12, 1, 12, 0, 0];
-            let hi_tbl_16: [u8; 16] = [0, 0, 1, 2, 0, 4, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0];
-            let lo_tbl = _mm256_set_m128i(
-                _mm_loadu_si128(lo_tbl_16.as_ptr() as *const __m128i),
-                _mm_loadu_si128(lo_tbl_16.as_ptr() as *const __m128i),
-            );
-            let hi_tbl = _mm256_set_m128i(
-                _mm_loadu_si128(hi_tbl_16.as_ptr() as *const __m128i),
-                _mm_loadu_si128(hi_tbl_16.as_ptr() as *const __m128i),
-            );
-            let mask_0f = _mm256_set1_epi8(0x0f_i8);
-            let zero = _mm256_setzero_si256();
-            while i + 32 <= bytes.len() {
-                let ptr = bytes.as_ptr().add(i) as *const __m256i;
-                let v = _mm256_loadu_si256(ptr);
-                // Quotes
-                let quote = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'"' as i8));
-                let mut qmask = _mm256_movemask_epi8(quote) as u32;
-                // Structurals via LUT
-                let lo = _mm256_and_si256(v, mask_0f);
-                let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
-                let lo_map = _mm256_shuffle_epi8(lo_tbl, lo);
-                let hi_map = _mm256_shuffle_epi8(hi_tbl, hi);
-                let inter = _mm256_and_si256(lo_map, hi_map);
-                let nonzero =
-                    _mm256_xor_si256(_mm256_cmpeq_epi8(inter, zero), _mm256_set1_epi8(-1));
-                let smask = _mm256_movemask_epi8(nonzero) as u32;
-                // Backslash bitboard for escaped-quote parity
-                let bslash = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'\\' as i8));
-                let bmask = _mm256_movemask_epi8(bslash) as u32;
-                // Unescaped quotes: iterate only quote bits
-                let mut unescaped: u32 = 0;
-                while qmask != 0 {
-                    let tz = qmask.trailing_zeros() as usize;
-                    // Count immediate preceding backslashes using the bitboard
-                    let mut run = 0usize;
-                    let mut p = tz as isize - 1;
-                    while p >= 0 {
-                        if ((bmask >> (p as usize)) & 1) == 1 {
-                            run += 1;
-                            p -= 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if p < 0 {
-                        run += carry_bs_run_len;
-                    }
-                    if (run & 1) == 0 {
-                        unescaped |= 1u32 << tz;
-                    }
-                    qmask &= qmask - 1;
-                }
-                // Iterate union and push offsets
-                let mut union = unescaped | smask;
-                while union != 0 {
-                    let tz = union.trailing_zeros() as usize;
-                    let bit = 1u32 << tz;
-                    if (unescaped & bit) != 0 {
-                        in_string = !in_string;
-                        offsets.push((i + tz) as u32);
-                    } else if !in_string {
-                        offsets.push((i + tz) as u32);
-                    }
-                    union &= union - 1;
-                }
-                // Trailing backslash run carry: examine bytes directly for the tail
-                let mut arr = [0u8; 32];
-                _mm256_storeu_si256(arr.as_mut_ptr() as *mut __m256i, v);
-                let mut t = 0usize;
-                let mut p = 31isize;
-                while p >= 0 && arr[p as usize] == b'\\' {
-                    t += 1;
-                    p -= 1;
-                }
-                carry_bs_run_len = t;
-                i += 32;
-            }
-            if i < bytes.len() {
-                let _ = extend_struct_index_scalar(
-                    &bytes[i..],
-                    i,
-                    &mut offsets,
-                    in_string,
-                    carry_bs_run_len,
-                );
-            }
-            Some(StructIndex { offsets })
-        }
-    }
-    #[cfg(feature = "metal-stage1")]
-    mod metal {
-        use super::StructIndex;
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        use std::{
-            ffi::{c_char, c_int, c_void},
-            sync::{Mutex, OnceLock},
-        };
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        unsafe extern "C" {
-            fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-            fn dlclose(handle: *mut c_void) -> c_int;
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        const RTLD_LAZY: c_int = 1;
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        #[link(name = "Metal", kind = "framework")]
-        unsafe extern "C" {
-            fn MTLCreateSystemDefaultDevice() -> *mut c_void;
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        #[link(name = "objc")]
-        unsafe extern "C" {
-            fn objc_autoreleasePoolPush() -> *mut c_void;
-            fn objc_autoreleasePoolPop(pool: *mut c_void);
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        struct MetalLib {
-            _handle: *mut c_void,
-            func: super::Stage1HelperFn,
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        unsafe impl Send for MetalLib {}
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        unsafe impl Sync for MetalLib {}
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        static METAL_LIB: OnceLock<Mutex<Option<MetalLib>>> = OnceLock::new();
-        pub(super) fn reset_cached_library() {
-            // Unsupported targets have no Metal library cache to reset.
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if let Some(cache) = METAL_LIB.get() {
-                *cache.lock().expect("metal cache poisoned") = None;
-            }
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        unsafe fn load_metal_library() -> Option<MetalLib> {
-            unsafe {
-                // Wrap device creation in an autorelease pool to avoid leaks.
-                let pool = objc_autoreleasePoolPush();
-                let avail = !MTLCreateSystemDefaultDevice().is_null();
-                objc_autoreleasePoolPop(pool);
-                if !avail {
-                    return None;
-                }
-                use std::{env, ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
-                let mut lib = std::ptr::null_mut();
-                let mut candidates: Vec<PathBuf> = Vec::new();
-                if let Ok(exe) = env::current_exe()
-                    && let Some(dir) = exe.parent()
-                {
-                    candidates.push(dir.join("libjsonstage1_metal.dylib"));
-                    candidates.push(dir.join("../lib/libjsonstage1_metal.dylib"));
-                }
-                for path in candidates {
-                    let bytes = path.as_os_str().as_bytes();
-                    if bytes.contains(&0) {
-                        continue;
-                    }
-                    if let Ok(cpath) = CString::new(bytes) {
-                        let handle = dlopen(cpath.as_ptr(), RTLD_LAZY);
-                        if !handle.is_null() {
-                            lib = handle;
-                            break;
-                        }
-                    }
-                }
-                if lib.is_null() {
-                    return None;
-                }
-                let sym = dlsym(lib, c"json_stage1_build_tape".as_ptr());
-                if sym.is_null() {
-                    let _ = dlclose(lib);
-                    return None;
-                }
-                let func: super::Stage1HelperFn = std::mem::transmute(sym);
-                if !super::stage1_helper_self_test(|input| {
-                    super::try_build_struct_index_with_helper(input, func)
-                }) {
-                    let _ = dlclose(lib);
-                    return None;
-                }
-                Some(MetalLib { _handle: lib, func })
-            }
-        }
-        /// Attempt to build a structural tape using a dynamically loaded Metal implementation.
-        /// Returns None when Metal is unavailable or the helper dylib is not present.
-        pub fn build_struct_index_metal(input: &str) -> Option<StructIndex> {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            unsafe {
-                let cache = METAL_LIB.get_or_init(|| Mutex::new(None));
-                let mut guard = cache.lock().expect("metal cache poisoned");
-                if guard.is_none() {
-                    *guard = load_metal_library();
-                }
-                let lib = guard.as_ref()?;
-                super::try_build_struct_index_with_helper(input, lib.func)
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            {
-                let _ = input;
-                None
-            }
-        }
+    pub use stage1::build_struct_index_scalar_bench;
+    pub use stage1::{
+        StructIndex, build_struct_index, build_struct_index_scalar_test, reset_stage1_backends,
+    };
+    #[cfg(all(feature = "parallel-stage1", feature = "bench-internal"))]
+    pub use stage1::{build_struct_index_parallel_bench, build_struct_index_parallel_with_chunks};
 
-        #[cfg(all(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
-        #[test]
-        fn unsupported_metal_target_has_no_library_to_reset() {
-            reset_cached_library();
-            assert!(build_struct_index_metal(r#"{"values":[1,"a\\\"b",null]}"#).is_none());
-            reset_cached_library();
-        }
-    }
-    #[cfg(feature = "cuda-stage1")]
-    mod cuda {
-        use super::StructIndex;
-        use std::{
-            ffi::{c_char, c_int, c_void},
-            sync::{Mutex, OnceLock},
-        };
-        #[cfg(unix)]
-        unsafe extern "C" {
-            fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-            fn dlclose(handle: *mut c_void) -> c_int;
-        }
-        const RTLD_LAZY: c_int = 1;
-        struct CudaLib {
-            _handle: *mut c_void,
-            func: super::Stage1HelperFn,
-        }
-        unsafe impl Send for CudaLib {}
-        unsafe impl Sync for CudaLib {}
-        static CUDA_LIB: OnceLock<Mutex<Option<CudaLib>>> = OnceLock::new();
-        pub(super) fn reset_cached_library() {
-            if let Some(cache) = CUDA_LIB.get() {
-                *cache.lock().expect("cuda cache poisoned") = None;
-            }
-        }
-        #[cfg(target_os = "macos")]
-        unsafe fn load_cuda_library() -> Option<CudaLib> {
-            use std::{env, ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
-            let mut h = std::ptr::null_mut();
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Ok(exe) = env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
-                candidates.push(dir.join("libjsonstage1_cuda.dylib"));
-                candidates.push(dir.join("../lib/libjsonstage1_cuda.dylib"));
-                candidates.push(dir.join("libjsonstage1_cuda.so"));
-                candidates.push(dir.join("../lib/libjsonstage1_cuda.so"));
-            }
-            for path in candidates {
-                let bytes = path.as_os_str().as_bytes();
-                if bytes.contains(&0) {
-                    continue;
-                }
-                if let Ok(cpath) = CString::new(bytes) {
-                    let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_LAZY) };
-                    if !handle.is_null() {
-                        h = handle;
-                        break;
-                    }
-                }
-            }
-            if h.is_null() {
-                return None;
-            }
-            let sym = unsafe { dlsym(h, c"json_stage1_build_tape".as_ptr()) };
-            if sym.is_null() {
-                let _ = unsafe { dlclose(h) };
-                return None;
-            }
-            let func: super::Stage1HelperFn = unsafe { std::mem::transmute(sym) };
-            if !super::stage1_helper_self_test(|input| {
-                super::try_build_struct_index_with_helper(input, func)
-            }) {
-                let _ = unsafe { dlclose(h) };
-                return None;
-            }
-            Some(CudaLib { _handle: h, func })
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        unsafe fn load_cuda_library() -> Option<CudaLib> {
-            use std::{env, ffi::CString, os::unix::ffi::OsStrExt, path::PathBuf};
-            let mut h = std::ptr::null_mut();
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Ok(exe) = env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
-                candidates.push(dir.join("libjsonstage1_cuda.so"));
-                candidates.push(dir.join("../lib/libjsonstage1_cuda.so"));
-            }
-            for path in candidates {
-                let bytes = path.as_os_str().as_bytes();
-                if bytes.contains(&0) {
-                    continue;
-                }
-                if let Ok(cpath) = CString::new(bytes) {
-                    let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_LAZY) };
-                    if !handle.is_null() {
-                        h = handle;
-                        break;
-                    }
-                }
-            }
-            if h.is_null() {
-                return None;
-            }
-            let sym = unsafe { dlsym(h, c"json_stage1_build_tape".as_ptr()) };
-            if sym.is_null() {
-                let _ = unsafe { dlclose(h) };
-                return None;
-            }
-            let func: super::Stage1HelperFn = unsafe { std::mem::transmute(sym) };
-            if !super::stage1_helper_self_test(|input| {
-                super::try_build_struct_index_with_helper(input, func)
-            }) {
-                let _ = unsafe { dlclose(h) };
-                return None;
-            }
-            Some(CudaLib { _handle: h, func })
-        }
-        #[cfg(windows)]
-        unsafe fn load_cuda_library() -> Option<CudaLib> {
-            use std::{env, os::windows::ffi::OsStrExt, path::PathBuf, ptr};
-            unsafe extern "system" {
-                fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
-                fn LoadLibraryExW(
-                    lp_lib_file_name: *const u16,
-                    h_file: *mut c_void,
-                    dw_flags: u32,
-                ) -> *mut c_void;
-                fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
-                fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
-            }
-            const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
-            const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-            const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
-            static DLL_DIRECTORY_SETUP: OnceLock<bool> = OnceLock::new();
-            if !*DLL_DIRECTORY_SETUP.get_or_init(|| unsafe {
-                let flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32;
-                SetDefaultDllDirectories(flags) != 0
-            }) {
-                return None;
-            }
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            if let Ok(exe) = env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
-                candidates.push(dir.join("jsonstage1_cuda.dll"));
-                candidates.push(dir.join("../lib").join("jsonstage1_cuda.dll"));
-            }
-            for path in candidates {
-                let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-                let search_flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-                let h = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), search_flags) };
-                if h.is_null() {
-                    continue;
-                }
-                let sym = unsafe { GetProcAddress(h, b"json_stage1_build_tape\0".as_ptr()) };
-                if sym.is_null() {
-                    let _ = unsafe { FreeLibrary(h) };
-                    continue;
-                }
-                let func: super::Stage1HelperFn = unsafe { std::mem::transmute(sym) };
-                if !super::stage1_helper_self_test(|input| {
-                    super::try_build_struct_index_with_helper(input, func)
-                }) {
-                    let _ = unsafe { FreeLibrary(h) };
-                    continue;
-                }
-                return Some(CudaLib { _handle: h, func });
-            }
-            None
-        }
-        #[cfg(not(any(target_os = "macos", all(unix, not(target_os = "macos")), windows)))]
-        unsafe fn load_cuda_library() -> Option<CudaLib> {
-            None
-        }
-        pub fn build_struct_index_cuda(input: &str) -> Option<StructIndex> {
-            unsafe {
-                let cache = CUDA_LIB.get_or_init(|| Mutex::new(None));
-                let mut guard = cache.lock().expect("cuda cache poisoned");
-                if guard.is_none() {
-                    *guard = load_cuda_library();
-                }
-                let lib = guard.as_ref()?;
-                super::try_build_struct_index_with_helper(input, lib.func)
-            }
-        }
-    }
-    fn document_json_value_depth(input: &str) -> usize {
-        let bytes = input.as_bytes();
-        let mut container_depth = 0_usize;
-        let mut maximum_depth = usize::from(
-            bytes
-                .iter()
-                .any(|byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t')),
-        );
-        let first_forbidden_depth = MAX_JSON_VALUE_NESTING_DEPTH.saturating_add(1);
-        let mut in_string = false;
-        let mut escaped = false;
-        for (offset, &byte) in bytes.iter().enumerate() {
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            if byte == b'"' {
-                in_string = true;
-                continue;
-            }
-            let matching_close = match byte {
-                b'{' => Some(b'}'),
-                b'[' => Some(b']'),
-                b'}' | b']' => {
-                    container_depth = container_depth.saturating_sub(1);
-                    None
-                }
-                _ => None,
-            };
-            let Some(matching_close) = matching_close else {
-                continue;
-            };
-            container_depth = container_depth.saturating_add(1);
-            maximum_depth = maximum_depth.max(container_depth);
-            if maximum_depth >= first_forbidden_depth {
-                return first_forbidden_depth;
-            }
-            let mut next = offset.saturating_add(1);
-            while matches!(bytes.get(next), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-                next = next.saturating_add(1);
-            }
-            if bytes.get(next).copied() != Some(matching_close) {
-                maximum_depth = maximum_depth.max(container_depth.saturating_add(1));
-                if maximum_depth >= first_forbidden_depth {
-                    return first_forbidden_depth;
-                }
-            }
-        }
-        maximum_depth
-    }
     /// A light walker over the structural index.
     pub struct TapeWalker<'a> {
         input: &'a str,
@@ -7031,25 +4102,13 @@ pub mod json {
         last_key_hi: usize,
         document_value_depth: usize,
     }
-    /// Reset cached dynamic libraries used by the Stage-1 GPU/Metal accelerators.
-    /// This allows callers to retry loading helper libraries without restarting the process.
-    pub fn reset_stage1_backends() {
-        #[cfg(feature = "metal-stage1")]
-        {
-            metal::reset_cached_library();
-        }
-        #[cfg(feature = "cuda-stage1")]
-        {
-            cuda::reset_cached_library();
-        }
-    }
     impl<'a> TapeWalker<'a> {
+        /// Index the input once and retain its hardware-independent depth.
         pub fn new(input: &'a str) -> Self {
+            Self::with_document_depth(input, document_json_value_depth(input))
+        }
+        fn with_document_depth(input: &'a str, document_value_depth: usize) -> Self {
             let tape = build_struct_index(input);
-            // Depth enforcement is consensus-facing, so derive it from one
-            // canonical scalar scan independently of the selected hardware
-            // Stage-1 implementation.
-            let document_value_depth = document_json_value_depth(input);
             Self {
                 input,
                 idx: 0,
@@ -7066,14 +4125,31 @@ pub mod json {
         pub fn ensure_document_depth(&self) -> Result<(), Error> {
             ensure_json_value_depth(self.document_value_depth)
         }
+        // Custom fast decoders can move the raw cursor independently of the
+        // tape. Check the byte position before handing it to a typed parser.
+        fn parser_at_raw(&self) -> Result<Parser<'a>, Error> {
+            if !self.input.is_char_boundary(self.raw) {
+                let (byte, line, col) = pos_from_offset(self.input, self.raw.min(self.input.len()));
+                return Err(Error::UnexpectedValue { byte, line, col });
+            }
+            Ok(Parser::new_at(self.input, self.raw))
+        }
+        // Raw and structural offsets advance together only after the complete
+        // operation succeeds. Callers decide when leading whitespace commits.
+        fn with_parser<T>(
+            &mut self,
+            parse: impl FnOnce(&mut Parser<'a>) -> Result<T, Error>,
+        ) -> Result<T, Error> {
+            let mut parser = self.parser_at_raw()?;
+            let value = parse(&mut parser)?;
+            self.sync_to_raw(parser.position());
+            Ok(value)
+        }
         /// Read one derived JSON value, advancing the tape only after a successful parse.
         #[doc(hidden)]
         pub fn deserialize_value<T: JsonDeserialize>(&mut self) -> Result<T, FastPathError> {
             self.ensure_document_depth()?;
-            let mut parser = Parser::new_at(self.input, self.raw);
-            let value = T::json_deserialize(&mut parser)?;
-            self.sync_to_raw(parser.position());
-            Ok(value)
+            self.with_parser(T::json_deserialize).map_err(Into::into)
         }
         pub fn input(&self) -> &'a str {
             self.input
@@ -7089,368 +4165,81 @@ pub mod json {
                 self.idx += 1;
             }
         }
-        /// Skip ASCII whitespace from the current raw position.
+        /// Skip JSON whitespace and advance the tape past consumed bytes.
         pub fn skip_ws(&mut self) {
-            let bytes = self.input.as_bytes();
-            while self.raw < bytes.len() {
-                match bytes[self.raw] {
-                    b' ' | b'\n' | b'\r' | b'\t' => self.raw += 1,
-                    _ => break,
-                }
-            }
-            // Re-sync structural index if needed
-            while self.idx < self.tape.offsets.len()
-                && (self.tape.offsets[self.idx] as usize) < self.raw
-            {
-                self.idx += 1;
-            }
+            self.skip_ws_raw();
+            self.sync_to_raw(self.raw);
         }
+        /// Consume the next structural offset without changing the raw cursor.
         pub fn next_struct(&mut self) -> Option<(usize, u8)> {
-            if self.idx >= self.tape.offsets.len() {
-                return None;
-            }
-            let off = self.tape.offsets[self.idx] as usize;
+            let next = self.peek_struct()?;
             self.idx += 1;
-            Some((off, self.input.as_bytes()[off]))
+            Some(next)
         }
+        /// Inspect the next structural offset without advancing.
         pub fn peek_struct(&self) -> Option<(usize, u8)> {
-            let i = self.idx;
-            if i >= self.tape.offsets.len() {
-                None
-            } else {
-                let off = self.tape.offsets[i] as usize;
-                Some((off, self.input.as_bytes()[off]))
+            let off = *self.tape.offsets.get(self.idx)? as usize;
+            Some((off, *self.input.as_bytes().get(off)?))
+        }
+
+        // A tape entry is only a candidate. Bytes before it must be JSON
+        // whitespace, never an unparsed suffix of the preceding value.
+        fn try_consume_structural(&mut self, delimiter: u8) -> bool {
+            self.skip_ws();
+            if self.peek_struct() != Some((self.raw, delimiter)) {
+                return false;
             }
+            self.idx += 1;
+            self.raw += 1;
+            true
         }
-        /// Expect the next structural to be `{` and advance past it.
-        pub fn expect_object_start(&mut self) -> Result<(), Error> {
-            self.ensure_document_depth()?;
-            match self.next_struct() {
-                Some((off, b'{')) => {
-                    self.raw = off + 1;
-                    Ok(())
-                }
-                Some((off, _)) => {
-                    let (byte, line, col) = pos_from_offset(self.input, off);
-                    Err(Error::ExpectedObjectStart { byte, line, col })
-                }
-                None => {
-                    let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                    Err(Error::UnexpectedEof { byte, line, col })
-                }
-            }
-        }
-        /// Return true if the next structural is `}`.
-        pub fn peek_object_end(&self) -> Result<bool, Error> {
-            Ok(matches!(self.peek_struct(), Some((_, b'}'))))
-        }
-        /// Expect the next structural to be `}` and advance past it.
-        pub fn expect_object_end(&mut self) -> Result<(), Error> {
-            match self.next_struct() {
-                Some((off, b'}')) => {
-                    self.raw = off + 1;
-                    Ok(())
-                }
-                Some((off, _)) => {
-                    let (byte, line, col) = pos_from_offset(self.input, off);
-                    Err(Error::ExpectedObjectEnd { byte, line, col })
-                }
-                None => {
-                    let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                    Err(Error::UnexpectedEof { byte, line, col })
-                }
-            }
-        }
-        /// Expect the next structural to be `[` and advance past it.
-        pub fn expect_array_start(&mut self) -> Result<(), Error> {
-            self.ensure_document_depth()?;
-            match self.next_struct() {
-                Some((off, b'[')) => {
-                    self.raw = off + 1;
-                    Ok(())
-                }
-                Some((off, _)) => {
-                    let (byte, line, col) = pos_from_offset(self.input, off);
-                    Err(Error::ExpectedArrayStart { byte, line, col })
-                }
-                None => {
-                    let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                    Err(Error::UnexpectedEof { byte, line, col })
-                }
-            }
-        }
-        /// Expect the next structural to be `]` and advance past it.
-        pub fn expect_array_end(&mut self) -> Result<(), Error> {
-            match self.next_struct() {
-                Some((off, b']')) => {
-                    self.raw = off + 1;
-                    Ok(())
-                }
-                Some((off, _)) => {
-                    let (byte, line, col) = pos_from_offset(self.input, off);
-                    Err(Error::ExpectedArrayEnd { byte, line, col })
-                }
-                None => {
-                    let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                    Err(Error::UnexpectedEof { byte, line, col })
-                }
-            }
-        }
-        /// Expect the next structural to be `:` and advance past it.
-        pub fn expect_colon(&mut self) -> Result<(), Error> {
-            match self.next_struct() {
-                Some((off, b':')) => {
-                    self.raw = off + 1;
-                    Ok(())
-                }
-                Some((off, ch)) => {
-                    if ch == b'"' {
-                        let (byte, line, col) = pos_from_offset(self.input, off);
-                        return Err(Error::WithPos {
-                            msg: "unexpected quote",
-                            byte,
-                            line,
-                            col,
-                        });
-                    }
-                    let (byte, line, col) = pos_from_offset(self.input, off);
-                    Err(Error::ExpectedColon { byte, line, col })
-                }
-                None => {
-                    let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                    Err(Error::ExpectedColon { byte, line, col })
-                }
-            }
-        }
-        /// Robust colon consumption: if the structural index got ahead/behind, resync until the next ':' at or after raw.
-        pub fn expect_colon_resync(&mut self) -> Result<(), Error> {
-            if self.expect_colon().is_ok() {
+        fn expect_delimiter(&mut self, delimiter: u8) -> Result<(), Error> {
+            if self.try_consume_structural(delimiter) {
                 return Ok(());
             }
-            // Try to resync by advancing idx to the first ':' whose offset >= raw
-            loop {
-                match self.peek_struct() {
-                    Some((off, _)) if off < self.raw => {
-                        let _ = self.next_struct();
-                        continue;
-                    }
-                    Some((off, b':')) => {
-                        let _ = self.next_struct();
-                        self.raw = off + 1;
-                        return Ok(());
-                    }
-                    Some((off, b',' | b'}')) => {
-                        let (byte, line, col) = pos_from_offset(self.input, off);
-                        return Err(Error::ExpectedColon { byte, line, col });
-                    }
-                    Some((_off, _)) => {
-                        let _ = self.next_struct();
-                        continue;
-                    }
-                    None => {
-                        let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                        return Err(Error::ExpectedColon { byte, line, col });
-                    }
-                }
+            let (byte, line, col) = pos_from_offset(self.input, self.raw);
+            if self.raw >= self.input.len() {
+                return Err(Error::UnexpectedEof { byte, line, col });
             }
+            Err(match delimiter {
+                b'{' => Error::ExpectedObjectStart { byte, line, col },
+                b'}' => Error::ExpectedObjectEnd { byte, line, col },
+                b'[' => Error::ExpectedArrayStart { byte, line, col },
+                b']' => Error::ExpectedArrayEnd { byte, line, col },
+                _ => unreachable!("only container delimiters"),
+            })
         }
-        /// If the next structural is `,`, consume and return true.
-        pub fn consume_comma_if_present(&mut self) -> Result<bool, Error> {
-            if let Some((off, b',')) = self.peek_struct() {
-                let _ = self.next_struct();
-                self.raw = off + 1;
-                Ok(true)
-            } else {
-                // Fallback: raw-based check in case the tape index drifted
-                self.skip_ws_raw();
-                if self.raw < self.input.len() && self.input.as_bytes()[self.raw] == b',' {
-                    self.raw += 1;
-                    // Re-sync idx to raw position after consuming comma
-                    self.skip_ws();
-                    return Ok(true);
-                }
-                Ok(false)
-            }
+        /// Enter an object after checking the document depth.
+        pub fn expect_object_start(&mut self) -> Result<(), Error> {
+            self.ensure_document_depth()?;
+            self.expect_delimiter(b'{')
         }
-        /// Read the next object key and return a 64-bit hash (FNV‑1a by default).
-        ///
-        /// When the `crc-key-hash` feature is enabled and the CPU supports CRC32C instructions
-        /// (aarch64 `crc` or x86_64 SSE4.2), a CRC32C‑based key hash is used for faster dispatch.
-        /// Collisions must be guarded by a string‑equality fallback at call sites.
-        pub fn read_key_hash(&mut self) -> Result<u64, Error> {
-            let (open_off, ch) = match self.next_struct() {
-                Some(v) => v,
-                None => {
-                    let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                    return Err(Error::ExpectedKeyHashQuote { byte, line, col });
-                }
+        /// Check whether the next non-whitespace byte ends an object.
+        pub fn peek_object_end(&self) -> Result<bool, Error> {
+            let Some((off, b'}')) = self.peek_struct() else {
+                return Ok(false);
             };
-            if ch != b'"' {
-                let (byte, line, col) = pos_from_offset(self.input, open_off);
-                return Err(Error::ExpectedKeyHashQuote { byte, line, col });
-            }
-            let (close_off, ch2) = match self.next_struct() {
-                Some(v) => v,
-                None => {
-                    let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                    return Err(Error::UnterminatedKey { byte, line, col });
-                }
-            };
-            if ch2 != b'"' {
-                let (byte, line, col) = pos_from_offset(self.input, close_off);
-                return Err(Error::UnterminatedKey { byte, line, col });
-            }
-            let bytes = self.input.as_bytes();
-            let mut hash = key_hash::KeyHasher::new();
-            let mut decoded_bytes = 0usize;
-            let mut update_hash = |byte: u8| -> Result<(), Error> {
-                decoded_bytes = decoded_bytes.checked_add(1).ok_or_else(|| {
-                    Error::Message("decoded JSON string byte length overflow".into())
-                })?;
-                hash.update(byte);
-                Ok(())
-            };
-            let mut i = open_off + 1;
-            while i < close_off {
-                let b = bytes[i];
-                if b == b'\\' {
-                    i += 1;
-                    if i >= close_off {
-                        let (byte, line, col) = pos_from_offset(self.input, i);
-                        return Err(Error::EofEscape { byte, line, col });
-                    }
-                    let esc = bytes[i];
-                    i += 1;
-                    match esc {
-                        b'"' | b'\\' | b'/' => {
-                            update_hash(esc)?;
-                        }
-                        b'b' => {
-                            update_hash(0x08)?;
-                        }
-                        b'f' => {
-                            update_hash(0x0C)?;
-                        }
-                        b'n' => {
-                            update_hash(b'\n')?;
-                        }
-                        b'r' => {
-                            update_hash(b'\r')?;
-                        }
-                        b't' => {
-                            update_hash(b'\t')?;
-                        }
-                        b'u' => {
-                            // Parse 4 hex digits, handle surrogate pair, hash UTF‑8
-                            let hex_to_u32 = |bytes: &[u8],
-                                              idx: &mut usize|
-                             -> Result<u32, Error> {
-                                let mut v: u32 = 0;
-                                for _ in 0..4 {
-                                    if *idx >= close_off {
-                                        let (byte, line, col) = pos_from_offset(self.input, *idx);
-                                        return Err(Error::EofHex { byte, line, col });
-                                    }
-                                    let c = bytes[*idx];
-                                    *idx += 1;
-                                    v = (v << 4)
-                                        | match c {
-                                            b'0'..=b'9' => (c - b'0') as u32,
-                                            b'a'..=b'f' => (c - b'a' + 10) as u32,
-                                            b'A'..=b'F' => (c - b'A' + 10) as u32,
-                                            _ => {
-                                                let (byte, line, col) =
-                                                    pos_from_offset(self.input, *idx - 1);
-                                                return Err(Error::InvalidHex { byte, line, col });
-                                            }
-                                        };
-                                }
-                                Ok(v)
-                            };
-                            let mut idx = i;
-                            let hi = hex_to_u32(bytes, &mut idx)?;
-                            let cp = if (0xD800..=0xDBFF).contains(&hi) {
-                                // Require next sequence to be \uXXXX
-                                if idx + 6 > close_off
-                                    || bytes[idx] != b'\\'
-                                    || bytes[idx + 1] != b'u'
-                                {
-                                    let (byte, line, col) = pos_from_offset(self.input, idx);
-                                    return Err(Error::WithPos {
-                                        msg: "expected low surrogate",
-                                        byte,
-                                        line,
-                                        col,
-                                    });
-                                }
-                                idx += 2; // skip \\u
-                                let lo = hex_to_u32(bytes, &mut idx)?;
-                                if !(0xDC00..=0xDFFF).contains(&lo) {
-                                    let (byte, line, col) =
-                                        pos_from_offset(self.input, idx.saturating_sub(1));
-                                    return Err(Error::WithPos {
-                                        msg: "invalid low surrogate",
-                                        byte,
-                                        line,
-                                        col,
-                                    });
-                                }
-                                0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00))
-                            } else if (0xDC00..=0xDFFF).contains(&hi) {
-                                let (byte, line, col) =
-                                    pos_from_offset(self.input, idx.saturating_sub(1));
-                                return Err(Error::WithPos {
-                                    msg: "unexpected low surrogate",
-                                    byte,
-                                    line,
-                                    col,
-                                });
-                            } else {
-                                hi
-                            };
-                            i = idx; // advance input index
-                            if let Some(ch) = char::from_u32(cp) {
-                                let mut buf = [0u8; 4];
-                                let s = ch.encode_utf8(&mut buf);
-                                for &bb in s.as_bytes() {
-                                    update_hash(bb)?;
-                                }
-                            } else {
-                                let (byte, line, col) =
-                                    pos_from_offset(self.input, idx.saturating_sub(1));
-                                return Err(Error::WithPos {
-                                    msg: "invalid codepoint",
-                                    byte,
-                                    line,
-                                    col,
-                                });
-                            }
-                        }
-                        _ => {
-                            let (byte, line, col) =
-                                pos_from_offset(self.input, i.saturating_sub(1));
-                            return Err(Error::WithPos {
-                                msg: "bad escape",
-                                byte,
-                                line,
-                                col,
-                            });
-                        }
-                    }
-                } else {
-                    update_hash(b)?;
-                    i += 1;
-                }
-            }
-            self.last_key_lo = open_off + 1;
-            self.last_key_hi = close_off;
-            self.raw = close_off + 1;
-            // Validate that a colon follows the key (do not consume here)
+            Ok(skip_json_whitespace(self.input.as_bytes(), self.raw) == off)
+        }
+        /// Consume an object end.
+        pub fn expect_object_end(&mut self) -> Result<(), Error> {
+            self.expect_delimiter(b'}')
+        }
+        /// Enter an array after checking the document depth.
+        pub fn expect_array_start(&mut self) -> Result<(), Error> {
+            self.ensure_document_depth()?;
+            self.expect_delimiter(b'[')
+        }
+        /// Consume an array end.
+        pub fn expect_array_end(&mut self) -> Result<(), Error> {
+            self.expect_delimiter(b']')
+        }
+
+        fn check_colon(&self, missing: usize) -> Result<usize, Error> {
+            let mut off = skip_json_whitespace(self.input.as_bytes(), self.raw);
             match self.peek_struct() {
-                Some((off, b':')) => {
-                    let _ = off; // presence validated; consumption left to caller
-                }
-                Some((off, b'"')) => {
+                Some((idx, b':')) if idx == off => return Ok(off),
+                Some((idx, b'"')) if idx == off => {
                     let (byte, line, col) = pos_from_offset(self.input, off);
                     return Err(Error::WithPos {
                         msg: "unexpected quote",
@@ -7459,28 +4248,65 @@ pub mod json {
                         col,
                     });
                 }
-                Some((off, _)) => {
-                    let (byte, line, col) = pos_from_offset(self.input, off);
-                    return Err(Error::ExpectedColon { byte, line, col });
-                }
-                None => {
-                    let (byte, line, col) = pos_from_offset(self.input, close_off);
-                    return Err(Error::ExpectedColon { byte, line, col });
-                }
+                None => off = missing,
+                _ => {}
             }
-            check_json_string_length(decoded_bytes)?;
-            Ok(hash.finish())
+            let (byte, line, col) = pos_from_offset(self.input, off);
+            Err(Error::ExpectedColon { byte, line, col })
+        }
+        /// Consume the colon immediately following a key and optional whitespace.
+        pub fn expect_colon(&mut self) -> Result<(), Error> {
+            self.raw = self.check_colon(self.raw)? + 1;
+            self.idx += 1;
+            Ok(())
+        }
+        /// Align a displaced tape cursor with the raw key end before consuming the colon.
+        pub fn expect_colon_resync(&mut self) -> Result<(), Error> {
+            self.idx = self
+                .tape
+                .offsets
+                .partition_point(|&off| (off as usize) < self.raw);
+            self.expect_colon()
+        }
+        /// Consume an optional comma at the next non-whitespace byte.
+        pub fn consume_comma_if_present(&mut self) -> Result<bool, Error> {
+            Ok(self.try_consume_structural(b','))
+        }
+
+        fn finish_item(&mut self, end: u8) -> Result<(), Error> {
+            if self.consume_comma_if_present()? {
+                let comma = self.raw - 1;
+                self.skip_ws();
+                if self.input.as_bytes().get(self.raw) == Some(&end) {
+                    let (byte, line, col) = pos_from_offset(self.input, comma);
+                    return Err(Error::UnexpectedComma { byte, line, col });
+                }
+                return Ok(());
+            }
+            if self.peek_struct() == Some((self.raw, end)) {
+                return Ok(());
+            }
+            let (byte, line, col) = pos_from_offset(self.input, self.raw);
+            Err(if end == b']' {
+                Error::ExpectedCommaOrArrayEnd { byte, line, col }
+            } else {
+                Error::ExpectedCommaOrObjectEnd { byte, line, col }
+            })
+        }
+
+        /// Require a comma before another field or leave the object end unread.
+        pub fn finish_object_field(&mut self) -> Result<(), Error> {
+            self.finish_item(b'}')
+        }
+
+        /// Require a comma before another element or leave the array end unread.
+        pub fn finish_array_item(&mut self) -> Result<(), Error> {
+            self.finish_item(b']')
         }
         fn skip_ws_raw(&mut self) {
-            let bytes = self.input.as_bytes();
-            while self.raw < bytes.len() {
-                match bytes[self.raw] {
-                    b' ' | b'\n' | b'\r' | b'\t' => self.raw += 1,
-                    _ => break,
-                }
-            }
+            self.raw = skip_json_whitespace(self.input.as_bytes(), self.raw);
         }
-        /// Skip over the next JSON value using the structural index when possible.
+        /// Validate and skip the next JSON value, keeping the structural index in sync.
         pub fn skip_value(&mut self) -> Result<(), Error> {
             self.ensure_document_depth()?;
             self.skip_ws_raw();
@@ -7489,894 +4315,45 @@ pub mod json {
                 let (byte, line, col) = pos_from_offset(self.input, self.raw.min(bytes.len()));
                 return Err(Error::UnexpectedEof { byte, line, col });
             }
-            // Reuse the iterative parser walk so an unknown value cannot use
-            // mismatched delimiters, malformed container syntax, duplicate
-            // keys, or an unbounded skipped subtree. The complete document's
-            // global depth was checked above, so the local walk only needs to
-            // validate the exact subtree grammar while advancing `raw`.
-            let mut parser = Parser::new_at(self.input, self.raw);
-            parser.skip_value()?;
-            self.sync_to_raw(parser.position());
-            Ok(())
+            // Semantic skipping also rejects duplicate keys and out-of-range numbers.
+            self.with_parser(Parser::skip_value)
         }
         /// Return the last read key slice (without quotes), borrowed from input.
         pub fn last_key(&self) -> &'a str {
-            // SAFETY: input is valid UTF-8, keys are inside quotes and by JSON rules contain valid UTF-8 bytes
-            unsafe {
-                std::str::from_utf8_unchecked(
-                    &self.input.as_bytes()[self.last_key_lo..self.last_key_hi],
-                )
-            }
+            &self.input[self.last_key_lo..self.last_key_hi]
+        }
+        /// Consume a JSON `null` if present, leaving any other value unread.
+        pub fn try_consume_null(&mut self) -> Result<bool, Error> {
+            self.with_parser(Parser::try_consume_null)
         }
         /// Fast inline parse of a boolean at the current raw position.
         /// Advances `raw` past the token.
         pub fn parse_bool_inline(&mut self) -> Result<bool, Error> {
-            self.skip_ws_raw();
-            let b = self.input.as_bytes();
-            let i = self.raw;
-            if i + 4 <= b.len() && &b[i..i + 4] == b"true" {
-                self.raw = i + 4;
-                return Ok(true);
-            }
-            if i + 5 <= b.len() && &b[i..i + 5] == b"false" {
-                self.raw = i + 5;
-                return Ok(false);
-            }
-            let (byte, line, col) = pos_from_offset(self.input, i.min(b.len()));
-            Err(Error::ExpectedBool { byte, line, col })
+            self.with_parser(Parser::parse_bool)
         }
         /// Fast inline parse of a non-negative u64 at the current raw position.
         /// Advances `raw` past the number.
         pub fn parse_u64_inline(&mut self) -> Result<u64, Error> {
-            self.skip_ws_raw();
-            let b = self.input.as_bytes();
-            let mut i = self.raw;
-            if i < b.len() && b[i] == b'-' {
-                let (byte, line, col) = pos_from_offset(self.input, i);
-                return Err(Error::WithPos {
-                    msg: "negative not allowed",
-                    byte,
-                    line,
-                    col,
-                });
-            }
-            let mut val: u64 = 0;
-            let mut any = false;
-            while i < b.len() {
-                let c = b[i];
-                if c.wrapping_sub(b'0') <= 9 {
-                    let d = (c - b'0') as u64;
-                    if val > (u64::MAX - d) / 10 {
-                        let (byte, line, col) = pos_from_offset(self.input, i);
-                        return Err(Error::U64Overflow { byte, line, col });
-                    }
-                    val = val * 10 + d;
-                    i += 1;
-                    any = true;
-                } else {
-                    break;
-                }
-            }
-            if !any {
-                let (byte, line, col) = pos_from_offset(self.input, self.raw.min(b.len()));
-                return Err(Error::UnexpectedValue { byte, line, col });
-            }
-            self.raw = i;
-            self.skip_ws();
-            Ok(val)
+            number::on_tape(self, number::unsigned)
         }
         /// Fast inline parse of a signed i64 at the current raw position.
         /// Advances `raw` past the number.
         pub fn parse_i64_inline(&mut self) -> Result<i64, Error> {
-            self.skip_ws_raw();
-            let b = self.input.as_bytes();
-            let mut i = self.raw;
-            let neg = if i < b.len() && b[i] == b'-' {
-                i += 1;
-                true
-            } else {
-                false
-            };
-            let _start_digits = i;
-            let mut mag: u128 = 0;
-            let mut any = false;
-            while i < b.len() {
-                let c = b[i];
-                if c.wrapping_sub(b'0') <= 9 {
-                    let d = (c - b'0') as u128;
-                    // mag = mag*10 + d with overflow check up to 128 bits
-                    if mag > (u128::MAX - d) / 10 {
-                        let (byte, line, col) = pos_from_offset(self.input, i);
-                        return Err(Error::WithPos {
-                            msg: "i64 overflow",
-                            byte,
-                            line,
-                            col,
-                        });
-                    }
-                    mag = mag * 10 + d;
-                    i += 1;
-                    any = true;
-                } else {
-                    break;
-                }
-            }
-            if !any {
-                let (byte, line, col) = pos_from_offset(self.input, self.raw.min(b.len()));
-                return Err(Error::UnexpectedValue { byte, line, col });
-            }
-            // Disallow fractional/exponent in i64 path
-            if i < b.len() && (b[i] == b'.' || b[i] == b'e' || b[i] == b'E') {
-                let (byte, line, col) = pos_from_offset(self.input, i);
-                return Err(Error::WithPos {
-                    msg: "expected integer",
-                    byte,
-                    line,
-                    col,
-                });
-            }
-            let v = if neg {
-                // Allow mag up to 2^63, where 2^63 => i64::MIN
-                const LIM: u128 = (i64::MAX as u128) + 1;
-                if mag > LIM {
-                    let (byte, line, col) = pos_from_offset(self.input, i);
-                    return Err(Error::WithPos {
-                        msg: "i64 overflow",
-                        byte,
-                        line,
-                        col,
-                    });
-                }
-                if mag == LIM { i64::MIN } else { -(mag as i64) }
-            } else {
-                if mag > (i64::MAX as u128) {
-                    let (byte, line, col) = pos_from_offset(self.input, i);
-                    return Err(Error::WithPos {
-                        msg: "i64 overflow",
-                        byte,
-                        line,
-                        col,
-                    });
-                }
-                mag as i64
-            };
-            self.raw = i;
-            self.skip_ws();
-            Ok(v)
+            number::on_tape(self, number::signed)
         }
         /// Fast inline parse of a non-negative u128 at the current raw position.
         /// Advances `raw` past the number.
         pub fn parse_u128_inline(&mut self) -> Result<u128, Error> {
-            self.skip_ws_raw();
-            let b = self.input.as_bytes();
-            let mut i = self.raw;
-            if i < b.len() && b[i] == b'-' {
-                let (byte, line, col) = pos_from_offset(self.input, i);
-                return Err(Error::WithPos {
-                    msg: "negative not allowed",
-                    byte,
-                    line,
-                    col,
-                });
-            }
-            let mut val: u128 = 0;
-            let mut any = false;
-            while i < b.len() {
-                let c = b[i];
-                if c.wrapping_sub(b'0') <= 9 {
-                    let d = (c - b'0') as u128;
-                    if val > (u128::MAX - d) / 10 {
-                        let (byte, line, col) = pos_from_offset(self.input, i);
-                        return Err(Error::WithPos {
-                            msg: "u128 overflow",
-                            byte,
-                            line,
-                            col,
-                        });
-                    }
-                    val = val * 10 + d;
-                    i += 1;
-                    any = true;
-                } else {
-                    break;
-                }
-            }
-            if !any {
-                let (byte, line, col) = pos_from_offset(self.input, self.raw.min(b.len()));
-                return Err(Error::WithPos {
-                    msg: "expected number",
-                    byte,
-                    line,
-                    col,
-                });
-            }
-            // Disallow fractional/exponent in integer path
-            if i < b.len() && (b[i] == b'.' || b[i] == b'e' || b[i] == b'E') {
-                let (byte, line, col) = pos_from_offset(self.input, i);
-                return Err(Error::WithPos {
-                    msg: "expected integer",
-                    byte,
-                    line,
-                    col,
-                });
-            }
-            self.raw = i;
-            self.skip_ws();
-            Ok(val)
+            number::on_tape(self, number::unsigned_wide)
         }
         /// Fast inline parse of an f64 at the current raw position. Advances `raw` past the number.
         pub fn parse_f64_inline(&mut self) -> Result<f64, Error> {
-            self.skip_ws_raw();
-            let b = self.input.as_bytes();
-            let mut i = self.raw;
-            if i >= b.len() {
-                let (byte, line, col) = pos_from_offset(self.input, i);
-                return Err(Error::UnexpectedEof { byte, line, col });
-            }
-            // optional sign
-            if b[i] == b'-' {
-                i += 1;
-            }
-            let _start = i;
-            let mut saw_digit = false;
-            while i < b.len() && (b[i].wrapping_sub(b'0') <= 9) {
-                i += 1;
-                saw_digit = true;
-            }
-            // JSON requires at least one integer digit before optional fraction/exponent.
-            if !saw_digit {
-                let (byte, line, col) = pos_from_offset(self.input, i.min(b.len()));
-                return Err(Error::ExpectedDigits { byte, line, col });
-            }
-            // optional fraction
-            if i < b.len() && b[i] == b'.' {
-                i += 1;
-                let mut frac_digit = false;
-                while i < b.len() && (b[i].wrapping_sub(b'0') <= 9) {
-                    i += 1;
-                    frac_digit = true;
-                }
-                if !frac_digit {
-                    let (byte, line, col) = pos_from_offset(self.input, i);
-                    return Err(Error::ExpectedFracDigits { byte, line, col });
-                }
-            }
-            // optional exponent
-            if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-                i += 1;
-                if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-                    i += 1;
-                }
-                let mut exp_digit = false;
-                while i < b.len() && (b[i].wrapping_sub(b'0') <= 9) {
-                    i += 1;
-                    exp_digit = true;
-                }
-                if !exp_digit {
-                    let (byte, line, col) = pos_from_offset(self.input, i);
-                    return Err(Error::ExpectedExpDigits { byte, line, col });
-                }
-            }
-            let end = i;
-            if end <= self.raw || end > b.len() {
-                let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                return Err(Error::UnexpectedValue { byte, line, col });
-            }
-            let s = unsafe { std::str::from_utf8_unchecked(&b[self.raw..end]) };
-            let v: f64 = s.parse().map_err(|_| {
-                let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                Error::WithPos {
-                    msg: "invalid number",
-                    byte,
-                    line,
-                    col,
-                }
-            })?;
-            if !v.is_finite() {
-                let (byte, line, col) = pos_from_offset(self.input, self.raw);
-                return Err(Error::WithPos {
-                    msg: "non-finite float",
-                    byte,
-                    line,
-                    col,
-                });
-            }
-            self.raw = end;
-            self.skip_ws();
-            Ok(v)
-        }
-        /// Fast inline parse of a JSON string, returning a borrowed slice or an arena-owned string when escaping occurs.
-        /// Advances `raw` past the string token.
-        pub fn parse_string_ref_inline<'arena>(
-            &mut self,
-            arena: &'arena mut Arena,
-        ) -> Result<StrRef<'a, 'arena>, Error> {
-            self.skip_ws_raw();
-            let b = self.input.as_bytes();
-            let mut i = self.raw;
-            if i >= b.len() || b[i] != b'"' {
-                let (byte, line, col) = pos_from_offset(self.input, i.min(b.len()));
-                return Err(Error::WithPos {
-                    msg: "expected string",
-                    byte,
-                    line,
-                    col,
-                });
-            }
-            i += 1;
-            let start = i;
-            let mut has_escape = false;
-            while i < b.len() {
-                let c = b[i];
-                if c == b'"' {
-                    if !has_escape {
-                        // borrow directly
-                        let s = unsafe { std::str::from_utf8_unchecked(&b[start..i]) };
-                        self.raw = i + 1;
-                        self.skip_ws();
-                        check_json_string_length(s.len())?;
-                        return Ok(StrRef::Borrowed(s));
-                    }
-                    // slow path: unescape into arena (supports surrogate pairs)
-                    // Validate and count with this owner's original escape kernel before
-                    // allocating scratch; the admitted second pass emits the same bytes.
-                    let decode_escaped =
-                        |mut output: Option<&mut Vec<u8>>| -> Result<usize, Error> {
-                            let mut decoded_bytes = 0usize;
-                            let mut emit = |bytes: &[u8]| -> Result<(), Error> {
-                                decoded_bytes =
-                                    decoded_bytes.checked_add(bytes.len()).ok_or_else(|| {
-                                        Error::Message(
-                                            "decoded JSON string byte length overflow".into(),
-                                        )
-                                    })?;
-                                if let Some(output) = output.as_deref_mut() {
-                                    output.extend_from_slice(bytes);
-                                }
-                                Ok(())
-                            };
-                            let mut j = start;
-                            while j < i {
-                                match b[j] {
-                                    b'\\' => {
-                                        j += 1;
-                                        if j >= i {
-                                            let (byte, line, col) = pos_from_offset(self.input, j);
-                                            return Err(Error::EofEscape { byte, line, col });
-                                        }
-                                        let esc = b[j];
-                                        j += 1;
-                                        match esc {
-                                            b'"' => emit(b"\"")?,
-                                            b'\\' => emit(b"\\")?,
-                                            b'/' => emit(b"/")?,
-                                            b'b' => emit(&[0x08])?,
-                                            b'f' => emit(&[0x0C])?,
-                                            b'n' => emit(b"\n")?,
-                                            b'r' => emit(b"\r")?,
-                                            b't' => emit(b"\t")?,
-                                            b'u' => {
-                                                if j + 4 > i {
-                                                    let (byte, line, col) =
-                                                        pos_from_offset(self.input, j);
-                                                    return Err(Error::EofHex { byte, line, col });
-                                                }
-                                                // Read high 16-bit code unit
-                                                let mut hi: u32 = 0;
-                                                for _ in 0..4 {
-                                                    let h = b[j];
-                                                    hi = (hi << 4)
-                                                        | match h {
-                                                            b'0'..=b'9' => (h - b'0') as u32,
-                                                            b'a'..=b'f' => (h - b'a' + 10) as u32,
-                                                            b'A'..=b'F' => (h - b'A' + 10) as u32,
-                                                            _ => {
-                                                                let (byte, line, col) =
-                                                                    pos_from_offset(self.input, j);
-                                                                return Err(Error::InvalidHex {
-                                                                    byte,
-                                                                    line,
-                                                                    col,
-                                                                });
-                                                            }
-                                                        };
-                                                    j += 1;
-                                                }
-                                                let cp = if (0xD800..=0xDBFF).contains(&hi) {
-                                                    // High surrogate: require a following \uDC00..\uDFFF
-                                                    if j + 6 > i
-                                                        || b[j] != b'\\'
-                                                        || b[j + 1] != b'u'
-                                                    {
-                                                        let (byte, line, col) =
-                                                            pos_from_offset(self.input, j.min(i));
-                                                        return Err(Error::WithPos {
-                                                            msg: "expected low surrogate",
-                                                            byte,
-                                                            line,
-                                                            col,
-                                                        });
-                                                    }
-                                                    j += 2; // skip \\u
-                                                    let mut lo: u32 = 0;
-                                                    for _ in 0..4 {
-                                                        let h = b[j];
-                                                        lo = (lo << 4)
-                                                            | match h {
-                                                                b'0'..=b'9' => (h - b'0') as u32,
-                                                                b'a'..=b'f' => {
-                                                                    (h - b'a' + 10) as u32
-                                                                }
-                                                                b'A'..=b'F' => {
-                                                                    (h - b'A' + 10) as u32
-                                                                }
-                                                                _ => {
-                                                                    let (byte, line, col) =
-                                                                        pos_from_offset(
-                                                                            self.input, j,
-                                                                        );
-                                                                    return Err(
-                                                                        Error::InvalidHex {
-                                                                            byte,
-                                                                            line,
-                                                                            col,
-                                                                        },
-                                                                    );
-                                                                }
-                                                            };
-                                                        j += 1;
-                                                    }
-                                                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                                                        let (byte, line, col) = pos_from_offset(
-                                                            self.input,
-                                                            j.saturating_sub(1),
-                                                        );
-                                                        return Err(Error::WithPos {
-                                                            msg: "invalid low surrogate",
-                                                            byte,
-                                                            line,
-                                                            col,
-                                                        });
-                                                    }
-                                                    0x10000
-                                                        + (((hi - 0xD800) << 10) | (lo - 0xDC00))
-                                                } else if (0xDC00..=0xDFFF).contains(&hi) {
-                                                    let (byte, line, col) = pos_from_offset(
-                                                        self.input,
-                                                        j.saturating_sub(1),
-                                                    );
-                                                    return Err(Error::WithPos {
-                                                        msg: "unexpected low surrogate",
-                                                        byte,
-                                                        line,
-                                                        col,
-                                                    });
-                                                } else {
-                                                    hi
-                                                };
-                                                let ch = char::from_u32(cp).ok_or_else(|| {
-                                                    let (byte, line, col) = pos_from_offset(
-                                                        self.input,
-                                                        j.saturating_sub(1),
-                                                    );
-                                                    Error::WithPos {
-                                                        msg: "invalid codepoint",
-                                                        byte,
-                                                        line,
-                                                        col,
-                                                    }
-                                                })?;
-                                                let mut buf = [0u8; 4];
-                                                let n = ch.encode_utf8(&mut buf).len();
-                                                emit(&buf[..n])?;
-                                            }
-                                            _ => {
-                                                let (byte, line, col) = pos_from_offset(
-                                                    self.input,
-                                                    j.saturating_sub(1),
-                                                );
-                                                return Err(Error::WithPos {
-                                                    msg: "bad escape",
-                                                    byte,
-                                                    line,
-                                                    col,
-                                                });
-                                            }
-                                        }
-                                    }
-                                    x if x < 0x20 => {
-                                        let (byte, line, col) = pos_from_offset(self.input, j);
-                                        return Err(Error::ControlInString { byte, line, col });
-                                    }
-                                    x => {
-                                        emit(&[x])?;
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            Ok(decoded_bytes)
-                        };
-                    let decoded_bytes = decode_escaped(None)?;
-                    check_json_string_length(decoded_bytes)?;
-                    let mut out = Vec::with_capacity(i - start);
-                    decode_escaped(Some(&mut out))?;
-                    let st = std::str::from_utf8(&out).map_err(|_| Error::InvalidUtf8)?;
-                    let intern = arena.alloc_str(st.as_bytes());
-                    self.raw = i + 1;
-                    self.skip_ws();
-                    return Ok(StrRef::Owned(intern));
-                }
-                if c == b'\\' {
-                    has_escape = true;
-                    i += 2;
-                    continue;
-                }
-                if c < 0x20 {
-                    let (byte, line, col) = pos_from_offset(self.input, i);
-                    return Err(Error::ControlInString { byte, line, col });
-                }
-                i += 1;
-            }
-            let (byte, line, col) = pos_from_offset(self.input, i.min(b.len()));
-            Err(Error::UnterminatedString { byte, line, col })
+            number::on_tape(self, number::float)
         }
     }
-    /// Streaming tokens over JSON input.
-    #[derive(Debug, PartialEq)]
-    pub enum Token<'a> {
-        StartObject,
-        EndObject,
-        StartArray,
-        EndArray,
-        KeyBorrowed(&'a str),
-        StringBorrowed(&'a str),
-        Number(&'a str),
-        Bool(bool),
-        Null,
-    }
-    enum Ctx {
-        Object { expecting_key: bool },
-        Array,
-    }
-    /// Reader producing a zero-copy token stream using the structural tape.
-    pub struct Reader<'a> {
-        w: TapeWalker<'a>,
-        stack: Vec<Ctx>,
-    }
-    impl<'a> Reader<'a> {
-        pub fn new(input: &'a str) -> Self {
-            Self {
-                w: TapeWalker::new(input),
-                stack: Vec::new(),
-            }
-        }
-        fn skip_commas(&mut self) {
-            loop {
-                self.w.skip_ws();
-                match self.w.peek_struct() {
-                    Some((off, b',')) if off == self.w.raw_pos() => {
-                        // Do not consume commas at top level; surface an error in next_token instead
-                        if self.stack.is_empty() {
-                            break;
-                        }
-                        let _ = self.w.consume_comma_if_present();
-                        continue;
-                    }
-                    _ => break,
-                }
-            }
-        }
-        /// Return the next token or None at end of input.
-        pub fn next_token(&mut self) -> Result<Option<Token<'a>>, Error> {
-            self.w.ensure_document_depth()?;
-            self.skip_commas();
-            let s = self.w.input();
-            let bytes = s.as_bytes();
-            if self.w.raw_pos() >= bytes.len() {
-                return Ok(None);
-            }
-            // Handle immediate structural at raw without relying on the current idx
-            let raw = self.w.raw_pos();
-            match bytes[raw] {
-                b'{' => {
-                    self.w.sync_to_raw(raw);
-                    let (off, _ch) = self.w.next_struct().ok_or_else(|| {
-                        let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                        Error::UnexpectedEof { byte, line, col }
-                    })?;
-                    self.w.sync_to_raw(off + 1);
-                    self.stack.push(Ctx::Object {
-                        expecting_key: true,
-                    });
-                    return Ok(Some(Token::StartObject));
-                }
-                b'}' => {
-                    self.w.sync_to_raw(raw);
-                    let (off, _ch) = self.w.next_struct().ok_or_else(|| {
-                        let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                        Error::UnexpectedEof { byte, line, col }
-                    })?;
-                    self.w.sync_to_raw(off + 1);
-                    match self.stack.pop() {
-                        Some(Ctx::Object { .. }) => return Ok(Some(Token::EndObject)),
-                        Some(Ctx::Array) | None => {
-                            let (byte, line, col) = pos_from_offset(s, off);
-                            return Err(Error::UnexpectedObjectEnd { byte, line, col });
-                        }
-                    }
-                }
-                b'[' => {
-                    self.w.sync_to_raw(raw);
-                    let (off, _ch) = self.w.next_struct().ok_or_else(|| {
-                        let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                        Error::UnexpectedEof { byte, line, col }
-                    })?;
-                    self.w.sync_to_raw(off + 1);
-                    self.stack.push(Ctx::Array);
-                    return Ok(Some(Token::StartArray));
-                }
-                b']' => {
-                    self.w.sync_to_raw(raw);
-                    let (off, _ch) = self.w.next_struct().ok_or_else(|| {
-                        let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                        Error::UnexpectedEof { byte, line, col }
-                    })?;
-                    self.w.sync_to_raw(off + 1);
-                    match self.stack.pop() {
-                        Some(Ctx::Array) => return Ok(Some(Token::EndArray)),
-                        Some(Ctx::Object { .. }) | None => {
-                            let (byte, line, col) = pos_from_offset(s, off);
-                            return Err(Error::UnexpectedArrayEnd { byte, line, col });
-                        }
-                    }
-                }
-                b',' => {
-                    self.w.sync_to_raw(raw);
-                    if self.stack.is_empty() {
-                        let (byte, line, col) = pos_from_offset(s, raw);
-                        return Err(Error::UnexpectedComma { byte, line, col });
-                    }
-                    let consumed = self.w.consume_comma_if_present()?;
-                    if !consumed {
-                        // Structural index may have advanced past this comma; ensure progress.
-                        self.w.sync_to_raw(raw + 1);
-                    }
-                    if let Some(Ctx::Object { expecting_key }) = self.stack.last_mut() {
-                        *expecting_key = true;
-                    }
-                    return self.next_token();
-                }
-                b':' => {
-                    self.w.sync_to_raw(raw);
-                    if !matches!(self.stack.last(), Some(Ctx::Object { expecting_key: _ })) {
-                        let (byte, line, col) = pos_from_offset(s, raw);
-                        return Err(Error::UnexpectedColon { byte, line, col });
-                    }
-                    self.w.expect_colon()?;
-                    return self.next_token();
-                }
-                _ => {}
-            }
-            // If the next structural is ahead of raw, parse a scalar (number/bool/null) as value
-            if let Some((off, ch)) = self.w.peek_struct() {
-                if off > self.w.raw_pos() {
-                    let c = bytes[self.w.raw_pos()];
-                    return self.parse_scalar(c);
-                }
-                if off == self.w.raw_pos() {
-                    match ch {
-                        b'{' => {
-                            let (off, _ch) = self.w.next_struct().ok_or_else(|| {
-                                let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                                Error::UnexpectedEof { byte, line, col }
-                            })?;
-                            self.w.sync_to_raw(off + 1);
-                            self.stack.push(Ctx::Object {
-                                expecting_key: true,
-                            });
-                            return Ok(Some(Token::StartObject));
-                        }
-                        b'}' => {
-                            let (off, _ch) = self.w.next_struct().ok_or_else(|| {
-                                let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                                Error::UnexpectedEof { byte, line, col }
-                            })?;
-                            self.w.sync_to_raw(off + 1);
-                            match self.stack.pop() {
-                                Some(Ctx::Object { .. }) => return Ok(Some(Token::EndObject)),
-                                Some(Ctx::Array) | None => {
-                                    let (byte, line, col) = pos_from_offset(s, off);
-                                    return Err(Error::UnexpectedObjectEnd { byte, line, col });
-                                }
-                            }
-                        }
-                        b'[' => {
-                            let (off, _ch) = self.w.next_struct().ok_or_else(|| {
-                                let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                                Error::UnexpectedEof { byte, line, col }
-                            })?;
-                            self.w.sync_to_raw(off + 1);
-                            self.stack.push(Ctx::Array);
-                            return Ok(Some(Token::StartArray));
-                        }
-                        b']' => {
-                            let (off, _ch) = self.w.next_struct().ok_or_else(|| {
-                                let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                                Error::UnexpectedEof { byte, line, col }
-                            })?;
-                            self.w.sync_to_raw(off + 1);
-                            match self.stack.pop() {
-                                Some(Ctx::Array) => return Ok(Some(Token::EndArray)),
-                                Some(Ctx::Object { .. }) | None => {
-                                    let (byte, line, col) = pos_from_offset(s, off);
-                                    return Err(Error::UnexpectedArrayEnd { byte, line, col });
-                                }
-                            }
-                        }
-                        b'"' => {
-                            // Distinguish key vs value string using object sub-state.
-                            let i = self.w.idx;
-                            let in_object = matches!(self.stack.last(), Some(Ctx::Object { .. }));
-                            if in_object
-                                && matches!(
-                                    self.stack.last(),
-                                    Some(Ctx::Object {
-                                        expecting_key: true
-                                    })
-                                )
-                            {
-                                // Expect a closing quote next on the structural tape
-                                let open = self.w.tape.offsets[i] as usize;
-                                let close_opt = self.w.tape.offsets.get(i + 1).copied();
-                                if close_opt.is_none() || bytes[close_opt.unwrap() as usize] != b'"'
-                                {
-                                    // unterminated key
-                                    let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                                    return Err(Error::UnterminatedKey { byte, line, col });
-                                }
-                                let close = close_opt.unwrap() as usize;
-                                // Valid key path
-                                let _ = self.w.next_struct();
-                                let _ = self.w.next_struct();
-                                let key = &s[open + 1..close];
-                                self.w.expect_colon()?;
-                                if let Some(Ctx::Object { expecting_key }) = self.stack.last_mut() {
-                                    *expecting_key = false;
-                                }
-                                return Ok(Some(Token::KeyBorrowed(key)));
-                            } else {
-                                // Value string (in object or not)
-                                let (open_off, _) = self.w.next_struct().ok_or_else(|| {
-                                    let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                                    Error::UnexpectedEof { byte, line, col }
-                                })?;
-                                let (close_off, _) = self.w.next_struct().ok_or_else(|| {
-                                    let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                                    Error::UnexpectedEof { byte, line, col }
-                                })?;
-                                let val = &s[open_off + 1..close_off];
-                                self.w.sync_to_raw(close_off + 1);
-                                if let Some(Ctx::Object { expecting_key }) = self.stack.last_mut() {
-                                    *expecting_key = true;
-                                }
-                                return Ok(Some(Token::StringBorrowed(val)));
-                            }
-                        }
-                        b',' | b':' => {
-                            // Should be handled by skip_commas/expect_colon; advance and continue
-                            let _ = self.w.next_struct();
-                            return self.next_token();
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // Scalar path
-            let c = bytes[self.w.raw_pos()];
-            self.parse_scalar(c)
-        }
-        fn parse_scalar(&mut self, c: u8) -> Result<Option<Token<'a>>, Error> {
-            let s = self.w.input();
-            match c {
-                b't' | b'f' => {
-                    let mut p = Parser::new_at(s, self.w.raw_pos());
-                    let b = p.parse_bool()?;
-                    self.w.sync_to_raw(p.position());
-                    if let Some(Ctx::Object { expecting_key }) = self.stack.last_mut() {
-                        *expecting_key = true;
-                    }
-                    Ok(Some(Token::Bool(b)))
-                }
-                b'n' => {
-                    let mut p = Parser::new_at(s, self.w.raw_pos());
-                    p.parse_null()?;
-                    self.w.sync_to_raw(p.position());
-                    if let Some(Ctx::Object { expecting_key }) = self.stack.last_mut() {
-                        *expecting_key = true;
-                    }
-                    Ok(Some(Token::Null))
-                }
-                b'-' | b'0'..=b'9' => {
-                    let start = self.w.raw_pos();
-                    let bytes = s.as_bytes();
-                    let mut i = start;
-                    if bytes[i] == b'-' {
-                        i += 1;
-                    }
-                    let mut saw = false;
-                    while i < bytes.len() && (bytes[i]).is_ascii_digit() {
-                        i += 1;
-                        saw = true;
-                    }
-                    if i < bytes.len() && bytes[i] == b'.' {
-                        i += 1;
-                        let mut d = false;
-                        while i < bytes.len() && bytes[i].is_ascii_digit() {
-                            i += 1;
-                            d = true;
-                        }
-                        if !d {
-                            let (byte, line, col) = pos_from_offset(s, i);
-                            return Err(Error::ExpectedFracDigits { byte, line, col });
-                        }
-                    }
-                    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-                        i += 1;
-                        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-                            i += 1;
-                        }
-                        let mut d = false;
-                        while i < bytes.len() && bytes[i].is_ascii_digit() {
-                            i += 1;
-                            d = true;
-                        }
-                        if !d {
-                            let (byte, line, col) = pos_from_offset(s, i);
-                            return Err(Error::ExpectedExpDigits { byte, line, col });
-                        }
-                    }
-                    if !saw {
-                        let (byte, line, col) = pos_from_offset(s, start);
-                        return Err(Error::ExpectedDigits { byte, line, col });
-                    }
-                    let num = &s[start..i];
-                    self.w.sync_to_raw(i);
-                    if let Some(Ctx::Object { expecting_key }) = self.stack.last_mut() {
-                        *expecting_key = true;
-                    }
-                    Ok(Some(Token::Number(num)))
-                }
-                _ => {
-                    let (byte, line, col) = pos_from_offset(s, self.w.raw_pos());
-                    Err(Error::UnexpectedValue { byte, line, col })
-                }
-            }
-        }
-        /// Return an iterator over tokens borrowing from this reader.
-        pub fn tokens(&mut self) -> Tokens<'_, 'a> {
-            Tokens { reader: self }
-        }
-        /// Inherent helper for tokenizing: returns the next token or None at end of input.
-        /// This API matches tests/examples that expect `Result<Option<Token>, Error>`.
-        #[allow(clippy::should_implement_trait)]
-        pub fn next(&mut self) -> Result<Option<Token<'a>>, Error> {
-            self.next_token()
-        }
-    }
-    /// Iterator wrapper over `Reader`.
-    pub struct Tokens<'r, 'a> {
-        reader: &'r mut Reader<'a>,
-    }
-    impl<'r, 'a> Iterator for Tokens<'r, 'a> {
-        type Item = Result<Token<'a>, Error>;
-        fn next(&mut self) -> Option<Self::Item> {
-            match self.reader.next_token() {
-                Ok(Some(tok)) => Some(Ok(tok)),
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            }
-        }
-    }
+    mod reader;
+    pub use reader::{Reader, Token, Tokens};
+
     /// Deserialize `T` from JSON using the generic `JsonDeserialize` path.
     pub fn from_json<T: JsonDeserialize>(s: &str) -> Result<T, Error> {
         // Preflight the complete document once, before a generated typed
@@ -8385,35 +4362,26 @@ pub mod json {
         let mut p = Parser::new(s);
         p.preflight_document()?;
         p.skip_ws();
-        let v = T::json_deserialize(&mut p)?;
-        if let Err(error) = p.finish_document() {
-            v.json_drop_after_error();
-            return Err(error);
-        }
-        Ok(v)
+        let value = T::json_deserialize(&mut p)?;
+        finish_decoded(value, p.finish_document())
     }
     /// Deserialize `T` using a `FastFromJson` implementation plus the structural tape.
     pub fn from_json_fast<'a, T>(s: &'a str) -> Result<T, Error>
     where
         T: FastFromJson<'a> + JsonDeserialize,
     {
-        // Refuse the complete document before Stage-1 can allocate its structural tape.
+        // Depth is derived by a canonical scalar scan, independently of
+        // Stage-1. Reject over-deep documents before allocating the tape.
+        let depth = document_json_value_depth(s);
         if !cfg!(all(test, sumeragi_norito_mutation = "NC7")) {
-            ensure_json_value_depth(document_json_value_depth(s))?;
+            ensure_json_value_depth(depth)?;
         }
-        // Tape-first path: build structural index, then invoke the type's fast parser.
-        let mut w = TapeWalker::new(s);
+        let mut w = TapeWalker::with_document_depth(s, depth);
         w.ensure_document_depth()?;
         let mut arena = Arena::new();
         let value = T::parse(&mut w, &mut arena).map_err(|e| Error::Message(e.to_string()))?;
-        // After parsing a top-level value, ensure no trailing non-whitespace remains.
-        w.skip_ws();
-        if w.raw_pos() < s.len() {
-            let (byte, line, col) = pos_from_offset(s, w.raw_pos());
-            value.json_drop_after_error();
-            return Err(Error::TrailingCharacters { byte, line, col });
-        }
-        Ok(value)
+        let end = w.parser_at_raw().and_then(|mut p| p.finish_document());
+        finish_decoded(value, end)
     }
     /// Smart fast path: skip the tape for tiny inputs using the generic typed parser.
     /// Falls back to the tape-based path for larger inputs.
@@ -8421,12 +4389,7 @@ pub mod json {
     where
         T: FastFromJson<'a> + JsonDeserialize,
     {
-        const SMALL_BYTES: usize = 256;
-        if s.len() <= SMALL_BYTES {
-            // Avoid structural tape for tiny inputs and use the typed parser.
-            return from_json::<T>(s);
-        }
-        from_json_fast::<T>(s)
+        from_json_auto(s)
     }
     /// Auto-select JSON decode path for typed values.
     ///
@@ -8434,10 +4397,6 @@ pub mod json {
     ///   avoid structural-tape overhead.
     /// - For larger inputs, uses the `FastFromJson` structural-tape path.
     ///
-    /// Note: This initial implementation requires `T` to implement both `FastFromJson` and
-    /// `JsonDeserialize`. This guarantees correctness for both branches without unstable
-    /// specialization. A future refinement can relax this restriction once a stable trait
-    /// detection pattern lands.
     pub fn from_json_auto<'a, T>(s: &'a str) -> Result<T, Error>
     where
         T: FastFromJson<'a> + JsonDeserialize,
@@ -8454,255 +4413,17 @@ pub mod json {
         Borrowed(&'s str),
         Owned(&'a str),
     }
-    impl<'s, 'a> core::fmt::Display for StrRef<'s, 'a> {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    impl AsRef<str> for StrRef<'_, '_> {
+        fn as_ref(&self) -> &str {
             match self {
-                StrRef::Borrowed(s) => f.write_str(s),
-                StrRef::Owned(s) => f.write_str(s),
+                Self::Borrowed(s) => s,
+                Self::Owned(s) => s,
             }
         }
     }
-    impl<'a> Parser<'a> {
-        /// Parse a JSON string and return a reference either borrowed from input or
-        /// allocated in the provided arena when unescaping is required.
-        pub fn parse_string_ref<'b>(
-            &mut self,
-            arena: &'b mut Arena,
-        ) -> Result<StrRef<'a, 'b>, Error> {
-            self.skip_ws();
-            self.expect(b'"')?;
-            let b = self.s;
-            let start = self.i;
-            let mut i = self.i;
-            let mut has_escape = false;
-            while i < b.len() {
-                match b[i] {
-                    b'"' => {
-                        if !has_escape {
-                            let slice = &b[start..i];
-                            let st = std::str::from_utf8(slice).map_err(|_| Error::InvalidUtf8)?;
-                            self.i = i + 1;
-                            check_json_string_length(st.len())?;
-                            return Ok(StrRef::Borrowed(st));
-                        }
-                        // slow path: unescape into arena (supports surrogate pairs)
-                        // Validate and count with this owner's original escape kernel before
-                        // allocating scratch; the admitted second pass emits the same bytes.
-                        let decode_escaped =
-                            |mut output: Option<&mut Vec<u8>>| -> Result<usize, Error> {
-                                let mut decoded_bytes = 0usize;
-                                let mut emit = |bytes: &[u8]| -> Result<(), Error> {
-                                    decoded_bytes = decoded_bytes
-                                        .checked_add(bytes.len())
-                                        .ok_or_else(|| {
-                                            Error::Message(
-                                                "decoded JSON string byte length overflow".into(),
-                                            )
-                                        })?;
-                                    if let Some(output) = output.as_deref_mut() {
-                                        output.extend_from_slice(bytes);
-                                    }
-                                    Ok(())
-                                };
-                                let mut j = start;
-                                while j < i {
-                                    match b[j] {
-                                        b'\\' => {
-                                            j += 1;
-                                            let esc = b.get(j).copied().ok_or_else(|| {
-                                                let (byte, line, col) = self.pos_meta(j);
-                                                Error::EofEscape { byte, line, col }
-                                            })?;
-                                            j += 1;
-                                            match esc {
-                                                b'"' => emit(b"\"")?,
-                                                b'\\' => emit(b"\\")?,
-                                                b'/' => emit(b"/")?,
-                                                b'b' => emit(&[0x08])?,
-                                                b'f' => emit(&[0x0C])?,
-                                                b'n' => emit(b"\n")?,
-                                                b'r' => emit(b"\r")?,
-                                                b't' => emit(b"\t")?,
-                                                b'u' => {
-                                                    // Read high 16-bit code unit
-                                                    let mut hi: u32 = 0;
-                                                    for _ in 0..4 {
-                                                        let h =
-                                                            b.get(j).copied().ok_or_else(|| {
-                                                                let (byte, line, col) =
-                                                                    self.pos_meta(j);
-                                                                Error::EofHex { byte, line, col }
-                                                            })?;
-                                                        hi = (hi << 4)
-                                                            | match h {
-                                                                b'0'..=b'9' => (h - b'0') as u32,
-                                                                b'a'..=b'f' => {
-                                                                    (h - b'a' + 10) as u32
-                                                                }
-                                                                b'A'..=b'F' => {
-                                                                    (h - b'A' + 10) as u32
-                                                                }
-                                                                _ => {
-                                                                    let (byte, line, col) =
-                                                                        self.pos_meta(j);
-                                                                    return Err(
-                                                                        Error::InvalidHex {
-                                                                            byte,
-                                                                            line,
-                                                                            col,
-                                                                        },
-                                                                    );
-                                                                }
-                                                            };
-                                                        j += 1;
-                                                    }
-                                                    let cp = if (0xD800..=0xDBFF).contains(&hi) {
-                                                        // Expect a following low surrogate
-                                                        if j + 6 > i
-                                                            || b[j] != b'\\'
-                                                            || b[j + 1] != b'u'
-                                                        {
-                                                            let (byte, line, col) =
-                                                                self.pos_meta(j.min(i));
-                                                            return Err(Error::WithPos {
-                                                                msg: "expected low surrogate",
-                                                                byte,
-                                                                line,
-                                                                col,
-                                                            });
-                                                        }
-                                                        j += 2; // skip \\u
-                                                        let mut lo: u32 = 0;
-                                                        for _ in 0..4 {
-                                                            let h = b.get(j).copied().ok_or_else(
-                                                                || {
-                                                                    let (byte, line, col) =
-                                                                        self.pos_meta(j);
-                                                                    Error::EofHex {
-                                                                        byte,
-                                                                        line,
-                                                                        col,
-                                                                    }
-                                                                },
-                                                            )?;
-                                                            lo = (lo << 4)
-                                                                | match h {
-                                                                    b'0'..=b'9' => {
-                                                                        (h - b'0') as u32
-                                                                    }
-                                                                    b'a'..=b'f' => {
-                                                                        (h - b'a' + 10) as u32
-                                                                    }
-                                                                    b'A'..=b'F' => {
-                                                                        (h - b'A' + 10) as u32
-                                                                    }
-                                                                    _ => {
-                                                                        let (byte, line, col) =
-                                                                            self.pos_meta(j);
-                                                                        return Err(
-                                                                            Error::InvalidHex {
-                                                                                byte,
-                                                                                line,
-                                                                                col,
-                                                                            },
-                                                                        );
-                                                                    }
-                                                                };
-                                                            j += 1;
-                                                        }
-                                                        if !(0xDC00..=0xDFFF).contains(&lo) {
-                                                            let (byte, line, col) =
-                                                                self.pos_meta(j.saturating_sub(1));
-                                                            return Err(Error::WithPos {
-                                                                msg: "invalid low surrogate",
-                                                                byte,
-                                                                line,
-                                                                col,
-                                                            });
-                                                        }
-                                                        0x10000
-                                                            + (((hi - 0xD800) << 10)
-                                                                | (lo - 0xDC00))
-                                                    } else if (0xDC00..=0xDFFF).contains(&hi) {
-                                                        let (byte, line, col) =
-                                                            self.pos_meta(j.saturating_sub(1));
-                                                        return Err(Error::WithPos {
-                                                            msg: "unexpected low surrogate",
-                                                            byte,
-                                                            line,
-                                                            col,
-                                                        });
-                                                    } else {
-                                                        hi
-                                                    };
-                                                    let ch =
-                                                        char::from_u32(cp).ok_or_else(|| {
-                                                            let (byte, line, col) =
-                                                                self.pos_meta(j.saturating_sub(1));
-                                                            Error::WithPos {
-                                                                msg: "invalid codepoint",
-                                                                byte,
-                                                                line,
-                                                                col,
-                                                            }
-                                                        })?;
-                                                    let mut buf = [0u8; 4];
-                                                    let n = ch.encode_utf8(&mut buf).len();
-                                                    emit(&buf[..n])?;
-                                                }
-                                                _ => {
-                                                    let (byte, line, col) =
-                                                        self.pos_meta(j.saturating_sub(1));
-                                                    return Err(Error::WithPos {
-                                                        msg: "bad escape",
-                                                        byte,
-                                                        line,
-                                                        col,
-                                                    });
-                                                }
-                                            }
-                                        }
-                                        x => {
-                                            emit(&[x])?;
-                                            j += 1;
-                                        }
-                                    }
-                                }
-                                Ok(decoded_bytes)
-                            };
-                        let decoded_bytes = decode_escaped(None)?;
-                        check_json_string_length(decoded_bytes)?;
-                        let mut out = Vec::with_capacity(i - start);
-                        decode_escaped(Some(&mut out))?;
-                        let st = std::str::from_utf8(&out).map_err(|_| Error::InvalidUtf8)?;
-                        let intern = arena.alloc_str(st.as_bytes());
-                        self.i = i + 1;
-                        return Ok(StrRef::Owned(intern));
-                    }
-                    b'\\' => {
-                        has_escape = true;
-                        // If the backslash is the last character, report EOF escape
-                        if i + 1 >= b.len() {
-                            let (byte, line, col) = self.pos_meta(i + 1);
-                            return Err(Error::EofEscape { byte, line, col });
-                        }
-                        i += 2;
-                    }
-                    x if x < 0x20 => {
-                        let (byte, line, col) = self.pos_meta(i);
-                        return Err(Error::ControlInString { byte, line, col });
-                    }
-                    _ => i += 1,
-                }
-            }
-            let (byte, line, col) = self.pos_meta(i.min(b.len()));
-            if has_escape {
-                // If scanning saw an escape and we ran out of input without a closing quote,
-                // prefer reporting an EOF-in-escape to help diagnostics for trailing '\\'.
-                Err(Error::EofEscape { byte, line, col })
-            } else {
-                Err(Error::UnterminatedString { byte, line, col })
-            }
+    impl core::fmt::Display for StrRef<'_, '_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(self.as_ref())
         }
     }
     /// Typed, tape-first decode (prototype): parse using the structural tape directly.
@@ -8711,15 +4432,61 @@ pub mod json {
     pub trait FastFromJson<'a>: Sized {
         fn parse<'b>(w: &mut TapeWalker<'a>, arena: &'b mut Arena) -> Result<Self, FastPathError>;
     }
+
+    fn hex_digit(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    // JSON values and persisted keys accept the same digits but report
+    // malformed input differently. Keep the first invalid byte and its offset.
+    enum HexError {
+        Length,
+        Digit { byte: u8, offset: usize },
+    }
+
+    fn decode_hex_array<const N: usize>(text: &str) -> Result<[u8; N], HexError> {
+        if text.len() != N * 2 {
+            return Err(HexError::Length);
+        }
+        let digit = |offset: usize| {
+            let byte = text.as_bytes()[offset];
+            hex_digit(byte).ok_or(HexError::Digit { byte, offset })
+        };
+        let mut out = [0; N];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = (digit(2 * i)? << 4) | digit(2 * i + 1)?;
+        }
+        Ok(out)
+    }
+
+    fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N], Error> {
+        decode_hex_array(text).map_err(|error| {
+            Error::Message(match error {
+                HexError::Length => {
+                    format!("expected {N} byte hex string, got length {}", text.len())
+                }
+                HexError::Digit { byte, offset } => format!(
+                    "invalid hex digit `{}` at position {offset}",
+                    char::from(byte)
+                ),
+            })
+        })
+    }
+
     impl<const N: usize> JsonDeserialize for [u8; N] {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
             let raw = parser.parse_string()?;
-            decode_hex::<N>(&raw)
+            decode_hex(&raw)
         }
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Some(s) = value.as_str() {
                 check_json_string_length(s.len())?;
-                decode_hex::<N>(s)
+                decode_hex(s)
             } else {
                 json_from_value_via_string(value)
             }
@@ -8727,15 +4494,15 @@ pub mod json {
     }
     impl<const N: usize> JsonObjectKeyOwned for [u8; N] {
         fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            decode_hex::<N>(key)
+            decode_hex(key)
         }
     }
     impl<const N: usize> FastJsonWrite for [u8; N] {
         fn write_json(&self, out: &mut String) {
-            encode_hex(self, out);
+            bounded_frame_hex::write_upper_hex_json_string(self, out);
         }
         fn write_json_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
-            bounded::write_hex_to(self, out)
+            write_upper_hex_json_string_to(self, out)
         }
     }
     impl<const N: usize> JsonObjectKey for [u8; N] {
@@ -8743,223 +4510,11 @@ pub mod json {
             &self,
             mut visitor: impl FnMut(&str) -> Result<(), E>,
         ) -> Result<(), E> {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            for byte in self {
-                let chunk = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]];
-                // SAFETY: both bytes come from the ASCII hexadecimal alphabet.
-                visitor(unsafe { std::str::from_utf8_unchecked(&chunk) })?;
+            for &byte in self {
+                let chunk = bounded_frame_hex::upper_hex_pair(byte);
+                visitor(std::str::from_utf8(&chunk).expect("hex digits are ASCII"))?;
             }
             Ok(())
-        }
-    }
-    impl<K, V> JsonDeserialize for std::collections::HashMap<K, V>
-    where
-        K: JsonObjectKeyOwned + Eq + core::hash::Hash,
-        V: JsonDeserialize,
-    {
-        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
-            let mut visitor = MapVisitor::new(parser)?;
-            let entries = visitor.total_entries();
-            crate::core::reserve_decode_hash_table_allocation::<(K, V)>(entries)
-                .map_err(Error::from_decode_resource)?;
-            let mut map = std::collections::HashMap::new();
-            map.try_reserve(entries)
-                .map_err(|_| Error::AllocationFailed)?;
-            while let Some(key) = visitor.next_key()? {
-                let key_ref = match &key {
-                    KeyRef::Borrowed(s) => *s,
-                    KeyRef::Owned(s) => s.as_str(),
-                };
-                let parsed_key = K::from_json_key_text(key_ref)?;
-                let value = visitor.parse_value::<V>()?;
-                if map.insert(parsed_key, value).is_some() {
-                    return Err(MapVisitor::duplicate_field(key_ref));
-                }
-            }
-            visitor.finish()?;
-            Ok(map)
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            value_depth::ensure(value)?;
-            if let Value::Object(obj) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC13")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(obj.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                crate::core::reserve_decode_hash_table_allocation::<(K, V)>(obj.len())
-                    .map_err(Error::from_decode_resource)?;
-                let mut map = std::collections::HashMap::new();
-                map.try_reserve(obj.len())
-                    .map_err(|_| Error::AllocationFailed)?;
-                for (k, v) in obj.iter() {
-                    check_json_string_length(k.len())?;
-                    let parsed_key = K::from_json_key_text(k)?;
-                    if map.insert(parsed_key, V::json_from_value(v)?).is_some() {
-                        return Err(Error::duplicate_field(k));
-                    }
-                }
-                Ok(map)
-            } else {
-                json_from_value_via_string(value)
-            }
-        }
-    }
-    impl<K, V> JsonDeserialize for std::collections::BTreeMap<K, V>
-    where
-        K: JsonObjectKeyOwned + Ord,
-        V: JsonDeserialize,
-    {
-        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
-            let mut visitor = MapVisitor::new(parser)?;
-            let entries = visitor.total_entries();
-            crate::core::reserve_decode_btree_allocation::<K, V>(entries)
-                .map_err(Error::from_decode_resource)?;
-            let mut map = std::collections::BTreeMap::new();
-            while let Some(key) = visitor.next_key()? {
-                let key_ref = match &key {
-                    KeyRef::Borrowed(s) => *s,
-                    KeyRef::Owned(s) => s.as_str(),
-                };
-                let parsed_key = K::from_json_key_text(key_ref)?;
-                let value = visitor.parse_value::<V>()?;
-                if map.insert(parsed_key, value).is_some() {
-                    return Err(MapVisitor::duplicate_field(key_ref));
-                }
-            }
-            visitor.finish()?;
-            Ok(map)
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            value_depth::ensure(value)?;
-            if let Value::Object(obj) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC12")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(obj.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                crate::core::reserve_decode_btree_allocation::<K, V>(obj.len())
-                    .map_err(Error::from_decode_resource)?;
-                let mut map = std::collections::BTreeMap::new();
-                for (k, v) in obj.iter() {
-                    check_json_string_length(k.len())?;
-                    let parsed_key = K::from_json_key_text(k)?;
-                    if map.insert(parsed_key, V::json_from_value(v)?).is_some() {
-                        return Err(Error::duplicate_field(k));
-                    }
-                }
-                Ok(map)
-            } else {
-                json_from_value_via_string(value)
-            }
-        }
-    }
-    impl<T> JsonDeserialize for std::collections::HashSet<T>
-    where
-        T: JsonDeserialize + Eq + core::hash::Hash,
-    {
-        fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
-            let entries = parser.preflight_array_entries()?;
-            crate::core::reserve_decode_hash_table_allocation::<T>(entries)
-                .map_err(Error::from_decode_resource)?;
-            parser.skip_ws();
-            parser.expect(b'[')?;
-            let mut set = std::collections::HashSet::new();
-            set.try_reserve(entries)
-                .map_err(|_| Error::AllocationFailed)?;
-            parser.skip_ws();
-            if parser.try_consume_char(b']')? {
-                return Ok(set);
-            }
-            loop {
-                let value = T::json_deserialize(parser)?;
-                if !set.insert(value) {
-                    return Err(Error::Message("duplicate element in set".into()));
-                }
-                parser.skip_ws();
-                if parser.try_consume_char(b',')? {
-                    continue;
-                }
-                parser.expect(b']')?;
-                break;
-            }
-            Ok(set)
-        }
-        fn json_from_value(value: &Value) -> Result<Self, Error> {
-            value_depth::ensure(value)?;
-            if let Value::Array(items) = value {
-                if !cfg!(all(test, sumeragi_norito_mutation = "NC11")) {
-                    crate::core::enforce_decode_sequence_length(
-                        u64::try_from(items.len()).map_err(|_| Error::DecodeResourceLimit)?,
-                    )
-                    .map_err(Error::from_decode_resource)?;
-                }
-                crate::core::reserve_decode_hash_table_allocation::<T>(items.len())
-                    .map_err(Error::from_decode_resource)?;
-                let mut set = std::collections::HashSet::new();
-                set.try_reserve(items.len())
-                    .map_err(|_| Error::AllocationFailed)?;
-                for item in items {
-                    let v = T::json_from_value(item)?;
-                    if !set.insert(v) {
-                        return Err(Error::Message("duplicate element in set".into()));
-                    }
-                }
-                Ok(set)
-            } else {
-                json_from_value_via_string(value)
-            }
-        }
-    }
-    impl<T> FastJsonWrite for std::collections::HashSet<T>
-    where
-        T: JsonSerialize + Eq + core::hash::Hash + Ord,
-    {
-        fn write_json(&self, out: &mut String) {
-            let mut values: Vec<&T> = self.iter().collect();
-            values.sort();
-            out.push('[');
-            let mut iter = values.into_iter();
-            if let Some(first) = iter.next() {
-                first.json_serialize(out);
-                for value in iter {
-                    out.push(',');
-                    value.json_serialize(out);
-                }
-            }
-            out.push(']');
-        }
-        fn write_json_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
-            out.begin_container()?;
-            let result = (|| {
-                out.push('[')?;
-                let mut previous: Option<&T> = None;
-                for index in 0..self.len() {
-                    let mut next: Option<&T> = None;
-                    for candidate in self {
-                        if previous.is_some_and(|value| candidate <= value) {
-                            continue;
-                        }
-                        if next.is_none_or(|value| candidate < value) {
-                            next = Some(candidate);
-                        }
-                    }
-                    let Some(value) = next else {
-                        return Err(BoundedJsonError::LengthMismatch);
-                    };
-                    if index != 0 {
-                        out.push(',')?;
-                    }
-                    value.json_serialize_to(out)?;
-                    previous = Some(value);
-                }
-                out.push(']')?;
-                Ok(())
-            })();
-            out.end_container();
-            result
         }
     }
     impl FastJsonWrite for Url {
@@ -9041,6 +4596,7 @@ pub mod json {
     pub mod scratch;
     pub use raw_value::RawValue;
     mod preflight;
+    use preflight::skip_json_whitespace;
     pub use preflight::{
         JsonPreflightError, JsonPreflightLimits, JsonPreflightProfile, JsonPreflightResource,
         JsonPreflightSyntax, preflight_slice,
@@ -9093,7 +4649,7 @@ pub mod json {
                 visitor.visit_seq(seq)
             }
             Some(b'-') | Some(b'0'..=b'9') => {
-                let number = parse_number_token(parser)?;
+                let number = number::parse(parser, number::Target::Visitor)?;
                 match number {
                     Number::I64(v) => visitor.visit_i64(v),
                     Number::U64(v) => visitor.visit_u64(v),
@@ -9117,105 +4673,6 @@ pub mod json {
                 Err(Error::UnexpectedEof { byte, line, col })
             }
         }
-    }
-    fn parse_number_token(parser: &mut Parser<'_>) -> Result<Number, Error> {
-        parser.skip_ws();
-        let s = parser.input();
-        let bytes = s.as_bytes();
-        let mut idx = parser.position();
-        let len = bytes.len();
-        if idx >= len {
-            let (byte, line, col) = crate::json::pos_from_offset(s, idx);
-            return Err(Error::UnexpectedEof { byte, line, col });
-        }
-        let start = idx;
-        let mut neg = false;
-        if bytes[idx] == b'-' {
-            neg = true;
-            idx += 1;
-        }
-        let mut saw_digit = false;
-        let int_start = idx;
-        while idx < len && bytes[idx].is_ascii_digit() {
-            saw_digit = true;
-            idx += 1;
-        }
-        if !saw_digit {
-            let (byte, line, col) = crate::json::pos_from_offset(s, idx.min(len));
-            return Err(Error::ExpectedDigits { byte, line, col });
-        }
-        let int_end = idx;
-        if bytes[int_start] == b'0' && int_end > int_start + 1 {
-            let (byte, line, col) = crate::json::pos_from_offset(s, int_start + 1);
-            return Err(Error::WithPos {
-                msg: Parser::LEADING_ZERO_MSG,
-                byte,
-                line,
-                col,
-            });
-        }
-        let mut is_float = false;
-        if idx < len && bytes[idx] == b'.' {
-            is_float = true;
-            idx += 1;
-            let mut frac_digits = false;
-            while idx < len && bytes[idx].is_ascii_digit() {
-                frac_digits = true;
-                idx += 1;
-            }
-            if !frac_digits {
-                let (byte, line, col) = crate::json::pos_from_offset(s, idx.min(len));
-                return Err(Error::ExpectedFracDigits { byte, line, col });
-            }
-        }
-        if idx < len && (bytes[idx] == b'e' || bytes[idx] == b'E') {
-            is_float = true;
-            idx += 1;
-            if idx < len && (bytes[idx] == b'+' || bytes[idx] == b'-') {
-                idx += 1;
-            }
-            let mut exp_digits = false;
-            while idx < len && bytes[idx].is_ascii_digit() {
-                exp_digits = true;
-                idx += 1;
-            }
-            if !exp_digits {
-                let (byte, line, col) = crate::json::pos_from_offset(s, idx.min(len));
-                return Err(Error::ExpectedExpDigits { byte, line, col });
-            }
-        }
-        let slice = &s[start..idx];
-        parser.i = idx;
-        if is_float {
-            let v: f64 = slice
-                .parse()
-                .map_err(|_| Error::Message("float parse".to_owned()))?;
-            let n = Number::from_f64(v)
-                .ok_or_else(|| Error::Message("json float out of range".to_owned()))?;
-            return Ok(n);
-        }
-        if neg && &s[int_start..idx] == "0" {
-            let n = Number::from_f64(-0.0)
-                .ok_or_else(|| Error::Message("json float out of range".to_owned()))?;
-            return Ok(n);
-        }
-        let digits = &s[int_start..idx];
-        if !neg {
-            if let Ok(u) = digits.parse::<u64>() {
-                return Ok(Number::from(u));
-            }
-            if let Ok(u) = digits.parse::<u128>() {
-                return Ok(Number::from(u));
-            }
-        } else if let Ok(u) = digits.parse::<u64>() {
-            if u == (i64::MAX as u64) + 1 {
-                return Ok(Number::from(i64::MIN));
-            }
-            if u <= i64::MAX as u64 {
-                return Ok(Number::from(-(u as i64)));
-            }
-        }
-        Err(Error::Message("json integer out of range".to_owned()))
     }
 }
 /// Serialize an object into the given writer.
@@ -9243,174 +4700,31 @@ where
 }
 /// Deserialize an object from a stream, validating header and checksum without
 /// buffering the entire input.
-pub fn deserialize_stream<R: Read, T>(reader: R) -> Result<T, Error>
+pub fn deserialize_stream<R: Read, T>(mut reader: R) -> Result<T, Error>
 where
     T: NoritoSerialize,
     for<'de> T: NoritoDeserialize<'de>,
 {
-    deserialize_stream_with_window(reader, None)
-}
-
-fn deserialize_stream_with_window<R: Read, T>(
-    mut reader: R,
-    window_log_max: Option<u32>,
-) -> Result<T, Error>
-where
-    T: NoritoSerialize,
-    for<'de> T: NoritoDeserialize<'de>,
-{
-    use core::Header;
-    let header = Header::read(&mut reader)?;
-    core::prepare_header_decode(header.layout_code(), false)?;
-    if header.schema != norito::schema::identity::frame_hash::<T>() {
-        return Err(Error::SchemaMismatch);
-    }
+    let header = core::Header::read(&mut reader)?;
+    core::prepare_header_decode();
+    header.check_schema::<T>()?;
+    // An unverified stream declaration must pass the process ceiling before allocation.
     let payload_len = core::payload_len_to_usize(header.length)?;
-    // Set decode flags for this stream
     let _guard = core::DecodeFlagsGuard::enter(header.layout_code());
     core::reserve_decode_allocation(payload_len)?;
-    let mut payload = Vec::new();
-    payload
-        .try_reserve_exact(payload_len)
-        .map_err(|_| Error::AllocationFailed {
-            bytes: u64::try_from(payload_len).unwrap_or(u64::MAX),
-        })?;
-    match header.compression {
-        Compression::None => {
-            let mut buf = [0u8; 64 * 1024];
-            let padding = core::payload_padding_for::<T>(header.layout_code());
-            if padding != 0 {
-                core::stream::skip_padding(&mut reader, padding)?;
-            }
-            let mut remaining = payload_len;
-            while remaining > 0 {
-                let chunk = remaining.min(buf.len());
-                let read = reader.read(&mut buf[..chunk])?;
-                if read == 0 {
-                    return Err(Error::LengthMismatch);
-                }
-                payload.extend_from_slice(&buf[..read]);
-                remaining -= read;
-            }
-            if reader.read(&mut [0u8; 1])? != 0 {
-                return Err(Error::LengthMismatch);
-            }
-        }
-        Compression::Zstd => {
-            #[cfg(feature = "compression")]
-            {
-                let mut decoder = zstd::Decoder::new(reader)?.single_frame();
-                if let Some(log) = window_log_max {
-                    decoder.window_log_max(log)?;
-                }
-                let mut buf = [0u8; 64 * 1024];
-                let mut remaining = payload_len;
-                while remaining > 0 {
-                    let chunk = remaining.min(buf.len());
-                    let read = decoder.read(&mut buf[..chunk])?;
-                    if read == 0 {
-                        return Err(Error::LengthMismatch);
-                    }
-                    payload.extend_from_slice(&buf[..read]);
-                    remaining -= read;
-                }
-                if decoder.read(&mut [0u8; 1])? != 0 {
-                    return Err(Error::LengthMismatch);
-                }
-                let mut compressed = decoder.finish();
-                if compressed.read(&mut [0u8; 1])? != 0 {
-                    return Err(Error::LengthMismatch);
-                }
-            }
-            #[cfg(not(feature = "compression"))]
-            {
-                let _ = (reader, window_log_max);
-                return Err(std::io::Error::other("compression support disabled").into());
-            }
-        }
-    }
-    let crc = core::hardware_crc64(&payload);
-    if crc != header.checksum {
-        return Err(Error::ChecksumMismatch);
-    }
-    decode_payload_exact(&payload)
+    let padding = core::payload_padding_for::<T>(header.layout_code());
+    let payload = core::stream::read_payload(reader, &header, padding, None, u64::MAX)?;
+    core::decode_canonical_value(&payload)
 }
-fn decode_from_uncompressed_bytes<T>(bytes: &[u8], header: core::Header) -> Result<T, Error>
-where
-    T: NoritoSerialize,
-    for<'de> T: NoritoDeserialize<'de>,
-{
-    let payload = checked_uncompressed_payload::<T>(bytes, &header)?;
-    let _flags = core::DecodeFlagsGuard::enter(header.layout_code());
-    decode_payload_exact(payload)
-}
+
 fn checked_uncompressed_payload<'a, T: NoritoSerialize>(
     bytes: &'a [u8],
     header: &core::Header,
 ) -> Result<&'a [u8], Error> {
-    core::prepare_header_decode(header.layout_code(), false)?;
-    checked_frame_payload::<T>(bytes, header)
+    core::prepare_header_decode();
+    header.plain_payload::<T>(bytes, core::ArchiveLimit::Configured)
 }
 
-fn checked_frame_payload<'a, T: NoritoSerialize>(
-    bytes: &'a [u8],
-    header: &core::Header,
-) -> Result<&'a [u8], Error> {
-    checked_frame_payload_with_archive_limit::<T>(bytes, header, core::max_archive_len())
-}
-
-fn checked_frame_payload_with_archive_limit<'a, T: NoritoSerialize>(
-    bytes: &'a [u8],
-    header: &core::Header,
-    archive_limit: u64,
-) -> Result<&'a [u8], Error> {
-    if header.compression != Compression::None {
-        return Err(Error::unsupported_compression_with(
-            header.compression as u8,
-            &[Compression::None],
-        ));
-    }
-    if header.schema != norito::schema::identity::frame_hash::<T>() {
-        return Err(Error::SchemaMismatch);
-    }
-    let limit = archive_limit.min(usize::MAX as u64);
-    if header.length > limit {
-        return Err(Error::ArchiveLengthExceeded {
-            length: header.length,
-            limit,
-        });
-    }
-    let payload_len = usize::try_from(header.length).map_err(|_| Error::ArchiveLengthExceeded {
-        length: header.length,
-        limit,
-    })?;
-    let padding = core::payload_padding_for::<T>(header.layout_code());
-    let slice = bytes
-        .get(core::Header::SIZE..)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let payload = core::payload_without_leading_padding_exact(slice, payload_len, padding)?;
-    if core::hardware_crc64(payload) != header.checksum {
-        return Err(Error::ChecksumMismatch);
-    }
-    Ok(payload)
-}
-
-/// Decode one complete bare payload under the already-selected layout flags.
-///
-/// Instrumented decoders report complete consumption without another encode.
-/// Custom decoders that do not report complete byte access fall back to an
-/// allocation-free canonical byte comparison inside `decode_field_canonical`.
-fn decode_payload_exact<T>(payload: &[u8]) -> Result<T, Error>
-where
-    T: SerializePayload,
-    for<'de> T: DeserializePayload<'de>,
-{
-    let (value, used) = core::decode_field_canonical::<T>(payload)?;
-    if used != payload.len() {
-        return Err(Error::LengthMismatch);
-    }
-    Ok(value)
-}
 /// Prelude with commonly used items.
 pub mod prelude {
     pub use super::{
@@ -9520,39 +4834,6 @@ pub const fn canonical_decode_limits(payload_len: usize) -> DecodeLimits {
 }
 
 include!("framed_decode.rs");
-fn decode_from_bytes_inner<T>(bytes: &[u8]) -> Result<T, Error>
-where
-    T: NoritoSerialize,
-    for<'de> T: NoritoDeserialize<'de>,
-{
-    use std::io::Cursor;
-    let mut cursor = Cursor::new(bytes);
-    let header = core::Header::read(&mut cursor)?;
-    if header.compression == Compression::None {
-        return decode_from_uncompressed_bytes::<T>(bytes, header);
-    }
-    let mut cursor = Cursor::new(bytes);
-    let value = deserialize_stream(&mut cursor)?;
-    if cursor.position() != bytes.len() as u64 {
-        return Err(Error::LengthMismatch);
-    }
-    Ok(value)
-}
-/// Decode a Norito archive with explicit per-value and cumulative resource limits.
-///
-/// This enters the private decoder directly rather than recursively invoking [`decode_from_bytes`],
-/// so a caller can provide a larger, still-finite budget for trusted high-compression data. Nested
-/// bounded decodes continue to inherit the stricter of the inner and outer limits.
-///
-/// # Errors
-/// Returns an archive-validation, deserialization, or resource-budget error.
-pub fn decode_from_bytes_with_limits<T>(bytes: &[u8], limits: DecodeLimits) -> Result<T, Error>
-where
-    T: NoritoSerialize,
-    for<'de> T: NoritoDeserialize<'de>,
-{
-    with_decode_limits(limits, || decode_from_bytes_inner(bytes))
-}
 /// Decode one exact canonical V1 frame under payload-derived resource limits.
 ///
 /// In addition to ordinary validation, this rejects compression, alternate layout flags, and any
@@ -9607,16 +4888,7 @@ pub fn verify_exact_frame<T>(value: &T, expected: &[u8]) -> Result<(), Error>
 where
     T: NoritoSerialize,
 {
-    let base_flags = core::effective_decode_flags().unwrap_or_else(core::default_encode_flags);
-    let (encode_result, exact) = core::compare_typed_frame::<T, T>(value, expected, base_flags);
-    if exact.mismatched() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    encode_result?;
-    if !exact.is_complete() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    Ok(())
+    verify_exact_frame_with_layout_code(value, expected, core::effective_layout_flags())
 }
 /// Verify that `value` encodes to the supplied exact canonical V1 frame.
 ///
@@ -9656,14 +4928,7 @@ where
     T: NoritoSerialize,
 {
     let (encode_result, exact) = core::compare_typed_frame::<T, T>(value, expected, layout_code);
-    if exact.mismatched() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    encode_result?;
-    if !exact.is_complete() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    Ok(())
+    exact.finish_exact(encode_result)
 }
 
 /// Decode one exact canonical V1 frame while retaining the original admission refusal.
@@ -9742,7 +5007,7 @@ fn finish_canonical_admission<T, Output>(
 }
 
 fn checked_canonical_header(bytes: &[u8]) -> Result<core::Header, Error> {
-    let header = core::Header::read(std::io::Cursor::new(bytes))?;
+    let header = core::Header::read(bytes)?;
     if header.compression != Compression::None || core::validate_header_flags(header.flags).is_err()
     {
         return Err(Error::NonCanonicalEncoding);
@@ -9811,7 +5076,8 @@ mod canonical_header_policy_tests {
 
 /// Borrow the payload of one uncompressed canonical-layout frame without decoding its graph.
 ///
-/// This authenticates only the version, flags, schema, exact padding, length and checksum.
+/// Pass [`core::WireLayout::code`] as `expected_flags` to distinguish fixed and dense frames.
+/// This authenticates only the version, layout, schema, exact padding, length and checksum.
 /// The caller must validate every payload field and canonical encoding before interpreting it.
 /// No decoder budget controls or payload storage are allocated.
 ///
@@ -9821,16 +5087,13 @@ pub fn canonical_frame_payload<T: NoritoSerialize>(
     bytes: &[u8],
     expected_flags: u8,
 ) -> Result<&[u8], Error> {
-    let header = checked_canonical_header(bytes)?;
-    if header.layout_code() != expected_flags {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    checked_frame_payload::<T>(bytes, &header)
+    canonical_payload::<T>(bytes, expected_flags, core::ArchiveLimit::Configured)
 }
 
 /// Borrow one exact canonical frame using an explicit per-call archive bound.
 ///
-/// This is the same envelope validation as [`canonical_frame_payload`], but
+/// Pass [`core::WireLayout::code`] as `expected_flags`, as in [`canonical_frame_payload`].
+/// The envelope checks are identical except that `archive_limit`
 /// replaces the process-default archive ceiling for this call only. The bound
 /// covers the uncompressed payload and cannot exceed the platform pointer width.
 /// It neither changes the global ceiling nor installs or relaxes decode budgets.
@@ -9846,16 +5109,59 @@ pub fn canonical_frame_payload_with_archive_limit<T: NoritoSerialize>(
     expected_flags: u8,
     archive_limit: u64,
 ) -> Result<&[u8], Error> {
+    canonical_payload::<T>(
+        bytes,
+        expected_flags,
+        core::ArchiveLimit::Explicit(archive_limit),
+    )
+}
+
+fn canonical_payload<T: NoritoSerialize>(
+    bytes: &[u8],
+    expected_layout: u8,
+    limit: core::ArchiveLimit,
+) -> Result<&[u8], Error> {
     let header = checked_canonical_header(bytes)?;
-    if header.flags != expected_flags {
+    if header.layout_code() != expected_layout {
         return Err(Error::NonCanonicalEncoding);
     }
-    checked_frame_payload_with_archive_limit::<T>(bytes, &header, archive_limit)
+    header.plain_payload::<T>(bytes, limit)
 }
 
 #[cfg(test)]
 mod canonical_frame_payload_tests {
     use super::*;
+
+    #[test]
+    fn explicit_archive_bound_matches_the_full_declared_layout() {
+        use crate::core::WireLayout::{Compact, Dense, Fixed};
+        let value = vec![17_u64, 23];
+        for layout in [Fixed, Compact, Dense] {
+            let bytes = encode_canonical_with_layout(&value, layout).unwrap();
+            let payload = canonical_frame_payload::<Vec<u64>>(&bytes, layout.code()).unwrap();
+            let len = payload.len() as u64;
+            let bounded = |expected: core::WireLayout, limit| {
+                canonical_frame_payload_with_archive_limit::<Vec<u64>>(
+                    &bytes,
+                    expected.code(),
+                    limit,
+                )
+            };
+            assert_eq!(bounded(layout, len).unwrap(), payload);
+            assert!(matches!(
+                bounded(layout, len - 1),
+                Err(Error::ArchiveLengthExceeded { .. })
+            ));
+            for other in [Fixed, Compact, Dense] {
+                if other != layout {
+                    assert!(matches!(
+                        bounded(other, 0),
+                        Err(Error::NonCanonicalEncoding)
+                    ));
+                }
+            }
+        }
+    }
 
     #[test]
     fn explicit_archive_bound_is_local_and_preserves_exact_envelope_checks() {
@@ -10155,22 +5461,6 @@ mod guarded_tests {
         assert!(!decode_panic_suppressed());
     }
 }
-#[allow(dead_code)]
-fn stream_seq_fold_core<R, T, Acc, Init, F>(
-    reader: R,
-    init: Init,
-    f: F,
-    expected_schema: [u8; 16],
-    padding: usize,
-) -> Result<Acc, Error>
-where
-    R: Read,
-    T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
-    Init: FnOnce(usize) -> Result<Acc, Error>,
-    F: FnMut(Acc, T) -> Acc,
-{
-    core::stream::fold_sequence_from_reader(reader, init, f, expected_schema, padding)
-}
 /// Streaming fold over a top-level `Vec<T>` payload without materializing the full payload.
 pub fn stream_vec_fold_from_reader<R, T, Acc, F>(reader: R, acc: Acc, f: F) -> Result<Acc, Error>
 where
@@ -10178,21 +5468,13 @@ where
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
     F: FnMut(Acc, T) -> Acc,
 {
-    type Top<U> = Vec<U>;
-    stream_seq_fold_core(
-        reader,
-        move |_| Ok(acc),
-        f,
-        norito::schema::identity::frame_hash::<Top<T>>(),
-        core::payload_alignment_padding_for::<Top<T>>(),
-    )
+    core::stream::fold_vec(reader, acc, f)
 }
 /// Inspect the element count of a top-level `Vec<T>` under an exact semantic cap.
 ///
 /// This uses the same header, compression, layout-flag, and sequence-length decoder as
-/// [`stream_vec_collect_from_reader`]. It stops after the sequence plan, so it is suitable only for
-/// resource-admission preflight: callers must still perform a complete decode to validate element
-/// bytes, the payload checksum, and trailing data.
+/// [`stream_vec_collect_from_reader`]. It checks only the declared count and minimum payload
+/// extent. A complete decode must still validate the elements, payload boundary and checksum.
 ///
 /// # Errors
 ///
@@ -10206,13 +5488,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    type Top<U> = Vec<U>;
-    core::stream::inspect_sequence_len_from_reader(
-        reader,
-        norito::schema::identity::frame_hash::<Top<T>>(),
-        core::payload_alignment_padding_for::<Top<T>>(),
-        max_elements,
-    )
+    core::stream::inspect_vec_len::<R, T>(reader, max_elements)
 }
 /// Collect a top-level `Vec<T>` by streaming, without buffering the entire payload.
 pub fn stream_vec_collect_from_reader<R, T>(reader: R) -> Result<Vec<T>, Error>
@@ -10220,28 +5496,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    stream_seq_fold_core(
-        reader,
-        |len| {
-            let bytes = len
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            core::reserve_decode_allocation(bytes)?;
-            let mut values = Vec::new();
-            values
-                .try_reserve(len)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
-                })?;
-            Ok(values)
-        },
-        |mut acc: Vec<T>, item| {
-            acc.push(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<Vec<T>>(),
-        core::payload_alignment_padding_for::<Vec<T>>(),
-    )
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `VecDeque<T>` by streaming.
 pub fn stream_vecdeque_collect_from_reader<R, T>(
@@ -10251,29 +5506,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    use std::collections::VecDeque;
-    stream_seq_fold_core(
-        reader,
-        |len| {
-            let bytes = len
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            core::reserve_decode_allocation(bytes)?;
-            let mut values = VecDeque::new();
-            values
-                .try_reserve(len)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
-                })?;
-            Ok(values)
-        },
-        |mut acc: VecDeque<T>, item| {
-            acc.push_back(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<VecDeque<T>>(),
-        core::payload_alignment_padding_for::<VecDeque<T>>(),
-    )
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `LinkedList<T>` by streaming.
 pub fn stream_linkedlist_collect_from_reader<R, T>(
@@ -10283,17 +5516,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    use std::collections::LinkedList;
-    stream_seq_fold_core(
-        reader,
-        |_| Ok(LinkedList::new()),
-        |mut acc: LinkedList<T>, item| {
-            acc.push_back(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<LinkedList<T>>(),
-        core::payload_alignment_padding_for::<LinkedList<T>>(),
-    )
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `HashSet<T>` by streaming.
 pub fn stream_hashset_collect_from_reader<R, T>(
@@ -10303,29 +5526,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + std::hash::Hash + Eq + Ord + core::NoritoSerialize,
 {
-    use std::collections::HashSet;
-    stream_seq_fold_core(
-        reader,
-        |len| {
-            let bytes = len
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            core::reserve_decode_allocation(bytes)?;
-            let mut values = HashSet::new();
-            values
-                .try_reserve(len)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
-                })?;
-            Ok(values)
-        },
-        |mut acc: HashSet<T>, item| {
-            acc.insert(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<HashSet<T>>(),
-        core::payload_alignment_padding_for::<HashSet<T>>(),
-    )
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `BTreeSet<T>` by streaming.
 pub fn stream_btreeset_collect_from_reader<R, T>(
@@ -10335,189 +5536,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + Ord + core::NoritoSerialize,
 {
-    use std::collections::BTreeSet;
-    stream_seq_fold_core(
-        reader,
-        |_| Ok(BTreeSet::new()),
-        |mut acc: BTreeSet<T>, item| {
-            acc.insert(item);
-            acc
-        },
-        crate::schema::identity::frame_hash::<BTreeSet<T>>(),
-        core::payload_alignment_padding_for::<BTreeSet<T>>(),
-    )
-}
-fn stream_map_collect_core<R, K, V, M, Init, Insert>(
-    reader: R,
-    expected_schema: [u8; 16],
-    padding: usize,
-    init: Init,
-    mut insert: Insert,
-) -> Result<M, Error>
-where
-    R: Read,
-    K: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
-    V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
-    Init: FnOnce(usize) -> Result<M, Error>,
-    Insert: FnMut(&mut M, K, V) -> Result<(), Error>,
-{
-    use core::{Header, header_flags};
-    let mut reader = reader;
-    let header = Header::read(&mut reader)?;
-    core::prepare_header_decode(header.layout_code(), false)?;
-    if header.schema != expected_schema {
-        return Err(Error::SchemaMismatch);
-    }
-    let flags = header.layout_code();
-    let payload_len = core::payload_len_to_usize(header.length)?;
-    let padding = match (header.compression, header.layout()) {
-        (Compression::None, core::WireLayout::Fixed | core::WireLayout::Compact) => padding,
-        (Compression::None, core::WireLayout::Dense) | (Compression::Zstd, _) => 0,
-    };
-    if padding != 0 {
-        core::stream::skip_padding(&mut reader, padding)?;
-    }
-    let _fg = core::DecodeFlagsGuard::enter(flags);
-    let boxed: Box<dyn Read> = match header.compression {
-        Compression::None => Box::new(reader),
-        Compression::Zstd => {
-            #[cfg(feature = "compression")]
-            {
-                Box::new(zstd::Decoder::new(reader)?)
-            }
-            #[cfg(not(feature = "compression"))]
-            {
-                return Err(std::io::Error::other("compression support disabled").into());
-            }
-        }
-    };
-    let mut digesting = core::stream::DigestingReader::new(boxed);
-    let mut remaining = payload_len;
-    #[inline]
-    fn read_exact_update<Rd: Read>(
-        reader: &mut core::stream::DigestingReader<Rd>,
-        remaining: &mut usize,
-        buf: &mut [u8],
-    ) -> Result<(), Error> {
-        let new_remaining = remaining
-            .checked_sub(buf.len())
-            .ok_or_else(|| Error::LengthMismatch)?;
-        reader.read_exact(buf)?;
-        *remaining = new_remaining;
-        Ok(())
-    }
-    #[inline]
-    fn read_u64_update<Rd: Read>(
-        reader: &mut core::stream::DigestingReader<Rd>,
-        remaining: &mut usize,
-    ) -> Result<u64, Error> {
-        let mut b = [0u8; 8];
-        read_exact_update(reader, remaining, &mut b)?;
-        Ok(u64::from_le_bytes(b))
-    }
-    #[inline]
-    fn read_varint_update<Rd: Read>(
-        reader: &mut core::stream::DigestingReader<Rd>,
-        remaining: &mut usize,
-    ) -> Result<u64, Error> {
-        let mut result = 0u64;
-        let mut shift = 0u32;
-        let mut used = 0usize;
-        let mut buf = [0u8; 1];
-        for _ in 0..STREAM_MAX_VARINT_BYTES {
-            read_exact_update(reader, remaining, &mut buf)?;
-            used += 1;
-            let byte = buf[0];
-            let payload = (byte & 0x7f) as u64;
-            if shift == 63 && payload > 1 {
-                return Err(Error::LengthMismatch);
-            }
-            result |= payload << shift;
-            if byte & 0x80 == 0 {
-                if used != core::varint_encoded_len_u64(result) {
-                    return Err(Error::LengthMismatch);
-                }
-                return Ok(result);
-            }
-            shift += 7;
-            if shift >= 64 {
-                break;
-            }
-        }
-        Err(Error::LengthMismatch)
-    }
-    let entries = {
-        let v = if core::is_dense_layout_code(flags) {
-            read_varint_update(&mut digesting, &mut remaining)?
-        } else {
-            read_u64_update(&mut digesting, &mut remaining)?
-        };
-        core::enforce_decode_sequence_length(v)?;
-        core::stream::u64_to_usize(v)?
-    };
-    let len_bytes = if (flags & header_flags::COMPACT_LEN) != 0 {
-        1usize
-    } else {
-        8usize
-    };
-    let per_entry = len_bytes
-        .checked_mul(2)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    let min_headers = entries
-        .checked_mul(per_entry)
-        .ok_or_else(|| Error::LengthMismatch)?;
-    if min_headers > remaining {
-        return Err(Error::LengthMismatch);
-    }
-    let mut map = init(entries)?;
-    let mut key_buf = Vec::new();
-    let mut val_buf = Vec::new();
-    for _ in 0..entries {
-        let key_len = if (flags & header_flags::COMPACT_LEN) != 0 {
-            let v = read_varint_update(&mut digesting, &mut remaining)?;
-            core::enforce_decode_field_length(v)?;
-            core::stream::u64_to_usize(v)?
-        } else {
-            let v = read_u64_update(&mut digesting, &mut remaining)?;
-            core::enforce_decode_field_length(v)?;
-            core::stream::u64_to_usize(v)?
-        };
-        if key_len > remaining {
-            return Err(Error::LengthMismatch);
-        }
-        try_resize_decode_buffer(&mut key_buf, key_len)?;
-        read_exact_update(&mut digesting, &mut remaining, &mut key_buf)?;
-        let _gk = core::PayloadCtxGuard::enter(&key_buf);
-        let _key_depth = core::DecodeDepthGuard::enter()?;
-        let ak = core::borrowed_archived_marker::<K>(&key_buf);
-        let key = guarded_try_deserialize(|| K::try_deserialize(ak))?;
-        drop(_key_depth);
-        drop(_gk);
-        let val_len = if (flags & header_flags::COMPACT_LEN) != 0 {
-            let v = read_varint_update(&mut digesting, &mut remaining)?;
-            core::enforce_decode_field_length(v)?;
-            core::stream::u64_to_usize(v)?
-        } else {
-            let v = read_u64_update(&mut digesting, &mut remaining)?;
-            core::enforce_decode_field_length(v)?;
-            core::stream::u64_to_usize(v)?
-        };
-        if val_len > remaining {
-            return Err(Error::LengthMismatch);
-        }
-        try_resize_decode_buffer(&mut val_buf, val_len)?;
-        read_exact_update(&mut digesting, &mut remaining, &mut val_buf)?;
-        let _gv = core::PayloadCtxGuard::enter(&val_buf);
-        let _value_depth = core::DecodeDepthGuard::enter()?;
-        let av = core::borrowed_archived_marker::<V>(&val_buf);
-        let value = guarded_try_deserialize(|| V::try_deserialize(av))?;
-        insert(&mut map, key, value)?;
-    }
-    if remaining != 0 {
-        return Err(Error::LengthMismatch);
-    }
-    let _ = digesting.finalize(payload_len, header.checksum)?;
-    Ok(map)
+    core::stream::collect_sequence::<R, T, _>(reader)
 }
 /// Collect a top-level `HashMap<K,V>` by streaming with minimal buffering.
 ///
@@ -10528,30 +5547,7 @@ where
     K: for<'de> NoritoDeserialize<'de> + NoritoSerialize + Eq + std::hash::Hash + Ord,
     V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
 {
-    stream_map_collect_core(
-        reader,
-        crate::schema::identity::frame_hash::<HashMap<K, V>>(),
-        core::payload_alignment_padding_for::<HashMap<K, V>>(),
-        |entries| {
-            let bytes = entries
-                .checked_mul(std::mem::size_of::<(K, V)>())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            core::reserve_decode_allocation(bytes)?;
-            let mut map = HashMap::new();
-            map.try_reserve(entries)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
-                })?;
-            Ok(map)
-        },
-        |map, key, value| {
-            if map.insert(key, value).is_some() {
-                Err(Error::LengthMismatch)
-            } else {
-                Ok(())
-            }
-        },
-    )
+    stream_map_collect_core::<R, K, V, _>(reader)
 }
 /// Collect a top-level `BTreeMap<K,V>` by streaming with minimal buffering.
 pub fn stream_btreemap_collect_from_reader<R, K, V>(reader: R) -> Result<BTreeMap<K, V>, Error>
@@ -10560,19 +5556,7 @@ where
     K: for<'de> NoritoDeserialize<'de> + NoritoSerialize + Ord,
     V: for<'de> NoritoDeserialize<'de> + NoritoSerialize,
 {
-    stream_map_collect_core(
-        reader,
-        crate::schema::identity::frame_hash::<BTreeMap<K, V>>(),
-        core::payload_alignment_padding_for::<BTreeMap<K, V>>(),
-        |_| Ok(BTreeMap::new()),
-        |map, key, value| {
-            if map.insert(key, value).is_some() {
-                Err(Error::LengthMismatch)
-            } else {
-                Ok(())
-            }
-        },
-    )
+    stream_map_collect_core::<R, K, V, _>(reader)
 }
 /// Types that can be finalized via `finish()` to verify integrity
 /// (e.g., CRC) when a stream is not fully consumed.
@@ -10674,16 +5658,14 @@ where
 {
     StreamSeqIter::<T>::new_with_limits(reader, limits)
 }
+
 /// Streaming iterator over a top-level `Vec<T>` payload.
+///
+/// An invalid value consumes its complete element. A failed framing or body
+/// read ends iteration because the next element boundary is unknown.
 pub struct StreamSeqIter<T> {
-    reader: Option<core::stream::DigestingReader<Box<dyn Read>>>,
-    len_decoder: core::stream::SeqLenDecoder,
-    remaining: usize,
-    payload_len: usize,
-    checksum: u64,
-    flags_guard: core::DecodeFlagsGuard,
-    scratch: core::stream::AlignedScratch,
-    archived_align: usize,
+    stream: Option<core::stream::SequenceStream<Box<dyn Read>>>,
+    incomplete: bool,
     decode_budget: Option<core::DecodeBudgetContext>,
     _marker: std::marker::PhantomData<T>,
 }
@@ -10696,49 +5678,13 @@ where
     /// # Errors
     ///
     /// Returns an error when the archive header or sequence metadata is invalid.
-    pub fn new<R: Read + 'static>(mut reader: R) -> Result<Self, Error> {
-        use core::Header;
-        let header = Header::read(&mut reader)?;
-        core::prepare_header_decode(header.layout_code(), true)?;
-        type Top<U> = Vec<U>;
-        if header.schema != norito::schema::identity::frame_hash::<Top<T>>() {
-            return Err(Error::SchemaMismatch);
-        }
-        let payload_len = core::payload_len_to_usize(header.length)?;
-        let flags = header.layout_code();
-        let padding = match header.compression {
-            Compression::None => core::payload_padding_for::<Top<T>>(header.layout_code()),
-            Compression::Zstd => 0,
-        };
-        if padding != 0 {
-            core::stream::skip_padding(&mut reader, padding)?;
-        }
-        let flags_guard = core::DecodeFlagsGuard::enter(flags);
-        let boxed: Box<dyn Read> = match header.compression {
-            Compression::None => Box::new(reader),
-            Compression::Zstd => {
-                #[cfg(feature = "compression")]
-                {
-                    Box::new(zstd::Decoder::new(reader)?)
-                }
-                #[cfg(not(feature = "compression"))]
-                {
-                    return Err(std::io::Error::other("compression support disabled").into());
-                }
-            }
-        };
-        let mut digesting = core::stream::DigestingReader::new(boxed);
-        let len_decoder = core::stream::SeqLenDecoder::new(&mut digesting, flags, payload_len)?;
-        let remaining = len_decoder.total_len();
+    pub fn new<R: Read + 'static>(reader: R) -> Result<Self, Error> {
         Ok(Self {
-            reader: Some(digesting),
-            len_decoder,
-            remaining,
-            payload_len,
-            checksum: header.checksum,
-            flags_guard,
-            scratch: core::stream::AlignedScratch::new(),
-            archived_align: core::archived_payload_align::<T>(),
+            incomplete: false,
+            stream: Some(core::stream::SequenceStream::vector::<T>(
+                Box::new(reader) as Box<dyn Read>,
+                true,
+            )?),
             decode_budget: None,
             _marker: std::marker::PhantomData,
         })
@@ -10758,13 +5704,18 @@ where
         iterator.decode_budget = Some(context);
         Ok(iterator)
     }
-    fn finalize(
-        reader: core::stream::DigestingReader<Box<dyn Read>>,
-        payload_len: usize,
-        checksum: u64,
-    ) -> Result<(), Error> {
-        let _ = reader.finalize(payload_len, checksum)?;
-        Ok(())
+    /// Consume every unread element body and verify the payload checksum.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when unread sequence metadata or bodies are malformed,
+    /// checksum verification fails, or the iterator's decode budget is exceeded.
+    pub fn finish(self) -> Result<(), Error> {
+        core::with_optional_decode_budget(self.decode_budget.as_ref(), || match self.stream {
+            Some(mut stream) => stream.finish::<T>(),
+            None if self.incomplete => Err(Error::LengthMismatch),
+            None => Ok(()),
+        })
     }
 }
 impl<T> Iterator for StreamSeqIter<T>
@@ -10773,494 +5724,23 @@ where
 {
     type Item = Result<T, Error>;
     fn next(&mut self) -> Option<Self::Item> {
-        let decode_budget = self.decode_budget.clone();
-        core::with_optional_decode_budget(decode_budget.as_ref(), || {
-            let _ = &self.flags_guard;
-            let reader = self.reader.as_mut()?;
-            if self.remaining == 0 {
-                let mut reader = self.reader.take().unwrap();
-                let tail = match self
-                    .payload_len
-                    .checked_sub(reader.consumed())
-                    .ok_or_else(|| Error::LengthMismatch)
-                    .and_then(|remaining| self.len_decoder.finish(&mut reader, remaining))
-                {
-                    Ok(()) => reader,
-                    Err(err) => return Some(Err(err)),
-                };
-                if let Err(e) = Self::finalize(tail, self.payload_len, self.checksum) {
-                    return Some(Err(e));
+        core::with_optional_decode_budget(self.decode_budget.as_ref(), || {
+            let stream = self.stream.as_mut()?;
+            let before = stream.remaining();
+            let value = (before != 0).then(|| stream.read_value::<T>());
+            if stream.remaining() == 0 {
+                // Report the final framing or checksum error exactly once,
+                // even if the last value was also invalid.
+                let result = stream.finish::<T>();
+                self.stream = None;
+                if let Err(err) = result {
+                    return Some(Err(err));
                 }
-                return None;
+            } else if stream.remaining() == before {
+                self.stream = None;
+                self.incomplete = true;
             }
-            match self.len_decoder.next_len(reader) {
-                Ok(Some(len)) => {
-                    match self.payload_len.checked_sub(reader.consumed()) {
-                        Some(available) if len <= available => {}
-                        _ => return Some(Err(Error::LengthMismatch)),
-                    }
-                    let _depth = match core::DecodeDepthGuard::enter() {
-                        Ok(guard) => guard,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    let value = if len == 0 {
-                        if core::archived_payload_size::<T>() != 0 {
-                            Err(Error::LengthMismatch)
-                        } else {
-                            let _pg = core::PayloadCtxGuard::enter(&[]);
-                            let archived = core::empty_archived_marker::<T>();
-                            guarded_try_deserialize(|| T::try_deserialize(archived))
-                        }
-                    } else {
-                        unsafe {
-                            let ptr = match self.scratch.ensure(len, self.archived_align) {
-                                Ok(ptr) => ptr,
-                                Err(e) => return Some(Err(e)),
-                            };
-                            let tmp_slice_mut = std::slice::from_raw_parts_mut(ptr, len);
-                            if let Err(e) = reader.read_exact_into(tmp_slice_mut) {
-                                return Some(Err(e.into()));
-                            }
-                            let tmp_slice = std::slice::from_raw_parts(ptr as *const u8, len);
-                            let _pg = core::PayloadCtxGuard::enter(tmp_slice);
-                            let archived = core::borrowed_archived_marker::<T>(tmp_slice);
-                            guarded_try_deserialize(|| T::try_deserialize(archived))
-                        }
-                    };
-                    self.remaining -= 1;
-                    if self.remaining == 0 {
-                        let mut reader = self.reader.take().unwrap();
-                        match self
-                            .payload_len
-                            .checked_sub(reader.consumed())
-                            .ok_or_else(|| Error::LengthMismatch)
-                            .and_then(|remaining| self.len_decoder.finish(&mut reader, remaining))
-                        {
-                            Ok(()) => {
-                                if let Err(e) =
-                                    Self::finalize(reader, self.payload_len, self.checksum)
-                                {
-                                    return Some(Err(e));
-                                }
-                            }
-                            Err(err) => return Some(Err(err)),
-                        }
-                    }
-                    Some(value)
-                }
-                Ok(None) => {
-                    let reader = self.reader.take().unwrap();
-                    if let Err(e) = Self::finalize(reader, self.payload_len, self.checksum) {
-                        return Some(Err(e));
-                    }
-                    Some(Err(Error::LengthMismatch))
-                }
-                Err(e) => Some(Err(e)),
-            }
-        })
-    }
-}
-impl<T> StreamSeqIter<T>
-where
-    T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
-{
-    /// Consume every unread element body and verify the payload checksum.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when unread sequence metadata or bodies are malformed,
-    /// checksum verification fails, or the iterator's decode budget is exceeded.
-    pub fn finish(mut self) -> Result<(), Error> {
-        let decode_budget = self.decode_budget.clone();
-        core::with_optional_decode_budget(decode_budget.as_ref(), || {
-            let _ = &self.flags_guard;
-            if let Some(mut reader) = self.reader.take() {
-                while self.remaining > 0 {
-                    let len = match self.len_decoder.next_len(&mut reader)? {
-                        Some(len) => len,
-                        None => return Err(Error::LengthMismatch),
-                    };
-                    if len > 0 {
-                        let available = self
-                            .payload_len
-                            .checked_sub(reader.consumed())
-                            .ok_or_else(|| Error::LengthMismatch)?;
-                        if len > available {
-                            return Err(Error::LengthMismatch);
-                        }
-                        unsafe {
-                            let ptr = self.scratch.ensure(len, self.archived_align)?;
-                            let tmp = std::slice::from_raw_parts_mut(ptr, len);
-                            reader.read_exact_into(tmp)?;
-                        }
-                    }
-                    self.remaining -= 1;
-                }
-                let remaining = self
-                    .payload_len
-                    .checked_sub(reader.consumed())
-                    .ok_or_else(|| Error::LengthMismatch)?;
-                self.len_decoder.finish(&mut reader, remaining)?;
-                Self::finalize(reader, self.payload_len, self.checksum)?;
-            }
-            Ok(())
-        })
-    }
-}
-/// Streaming iterator over a top-level `HashMap<K,V>`/`BTreeMap<K,V>` payload.
-pub struct StreamMapIter<K, V> {
-    reader: Box<dyn Read>,
-    flags: u8,
-    entries: usize,
-    idx: usize,
-    // Entry prefixes are read in tiny pieces; batch them for the digest.
-    digest: core::PayloadChecksum,
-    payload_remaining: usize,
-    checksum: u64,
-    flags_guard: core::DecodeFlagsGuard,
-    decode_budget: Option<core::DecodeBudgetContext>,
-    _marker: std::marker::PhantomData<(K, V)>,
-    // Reusable buffers for key/value bodies
-    kbuf: Vec<u8>,
-    vbuf: Vec<u8>,
-}
-const STREAM_MAX_VARINT_BYTES: usize = 10;
-fn try_resize_decode_buffer(buffer: &mut Vec<u8>, length: usize) -> Result<(), Error> {
-    if length > buffer.capacity() {
-        let additional = length
-            .checked_sub(buffer.len())
-            .ok_or_else(|| Error::LengthMismatch)?;
-        core::reserve_decode_allocation(additional)?;
-        buffer
-            .try_reserve(additional)
-            .map_err(|_| Error::AllocationFailed {
-                bytes: u64::try_from(length).unwrap_or(u64::MAX),
-            })?;
-    }
-    buffer.resize(length, 0);
-    Ok(())
-}
-impl<K, V> StreamMapIter<K, V>
-where
-    K: for<'de> NoritoDeserialize<'de>,
-    V: for<'de> NoritoDeserialize<'de>,
-{
-    #[inline]
-    fn read_exact_update_buf(
-        reader: &mut dyn Read,
-        digest: &mut core::PayloadChecksum,
-        remaining: &mut usize,
-        buf: &mut [u8],
-    ) -> Result<(), Error> {
-        let new_remaining = remaining
-            .checked_sub(buf.len())
-            .ok_or_else(|| Error::LengthMismatch)?;
-        reader.read_exact(buf)?;
-        digest.update(buf);
-        *remaining = new_remaining;
-        Ok(())
-    }
-    #[inline]
-    fn read_exact_update_kbuf(&mut self) -> Result<(), Error> {
-        let buf = &mut self.kbuf;
-        Self::read_exact_update_buf(
-            &mut *self.reader,
-            &mut self.digest,
-            &mut self.payload_remaining,
-            buf,
-        )
-    }
-    #[inline]
-    fn read_exact_update_vbuf(&mut self) -> Result<(), Error> {
-        let buf = &mut self.vbuf;
-        Self::read_exact_update_buf(
-            &mut *self.reader,
-            &mut self.digest,
-            &mut self.payload_remaining,
-            buf,
-        )
-    }
-    #[inline]
-    fn read_u64_update(&mut self) -> Result<u64, Error> {
-        let mut b = [0u8; 8];
-        Self::read_exact_update_buf(
-            &mut *self.reader,
-            &mut self.digest,
-            &mut self.payload_remaining,
-            &mut b,
-        )?;
-        Ok(u64::from_le_bytes(b))
-    }
-    #[inline]
-    fn read_len(&mut self) -> Result<usize, Error> {
-        let raw = if (self.flags & core::header_flags::COMPACT_LEN) != 0 {
-            self.read_varint_update()?
-        } else {
-            self.read_u64_update()?
-        };
-        core::enforce_decode_field_length(raw)?;
-        core::stream::u64_to_usize(raw)
-    }
-    #[inline]
-    fn read_varint_update(&mut self) -> Result<u64, Error> {
-        let mut result = 0u64;
-        let mut shift = 0u32;
-        let mut used = 0usize;
-        let mut buf = [0u8; 1];
-        for _ in 0..STREAM_MAX_VARINT_BYTES {
-            Self::read_exact_update_buf(
-                &mut *self.reader,
-                &mut self.digest,
-                &mut self.payload_remaining,
-                &mut buf,
-            )?;
-            used += 1;
-            let byte = buf[0];
-            let payload = (byte & 0x7f) as u64;
-            if shift == 63 && payload > 1 {
-                return Err(Error::LengthMismatch);
-            }
-            result |= payload << shift;
-            if byte & 0x80 == 0 {
-                if used != core::varint_encoded_len_u64(result) {
-                    return Err(Error::LengthMismatch);
-                }
-                return Ok(result);
-            }
-            shift += 7;
-            if shift >= 64 {
-                break;
-            }
-        }
-        Err(Error::LengthMismatch)
-    }
-}
-impl<K, V> StreamMapIter<K, V>
-where
-    K: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
-    V: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
-{
-    fn new_with_schema<R: Read + 'static>(
-        mut reader: R,
-        expected_schema: [u8; 16],
-        uncompressed_padding: usize,
-    ) -> Result<Self, Error> {
-        use core::{Header, header_flags};
-        let header = Header::read(&mut reader)?;
-        core::prepare_header_decode(header.layout_code(), false)?;
-        if header.schema != expected_schema {
-            return Err(Error::SchemaMismatch);
-        }
-        let payload_len = core::payload_len_to_usize(header.length)?;
-        let flags = header.layout_code();
-        let padding = match (header.compression, header.layout()) {
-            (Compression::None, core::WireLayout::Fixed | core::WireLayout::Compact) => {
-                uncompressed_padding
-            }
-            (Compression::None, core::WireLayout::Dense) | (Compression::Zstd, _) => 0,
-        };
-        if padding != 0 {
-            core::stream::skip_padding(&mut reader, padding)?;
-        }
-        let flags_guard = core::DecodeFlagsGuard::enter(flags);
-        let mut r: Box<dyn Read> = match header.compression {
-            Compression::None => Box::new(reader),
-            Compression::Zstd => {
-                #[cfg(feature = "compression")]
-                {
-                    Box::new(zstd::Decoder::new(reader)?)
-                }
-                #[cfg(not(feature = "compression"))]
-                {
-                    return Err(std::io::Error::other("compression support disabled").into());
-                }
-            }
-        };
-        let mut digest = core::PayloadChecksum::new();
-        let mut remaining = payload_len;
-        #[inline]
-        fn read_exact_update<Rd: Read>(
-            src: &mut Rd,
-            dst: &mut [u8],
-            d: &mut core::PayloadChecksum,
-            remaining: &mut usize,
-        ) -> Result<(), Error> {
-            let new_remaining = remaining
-                .checked_sub(dst.len())
-                .ok_or_else(|| Error::LengthMismatch)?;
-            src.read_exact(dst)?;
-            d.update(dst);
-            *remaining = new_remaining;
-            Ok(())
-        }
-        #[inline]
-        fn read_u64_update<Rd: Read>(
-            src: &mut Rd,
-            d: &mut core::PayloadChecksum,
-            remaining: &mut usize,
-        ) -> Result<u64, Error> {
-            let mut b = [0u8; 8];
-            read_exact_update(src, &mut b, d, remaining)?;
-            Ok(u64::from_le_bytes(b))
-        }
-        #[inline]
-        fn read_varint_update<Rd: Read>(
-            src: &mut Rd,
-            d: &mut core::PayloadChecksum,
-            remaining: &mut usize,
-        ) -> Result<u64, Error> {
-            let mut result = 0u64;
-            let mut shift = 0u32;
-            let mut buf = [0u8; 1];
-            for used in 1..=STREAM_MAX_VARINT_BYTES {
-                read_exact_update(src, &mut buf, d, remaining)?;
-                let byte = buf[0];
-                let payload = u64::from(byte & 0x7f);
-                if shift == 63 && payload > 1 {
-                    return Err(Error::LengthMismatch);
-                }
-                result |= payload << shift;
-                if byte & 0x80 == 0 {
-                    if used != core::varint_encoded_len_u64(result) {
-                        return Err(Error::LengthMismatch);
-                    }
-                    return Ok(result);
-                }
-                shift += 7;
-                if shift >= 64 {
-                    break;
-                }
-            }
-            Err(Error::LengthMismatch)
-        }
-        let entries = {
-            let v = if core::is_dense_layout_code(flags) {
-                read_varint_update(&mut r, &mut digest, &mut remaining)?
-            } else {
-                read_u64_update(&mut r, &mut digest, &mut remaining)?
-            };
-            core::enforce_decode_sequence_length(v)?;
-            core::stream::u64_to_usize(v)?
-        };
-        let len_bytes = if (flags & header_flags::COMPACT_LEN) != 0 {
-            1usize
-        } else {
-            8usize
-        };
-        let per_entry = len_bytes
-            .checked_mul(2)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        let min_headers = entries
-            .checked_mul(per_entry)
-            .ok_or_else(|| Error::LengthMismatch)?;
-        if min_headers > remaining {
-            return Err(Error::LengthMismatch);
-        }
-        Ok(StreamMapIter {
-            reader: r,
-            flags,
-            entries,
-            idx: 0,
-            digest,
-            payload_remaining: remaining,
-            checksum: header.checksum,
-            flags_guard,
-            decode_budget: None,
-            _marker: std::marker::PhantomData,
-            kbuf: Vec::new(),
-            vbuf: Vec::new(),
-        })
-    }
-    pub fn new_hash<R: Read + 'static>(reader: R) -> Result<Self, Error>
-    where
-        K: Eq + std::hash::Hash + Ord,
-    {
-        type Top<KK, VV> = HashMap<KK, VV>;
-        Self::new_with_schema(
-            reader,
-            norito::schema::identity::frame_hash::<Top<K, V>>(),
-            core::payload_alignment_padding_for::<Top<K, V>>(),
-        )
-    }
-    /// Construct a bounded lazy iterator over a `HashMap` archive.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the archive metadata is invalid or exceeds `limits`.
-    pub fn new_hash_with_limits<R: Read + 'static>(
-        reader: R,
-        limits: DecodeLimits,
-    ) -> Result<Self, Error>
-    where
-        K: Eq + std::hash::Hash + Ord,
-    {
-        let context = core::DecodeBudgetContext::new(limits);
-        let mut iterator = context.with(|| Self::new_hash(reader))?;
-        iterator.decode_budget = Some(context);
-        Ok(iterator)
-    }
-    pub fn new_btree<R: Read + 'static>(reader: R) -> Result<Self, Error>
-    where
-        K: Ord,
-    {
-        type Top<KK, VV> = BTreeMap<KK, VV>;
-        Self::new_with_schema(
-            reader,
-            norito::schema::identity::frame_hash::<Top<K, V>>(),
-            core::payload_alignment_padding_for::<Top<K, V>>(),
-        )
-    }
-    /// Construct a bounded lazy iterator over a `BTreeMap` archive.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the archive metadata is invalid or exceeds `limits`.
-    pub fn new_btree_with_limits<R: Read + 'static>(
-        reader: R,
-        limits: DecodeLimits,
-    ) -> Result<Self, Error>
-    where
-        K: Ord,
-    {
-        let context = core::DecodeBudgetContext::new(limits);
-        let mut iterator = context.with(|| Self::new_btree(reader))?;
-        iterator.decode_budget = Some(context);
-        Ok(iterator)
-    }
-    /// Finish the map stream by consuming remaining bytes and verifying CRC.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when unread map metadata or bodies are malformed,
-    /// checksum verification fails, or the iterator's decode budget is exceeded.
-    pub fn finish(mut self) -> Result<(), Error> {
-        let decode_budget = self.decode_budget.clone();
-        core::with_optional_decode_budget(decode_budget.as_ref(), || {
-            let _ = &self.flags_guard;
-            while self.idx < self.entries {
-                // read and skip key
-                let klen = self.read_len()?;
-                if klen > self.payload_remaining {
-                    return Err(Error::LengthMismatch);
-                }
-                try_resize_decode_buffer(&mut self.kbuf, klen)?;
-                self.read_exact_update_kbuf()?;
-                // read and skip value
-                let vlen = self.read_len()?;
-                if vlen > self.payload_remaining {
-                    return Err(Error::LengthMismatch);
-                }
-                try_resize_decode_buffer(&mut self.vbuf, vlen)?;
-                self.read_exact_update_vbuf()?;
-                self.idx += 1;
-            }
-            if self.payload_remaining != 0 {
-                return Err(Error::LengthMismatch);
-            }
-            if self.digest.sum64() != self.checksum {
-                return Err(Error::ChecksumMismatch);
-            }
-            Ok(())
+            value
         })
     }
 }

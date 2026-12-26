@@ -92,7 +92,7 @@ theorem taira_records {c index kind who cert} {w w' : World State}
       ∃ r, w'.fam.records cert.changeSet.id = some r ∧ r.status = .scheduled ∧ r.changeSet = cert.changeSet := by
   obtain ⟨_, e, _, rfl⟩ := (taira_ok ..).1 h
   exact ⟨e.fresh, by simp [tairaAfter],
-    ⟨cert.changeSet, .scheduled, w.fam.nowMs, w.fam.height, w.fam.nowMs, cert.notice, []⟩,
+    ⟨cert.changeSet, .scheduled, w.fam.nowMs, w.fam.height, w.fam.nowMs, cert.notice, 1, []⟩,
     by simp [tairaAfter, enactAfter], rfl, rfl⟩
 
 /-- Once-only: while the retained attempt has not lapsed, no certificate of the same kind arms a

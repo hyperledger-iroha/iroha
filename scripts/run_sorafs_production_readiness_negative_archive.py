@@ -63,7 +63,8 @@ BUNDLED_RUNNER = SCRIPT_DIR / "run_sorafs_production_readiness.py"
 BUNDLED_CHECKER = SCRIPT_DIR / "check_sorafs_production_readiness.py"
 MAX_TOOL_BYTES = 16 * 1024 * 1024
 MAX_TOOLCHAIN_BYTES = 32 * 1024 * 1024
-MAX_TOOLCHAIN_FILES = 512
+# Every top-level script counts, and the repository passed 512 of them.
+MAX_TOOLCHAIN_FILES = 1024
 MAX_PROCESS_OUTPUT_BYTES = 4 * 1024 * 1024
 MAX_PROCESS_SECONDS = 300
 TOOLCHAIN_DIGEST_DOMAIN = (

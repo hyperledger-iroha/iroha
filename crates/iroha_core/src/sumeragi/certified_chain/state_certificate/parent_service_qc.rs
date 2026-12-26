@@ -168,7 +168,7 @@ impl ParentServiceQcPreparation {
 }
 
 /// Preserve actual source/pool/decoder refusal before any diagnostic formatting.
-fn custody_error(error: QcCustodyError) -> ParentServiceError {
+pub(super) fn custody_error(error: QcCustodyError) -> ParentServiceError {
     use iroha_allocation::{
         AllocatorRefusal, ChargedBufferError, ChargedBufferFromChargeError, PrepaidSharedError,
     };
@@ -177,22 +177,33 @@ fn custody_error(error: QcCustodyError) -> ParentServiceError {
             ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
         );
     }
+    use iroha_sumeragi::message::ByteAdmissionError;
     match error {
-        QcCustodyError::Admission(original)
+        QcCustodyError::Decode(PreparedDecodeError::Destination(QcFieldError::Signature(
+            ByteAdmissionError::Buffer(ChargedBufferError::Admission(original))
+            | ByteAdmissionError::ControlAdmission(original),
+        )))
+        | QcCustodyError::Admission(original)
         | QcCustodyError::Decode(PreparedDecodeError::Destination(QcFieldError::Bitmap(
             ChargedBufferError::Admission(original),
         ))) => ParentServiceError::Deferred(original.into()),
         QcCustodyError::Decode(PreparedDecodeError::Codec(original)) => {
             parent_proof_decode_failure(original)
         }
-        QcCustodyError::Decode(PreparedDecodeError::Destination(QcFieldError::Bitmap(
+        QcCustodyError::Decode(PreparedDecodeError::Destination(QcFieldError::Signature(
+            ByteAdmissionError::Buffer(original @ ChargedBufferError::Allocator { .. }),
+        )))
+        | QcCustodyError::Decode(PreparedDecodeError::Destination(QcFieldError::Bitmap(
             original @ ChargedBufferError::Allocator { .. },
         ))) => ParentServiceError::Deferred(
             AllocatorRefusal::try_from(original)
                 .expect("matched original allocator refusal")
                 .into(),
         ),
-        QcCustodyError::Decode(PreparedDecodeError::Scope(
+        QcCustodyError::Decode(PreparedDecodeError::Destination(QcFieldError::Signature(
+            ByteAdmissionError::ControlAllocation(original @ PrepaidSharedError::Allocator { .. }),
+        )))
+        | QcCustodyError::Decode(PreparedDecodeError::Scope(
             PreparedDecodeScopeError::Allocation(original @ PrepaidSharedError::Allocator { .. }),
         )) => ParentServiceError::Deferred(
             AllocatorRefusal::try_from(original)

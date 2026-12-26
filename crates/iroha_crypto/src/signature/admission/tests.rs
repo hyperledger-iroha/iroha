@@ -213,7 +213,17 @@ fn fixed_ed25519_and_secp_key_diagnostics_keep_their_original_text() {
 #[test]
 fn mldsa_without_compiled_verifier_preserves_fixed_unsupported_implementation() {
     let key = compact(Algorithm::MlDsa, &[1; crate::ML_DSA_65_PUBLIC_KEY_BYTES]);
-    let proof = Signature::from_bytes(&[]);
+    for malformed in [&[][..], &[1; crate::ML_DSA_65_SIGNATURE_BYTES - 1][..]] {
+        let proof = Signature::from_bytes(malformed);
+        let rejected =
+            without_allocations(|| verify_signature_borrowed(&proof, &key, b"").unwrap_err());
+        assert_eq!(rejected.unsupported_implementation(), None);
+        assert_eq!(
+            without_allocations(|| rejected.into_error()),
+            Error::BadSignature
+        );
+    }
+    let proof = Signature::from_bytes(&[1; crate::ML_DSA_65_SIGNATURE_BYTES]);
     let rejected =
         without_allocations(|| verify_signature_borrowed(&proof, &key, b"").unwrap_err());
     let expected = UnsupportedImplementation {

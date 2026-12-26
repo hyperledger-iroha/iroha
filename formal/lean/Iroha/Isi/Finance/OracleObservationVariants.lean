@@ -51,6 +51,7 @@ theorem ObserveValue.once {c crypto fees a x out w w'}
 
 isi "iroha.instruction.v1::oracle::SubmitOracleObservation" / "Value" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/oracle.rs::impl Execute for SubmitOracleObservation",
+           "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn observation_provider_key(",
            "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn ensure_provider_allowed(",
            "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn ensure_window_fresh_and_unprocessed(",
            "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn retained_history_event",
@@ -121,6 +122,7 @@ theorem ObserveError.once {c crypto fees a x out w w'}
 
 isi "iroha.instruction.v1::oracle::SubmitOracleObservation" / "Error" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/oracle.rs::impl Execute for SubmitOracleObservation",
+           "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn observation_provider_key(",
            "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn ensure_provider_allowed(",
            "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn ensure_window_fresh_and_unprocessed(",
            "crates/iroha_core/src/smartcontracts/isi/oracle.rs::fn retained_history_event",

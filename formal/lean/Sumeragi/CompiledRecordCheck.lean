@@ -215,6 +215,44 @@ theorem decode_spec {β : Type} {frame : β → Except RecordError SafetyRecord}
     {bytes : β} {r : SafetyRecord} (h : decode chk frame prepareSigOk proposalSigOk bytes = .ok r) : Spec chk r :=
   (checkConsistency_ok_iff chk).mp (decode_ok chk h).2.1
 
+/-- Exact Prepare preimage for either stored vote. The original signature
+is checked under the record key. Cryptographic verification stays external. -/
+def prepareBytes (r : SafetyRecord) (v : RecordedVote) : List UInt8 :=
+  VotePreimage.encode ⟨.prepare, r.instanceId, r.epoch, r.epochContext, r.height,
+    v.view, v.blockHash, v.result⟩
+
+/-- Instantiate the compiled decoder's Prepare observation with the source
+rule in `DriverPrepare.prepareRules`. An unsigned reservation still orders
+earlier evidence. A record without a reservation cannot carry either signature. -/
+def prepareSignatures (verify : Nat → List UInt8 → Nat → Bool) (r : SafetyRecord) : Bool :=
+  (r.firstPrepare.all fun (first, signature) =>
+    r.prepare.any fun last =>
+      decide (first.view < last.view) && verify r.key (prepareBytes r first) signature) &&
+  (r.prepareSignature.all fun signature =>
+    r.prepare.any fun last => verify r.key (prepareBytes r last) signature)
+
+/-- With this observation, successful decode authenticates both original
+messages independently and orders the earlier vote before the reservation. -/
+theorem decodedPrepares {β : Type} {frame : β → Except RecordError SafetyRecord}
+    {verify : Nat → List UInt8 → Nat → Bool} {proposalSigOk : SafetyRecord → Bool}
+    {bytes : β} {r : SafetyRecord}
+    (h : decode chk frame (prepareSignatures verify) proposalSigOk bytes = .ok r) :
+    (∀ first sig, r.firstPrepare = some (first, sig) →
+      ∃ last, r.prepare = some last ∧ first.view < last.view ∧
+        verify r.key (prepareBytes r first) sig = true) ∧
+    (∀ sig, r.prepareSignature = some sig →
+      ∃ last, r.prepare = some last ∧ verify r.key (prepareBytes r last) sig = true) := by
+  have checked := (decode_ok chk h).2.2.1
+  unfold prepareSignatures at checked
+  obtain ⟨earlier, latest⟩ := Bool.and_eq_true_iff.mp checked
+  constructor
+  · intro first sig retained
+    cases reserved : r.prepare <;> simp [retained, reserved] at earlier ⊢
+    exact earlier
+  · intro sig retained
+    cases reserved : r.prepare <;> simp [retained, reserved] at latest ⊢
+    exact latest
+
 /-! ## As `CompiledRestore`'s `decode` -/
 
 /-- `Hash32` as the `CompiledRestore`/`VotePool` identity. -/

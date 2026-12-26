@@ -117,6 +117,10 @@ fn wallet_call_and_original_reads_survive_compiled_openapi_projection() {
             Some(u64::try_from(maximum).unwrap())
         );
         assert_eq!(
+            compiled["paths"][route.path()]["get"]["x-iroha-max-response-bytes"].as_u64(),
+            Some(u64::try_from(maximum).unwrap())
+        );
+        assert_eq!(
             response["headers"]["Cache-Control"]["schema"]["const"].as_str(),
             Some("private, no-store")
         );
@@ -164,6 +168,33 @@ fn account_inspection_contract_is_public_bounded_and_syntax_only() {
             );
         }
     }
+    // Section 6.3 (open item 23): the ID fields and a required controller
+    // state whose status set is closed.
+    let response = &document["components"]["schemas"]["AccountInspectionResponseV1"];
+    let required = response["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field.as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    for field in [
+        "account_id",
+        "account_id_hex",
+        "kind",
+        "curve_id",
+        "algorithm",
+        "controller",
+    ] {
+        assert!(required.contains(field), "{field}");
+    }
+    assert!(response["properties"].get("canonical_hex").is_none());
+    let statuses = response["properties"]["controller"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|branch| branch["properties"]["status"]["const"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(statuses, ["recorded", "absent", "too_large"]);
 }
 
 #[test]
@@ -678,8 +709,8 @@ fn openapi_operations_equal_the_enabled_catalog_projection() {
     ))]
     assert_eq!(
         expected.len(),
-        655,
-        "the supported full Torii documentation profile must contain all 655 cataloged operations"
+        666,
+        "unexpected catalog operation count for the full Torii documentation profile"
     );
     let spec = generate_spec();
     let paths = spec
@@ -991,6 +1022,7 @@ fn content_route_documents_conditional_cache_and_auth_contract() {
         BTreeSet::from([
             ("X-Iroha-Account", Some(false)),
             ("X-Iroha-Nonce", Some(false)),
+            ("X-Iroha-Public-Key", Some(false)),
             ("X-Iroha-Signature", Some(false)),
             ("X-Iroha-Timestamp-Ms", Some(false)),
             ("X-Iroha-Witness", Some(false)),
@@ -2094,6 +2126,18 @@ fn generated_operations_declare_tool_effects() {
             .and_then(Value::as_str),
         Some("operator")
     );
+    assert_eq!(
+        protected_namespaces
+            .get("responses")
+            .and_then(|responses| responses.get("200"))
+            .and_then(|response| response.get("content"))
+            .and_then(|content| content.get("application/json"))
+            .and_then(|media| media.get("schema"))
+            .and_then(|schema| schema.get("$ref"))
+            .and_then(Value::as_str),
+        Some("#/components/schemas/GovernanceProtectedNamespacesDraftResponseV1"),
+        "the route must document its unsubmitted draft"
+    );
     for route in RouteCatalog::new(CATALOGED_ROUTES)
         .project(
             route_catalog::CatalogProjection::OpenApi,
@@ -2878,10 +2922,9 @@ fn signed_transaction_submission_documents_exact_preadmission_contract() {
         documented_reject_codes(responses, "400"),
         transaction_submission_bad_request_reject_codes()
     );
-    assert_eq!(
-        documented_reject_codes(responses, "403"),
-        TRANSACTION_SUBMISSION_FORBIDDEN_REJECT_CODES
-    );
+    #[cfg(feature = "app_api")]
+    assert_sorafs_signed_ingress_reject_codes(&document);
+    assert_queue_policy_reject_codes(responses, route_catalog::pipeline::TRANSACTION.path());
     assert_eq!(
         documented_reject_codes(responses, "409"),
         TRANSACTION_SUBMISSION_CONFLICT_REJECT_CODES
@@ -2988,8 +3031,56 @@ fn transaction_submission_503s_document_exact_outcome_unknown_identity() {
         }
     }
 }
+fn assert_queue_policy_reject_codes(responses: &Map, path: &str) {
+    for (status, codes) in [
+        ("403", TRANSACTION_SUBMISSION_FORBIDDEN_REJECT_CODES),
+        ("422", TRANSACTION_SUBMISSION_UNPROCESSABLE_REJECT_CODES),
+    ] {
+        assert_eq!(
+            documented_reject_codes(responses, status),
+            codes,
+            "POST {path} HTTP {status} reject codes"
+        );
+    }
+    assert_eq!(
+        responses["422"]["headers"]["x-iroha-reject-code"]["required"].as_bool(),
+        Some(true),
+        "POST {path} HTTP 422 must carry the fee rejection code"
+    );
+}
+#[cfg(feature = "app_api")]
+fn assert_sorafs_signed_ingress_reject_codes(document: &Value) {
+    let expected: Vec<_> = transaction_submission_bad_request_reject_codes()
+        .into_iter()
+        .filter(|code| !SORAFS_SIGNED_INGRESS_UNREACHABLE_REJECT_CODES.contains(code))
+        .collect();
+    let mut tested = 0;
+    for route in route_catalog::contracts_and_verification_keys::ROUTES {
+        if !route.path().starts_with("/v1/sorafs/")
+            || !route.projections().openapi()
+            || route.authentication() != AuthenticationPolicy::CanonicalSignedBody
+            || route.method() != CatalogHttpMethod::Post
+        {
+            continue;
+        }
+        let path = route.path();
+        let responses = openapi_operation(document, path, "post")
+            .get("responses")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("POST {path} responses"));
+        assert_eq!(
+            documented_reject_codes(responses, "400"),
+            expected,
+            "POST {path} HTTP 400 reject codes"
+        );
+        assert_queue_policy_reject_codes(responses, path);
+        tested += 1;
+    }
+    assert_eq!(tested, 17, "signed SoraFS repair and moderation routes");
+}
 #[test]
 fn signed_transaction_reject_code_inventory_matches_runtime_metadata() {
+    use axum::{http::StatusCode, response::IntoResponse as _};
     use iroha_core::{queue::Error as QueueError, tx::SignatureRejectionCode};
     let mut acceptance_codes = vec!["transaction_rejected", "PRTRY:NTS_UNHEALTHY"];
     acceptance_codes.extend(
@@ -3001,15 +3092,36 @@ fn signed_transaction_reject_code_inventory_matches_runtime_metadata() {
             SignatureRejectionCode::MissingSignatures,
             SignatureRejectionCode::UnknownSigner,
             SignatureRejectionCode::InsufficientWeight,
+            SignatureRejectionCode::AuthorityWitnessMismatch,
         ]
         .map(SignatureRejectionCode::as_str),
     );
     acceptance_codes.extend(["ED07", "PRTRY:ROUTE_UNRESOLVED"]);
-    assert_eq!(
-        acceptance_codes,
-        TRANSACTION_ACCEPTANCE_BAD_REQUEST_REJECT_CODES
-    );
-    let forbidden = [
+    // Start with stateless 400s, then group the queue's wire responses by
+    // their actual status. A code-only comparison missed the fee code under 403.
+    let mut by_status = BTreeMap::from([(
+        StatusCode::BAD_REQUEST,
+        acceptance_codes
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    )]);
+    for error in [
+        QueueError::SccpForgeryIngress(iroha_core::queue::ForgeryIngressError::Verification(
+            iroha_core::smartcontracts::isi::sccp::forgery::ForgeryVerificationError::BadSignature,
+        )),
+        QueueError::UnsupportedTransactionAdmission {
+            reason: "size".to_owned(),
+        },
+        QueueError::ProvedExecutionUnavailable,
+        QueueError::RuntimeRejected(
+            iroha_data_model::runtime::lifecycle::RuntimeRejectionV1::DefinitionInactive {
+                wire_id: "test.unreleased.instruction.v1".to_owned(),
+            },
+        ),
+        QueueError::UnregisteredAuthority {
+            authority: iroha_test_samples::ALICE_ID.clone(),
+        },
         QueueError::GovernanceNotPermitted {
             alias: "lane".to_owned(),
             reason: "policy".to_owned(),
@@ -3026,36 +3138,61 @@ fn signed_transaction_reject_code_inventory_matches_runtime_metadata() {
             code: iroha_data_model::nexus::FeeRejectionCode::BeneficiaryNotEligible,
             reason: "fee".to_owned(),
         },
-    ];
-    assert_eq!(
-        forbidden
-            .iter()
-            .map(|error| crate::queue_rejection_metadata(error).0)
-            .collect::<Vec<_>>(),
-        TRANSACTION_SUBMISSION_FORBIDDEN_REJECT_CODES
-    );
-    for (errors, expected) in [
+        QueueError::InBlockchain,
+        QueueError::IsInQueue,
+        QueueError::Full,
+        QueueError::LatencySaturated,
+        QueueError::MaximumTransactionsPerUser,
+    ] {
+        let response = crate::Error::PushIntoQueue {
+            source: Box::new(error),
+            backpressure: iroha_core::queue::BackpressureState::default(),
+        }
+        .into_response();
+        let status = response.status();
+        let mut codes = response.headers().get_all("x-iroha-reject-code").iter();
+        let code = codes.next().expect("queue rejection header");
+        assert!(
+            codes.next().is_none(),
+            "duplicate HTTP {status} rejection code"
+        );
+        by_status
+            .entry(status)
+            .or_default()
+            .push(code.to_str().expect("ASCII rejection code").to_owned());
+    }
+    for (status, expected) in [
         (
-            vec![QueueError::InBlockchain, QueueError::IsInQueue],
-            &TRANSACTION_SUBMISSION_CONFLICT_REJECT_CODES[..2],
+            StatusCode::BAD_REQUEST,
+            TRANSACTION_ACCEPTANCE_BAD_REQUEST_REJECT_CODES,
         ),
         (
-            vec![
-                QueueError::Full,
-                QueueError::LatencySaturated,
-                QueueError::MaximumTransactionsPerUser,
-            ],
+            StatusCode::FORBIDDEN,
+            TRANSACTION_SUBMISSION_FORBIDDEN_REJECT_CODES,
+        ),
+        (
+            StatusCode::CONFLICT,
+            TRANSACTION_SUBMISSION_CONFLICT_REJECT_CODES,
+        ),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            TRANSACTION_SUBMISSION_UNPROCESSABLE_REJECT_CODES,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
             TRANSACTION_SUBMISSION_RATE_LIMIT_REJECT_CODES,
         ),
     ] {
         assert_eq!(
-            errors
-                .iter()
-                .map(|error| crate::queue_rejection_metadata(error).0)
-                .collect::<Vec<_>>(),
-            expected
+            by_status.remove(&status).expect("queue response"),
+            expected,
+            "HTTP {status}"
         );
     }
+    assert!(
+        by_status.is_empty(),
+        "unexpected queue responses: {by_status:?}"
+    );
 }
 #[test]
 fn openapi_schemas_include_system_keys() {

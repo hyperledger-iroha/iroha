@@ -44,7 +44,8 @@ Use this guide together with:
      `cargo xtask soranet-testnet-metrics --input <snapshot> --out reports/metrics-report.json`.
 2. **Guard rotation evidence**
    - Transcript or CI artefact from
-     `cargo test -p sorafs_orchestrator -- --ignored guard_rotation_smoke`
+     `cargo test -p sorafs_orchestrator --lib a_fetch_follows_a_rotation_and_repeats_only_a_circuit_it_broke`,
+     which must say `1 passed`
      (one per relay cohort promoted in this gate).
 3. **PQ supply summary**
    - Aggregated `sorafs_orchestrator_pq_ratio`,

@@ -42,8 +42,8 @@ theorem get_mem {κ α : Type} [DecidableEq κ] {t : Table κ α} {k : κ} {v : 
 
 theorem unit_pos : 0 < unit := by unfold unit; exact Nat.pow_pos (by decide)
 
-theorem units_of_covered {e : Env P} {l : Ledger} {t : Route} (h : covered e l t)
-    (hb : backing t ≤ u128Max) : units e l t = some (backing t) := by
+theorem units_of_covered {e : Env P} {l : Ledger} {n : Nat} {t : Route} (h : covered e l n t)
+    (hb : backing t ≤ u128Max) : units e l n t = some (backing t) := by
   unfold covered at h
   unfold units
   simp only [h, Nat.mul_mod_left, Nat.mul_div_cancel _ unit_pos, hb, and_self, if_true]
@@ -88,46 +88,24 @@ theorem guarded_capped {e : Env P} {body : Prog (State P) Unit} {w w' : World (S
 
 /-- The sum of the liabilities of one route is covered by its escrow alone. -/
 theorem liability_le_escrow {e : Env P} {w : World (State P)} (hs : Solvent e w) {n : Nat} {t : Route}
-    (ht : w.fam.routes.get n = some t) : liabilities t * unit ≤ w.ledger.amount (escrowKey e t) := by
+    (ht : w.fam.routes.get n = some t) : liabilities t * unit ≤ w.ledger.amount (escrowKey e n t) := by
   rw [hs n t ht]
   exact Nat.mul_le_mul_right _ (Nat.le_add_right _ _)
 
-/-! ## Incremental settlement after a reconciliation -/
+/-- The immutable per-face entitlement used by both classes. A corrupt rate or
+insufficient reserve is a refusal. The aggregate proof is `Sccp.Closed.combined`. -/
+def payout (backing denominator face available : Nat) : Option Nat :=
+  let q := face * backing / denominator
+  if denominator = 0 ∨ denominator < backing ∨ available < q then none else some q
 
-/-- `iroha_sccp::v1::reconciliation::payout` before the availability cap, in exact arithmetic. -/
-def payout (b d settled amount : Nat) : Nat :=
-  amount * b / d + (if (settled * b) % d + (amount * b) % d ≥ d then 1 else 0)
+theorem payout_exact {b d face available q : Nat} (h : payout b d face available = some q) :
+    0 < d ∧ b ≤ d ∧ q = face * b / d ∧ q ≤ available := by
+  simp only [payout] at h
+  split at h
+  · contradiction
+  · simp only [Option.some.injEq] at h
+    omega
 
-/-- The incremental payout is the difference of two cumulative floors: the sum over any sequence of
-claims telescopes to `⌊total · backing / denominator⌋`, so nothing is paid twice by rounding. -/
-theorem payout_telescopes (b d settled amount : Nat) (hd : 0 < d) :
-    settled * b / d + payout b d settled amount = (settled + amount) * b / d := by
-  unfold payout
-  rw [Nat.add_mul]
-  generalize settled * b = x
-  generalize amount * b = y
-  have hx := Nat.div_add_mod x d
-  have hy := Nat.div_add_mod y d
-  have hxm := Nat.mod_lt x hd
-  have hym := Nat.mod_lt y hd
-  generalize hqx : x / d = qx at *
-  generalize hqy : y / d = qy at *
-  generalize hrx : x % d = rx at *
-  generalize hry : y % d = ry at *
-  have hsum : x + y = d * (qx + qy) + (rx + ry) := by rw [Nat.mul_add]; omega
-  split
-  · rename_i h
-    have : x + y = (rx + ry - d) + d * (qx + qy + 1) := by
-      rw [hsum, Nat.mul_add d (qx + qy) 1, Nat.mul_one]; omega
-    rw [this, Nat.add_mul_div_left _ _ hd, Nat.div_eq_of_lt (by omega)]; omega
-  · rename_i h
-    have : x + y = (rx + ry) + d * (qx + qy) := by omega
-    rw [this, Nat.add_mul_div_left _ _ hd, Nat.div_eq_of_lt (by omega)]; omega
-
-/-- All claims together never draw more than the backing while their face stays in the denominator. -/
-theorem payout_bounded (b d settled amount : Nat) (hd : 0 < d) (h : settled + amount ≤ d) :
-    settled * b / d + payout b d settled amount ≤ b := by
-  rw [payout_telescopes _ _ _ _ hd]
-  exact Nat.div_le_of_le_mul (Nat.mul_le_mul_right b h)
+example : payout 1 2 1 1 = some 0 ∧ payout 1 2 4 1 = none := by decide
 
 end Iroha.Isi.Governance.Sccp

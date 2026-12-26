@@ -11,7 +11,8 @@
 //!
 //! **Light-client advances** (`[sccp.light_client_keeper]`). The keeper keeps Taira's inbound
 //! light clients fresh: when a light client's head is older than `advance_after` (default
-//! `ws_bound_ms / 4`), it builds an advance from the configured (or compiled public) endpoints
+//! `ws_bound_ms / 4`, on BSC one hour), it builds an advance from the configured (or compiled
+//! public) endpoints
 //! and submits it fee-exempt from the keeper key's account. Each advance is stepped to the
 //! light client's `max_updates_per_advance` and the keeper's `max_advance_bytes` (the builders
 //! keep the longest prefix of updates that fits), so a light client far behind catches up over
@@ -29,16 +30,19 @@
 //! Parliament item scheduling awaits the authoritative due-work iterator.
 //!
 //! The L5 feed advances a light client whose finalized source time has not passed the
-//! deadline of a retained ended generation. Bounded cursors visit pending generations and
+//! deadline of a retained ended generation, once the source chain can have finalized a block
+//! after it. Bounded cursors visit pending generations and
 //! route revisions fairly, without cloning their histories.
 //!
 //! **Destination watch** (`[sccp.keeper].watch`) reads bounded EVM log ranges and TON
-//! transaction pages, including older-history backfill. Discovered certificate bytes pass
-//! the original-state forgery verifier and retained anchor roots before submission; evidence
-//! that the §4.9 step-7 predicate finds duplicate retires its discovery item. Its queue
-//! admission skips the node-wide pairing bucket that remote floods share, but still pays the
-//! pairing. Cursor storage has a finite allocation pool; local refusal retains the discovery
-//! position.
+//! transaction pages, including older-history backfill. Dense EVM pages shrink toward
+//! the edge being scanned. A generation ahead of local State schedules a bounded rescan
+//! once the local committee catches up, so it cannot hide the original rotation.
+//! Before submission the keeper checks certificates against original State and the
+//! retained anchor roots. It retires duplicates under §4.9 step 7. Queue admission
+//! skips the node-wide pairing bucket shared by remote submissions and still verifies
+//! the pairing. Cursor storage has a finite allocation pool. Local refusal retains
+//! the discovery position.
 //!
 //! # Task structure of the light-client duty
 //!
@@ -54,17 +58,21 @@
 //!    stale.
 //! 3. **Build** (stale only, on a blocking worker that holds no state view): build the advance
 //!    under the lane's [`PollBudget`] of `poll_budget`. A build still running after 5/4 ×
-//!    `poll_budget` counts as a failed poll; the lane starts no other poll until it returns. A
-//!    build that fails on the data it was served (malformed, inconsistent or incomplete) moves
-//!    the lane's clients to their next endpoints ([`AdvanceSource::rotate_endpoints`]).
+//!    `poll_budget` counts as a failed poll; the lane starts no other poll until it returns. An
+//!    endpoint that fails midway yields the finished part of the advance. After any build that
+//!    did not succeed in time the next one starts from another source selection, whether the
+//!    endpoints served bad data, lagged or were too slow.
 //! 4. **Submit** ([`KeeperHost::submit`]): recheck the original state/profile, verify the
 //!    exact advance with Core admission using the original finite execution pool, then quote,
-//!    sign and enqueue it. A completed invalid proof rotates the endpoint; state/profile
-//!    races and local resource refusal do not. A later enqueue/commit race is not evidence
+//!    sign and enqueue it. A completed invalid proof moves on to the next source selection;
+//!    state/profile races and local resource refusal do not. A later enqueue/commit race is not evidence
 //!    against the endpoint. Advances are fee-exempt on success (§4.19).
 //!
 //! A lane polls again `poll_interval` later plus up to a quarter of jitter; each consecutive
-//! failed poll doubles that wait, up to 64 × `poll_interval` ([`Cadence`]).
+//! failed poll doubles that wait, up to 64 × `poll_interval` ([`Cadence`]). TON advances only
+//! with a key block, one or two per validator round. A poll that finds no newer one waits up to
+//! 8 × `poll_interval` and is healthy until the newest key block is a round old
+//! ([`Poll::Waiting`]).
 //!
 //! `sccp_keeper_unconfigured` reports local key failure; `sccp_keeper_needs_recovery`
 //! reports each network's frozen or aged light client. `sccp_keeper_poll_success` records
@@ -105,8 +113,8 @@ use iroha_data_model::{
     bridge::SccpNetworkV1,
     isi::{InstructionBox, sccp::AdvanceSccpLightClientV1},
     sccp::{
-        light_client::{SccpLcAdvanceBytesV1, SccpLightClientV1},
-        registry::SCCP_ROUTE_NETWORKS_V1 as NETWORKS,
+        light_client::{SccpLcAdvanceBytesV1, SccpLcHeadV1, SccpLightClientV1},
+        registry::{SCCP_ROUTE_NETWORKS_V1 as ROUTES, SCCP_SOURCE_CHAINS_V1 as CHAINS},
     },
     transaction::{FeePaymentIntent, TransactionBuilder},
 };
@@ -130,9 +138,21 @@ use crate::panic_recovery::{join_recoverable, recover_joined, spawn_blocking_rec
 /// How often the keeper looks for a new TON key block: TON light clients have no
 /// `ws_bound_ms` (their freshness comes from the epoch's own validity).
 const TON_ADVANCE_AFTER_MS: u64 = 3_600_000;
+/// Longest a TON validator round lasts (mainnet configuration parameter 15; testnet rounds are
+/// shorter). Every round starts with a key block, so an older newest one means that the
+/// endpoints lag or the chain stands still.
+const TON_ROUND_MS: u64 = 65_536_000;
+/// How often the keeper advances BSC unless configured. BSC draws a new validator set in almost
+/// every epoch (1,000 blocks, 450 s) and Taira has to learn each of them, so waiting longer saves
+/// nothing. It would only leave recipients more to catch up than their self-claim carries. An
+/// hour is eight sets, half of what one advance holds, so a missed poll costs no second one.
+const BSC_ADVANCE_AFTER_MS: u64 = 3_600_000;
 /// Consecutive failed polls after which a lane's wait stops doubling: at most
 /// `2^6 = 64 × poll_interval`.
 const MAX_BACKOFF_DOUBLINGS: u32 = 6;
+/// Consecutive waiting polls after which a lane's wait stops doubling: at most
+/// `2^3 = 8 × poll_interval`. The TON epoch that signs the next key block ends hours after it.
+const MAX_WAITING_DOUBLINGS: u32 = 3;
 /// Shutdown wait of the keeper task: it holds no work that must finish.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
@@ -150,7 +170,7 @@ pub fn start(
     shutdown_signal: ShutdownSignal,
 ) -> Option<Child> {
     health::Health::Unconfigured(false).report();
-    for network in NETWORKS {
+    for network in CHAINS {
         health::Health::Recovery(network, false).report();
     }
     if !config.enabled {
@@ -302,15 +322,16 @@ async fn run_lane<H: KeeperHost>(
             () = tokio::time::sleep(wait) => {}
             () = shutdown.receive() => return,
         }
-        let succeeded = tokio::select! {
-            succeeded = lane.poll(&host, &config) => succeeded,
+        let poll = tokio::select! {
+            poll = lane.poll(&host, &config) => poll,
             () = shutdown.receive() => return,
         };
-        health::Health::Poll(lane.network, health::Duty::Advance, succeeded).report();
-        wait = if succeeded {
-            lane.cadence.after_success()
-        } else {
-            lane.cadence.after_failure()
+        let healthy = poll != Poll::Failed;
+        health::Health::Poll(lane.network, health::Duty::Advance, healthy).report();
+        wait = match poll {
+            Poll::Done => lane.cadence.after_success(),
+            Poll::Waiting => lane.cadence.after_waiting(),
+            Poll::Failed => lane.cadence.after_failure(),
         };
     }
 }
@@ -320,87 +341,79 @@ async fn run_lane<H: KeeperHost>(
 /// Builds block on network I/O, so the keeper calls them only on blocking workers and never
 /// while it holds a state view.
 trait AdvanceSource: Send + Sync + 'static {
-    /// Build an advance of a light client whose newest stored set is `latest_set_id`, stepped
-    /// to `budget` (the longest prefix of at most `budget.max_items` items whose frame fits
-    /// `budget.max_bytes`).
+    /// Build an advance of a light client at `head`, stepped to `budget` (the longest prefix of
+    /// at most `budget.max_items` items whose frame fits `budget.max_bytes`).
     ///
     /// # Errors
     ///
-    /// Any endpoint failure, an inconsistent answer, or nothing to advance yet.
+    /// Any endpoint failure, an inconsistent answer, or nothing beyond `head` yet.
     fn advance(
         &self,
         profiles: &SccpChainProfilesV1,
-        latest_set_id: u64,
+        head: &SccpLcHeadV1,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError>;
 
-    /// Move every client of the source to its next endpoint, so the next build starts
-    /// elsewhere. Does no I/O.
-    fn rotate_endpoints(&self);
+    /// The source selection the next build starts from. Does no I/O.
+    fn selection(&self) -> usize;
+
+    /// Start the next build from source selection `index`, modulo their number. Does no I/O.
+    fn select(&self, index: usize);
 }
 
-impl AdvanceSource for parking_lot::Mutex<EthereumBuilder> {
+/// A builder whose verifier profile follows the committed state.
+trait ProfiledBuilder: SourceChainBuilder + Send + 'static {
+    /// Build under the profile of this builder's network in `profiles`.
+    ///
+    /// # Errors
+    ///
+    /// `profiles` has none for it.
+    fn adopt(&mut self, profiles: &SccpChainProfilesV1) -> Result<(), BuildError>;
+}
+
+impl ProfiledBuilder for EthereumBuilder {
+    fn adopt(&mut self, profiles: &SccpChainProfilesV1) -> Result<(), BuildError> {
+        self.set_profile(profiles.ethereum);
+        Ok(())
+    }
+}
+
+impl ProfiledBuilder for BscBuilder {
+    fn adopt(&mut self, profiles: &SccpChainProfilesV1) -> Result<(), BuildError> {
+        self.set_profile(profiles.bsc);
+        Ok(())
+    }
+}
+
+impl ProfiledBuilder for TonBuilder {
+    fn adopt(&mut self, profiles: &SccpChainProfilesV1) -> Result<(), BuildError> {
+        let profile = profiles
+            .ton_for(self.network())
+            .ok_or_else(|| BuildError::Unavailable("missing TON profile".into()))?;
+        self.set_profile(*profile);
+        Ok(())
+    }
+}
+
+impl<B: ProfiledBuilder> AdvanceSource for parking_lot::Mutex<B> {
     fn advance(
         &self,
         profiles: &SccpChainProfilesV1,
-        latest_set_id: u64,
+        head: &SccpLcHeadV1,
         budget: AdvanceBudgetV1,
     ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
         let mut source = self.lock();
-        source.set_profile(profiles.ethereum);
-        SourceChainBuilder::advance(&*source, latest_set_id, budget)
+        source.adopt(profiles)?;
+        source.advance(head, budget)
     }
 
-    fn rotate_endpoints(&self) {
-        EthereumBuilder::rotate_endpoints(&self.lock());
-    }
-}
-
-impl AdvanceSource for parking_lot::Mutex<BscBuilder> {
-    fn advance(
-        &self,
-        profiles: &SccpChainProfilesV1,
-        latest_set_id: u64,
-        budget: AdvanceBudgetV1,
-    ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
-        let mut source = self.lock();
-        source.set_profile(profiles.bsc);
-        SourceChainBuilder::advance(&*source, latest_set_id, budget)
+    fn selection(&self) -> usize {
+        self.lock().selection()
     }
 
-    fn rotate_endpoints(&self) {
-        BscBuilder::rotate_endpoints(&self.lock());
+    fn select(&self, index: usize) {
+        self.lock().select(index);
     }
-}
-
-impl AdvanceSource for parking_lot::Mutex<TonBuilder> {
-    fn advance(
-        &self,
-        profiles: &SccpChainProfilesV1,
-        latest_set_id: u64,
-        budget: AdvanceBudgetV1,
-    ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
-        let mut source = self.lock();
-        let network = source.network();
-        source.set_profile(
-            *profiles
-                .ton_for(network)
-                .ok_or_else(|| BuildError::Inconsistent("missing TON profile".into()))?,
-        );
-        SourceChainBuilder::advance(&*source, latest_set_id, budget)
-    }
-
-    fn rotate_endpoints(&self) {
-        TonBuilder::rotate_endpoints(&self.lock());
-    }
-}
-
-/// Whether a failed build blames the data its endpoints served (malformed, inconsistent or
-/// missing what the advance needs), so the lane moves to other endpoints for the next poll.
-/// RPC failures are not: the transports already failed over, or moved past an endpoint whose
-/// answer discredited it.
-fn blames_served_data(error: &BuildError) -> bool {
-    !matches!(error, BuildError::Rpc(_))
 }
 
 /// What one poll of a lane needs from local state, copied out of one short-lived committed
@@ -445,8 +458,22 @@ struct NodeHost {
     queue: Arc<Queue>,
     /// The node's Ed25519 keeper key; its account is neither registered nor funded.
     key: KeyPair,
-    /// Fair bounded generation/revision scans, independent per network.
-    l5_cursors: parking_lot::Mutex<[l5::Cursor; NETWORKS.len()]>,
+    /// Fair bounded generation/revision scans, independent per route.
+    l5_cursors: parking_lot::Mutex<[l5::Cursor; ROUTES.len()]>,
+}
+
+/// Return whether any route of the source chain `chain` lags. `lagging` runs for every route of
+/// the chain, so each moves its own scan whatever the others found.
+fn any_route_lagging(
+    cursors: &mut [l5::Cursor; ROUTES.len()],
+    chain: SccpNetworkV1,
+    mut lagging: impl FnMut(SccpNetworkV1, &mut l5::Cursor) -> bool,
+) -> bool {
+    ROUTES
+        .into_iter()
+        .zip(cursors)
+        .filter(|(route, _)| route.source_chain() == chain)
+        .fold(false, |any, (route, cursor)| lagging(route, cursor) | any)
 }
 
 impl KeeperHost for NodeHost {
@@ -471,16 +498,17 @@ impl KeeperHost for NodeHost {
                 ) == Ok(true)
             });
         let l5_lagging = light_client.is_some_and(|client| {
-            NETWORKS
-                .iter()
-                .position(|candidate| *candidate == network)
-                .is_some_and(|index| {
-                    self.l5_cursors.lock()[index].lagging(
-                        world,
-                        network,
-                        client.head.latest_finalized.source_time_ms,
-                    )
-                })
+            // An idle Taira makes no blocks, so its ledger time can stand still while the
+            // source chain finalizes the deadline.
+            let now_ms = wall_clock_ms();
+            any_route_lagging(&mut self.l5_cursors.lock(), network, |route, cursor| {
+                cursor.lagging(
+                    world,
+                    route,
+                    client.head.latest_finalized.source_time_ms,
+                    now_ms,
+                )
+            })
         });
         Local {
             profiles,
@@ -575,6 +603,19 @@ fn submit_transaction_at(
     instruction: InstructionBox,
     creation_time_ms: u64,
 ) -> eyre::Result<()> {
+    submit_transaction_if(state, queue, key, instruction, creation_time_ms, || Ok(()))
+}
+
+/// A watch poll may be cancelled while routing, quoting or signing. Check
+/// its original control immediately before handing the transaction to the queue.
+fn submit_transaction_if(
+    state: &State,
+    queue: &Queue,
+    key: &KeyPair,
+    instruction: InstructionBox,
+    creation_time_ms: u64,
+    before_enqueue: impl FnOnce() -> eyre::Result<()>,
+) -> eyre::Result<()> {
     let authority = AccountId::new(key.public_key().clone());
     let mut payload = TransactionBuilder::new(
         *state.network_id_ref(),
@@ -603,6 +644,8 @@ fn submit_transaction_at(
     let next_block_height = u64::try_from(quote_view.height())?
         .checked_add(1)
         .ok_or_else(|| eyre::eyre!("fee quote committed height overflow"))?;
+    let witness = iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
+        .map_err(|error| eyre::eyre!("SCCP keeper key is malformed: {error:?}"))?;
     let quote = {
         quote_nexus_fee_admission_draft(
             quote_view.world(),
@@ -610,6 +653,7 @@ fn submit_transaction_at(
             quote_view.pipeline(),
             &quote_view.zk().gas,
             &payload,
+            &witness,
             observation_time_ms,
             sccp_committed_time_ms,
             next_block_height,
@@ -632,6 +676,7 @@ fn submit_transaction_at(
         crate::accept_internal_transaction(transaction, state.network_id_ref(), &parameters)
     }
     .wrap_err("accept SCCP transaction")?;
+    before_enqueue()?;
     // The keeper's own submissions: forgery evidence skips the pairing bucket that remote
     // floods share, so forgers cannot delay it (§4.9 ingress).
     queue
@@ -665,6 +710,18 @@ enum Recovery {
     Aged,
 }
 
+/// How one poll of a lane ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Poll {
+    /// It needed no RPC or submitted an advance.
+    Done,
+    /// TON has no newer key block yet. That is healthy, but asking at the full rate for the
+    /// rest of a validator round would only cost the endpoints.
+    Waiting,
+    /// It could not do what the light client needs.
+    Failed,
+}
+
 /// Decide one poll from `local` at wall-clock time `now_ms`.
 fn decide(config: &SccpLightClientKeeper, local: &Local, now_ms: u64) -> Step {
     let Some(light_client) = &local.light_client else {
@@ -690,9 +747,10 @@ fn decide(config: &SccpLightClientKeeper, local: &Local, now_ms: u64) -> Step {
 ///
 /// After a poll that needed no RPC or submitted an advance, the next poll comes
 /// `poll_interval` later plus up to a quarter of that as jitter. Each consecutive failed poll
-/// doubles the base wait, up to `2^MAX_BACKOFF_DOUBLINGS × poll_interval`. Jitter is a fixed
-/// function of the seed and the number of draws, so tests are deterministic and lanes and
-/// validators with different seeds drift apart.
+/// doubles the base wait, up to `2^MAX_BACKOFF_DOUBLINGS × poll_interval`, and each consecutive
+/// waiting one up to `2^MAX_WAITING_DOUBLINGS × poll_interval`. Jitter is a fixed function of the
+/// seed and the number of draws, so tests are deterministic and lanes and validators with
+/// different seeds drift apart.
 #[derive(Debug, Clone)]
 struct Cadence {
     interval: Duration,
@@ -727,6 +785,13 @@ impl Cadence {
     /// Wait after a failed or overrun poll; doubles the base wait up to the cap.
     fn after_failure(&mut self) -> Duration {
         self.failures = self.failures.saturating_add(1);
+        self.next()
+    }
+
+    /// Wait after a poll that found nothing new yet. It backs off less than a failure, so that
+    /// the event is noticed soon and failures after it start from a short wait.
+    fn after_waiting(&mut self) -> Duration {
+        self.failures = self.failures.saturating_add(1).min(MAX_WAITING_DOUBLINGS);
         self.next()
     }
 
@@ -774,8 +839,11 @@ fn lane_seed(seed: u64, network: SccpNetworkV1) -> u64 {
     endpoint_seed(&bytes)
 }
 
+/// An advance with the source selection it was built from.
+type Built = (SccpLcAdvanceBytesV1, usize);
+
 /// A build result as it comes back from its blocking worker.
-type BuildJob = JoinHandle<thread::Result<Result<SccpLcAdvanceBytesV1, BuildError>>>;
+type BuildJob = JoinHandle<thread::Result<Result<Built, BuildError>>>;
 
 /// One network: its advance source, poll budget and schedule.
 struct Lane {
@@ -814,23 +882,27 @@ impl Lane {
         self.network
     }
 
-    /// Poll once; returns whether the poll succeeded (needed no RPC or submitted an advance).
+    /// Poll once.
     async fn poll<H: KeeperHost>(
         &mut self,
         host: &Arc<H>,
         config: &Arc<SccpLightClientKeeper>,
-    ) -> bool {
+    ) -> Poll {
         let network = self.network;
         let profile = network.profile_key();
-        if let Some(job) = &self.overrun {
+        if let Some(job) = self.overrun.take() {
             if !job.is_finished() {
                 iroha_logger::warn!(
                     network = profile,
                     "SCCP keeper: the previous poll still runs past its budget; skipping this poll"
                 );
-                return false;
+                self.overrun = Some(job);
+                return Poll::Failed;
             }
-            self.overrun = None;
+            // Its advance is of an older head, and its sources are too slow to be asked first.
+            if let Ok(Ok((_, selection))) = recover_joined(job.await) {
+                self.source.select(selection + 1);
+            }
         }
         let now_ms = wall_clock_ms();
         let read = {
@@ -844,7 +916,7 @@ impl Lane {
                     network = profile,
                     "SCCP keeper: reading local state panicked"
                 );
-                return false;
+                return Poll::Failed;
             }
         };
         let step = decide(config, &local, now_ms);
@@ -855,11 +927,11 @@ impl Lane {
                     network = profile,
                     "SCCP keeper: the committed light-client profile is unavailable"
                 );
-                return false;
+                return Poll::Failed;
             }
             Step::Idle | Step::Fresh => {
                 self.reported_recovery = None;
-                return true;
+                return Poll::Done;
             }
             Step::Recovery(reason) => {
                 let state_hash = local
@@ -875,29 +947,30 @@ impl Lane {
                          window and is not advanced until a Parliament InitializeLightClient re-seeds it"
                     );
                 }
-                return true;
+                return Poll::Done;
             }
             Step::Advance => {}
         }
         let Some(light_client) = local.light_client else {
-            return true;
+            return Poll::Done;
         };
         let Some(profiles) = local.profiles else {
-            return false;
+            return Poll::Failed;
         };
-        let Some(advance) = self
+        let built = self
             .build(
                 &profiles,
                 &light_client,
                 advance_budget(config, &light_client),
                 config.poll_budget,
             )
-            .await
-        else {
-            return false;
+            .await;
+        let (advance, selection) = match built {
+            Ok(built) => built,
+            Err(poll) => return poll,
         };
         if !fits_advance_bound(config, network, &advance) {
-            return false;
+            return Poll::Failed;
         }
         let instruction = AdvanceSccpLightClientV1 {
             network,
@@ -912,50 +985,55 @@ impl Lane {
             .await
         };
         match submitted {
-            Ok(Ok(())) => true,
+            Ok(Ok(())) => Poll::Done,
             Ok(Err(error)) => {
                 if error.is::<RejectedSourceAdvance>() {
-                    self.source.rotate_endpoints();
+                    self.source.select(selection + 1);
                 }
                 iroha_logger::warn!(
                     ?error,
                     network = profile,
                     "SCCP keeper: submitting an advance failed"
                 );
-                false
+                Poll::Failed
             }
             Err(_panic) => {
                 iroha_logger::error!(
                     network = profile,
                     "SCCP keeper: submitting an advance panicked"
                 );
-                false
+                Poll::Failed
             }
         }
     }
 
     /// Build an advance of `light_client`, stepped to `advance_budget`, on a blocking worker
-    /// under the lane's poll budget.
+    /// under the lane's poll budget. Returns it with the source selection it was built from, or
+    /// how the poll ends without one.
     ///
     /// The worker owns only the source and plain values, never a state view. A build that has
     /// not returned after 5/4 × `poll_budget` is kept as the lane's overrun and counts as
-    /// failed. A build that fails on the data it was served ([`blames_served_data`]) rotates
-    /// the source's endpoints.
+    /// failed. After every build that did not succeed in time the next starts from another
+    /// source selection ([`Attempt`]). No reason is exempt: an endpoint can serve valid data the
+    /// light client already has, answer each request just in time and never finish a build, or
+    /// send what a builder panics on.
     async fn build(
         &mut self,
         profiles: &SccpChainProfilesV1,
         light_client: &SccpLightClientV1,
         advance_budget: AdvanceBudgetV1,
         poll_budget: Duration,
-    ) -> Option<SccpLcAdvanceBytesV1> {
+    ) -> Result<Built, Poll> {
         let profile = self.network.profile_key();
         let source = Arc::clone(&self.source);
         let budget = self.budget.clone();
-        let latest = light_client.head.latest_set_id;
+        let head = light_client.head;
         let profiles = *profiles;
         let mut job: BuildJob = spawn_blocking_recoverable(move || {
             let _poll = budget.start(poll_budget);
-            source.advance(&profiles, latest, advance_budget)
+            let attempt = Attempt::start(source.as_ref());
+            let advance = source.advance(&profiles, &head, advance_budget)?;
+            Ok((advance, attempt.succeed()))
         });
         let overdue = poll_budget.saturating_add(poll_budget / 4);
         let joined = match tokio::time::timeout(overdue, &mut job).await {
@@ -967,29 +1045,69 @@ impl Lane {
                     "SCCP keeper: building an advance overran its poll budget"
                 );
                 self.overrun = Some(job);
-                return None;
+                return Err(Poll::Failed);
             }
         };
         match recover_joined(joined) {
-            Ok(Ok(advance)) => Some(advance),
+            Ok(Ok(built)) => Ok(built),
+            Ok(Err(BuildError::UpToDate(detail)))
+                if awaits_key_block(light_client, wall_clock_ms()) =>
+            {
+                iroha_logger::debug!(
+                    %detail,
+                    network = profile,
+                    "SCCP keeper: waiting for the next TON key block"
+                );
+                Err(Poll::Waiting)
+            }
             Ok(Err(error)) => {
                 iroha_logger::warn!(
                     %error,
                     network = profile,
                     "SCCP keeper: building an advance failed"
                 );
-                if blames_served_data(&error) {
-                    self.source.rotate_endpoints();
-                }
-                None
+                Err(Poll::Failed)
             }
             Err(_panic) => {
                 iroha_logger::error!(
                     network = profile,
                     "SCCP keeper: building an advance panicked"
                 );
-                None
+                Err(Poll::Failed)
             }
+        }
+    }
+}
+
+/// One build of a source. Unless it succeeds, also when it panics, the source moves to the
+/// selection after the one the build started from, or stays where the build's own requests moved
+/// it past endpoints that failed.
+struct Attempt<'a> {
+    source: &'a dyn AdvanceSource,
+    selection: usize,
+    succeeded: bool,
+}
+
+impl<'a> Attempt<'a> {
+    fn start(source: &'a dyn AdvanceSource) -> Self {
+        Self {
+            selection: source.selection(),
+            source,
+            succeeded: false,
+        }
+    }
+
+    /// Keep the source where it is, and return the selection the build started from.
+    fn succeed(mut self) -> usize {
+        self.succeeded = true;
+        self.selection
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if !self.succeeded && self.source.selection() == self.selection {
+            self.source.select(self.selection + 1);
         }
     }
 }
@@ -1008,7 +1126,7 @@ async fn build(config: Arc<SccpLightClientKeeper>, seed: u64) -> Vec<Lane> {
     {
         Ok(lanes) => lanes,
         Err(_panic) => {
-            for network in NETWORKS {
+            for network in CHAINS {
                 health::Health::Poll(network, health::Duty::Advance, false).report();
             }
             iroha_logger::error!(
@@ -1025,7 +1143,7 @@ async fn build(config: Arc<SccpLightClientKeeper>, seed: u64) -> Vec<Lane> {
 /// Blocks while the HTTP clients start, so async callers use [`build`].
 fn build_lanes(config: &SccpLightClientKeeper, seed: u64) -> Vec<Lane> {
     let mut lanes = Vec::new();
-    for network in NETWORKS {
+    for network in CHAINS {
         let budget = PollBudget::new();
         match build_source(config, network, seed, &budget) {
             Ok(source) => lanes.push(Lane::new(
@@ -1081,8 +1199,8 @@ fn build_source(
                     .with_budget(budget.clone()),
             )))
         }
-        SccpNetworkV1::SoraTaira => {
-            return Err("Taira has no inbound light client".to_owned());
+        SccpNetworkV1::SoraTaira | SccpNetworkV1::TonTestnetKusd => {
+            return Err(format!("{} is not a source chain", network.profile_key()));
         }
     })
 }
@@ -1118,15 +1236,38 @@ fn fits_advance_bound(
 }
 
 /// Whether `light_client` is unfrozen and its head is older than the keeper's staleness bound.
+///
+/// The age is that of the finalized source block, not of the last advance: an advance that was
+/// cut at its item or byte bound leaves an old head, and the next poll has to go on from there.
+/// TON advances only with a new key block, whose age says nothing, so there it is the time since
+/// the last advance.
 fn is_stale(config: &SccpLightClientKeeper, light_client: &SccpLightClientV1, now_ms: u64) -> bool {
-    let after_ms = if light_client.params.ws_bound_ms == 0 {
-        TON_ADVANCE_AFTER_MS
-    } else {
-        let after = config.advance_after_for(light_client.params.ws_bound_ms);
-        u64::try_from(after.as_millis()).unwrap_or(u64::MAX)
+    let params = &light_client.params;
+    let after = config.advance_after_for(params.ws_bound_ms);
+    let after_ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+    let after_ms = match params.network {
+        SccpNetworkV1::TonMainnet | SccpNetworkV1::TonTestnet => TON_ADVANCE_AFTER_MS,
+        SccpNetworkV1::BscMainnet if config.advance_after.is_none() => {
+            after_ms.min(BSC_ADVANCE_AFTER_MS)
+        }
+        _ => after_ms,
     };
-    !light_client.is_frozen()
-        && now_ms.saturating_sub(light_client.head.last_progress_taira_ms) >= after_ms
+    let head = &light_client.head;
+    let as_of_ms = if params.network.is_ton() {
+        head.last_progress_taira_ms
+    } else {
+        head.latest_finalized
+            .source_time_ms
+            .min(head.last_progress_taira_ms)
+    };
+    !light_client.is_frozen() && now_ms.saturating_sub(as_of_ms) >= after_ms
+}
+
+/// Whether `light_client` follows TON and its newest key block is young enough that the chain
+/// may not have a newer one yet.
+fn awaits_key_block(light_client: &SccpLightClientV1, now_ms: u64) -> bool {
+    light_client.params.network.is_ton()
+        && now_ms.saturating_sub(light_client.head.latest_finalized.source_time_ms) < TON_ROUND_MS
 }
 
 /// Test doubles of a keeper's node and sources.
@@ -1134,7 +1275,7 @@ fn is_stale(config: &SccpLightClientKeeper, light_client: &SccpLightClientV1, no
 mod fakes {
     use std::{
         collections::BTreeMap,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         time::Instant,
     };
 
@@ -1146,7 +1287,7 @@ mod fakes {
     use super::*;
 
     /// A light client of `network` whose head last progressed at Taira time
-    /// `last_progress_taira_ms`.
+    /// `last_progress_taira_ms`, to a source block of that moment.
     pub(super) fn light_client(
         network: SccpNetworkV1,
         last_progress_taira_ms: u64,
@@ -1158,7 +1299,7 @@ mod fakes {
                 latest_finalized: SccpLcPointV1 {
                     source_height: 1,
                     block_hash: [1; 32],
-                    source_time_ms: 1,
+                    source_time_ms: last_progress_taira_ms,
                 },
                 last_progress_taira_ms,
             },
@@ -1200,9 +1341,16 @@ mod fakes {
         refusing: AtomicBool,
         invalid_source: AtomicBool,
         profiles: Mutex<ProfileObservation>,
+        /// Source time of every light client's head; its last progress stays at Taira time 0.
+        head_ms: AtomicU64,
     }
 
     impl FakeHost {
+        /// Sets the source time of the light clients' heads.
+        pub(super) fn set_head_ms(&self, head_ms: u64) {
+            self.head_ms.store(head_ms, Ordering::SeqCst);
+        }
+
         /// Replace the committed profile observation, including unavailable versions.
         pub(super) fn set_profiles(&self, profiles: Option<&SccpChainProfilesV1>) {
             *self.profiles.lock() = profiles.map_or(ProfileObservation::Unavailable, |profiles| {
@@ -1246,6 +1394,8 @@ mod fakes {
     impl KeeperHost for FakeHost {
         fn local(&self, network: SccpNetworkV1) -> Local {
             *self.reads.lock().entry(network.profile_key()).or_default() += 1;
+            let mut client = light_client(network, 0);
+            client.head.latest_finalized.source_time_ms = self.head_ms.load(Ordering::SeqCst);
             Local {
                 profiles: match &*self.profiles.lock() {
                     ProfileObservation::Genesis => Some(*SccpChainProfilesV1::genesis()),
@@ -1253,7 +1403,7 @@ mod fakes {
                     ProfileObservation::Current(profiles) => Some(**profiles),
                 },
                 l5_lagging: false,
-                light_client: Some(light_client(network, 0)),
+                light_client: Some(client),
                 aged: self
                     .aged
                     .lock()
@@ -1292,6 +1442,7 @@ mod fakes {
         open: Mutex<bool>,
         opened: Condvar,
         entered: AtomicUsize,
+        selection: AtomicUsize,
     }
 
     impl GatedSource {
@@ -1311,7 +1462,7 @@ mod fakes {
         fn advance(
             &self,
             _profiles: &SccpChainProfilesV1,
-            _latest_set_id: u64,
+            _head: &SccpLcHeadV1,
             _budget: AdvanceBudgetV1,
         ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
             self.entered.fetch_add(1, Ordering::SeqCst);
@@ -1322,17 +1473,23 @@ mod fakes {
             Ok(SccpLcAdvanceBytesV1::new(vec![1]).expect("advance bytes"))
         }
 
-        fn rotate_endpoints(&self) {}
+        fn selection(&self) -> usize {
+            self.selection.load(Ordering::SeqCst)
+        }
+
+        fn select(&self, index: usize) {
+            self.selection.store(index, Ordering::SeqCst);
+        }
     }
 
     /// A source that answers at once, successfully or not, and records when it was called, the
-    /// budget of each call and how often its endpoints were rotated.
+    /// budget of each call and the selection it was moved to.
     pub(super) struct ScriptedSource {
         error: Option<fn() -> BuildError>,
         calls: Mutex<Vec<Instant>>,
         budgets: Mutex<Vec<AdvanceBudgetV1>>,
         profiles: Mutex<Vec<SccpChainProfilesV1>>,
-        rotations: AtomicUsize,
+        selection: AtomicUsize,
     }
 
     impl ScriptedSource {
@@ -1354,7 +1511,7 @@ mod fakes {
                 calls: Mutex::new(Vec::new()),
                 budgets: Mutex::new(Vec::new()),
                 profiles: Mutex::new(Vec::new()),
-                rotations: AtomicUsize::new(0),
+                selection: AtomicUsize::new(0),
             }
         }
 
@@ -1372,18 +1529,13 @@ mod fakes {
         pub(super) fn profiles(&self) -> Vec<SccpChainProfilesV1> {
             self.profiles.lock().clone()
         }
-
-        /// How often the endpoints were rotated.
-        pub(super) fn rotations(&self) -> usize {
-            self.rotations.load(Ordering::SeqCst)
-        }
     }
 
     impl AdvanceSource for ScriptedSource {
         fn advance(
             &self,
             profiles: &SccpChainProfilesV1,
-            _latest_set_id: u64,
+            _head: &SccpLcHeadV1,
             budget: AdvanceBudgetV1,
         ) -> Result<SccpLcAdvanceBytesV1, BuildError> {
             self.calls.lock().push(Instant::now());
@@ -1395,15 +1547,21 @@ mod fakes {
             )
         }
 
-        fn rotate_endpoints(&self) {
-            self.rotations.fetch_add(1, Ordering::SeqCst);
+        fn selection(&self) -> usize {
+            self.selection.load(Ordering::SeqCst)
+        }
+
+        fn select(&self, index: usize) {
+            self.selection.store(index, Ordering::SeqCst);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroUsize, os::unix::fs::PermissionsExt as _, path::Path, time::Instant};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::{num::NonZeroUsize, path::Path, time::Instant};
 
     use iroha_config::parameters::actual::Queue as QueueConfig;
     use iroha_config_base::WithOrigin;
@@ -1429,6 +1587,44 @@ mod tests {
         let derived = light_client(network, 0).params.ws_bound_ms / 4;
         assert!(!is_stale(&config, &light_client(network, 0), derived - 1));
         assert!(is_stale(&config, &light_client(network, 0), derived));
+    }
+
+    #[test]
+    fn a_truncated_advance_is_followed_by_the_next_one() {
+        let config = SccpLightClientKeeper::default();
+        let now = 10 * BSC_ADVANCE_AFTER_MS;
+        // Sixteen steps moved the head two hours on from an outage of half a day.
+        let mut behind = light_client(SccpNetworkV1::BscMainnet, now - 1_000);
+        behind.head.latest_finalized.source_time_ms = 2 * BSC_ADVANCE_AFTER_MS;
+        assert!(is_stale(&config, &behind, now));
+        behind.head.latest_finalized.source_time_ms = now - 10_000;
+        assert!(!is_stale(&config, &behind, now));
+        // A source clock ahead of Taira's cannot postpone the next advance.
+        behind.head.latest_finalized.source_time_ms = now + BSC_ADVANCE_AFTER_MS;
+        assert!(is_stale(
+            &config,
+            &behind,
+            now - 1_000 + BSC_ADVANCE_AFTER_MS
+        ));
+        // The newest TON key block is hours old as a rule.
+        let mut ton = light_client(SccpNetworkV1::TonMainnet, now - 1_000);
+        ton.head.latest_finalized.source_time_ms = 1;
+        assert!(!is_stale(&config, &ton, now));
+    }
+
+    #[test]
+    fn bsc_light_clients_advance_before_a_full_batch_of_set_changes() {
+        let mut config = SccpLightClientKeeper::default();
+        let bsc = light_client(SccpNetworkV1::BscMainnet, 0);
+        assert!(!is_stale(&config, &bsc, BSC_ADVANCE_AFTER_MS - 1));
+        assert!(is_stale(&config, &bsc, BSC_ADVANCE_AFTER_MS));
+        // A tighter bound and an explicit interval both win.
+        let mut tight = bsc;
+        tight.params.ws_bound_ms = 4_000;
+        assert!(is_stale(&config, &tight, 1_000));
+        config.advance_after = Some(Duration::from_millis(2 * BSC_ADVANCE_AFTER_MS));
+        assert!(!is_stale(&config, &bsc, 2 * BSC_ADVANCE_AFTER_MS - 1));
+        assert!(is_stale(&config, &bsc, 2 * BSC_ADVANCE_AFTER_MS));
     }
 
     #[test]
@@ -1475,7 +1671,7 @@ mod tests {
     #[test]
     fn decisions_skip_idle_fresh_and_unrecoverable_light_clients() {
         let config = SccpLightClientKeeper::default();
-        let network = SccpNetworkV1::BscMainnet;
+        let network = SccpNetworkV1::EthereumMainnet;
         let bound = config.advance_after_for(light_client(network, 0).params.ws_bound_ms);
         let stale_at = u64::try_from(bound.as_millis()).expect("bound fits");
         let local = |light_client: Option<SccpLightClientV1>, aged: bool| Local {
@@ -1540,9 +1736,41 @@ mod tests {
             let wait = cadence.after_failure();
             assert!(within(wait, cap), "capped: {wait:?}");
         }
+        // Waiting for the source chain never slows a lane like that, and ends a backoff.
+        let waiting = interval * (1 << MAX_WAITING_DOUBLINGS);
+        for _ in 0..3 {
+            let wait = cadence.after_waiting();
+            assert!(within(wait, waiting), "{wait:?}");
+        }
         let reset = cadence.after_success();
         assert_eq!(cadence.failures(), 0);
         assert!(within(reset, interval), "{reset:?}");
+        for doublings in 1..=MAX_WAITING_DOUBLINGS + 2 {
+            let wait = cadence.after_waiting();
+            let base = interval * (1 << doublings.min(MAX_WAITING_DOUBLINGS));
+            assert!(within(wait, base), "{doublings}: {wait:?}");
+        }
+    }
+
+    #[test]
+    fn a_build_that_does_not_succeed_leaves_its_sources() {
+        let source = ScriptedSource::new(false);
+        source.select(4);
+        assert_eq!(Attempt::start(&source).succeed(), 4);
+        assert_eq!(source.selection(), 4);
+        drop(Attempt::start(&source));
+        assert_eq!(source.selection(), 5);
+        // Its requests moved past a run of endpoints that failed.
+        let attempt = Attempt::start(&source);
+        source.select(9);
+        drop(attempt);
+        assert_eq!(source.selection(), 9);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _attempt = Attempt::start(&source);
+            panic!("the builder panicked on served data");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(source.selection(), 10);
     }
 
     #[test]
@@ -1565,11 +1793,11 @@ mod tests {
 
     #[test]
     fn lanes_of_one_node_get_distinct_seeds() {
-        let seeds: std::collections::BTreeSet<_> = NETWORKS
+        let seeds: std::collections::BTreeSet<_> = ROUTES
             .iter()
             .map(|network| lane_seed(5, *network))
             .collect();
-        assert_eq!(seeds.len(), NETWORKS.len());
+        assert_eq!(seeds.len(), ROUTES.len());
         assert_eq!(
             lane_seed(5, SccpNetworkV1::TonMainnet),
             lane_seed(5, SccpNetworkV1::TonMainnet)
@@ -1607,6 +1835,7 @@ mod tests {
         SccpKeeper::defaults_for_kura_store_dir(&WithOrigin::inline(dir.to_path_buf()))
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::symlink_metadata(path)
             .expect("metadata")
@@ -1642,8 +1871,16 @@ mod tests {
         // holds no registered key of any kind.
         assert!(started(&config, SccpLightClientKeeper::default()));
         let key_file = key_dir.join(key_store::KEY_FILE_NAME);
-        assert_eq!(mode(&key_dir), 0o700);
-        assert_eq!(mode(&key_file), 0o600);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&key_dir), 0o700);
+            assert_eq!(mode(&key_file), 0o600);
+        }
+        #[cfg(windows)]
+        iroha_fs::PrivateDirectory::open_exact(&key_dir)
+            .expect("owner-only keeper directory")
+            .open_retained_private(key_store::KEY_FILE_NAME)
+            .expect("single-link owner-only keeper key");
         let key = std::fs::read(&key_file).expect("key file");
 
         // Later starts keep the key, also when only the key is needed.
@@ -1651,6 +1888,12 @@ mod tests {
         assert!(
             started(&config, idle()),
             "heartbeat duty runs independently"
+        );
+        let mut heartbeat_only = config.clone();
+        heartbeat_only.watch = false;
+        assert!(
+            started(&heartbeat_only, idle()),
+            "local heartbeat alone runs"
         );
         let mut no_duties = config.clone();
         no_duties.keepalive = false;
@@ -1676,11 +1919,23 @@ mod tests {
         std::fs::write(&not_a_directory, b"x").expect("write file");
         unusable.key_dir = WithOrigin::inline(not_a_directory);
         assert!(!started(&unusable, SccpLightClientKeeper::default()));
-        let mut linked = config;
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&key_dir, &link).expect("symlink");
-        linked.key_dir = WithOrigin::inline(link);
-        assert!(!started(&linked, SccpLightClientKeeper::default()));
+        #[cfg(unix)]
+        {
+            let mut linked = config;
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&key_dir, &link).expect("symlink");
+            linked.key_dir = WithOrigin::inline(link);
+            assert!(!started(&linked, SccpLightClientKeeper::default()));
+        }
+        #[cfg(windows)]
+        {
+            let alias = key_dir.join("alias");
+            std::fs::hard_link(&key_file, &alias).expect("shared key fixture");
+            assert!(!started(&heartbeat_only, idle()));
+            std::fs::remove_file(alias).unwrap();
+            assert!(started(&heartbeat_only, idle()));
+            assert_eq!(std::fs::read(&key_file).unwrap(), key);
+        }
         shutdown.send();
     }
 
@@ -1721,7 +1976,7 @@ mod tests {
             key,
             l5_cursors: parking_lot::Mutex::default(),
         };
-        for (index, network) in NETWORKS.into_iter().enumerate() {
+        for (index, network) in ROUTES.into_iter().enumerate() {
             assert!(host.l5_cursors.lock().get(index).is_some());
             let local = host.local(network);
             assert!(local.light_client.is_none() && !local.aged);
@@ -1869,7 +2124,20 @@ mod tests {
                 ));
             }
         }
+        // A cancelled poll must stop even after the key and transaction
+        // have passed ordinary admission, before queue pre-verification.
         let advance = empty_advance(SccpNetworkV1::EthereumMainnet);
+        let error = submit_transaction_if(
+            &state,
+            &queue,
+            &key,
+            InstructionBox::from(advance.clone()),
+            wall_clock_ms(),
+            || eyre::bail!("watch stopped"),
+        )
+        .expect_err("the watch was cancelled before enqueue");
+        assert_eq!(error.to_string(), "watch stopped");
+        assert_eq!(queue.queued_len(), 0);
         let error = submit_transaction(&state, &queue, &key, InstructionBox::from(advance))
             .expect_err("no light client is installed");
         let reason = format!("{error:#}");
@@ -1900,10 +2168,37 @@ mod tests {
         );
     }
 
-    /// Every chain of the default configuration has a lane, in [`NETWORKS`] order.
+    #[test]
+    fn every_route_of_a_chain_can_make_its_light_client_lag() {
+        for lagging in ROUTES {
+            for chain in CHAINS {
+                let mut scanned = Vec::new();
+                let any = any_route_lagging(&mut Default::default(), chain, |route, _| {
+                    scanned.push(route);
+                    route == lagging
+                });
+                assert_eq!(
+                    any,
+                    lagging.source_chain() == chain,
+                    "{lagging:?} {chain:?}"
+                );
+                let routes: Vec<_> = ROUTES
+                    .into_iter()
+                    .filter(|route| route.source_chain() == chain)
+                    .collect();
+                assert_eq!(
+                    scanned, routes,
+                    "each route of the chain moves its scan once"
+                );
+            }
+        }
+    }
+
+    /// Every chain of the default configuration has one lane, in [`CHAINS`] order, however many
+    /// routes it carries.
     fn assert_default_lanes(lanes: &[Lane]) {
         let networks: Vec<_> = lanes.iter().map(Lane::network).collect();
-        assert_eq!(networks, NETWORKS);
+        assert_eq!(networks, CHAINS);
     }
 
     #[tokio::test]
@@ -1995,10 +2290,10 @@ mod tests {
         assert_eq!(host.submissions(SccpNetworkV1::EthereumMainnet), 0);
         eventually("Ethereum failed three times", || failing.calls().len() >= 3).await;
         assert!(
-            failing.rotations() >= 2,
+            failing.selection() >= 2,
             "each failed Ethereum build moved to other endpoints"
         );
-        assert_eq!(working.rotations(), 0);
+        assert_eq!(working.selection(), 0);
         let ethereum = failing.calls();
         let first_gap = ethereum[1].duration_since(ethereum[0]);
         let second_gap = ethereum[2].duration_since(ethereum[1]);
@@ -2081,18 +2376,19 @@ mod tests {
             Cadence::new(config.poll_interval, 1),
         );
         host.set_refusing(true);
-        assert!(
-            !lane.poll(&host, &config).await,
+        assert_eq!(
+            lane.poll(&host, &config).await,
+            Poll::Failed,
             "a refused submission is a failed poll, which backs the lane off"
         );
         assert_eq!(host.submissions(SccpNetworkV1::BscMainnet), 0);
-        assert_eq!(source.rotations(), 0, "the endpoints are not to blame");
+        assert_eq!(source.selection(), 0, "the endpoints are not to blame");
         host.set_refusing(false);
-        assert!(lane.poll(&host, &config).await);
+        assert_eq!(lane.poll(&host, &config).await, Poll::Done);
         assert_eq!(host.submissions(SccpNetworkV1::BscMainnet), 1);
         // An aged light client spends neither a build nor a submission.
         host.set_aged(SccpNetworkV1::BscMainnet, true);
-        assert!(lane.poll(&host, &config).await);
+        assert_eq!(lane.poll(&host, &config).await, Poll::Done);
         assert_eq!(source.calls().len(), 2);
         assert_eq!(host.submissions(SccpNetworkV1::BscMainnet), 1);
     }
@@ -2109,20 +2405,20 @@ mod tests {
             Cadence::new(config.poll_interval, 1),
         );
         host.set_invalid_source(true);
-        assert!(!lane.poll(&host, &config).await);
-        assert_eq!(source.rotations(), 1);
+        assert_eq!(lane.poll(&host, &config).await, Poll::Failed);
+        assert_eq!(source.selection(), 1);
         assert_eq!(host.submissions(SccpNetworkV1::BscMainnet), 0);
         host.set_invalid_source(false);
         host.set_refusing(true);
-        assert!(!lane.poll(&host, &config).await);
+        assert_eq!(lane.poll(&host, &config).await, Poll::Failed);
         assert_eq!(
-            source.rotations(),
+            source.selection(),
             1,
             "local refusal must not discredit endpoints"
         );
         host.set_refusing(false);
-        assert!(lane.poll(&host, &config).await);
-        assert_eq!(source.rotations(), 1);
+        assert_eq!(lane.poll(&host, &config).await, Poll::Done);
+        assert_eq!(source.selection(), 1);
         assert_eq!(host.submissions(SccpNetworkV1::BscMainnet), 1);
     }
 
@@ -2142,9 +2438,9 @@ mod tests {
         let mut second = first;
         second.bsc.supported_until_ms -= 1;
         host.set_profiles(Some(&first));
-        assert!(lane.poll(&host, &config).await);
+        assert_eq!(lane.poll(&host, &config).await, Poll::Done);
         host.set_profiles(None);
-        assert!(!lane.poll(&host, &config).await);
+        assert_eq!(lane.poll(&host, &config).await, Poll::Failed);
         assert_eq!(
             source.calls().len(),
             1,
@@ -2152,7 +2448,7 @@ mod tests {
         );
         assert_eq!(host.submissions(network), 1);
         host.set_profiles(Some(&second));
-        assert!(lane.poll(&host, &config).await);
+        assert_eq!(lane.poll(&host, &config).await, Poll::Done);
         assert_eq!(
             source.profiles(),
             vec![first, second],
@@ -2160,28 +2456,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_failures_on_served_data_blame_the_endpoints() {
-        let rpc = BuildError::Rpc(iroha_sccp_rpc::RpcError::Timeout {
-            endpoint: "https://rpc.example.org".to_owned(),
-        });
-        assert!(!blames_served_data(&rpc));
-        for error in [
-            BuildError::Json("an update is not an object".to_owned()),
-            BuildError::Inconsistent("a header does not hash to its hash".to_owned()),
-            BuildError::Unavailable("block 7 is not served".to_owned()),
-        ] {
-            assert!(blames_served_data(&error), "{error}");
-        }
-    }
-
     #[tokio::test]
-    async fn builds_failing_on_served_data_rotate_the_lane_endpoints() {
+    async fn every_failed_build_moves_the_lane_to_its_next_sources() {
         fn inconsistent() -> BuildError {
             BuildError::Inconsistent("a header does not hash to its hash".to_owned())
         }
         fn malformed() -> BuildError {
             BuildError::Json("an update is not an object".to_owned())
+        }
+        fn frozen() -> BuildError {
+            BuildError::NotServed("a finalized block above the light client's 7".to_owned())
         }
         fn exhausted() -> BuildError {
             BuildError::Rpc(iroha_sccp_rpc::RpcError::Exhausted {
@@ -2198,23 +2482,27 @@ mod tests {
                 Cadence::new(config.poll_interval, 1),
             )
         };
-        let cases: [(fn() -> BuildError, usize); 3] =
-            [(inconsistent, 1), (malformed, 1), (exhausted, 0)];
-        for (error, rotations) in cases {
+        // A spent budget moves it as well: an endpoint that answers each request just in time
+        // would otherwise hold the lane for good.
+        let cases: [fn() -> BuildError; 4] = [inconsistent, malformed, frozen, exhausted];
+        for error in cases {
             let source = Arc::new(ScriptedSource::failing_with(error));
             let mut failing = lane(shared(&source));
-            assert!(
-                !failing.poll(&host, &config).await,
-                "a failed build fails the poll"
-            );
-            assert_eq!(source.calls().len(), 1);
-            assert_eq!(source.rotations(), rotations, "{}", error());
+            for polls in 1..=3 {
+                assert_eq!(
+                    failing.poll(&host, &config).await,
+                    Poll::Failed,
+                    "a failed build fails the poll"
+                );
+                assert_eq!(source.calls().len(), polls);
+                assert_eq!(source.selection(), polls, "{}", error());
+            }
         }
         assert_eq!(host.submissions(SccpNetworkV1::BscMainnet), 0);
         let working = Arc::new(ScriptedSource::new(false));
         let mut advancing = lane(shared(&working));
-        assert!(advancing.poll(&host, &config).await);
-        assert_eq!(working.rotations(), 0);
+        assert_eq!(advancing.poll(&host, &config).await, Poll::Done);
+        assert_eq!(working.selection(), 0);
         assert_eq!(host.submissions(SccpNetworkV1::BscMainnet), 1);
         assert_eq!(
             working.budgets(),
@@ -2224,6 +2512,37 @@ mod tests {
             )],
             "the lane steps its advance to the light client's and the keeper's bounds"
         );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_ton_key_block_is_not_a_failure_until_a_round_has_passed() {
+        fn up_to_date() -> BuildError {
+            BuildError::UpToDate("no key block after the newest stored one".to_owned())
+        }
+        let ton = SccpNetworkV1::TonMainnet;
+        let bsc = SccpNetworkV1::BscMainnet;
+        let now = wall_clock_ms();
+        for (network, head_ms, expected) in [
+            (ton, now - TON_ROUND_MS / 2, Poll::Waiting),
+            (ton, now - TON_ROUND_MS - 60_000, Poll::Failed),
+            // The other chains finalize something new within minutes.
+            (bsc, now - TON_ROUND_MS / 2, Poll::Failed),
+        ] {
+            let host = Arc::new(FakeHost::default());
+            host.set_head_ms(head_ms);
+            let config = Arc::new(fast_config(25, 1_000));
+            let source = Arc::new(ScriptedSource::failing_with(up_to_date));
+            let mut lane = Lane::new(
+                network,
+                shared(&source),
+                PollBudget::new(),
+                Cadence::new(config.poll_interval, 1),
+            );
+            assert_eq!(lane.poll(&host, &config).await, expected);
+            assert_eq!(source.calls().len(), 1);
+            assert_eq!(source.selection(), 1, "the next poll asks other endpoints");
+            assert_eq!(host.submissions(network), 0);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2270,6 +2589,11 @@ mod tests {
             host.submissions(SccpNetworkV1::EthereumMainnet) >= 1
         })
         .await;
+        assert_eq!(
+            hung.selection(),
+            1,
+            "a build that succeeds too late leaves its sources as well"
+        );
         assert!(hung.entered() >= 2);
         shutdown.send();
         tokio::time::timeout(Duration::from_secs(5), keeper)

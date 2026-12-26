@@ -7,7 +7,7 @@ use ivm::{
     pointer_abi::{PointerType, encode_tlv},
     syscalls,
 };
-use ivm_abi::baseline::{
+use ivm_abi::{
     encoding::wide,
     instruction::wide::{arithmetic, control, memory},
 };
@@ -47,7 +47,7 @@ fn image(template: &[u8]) -> Result<Vec<u8>> {
             let mut instructions = vec![
                 wide::encode_literal(memory::LDLIT, 10, left),
                 wide::encode_literal(memory::LDLIT, 11, right),
-                wide::encode_syscallx(number),
+                wide::encode_scall(number),
             ];
             if true_result {
                 instructions.push(wide::encode_rr(arithmetic::SEQ, 10, 10, 0));
@@ -66,7 +66,7 @@ fn image(template: &[u8]) -> Result<Vec<u8>> {
     ] {
         output.extend(word.to_le_bytes());
     }
-    ivm::verify_contract_artifact_for_profile(&output, IvmProfileId::BASELINE_ABI_V1)?;
+    ivm::verify_contract_artifact_for_profile(&output, IvmProfileId::C10_ABI_V1)?;
     Ok(output)
 }
 
@@ -163,7 +163,7 @@ mod tests {
             assert_eq!(
                 bytes
                     .windows(4)
-                    .filter(|word| *word == wide::encode_syscallx(op).to_le_bytes())
+                    .filter(|word| *word == wide::encode_scall(op).to_le_bytes())
                     .count(),
                 3
             );

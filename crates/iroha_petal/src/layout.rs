@@ -325,6 +325,10 @@ pub const FINDER_CENTERS: [(f32, f32); 4] =
     [(72.0, 72.0), (952.0, 72.0), (952.0, 952.0), (72.0, 952.0)];
 /// Radius of the finder's solid centre disc.
 pub const FINDER_CORE: f32 = 12.0;
+/// Distance from the finder centre to each pink stamen, along a petal axis.
+pub const FINDER_STAMEN_DISTANCE: f32 = 26.0;
+/// Radius of each stamen within a finder petal.
+pub const FINDER_STAMEN_RADIUS: f32 = 6.0;
 /// Number of petals of a finder blossom.
 pub const FINDER_PETALS: usize = 5;
 /// Distance from the finder centre to each petal centre.
@@ -371,7 +375,10 @@ pub fn finder_lit(dx: f64, dy: f64) -> bool {
 /// [`PETAL_HALF_WIDTH`], minus the notch at its tip.
 #[must_use]
 pub fn petal_lit(dx: f64, dy: f64, angle: f64) -> bool {
-    let (sin, cos) = angle.sin_cos();
+    petal_lit_at(dx, dy, angle.sin_cos())
+}
+
+pub(crate) fn petal_lit_at(dx: f64, dy: f64, (sin, cos): (f64, f64)) -> bool {
     let along = dx * cos + dy * sin;
     let across = -dx * sin + dy * cos;
     let (a, b) = (f64::from(PETAL_HALF_LENGTH), f64::from(PETAL_HALF_WIDTH));

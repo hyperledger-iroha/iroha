@@ -64,6 +64,15 @@ GPU allocation and RSS are excluded. Any unrelated concurrent Rust allocation ca
 contaminate these process-wide counters. These observations cannot establish a
 64 MiB verifier ceiling for a production adapter or a whole process.
 
+Each phase also has `scheduling`: the growth of the process counters over the phase,
+read before its clock starts and after it stops. Time on a CPU is `user_ns + system_ns`;
+on macOS `runnable_ns` minus that is time spent waiting for a CPU, to within about
+10 ms (a reading taken while a thread runs can trail its CPU time), and
+`instructions` and `cycles` compare builds independently of the load (both are
+absent where the kernel has no counter, as in a virtual machine). Faults and
+context switches complete the picture. These counters explain an elapsed time. A
+verdict uses `elapsed_ns` alone.
+
 ## Malformed encoding observations
 
 `parliament_ballot_qualify malformed` accepts the same options and measures malformed encodings
@@ -90,6 +99,41 @@ nearest-rank summaries. An unexpected result emits `malformed_case_error` and
 fails. Qualification flags stay false. The ordinary seven-phase campaign and
 its historical results are unchanged.
 
+## Paired cold measurements on Apple silicon
+
+On an idle Mac with the pinned dependencies cached, choose a fresh
+`WORKERS` path under a private directory outside the checkout and run
+
+```sh
+python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers "$WORKERS" --stage build
+python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers "$WORKERS" --stage fixtures
+python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers "$WORKERS" --stage cold --samples 31
+python3.12 -B scripts/measure_parliament_ballot_cold.py --workers "$WORKERS"
+```
+
+Keep every run, including misses. The last driver has separate `build`,
+`measure` and `reconcile` stages. It checks the original candidate release
+series and three deploy repeats against the portable proofs, retries and
+verdicts. Both release modes also exercise the comparator, malformed cases
+and the standalone reservation campaign. The primary accelerated series
+combines candidate cold inputs, canonical calls and fresh charged processes.
+The charged clock includes process launch, input retrieval and exit.
+`popen_ns` records time until the parent's launch call returned and can
+overlap child execution. Canonical supervised time includes process
+overhead and is reported separately from the worker's verification interval.
+
+`timing/timing.json` retains every duration, series distribution, first
+sample and miss. Its standalone scheduling records keep raw counters and
+signed differences between elapsed, runnable and CPU time. Counter lag
+can make a difference negative. The combined diagnostic fails at or above
+250,000,000 ns for any primary sample, portable candidate cold call or
+candidate malformed control in either mode. The canonical collector alone
+reports portable misses separately. To compare two runs, supply the first
+`timing/timing.json` to the second driver's `--compare` option. Comparisons
+require identical input identities, retries, verdicts, debits and sample
+positions. Keep single-threaded fixture mining for reproducible stamps.
+The resulting maxima apply only to the sampled calls.
+
 ## Temporary device host
 
 The module is reusable by a temporary device test host:
@@ -106,8 +150,9 @@ malformed-observation runner. The standalone `qualify` example uses this same
 dispatch; temporary hosts need only the existing `qualification::run` entry point.
 
 It installs a global Rust counting allocator; the host must not install a second
-one. The host needs the ballot/backend dependencies and workspace Norito with its
-`json` feature. Its own `accel` feature must forward acceleration consistently so
+one. The host needs the backend, the ballot crate with its `diagnostics` feature,
+workspace Norito with its `json` feature and, on a Unix system (iOS and Android
+included), `libc` for the process counters. Its own `accel` feature must forward acceleration consistently so
 the report label agrees with its build. The entry point does not access arguments,
 environment variables or files itself. Device thermals, battery, resident footprint
 and operating-system state require separate host instrumentation. The caller must

@@ -35,6 +35,77 @@ fn validator_record<'a>(
     Ok(record)
 }
 
+/// Only new deposits require the current staking owner. Pending withdrawals
+/// and earned rewards remain bound to their original custody.
+fn check_deposit_lane(
+    state: &impl StateReadOnly,
+    lane: LaneId,
+    execution_height: u64,
+) -> Result<(), Error> {
+    let nexus = state.nexus();
+    // The visibility lookup defaults unknown lanes to public. Match execution's
+    // activity check first so a missing lane cannot inherit a policy diagnosis.
+    if crate::state::consensus_lane_dataspace_at_height(lane, nexus, execution_height).is_none() {
+        return Err(invalid(&format!(
+            "lane {lane} is not active at block height {execution_height}"
+        )));
+    }
+    if !matches!(
+        nexus.staking.validator_mode(lane, &nexus.lane_catalog),
+        iroha_config::parameters::actual::LaneValidatorMode::StakeElected
+    ) {
+        return Err(invalid(
+            "staking deposits are unavailable on an admin-managed lane",
+        ));
+    }
+    match crate::state::nexus_staking_authority_lane_at_height(lane, nexus, execution_height) {
+        Some(owner) if owner == lane => Ok(()),
+        Some(owner) => Err(invalid(&format!(
+            "staking deposits for lane {lane} must use staking owner lane {owner}"
+        ))),
+        None => Err(invalid(&format!(
+            "lane {lane} has no active staking owner at block height {execution_height}"
+        ))),
+    }
+}
+
+/// Refuse a registration that the validator tenures of this lane already exclude.
+///
+/// Execution first retires released exits and settled custody. Records that this can free
+/// do not count here, so execution can still refuse what this check admits.
+fn check_registration_slot(
+    state: &impl StateReadOnly,
+    lane: LaneId,
+    validator: &AccountId,
+    peer_id: &PeerId,
+) -> Result<(), Error> {
+    let mut occupied = 0_u32;
+    for (key, record) in state.world().public_lane_validators().iter() {
+        if key.0 != lane
+            || !public_lane_validator_record_matches_key(key, record)
+            || !matches!(
+                record.status,
+                PublicLaneValidatorStatus::PendingActivation(_)
+                    | PublicLaneValidatorStatus::Active
+                    | PublicLaneValidatorStatus::AwaitingReadiness(_)
+            )
+        {
+            continue;
+        }
+        if key.1 == *validator {
+            return Err(invalid("validator already registered for lane"));
+        }
+        if record.peer_id == *peer_id {
+            return Err(invalid("validator peer is already retained for lane"));
+        }
+        occupied = occupied.saturating_add(1);
+    }
+    if occupied >= state.nexus().staking.max_validators.get() {
+        return Err(invalid("lane reached maximum validator capacity"));
+    }
+    Ok(())
+}
+
 fn check_deposit(
     world: &impl WorldReadOnly,
     lane: LaneId,
@@ -43,6 +114,9 @@ fn check_deposit(
     amount: &Quantity,
 ) -> Result<(), Attempt<Error>> {
     ensure_positive_amount(amount, "stake amount")?;
+    if amount.scale() > iroha_primitives::numeric::XOR_QUANTITY_SCALE {
+        return Err(invalid("stake amount exceeds XOR precision").into());
+    }
     let source_balance = balance(world, &context.staker_asset);
     let destination_after = if context.staker_asset == context.escrow_asset {
         source_balance
@@ -70,8 +144,10 @@ fn check_deposit(
 ///
 /// # Errors
 /// Defers when the original local read cannot complete. Rejects absent committed
-/// state, malformed bounds, noncanonical custody, unavailable records, insufficient
-/// unreserved deposit funds and stale inputs.
+/// state, malformed bounds, deposits outside the active staking owner lane,
+/// noncanonical custody, unavailable records, insufficient unreserved deposit
+/// funds, a registered validator or bound peer, a full lane, unavailable stake-share
+/// slots, closed nominations and stale inputs.
 pub fn prepare_public_lane_plan(
     state: &impl StateReadOnly,
     request: PublicLanePreparationRequestV1,
@@ -120,14 +196,18 @@ pub fn prepare_public_lane_plan(
     };
     let plan = match &request.operation {
         PublicLanePreparationOperationV1::Registration(intent) => {
-            let context = stake_context(
-                world,
-                world
-                    .parameters()
-                    .require_staking_policy()
-                    .map_err(|error| invalid(&error.to_string()))?,
-                &intent.validator,
+            check_deposit_lane(state, lane, assumed_execution_height)?;
+            let policy = world
+                .parameters()
+                .require_staking_policy()
+                .map_err(|error| invalid(&error.to_string()))?;
+            ensure_registration_minimum(
+                &intent.amount,
+                &policy.min_validator_stake,
+                (lane == LaneId::SINGLE).then_some(&parameters.min_self_bond),
             )?;
+            check_registration_slot(state, lane, &intent.validator, &intent.peer_id)?;
+            let context = stake_context(world, policy, &intent.validator)?;
             check_deposit(world, lane, &intent.validator, &context, &intent.amount)?;
             let lead =
                 if intent.candidate && !world.peers().iter().any(|peer| peer == &intent.peer_id) {
@@ -142,6 +222,7 @@ pub fn prepare_public_lane_plan(
                 assumed_execution_height
                     .checked_add(lead)
                     .ok_or_else(|| invalid("candidate key activation overflow"))?,
+                Some(&intent.peer_id),
             )?;
             monetary(
                 context.staker_asset,
@@ -153,16 +234,41 @@ pub fn prepare_public_lane_plan(
             )
         }
         PublicLanePreparationOperationV1::Bond(intent) => {
+            check_deposit_lane(state, lane, assumed_execution_height)?;
             let record = validator_record(world, lane, &intent.validator)?;
-            let context = stake_context(
-                world,
-                world
-                    .parameters()
-                    .require_staking_policy()
-                    .map_err(|error| invalid(&error.to_string()))?,
-                &intent.staker,
-            )?;
+            delegation::ensure_accepts_bonds(record)?;
+            let policy = world
+                .parameters()
+                .require_staking_policy()
+                .map_err(|error| invalid(&error.to_string()))?;
+            let context = stake_context(world, policy, &intent.staker)?;
             check_deposit(world, lane, &intent.validator, &context, &intent.amount)?;
+            let key = stake_key(lane, &intent.validator, &intent.staker);
+            let shares = world.public_lane_stake_shares();
+            let existing = shares.get(&key);
+            if let Some(share) = existing {
+                ensure_public_lane_stake_share_matches_key(&key, share)?;
+            } else {
+                use crate::validation_fee_rewards::{AsStakePrefix, StakeBounds};
+                use iroha_data_model::validation_fee_rewards::MAX_REWARD_RECIPIENTS;
+
+                // Restored and committed shares have canonical keys. Bound this
+                // public read to one validator, including pending-only positions.
+                let occupied = shares
+                    .range::<dyn AsStakePrefix>(StakeBounds::new(&lane, &intent.validator))
+                    .take(MAX_REWARD_RECIPIENTS)
+                    .count();
+                delegation::check_new_share_capacity(world, &key, policy, occupied)?;
+            }
+            if intent.staker != intent.validator {
+                // Only active stake counts toward the nomination floor.
+                let bonded = match existing {
+                    Some(share) => quantity_add(&share.bonded, &intent.amount)?,
+                    None => intent.amount.clone(),
+                };
+                delegation::check_minimum(&bonded, &parameters.min_nomination_bond)?;
+                delegation::registered_terms(record)?;
+            }
             monetary(
                 context.staker_asset,
                 context.escrow_asset,

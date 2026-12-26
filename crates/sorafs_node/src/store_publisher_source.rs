@@ -25,6 +25,39 @@ fn publisher_source_rejected() -> StorageError {
     ))
 }
 
+/// Whether a staged header itself is unusable, as opposed to this read of it failing.
+fn publisher_session_damaged(error: &StorageError) -> bool {
+    // Inside a caller's decode scope, its spent budget can refuse a healthy header. Only a
+    // read outside such a scope tells the two apart.
+    !norito::core::decode_limits_active()
+        && !matches!(error, StorageError::Io(error) if transient_read_error(error))
+}
+
+/// The staged file of one planned chunk.
+fn staged_chunk(session: &Path, index: usize, chunk: &sorafs_car::CarChunk) -> ChunkFileRecord {
+    ChunkFileRecord {
+        path: session.join(format!("chunk-{index:08x}")),
+        offset: chunk.offset,
+        length: chunk.length,
+        digest: chunk.digest,
+        role: None,
+        group_id: None,
+    }
+}
+
+/// Remove one session's unadmitted bytes. An unremovable directory is left for the operator:
+/// only its own assignment stays blocked.
+fn discard_publisher_session(cache: &mut PublisherSourceCacheV1, path: &Path, order: [u8; 32]) {
+    cache.remove(&order);
+    if let Err(error) = remove_transaction_directory(path) {
+        iroha_logger::warn!(
+            %error,
+            path = %path.display(),
+            "cannot remove a publisher staging session"
+        );
+    }
+}
+
 #[derive(Debug)]
 struct VerifiedPublisherSourceV1 {
     source: StoredPublisherSourceV1,
@@ -41,9 +74,28 @@ struct PublisherSourceCacheV1 {
     entries: BTreeMap<[u8; 32], (u64, Arc<VerifiedPublisherSourceV1>)>,
     encoded_bytes: u64,
     clock: u64,
+    /// Complete sessions that an ingest reads without holding the staging lock. Until it
+    /// ends, nothing else may remove or replace their files.
+    ingesting: BTreeMap<[u8; 32], Arc<VerifiedPublisherSourceV1>>,
     #[cfg(test)]
     loads: usize,
 }
+
+/// Marks one session as read by an ingest until dropped.
+struct PublisherSourceUseV1<'a> {
+    sources: &'a Mutex<PublisherSourceCacheV1>,
+    order: [u8; 32],
+}
+impl Drop for PublisherSourceUseV1<'_> {
+    fn drop(&mut self) {
+        self.sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ingesting
+            .remove(&self.order);
+    }
+}
+
 impl PublisherSourceCacheV1 {
     fn remove(&mut self, order: &[u8; 32]) {
         if let Some((_, entry)) = self.entries.remove(order) {
@@ -152,7 +204,7 @@ fn read_publisher_source(path: &Path) -> Result<VerifiedPublisherSourceV1, Stora
     let manifest_digest = *manifest.digest()?.as_bytes();
     let identity = original.snapshot()?;
     if before != identity {
-        return Err(publisher_source_rejected());
+        return Err(unstable_artifact(&metadata_path));
     }
     Ok(VerifiedPublisherSourceV1 {
         source: metadata,
@@ -201,8 +253,8 @@ impl StorageBackend {
             .publisher_sources
             .lock()
             .map_err(|_| publisher_source_rejected())?;
-        // Native ingest publishes the verified payload before retiring its staging directory
-        // under this same lock. Other assignments may also already hold the identical payload.
+        // Native ingest publishes the verified payload before it retires its staging directory
+        // under this lock. Other assignments may also already hold the identical payload.
         if self.with_manifest_io_by_digest(&manifest, StoredManifest::payload_available)?
             == Some(true)
         {
@@ -236,18 +288,19 @@ impl StorageBackend {
         {
             return Ok(PublisherSourceProgressV1::NeedsHeader);
         }
-        for (index, chunk) in header.chunks.iter().enumerate() {
-            let file = path.join(format!("chunk-{index:08x}"));
-            match read_bounded_regular_file(&file, u64::from(chunk.length)) {
-                Ok(bytes)
-                    if bytes.len() == chunk.length as usize
-                        && blake3::hash(&bytes).as_bytes() == &chunk.digest => {}
-                Ok(_) => return Err(publisher_source_rejected()),
-                Err(StorageError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+        // An ingest starts only from a complete session.
+        if cache.ingesting.contains_key(&order) {
+            return Ok(PublisherSourceProgressV1::Available);
+        }
+        for (index, chunk) in source.plan.chunks.iter().enumerate() {
+            match read_verified_chunk(&staged_chunk(&path, index, chunk), index) {
+                Ok(_) => {}
+                // An upload atomically replaces a damaged chunk as well as an absent one.
+                Err(error) if chunk_damaged(&error) => {
                     source.check_identity(&path)?;
                     return Ok(PublisherSourceProgressV1::NeedsChunk(index));
                 }
-                Err(err) => return Err(err),
+                Err(error) => return Err(error.into()),
             }
         }
         source.check_identity(&path)?;
@@ -333,6 +386,76 @@ impl StorageBackend {
         Ok(header_digest)
     }
 
+    /// Load one staging session, or discard it when it expired or no longer verifies.
+    ///
+    /// Staged bytes are unadmitted, so losing a session only makes its publisher send it
+    /// again. One damaged session or stray file must not stop every other publisher.
+    fn live_publisher_session(
+        &self,
+        cache: &mut PublisherSourceCacheV1,
+        path: &Path,
+        through_epoch: u64,
+    ) -> Result<Option<Arc<VerifiedPublisherSourceV1>>, StorageError> {
+        let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+        if name == Some(PUBLISHER_SOURCE_PREPARATION_V1) {
+            remove_transaction_directory(path)?;
+            return Ok(None);
+        }
+        let mut order = [0; 32];
+        if !name.is_some_and(|name| {
+            is_canonical_manifest_id(name) && hex::decode_to_slice(name, &mut order).is_ok()
+        }) {
+            iroha_logger::warn!(path = %path.display(), "ignoring unknown publisher staging entry");
+            return Ok(None);
+        }
+        if let Some(session) = cache.ingesting.get(&order) {
+            // The ingest checks the files and the deadline itself, and removes the session
+            // when it ends. Until then only its size matters here.
+            return Ok(Some(Arc::clone(session)));
+        }
+        // The first load drops a cached copy whose file changed. The second reads the file.
+        let session = cache
+            .load(path, order, &self.config)
+            .or_else(|_| cache.load(path, order, &self.config));
+        let reason = match session {
+            Ok(session) if session.source.deadline_epoch >= through_epoch => {
+                return Ok(Some(session));
+            }
+            Ok(_) => None,
+            Err(error) if publisher_session_damaged(&error) => Some(error),
+            Err(error) => return Err(error),
+        };
+        if let Some(error) = reason {
+            iroha_logger::warn!(
+                %error,
+                order_id = %hex::encode(order),
+                "discarding a damaged publisher staging session"
+            );
+        }
+        discard_publisher_session(cache, path, order);
+        Ok(None)
+    }
+
+    /// Remove staging sessions whose assignment deadline passed. Returns without waiting
+    /// while a publisher or the ingest worker uses the staging area.
+    pub(crate) fn reclaim_expired_publisher_sources(
+        &self,
+        now_epoch: u64,
+    ) -> Result<(), StorageError> {
+        let Ok(mut cache) = self.publisher_sources.try_lock() else {
+            return Ok(());
+        };
+        let entries = match fs::read_dir(self.root_dir.join(PUBLISHER_SOURCE_DIR_V1)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(StorageError::Io(error)),
+        };
+        for entry in entries {
+            self.live_publisher_session(&mut cache, &entry?.path(), now_epoch)?;
+        }
+        Ok(())
+    }
+
     fn reserve_publisher_source_space(
         &self,
         cache: &mut PublisherSourceCacheV1,
@@ -344,41 +467,11 @@ impl StorageBackend {
         let mut reserved = 0_u64;
         let mut sessions = 0_usize;
         for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            if entry.file_name() == PUBLISHER_SOURCE_PREPARATION_V1 {
-                remove_transaction_directory(&entry.path())?;
+            let path = entry?.path();
+            let Some(existing) = self.live_publisher_session(cache, &path, through_epoch)? else {
                 continue;
-            }
-            if !entry
-                .file_name()
-                .to_str()
-                .is_some_and(is_canonical_manifest_id)
-            {
-                return Err(publisher_source_rejected());
-            }
-            let path = entry.path();
-            let order: [u8; 32] = hex::decode(
-                entry
-                    .file_name()
-                    .to_str()
-                    .ok_or_else(publisher_source_rejected)?,
-            )
-            .map_err(|_| publisher_source_rejected())?
-            .try_into()
-            .map_err(|_| publisher_source_rejected())?;
-            validate_real_directory(&path)?;
-            // A failed initial metadata publication contains no accepted chunks and is discardable.
-            if !path.join(PUBLISHER_SOURCE_METADATA_V1).try_exists()? {
-                remove_transaction_directory(&path)?;
-                cache.remove(&order);
-                continue;
-            }
-            let existing = cache.load(&path, order, &self.config)?;
-            if existing.source.deadline_epoch < through_epoch {
-                remove_transaction_directory(&path)?;
-                cache.remove(&order);
-                continue;
-            }
+            };
+            let order = existing.source.header.order_id;
             if order == metadata.header.order_id {
                 if existing.source.header == metadata.header
                     && existing.source.deadline_epoch == metadata.deadline_epoch
@@ -386,6 +479,7 @@ impl StorageBackend {
                     return Ok(Some(existing.header_digest));
                 }
                 if existing.source.header.assignment_revision >= metadata.header.assignment_revision
+                    || cache.ingesting.contains_key(&order)
                 {
                     return Err(publisher_source_rejected());
                 }
@@ -417,7 +511,21 @@ impl StorageBackend {
                 available,
             });
         }
+        // The ingest writes a second copy before the staged one is removed. Refuse now what
+        // it could not store.
+        self.ensure_staging_space(required.saturating_mul(2))?;
         Ok(None)
+    }
+
+    /// Check that `bytes` more staging leaves the space that running ingests and control
+    /// writes need. Every staged write repeats this, because other sessions share the disk.
+    fn ensure_staging_space(&self, bytes: u64) -> Result<(), StorageError> {
+        let ingesting = self
+            .state
+            .read()
+            .expect("storage state poisoned")
+            .reserved_bytes;
+        ensure_free_space(self.free_disk_bytes()?, ingesting.saturating_add(bytes))
     }
 
     /// Publish a fresh, complete publisher source for one authenticated assignment.
@@ -525,6 +633,7 @@ impl StorageBackend {
             }
             digest.update(&bytes);
             check_deadline()?;
+            self.ensure_staging_space(u64::from(chunk.length))?;
             directory.write_private_atomic(
                 format!("chunk-{index:08x}"),
                 &bytes,
@@ -605,6 +714,11 @@ impl StorageBackend {
         if bytes.len() != chunk.length as usize || blake3::hash(bytes).as_bytes() != &chunk.digest {
             return Err(publisher_source_rejected());
         }
+        // An ingest starts only after every chunk arrived, so this one is a repetition.
+        if cache.ingesting.contains_key(&request.order_id) {
+            return Ok(());
+        }
+        self.ensure_staging_space(u64::from(chunk.length))?;
         write_atomic(
             &path.join(format!("chunk-{:08x}", request.upload.index)),
             bytes,
@@ -614,7 +728,9 @@ impl StorageBackend {
     }
 
     /// Consume complete staged bytes only after the native worker obtained current finality.
-    /// A missing or incomplete session returns `None`, allowing ordinary governed source fetch.
+    /// Other publishers keep staging while this payload is verified and copied.
+    /// A missing, incomplete or damaged session returns `None`, allowing ordinary governed source
+    /// fetch. A damaged session is discarded.
     /// Full storage ingest revalidates every digest, PoR, canonical CAR and quota before admission.
     /// The caller must revalidate live authority in the callback, which runs for each buffered read
     /// and EOF, immediately before storage publication, and before returning success. Callback
@@ -640,16 +756,13 @@ impl StorageBackend {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let source = cache.load(&path, authorization.order_id(), &self.config)?;
         let wall_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| publisher_source_rejected())?
             .as_secs();
-        if source.source.deadline_epoch < wall_epoch {
-            remove_transaction_directory(&path)?;
-            cache.remove(&authorization.order_id());
+        let Some(source) = self.live_publisher_session(&mut cache, &path, wall_epoch)? else {
             return Ok(None);
-        }
+        };
         let manifest = &source.manifest;
         let plan = &source.plan;
         if expected_assignment_revision == 0
@@ -672,6 +785,17 @@ impl StorageBackend {
                 return Ok(None);
             }
         }
+        if cache.ingesting.contains_key(&authorization.order_id()) {
+            return Err(publisher_source_rejected());
+        }
+        cache
+            .ingesting
+            .insert(authorization.order_id(), Arc::clone(&source));
+        drop(cache);
+        let session = PublisherSourceUseV1 {
+            sources: &self.publisher_sources,
+            order: authorization.order_id(),
+        };
         let mut reader = PublisherSourceReaderV1 {
             path: &path,
             plan,
@@ -680,8 +804,9 @@ impl StorageBackend {
             deadline: source.source.deadline_epoch,
             current_authority,
             failed: false,
+            damaged: false,
         };
-        let manifest_id = self.ingest_manifest_guarded(
+        let ingested = self.ingest_manifest_guarded(
             manifest,
             plan,
             &mut reader,
@@ -690,11 +815,33 @@ impl StorageBackend {
                 reader.check().map_err(StorageError::Io)?;
                 source.check_identity(&path)
             },
-        )?;
+        );
+        if reader.damaged {
+            iroha_logger::warn!(
+                order_id = %hex::encode(authorization.order_id()),
+                "discarding a publisher staging session with a damaged chunk"
+            );
+            let mut cache = self
+                .publisher_sources
+                .lock()
+                .map_err(|_| publisher_source_rejected())?;
+            discard_publisher_session(&mut cache, &path, authorization.order_id());
+            drop(cache);
+            drop(session);
+            return Ok(None);
+        }
+        let manifest_id = ingested?;
         reader.check().map_err(StorageError::Io)?;
         source.check_identity(&path)?;
-        remove_transaction_directory(&path)?;
-        cache.remove(&authorization.order_id());
+        {
+            let mut cache = self
+                .publisher_sources
+                .lock()
+                .map_err(|_| publisher_source_rejected())?;
+            remove_transaction_directory(&path)?;
+            cache.remove(&authorization.order_id());
+        }
+        drop(session);
         reader.check().map_err(StorageError::Io)?;
         Ok(Some(manifest_id))
     }
@@ -708,6 +855,8 @@ struct PublisherSourceReaderV1<'a, F: FnMut() -> Result<(), StorageError>> {
     deadline: u64,
     current_authority: &'a mut F,
     failed: bool,
+    /// A staged chunk no longer matches the verified header.
+    damaged: bool,
 }
 impl<F: FnMut() -> Result<(), StorageError>> PublisherSourceReaderV1<'_, F> {
     fn check(&mut self) -> io::Result<()> {
@@ -747,19 +896,14 @@ impl<F: FnMut() -> Result<(), StorageError>> Read for PublisherSourceReaderV1<'_
             };
             // Release the exhausted allocation before reading the next bounded chunk.
             self.chunk = io::Cursor::new(Vec::new());
-            let bytes = read_bounded_regular_file(
-                &self.path.join(format!("chunk-{:08x}", self.index)),
-                u64::from(chunk.length),
-            )
-            .map_err(io::Error::other)?;
-            if bytes.len() != chunk.length as usize
-                || blake3::hash(&bytes).as_bytes() != &chunk.digest
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "publisher source chunk rejected",
-                ));
-            }
+            let staged = staged_chunk(self.path, self.index, chunk);
+            let bytes = read_verified_chunk(&staged, self.index).map_err(|error| {
+                self.damaged = chunk_damaged(&error);
+                match error {
+                    ChunkStoreError::Io(error) => error,
+                    error => io::Error::other(error),
+                }
+            })?;
             self.index += 1;
             self.chunk = io::Cursor::new(bytes);
             self.check()?;

@@ -44,7 +44,7 @@ AUTHORING = "::request_authoring(_1: &mut Core,"
 AUTHORED = "::on_payload_authored(_1: &mut Core, _2: u64, _3: AvailableBody)"
 SEND = "::send_proposal(_1: &mut Core, _2: Me, _3: AvailableBody, _4: std::option::Option<TimeoutCert>)"
 RESEND_MATCH = "::resend_recorded_proposal::{closure#1}(_1:"
-ON_STATUS = "::on_status(_1: &mut Core, _2: &PublicKey, _3: Status)"
+ON_STATUS = "::on_status(_1: &mut Core, _2: &types::PublicKey, _3: Status)"
 RESTORE = "::restore_round(_1: &mut Core, _2: SafetyRecord)"
 PUT_BODY = "::put_body(_1: &mut Core, _2: Hash32, _3: AvailableBody)"
 
@@ -79,8 +79,8 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
     # A template authored at another view would be proposed.
     (AUTHORED, "_48 = Ne(move _49, move _50)", "_48 = Eq(move _49, move _50)", "(i.originView == i.view)"),
     # The own proposal would replace a held proposal.
-    (SEND, "_137 = std::option::Option::<Held>::is_none(move _138)",
-     "_137 = std::option::Option::<Held>::is_some(move _138)", "if Option.isSome i.held then"),
+    (SEND, "_139 = std::option::Option::<Held>::is_none(move _140)",
+     "_139 = std::option::Option::<Held>::is_some(move _140)", "if Option.isSome i.held then"),
     # A record of another view would be re-sent.
     (RESEND_MATCH, "_3 = Eq(move _4, move _5)", "_3 = Ne(move _4, move _5)", "(r.view != i.view)"),
 ])
@@ -106,13 +106,22 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (AUTHORING, "switchInt(move _18) -> [0: bb7, otherwise: bb11];",
      "switchInt(move _18) -> [0: bb11, otherwise: bb11];"),
     # on_payload_authored proposes a template authored at another view.
-    (AUTHORED, "switchInt(move _48) -> [0: bb26, otherwise: bb47];",
+    (AUTHORED, "switchInt(move _48) -> [0: bb26, otherwise: bb55];",
      "switchInt(move _48) -> [0: bb26, otherwise: bb26];"),
+    # An unready admission must return to the builder before reservation.
+    (AUTHORED, "ProposalAdmission::defer_reservation(move _75)", "ProposalAdmission::other(move _75)"),
+    (AUTHORED, "switchInt(move _74) -> [0: bb47, otherwise: bb42];",
+     "switchInt(move _74) -> [0: bb47, otherwise: bb47];"),
+    (AUTHORED, "<u64 as std::cmp::Ord>::min(copy _76, move _78)",
+     "<u64 as std::cmp::Ord>::max(copy _76, move _78)"),
+    (AUTHORED, "saturating_add(move _82, copy _77)", "saturating_add(move _82, copy _76)"),
+    (AUTHORED, "Build::IdleWait { req: copy _2, until: move _81 }",
+     "Build::IdleWait { req: copy _2, until: copy _82 }"),
     # send_proposal accepts its own proposal over a held one.
-    (SEND, "switchInt(move _137) -> [0: bb66, otherwise: bb65];",
-     "switchInt(move _137) -> [0: bb65, otherwise: bb65];"),
+    (SEND, "switchInt(move _139) -> [0: bb69, otherwise: bb68];",
+     "switchInt(move _139) -> [0: bb68, otherwise: bb68];"),
     # accept_proposal is called as for a received proposal.
-    (SEND, "_140 = std::option::Option::<&PublicKey>::None;", "_140 = std::option::Option::<&PublicKey>::Some(copy _2);"),
+    (SEND, "_142 = std::option::Option::<&types::PublicKey>::None;", "_142 = std::option::Option::<&types::PublicKey>::Some(copy _2);"),
 ])
 def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header, old, new):
     mutated = replace_in_item(reducer_mir, header, old, new)
@@ -164,3 +173,83 @@ def test_frame_rejects_a_forbidden_callee(gate, reducer_mir):
                               "    bb0: {\n        _97 = round::<impl Core>::reset_view(copy _1) -> [return: bb1, unwind continue];\n    }\n\n    bb903: {\n")
     with pytest.raises(gate.Unsupported):
         gate.frame(mutated)
+
+
+def test_outgoing_clone_preserves_proposal_signature(gate, reducer_mir):
+    mutated = replace_in_item(reducer_mir, "::clone(_1: &message::Proposal)", "sig: move _14", "sig: move _12")
+    with pytest.raises(gate.Unsupported, match="proposal clone"):
+        gate.generate(mutated)
+
+
+LAYOUTS = {
+    "Core": {"safety": 32, "build": 42, "fresh_build": 43, "high_pqc": 56, "high_tc": 57, "proposal": 34},
+    "FreshBuild": {"context": 0, "payload": 1, "admission": 2, "authoring": 3},
+    "SafetyRecord": {"proposal": 5},
+}
+
+
+@pytest.fixture
+def layout(gate, monkeypatch):
+    monkeypatch.setattr(gate.common, "layout", lambda mir, typ: LAYOUTS[typ])
+    monkeypatch.setattr(gate.learn, "call_sites", lambda mir: [])
+
+
+def one_statement(statement):
+    params = ("_1: &mut Core, _2: &mut FreshBuild, _3: SafetyRecord, _4: *mut SafetyRecord, "
+              "_5: [FreshBuild; 2], _6: Slots, _7: &mut std::option::Option<FreshBuild>")
+    return (f"fn handler({params}) -> () {{\n    let mut _8: usize;\n\n"
+            f"    bb0: {{\n        {statement}\n        return;\n    }}\n}}\n")
+
+
+FRESH = "((*_1).43: std::option::Option<machine::FreshBuild>)"
+INNER = f"(({FRESH} as Some).0: machine::FreshBuild)"
+RECORD = "((((*_1).32: std::option::Option<safety::SafetyRecord>) as Some).0: safety::SafetyRecord)"
+PROPOSAL = "5: std::option::Option<safety::RecordedProposal>"
+
+
+@pytest.mark.parametrize(("statement", "rows"), [
+    (f"{FRESH} = move _8;", ["handler | Core.fresh_build = move _;"]),
+    (f"_8 = &mut {FRESH};", ["handler | _ = &mut Core.fresh_build;"]),
+    ("((*_2).3: bool) = const true;", ["handler | FreshBuild.authoring = const true;"]),
+    (f"(_3.{PROPOSAL}) = move _8;", ["handler | SafetyRecord.proposal = move _;"]),
+    # A record behind a raw pointer is the same record.
+    (f"((*_4).{PROPOSAL}) = move _8;", ["handler | SafetyRecord.proposal = move _;"]),
+    (f"_8 = copy ({INNER}.3: bool);", []),
+    (f"_8 = &({RECORD}.{PROPOSAL});", []),
+    # The same field number of another type.
+    ("((*_2).2: std::option::Option<Admission>) = move _8;", []),
+])
+def test_field_scan_lists_direct_writes_and_skips_reads(gate, layout, statement, rows):
+    assert gate.state_writers(one_statement(statement)) == rows
+
+
+@pytest.mark.parametrize("statement", [
+    f"({INNER}.3: bool) = const true;",
+    f"{INNER} = move _8;",
+    f"_8 = &mut ({INNER}.3: bool);",
+    f"_8 = &mut {INNER};",
+    f"({RECORD}.{PROPOSAL}) = move _8;",
+    f"drop({RECORD}) -> [return: bb1, unwind: bb2];",
+    "((*(_8.0: &mut machine::Core)).42: std::option::Option<u64>) = move _8;",
+    "(_5[_8].3: bool) = const true;",
+    # The element type of a Slots value is unknown, and field 3 may be `authoring`.
+    "(_6[_8].3: bool) = const true;",
+    "discriminant(((*_1).42: std::option::Option<u64>)) = 0;",
+])
+def test_field_scan_refuses_nested_and_unknown_projections(gate, layout, statement):
+    with pytest.raises(gate.Unsupported, match="nested projection|unknown use"):
+        gate.state_writers(one_statement(statement))
+
+
+@pytest.mark.parametrize("statement", [
+    "(*_1) = move _8;",
+    "(*_7) = move _8;",
+    f"{INNER} = move _8;",
+    "(*(_8.0: &mut machine::Core)) = move _8;",
+    "(_8.1: machine::Core) = move _8;",
+])
+def test_whole_stores_are_refused_through_any_projection(gate, layout, statement):
+    with pytest.raises(gate.Unsupported, match="whole store"):
+        gate.high_tc_writers(one_statement(statement))
+    # A field of type Option<FreshBuild> is a row of `state_writers` instead.
+    assert gate.high_tc_writers(one_statement(f"{FRESH} = move _8;")) == []

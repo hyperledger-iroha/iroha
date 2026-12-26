@@ -64,6 +64,7 @@ class DockerEntrypointTest(unittest.TestCase):
 
     def _run(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         full_env = os.environ.copy()
+        full_env.pop("IROHA_IMAGE_CONFIG_PROFILE", None)
         full_env["PATH"] = f"{self.bin_dir}:{full_env['PATH']}"
         if env:
             full_env.update(env)
@@ -75,13 +76,21 @@ class DockerEntrypointTest(unittest.TestCase):
             check=False,
         )
 
-    def test_defaults_to_plain_iroha3d_for_non_taira_profiles(self) -> None:
-        result = self._run()
+    def test_defaults_to_plain_iroha3d_for_single_or_unset_profile(self) -> None:
+        for profile in (None, "single"):
+            with self.subTest(profile=profile):
+                env = {"IROHA_IMAGE_CONFIG_PROFILE": profile} if profile else {}
+                result = self._run(env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [str(self.irohad_path)])
 
-        self.assertEqual(result.returncode, 0)
+    def test_nexus_loads_the_installed_flat_config_with_sora_enabled(self) -> None:
+        result = self._run(env={"IROHA_IMAGE_CONFIG_PROFILE": "nexus"})
+
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             result.stdout.splitlines(),
-            [str(self.irohad_path)],
+            [str(self.irohad_path), "--sora", "--config", "/config/config.toml"],
         )
 
     def test_defaults_to_taira_boot_command(self) -> None:
@@ -209,15 +218,19 @@ class DockerEntrypointTest(unittest.TestCase):
         self.assertNotIn("IROHA_TAIRA_RUNTIME_SIGNER", source)
 
     def test_explicit_command_overrides_profile_defaults(self) -> None:
-        result = self._run(
-            "bash",
-            "-lc",
-            "printf 'override\\n'",
-            env={"IROHA_IMAGE_CONFIG_PROFILE": "taira"},
-        )
-
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "override\n")
+        for profile in ("single", "nexus", "taira"):
+            with self.subTest(profile=profile):
+                result = self._run(
+                    "bash",
+                    "-c",
+                    'printf "%s\\n" "$@"',
+                    "override",
+                    "--config",
+                    "/custom directory/validator.toml",
+                    env={"IROHA_IMAGE_CONFIG_PROFILE": profile},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "--config\n/custom directory/validator.toml\n")
 
     def test_taira_mode_requires_rendered_config(self) -> None:
         genesis_path = self.temp_path / "genesis.json"

@@ -41,6 +41,8 @@ pub use amx_intents::{
     NativeAmxRelayDescriptorV1, NativeAmxRelayIntentV1, NativeAmxRelaySourceV1,
     prepared_amx_relays,
 };
+mod fee_windows;
+pub use fee_windows::fee_evidence_windows;
 pub(crate) mod ordinary_writes;
 mod reward_history;
 pub use amx_read::{
@@ -456,10 +458,18 @@ pub fn fee_evidence_record_proof(
     Ok(fee_evidence_block_proof(view, height)?.record_proof(key))
 }
 
-/// Export a complete bounded accounting window from certified original writes.
+/// Maximum canonical fee window accepted by the offline rewards evidence verifier.
+pub const MAX_FEE_EVIDENCE_WINDOW_BYTES: usize = 128 * 1024 * 1024;
+
+/// Encoded checkpoint and bounded network, closing height and block identity.
+pub const MAX_FEE_EVIDENCE_ANCHOR_BYTES: usize =
+    iroha_data_model::sumeragi_finality::MAX_FINALITY_CHECKPOINT_BYTES + 64 * 1024;
+
+/// Export a complete period that fits one accounting window from certified original writes.
 ///
 /// The caller must independently authenticate the anchor's opening checkpoint and closing
-/// block; the exported proof is verified against it before it is returned.
+/// block; the exported proof is verified against it before it is returned. Use
+/// [`fee_evidence_windows`] for a period of any length.
 ///
 /// # Errors
 /// Invalid or unbounded window, or any missing/corrupt historical evidence.
@@ -467,33 +477,45 @@ pub fn fee_evidence_window_proof(
     view: &impl StateReadOnly,
     anchor: &iroha_data_model::fee_evidence::FeeEvidenceTrustAnchorV1,
 ) -> Result<iroha_data_model::fee_evidence::FeeEvidenceWindowProofV1, String> {
-    use iroha_data_model::fee_evidence::{FeeEvidenceFinalizedBlockV1, FeeEvidenceWindowProofV1};
-    let opening = anchor.opening_height();
-    if opening < 2
-        || anchor.closing_height <= opening
-        || anchor.closing_height - opening
-            >= u64::try_from(iroha_data_model::sumeragi::finality::NATIVE_FINALITY_MAX_BLOCK_COUNT)
-                .unwrap_or(u64::MAX)
+    fee_evidence_window_proof_bounded(view, anchor, MAX_FEE_EVIDENCE_WINDOW_BYTES)
+}
+
+/// Export a verified fee window under an additional canonical frame byte limit.
+///
+/// This is the only window of [`fee_evidence_windows`]. No prefix is returned.
+///
+/// # Errors
+/// See [`fee_evidence_window_proof`]. Also fails if the complete frame exceeds `maximum`.
+pub fn fee_evidence_window_proof_bounded(
+    view: &impl StateReadOnly,
+    anchor: &iroha_data_model::fee_evidence::FeeEvidenceTrustAnchorV1,
+    maximum: usize,
+) -> Result<iroha_data_model::fee_evidence::FeeEvidenceWindowProofV1, String> {
+    if anchor
+        .closing_height
+        .checked_sub(anchor.opening_height())
+        .and_then(|span| usize::try_from(span).ok())
+        .is_none_or(|span| {
+            span >= iroha_data_model::sumeragi::finality::NATIVE_FINALITY_MAX_BLOCK_COUNT
+        })
     {
         return Err("invalid or unbounded native fee window".into());
     }
-    let mut blocks = Vec::new();
-    for height in opening..=anchor.closing_height {
-        let source = original_source(view, height)?;
-        let evidence = fee_evidence_from_source(&source, height)?;
-        let (policy_witness, _) =
-            crate::receiver_snapshot::validation_fee_policy_witness_proof_v1(source.witness.get())?;
-        let registry = evidence.registry().cloned();
-        blocks.push(FeeEvidenceFinalizedBlockV1 {
-            finality: source.finality,
-            evidence,
-            policy_witness,
-            registry,
-        });
-    }
-    let proof = FeeEvidenceWindowProofV1 { version: 1, blocks };
-    proof.verify(anchor)?;
-    Ok(proof)
+    let mut complete = None;
+    fee_evidence_windows(view, anchor, maximum, |window| {
+        if window
+            .blocks
+            .last()
+            .is_none_or(|closing| closing.finality.height() != anchor.closing_height)
+        {
+            return Err(format!(
+                "the native fee evidence period needs more than one window of {maximum} bytes"
+            ));
+        }
+        complete = Some(window);
+        Ok(())
+    })?;
+    complete.ok_or_else(|| "native fee evidence has no window".into())
 }
 
 /// Construct a historical casting membership proof from original execution leaves.

@@ -7,13 +7,23 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use iroha_core::query::provider_ingest_source::authorize_provider_source_v1;
+use iroha_core::query::provider_ingest_source::{
+    ProviderSourceAuthorizationErrorV1, authorize_provider_source_v1,
+};
 use iroha_core::state::{StateView, WorldReadOnly as _};
 use iroha_data_model::sorafs::publication::SorafsAssignedSourceRequestV1;
 use sorafs_car::publisher::{
-    PROVIDER_SOURCE_RESPONSE_MAX_BYTES_V1, ProviderSourceResponseV1, PublisherSourceHeaderV1,
+    PROVIDER_SOURCE_RESPONSE_MAX_BYTES_V1, PROVIDER_SOURCE_RUN_MAX_BYTES_V1,
+    PROVIDER_SOURCE_RUN_MAX_CHUNKS_V1, ProviderSourceResponseV1, PublisherSourceHeaderV1,
     PublisherSourceUploadV1,
 };
+
+pub(super) fn source_authorization_status(error: ProviderSourceAuthorizationErrorV1) -> StatusCode {
+    match error {
+        ProviderSourceAuthorizationErrorV1::Rejected => StatusCode::FORBIDDEN,
+        ProviderSourceAuthorizationErrorV1::Deferred => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
 
 fn now_secs() -> Result<u64, StatusCode> {
     std::time::SystemTime::now()
@@ -36,7 +46,7 @@ fn authorize_source_at_cut(
         }
     })?;
     authorize_provider_source_v1(view, &verified.account, request, now_secs)
-        .map_err(|_| StatusCode::FORBIDDEN)
+        .map_err(source_authorization_status)
 }
 
 pub async fn read_source(
@@ -70,9 +80,14 @@ pub async fn read_source(
                 .storage()
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             let id = hex::encode(request.manifest_digest);
-            let response = if let Some(index) = request.chunk_index {
-                let bytes = storage
-                    .read_chunk_at(&id, index as usize)
+            let response = if let Some(first) = request.chunk_index {
+                let run = storage
+                    .read_chunk_run(
+                        &id,
+                        first as usize,
+                        PROVIDER_SOURCE_RUN_MAX_CHUNKS_V1,
+                        PROVIDER_SOURCE_RUN_MAX_BYTES_V1,
+                    )
                     .map_err(|error| match error {
                         sorafs_node::store::StorageError::ManifestNotFound { .. } => {
                             StatusCode::NOT_FOUND
@@ -80,7 +95,12 @@ pub async fn read_source(
                         _ => StatusCode::SERVICE_UNAVAILABLE,
                     })?
                     .ok_or(StatusCode::BAD_REQUEST)?;
-                ProviderSourceResponseV1::Chunk(PublisherSourceUploadV1 { index, bytes })
+                ProviderSourceResponseV1::Chunks(
+                    (first..)
+                        .zip(run)
+                        .map(|(index, bytes)| PublisherSourceUploadV1 { index, bytes })
+                        .collect(),
+                )
             } else {
                 let stored = storage.manifest(&id).ok_or(StatusCode::NOT_FOUND)?;
                 if !stored.payload_available() {
@@ -129,8 +149,10 @@ pub async fn read_source(
             bytes,
         )
             .into_response(),
+        Ok(Err(StatusCode::SERVICE_UNAVAILABLE)) | Err(_) => {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
         Ok(Err(status)) => (status, "native provider source rejected").into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
@@ -142,6 +164,16 @@ mod tests {
         query::store::LiveQueryStore,
         state::{State, World},
     };
+
+    #[test]
+    fn deferred_provider_source_is_retryable() {
+        use ProviderSourceAuthorizationErrorV1::{Deferred, Rejected};
+        assert_eq!(
+            source_authorization_status(Deferred),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(source_authorization_status(Rejected), StatusCode::FORBIDDEN);
+    }
 
     #[test]
     fn provider_source_controller_authentication_does_not_replace_native_source_policy() {

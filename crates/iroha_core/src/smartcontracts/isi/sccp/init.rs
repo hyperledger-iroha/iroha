@@ -10,12 +10,10 @@
 //! manufacture it. The epoch guard and pinned slash policy are checked before publication.
 
 use super::params::SccpPolicyError;
-use super::{Error, escrow, generations, parliament_iface, store};
+use super::{Error, escrow, generations, store};
 use crate::state::{StateReadOnly as _, StateTransaction, WorldReadOnly};
 use iroha_data_model::{
-    account::AccountId,
-    isi::sccp::InitializeSccpV1,
-    sccp::params::{SccpParameterContextV1, SccpParametersV1},
+    account::AccountId, isi::sccp::InitializeSccpV1, sccp::params::SccpParametersV1,
 };
 use iroha_sccp::v1::committee::{MAX_COMMITTEE_SIZE, MIN_COMMITTEE_SIZE};
 
@@ -34,10 +32,10 @@ fn refuse(reason: impl core::fmt::Display) -> Error {
 ///   Missing original monetary authority cannot be replaced by local configuration
 ///   or a pending transaction write; the Taira parameters require at least 21 d;
 /// * the lower bound of `fast_pause_hold_ms` reads the Parliament attempt latency through
-///   [`parliament_iface::parliament_sccp_attempt_latency_ms`]; while the Parliament pipeline
+///   `super::parliament_iface::parliament_sccp_attempt_latency_ms`; while the Parliament pipeline
 ///   provides none, that bound is deferred, never treated as met by a zero latency.
 ///
-/// TODO: WP-S5: require the attempt latency when the launch gate opens (§10.2).
+/// Parliament attempts and registration independently require a covered bound (§10.2).
 ///
 /// Retained generations keep their original validity and grace; a new parameter set cannot
 /// make those existing liabilities exceed the pinned staking delay.
@@ -57,9 +55,8 @@ pub fn check_parameters(
             }
             _ => SccpPolicyError::OriginalStakingSourceMismatch,
         })?;
-    // This covers every retained generation and the nonzero slash rule, even
-    // when SCCP value movement is disabled. The actual Parliament lower bound
-    // is then checked with its own current owner below.
+    // Check the same hold bound, retained generations and slash rule as restore,
+    // even when SCCP value movement is disabled.
     super::params::validate_staking_policy(&*state_transaction.world, parameters, policy)?;
     // The block-original authority remains mandatory, and an earlier accepted
     // monetary successor must also remain safe after this SCCP update. Check
@@ -81,13 +78,7 @@ pub fn check_parameters(
     for staking in [policy, current_policy] {
         super::params::validate_staking_custody(state_transaction.network_id(), staking)?;
     }
-    parameters
-        .validate_against(&SccpParameterContextV1 {
-            parliament_sccp_attempt_latency_ms:
-                parliament_iface::parliament_sccp_attempt_latency_ms(),
-            unbonding_delay_ms: policy.unbonding_delay_ms,
-        })
-        .map_err(Into::into)
+    Ok(())
 }
 
 /// Execute `InitializeSccpV1`.
@@ -173,7 +164,7 @@ mod tests {
     use iroha_data_model::{
         bridge::SccpNetworkV1,
         parameter::{Parameter, system::SumeragiNposParameters},
-        sccp::{params::SccpParametersError, registry::SCCP_ROUTE_NETWORKS_V1},
+        sccp::params::SccpParametersError,
     };
     use mv::storage::StorageReadOnly as _;
 
@@ -336,15 +327,15 @@ mod tests {
             (1, 4_000, 4_000)
         );
         assert_eq!(generation.keys.len(), original.committee.len());
-        assert_eq!(SCCP_ROUTE_NETWORKS_V1.len(), 4, "four route escrows");
-        for network in SCCP_ROUTE_NETWORKS_V1 {
+        for network in escrow::BASELINE_ROUTES {
             let route = store::routes::get(&*stx.world, &network).expect("route");
             assert!(route.revisions.is_empty(), "genesis registers no route");
         }
-        assert_eq!(
-            store::routes::len(&*stx.world),
-            SCCP_ROUTE_NETWORKS_V1.len()
-        );
+        assert_eq!(store::routes::len(&*stx.world), 4);
+        let kusd = SccpNetworkV1::TonTestnetKusd;
+        assert!(store::routes::get(&*stx.world, &kusd).is_none());
+        let account = escrow::escrow_account(stx.network_id(), kusd).unwrap();
+        assert!(stx.world.account(&account).is_err());
         assert!(store::routes::get(&*stx.world, &SccpNetworkV1::SoraTaira).is_none());
         let again = refusal(execute_initialize(instruction, &authority(1), &mut stx));
         assert!(again.contains("already initialized"), "{again}");
@@ -452,7 +443,10 @@ mod tests {
         );
         // The Parliament latency is unavailable: the lower bound of the hold is deferred, so
         // the smallest hold the other rules admit passes.
-        assert_eq!(parliament_iface::parliament_sccp_attempt_latency_ms(), None);
+        assert_eq!(
+            super::super::parliament_iface::release_latency_floor_ms(),
+            None
+        );
         let mut short_hold = defaults;
         short_hold.fast_pause_hold_ms = 2 * short_hold.fast_pause_renew_lead_ms;
         assert_eq!(check_parameters(&stx, &short_hold), Ok(()));

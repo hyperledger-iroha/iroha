@@ -40,7 +40,7 @@ function activation() {
       logo: null,
       metadata: {},
       balance_scope_policy: "DataspaceRestricted",
-      owning_domain: "retail.bpng",
+      owning_domain: "banka.paynet",
     },
     policy: {
       asset_definition_id: ASSET_DEFINITION_ID,

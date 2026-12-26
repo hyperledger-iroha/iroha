@@ -42,8 +42,8 @@ fn assert_same_refusal(prefix: &Prefix, proof: &SumeragiFinalityProof) {
 
 #[test]
 fn exact_tip_and_alternate_certificate_keep_native_placement_results() {
-    let chain = Chain::new(&[(0..4, 3), (0..7, 7)], 5);
-    for height in [1, 2, 3, 4] {
+    let chain = Chain::rotating(8);
+    for height in 1..=7 {
         let checkpoint = chain.verifier_at(height).checkpoint().clone();
         let mut prefix = Prefix::new(&checkpoint).unwrap();
         let expected =

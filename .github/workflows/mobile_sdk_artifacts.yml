@@ -92,6 +92,7 @@ on:
       - "crates/kotodama_lang/src/samples/native_escrow.ko"
       - "crates/kotodama_lang/src/samples/native_escrow.to"
       - "crates/sorafs_manifest/**"
+      - "fixtures/kagemusha/**"
       - "fixtures/sorafs_manifest/appeal_finance/**"
       - "fixtures/sorafs_manifest/governance/**"
       - "fixtures/sorafs_manifest/reference_sdk/**"
@@ -198,7 +199,7 @@ jobs:
         run: python3 -I -S -B scripts/tests/validate_norito_bridge_xcframework_test.py
       - name: Shared output lock fixtures
         run: python3 -I -S -B scripts/tests/exec_with_file_lock_test.py
-      - name: Host native ABI-33 artifact checker fixtures
+      - name: Host native ABI artifact checker fixtures
         run: python3 -B -m pytest -q scripts/tests/check_native_sdk_artifact_test.py
       - name: Android app native archive authenticator fixtures
         run: python3 -I -B scripts/tests/check_android_app_native_archive_test.py
@@ -300,12 +301,13 @@ jobs:
           swift_scratch_dir="$RUNNER_TEMP/iroha-mobile-swift-build"
           mkdir -p "$artifact_dir" "$build_dir" "$swift_scratch_dir"
           test ! -e "$package_dir"
-          echo "MOBILE_SDK_APPLE_ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"
-          echo "MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT=1" >> "$GITHUB_ENV"
-          echo "NORITO_BRIDGE_OUT_DIR=$artifact_dir" >> "$GITHUB_ENV"
-          echo "NORITO_BRIDGE_BUILD_DIR=$build_dir" >> "$GITHUB_ENV"
-          echo "MOBILE_SDK_PACKAGE_OUT_DIR=$package_dir" >> "$GITHUB_ENV"
-          echo "MOBILE_SDK_SWIFT_SCRATCH_DIR=$swift_scratch_dir" >> "$GITHUB_ENV"
+          printf '%s\n' \
+            "MOBILE_SDK_APPLE_ARTIFACT_DIR=$artifact_dir" \
+            "MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT=1" \
+            "NORITO_BRIDGE_OUT_DIR=$artifact_dir" \
+            "NORITO_BRIDGE_BUILD_DIR=$build_dir" \
+            "MOBILE_SDK_PACKAGE_OUT_DIR=$package_dir" \
+            "MOBILE_SDK_SWIFT_SCRATCH_DIR=$swift_scratch_dir" >> "$GITHUB_ENV"
       - name: Install Apple Rust targets
         run: |
           rustup_source="$(command -v rustup)"
@@ -330,12 +332,13 @@ jobs:
           cargo_target="$(python3 -I -S -B -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$cargo_target")"
           rustc_path="$("$MOBILE_SDK_RUSTUP_BINARY" which --toolchain 1.99.1 rustc)"
           rustdoc_path="$("$MOBILE_SDK_RUSTUP_BINARY" which --toolchain 1.99.1 rustdoc)"
-          echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
-          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_DIR=$cargo_target" >> "$GITHUB_ENV"
-          echo "RUSTC=$rustc_path" >> "$GITHUB_ENV"
-          echo "RUSTDOC=$rustdoc_path" >> "$GITHUB_ENV"
+          printf '%s\n' \
+            "CARGO_BUILD_JOBS=1" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_NET_OFFLINE=true" \
+            "CARGO_TARGET_DIR=$cargo_target" \
+            "RUSTC=$rustc_path" \
+            "RUSTDOC=$rustdoc_path" >> "$GITHUB_ENV"
       - name: Make reviewed Iroha source read-only
         run: chmod -R a-w "$GITHUB_WORKSPACE"
       - name: Materialize the authenticated external Apple Cargo lock
@@ -519,13 +522,14 @@ jobs:
           cargo_target="$(python3 -I -S -B -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$cargo_target")"
           rustc_path="$(rustup which --toolchain 1.99.1 rustc)"
           rustdoc_path="$(rustup which --toolchain 1.99.1 rustdoc)"
-          echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
-          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_DIR=$cargo_target" >> "$GITHUB_ENV"
-          echo "IROHA_NATIVE_LIBRARY_PATH=$cargo_target/debug" >> "$GITHUB_ENV"
-          echo "RUSTC=$rustc_path" >> "$GITHUB_ENV"
-          echo "RUSTDOC=$rustdoc_path" >> "$GITHUB_ENV"
+          printf '%s\n' \
+            "CARGO_BUILD_JOBS=1" \
+            "CARGO_INCREMENTAL=0" \
+            "CARGO_NET_OFFLINE=true" \
+            "CARGO_TARGET_DIR=$cargo_target" \
+            "IROHA_NATIVE_LIBRARY_PATH=$cargo_target/debug" \
+            "RUSTC=$rustc_path" \
+            "RUSTDOC=$rustdoc_path" >> "$GITHUB_ENV"
       - name: Prepare external Android build and artifact roots
         run: |
           artifact_dir="$RUNNER_TEMP/iroha-mobile-android-artifacts"
@@ -537,12 +541,13 @@ jobs:
           package_dir="$RUNNER_TEMP/iroha-mobile-sdk-package"
           mkdir -p "$artifact_dir" "$gradle_home" "$project_cache" "$gradle_tmp" "$java_sorafs_tmp" "$maven_repo"
           test ! -e "$package_dir"
-          echo "MOBILE_SDK_ANDROID_ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"
-          echo "MOBILE_SDK_ANDROID_MAVEN_REPO_DIR=$maven_repo" >> "$GITHUB_ENV"
-          echo "MOBILE_SDK_ANDROID_PROJECT_CACHE_DIR=$project_cache" >> "$GITHUB_ENV"
-          echo "MOBILE_SDK_ANDROID_GRADLE_TMP_DIR=$gradle_tmp" >> "$GITHUB_ENV"
-          echo "MOBILE_SDK_PACKAGE_OUT_DIR=$package_dir" >> "$GITHUB_ENV"
-          echo "GRADLE_USER_HOME=$gradle_home" >> "$GITHUB_ENV"
+          printf '%s\n' \
+            "MOBILE_SDK_ANDROID_ARTIFACT_DIR=$artifact_dir" \
+            "MOBILE_SDK_ANDROID_MAVEN_REPO_DIR=$maven_repo" \
+            "MOBILE_SDK_ANDROID_PROJECT_CACHE_DIR=$project_cache" \
+            "MOBILE_SDK_ANDROID_GRADLE_TMP_DIR=$gradle_tmp" \
+            "MOBILE_SDK_PACKAGE_OUT_DIR=$package_dir" \
+            "GRADLE_USER_HOME=$gradle_home" >> "$GITHUB_ENV"
       - name: Build host SoraFS reference native bridge
         run: |
           set -euo pipefail

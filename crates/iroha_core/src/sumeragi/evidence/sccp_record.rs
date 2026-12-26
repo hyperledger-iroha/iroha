@@ -28,9 +28,8 @@ enum Fields {
 }
 struct DecodedFields {
     // TODO(S8): replace this cumulative decoder allowance with exact original layout
-    // charges for the record Box, both offender Vecs, every AccountId controller/key
-    // and all temporary JSON/I105 work. This needs a shared admitted AccountId JSON
-    // owner; the existing account APIs only fund clones of an already-decoded value.
+    // charges for the record Box, both offender Vecs, compact peer keys and all
+    // temporary JSON/I105 work. Account IDs live inline in the offender vector.
     fields: ManuallyDrop<EvidenceRecordBodyFields>,
     allowance: ManuallyDrop<AllocationReservation>,
 }
@@ -587,8 +586,8 @@ pub fn prepare_claim(
             safety_violation: true,
         },
     };
-    // SAFETY: the exact record Box, both Vec backings, every account clone and compact
-    // peer key have original charges in the ledger; fields own no other allocations.
+    // SAFETY: the record Box, both Vec backings and each compact peer key have
+    // original ledger charges. Account IDs are inline in the offender vector.
     #[allow(unsafe_code)]
     let fields = unsafe { RetainedPayload::try_new(fields, ledger, budget) }.map_err(
         |(fields, ledger, _)| {

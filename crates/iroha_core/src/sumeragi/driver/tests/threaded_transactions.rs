@@ -371,6 +371,7 @@ fn start_leader_kernel() -> (
         params: ChainParams::default(),
     };
     let (kernel, _) = Kernel::start(KernelStart {
+        body_custody: crate::sumeragi::driver::custody::BodyCustody::unbounded(),
         allocation_budget: super::super::test_budget(),
         local: LocalParams::default(),
         init: Init {

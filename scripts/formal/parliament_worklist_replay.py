@@ -58,8 +58,18 @@ LEAN = '''import ParliamentUpgrade.WorklistSource
 
 open ParliamentUpgrade Iroha.Isi.Runtime.ChangeSets
 
-private def record (id effective : Nat) (status : Status) : Record :=
-  ⟨⟨id, 1, .universal, effective, 2, 3, false, [], []⟩, status, 0, 0, 0, ⟨0, 0, 0⟩, []⟩
+-- Worklist selection reads only the map key, effective height and status.
+private def record (id effective : Nat) (status : Status) : Record := {
+  changeSet := {
+    id, network := 1, root := .universal, effective, predecessor := 2, successor := 3
+    disables := false, spartan := false, named := [], wires := [] }
+  status
+  proposedMs := 0
+  approvedHeight := 0
+  approvedMs := 0
+  notice := ⟨0, 0, 0⟩
+  window := 1
+  attestations := [] }
 
 private def emitWorklist (index height : Nat) (table : Worklist.Table) : IO Unit := do
   let items := (Worklist.keys height table).map fun (effective, key) => s!"{effective}:{key}"

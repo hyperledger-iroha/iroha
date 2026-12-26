@@ -6,7 +6,7 @@ use eyre::{Result, eyre};
 use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
 
 // At most four candidate frames and worker stacks per observer, even for a stale cursor.
-const MAX_READY: u64 = 4;
+pub(super) const MAX_READY: u64 = 4;
 
 /// Visit a contiguous ready range. Stop on a gap or refusal, dropping every later candidate.
 /// The common single-height case needs no thread, wait for a batch, or extra request.

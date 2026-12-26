@@ -56,7 +56,7 @@ fn initial_executor_soracloud_host_lifecycle_preserves_exact_validator_authority
     };
     let mut wrong_peer = advert.clone();
     wrong_peer.capability.peer_id =
-        PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+        PeerId::from(iroha_test_samples::BOB_KEYPAIR.public_key().clone()).to_string();
     wrong_peer.provenance = inrou_host_advertise_provenance(&wrong_peer.capability);
     assert_initial_soracloud_core_denial(
         execute_initial_soracloud(wrong_peer, &ALICE_ID, &mut stx).unwrap_err(),
@@ -114,10 +114,16 @@ fn initial_executor_soracloud_host_lifecycle_preserves_exact_validator_authority
     execute_initial_soracloud(isi::ReconcileSoracloudInrouPlacements, &ALICE_ID, &mut stx)?;
     let withdrawal = isi::WithdrawSoracloudInrouHost {
         validator_account_id: ALICE_ID.clone(),
-        provenance: inrou_host_withdraw_provenance_for(&ALICE_KEYPAIR, &ALICE_ID),
+        advertised_at_ms: capability.advertised_at_ms,
+        provenance: inrou_host_withdraw_provenance_for(
+            &ALICE_KEYPAIR,
+            &ALICE_ID,
+            capability.advertised_at_ms,
+        ),
     };
     let mut forged_withdrawal = withdrawal.clone();
-    forged_withdrawal.provenance = inrou_host_withdraw_provenance_for(&BOB_KEYPAIR, &ALICE_ID);
+    forged_withdrawal.provenance =
+        inrou_host_withdraw_provenance_for(&BOB_KEYPAIR, &ALICE_ID, capability.advertised_at_ms);
     let error = execute_initial_soracloud(forged_withdrawal, &ALICE_ID, &mut stx).unwrap_err();
     assert!(
         matches!(error, ValidationFail::InstructionFailed(_)),
@@ -132,7 +138,7 @@ fn initial_executor_soracloud_host_lifecycle_preserves_exact_validator_authority
         stx.world
             .soracloud_inrou_host_capabilities
             .get(&ALICE_ID)
-            .is_none()
+            .is_some_and(SoraInrouHostCapabilityRecordV1::is_withdrawn)
     );
     Ok(())
 }
@@ -302,5 +308,244 @@ fn initial_executor_soracloud_roles_preserve_exact_permission_payloads_and_deleg
             .account_permissions_iter(&CARPENTER_ID)?
             .any(|actual| actual == &fhe)
     );
+    Ok(())
+}
+
+#[test]
+fn initial_executor_soracloud_service_grant_enforces_scope_and_retirement()
+-> Result<(), eyre::Report> {
+    use crate::runtime::soracloud_service_permission as governed;
+    use iroha_data_model::runtime::definition::{RestrictionEntryV1, RestrictionV1};
+
+    initial_permissioned_soracloud_state!(kura, state);
+    let baseline = state.view().world().runtime_selection().clone();
+    assert!(!governed::selected(&baseline));
+    governed::activate_for_testing(&state.world).map_err(eyre::Report::msg)?;
+    assert!(governed::activate_for_testing(&state.world).is_err());
+    initial_soracloud_transaction!(state, header, block, stx);
+    let current = stx.world.runtime_selection().clone();
+    assert!(governed::active(&current));
+    let mut restricted = current.clone();
+    restricted.restrictions.push(RestrictionEntryV1 {
+        definition: governed::descriptor().id().unwrap(),
+        restriction: RestrictionV1::AdmissionClosed(3),
+    });
+    assert!(governed::selected(&restricted));
+    assert!(!governed::active(&restricted));
+    for account in [BOB_ID.clone(), CARPENTER_ID.clone()] {
+        Register::account(Account::new(account)).execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    }
+    let bundle = sample_bundle("single_service", "1.0.0", 0);
+    let name = &bundle.service.service_name;
+    let scope = ServiceOperation::Config.token(name);
+    let issue = Grant::account_permission(scope.clone(), BOB_ID.clone());
+    assert!(execute_initial_soracloud(issue.clone(), &ALICE_ID, &mut stx).is_err());
+    isi::DeploySoracloudService {
+        bundle: bundle.clone(),
+        initial_service_configs: BTreeMap::new(),
+        initial_service_secrets: BTreeMap::new(),
+        precondition: SoraServiceMutationPreconditionV1::ServiceAbsent,
+        provenance: bundle_provenance(&bundle),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    assert!(governed::guard_role_grant(&stx.world, &scope).is_err());
+    for payload in [
+        Json::new(()),
+        Json::new(vec![name.to_string(), "admin".to_owned()]),
+    ] {
+        let invalid = Permission::new(governed::NAME.into(), payload);
+        assert!(
+            execute_initial_soracloud(
+                Grant::account_permission(invalid, BOB_ID.clone()),
+                &ALICE_ID,
+                &mut stx,
+            )
+            .is_err()
+        );
+    }
+    execute_initial_soracloud(issue, &ALICE_ID, &mut stx)?;
+    assert!(governed::check_transition(&stx.world, &current, &baseline).is_err());
+    assert!(governed::check_transition(&stx.world, &baseline, &current).is_err());
+    assert!(
+        execute_initial_soracloud(
+            Grant::account_permission(scope.clone(), CARPENTER_ID.clone()),
+            &BOB_ID,
+            &mut stx,
+        )
+        .is_err()
+    );
+    for op in [
+        ServiceOperation::Secret,
+        ServiceOperation::Release,
+        ServiceOperation::State,
+    ] {
+        assert!(require_service_operation(&BOB_ID, name, op, &stx).is_err());
+    }
+    assert!(
+        require_service_operation(
+            &BOB_ID,
+            &"another_service".parse()?,
+            ServiceOperation::Config,
+            &stx,
+        )
+        .is_err()
+    );
+    let value = Json::new(true);
+    let payload = iroha_data_model::soracloud::encode_set_service_config_provenance_payload(
+        name.as_ref(),
+        "runtime/verbose",
+        &value,
+    )?;
+    let write = isi::SetSoracloudServiceConfig {
+        service_name: name.clone(),
+        config_name: "runtime/verbose".to_owned(),
+        value_json: value,
+        provenance: ManifestProvenance {
+            signer: BOB_KEYPAIR.public_key().clone(),
+            signature: checked_signature(BOB_KEYPAIR.private_key(), &payload),
+        },
+    };
+    execute_initial_soracloud(write.clone(), &BOB_ID, &mut stx)?;
+    let cleanup: Permission =
+        iroha_executor_data_model::permission::parameter::CanSetParameters.into();
+    Grant::account_permission(cleanup, CARPENTER_ID.clone())
+        .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    assert!(
+        execute_initial_soracloud(
+            Grant::account_permission(ServiceOperation::Secret.token(name), BOB_ID.clone()),
+            &CARPENTER_ID,
+            &mut stx,
+        )
+        .is_err()
+    );
+    stx.world.account_permissions.remove(ALICE_ID.clone());
+    execute_initial_soracloud(
+        Revoke::account_permission(scope, BOB_ID.clone()),
+        &CARPENTER_ID,
+        &mut stx,
+    )?;
+    assert_initial_soracloud_core_denial(
+        execute_initial_soracloud(write, &BOB_ID, &mut stx).unwrap_err(),
+        CAN_MANAGE_SORACLOUD_PERMISSION,
+    );
+    governed::check_transition(&stx.world, &current, &baseline).map_err(eyre::Report::msg)?;
+    Ok(())
+}
+
+#[test]
+fn soracloud_delegated_release_cannot_reallocate_hosting_or_change_capabilities() {
+    let baseline = sample_bundle("single_service", "1.0.0", 0);
+    let mut candidate = sample_bundle("single_service", "1.1.0", 0);
+    enforce_service_release_scope(&baseline, &candidate, true).unwrap();
+    candidate.container.capabilities.allow_state_writes =
+        !baseline.container.capabilities.allow_state_writes;
+    assert!(enforce_service_release_scope(&baseline, &candidate, true).is_err());
+    assert!(enforce_service_release_scope(&candidate, &baseline, true).is_err());
+    enforce_service_release_scope(&baseline, &candidate, false).unwrap();
+    candidate.container.capabilities = baseline.container.capabilities.clone();
+    candidate.service.economics.prepaid_runtime_balance = "99999".parse().unwrap();
+    assert!(enforce_service_release_scope(&baseline, &candidate, true).is_err());
+}
+
+#[test]
+fn initial_executor_soracloud_release_scope_requires_separate_material_authority()
+-> Result<(), eyre::Report> {
+    use crate::runtime::soracloud_service_permission as governed;
+    use iroha_data_model::runtime::definition::{RestrictionEntryV1, RestrictionV1};
+
+    initial_permissioned_soracloud_state!(kura, state);
+    governed::activate_for_testing(&state.world).map_err(eyre::Report::msg)?;
+    initial_soracloud_transaction!(state, header, block, stx);
+    Register::account(Account::new(BOB_ID.clone()))
+        .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    let current = sample_bundle("delegated_code", "1.0.0", 0);
+    let service = &current.service.service_name;
+    let release = ServiceOperation::Release.token(service);
+    isi::DeploySoracloudService {
+        bundle: current.clone(),
+        initial_service_configs: BTreeMap::new(),
+        initial_service_secrets: BTreeMap::new(),
+        precondition: SoraServiceMutationPreconditionV1::ServiceAbsent,
+        provenance: bundle_provenance(&current),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    execute_initial_soracloud(
+        Grant::account_permission(release.clone(), BOB_ID.clone()),
+        &ALICE_ID,
+        &mut stx,
+    )?;
+    let candidate = sample_bundle("delegated_code", "1.1.0", 0);
+    let precondition = exact_service_revision_precondition(&current, 1);
+    let upgrade = |configs: BTreeMap<String, Json>, secrets: BTreeMap<String, SecretEnvelopeV1>| {
+        let payload = iroha_data_model::soracloud::encode_bundle_with_materials_provenance_payload(
+            &candidate,
+            &configs,
+            &secrets,
+            &precondition,
+        )
+        .expect("signed revision");
+        isi::UpgradeSoracloudService {
+            bundle: candidate.clone(),
+            initial_service_configs: configs,
+            initial_service_secrets: secrets,
+            precondition: precondition.clone(),
+            provenance: ManifestProvenance {
+                signer: BOB_KEYPAIR.public_key().clone(),
+                signature: checked_signature(BOB_KEYPAIR.private_key(), &payload),
+            },
+        }
+    };
+    for forbidden in [
+        upgrade(
+            BTreeMap::from([("runtime/verbose".to_owned(), Json::new(true))]),
+            BTreeMap::new(),
+        ),
+        upgrade(
+            BTreeMap::new(),
+            BTreeMap::from([("runtime/key".to_owned(), sample_service_secret_envelope())]),
+        ),
+    ] {
+        assert_initial_soracloud_core_denial(
+            execute_initial_soracloud(forbidden, &BOB_ID, &mut stx).unwrap_err(),
+            CAN_MANAGE_SORACLOUD_PERMISSION,
+        );
+    }
+    execute_initial_soracloud(upgrade(BTreeMap::new(), BTreeMap::new()), &BOB_ID, &mut stx)?;
+    assert_eq!(
+        stx.world
+            .soracloud_service_deployments
+            .get(service)
+            .unwrap()
+            .current_service_version,
+        "1.1.0"
+    );
+    stx.apply();
+    block.commit_world_overlay_for_testing()?;
+
+    let mut selected = state.world.block();
+    selected
+        .runtime_selection
+        .get_mut()
+        .restrictions
+        .push(RestrictionEntryV1 {
+            definition: governed::descriptor().id().unwrap(),
+            restriction: RestrictionV1::CompletionOnly(3),
+        });
+    selected.commit();
+    initial_soracloud_transaction_at_height!(state, next_header, restricted, tx, 3);
+    assert!(require_service_operation(&BOB_ID, service, ServiceOperation::Release, &tx).is_err());
+    assert!(
+        execute_initial_soracloud(
+            Grant::account_permission(ServiceOperation::Config.token(service), BOB_ID.clone()),
+            &ALICE_ID,
+            &mut tx,
+        )
+        .is_err()
+    );
+    execute_initial_soracloud(
+        Revoke::account_permission(release, BOB_ID.clone()),
+        &ALICE_ID,
+        &mut tx,
+    )?;
     Ok(())
 }

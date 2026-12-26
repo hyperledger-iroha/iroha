@@ -36,15 +36,13 @@ pub fn home_dataspace(
     definition: &AssetDefinition,
 ) -> Result<Option<DataSpaceId>, ParseError> {
     let direct = world.asset_definition_dataspace(definition.id())?;
-    Ok(
-        match AssetDefinitionHome::from_definition(definition, direct)? {
-            AssetDefinitionHome::Global => Some(DataSpaceId::UNIVERSAL),
-            AssetDefinitionHome::Dataspace(dataspace) => Some(dataspace),
-            AssetDefinitionHome::Domain(domain) => {
-                catalog_dataspace_id(world.dataspace_catalog(), domain.dataspace().as_ref())
-            }
-        },
-    )
+    AssetDefinitionHome::validate_definition(definition, direct)?;
+    Ok(match definition.owning_domain() {
+        Some(domain) => {
+            catalog_dataspace_id(world.dataspace_catalog(), domain.dataspace().as_ref())
+        }
+        None => Some(direct.unwrap_or(DataSpaceId::UNIVERSAL)),
+    })
 }
 
 /// Home that confines every balance of `definition`, if any.
@@ -100,7 +98,7 @@ mod tests {
             NonZeroU32::new(3).unwrap(),
             vec![
                 lane(0, "core", 0, LaneVisibility::Public),
-                lane(1, "bpng", 5, LaneVisibility::Public),
+                lane(1, "bank", 5, LaneVisibility::Public),
                 lane(2, "cbsi", 6, LaneVisibility::Restricted),
             ],
         )
@@ -127,7 +125,7 @@ mod tests {
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
                 id: DataSpaceId::new(5),
-                alias: "bpng".to_owned(),
+                alias: "bank".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
@@ -152,7 +150,7 @@ mod tests {
         let domain_kina = build(
             "kina",
             AssetBalancePolicy::DataspaceRestricted,
-            Some(DomainId::try_new("cash", "bpng").unwrap()),
+            Some(DomainId::try_new("cash", "bank").unwrap()),
         );
         let universal_points = build(
             "points",
@@ -212,5 +210,13 @@ mod tests {
         // A restricted domainless definition without its row has no coherent home.
         let homeless = build("homeless", AssetBalancePolicy::DataspaceRestricted, None);
         assert!(home_dataspace(&view, &homeless).is_err());
+        // The direct row and an owning domain are mutually exclusive, even
+        // when both would resolve to the same data space.
+        let conflict = build(
+            "sbd",
+            AssetBalancePolicy::DataspaceRestricted,
+            Some(DomainId::try_new("cash", "cbsi").unwrap()),
+        );
+        assert!(home_dataspace(&view, &conflict).is_err());
     }
 }

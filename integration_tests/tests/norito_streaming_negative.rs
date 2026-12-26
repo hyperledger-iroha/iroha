@@ -4,9 +4,8 @@ use iroha_config::parameters::actual;
 use iroha_core::streaming::{KeyUpdateSpec, StreamingProcessError};
 use iroha_crypto::{Algorithm, KeyPair};
 use norito::streaming::{
-    BUNDLED_RANS_GPU_BUILD_AVAILABLE, CapabilityFlags, CapabilityRole, ControlFrame,
-    EncryptionSuite, EntropyMode, FecScheme, ManifestV1, Multiaddr, PrivacyCapabilities,
-    PrivacyRelay, PrivacyRoute, StreamMetadata,
+    CapabilityFlags, CapabilityRole, ControlFrame, EncryptionSuite, EntropyMode, FecScheme,
+    ManifestV1, Multiaddr, PrivacyCapabilities, PrivacyRelay, PrivacyRoute, StreamMetadata,
     codec::{BaselineManifestParams, ManifestError},
 };
 #[test]
@@ -152,13 +151,8 @@ fn bundled_manifest_checksum_mismatch_detected() {
     ));
 }
 #[test]
+#[ignore = "needs norito built with GPU bundles: --features norito/codec-gpu-metal (or -cuda)"]
 fn gpu_bundled_manifest_requires_negotiated_acceleration_flag() {
-    if !BUNDLED_RANS_GPU_BUILD_AVAILABLE {
-        eprintln!(
-            "skipping gpu_bundled_manifest_requires_negotiated_acceleration_flag: GPU bundle acceleration unavailable"
-        );
-        return;
-    }
     let vector = streaming::bundled_test_vector();
     let mut manifest = vector.manifest.clone();
     manifest.entropy_mode = EntropyMode::RansBundled;
@@ -279,13 +273,8 @@ fn cpu_accelerated_bundled_manifest_advertises_acceleration_bit() {
     );
 }
 #[test]
+#[ignore = "needs norito built with GPU bundles: --features norito/codec-gpu-metal (or -cuda)"]
 fn gpu_accelerated_bundled_manifest_advertises_acceleration_bit() {
-    if !BUNDLED_RANS_GPU_BUILD_AVAILABLE {
-        eprintln!(
-            "skipping gpu_accelerated_bundled_manifest_advertises_acceleration_bit: GPU bundle acceleration unavailable"
-        );
-        return;
-    }
     let vector = streaming::bundled_test_vector();
     let handle = streaming::bundled_streaming_handle_with_accel(4, actual::BundleAcceleration::Gpu);
     let (_publisher_keys, viewer_keys) = streaming::test_keypairs();

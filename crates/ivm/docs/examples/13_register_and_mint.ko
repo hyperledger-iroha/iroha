@@ -13,7 +13,9 @@ seiyaku RegisterAndMint {
             owning_domain: DomainId::parse("default.universal"),
         );
         // Mint 250 ROSE to Alice; `Mintable::Once` rejects any later mint.
-        let to = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
+        let to = AccountId::parse(
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        );
         ledger::asset::mint(account: to, asset_definition: asset, amount: 250);
     }
 }

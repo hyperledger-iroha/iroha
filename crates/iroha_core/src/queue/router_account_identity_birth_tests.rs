@@ -483,26 +483,20 @@ fn account_identity_birth_mixed_cross_dataspace_body_keeps_explicit_refusal() {
     assert!(rule_matches(&router.policy.rules[0], &tx, Some(&view)).unwrap());
 }
 
+/// The registration of a one-member multisig whose member is the authority's
+/// key, `member` (the fixture keeps the key that made the authority's ID).
 fn account_identity_birth_multisig_instruction(
-    member: &AccountId,
+    member: &iroha_crypto::PublicKey,
     home_domain: Option<DomainId>,
 ) -> InstructionBox {
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     use iroha_executor_data_model::isi::multisig::{MultisigRegister, MultisigSpec};
 
-    let policy = MultisigPolicy::new(
-        1,
-        vec![MultisigMember::new(member.try_signatory().unwrap().clone(), 1).unwrap()],
-    )
-    .unwrap();
-    let account = AccountId::new_multisig(policy);
-    let spec = MultisigSpec {
-        signatories: BTreeMap::from([(member.clone(), 1)]),
-        quorum: std::num::NonZeroU16::new(1).unwrap(),
-        transaction_ttl_ms: std::num::NonZeroU64::new(3_600_000).unwrap(),
-    };
+    let policy =
+        MultisigPolicy::new(1, vec![MultisigMember::new(member.clone(), 1).unwrap()]).unwrap();
+    let spec = MultisigSpec::new(policy, std::num::NonZeroU64::new(3_600_000).unwrap());
     // This conversion is the API's actual signed CustomInstruction wrapper.
-    MultisigRegister::with_account(account, home_domain, spec)
+    MultisigRegister::from_spec(home_domain, spec)
         .with_uaid(Some(UniversalAccountId::from_hash(Hash::new(
             b"company-account-identity-birth",
         ))))
@@ -518,7 +512,8 @@ fn account_identity_birth_multisig_custom_wrapper_keeps_root_agreement() {
             }
             let (state, router, authority, signer, target) =
                 account_identity_birth_fixture(private_root, multiscope, false);
-            let registration = account_identity_birth_multisig_instruction(&authority, None);
+            let registration =
+                account_identity_birth_multisig_instruction(signer.public_key(), None);
             assert!(registration.as_any().is::<CustomInstruction>());
             for body in [
                 vec![registration.clone()],
@@ -574,7 +569,7 @@ fn account_identity_birth_multisig_excludes_home_domain_and_nonbirth_bodies() {
     use iroha_executor_data_model::isi::multisig::{MultisigCancel, MultisigInvalidateOutstanding};
 
     let (state, router, authority, signer, _) = account_identity_birth_fixture(false, true, false);
-    let registration = account_identity_birth_multisig_instruction(&authority, None);
+    let registration = account_identity_birth_multisig_instruction(signer.public_key(), None);
     let proposal_instructions: Vec<InstructionBox> = vec![
         Register::domain(Domain::new(
             DomainId::try_new("merchant", "paynet").unwrap(),
@@ -584,7 +579,7 @@ fn account_identity_birth_multisig_excludes_home_domain_and_nonbirth_bodies() {
     let hash = HashOf::new(&proposal_instructions);
     let bodies = [
         vec![account_identity_birth_multisig_instruction(
-            &authority,
+            signer.public_key(),
             Some(DomainId::try_new("merchant", "paynet").unwrap()),
         )],
         vec![registration.clone(), proposal_instructions[0].clone()],
@@ -651,7 +646,7 @@ fn account_identity_birth_multisig_excludes_home_domain_and_nonbirth_bodies() {
 fn account_identity_birth_multisig_typed_policy_and_original_decode_refusal_survive() {
     let (mut state, router, authority, signer, _) =
         account_identity_birth_fixture(false, true, false);
-    let instruction = account_identity_birth_multisig_instruction(&authority, None);
+    let instruction = account_identity_birth_multisig_instruction(signer.public_key(), None);
     let selector = Instruction::id(&*instruction).to_owned();
     let mut policy = router.policy.as_ref().clone();
     policy.rules.insert(
@@ -716,6 +711,7 @@ fn account_identity_birth_multisig_typed_policy_and_original_decode_refusal_surv
                     &view.nexus().dataspace_catalog,
                     view.world(),
                     Some(0),
+                    None,
                 )
                 .is_err()
             );

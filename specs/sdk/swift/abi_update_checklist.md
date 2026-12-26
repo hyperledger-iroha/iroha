@@ -82,8 +82,8 @@ planned for v1). Examples:
    endpoints:
    - `getRuntimeMetrics`, `getRuntimeAbiActive`, `getRuntimeAbiHash`,
      `listRuntimeUpgrades`, `proposeRuntimeUpgrade(changeSet:provenance:)`,
-     `cancelRuntimeUpgrade(idHex:)`. Activation is automatic at the start of a change
-     set's effective height; there is no activation request.
+     `cancelRuntimeUpgrade(idHex:)`. Activation is automatic at block start within
+     the frozen support window. There is no activation request.
    - Confirm async + completion-handler variants decode and encode the new fields.
 3. **Bridge enforcement.** If the ABI introduces new bridge calls or metadata,
    update `IrohaSwift/Sources/IrohaSwift/NativeBridge.swift` and, when relevant,

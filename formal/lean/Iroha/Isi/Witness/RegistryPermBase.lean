@@ -21,7 +21,7 @@ deriving instance Inhabited for Tables
 def bob : AccountId := ⟨2⟩
 
 def feeCodec : Fee.Codec :=
-  ⟨fun _ => none, fun _ => none, fun _ => none, fun _ => none,
+  ⟨fun _ => none, fun _ => none, fun _ => none,
    ⟨fun _ _ => default, fun _ => default, fun _ _ _ => default, fun _ _ => default,
     fun _ _ => default, fun _ _ _ _ => default, fun _ _ _ _ => default,
     fun _ _ _ _ _ _ _ => default⟩,
@@ -31,16 +31,17 @@ def feeCodec : Fee.Codec :=
 def permSpecial : Special :=
   ⟨dir0, trigState, [], none, fun _ _ => ⟨"", []⟩, ⟨fun _ => none, fun _ => none, fun _ => alice⟩,
    fun _ => none, fun _ => none, fun _ => none, fun _ => none, 0, fun _ => "", fun _ => none,
-   fun _ => false, fun _ => none, [], [], 0, none, fun _ => none, fun _ => none, fun _ => none⟩
+   fun _ => false, fun _ => none, [], [], 0, 1, none, fun _ => none, fun _ => none, fun _ => none⟩
 
 def permState : Iroha.Isi.Registry.Permissions.State :=
   {toTables := ⟨fun _ => false, fun _ _ => none, fun _ => none⟩,
    special := permSpecial, names := default, reads := default, gateway := default,
-   fee := ⟨default, feeCodec, fun _ => false⟩,
+   fee := ⟨default, feeCodec, ⟨none, fun _ => false, fun _ => 0⟩⟩,
    height := 5, committedHashes := 3,
    domainOwner := fun _ => none, definitionOwner := fun _ => none, nftOwner := fun _ => none,
    aliasOwner := fun _ => none, roleName := fun _ => "operators",
-   sorafsProfile := some none, sorafsClosure := 0, declared := fun _ => false}
+   sorafsProfile := some none, sorafsClosure := 0, serviceExists := fun _ => false,
+   declared := fun _ => false}
 
 def setParams : Perm := ⟨"CanSetParameters", []⟩
 def manageRoles : Perm := ⟨"CanManageRoles", []⟩

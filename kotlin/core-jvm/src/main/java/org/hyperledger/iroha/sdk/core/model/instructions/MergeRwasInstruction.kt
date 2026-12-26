@@ -16,7 +16,7 @@ class MergeRwasInstruction private constructor(
     override val kind: InstructionKind = InstructionKind.CUSTOM
 
     constructor(mergeJson: String) : this(
-        mergeJson = validated(mergeJson, "mergeJson"),
+        mergeJson = requireNonBlankInstructionValue(mergeJson, "mergeJson"),
         arguments = linkedMapOf(
             "action" to ACTION,
             "merge" to mergeJson,
@@ -34,22 +34,11 @@ class MergeRwasInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): MergeRwasInstruction {
-            val mergeJson = require(arguments, "merge")
+            val mergeJson = arguments.requiredArgument("merge")
             return MergeRwasInstruction(
                 mergeJson = mergeJson,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
-        }
-
-        private fun validated(value: String, name: String): String {
-            require(value.isNotBlank()) { "$name must not be blank" }
-            return value
         }
     }
 }

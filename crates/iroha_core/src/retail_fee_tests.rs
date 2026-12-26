@@ -6,7 +6,7 @@ use iroha_data_model::{prelude::*, validation_fee::*};
 use iroha_model_base::{domain::DomainId, metadata::Metadata, state_path::StatePath};
 use mv::storage::StorageReadOnly;
 
-const START: u64 = 1_793_451_600_000;
+pub(crate) const START: u64 = 1_793_451_600_000;
 
 #[test]
 fn native_conversion_exemption_consumes_only_the_exact_leg_before_customer_pricing() {
@@ -61,7 +61,7 @@ fn native_conversion_exemption_consumes_only_the_exact_leg_before_customer_prici
     }
 }
 
-fn account(seed: u8) -> AccountId {
+pub(crate) fn account(seed: u8) -> AccountId {
     AccountId::new(
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .unwrap()
@@ -97,7 +97,7 @@ pub fn fixture_block(
         },
     );
 }
-fn install_retail_policy_fixture(
+pub(crate) fn install_retail_policy_fixture(
     stx: &mut StateTransaction<'_, '_>,
     deployer: &AccountId,
     code: &[u8],
@@ -154,7 +154,7 @@ fn install_retail_policy_fixture(
     policy
 }
 
-fn seed(
+pub(crate) fn seed(
     stx: &mut StateTransaction<'_, '_>,
     policy: &ValidationFeePolicyV1,
     owner: &AccountId,
@@ -173,7 +173,7 @@ fn seed(
         .parse()
         .unwrap();
 }
-fn request(
+pub(crate) fn request(
     policy: &ValidationFeePolicyV1,
     owner: &AccountId,
     count: usize,
@@ -731,6 +731,56 @@ fn finalized_parent_quote_remains_usable_in_later_block_within_original_expiry()
             assert_eq!(current.balance_minor, 900 - parent.fee_minor);
         });
     }
+}
+
+// An idle chain creates no blocks, so only the quoting node's clock can price the next one.
+#[test]
+fn quote_on_an_idle_chain_covers_the_next_block_within_the_clock_margin() {
+    let now = START + 700_000;
+    let idle_since = now - 600_000;
+    // The quoting clock may trail the proposer's by the usable lifetime or lead it by the margin.
+    for (clock, admitted) in [
+        (now, true),
+        (now - 49_999, true),
+        (now - 50_000, false),
+        (now + QUOTE_CLOCK_MARGIN_MS, true),
+        (now + QUOTE_CLOCK_MARGIN_MS + 1, false),
+    ] {
+        fixture(now, |stx, policy| {
+            let owner = account(3);
+            seed(stx, &policy, &owner, 1000, 50, START);
+            let req = request(&policy, &owner, 1);
+            let height = stx.block_height() - 1;
+            let last_block = quote(&stx.world, height, idle_since, &req).unwrap();
+            assert!(bind_assessment(stx, last_block).is_err());
+            let (evaluated_ms, assessment) =
+                quote_at_clock(&stx.world, height, idle_since, clock, &req).unwrap();
+            assert_eq!(evaluated_ms, clock);
+            assert_eq!(bind_assessment(stx, assessment.clone()).is_ok(), admitted);
+            if admitted {
+                stx.world.retail_fee_source_transaction_hash =
+                    Some(*Hash::new(b"idle chain payment").as_ref());
+                pay(stx, &req);
+                finalize(stx).unwrap();
+                let receipt = receipts(&stx.world, &owner, None, 10).unwrap().remove(0);
+                assert_eq!(receipt.assessment, Some(assessment));
+            }
+        });
+    }
+    // A policy that starts while the chain is idle is quoted before the next block exists.
+    fixture(START + 1_000, |stx, policy| {
+        let owner = account(3);
+        seed(stx, &policy, &owner, 1000, 0, START);
+        let req = request(&policy, &owner, 1);
+        let height = stx.block_height();
+        let before = policy.effective_from_ms - 1;
+        assert!(quote(&stx.world, height, before, &req).is_err());
+        assert!(quote_at_clock(&stx.world, height, before, START + 500, &req).is_ok());
+        // A ledger ahead of this node's clock keeps its own later time.
+        let (evaluated_ms, _) =
+            quote_at_clock(&stx.world, height, START + 1_000, before, &req).unwrap();
+        assert_eq!(evaluated_ms, START + 1_000);
+    });
 }
 
 fn assessment_marker(assessment: &RetailFeeAssessmentV1) -> Log {
@@ -1531,6 +1581,8 @@ fn seed_due_native_renewals(
 #[test]
 fn original_time_sns_sweep_uses_only_capacity_left_by_exact_retail_prefix() {
     use iroha_data_model::block::{BlockHeader, builder::BlockBuilder};
+    use iroha_data_model::fastpq::FastpqSourceExecutionKindV1;
+    use std::collections::BTreeSet;
     let mut now = START;
     for _ in 0..24 {
         now = honiara_month_bounds(now).unwrap().1;
@@ -1588,22 +1640,32 @@ fn original_time_sns_sweep_uses_only_capacity_left_by_exact_retail_prefix() {
                         .executed_entries,
                     0
                 );
+                let other_pools = block.fastpq_source_usage_for_testing();
                 process_idle_accounts(&mut block).unwrap();
+                assert_eq!(block.fastpq_source_usage_for_testing(), other_pools);
                 assert_eq!(
                     block
                         .native_maintenance_usage_for_testing()
                         .executed_entries,
                     u64::try_from(retail_count).unwrap()
                 );
-                let retail_receipts: usize = (2..=9)
+                let retail_receipts = (2..=9)
                     .map(account)
-                    .map(|owner| receipts(&block.world, &owner, None, 100).unwrap().len())
-                    .sum();
-                assert_eq!(retail_receipts, retail_count);
+                    .flat_map(|owner| receipts(&block.world, &owner, None, 100).unwrap())
+                    .map(|receipt| Hash::prehashed(receipt.receipt_id))
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(retail_receipts.len(), retail_count);
                 let cursor_key: StatePath = "sns/auto_renew_cursor/v1".parse().unwrap();
                 let cursor_before = block.world.smart_contract_state.get(&cursor_key).cloned();
                 let witness_before =
                     crate::exec_witness::snapshot_exec_witness().fastpq_transcripts;
+                assert_eq!(
+                    witness_before
+                        .iter()
+                        .map(|row| row.entry_hash)
+                        .collect::<BTreeSet<_>>(),
+                    retail_receipts
+                );
                 block.reserve_ordinary_execution_outputs(&source).unwrap();
                 block.execute_ordinary_output_plan(&source, None).unwrap();
                 for (index, (_, original)) in renewal_rows.iter().enumerate() {
@@ -1668,6 +1730,41 @@ fn original_time_sns_sweep_uses_only_capacity_left_by_exact_retail_prefix() {
                     &format!("{}.{:02}", remaining_minor / 100, remaining_minor % 100)
                         .parse::<Quantity>()
                         .unwrap()
+                );
+                // Only actual scheduled calls may spend ordinary capacity.
+                // Retail and SNS use the same native pool, separate from governance.
+                let calls = block.retained_execution_outputs_for_test().unwrap().len();
+                let (ordinary, governance) = block.fastpq_source_usage_for_testing();
+                assert_eq!(ordinary.executed_entries, u64::try_from(calls).unwrap());
+                assert_eq!(governance, other_pools.1);
+                let hashes = witness_after
+                    .iter()
+                    .map(|row| row.entry_hash)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(hashes.len(), retail_count + sns_count);
+                assert!(retail_receipts.is_subset(&hashes));
+                block
+                    .finalize_sns_owned_sources_for_testing(&source)
+                    .unwrap();
+                let inventory = block.fastpq_source_inventory().unwrap().unwrap();
+                assert_eq!(inventory.source().height, height);
+                assert_eq!(inventory.transcript_entry_hashes(), &hashes);
+                assert_eq!(inventory.entries().len(), calls + hashes.len());
+                assert!(
+                    inventory
+                        .entries()
+                        .iter()
+                        .filter(|entry| entry.execution_kind
+                            == FastpqSourceExecutionKindV1::ProtocolPurpose)
+                        .map(|entry| entry.entry_hash)
+                        .eq(hashes)
+                );
+                assert_eq!(
+                    block
+                        .verified_fastpq_source_inventory_for_capture()
+                        .unwrap_err(),
+                    "FASTPQ witness capture refuses a poisoned carrier",
+                    "inspection must never gain publication authority"
                 );
             },
         );

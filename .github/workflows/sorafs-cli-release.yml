@@ -10,6 +10,9 @@ on:
       - ".github/workflows/sorafs-fixtures-nightly.yml"
       - ".github/workflows/sorafs-orchestrator-sdk.yml"
       - "ci/check_sorafs_cli_release.sh"
+      - "ci/release_bundle.py"
+      - "ci/release_bundle_inventory.sh"
+      - "ci/release_bundle_smoke.sh"
       - "ci/check_sorafs_native_authority_runtime.sh"
       - "ci/qualify_sorafs_cosign.py"
       - "ci/sorafs_cosign_verifier.json"
@@ -125,6 +128,10 @@ on:
       - "scripts/generate_release_manifest.py"
       - "scripts/generate_sorafs_cli_release_manifest.py"
       - "scripts/release_artifact_contract.py"
+      - "scripts/release_artifact_windows.py"
+      - "scripts/workspace_source_keeper_windows.py"
+      - "scripts/tests/release_artifact_windows_test.py"
+      - "scripts/tests/package_iroha_cli_windows_test.py"
       - "scripts/release_manifest_signing.py"
       - "scripts/publish_plan.py"
       - "scripts/run_release_pipeline.py"
@@ -430,6 +437,7 @@ jobs:
         run: python3 -m pip install -r scripts/requirements.txt
       - name: Validate cross-package version map
         id: version
+        shell: bash
         run: |
           python3 scripts/check_sorafs_release_automation.py | tee release-automation-summary.json
           python3 scripts/check_sorafs_release_version_map.py | tee version-map-summary.first.json
@@ -509,8 +517,17 @@ jobs:
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: "3"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+          GIT_CONFIG_KEY_1: core.symlinks
+          GIT_CONFIG_VALUE_1: "true"
+          GIT_CONFIG_KEY_2: core.longpaths
+          GIT_CONFIG_VALUE_2: "true"
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
           target: ${{ matrix.target }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -632,13 +649,13 @@ jobs:
           target="${{ matrix.target }}"
           first_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-first.XXXXXX")"
           replay_out="$(mktemp -d "${RUNNER_TEMP}/sorafs-cli-candidate-replay.XXXXXX")"
-          python3 scripts/package_sorafs_cli_candidate.py \
+          python scripts/package_sorafs_cli_candidate.py \
             --input-dir artifacts/sorafs-cli \
             --out-dir "$first_out" \
             --version "$version" \
             --target "$target" \
             | tee candidate-package-first.json
-          python3 scripts/package_sorafs_cli_candidate.py \
+          python scripts/package_sorafs_cli_candidate.py \
             --input-dir artifacts/sorafs-cli \
             --out-dir "$replay_out" \
             --version "$version" \
@@ -693,15 +710,22 @@ jobs:
       - name: Finalize platform checksums
         shell: bash
         run: |
+          set -euo pipefail
           cd artifacts/sorafs-cli
+          test ! -d SHA256SUMS
+          # Keep the unfinished inventory outside the tree being hashed.
+          checksums="$(mktemp ../sorafs-cli-checksums.XXXXXX)"
+          trap 'rm -f "$checksums"' EXIT
           find . -type f ! -name SHA256SUMS -print | LC_ALL=C sort | while IFS= read -r file; do
             file="${file#./}"
             if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$file"
+              sha256sum -- "$file"
             else
-              shasum -a 256 "$file"
+              shasum -a 256 -- "$file"
             fi
-          done > SHA256SUMS
+          done > "$checksums"
+          mv "$checksums" SHA256SUMS
+          trap - EXIT
       - name: Upload unsigned release candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

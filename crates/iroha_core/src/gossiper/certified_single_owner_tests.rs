@@ -114,6 +114,7 @@ fn ordinary_gossip_exact_frame_boundary_preserves_original_body_on_requeue() {
     assert_eq!(selected[0].payload.as_slice(), original_payload.as_slice());
     let mut below = config.clone();
     below.max_frame_bytes_tx_gossip -= 1;
+    let original = selected[0].incarnation;
     let refused = partition_gossip_batch(
         1,
         tx_gossip_frame_payload_cap(&below, &sender, &target),
@@ -121,8 +122,8 @@ fn ordinary_gossip_exact_frame_boundary_preserves_original_body_on_requeue() {
         selected,
     );
     assert!(refused.message.txs.is_empty());
-    assert_eq!(refused.requeue, vec![signed.hash_as_entrypoint()]);
-    gossiper.defer_gossip_hashes(refused.requeue);
+    assert_eq!(refused.requeue, vec![original]);
+    gossiper.defer_gossip(refused.requeue);
     assert_eq!(gossiper.queue.queued_len(), 1);
     gossiper.advance_gossip_tick();
     gossiper.release_deferred_gossip();
@@ -191,7 +192,7 @@ fn shipped_gossip_frames_carry_the_maximum_admitted_signed_transaction() {
     )
     .expect_err("one additional signed byte must exceed the governed transaction cap");
     assert!(
-        matches!(error, AcceptTransactionFail::TransactionLimit(limit)
+        matches!(error, crate::tx::AcceptTransactionFail::TransactionLimit(limit)
         if limit.reason.contains("Transaction size"))
     );
 

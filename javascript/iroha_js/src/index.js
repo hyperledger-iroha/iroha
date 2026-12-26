@@ -1,4 +1,5 @@
 export { AnonymousBallotClientV1, AnonymousBallotRefusal } from "./anonymousBallot.js";
+export { AnonymousBallotWalletV1 } from "./anonymousBallotWallet.js";
 /**
  * Entry point for the Iroha JavaScript SDK.
  *
@@ -31,6 +32,7 @@ export {
 } from "./address.js";
 export { normalizeIdentifierInput } from "./normalizers.js";
 export { NetworkId } from "./networkId.js";
+export { encodePaymentQrV1, decodePaymentQrV1 } from "./paymentQr.js";
 export {
   TAIRA_TESTNET_PROFILE,
   createTairaLocalSigningContext,
@@ -118,6 +120,7 @@ export {
   openSorafsOrderbookEventsWebSocket,
   statusLivenessElapsedMs,
   verifyIdentifierResolutionReceipt,
+  verifyRamLfeExecutionReceipt,
 } from "./toriiClient.js";
 export {
   PARLIAMENT_API_VERSION_V1,
@@ -139,6 +142,7 @@ export {
   PARLIAMENT_PUBLIC_FINDING_CERTIFICATE_FIELDS_V1,
   buildParliamentAttemptDraftRequestV1,
   buildParliamentTransitionDraftRequestV1,
+  buildParliamentTransitionInstruction,
   normalizeParliamentAttemptDraftResponseV1,
   normalizeParliamentAttemptReadResponseV1,
   normalizeParliamentTransitionDraftResponseV1,
@@ -234,6 +238,8 @@ export {
   buildKaigiAuthorizationProofV1,
   buildKaigiUsageProofV1,
   generateKaigiBlindingV1,
+  kaigiStaleStateV1,
+  verifyKaigiProofV1,
   KAIGI_EMPTY_ROSTER_ROOT_HEX_V1,
   PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES,
   PRIVACY_COMPILED_PROFILE_CATALOG_VALIDATION_STATUS_V1,
@@ -291,6 +297,32 @@ export {
   buildHandleRefreshRequest,
   computeAxtBinding,
 } from "./axt.js";
+export {
+  KAIGI_CLAIM_WINDOW_MAX_MS_V1,
+  KAIGI_CLAIM_WINDOW_MIN_MS_V1,
+  buildClaimKaigiUsageInstruction,
+  buildFundKaigiUsageInstruction,
+  buildPruneKaigiInstruction,
+  buildRefundKaigiUsageInstruction,
+  buildSetKaigiMediaKeyInstruction,
+  buildSetKaigiTariffInstruction,
+  buildTopUpKaigiUsageInstruction,
+  buildWithdrawKaigiMediaKeyInstruction,
+  decodeKaigiUsageVoucherV1,
+  generateKaigiVoucherKeyV1,
+  kaigiCallInstanceV1,
+  kaigiMediaKeyIdV1,
+  kaigiUsageVoucherDigestV1,
+  kaigiVoucherPublicKeyV1,
+  signKaigiUsageVoucherV1,
+  verifyKaigiUsageVoucherV1,
+} from "./kaigiSessionCallsV1.js";
+export {
+  buildRegisterPublicLaneValidatorInstruction,
+  buildBondPublicLaneStakeInstruction,
+  buildFinalizePublicLaneUnbondInstruction,
+  buildClaimPublicLaneRewardsInstruction,
+} from "./stakingInstructions.js";
 export {
   encodeValidatorStakingPreparationFrameV1,
   decodeValidatorStakingPreparationFrameV1,
@@ -510,6 +542,9 @@ export {
   buildCastZkBallotInstruction,
   buildCastPlainBallotInstruction,
   buildUpdatePlainConvictionInstruction,
+  buildRegisterCitizenInstruction,
+  buildUnregisterCitizenInstruction,
+  buildCreateCitizenReferendumInstruction,
   buildSubmitAgendaProposalInstruction,
   buildClaimTwitterFollowRewardInstruction,
   buildSendToTwitterInstruction,
@@ -526,6 +561,13 @@ export {
   buildOpenConditionalEscrowInstruction,
   buildAttestEscrowConditionInstruction,
   buildExpireConditionalEscrowInstruction,
+  buildOpenAssetEscrowInstruction,
+  buildAcceptAssetEscrowInstruction,
+  buildMarkEscrowPaymentSentInstruction,
+  buildReleaseAssetEscrowInstruction,
+  buildCancelAssetEscrowInstruction,
+  buildOpenEscrowDisputeInstruction,
+  buildResolveEscrowDisputeInstruction,
   buildRepoInitiateInstruction,
   buildRepoReverseInstruction,
   normalizeAccountId,
@@ -547,7 +589,7 @@ export {
   repoIntentHashes,
 } from "./settlementIntents.js";
 export { planDomainLease, SNS_DOMAIN_SUFFIX_ID } from "./domainLease.js";
-export { claimFaucet, faucetPowChallenge, faucetPowDigest } from "./accountFaucet.js";
+export { claimFaucet, FaucetClaimError, faucetPowChallenge, faucetPowDigest } from "./accountFaucet.js";
 export {
   BOND_CASHFLOW_KINDS,
   BOND_COUPON_FREQUENCIES,
@@ -701,3 +743,5 @@ export { requestNativeMultisigViaTransport, inspectNativeMultisigPrepareViaTrans
 export { deriveMultisigProposalId } from "./multisigOccurrence.js";
 
 export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacyX509Transaction.js";
+
+export { NativePaymentSession, NativePaymentOperation, NativePaymentReceiptVerifier, NativePaymentVerificationError, NativePaymentReturnVerificationError, VerifiedPaymentReceipt, VerifiedPaymentReturn, PaymentInbox } from "./nativePayment.js";

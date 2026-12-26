@@ -40,7 +40,7 @@ use iroha_data_model::musubi::{
 };
 use iroha_data_model::{
     NetworkId,
-    account::AccountId,
+    account::{AccountId, AuthorityWitness},
     isi::sorafs::CompleteReplicationOrder,
     musubi::MusubiArchiveCommitmentV1,
     sorafs::{
@@ -91,10 +91,11 @@ use sorafs_node::{
     ProviderIngestFinalizedLedgerErrorV1, ProviderIngestFinalizedLedgerV1,
     ProviderIngestFinalizedMusubiArchiveClaimV1, ProviderIngestFutureV1,
     ProviderIngestIngressDispositionV1, ProviderIngestIngressPrepareErrorV1,
-    ProviderIngestLocalStorageErrorV1, ProviderIngestLocalStorageV1, ProviderIngestRuntimeErrorV1,
-    ProviderIngestRuntimePolicyV1, ProviderIngestRuntimeV1, ProviderIngestSourceFetchErrorV1,
-    ProviderIngestSourceRequestV1, ProviderIngestSystemClockV1, ProviderIngestTickOutcomeV1,
-    ProviderIngestTransactionIngressV1, ProviderIngestTransactionObservationV1,
+    ProviderIngestLocalStorageErrorV1, ProviderIngestLocalStorageV1, ProviderIngestRuntimePolicyV1,
+    ProviderIngestRuntimeV1, ProviderIngestSourceFetchErrorV1, ProviderIngestSourceRequestV1,
+    ProviderIngestSystemClockV1, ProviderIngestTickOutcomeV1, ProviderIngestTransactionIngressV1,
+    ProviderIngestTransactionObservationV1,
+    scheduler::SchedulerAdmissionError,
     store::{StorageError, StoredManifest},
 };
 use sorafs_node::{
@@ -107,7 +108,6 @@ use sorafs_node::{
     MusubiProviderAttestationSignerErrorV1, MusubiProviderAttestationSignerQualificationV1,
     MusubiProviderAttestationSignerV1, ProviderIngestCompletedMusubiAttestationDriverV1,
     ProviderIngestMusubiAttestationApprovalRequestV1,
-    musubi_provider_attestation_controller_policy_digest_v1,
     validate_musubi_provider_attestation_inventory_binding_v1,
 };
 use std::{
@@ -204,6 +204,37 @@ pub(crate) fn compose_inert_completed_musubi_attestation_driver_v1(
     )
     .wrap_err("bind inert completed-Musubi provider-attestation effect pump")
 }
+/// Authenticated provider payload with a final, non-consuming publication check.
+pub trait ProviderIngestPayloadReaderV1: Read + Send {
+    /// Recheck source authority after authenticated EOF, just before publication.
+    /// This must not reopen the transport or reenter storage.
+    ///
+    /// # Errors
+    /// Returns an error when the source's authority can no longer be established.
+    fn check_publication(&mut self) -> io::Result<()>;
+}
+
+struct PublicationCheckedReader<R, F> {
+    inner: R,
+    check: F,
+}
+
+impl<R: Read, F> Read for PublicationCheckedReader<R, F> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(output)
+    }
+}
+
+impl<R, F> ProviderIngestPayloadReaderV1 for PublicationCheckedReader<R, F>
+where
+    R: Read + Send,
+    F: FnMut(&mut R) -> io::Result<()> + Send,
+{
+    fn check_publication(&mut self) -> io::Result<()> {
+        (self.check)(&mut self.inner)
+    }
+}
+
 /// Exact verified source material passed directly into local `SoraFS` storage.
 ///
 /// The reader may stream from a bounded authenticated transport or a
@@ -221,7 +252,7 @@ pub struct VerifiedProviderIngestPayloadV1 {
     /// Exact CAR build plan bound to `manifest`.
     pub plan: CarBuildPlan,
     /// Authenticated payload stream whose verification completes at exact EOF.
-    pub reader: Box<dyn Read + Send>,
+    pub reader: Box<dyn ProviderIngestPayloadReaderV1>,
 }
 impl fmt::Debug for VerifiedProviderIngestPayloadV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -234,13 +265,31 @@ impl fmt::Debug for VerifiedProviderIngestPayloadV1 {
     }
 }
 impl VerifiedProviderIngestPayloadV1 {
-    /// Construct exact verified material without copying payload bytes.
+    /// Construct material whose transport verification ends at authenticated EOF.
     #[must_use]
     pub fn new(manifest: ManifestV1, plan: CarBuildPlan, reader: Box<dyn Read + Send>) -> Self {
+        Self::with_publication_check(manifest, plan, reader, |_| Ok(()))
+    }
+
+    /// Keep the actual contributing peers in the reader through the local commit.
+    /// No separate copy of the peer list can become stale during a source switch.
+    fn with_publication_check<R, F>(
+        manifest: ManifestV1,
+        plan: CarBuildPlan,
+        reader: R,
+        check: F,
+    ) -> Self
+    where
+        R: Read + Send + 'static,
+        F: FnMut(&mut R) -> io::Result<()> + Send + 'static,
+    {
         Self {
             manifest,
             plan,
-            reader,
+            reader: Box::new(PublicationCheckedReader {
+                inner: reader,
+                check,
+            }),
         }
     }
 }
@@ -387,6 +436,25 @@ struct AuthenticatedSourceAdapterV1 {
 }
 impl ProviderIngestAuthenticatedSourceFetchV1 for AuthenticatedSourceAdapterV1 {
     type Fetched = VerifiedProviderIngestPayloadV1;
+    fn recovery_sources(
+        &self,
+        authorization: FinalizedProviderIngestAuthorizationV1,
+    ) -> ProviderIngestFutureV1<'_, Vec<[u8; 32]>> {
+        Box::pin(async move {
+            let qualified = || {
+                validate_authenticated_source_qualification(
+                    self.source.as_ref(),
+                    self.expected_qualification,
+                )
+                .is_ok()
+            };
+            if !qualified() {
+                return Vec::new();
+            }
+            let sources = self.source.recovery_sources(authorization).await;
+            if qualified() { sources } else { Vec::new() }
+        })
+    }
     fn fetch(
         &self,
         request: ProviderIngestSourceRequestV1,
@@ -691,20 +759,27 @@ impl ProviderIngestFinalizedCompletionAuthorityV1 for State {
     ) -> bool {
         let view = self.query_view();
         let world = view.world();
-        expected.is_valid()
-            && world.accounts().get(&expected.provider_owner).is_some()
-            && world.accounts().get(&expected.completion_signer).is_some()
-            && world.provider_owners().get(&provider_id) == Some(&expected.provider_owner)
-            && world
-                .provider_ingest_completion_authorities()
-                .get(&provider_id)
-                == Some(expected)
-            && iroha_core::query::provider_ingest_source::has_provider_completion_permission_v1(
-                world,
-                &expected.completion_signer,
-                provider_id,
-            )
+        provider_ingest_authority_matches_v1(world, provider_id, expected)
     }
+}
+fn provider_ingest_authority_matches_v1(
+    world: &impl iroha_core::state::WorldReadOnly,
+    provider_id: ProviderId,
+    expected: &ProviderIngestCompletionAuthorityV1,
+) -> bool {
+    expected.is_valid()
+        && world.accounts().get(&expected.provider_owner).is_some()
+        && world.accounts().get(&expected.completion_signer).is_some()
+        && world.provider_owners().get(&provider_id) == Some(&expected.provider_owner)
+        && world
+            .provider_ingest_completion_authorities()
+            .get(&provider_id)
+            == Some(expected)
+        && iroha_core::query::provider_ingest_source::has_provider_completion_permission_v1(
+            world,
+            &expected.completion_signer,
+            provider_id,
+        )
 }
 // Native composition retains this full-authority guard around its exact dedicated-key signer.
 #[derive(Clone)]
@@ -779,16 +854,12 @@ impl GovernedMusubiProviderAttestationSignerV1 {
             return Err(MusubiProviderAttestationSignerErrorV1::Rejected);
         }
         let qualification = self.signer.qualification()?;
-        let expected_controller_policy_digest =
-            musubi_provider_attestation_controller_policy_digest_v1(&qualification.authority)
-                .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;
         if self.signer.runtime_handle() != handle_before
             || qualification.validate().is_err()
             || qualification.adapter_revision() != self.configured_binding.revision
             || qualification.adapter_policy_digest() != self.configured_binding.policy_digest
             || self.signer.authority() != &qualification.authority
             || self.signer.signer_policy() != qualification.signer_policy
-            || qualification.controller_policy_digest != expected_controller_policy_digest
         {
             return Err(MusubiProviderAttestationSignerErrorV1::Rejected);
         }
@@ -821,14 +892,12 @@ impl GovernedMusubiProviderAttestationSignerV1 {
         }
         let qualification = self.qualification()?;
         let eligibility = self.current_eligibility()?;
-        let expected_controller_policy_digest =
-            musubi_provider_attestation_controller_policy_digest_v1(&binding.completed_by)
-                .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;
+        // The qualified authority is the completion evidence's signer, byte for byte; the account
+        // identity commits to the controller whose quorum the adapter represents.
         let qualification_matches_completion_authority =
             qualification.authority == binding.completed_by;
         if !qualification_matches_completion_authority
             || qualification.signer_policy != request.signer_policy
-            || qualification.controller_policy_digest != expected_controller_policy_digest
             || self.signer.authority() != &binding.completed_by
             || self.signer.signer_policy() != request.signer_policy
             || eligibility != request.signer_policy
@@ -1273,44 +1342,95 @@ struct NativeProviderIngestLocalStorageV1 {
     node: NodeHandle,
     state: Arc<State>,
     operation_timeout: Duration,
+    shutdown: ShutdownSignal,
 }
 impl NativeProviderIngestLocalStorageV1 {
-    fn new(node: NodeHandle, state: Arc<State>, operation_timeout: Duration) -> Self {
+    fn new(
+        node: NodeHandle,
+        state: Arc<State>,
+        operation_timeout: Duration,
+        shutdown: ShutdownSignal,
+    ) -> Self {
         Self {
             node,
             state,
             operation_timeout,
+            shutdown,
         }
     }
 }
 
-fn staged_publisher_authority_rejected_v1() -> StorageError {
+fn provider_ingest_authority_rejected_v1() -> StorageError {
     StorageError::Io(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "publisher staging current native authority unavailable",
+        "provider ingest current native authority unavailable",
     ))
 }
-fn staged_publisher_unix_now_v1() -> std::result::Result<u64, StorageError> {
+fn publisher_source_failure(
+    error: iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1,
+) -> StorageError {
+    use iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1;
+    match error {
+        ProviderSourceAuthorizationErrorV1::Rejected => provider_ingest_authority_rejected_v1(),
+        ProviderSourceAuthorizationErrorV1::Deferred => {
+            StorageError::Io(io::Error::new(io::ErrorKind::WouldBlock, error))
+        }
+    }
+}
+/// The storage error for a certified read that did not succeed.
+///
+/// Only what the node refused itself, such as memory for the read, is deferred. A failed read
+/// of the block store still counts as a rejection.
+fn certified_read_failure(
+    error: impl Into<iroha_core::query::provider_admission::ProviderAdmissionErrorV1>,
+) -> StorageError {
+    let error: iroha_core::query::provider_admission::ProviderAdmissionErrorV1 = error.into();
+    publisher_source_failure(error.into())
+}
+
+#[test]
+fn publisher_authority_preserves_a_local_refusal_at_the_storage_boundary() {
+    use iroha_core::query::provider_admission::ProviderAdmissionErrorV1;
+    use iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1::{
+        Deferred, Rejected,
+    };
+    for (cause, expected) in [
+        (Rejected, io::ErrorKind::PermissionDenied),
+        (Deferred, io::ErrorKind::WouldBlock),
+    ] {
+        assert!(
+            matches!(publisher_source_failure(cause), StorageError::Io(error) if error.kind() == expected)
+        );
+    }
+    // The finality check of the same cut keeps the distinction as well.
+    for (cause, charged) in [
+        (ProviderAdmissionErrorV1::Rejected, true),
+        (ProviderAdmissionErrorV1::Deferred, false),
+    ] {
+        assert_eq!(
+            classify_authority_error(&certified_read_failure(cause))
+                != ProviderIngestLocalStorageErrorV1::SourceInterrupted,
+            charged
+        );
+    }
+}
+
+fn provider_ingest_unix_now_v1() -> std::result::Result<u64, StorageError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
-        .map_err(|_| staged_publisher_authority_rejected_v1())
+        .map_err(|_| provider_ingest_authority_rejected_v1())
 }
-#[cfg(test)]
-fn current_staged_publisher_assignment_v1(
-    state: &State,
-    authorization: &FinalizedProviderIngestAuthorizationV1,
-    expected_revision: Option<u64>,
-) -> std::result::Result<u64, StorageError> {
-    let view = state.view();
-    let now = staged_publisher_unix_now_v1()?;
-    current_staged_publisher_assignment_in_view_v1(&view, authorization, expected_revision, now)
+#[derive(PartialEq, Eq)]
+struct CurrentProviderIngestAssignmentV1 {
+    revision: u64,
+    completion: ProviderIngestCompletionAuthorityV1,
 }
-/// Capture the exact assignment revision and check current authority on every storage boundary.
+/// Pin the exact assignment revision and governed signer through staging or remote ingestion.
 ///
 /// An unchanged committed head cannot extend provider admission or establish that durable
 /// finality remains readable. Each invocation releases its State view before returning to storage.
-fn staged_publisher_authority_callback_v1<'a>(
+fn provider_ingest_authority_callback_v1<'a>(
     state: &'a State,
     authorization: &'a FinalizedProviderIngestAuthorizationV1,
     mut now: impl FnMut() -> std::result::Result<u64, StorageError> + 'a,
@@ -1321,27 +1441,28 @@ fn staged_publisher_authority_callback_v1<'a>(
     ),
     StorageError,
 > {
-    let revision = {
+    let assignment = {
         let view = state.view();
-        current_staged_publisher_assignment_in_view_v1(&view, authorization, None, now()?)?
+        current_provider_ingest_assignment_v1(&view, authorization, now()?)?
     };
-    Ok((revision, move || {
+    Ok((assignment.revision, move || {
         let view = state.view();
-        current_staged_publisher_assignment_in_view_v1(&view, authorization, Some(revision), now()?)
-            .map(|_| ())
+        if current_provider_ingest_assignment_v1(&view, authorization, now()?)? != assignment {
+            return Err(provider_ingest_authority_rejected_v1());
+        }
+        Ok(())
     }))
 }
-/// Exact live-authority check for one committed view and wall-clock second.
-fn current_staged_publisher_assignment_in_view_v1(
+/// Exact live authority for one committed view and wall-clock second.
+fn current_provider_ingest_assignment_v1(
     view: &iroha_core::state::StateView<'_>,
     authorization: &FinalizedProviderIngestAuthorizationV1,
-    expected_revision: Option<u64>,
     now: u64,
-) -> std::result::Result<u64, StorageError> {
+) -> std::result::Result<CurrentProviderIngestAssignmentV1, StorageError> {
     use iroha_core::query::provider_ingest_source::{
         PublisherSourceBindingV1, authorize_publisher_source_v1,
     };
-    let rejected = staged_publisher_authority_rejected_v1;
+    let rejected = provider_ingest_authority_rejected_v1;
     authorization.validate().map_err(|_| rejected())?;
     let floor = authorization.admission_finalized_cursor();
     iroha_core::query::signer_finality::verify_signer_finality_v1(
@@ -1349,7 +1470,7 @@ fn current_staged_publisher_assignment_in_view_v1(
         floor.height,
         floor.block_hash,
     )
-    .map_err(|_| rejected())?;
+    .map_err(certified_read_failure)?;
     let order_id = ReplicationOrderId::new(authorization.order_id());
     let order = view
         .world()
@@ -1361,7 +1482,13 @@ fn current_staged_publisher_assignment_in_view_v1(
         .pin_manifests()
         .get(&order.manifest_digest)
         .ok_or_else(rejected)?;
-    if expected_revision.is_some_and(|revision| revision != order.assignment_revision)
+    let provider_id = ProviderId::new(authorization.provider_id());
+    let completion = view
+        .world()
+        .provider_ingest_completion_authorities()
+        .get(&provider_id)
+        .ok_or_else(rejected)?;
+    if !provider_ingest_authority_matches_v1(view.world(), provider_id, completion)
         || pin.digest.as_bytes() != &authorization.manifest_digest()
         || pin.root_cid.as_bytes().as_slice() != authorization.manifest_cid()
         || pin.content_length != authorization.content_length()
@@ -1382,12 +1509,79 @@ fn current_staged_publisher_assignment_in_view_v1(
         },
         now,
     )
-    .map_err(|_| rejected())?;
-    Ok(order.assignment_revision)
+    .map_err(publisher_source_failure)?;
+    Ok(CurrentProviderIngestAssignmentV1 {
+        revision: order.assignment_revision,
+        completion: completion.clone(),
+    })
 }
-struct DeadlineBoundedReaderV1 {
-    inner: Box<dyn Read + Send>,
+/// Error kind of a source that stopped answering, or that this node stopped reading. It
+/// says nothing about the payload, so the attempt is repeated without being counted.
+const SOURCE_INTERRUPTED_V1: io::ErrorKind = io::ErrorKind::ConnectionAborted;
+/// Whether an authority check failed only because this node cannot go on now: it is shutting
+/// down, or it could not finish reading its certified State. That says nothing about the
+/// assignment, so the attempt is repeated without being counted.
+fn authority_interrupted(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::Io(error)
+            if matches!(error.kind(), SOURCE_INTERRUPTED_V1 | io::ErrorKind::WouldBlock)
+    )
+}
+fn classify_authority_error(error: &StorageError) -> ProviderIngestLocalStorageErrorV1 {
+    if authority_interrupted(error) {
+        ProviderIngestLocalStorageErrorV1::SourceInterrupted
+    } else {
+        classify_storage_backend_error(error)
+    }
+}
+/// Copy a complete staged upload into the store. `None` when none is staged.
+///
+/// The store asks for authority before and after every staged chunk and hides the cause of a
+/// refusal, so the cause is recorded here. The staged chunks stay on disk, which lets a node
+/// that shuts down stop at the next chunk and lose only the copy.
+fn ingest_staged_upload(
+    node: &NodeHandle,
+    authorization: &FinalizedProviderIngestAuthorizationV1,
+    revision: u64,
+    shutdown: &ShutdownSignal,
+    current_authority: &mut impl FnMut() -> std::result::Result<(), StorageError>,
+) -> std::result::Result<Option<String>, ProviderIngestLocalStorageErrorV1> {
+    let mut interrupted = false;
+    let mut checks = 0_usize;
+    let result = node.ingest_staged_publisher_source(authorization, revision, &mut || {
+        checks += 1;
+        let current = if shutdown.is_sent() {
+            Err(StorageError::Io(io::Error::new(
+                SOURCE_INTERRUPTED_V1,
+                "staged provider-ingest copy stopped for shutdown",
+            )))
+        } else {
+            current_authority()
+        };
+        current.inspect_err(|error| interrupted |= authority_interrupted(error))
+    });
+    match result {
+        Ok(manifest_id) => Ok(manifest_id),
+        Err(_) if interrupted => Err(ProviderIngestLocalStorageErrorV1::SourceInterrupted),
+        // Another writer holds the manifest. Only the opening check has run, so no staged chunk
+        // was read and waiting for that writer is cheap. A directory outside the index refuses
+        // publication after the whole copy, which the checks around each chunk show.
+        Err(NodeStorageError::Storage(StorageError::ManifestExists { .. })) if checks <= 1 => {
+            Err(ProviderIngestLocalStorageErrorV1::SourceInterrupted)
+        }
+        Err(error) => Err(classify_storage_error(&error)),
+    }
+}
+/// The longest one transfer may take. The configured timeout covers a small payload and
+/// bounds each wait for a source; a larger payload gets one more second for every MiB.
+fn transfer_budget(timeout: Duration, content_length: u64) -> Duration {
+    timeout.saturating_add(Duration::from_secs(content_length >> 20))
+}
+struct DeadlineBoundedReaderV1<R> {
+    inner: R,
     deadline: Instant,
+    shutdown: Option<ShutdownSignal>,
     remaining: u64,
     terminal_state: DeadlineBoundedReaderTerminalStateV1,
     #[cfg(test)]
@@ -1412,13 +1606,12 @@ enum DeadlineBoundedReaderTerminalStateV1 {
     Authenticated,
     Failed(io::ErrorKind),
 }
-impl DeadlineBoundedReaderV1 {
-    fn new(inner: Box<dyn Read + Send>, timeout: Duration, expected_bytes: u64) -> Self {
+impl<R: Read> DeadlineBoundedReaderV1<R> {
+    fn new(inner: R, deadline: Instant, expected_bytes: u64) -> Self {
         Self {
             inner,
-            deadline: Instant::now()
-                .checked_add(timeout)
-                .unwrap_or_else(Instant::now),
+            deadline,
+            shutdown: None,
             remaining: expected_bytes,
             terminal_state: DeadlineBoundedReaderTerminalStateV1::Pending,
             #[cfg(test)]
@@ -1427,7 +1620,7 @@ impl DeadlineBoundedReaderV1 {
     }
     #[cfg(test)]
     fn new_with_clock(
-        inner: Box<dyn Read + Send>,
+        inner: R,
         timeout: Duration,
         expected_bytes: u64,
         clock: Arc<dyn Fn() -> Instant + Send + Sync>,
@@ -1436,10 +1629,30 @@ impl DeadlineBoundedReaderV1 {
         Self {
             inner,
             deadline: started_at.checked_add(timeout).unwrap_or(started_at),
+            shutdown: None,
             remaining: expected_bytes,
             terminal_state: DeadlineBoundedReaderTerminalStateV1::Pending,
             clock,
         }
+    }
+    /// Stop reading once the node shuts down, however much of the payload is left.
+    fn until_shutdown(mut self, shutdown: &ShutdownSignal) -> Self {
+        self.shutdown = Some(shutdown.clone());
+        self
+    }
+    /// Whether the store refused the payload before it asked for the first byte.
+    fn is_unread(&self, expected_bytes: u64) -> bool {
+        self.remaining == expected_bytes
+            && matches!(
+                self.terminal_state,
+                DeadlineBoundedReaderTerminalStateV1::Pending
+            )
+    }
+    fn was_interrupted(&self) -> bool {
+        matches!(
+            self.terminal_state,
+            DeadlineBoundedReaderTerminalStateV1::Failed(SOURCE_INTERRUPTED_V1)
+        )
     }
     #[cfg(not(test))]
     #[expect(
@@ -1470,6 +1683,20 @@ impl DeadlineBoundedReaderV1 {
         }
         Ok(())
     }
+    fn require_publishable(&mut self) -> io::Result<()> {
+        if !matches!(
+            self.terminal_state,
+            DeadlineBoundedReaderTerminalStateV1::Authenticated
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "provider-ingest publication requires authenticated EOF",
+            ));
+        }
+        // EOF authenticates the transport once. Local CAR verification, fsync and waiting for
+        // the publication lock must also fit the operation deadline, without reopening transport.
+        self.require_live_deadline()
+    }
     fn authenticate_terminal_eof(&mut self) -> io::Result<usize> {
         self.require_live_deadline()?;
         let mut trailing = [0_u8; 1];
@@ -1488,7 +1715,7 @@ impl DeadlineBoundedReaderV1 {
         }
     }
 }
-impl Read for DeadlineBoundedReaderV1 {
+impl<R: Read> Read for DeadlineBoundedReaderV1<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
@@ -1505,6 +1732,12 @@ impl Read for DeadlineBoundedReaderV1 {
         }
         if self.remaining == 0 {
             return self.authenticate_terminal_eof();
+        }
+        if self.shutdown.as_ref().is_some_and(ShutdownSignal::is_sent) {
+            return Err(self.failure(
+                SOURCE_INTERRUPTED_V1,
+                "provider-ingest transfer stopped for shutdown",
+            ));
         }
         self.require_live_deadline()?;
         let remaining = usize::try_from(self.remaining).unwrap_or(usize::MAX);
@@ -1555,6 +1788,30 @@ impl Drop for BlockingStoreJoinGuardV1 {
         }
     }
 }
+// The existing-object probe can also ingest a staged publisher session. Both
+// paths hold the same physical join guard through completion and cancellation
+// so the next lease holder cannot race a detached storage write.
+async fn run_storage_operation<T: Send + 'static>(
+    operation: impl FnOnce() -> std::result::Result<T, ProviderIngestLocalStorageErrorV1>
+    + Send
+    + 'static,
+) -> std::result::Result<T, ProviderIngestLocalStorageErrorV1> {
+    let unavailable = ProviderIngestLocalStorageErrorV1::Retryable;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let thread = crate::panic_recovery::spawn_thread_recoverable(
+        std::thread::Builder::new().name("sorafs-provider-ingest-store".to_owned()),
+        move || {
+            let _ = sender.send(operation());
+        },
+    )
+    .map_err(|_| unavailable)?;
+    let guard = BlockingStoreJoinGuardV1(Some(thread));
+    let result = receiver.await.map_err(|_| unavailable)?;
+    if !guard.join() {
+        return Err(unavailable);
+    }
+    result
+}
 impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>
     for NativeProviderIngestLocalStorageV1
 {
@@ -1568,105 +1825,133 @@ impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>
     > {
         let node = self.node.clone();
         let state = Arc::clone(&self.state);
-        Box::pin(async move {
-            crate::panic_recovery::join_recoverable(
-                crate::panic_recovery::spawn_blocking_recoverable(move || {
-                    let existing =
-                        verify_existing_manifest(&node, &authorization, musubi_archive.as_ref())?;
-                    if existing.is_some() {
-                        return Ok(existing);
-                    }
-                    let (revision, mut current_authority) = staged_publisher_authority_callback_v1(
-                        &state,
-                        &authorization,
-                        staged_publisher_unix_now_v1,
-                    )
-                    .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
-                    if node
-                        .ingest_staged_publisher_source(
-                            &authorization,
-                            revision,
-                            &mut current_authority,
-                        )
-                        .map_err(|error| classify_storage_error(&error))?
-                        .is_none()
-                    {
-                        return Ok(None);
-                    }
-                    verify_existing_manifest(&node, &authorization, musubi_archive.as_ref())
-                }),
+        let shutdown = self.shutdown.clone();
+        Box::pin(run_storage_operation(move || {
+            let existing =
+                verify_existing_manifest(&node, &authorization, musubi_archive.as_ref())?;
+            if existing.is_some() {
+                return Ok(existing);
+            }
+            let (revision, mut current_authority) = provider_ingest_authority_callback_v1(
+                &state,
+                &authorization,
+                provider_ingest_unix_now_v1,
             )
-            .await
-            .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?
-        })
+            .map_err(|error| classify_authority_error(&error))?;
+            if ingest_staged_upload(
+                &node,
+                &authorization,
+                revision,
+                &shutdown,
+                &mut current_authority,
+            )?
+            .is_none()
+            {
+                return Ok(None);
+            }
+            verify_existing_manifest(&node, &authorization, musubi_archive.as_ref())
+        }))
     }
     fn store(
         &self,
         authorization: FinalizedProviderIngestAuthorizationV1,
         musubi_archive: Option<ProviderIngestFinalizedMusubiArchiveClaimV1>,
-        mut fetched: VerifiedProviderIngestPayloadV1,
+        fetched: VerifiedProviderIngestPayloadV1,
     ) -> ProviderIngestFutureV1<
         '_,
         std::result::Result<ProviderIngestLocalStoredV1, ProviderIngestLocalStorageErrorV1>,
     > {
         let node = self.node.clone();
-        let operation_timeout = self.operation_timeout;
+        let state = Arc::clone(&self.state);
+        let budget = transfer_budget(self.operation_timeout, authorization.content_length());
+        let shutdown = self.shutdown.clone();
         Box::pin(async move {
             validate_verified_payload(&authorization, &fetched.manifest, &fetched.plan)?;
-            fetched.reader = Box::new(DeadlineBoundedReaderV1::new(
-                fetched.reader,
-                operation_timeout,
-                authorization.content_length(),
-            ));
-            let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
-            let thread = crate::panic_recovery::spawn_thread_recoverable(
-                std::thread::Builder::new().name("sorafs-provider-ingest-store".to_owned()),
-                move || {
-                    let result = match node.ingest_manifest(
-                        &fetched.manifest,
-                        &fetched.plan,
-                        &mut fetched.reader,
-                    ) {
-                        Ok(manifest_id) => finish_newly_admitted_manifest_verification(
-                            manifest_id.as_str(),
-                            verify_existing_manifest(
-                                &node,
-                                &authorization,
-                                musubi_archive.as_ref(),
-                            ),
-                        ),
-                        Err(NodeStorageError::Storage(StorageError::ManifestExists {
-                            manifest_id,
-                        })) => {
-                            match verify_existing_manifest(
-                                &node,
-                                &authorization,
-                                musubi_archive.as_ref(),
-                            ) {
-                                Ok(Some(stored)) if stored.manifest_id() == manifest_id => {
-                                    Ok(stored)
-                                }
-                                Ok(Some(_) | None) => {
-                                    Err(ProviderIngestLocalStorageErrorV1::Permanent)
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                        Err(error) => Err(classify_storage_error(&error)),
-                    };
-                    let _ = result_sender.send(result);
-                },
-            )
-            .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
-            let guard = BlockingStoreJoinGuardV1(Some(thread));
-            let result = result_receiver
-                .await
-                .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
-            if !guard.join() {
-                return Err(ProviderIngestLocalStorageErrorV1::Retryable);
-            }
-            result
+            // Dispatch delay and native-State qualification consume the same storage budget.
+            let operation_deadline = Instant::now()
+                .checked_add(budget)
+                .unwrap_or_else(Instant::now);
+            run_storage_operation(move || {
+                let (_, mut current_authority) = provider_ingest_authority_callback_v1(
+                    &state,
+                    &authorization,
+                    provider_ingest_unix_now_v1,
+                )
+                .map_err(|error| classify_authority_error(&error))?;
+                store_verified_provider_payload_v1(
+                    &node,
+                    &authorization,
+                    musubi_archive.as_ref(),
+                    fetched,
+                    operation_deadline,
+                    &shutdown,
+                    &mut current_authority,
+                )
+            })
+            .await
         })
+    }
+}
+fn store_verified_provider_payload_v1(
+    node: &NodeHandle,
+    authorization: &FinalizedProviderIngestAuthorizationV1,
+    musubi_archive: Option<&ProviderIngestFinalizedMusubiArchiveClaimV1>,
+    fetched: VerifiedProviderIngestPayloadV1,
+    operation_deadline: Instant,
+    shutdown: &ShutdownSignal,
+    current_authority: &mut impl FnMut() -> std::result::Result<(), StorageError>,
+) -> std::result::Result<ProviderIngestLocalStoredV1, ProviderIngestLocalStorageErrorV1> {
+    let mut reader = DeadlineBoundedReaderV1::new(
+        fetched.reader,
+        operation_deadline,
+        authorization.content_length(),
+    )
+    .until_shutdown(shutdown);
+    let mut interrupted = false;
+    let result = node.ingest_manifest_guarded(
+        &fetched.manifest,
+        &fetched.plan,
+        &mut reader,
+        &mut |reader| {
+            reader.require_publishable().map_err(StorageError::Io)?;
+            current_authority().inspect_err(|error| interrupted |= authority_interrupted(error))?;
+            // CAR validation and syncing the staged files can outlive a peer's
+            // admission. Check the exact stream's contributors without reading again.
+            if let Err(error) = reader.inner.check_publication() {
+                return Err(StorageError::Io(reader.record_inner_failure(error)));
+            }
+            reader.require_publishable().map_err(StorageError::Io)
+        },
+    );
+    match result {
+        Ok(manifest_id) => finish_newly_admitted_manifest_verification(
+            manifest_id.as_str(),
+            verify_existing_manifest(node, authorization, musubi_archive),
+        ),
+        Err(NodeStorageError::Storage(StorageError::ManifestExists { manifest_id })) => {
+            match verify_existing_manifest(node, authorization, musubi_archive) {
+                Ok(Some(stored)) if stored.manifest_id() == manifest_id => Ok(stored),
+                Ok(Some(_)) => Err(ProviderIngestLocalStorageErrorV1::Permanent),
+                // Another writer holds the manifest reservation and has not published yet.
+                // The refusal came before the first byte, so waiting for that writer is cheap.
+                Ok(None) if reader.is_unread(authorization.content_length()) => {
+                    Err(ProviderIngestLocalStorageErrorV1::SourceInterrupted)
+                }
+                // A directory outside the index refuses publication after a whole transfer.
+                Ok(None) => Err(ProviderIngestLocalStorageErrorV1::Retryable),
+                Err(error) => Err(error),
+            }
+        }
+        // The remote metadata's full-payload digest is first verifiable here.
+        // A bad source must not permanently disqualify the assignment. Preserve
+        // permanent failure for corrupt persisted metadata and post-admission errors.
+        Err(NodeStorageError::Storage(StorageError::ChunkStore(
+            ChunkStoreError::PayloadDigestMismatch,
+        ))) => Err(ProviderIngestLocalStorageErrorV1::Retryable),
+        Err(_) if interrupted || reader.was_interrupted() => {
+            Err(ProviderIngestLocalStorageErrorV1::SourceInterrupted)
+        }
+        Err(error) => Err(classify_storage_error(&error)),
     }
 }
 /// Finish verification after this provider-ingest call admitted a manifest.
@@ -1691,9 +1976,11 @@ fn finish_newly_admitted_manifest_verification(
             ProviderIngestLocalStorageErrorV1::Permanent
             | ProviderIngestLocalStorageErrorV1::Quarantined,
         ) => Err(ProviderIngestLocalStorageErrorV1::Quarantined),
-        Err(ProviderIngestLocalStorageErrorV1::Retryable) => {
-            Err(ProviderIngestLocalStorageErrorV1::Retryable)
-        }
+        Err(
+            error @ (ProviderIngestLocalStorageErrorV1::Retryable
+            | ProviderIngestLocalStorageErrorV1::SourceInterrupted
+            | ProviderIngestLocalStorageErrorV1::Full),
+        ) => Err(error),
     }
 }
 fn verify_existing_manifest(
@@ -1914,6 +2201,12 @@ fn validate_verified_payload(
 fn classify_storage_error(error: &NodeStorageError) -> ProviderIngestLocalStorageErrorV1 {
     match error {
         NodeStorageError::Storage(error) => classify_storage_backend_error(error),
+        // Every running transfer holds a pin place until it ends, which can take hours. That
+        // says nothing about this payload. The operator learns here why it waits.
+        NodeStorageError::Scheduler(error @ SchedulerAdmissionError::PinSaturated { .. }) => {
+            iroha_logger::warn!(%error, "SoraFS ingest waits for a free pin place");
+            ProviderIngestLocalStorageErrorV1::SourceInterrupted
+        }
         NodeStorageError::Disabled | NodeStorageError::Scheduler(_) => {
             ProviderIngestLocalStorageErrorV1::Retryable
         }
@@ -1963,7 +2256,26 @@ fn classify_storage_backend_error(error: &StorageError) -> ProviderIngestLocalSt
         | StorageError::UnsupportedIndexVersion { .. } => {
             ProviderIngestLocalStorageErrorV1::Permanent
         }
+        error if storage_has_no_room(error) => {
+            // The job waits without a dead letter, so this is where an operator learns why.
+            iroha_logger::warn!(%error, "SoraFS store has no room for an assigned payload");
+            ProviderIngestLocalStorageErrorV1::Full
+        }
         _ => ProviderIngestLocalStorageErrorV1::Retryable,
+    }
+}
+fn storage_has_no_room(error: &StorageError) -> bool {
+    match error {
+        StorageError::CapacityExceeded { .. }
+        | StorageError::DiskSpaceExhausted { .. }
+        | StorageError::PinLimitReached { .. }
+        | StorageError::PdpTreeMemoryExceeded { .. } => true,
+        // Another process can use up the volume after the free-space check.
+        StorageError::Io(error) | StorageError::ChunkStore(ChunkStoreError::Io(error)) => matches!(
+            error.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ),
+        _ => false,
     }
 }
 fn validate_completion_order_binding(
@@ -2027,9 +2339,35 @@ fn validate_completion_order_binding(
     }
     Ok(())
 }
+/// Count the same bare witness as the fee meter within the reserved envelope.
+fn validate_completion_witness(
+    authority: &AccountId,
+    witness: &AuthorityWitness,
+) -> std::result::Result<(), ProviderIngestCompletionPayloadErrorV1> {
+    if !witness.binds(authority) {
+        return Err(ProviderIngestCompletionPayloadErrorV1::Rejected);
+    }
+    let bytes = witness.try_encoded_len().map_err(completion_encode_error)?;
+    let bytes =
+        u64::try_from(bytes).map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+    if bytes > provider_ingest_outbox_defaults::COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1 {
+        return Err(ProviderIngestCompletionPayloadErrorV1::Rejected);
+    }
+    Ok(())
+}
+
+fn completion_encode_error(error: norito::Error) -> ProviderIngestCompletionPayloadErrorV1 {
+    if iroha_data_model::transaction::signed::EncodeRefusal::classify(&error).is_local() {
+        ProviderIngestCompletionPayloadErrorV1::Unavailable
+    } else {
+        ProviderIngestCompletionPayloadErrorV1::Rejected
+    }
+}
+
 #[derive(Clone)]
 struct NativeCompletionPayloadBuilderV1 {
     network_id: NetworkId,
+    completion_witness: Arc<AuthorityWitness>,
     state: Arc<State>,
     queue: Arc<Queue>,
     ttl: Duration,
@@ -2153,22 +2491,33 @@ impl NativeCompletionPayloadBuilderV1 {
         let next_height = height
             .checked_add(1)
             .ok_or(ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+        // The qualified signer supplies its public key even on first use,
+        // before the completion authority has published a controller record.
+        let witness = self.completion_witness.as_ref();
+        validate_completion_witness(&payload.authority, witness)?;
         let quote = iroha_core::executor::quote_nexus_fee_admission_draft(
             view.world(),
             &view.nexus,
             &view.pipeline,
             &view.zk.gas,
             &payload,
+            witness,
             payload.creation_time_ms,
             iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Unavailable)?,
             next_height,
             Some(route.route.dataspace_id),
         )
-        .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+        .map_err(|error| match error {
+            iroha_core::execution_attempt::ExecutionAttemptError::Deferred(_) => {
+                ProviderIngestCompletionPayloadErrorV1::Unavailable
+            }
+            iroha_core::execution_attempt::ExecutionAttemptError::Rejected(_) => {
+                ProviderIngestCompletionPayloadErrorV1::Rejected
+            }
+        })?;
         payload.fee_payment = quote.recommended_intent;
-        let encoded = norito::to_bytes(&payload)
-            .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+        let encoded = norito::to_bytes(&payload).map_err(completion_encode_error)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
         if encoded_len
@@ -2367,6 +2716,8 @@ struct ProviderIngestDaemonCountersV1 {
     successful_ticks: AtomicU64,
     failed_ticks: AtomicU64,
     rows_scanned: AtomicU64,
+    rows_failed: AtomicU64,
+    rows_deferred: AtomicU64,
     jobs_inserted: AtomicU64,
     jobs_finalized: AtomicU64,
     jobs_cancelled: AtomicU64,
@@ -2384,6 +2735,10 @@ pub struct ProviderIngestDaemonMetricsV1 {
     pub failed_ticks: u64,
     /// Finalized assignment rows inspected.
     pub rows_scanned: u64,
+    /// Rows whose own binding, source, storage or signer check failed.
+    pub rows_failed: u64,
+    /// Rows left for a later scan because the durable outbox was full.
+    pub rows_deferred: u64,
     /// Durable jobs first admitted.
     pub jobs_inserted: u64,
     /// Jobs reconciled to finalized completion.
@@ -2420,7 +2775,8 @@ impl From<bool> for ProviderIngestStatusFlagV1 {
 pub struct ProviderIngestDaemonStatusV1 {
     /// Whether the supervised worker task is still alive.
     pub worker_running: ProviderIngestStatusFlagV1,
-    /// Whether both runtime-only adapters passed the latest probe.
+    /// Whether both runtime-only adapters passed the latest probe and no scanned
+    /// assignment failed its own checks.
     pub external_dependencies_healthy: ProviderIngestStatusFlagV1,
     /// Whether one bounded tick is currently executing.
     pub tick_in_flight: ProviderIngestStatusFlagV1,
@@ -2476,6 +2832,15 @@ impl ProviderIngestDaemonStatusV1 {
         self.finalized_cursor_consistent.is_set()
     }
 }
+/// Whether the last tick that passed is recent enough for a ready runtime.
+fn tick_is_fresh(last: Option<Instant>, scan_interval_ms: u64) -> bool {
+    last.is_some_and(|instant| {
+        instant.elapsed()
+            <= Duration::from_millis(scan_interval_ms)
+                .checked_mul(READINESS_STALE_TICK_MULTIPLIER_V1)
+                .unwrap_or(Duration::MAX)
+    })
+}
 /// Cloneable status/metrics handle retained by `irohad`.
 #[derive(Clone)]
 pub struct ProviderIngestRuntimeHandleV1 {
@@ -2529,14 +2894,8 @@ impl ProviderIngestRuntimeHandleV1 {
         let last_tick_fresh = self
             .last_successful_tick
             .lock()
-            .map_err(|_| eyre::eyre!("provider-ingest tick freshness state is poisoned"))?
-            .as_ref()
-            .is_some_and(|instant| {
-                instant.elapsed()
-                    <= Duration::from_millis(self.config.scan_interval_ms)
-                        .checked_mul(READINESS_STALE_TICK_MULTIPLIER_V1)
-                        .unwrap_or(Duration::MAX)
-            });
+            .map_err(|_| eyre::eyre!("provider-ingest tick freshness state is poisoned"))
+            .map(|last| tick_is_fresh(*last, self.config.scan_interval_ms))?;
         let (active_jobs, terminal_jobs, dead_letters) = self.outbox_counts()?;
         let worker_running = self.worker_running.load(Ordering::Acquire);
         let external_dependencies_healthy =
@@ -2575,6 +2934,8 @@ impl ProviderIngestRuntimeHandleV1 {
             successful_ticks: self.counters.successful_ticks.load(Ordering::Relaxed),
             failed_ticks: self.counters.failed_ticks.load(Ordering::Relaxed),
             rows_scanned: self.counters.rows_scanned.load(Ordering::Relaxed),
+            rows_failed: self.counters.rows_failed.load(Ordering::Relaxed),
+            rows_deferred: self.counters.rows_deferred.load(Ordering::Relaxed),
             jobs_inserted: self.counters.jobs_inserted.load(Ordering::Relaxed),
             jobs_finalized: self.counters.jobs_finalized.load(Ordering::Relaxed),
             jobs_cancelled: self.counters.jobs_cancelled.load(Ordering::Relaxed),
@@ -3237,6 +3598,7 @@ fn assemble_native_provider_ingest_runtime(
     config: &SorafsProviderIngestRuntime,
     context: &ProviderIngestStartContextV1,
     qualification: &ProviderIngestStartupQualificationV1,
+    shutdown: ShutdownSignal,
 ) -> Result<(NativeProviderIngestRuntimeV1, ProviderIngestRuntimeHandleV1)> {
     let claim_owner = random_claim_owner()?;
     let probe = Arc::new(Mutex::new(FinalizedSnapshotProbeV1 {
@@ -3254,9 +3616,18 @@ fn assemble_native_provider_ingest_runtime(
         context.node.clone(),
         Arc::clone(&context.state),
         Duration::from_millis(config.source_operation_timeout_ms),
+        shutdown,
     ));
+    let completion_witness = AuthorityWitness::try_from_key(
+        &qualification
+            .expected_signer_binding
+            .qualification
+            .public_key,
+    )
+    .wrap_err("read the qualified completion signer's public key")?;
     let payload_builder = Arc::new(NativeCompletionPayloadBuilderV1 {
         network_id: context.network_id,
+        completion_witness: Arc::new(completion_witness),
         state: Arc::clone(&context.state),
         queue: Arc::clone(&context.queue),
         ttl: Duration::from_millis(config.completion_transaction_ttl_ms),
@@ -3303,16 +3674,28 @@ fn assemble_native_provider_ingest_runtime(
     };
     Ok((runtime, handle))
 }
+/// What the worker does after one tick.
+///
+/// The supervisor ends the whole node when this child returns, so only a requested shutdown
+/// may stop it. A tick that could not work admits, stores and signs nothing, reports the
+/// runtime as not ready, and is tried again later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProviderIngestWorkerControlV1 {
     Continue,
-    Stop,
+    RetryLater,
+    ShutDown,
 }
-fn provider_ingest_tick_error_is_transient(error: &ProviderIngestRuntimeErrorV1) -> bool {
-    matches!(
-        error,
-        ProviderIngestRuntimeErrorV1::FinalizedLedgerUnavailable
-    )
+/// Operator-facing reason for a dependency that did not qualify.
+fn runtime_dependency_failure(probe: RuntimeDependencyProbeV1) -> &'static str {
+    match probe {
+        RuntimeDependencyProbeV1::Ready => "runtime dependencies are ready",
+        RuntimeDependencyProbeV1::Unavailable => "a runtime dependency is unavailable",
+        RuntimeDependencyProbeV1::TimedOut => "a runtime dependency probe exceeded its deadline",
+        RuntimeDependencyProbeV1::Rejected => {
+            "a runtime dependency has another identity or qualification than configured"
+        }
+        RuntimeDependencyProbeV1::Panicked => "a runtime dependency probe panicked",
+    }
 }
 struct ProviderIngestWorkerV1 {
     config: SorafsProviderIngestRuntime,
@@ -3389,25 +3772,57 @@ impl ProviderIngestWorkerV1 {
             }
         }
     }
-    fn record_successful_tick(&self, outcome: ProviderIngestTickOutcomeV1) -> bool {
+    /// Record a tick that did no work and leave the runtime unready until one passes.
+    fn record_failed_tick(&self, reason: &dyn fmt::Display) -> ProviderIngestWorkerControlV1 {
+        self.handle
+            .counters
+            .failed_ticks
+            .fetch_add(1, Ordering::Relaxed);
+        self.handle
+            .external_dependencies_healthy
+            .store(false, Ordering::Release);
+        self.handle.tick_in_flight.store(false, Ordering::Release);
+        let last = *self
+            .handle
+            .last_successful_tick
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tick_is_fresh(last, self.handle.config.scan_interval_ms) {
+            // A ledger read can meet a block that is being committed. The next tick repeats it.
+            iroha_logger::warn!(%reason, "SoraFS provider-ingest tick failed and will be repeated");
+        } else {
+            iroha_logger::error!(
+                %reason,
+                "SoraFS provider-ingest tick failed; no assignment advances until a later tick passes"
+            );
+        }
+        ProviderIngestWorkerControlV1::RetryLater
+    }
+    fn record_successful_tick(&self, outcome: ProviderIngestTickOutcomeV1) {
         record_tick_outcome(&self.handle.counters, outcome);
         self.handle
             .counters
             .successful_ticks
             .fetch_add(1, Ordering::Relaxed);
-        self.handle.last_successful_tick.lock().map_or_else(
-            |_| {
-                self.handle.tick_in_flight.store(false, Ordering::Release);
-                iroha_logger::error!(
-                    "SoraFS provider-ingest freshness state is poisoned; stopping supervised worker"
-                );
-                false
-            },
-            |mut last_tick| {
-                *last_tick = Some(Instant::now());
-                true
-            },
-        )
+        if outcome.rows_failed != 0 {
+            // The scan is complete, but some assignment needs attention.
+            self.handle
+                .external_dependencies_healthy
+                .store(false, Ordering::Release);
+        }
+        if outcome.rows_deferred != 0 {
+            iroha_logger::warn!(
+                rows_deferred = outcome.rows_deferred,
+                "SoraFS provider-ingest outbox is full; these assignments wait for a running job to end"
+            );
+        }
+        // The value is replaced whole, so a panic elsewhere cannot leave it half written.
+        *self
+            .handle
+            .last_successful_tick
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        self.handle.tick_in_flight.store(false, Ordering::Release);
     }
     async fn reconcile_or_shutdown(
         &mut self,
@@ -3441,39 +3856,13 @@ impl ProviderIngestWorkerV1 {
                 iroha_logger::debug!(
                     "SoraFS provider-ingest runtime drained its active row for shutdown"
                 );
-                ProviderIngestWorkerControlV1::Stop
+                ProviderIngestWorkerControlV1::ShutDown
             }
             Ok(outcome) => {
-                if self.record_successful_tick(outcome) {
-                    self.handle.tick_in_flight.store(false, Ordering::Release);
-                    ProviderIngestWorkerControlV1::Continue
-                } else {
-                    ProviderIngestWorkerControlV1::Stop
-                }
+                self.record_successful_tick(outcome);
+                ProviderIngestWorkerControlV1::Continue
             }
-            Err(error) => {
-                self.handle
-                    .counters
-                    .failed_ticks
-                    .fetch_add(1, Ordering::Relaxed);
-                self.handle
-                    .external_dependencies_healthy
-                    .store(false, Ordering::Release);
-                self.handle.tick_in_flight.store(false, Ordering::Release);
-                if provider_ingest_tick_error_is_transient(&error) {
-                    iroha_logger::warn!(
-                        error = %error,
-                        "SoraFS provider-ingest reconciliation dependency is temporarily unavailable; retrying on the next bounded tick"
-                    );
-                    ProviderIngestWorkerControlV1::Continue
-                } else {
-                    iroha_logger::error!(
-                        error = %error,
-                        "SoraFS provider-ingest reconciliation failed fatally; stopping supervised worker"
-                    );
-                    ProviderIngestWorkerControlV1::Stop
-                }
-            }
+            Err(error) => self.record_failed_tick(&error),
         }
     }
     async fn tick(&mut self, shutdown_signal: &ShutdownSignal) -> ProviderIngestWorkerControlV1 {
@@ -3490,88 +3879,21 @@ impl ProviderIngestWorkerV1 {
                 );
                 return ProviderIngestWorkerControlV1::Continue;
             }
-            Err(error) => {
-                self.handle.tick_in_flight.store(false, Ordering::Release);
-                iroha_logger::error!(
-                    %error,
-                    "SoraFS provider-ingest finalized archive activation gate failed closed"
-                );
-                return ProviderIngestWorkerControlV1::Stop;
-            }
+            Err(error) => return self.record_failed_tick(&error),
         }
-        match self.adapter_identity_probe() {
-            RuntimeDependencyProbeV1::Ready => {}
-            RuntimeDependencyProbeV1::Unavailable | RuntimeDependencyProbeV1::TimedOut => {
-                self.handle
-                    .counters
-                    .failed_ticks
-                    .fetch_add(1, Ordering::Relaxed);
-                self.handle.tick_in_flight.store(false, Ordering::Release);
-                iroha_logger::warn!(
-                    "SoraFS provider-ingest runtime adapter qualification is temporarily unavailable"
-                );
-                return ProviderIngestWorkerControlV1::Continue;
-            }
-            RuntimeDependencyProbeV1::Rejected | RuntimeDependencyProbeV1::Panicked => {
-                self.handle.tick_in_flight.store(false, Ordering::Release);
-                iroha_logger::error!(
-                    "SoraFS provider-ingest runtime adapter identity or qualification was rejected; stopping supervised worker"
-                );
-                return ProviderIngestWorkerControlV1::Stop;
-            }
+        let identity = self.adapter_identity_probe();
+        if identity != RuntimeDependencyProbeV1::Ready {
+            return self.record_failed_tick(&runtime_dependency_failure(identity));
         }
         let Some(dependency_probe) = self.probe_dependencies_or_shutdown(shutdown_signal).await
         else {
-            return ProviderIngestWorkerControlV1::Stop;
+            self.handle.tick_in_flight.store(false, Ordering::Release);
+            return ProviderIngestWorkerControlV1::ShutDown;
         };
-        let dependency_probe =
+        let dependencies =
             combine_runtime_dependency_probes(dependency_probe, self.adapter_identity_probe());
-        match dependency_probe {
-            RuntimeDependencyProbeV1::Ready => {}
-            RuntimeDependencyProbeV1::Unavailable => {
-                self.handle
-                    .counters
-                    .failed_ticks
-                    .fetch_add(1, Ordering::Relaxed);
-                self.handle.tick_in_flight.store(false, Ordering::Release);
-                iroha_logger::warn!(
-                    "SoraFS provider-ingest runtime dependency is temporarily unavailable"
-                );
-                return ProviderIngestWorkerControlV1::Continue;
-            }
-            RuntimeDependencyProbeV1::TimedOut => {
-                self.handle
-                    .counters
-                    .failed_ticks
-                    .fetch_add(1, Ordering::Relaxed);
-                self.handle.tick_in_flight.store(false, Ordering::Release);
-                iroha_logger::warn!(
-                    "SoraFS provider-ingest runtime dependency probe exceeded its deadline; retrying on the next bounded tick"
-                );
-                return ProviderIngestWorkerControlV1::Continue;
-            }
-            RuntimeDependencyProbeV1::Rejected => {
-                self.handle
-                    .counters
-                    .failed_ticks
-                    .fetch_add(1, Ordering::Relaxed);
-                self.handle.tick_in_flight.store(false, Ordering::Release);
-                iroha_logger::error!(
-                    "SoraFS provider-ingest runtime dependency identity or qualification was rejected; stopping supervised worker"
-                );
-                return ProviderIngestWorkerControlV1::Stop;
-            }
-            RuntimeDependencyProbeV1::Panicked => {
-                self.handle
-                    .counters
-                    .failed_ticks
-                    .fetch_add(1, Ordering::Relaxed);
-                self.handle.tick_in_flight.store(false, Ordering::Release);
-                iroha_logger::error!(
-                    "SoraFS provider-ingest runtime dependency probe panicked; stopping supervised worker"
-                );
-                return ProviderIngestWorkerControlV1::Stop;
-            }
+        if dependencies != RuntimeDependencyProbeV1::Ready {
+            return self.record_failed_tick(&runtime_dependency_failure(dependencies));
         }
         Box::pin(self.reconcile_or_shutdown(shutdown_signal)).await
     }
@@ -3583,12 +3905,25 @@ impl ProviderIngestWorkerV1 {
         let mut interval =
             tokio::time::interval(Duration::from_millis(self.config.scan_interval_ms));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failures = 0_u32;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    if Box::pin(self.tick(&shutdown_signal)).await == ProviderIngestWorkerControlV1::Stop {
-                        break;
+                    match Box::pin(self.tick(&shutdown_signal)).await {
+                        ProviderIngestWorkerControlV1::Continue => failures = 0,
+                        ProviderIngestWorkerControlV1::RetryLater => {
+                            failures = failures.saturating_add(1);
+                            interval.reset_after(crate::sorafs_service_supervision::retry_pause(
+                                Duration::from_millis(self.config.scan_interval_ms),
+                                failures,
+                            ));
+                        }
+                        ProviderIngestWorkerControlV1::ShutDown => break,
                     }
+                }
+                // Complete a stored payload at once instead of at the next scan.
+                () = self.runtime.payload_stored(), if failures == 0 => {
+                    interval.reset_immediately();
                 }
                 () = shutdown_signal.receive() => {
                     self.handle.tick_in_flight.store(false, Ordering::Release);
@@ -3599,6 +3934,15 @@ impl ProviderIngestWorkerV1 {
                 }
                 else => break,
             }
+        }
+        // A transfer owns its writer until the write ends. The signal has stopped its reader,
+        // whether the payload comes from a peer or from a staged upload.
+        match self.runtime.finish_transfers().await {
+            Ok(outcome) => record_tick_outcome(&self.handle.counters, outcome),
+            Err(error) => iroha_logger::error!(
+                %error,
+                "SoraFS provider-ingest transfers ended without a durable result"
+            ),
         }
     }
 }
@@ -3644,8 +3988,12 @@ pub(crate) async fn start(
         &preflight_qualification,
     )
     .await?;
-    let (runtime, handle) =
-        assemble_native_provider_ingest_runtime(&config, &context, &qualification)?;
+    let (runtime, handle) = assemble_native_provider_ingest_runtime(
+        &config,
+        &context,
+        &qualification,
+        shutdown_signal.clone(),
+    )?;
     let shutdown_wait = provider_ingest_shutdown_wait(&config);
     let worker = ProviderIngestWorkerV1 {
         config,
@@ -3689,6 +4037,14 @@ fn record_tick_outcome(
 ) {
     counters.rows_scanned.fetch_add(
         u64::try_from(outcome.rows_scanned).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    counters.rows_failed.fetch_add(
+        u64::try_from(outcome.rows_failed).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    counters.rows_deferred.fetch_add(
+        u64::try_from(outcome.rows_deferred).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
     counters.jobs_inserted.fetch_add(

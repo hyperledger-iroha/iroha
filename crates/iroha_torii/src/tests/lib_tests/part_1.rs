@@ -9,7 +9,7 @@ use iroha_config::parameters::actual;
 use iroha_core::{query::store::LiveQueryStore, state::State as IrohaState};
 use iroha_crypto::{
     Algorithm, Hash, KeyPair, RamLfeBackend, RamLfeVerificationMode, Signature as IrohaSignature,
-    SignatureOf, ram_lfe_output_hash,
+    ram_lfe_output_hash,
 };
 use iroha_data_model::{
     Identifiable, Registrable, ValidationFail,
@@ -26,7 +26,8 @@ use iroha_data_model::{
     prelude::{Parameter, Quantity},
     proof::{ProofId, ProofRecord, ProofStatus},
     ram_lfe::{
-        RamLfeOutputOpening, RamLfeOutputOpeningPayload, RamLfeProgramId, RamLfeProgramPolicy,
+        RamLfeAttestationPayload, RamLfeOutputOpening, RamLfeOutputOpeningPayload, RamLfeProgramId,
+        RamLfeProgramPolicy,
     },
     role::{Role, RoleId},
     transaction::signed::TransactionBuilder,
@@ -1803,13 +1804,19 @@ async fn iso_audit_messages_endpoint_rejects_disabled_bridge() {
         "unexpected error: {err:?}"
     );
 }
+const TEST_IDENTIFIER_SECRET: [u8; 32] = [0x5c; 32];
+
+fn identifier_attestation_signer(seed: u8) -> KeyPair {
+    KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa87).expect("test ML-DSA-87 signer")
+}
+
 fn sample_identifier_policy(
     owner: &AccountId,
     signer: &KeyPair,
     policy_id: &IdentifierPolicyId,
 ) -> (IdentifierPolicy, RamLfeProgramPolicy) {
     let program_id = sample_program_id(policy_id);
-    let commitment = iroha_crypto::policy_commitment(b"resolver-secret", Vec::new())
+    let commitment = iroha_crypto::policy_commitment(&TEST_IDENTIFIER_SECRET, Vec::new())
         .expect("supported HKDF policy commitment");
     let program_policy = RamLfeProgramPolicy::new(
         program_id.clone(),
@@ -1860,7 +1867,7 @@ fn registered_hkdf_identifier_app(
     RamLfeProgramPolicy,
 ) {
     let authority = checked_torii_test_account_id(seed, "HKDF identifier fixture owner");
-    let signer = checked_torii_test_ed25519_keypair(seed.wrapping_add(1), "HKDF fixture signer");
+    let signer = identifier_attestation_signer(seed.wrapping_add(1));
     let domain_id = DomainId::try_new("directory", "universal").expect("domain id");
     let account = Account::new(authority.clone())
         .with_uaid(Some(UniversalAccountId::from_hash(Hash::new(
@@ -1872,13 +1879,16 @@ fn registered_hkdf_identifier_app(
     let policy_id = "string#retail".parse().expect("policy id");
     let (policy, program_policy) = sample_identifier_policy(&authority, &signer, &policy_id);
     let resolver = identifier_resolution::IdentifierResolutionService::new();
-    resolver.register_program_runtime(
-        program_policy.program_id.clone(),
-        iroha_crypto::RamLfeSecret::try_from(b"resolver-secret".to_vec()).expect("test secret"),
-        iroha_crypto::default_bfv_programmed_hidden_program(),
-        signer.clone(),
-        Some(30_000),
-    );
+    resolver
+        .register_program_runtime(
+            program_policy.program_id.clone(),
+            iroha_crypto::RamLfeSecret::try_from(TEST_IDENTIFIER_SECRET.to_vec())
+                .expect("test secret"),
+            iroha_crypto::default_bfv_programmed_hidden_program(),
+            signer.clone(),
+            Some(30_000),
+        )
+        .expect("registered ML-DSA-87 runtime");
     Arc::get_mut(&mut app)
         .expect("unique app")
         .identifier_resolver = Some(Arc::new(resolver));
@@ -1914,17 +1924,16 @@ fn synthetic_execution_receipt(
         executed_at_ms,
         expires_at_ms,
     };
-    let signature = SignatureOf::try_new(signer.private_key(), &payload)
-        .expect("sign typed fixture")
-        .into();
+    let signature = payload
+        .sign_attestation(signer.private_key())
+        .expect("sign typed fixture");
     iroha_data_model::ram_lfe::RamLfeExecutionReceipt {
         payload,
         attestation: iroha_data_model::ram_lfe::RamLfeReceiptAttestation::Signed(signature),
     }
 }
 fn dummy_output_opening_for_access_test() -> RamLfeOutputOpening {
-    let signer =
-        checked_torii_test_ed25519_keypair(0x81, "derive RAM-LFE dummy output opening fixture key");
+    let signer = identifier_attestation_signer(0x81);
     let payload = RamLfeOutputOpeningPayload {
         program_id: "access_test".parse().expect("program id"),
         input_ciphertext_hash: Hash::new(b"access-test-input"),
@@ -1936,9 +1945,9 @@ fn dummy_output_opening_for_access_test() -> RamLfeOutputOpening {
         expires_at_ms: None,
     };
     RamLfeOutputOpening {
-        signature: SignatureOf::try_new(signer.private_key(), &payload)
-            .expect("sign dummy RAM-LFE output opening fixture")
-            .into(),
+        signature: payload
+            .sign_attestation(signer.private_key())
+            .expect("sign dummy RAM-LFE output opening fixture"),
         payload,
     }
 }
@@ -2497,6 +2506,7 @@ fn onboarding_alias_test_app_with_role_permissions(
 fn onboarding_alias_signer_for_test(key_pair: &KeyPair) -> AccountOnboardingSigner {
     AccountOnboardingSigner {
         authority: AccountId::new(key_pair.public_key().clone()),
+        public_key: key_pair.public_key().clone(),
         private_key: ExposedPrivateKey(key_pair.private_key().clone()),
         api_token_hashes_by_domain: BTreeMap::new(),
         api_token_hashes_by_dataspace: BTreeMap::new(),

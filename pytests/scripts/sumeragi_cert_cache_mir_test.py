@@ -102,8 +102,8 @@ def test_check_rejects_changed_semantics(gate, reducer_mir, monkeypatch, header,
     # An unknown call before return.
     (VERIFY_QC, "    bb21: {\n        return;", "    bb21: {\n        _0 = opaque_cache_write() -> [return: bb26, unwind continue];\n    }\n\n    bb27: {\n        return;"),
     # A block outside the restore region jumps to the restored-QC insert.
-    (RESTORE, "_39 = SafetyRecord::timeout_view(move _40) -> [return: bb21, unwind: bb77];",
-     "_39 = SafetyRecord::timeout_view(move _40) -> [return: bb13, unwind: bb77];"),
+    (RESTORE, "_39 = SafetyRecord::timeout_view(move _40) -> [return: bb21, unwind: bb84];",
+     "_39 = SafetyRecord::timeout_view(move _40) -> [return: bb13, unwind: bb84];"),
     # A new reference to the certificate cache in another handler.
     ("::on_qc(_1: &mut Core, _2: Qc, _3: PqcVia)", "    bb0: {\n",
      "    bb0: {\n        _98 = &mut ((*_1).58: machine::CertCache);\n"),

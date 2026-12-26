@@ -78,6 +78,7 @@ impl AliasAttester {
             self.account_id.clone(),
             signature,
             ALIAS_ATTESTATION_SIGNATURE_DOMAIN.to_vec(),
+            self.key_pair.public_key().clone(),
         ))
     }
 }
@@ -97,11 +98,18 @@ pub fn verify_alias_attestation(
     if attestation.context != ALIAS_ATTESTATION_SIGNATURE_DOMAIN {
         return Err(AliasError::InvalidAttestation("unsupported context"));
     }
-    let Some(public_key) = attestation.attester.try_signatory() else {
-        return Err(AliasError::InvalidAttestation(
-            "attester must use a single signatory",
-        ));
-    };
+    // The carried attester key is read through its section 6.2 accessor, which binds it to the
+    // attester before the signature is verified under it.
+    let public_key = attestation.attester_key().map_err(|error| match error {
+        iroha_data_model::account::SignerKeyError::NotSingleKey(_) => {
+            AliasError::InvalidAttestation("attester must use a single signatory")
+        }
+        // A carried `attester_key` that does not commit to the attester.
+        iroha_data_model::account::SignerKeyError::MalformedKey
+        | iroha_data_model::account::SignerKeyError::KeyMismatch => {
+            AliasError::InvalidAttestation("attester key does not match the attester")
+        }
+    })?;
     let preimage = alias_attestation_signature_preimage(record, &attestation.attester);
     attestation
         .signature
@@ -176,30 +184,22 @@ fn resolved_account_alias_from_numeric(
     Some(ResolvedAccountAliasV1::new(canonical_name, alias.dataspace))
 }
 /// Construct only the exact typed token while retaining any local JSON refusal.
+/// The SNS error for a refused JSON value of an exact alias permission, under the one JSON rule:
+/// a refusal of a live local scope or the allocator defers; any other is an internal error.
+pub(crate) fn alias_permission_json_refusal(error: norito::json::Error) -> crate::sns::SnsError {
+    match crate::execution_attempt::json_decode_attempt_error(error, |error| {
+        crate::sns::SnsError::Internal(format!("exact alias permission cannot be encoded: {error}"))
+    }) {
+        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
+        crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+            crate::sns::SnsError::Deferred(reason)
+        }
+    }
+}
 fn permission_target<T: iroha_executor_data_model::permission::Permission>(
     permission: &T,
 ) -> Result<Permission, crate::sns::SnsError> {
-    let value = norito::json::to_value(permission).map_err(|error| match error {
-        norito::json::Error::DecodeResourceLimit
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
-        ) => crate::sns::SnsError::Deferred(
-            ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
-        ),
-        norito::json::Error::AllocationFailed
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::AllocationFailed { .. },
-        ) => crate::sns::SnsError::Deferred(
-            ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
-        ),
-        error => crate::sns::SnsError::Internal(format!(
-            "exact alias permission cannot be encoded: {error}"
-        )),
-    })?;
+    let value = norito::json::to_value(permission).map_err(alias_permission_json_refusal)?;
     let payload = iroha_primitives::json::Json::from_norito_value_ref(&value).map_err(|error| {
         match crate::execution_attempt::norito_decode_attempt_error(error, |error| {
             crate::sns::SnsError::Internal(format!(
@@ -724,6 +724,29 @@ mod tests {
         );
         assert!(authority_can_manage_resolved_account_alias(&view, &owner, &alias).unwrap());
     }
+    /// B10: the exact token shares the one JSON rule. A refusal of a live local scope that an
+    /// observer owns arrives scoped; it defers instead of an internal encoding error.
+    #[test]
+    fn alias_permission_token_defers_an_observed_local_refusal() {
+        let permission = CanManageAccountAlias {
+            scope: AccountAliasPermissionScope::Domain(
+                DomainId::try_new("retail", "universal").unwrap(),
+            ),
+        };
+        let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let observed = norito::with_decode_limits_scope(zero, || {
+            norito::core::classify_decode_attempt(|| {
+                Ok::<_, norito::Error>(permission_target(&permission))
+            })
+            .unwrap()
+        });
+        assert!(
+            matches!(observed, Err(crate::sns::SnsError::Deferred(ref reason))
+                if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+            "{observed:?}"
+        );
+        assert!(permission_target(&permission).is_ok());
+    }
     #[test]
     fn all_alias_permission_readers_preserve_refusal_direct_role_and_revocation() {
         use iroha_data_model::{
@@ -1024,6 +1047,84 @@ mod tests {
         assert!(matches!(
             err,
             AliasError::InvalidAttestation("signature verification failed")
+        ));
+    }
+    #[test]
+    fn verify_alias_attestation_reads_the_attester_key_and_refuses_a_multisig_attester() {
+        let storage = alias_storage();
+        let alias = Name::from_str("multisigattester").expect("valid");
+        let record = AliasRecord::new(
+            alias,
+            owner(),
+            AliasTarget::Custom(vec![4, 5, 6]),
+            AliasIndex(3),
+        );
+        let AliasEvent::Recorded(event) = storage.put(record).expect("put signs") else {
+            panic!("unexpected event");
+        };
+        let attester_key = event
+            .attestation
+            .attester_key()
+            .expect("a single-key attester has a key");
+        assert_eq!(
+            AccountId::new(attester_key.clone()),
+            event.attestation.attester
+        );
+        let mut forged = event.attestation.clone();
+        forged.attester = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(attester_key.clone(), 1)
+                        .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        let err = verify_alias_attestation(&event.record, &forged)
+            .expect_err("a multisig attester has no single key");
+        assert!(matches!(
+            err,
+            AliasError::InvalidAttestation("attester must use a single signatory")
+        ));
+    }
+    #[test]
+    fn verify_alias_attestation_refuses_a_carried_key_that_does_not_bind_the_attester() {
+        // `specs/account_id_commitment.md` section 6.2: the carried attester key binds the
+        // attester before the signature is verified under it. The forgery names the original
+        // attester and carries the forger's key, with the forger's valid signature over the same
+        // preimage, so only the binding can refuse it.
+        let storage = alias_storage();
+        let alias = Name::from_str("forgedattester").expect("valid");
+        let record = AliasRecord::new(
+            alias,
+            owner(),
+            AliasTarget::Custom(vec![7, 8, 9]),
+            AliasIndex(5),
+        );
+        let AliasEvent::Recorded(event) = storage.put(record).expect("put signs") else {
+            panic!("unexpected event");
+        };
+        let forger = KeyPair::try_from_seed(vec![0xF0; 32], Algorithm::Ed25519)
+            .expect("derive checked forger key");
+        let preimage =
+            alias_attestation_signature_preimage(&event.record, &event.attestation.attester);
+        let forged = AliasAttestation::new(
+            event.attestation.alias.clone(),
+            event.attestation.attester.clone(),
+            Signature::try_new(forger.private_key(), &preimage).expect("forger signs"),
+            event.attestation.context.clone(),
+            forger.public_key().clone(),
+        );
+        assert_eq!(
+            forged.attester_key(),
+            Err(iroha_data_model::account::SignerKeyError::KeyMismatch)
+        );
+        let err = verify_alias_attestation(&event.record, &forged)
+            .expect_err("a key that does not bind the attester is refused");
+        assert!(matches!(
+            err,
+            AliasError::InvalidAttestation("attester key does not match the attester")
         ));
     }
 }

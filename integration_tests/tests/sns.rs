@@ -296,8 +296,7 @@ async fn bounded_sns_client_call_returns_completed_result() -> Result<()> {
 }
 fn assert_same_owner_controller(actual: &AccountId, expected: &AccountId, context: &str) {
     assert_eq!(
-        actual.controller(),
-        expected.controller(),
+        actual, expected,
         "{context}; expected owner controller `{expected}`, got `{actual}`"
     );
 }

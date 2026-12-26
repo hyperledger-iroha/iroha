@@ -14,6 +14,51 @@ def instanceWorld : World Instance.State := ⟨instLedger, instAuthz, instCore�
 theorem activate_instance_succeeds :
     (Activation.exec instEnv alice 100 1 7).succeeds activationWorld = true := by decide +kernel
 
+/-- Both signed manifest forms must meet the current ceiling. The older artifact's
+interface still participates in compatibility checking when its trace is now too long. -/
+theorem activation_rechecks_replacement_trace_ceiling :
+    let accepts := fun (governed : Bool) (ceiling : Nat) =>
+      let verify := {instArtifacts.verify with
+        artifact := fun _ _ b =>
+          (verifyByte b).map (fun v => {v with zk := true, cycles := if v.hash == 6 then 1200 else 1000})}
+      let a := {instArtifacts with verify, cycleCeiling := ceiling}
+      let artifacts := if governed then {a with
+        manifests := Code.put a.manifests art none
+        c10Manifests := Code.put a.c10Manifests art (a.manifests art)
+        c10Hosts := Code.put a.c10Hosts art (some codeRuntime.c10HostId)} else a
+      let core := {instCore with artifacts}
+      (Activation.exec instEnv alice 100 1 7).succeeds
+        {activationWorld with fam := {instContext with core}}
+    accepts false 1000 = true ∧ accepts false 999 = false ∧
+      accepts true 1000 = true ∧ accepts true 999 = false := by decide +kernel
+
+/-- Closing the code wire prevents activation. Closing only the trigger wire affects
+the upgrade exactly when the replacement declares a trigger. -/
+example :
+    let accepts := fun (closed : Nat) (hasTrigger : Bool) =>
+      let selection := {codeRuntime.selection with restrictions := [⟨closed, .disabled, 5⟩]}
+      let artifacts := {instArtifacts with
+        runtime := {codeRuntime with selection}
+        manifests := Code.put instArtifacts.manifests art none
+        c10Manifests := Code.put instArtifacts.c10Manifests art (instArtifacts.manifests art)
+        c10Hosts := Code.put instArtifacts.c10Hosts art (some codeRuntime.c10HostId)}
+      let core := {instCore with artifacts, descriptors := fun c =>
+        if !hasTrigger && c.codeHash == some 7 then [] else instCore.descriptors c}
+      (Activation.exec instEnv alice 100 1 7).succeeds
+        {activationWorld with fam := {instContext with core}}
+    accepts 10 false = false ∧ accepts 13 true = false ∧
+    accepts 13 false = true ∧ accepts 99 true = true := by decide +kernel
+
+/-- A valid replacement cannot establish compatibility with a predecessor whose
+advertised ABI no longer authenticates its stored artifact. -/
+theorem upgrade_rejects_unverified_predecessor :
+    let verify := {instArtifacts.verify with
+      advertisedHash := fun b => if b = [6] then some 99 else some 1}
+    let core := {instCore with artifacts := {instArtifacts with verify}}
+    (match Activation.upgrade {instContext with core} 100 6 7 with
+      | .error .verification => true
+      | _ => false) = true := by decide +kernel
+
 def activated (v : World Activation.Context) : Bool :=
   let s := v.fam
   s.core.binding.instances 100 == some 7 &&

@@ -268,6 +268,7 @@ mod compliance {
         let mut reports = Vec::new();
         for provider in providers {
             let request = FetchRequest {
+                car_range: None,
                 provider: Arc::new(provider.clone()),
                 spec: spec.clone(),
                 attempt: 1,
@@ -414,7 +415,7 @@ mod compliance_tests {
                 status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
                 headers: HeaderMap::new(),
                 body: format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{CATALOG_DIGEST_HEX}"}}"#
+                    r#"{{"code":"gateway_compliance_denied","message":"governed gateway compliance denied the request","details":{{"layer":"gateway_compliance","reject_code":"baseline","field":"catalog_digest_hex","actual":"{CATALOG_DIGEST_HEX}"}}}}"#
                 )
                 .into_bytes(),
             },

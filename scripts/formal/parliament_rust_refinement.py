@@ -14,15 +14,18 @@ CORE = "crates/iroha_core/src/"
 MODEL = "crates/iroha_data_model/src/"
 CORE_LINT = "#[cfg_attr(test, deny(clippy::large_stack_arrays))] "
 MODULES = {
-    CORE + "lib.rs": [CORE_LINT + "pub mod " + m + ";" for m in ("governance", "runtime", "state", "execution_attempt")],
+    CORE + "lib.rs": [CORE_LINT + "pub mod " + m + ";" for m in
+                      ("governance", "runtime", "state", "execution_attempt", "sumeragi")],
+    CORE + "sumeragi/mod.rs": ["pub mod schedule;"],
     CORE + "governance/mod.rs": ["pub mod parliament_anonymous;"],
     CORE + "governance/parliament_anonymous.rs": ["pub(crate) mod world_pass;", "mod restore;"],
     CORE + "governance/parliament_anonymous/world_pass.rs": ["mod runtime_upgrade;"],
-    CORE + "runtime.rs": ["pub(crate) mod change_set;", "pub(crate) mod obligations;",
+    CORE + "runtime.rs": ["pub(crate) mod change_set;", "pub mod attestation;", "pub(crate) mod obligations;",
                            "pub(crate) mod child_admin;", "pub mod taira_parliament_bootstrap;"],
     CORE + "runtime/obligations.rs": ["pub(crate) mod registry;"],
     CORE + "runtime/change_set.rs": ["pub(crate) mod anonymous;"],
-    MODEL + "lib.rs": ["pub mod governance;", "pub mod runtime;", "pub mod parameter;"],
+    MODEL + "lib.rs": ["pub mod governance;", "pub mod runtime;", "pub mod parameter;", "pub mod sumeragi_finality;"],
+    MODEL + "sumeragi_finality.rs": ["mod epoch_graph;"],
     MODEL + "runtime/mod.rs": ["pub mod lifecycle;", "pub mod child_admin;", "pub mod taira_parliament_bootstrap;"],
     MODEL + "runtime/lifecycle.rs": ["mod checked;"],
     MODEL + "governance/mod.rs": ["pub mod anonymous_ballot;"],

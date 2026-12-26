@@ -6,7 +6,7 @@ use iroha_data_model::NetworkId;
 use iroha_model_base::peer::PeerId;
 use std::{error::Error as _, fmt::Write as _, io, net::AddrParseError, sync::Arc};
 
-fn cases() -> [(Error, String, bool); 24] {
+fn cases() -> [(Error, String, bool); 25] {
     let expected_network =
         NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"expected")));
     let found_network =
@@ -113,6 +113,14 @@ fn cases() -> [(Error, String, bool); 24] {
             false,
         ),
         (
+            Error::HandshakeExecutionPolicyMismatch {
+                expected: [1; 32],
+                found: [0; 32],
+            },
+            format!("Peer handshake execution policy rejected (expected {:02x?}, found {:02x?})", [1u8; 32], [0u8; 32]),
+            false,
+        ),
+        (
             Error::HandshakeConsensusMismatch {
                 reason: "mode=permissioned, received=public\né".into(),
             },
@@ -141,7 +149,7 @@ fn cases() -> [(Error, String, bool); 24] {
             Error::HandshakeNodeAlgorithmMismatch {
                 found: Algorithm::Ed25519,
             },
-            "Node identity handshakes require BLS-normal, but `Ed25519` was supplied locally".into(),
+            "Node identity handshakes require BLS-normal or ML-DSA-65, but `Ed25519` was supplied locally".into(),
             false,
         ),
         (

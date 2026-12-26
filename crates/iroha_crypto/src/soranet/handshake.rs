@@ -1130,7 +1130,15 @@ pub fn diff_capabilities(
     warnings
 }
 fn capability_payloads_match(client: &CapabilityTlv, relay: &CapabilityTlv) -> bool {
-    if client.ty != relay.ty || client.value.len() != relay.value.len() {
+    if client.ty != relay.ty {
+        return false;
+    }
+    if client.ty == CAPABILITY_SUITE_LIST {
+        // A suite list is an ordered offer. Both sides need the same first choice, which is then
+        // the negotiated suite. Either may offer fewer alternatives.
+        return client.value.first() == relay.value.first();
+    }
+    if client.value.len() != relay.value.len() {
         return false;
     }
     client
@@ -3795,6 +3803,59 @@ pub const DEFAULT_CLIENT_CAPABILITIES: [u8; 40] = hex_literal::hex!(
 pub const DEFAULT_RELAY_CAPABILITIES: [u8; 73] = hex_literal::hex!(
     "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002840502010001010202000200047f12000412345678"
 );
+/// Build the private read relay profile with one explicit hop role.
+///
+/// # Errors
+/// Rejects multiple roles, an empty commitment, and invalid suite vectors.
+pub fn read_relay_capabilities(
+    descriptor: [u8; 32],
+    role: u8,
+    suites: &[HandshakeSuite],
+) -> Result<Vec<u8>, HarnessError> {
+    if !matches!(role, 1 | 2 | 4) || descriptor == [0; 32] {
+        return Err(HarnessError::Validation(
+            "invalid read relay binding".into(),
+        ));
+    }
+    let mut entries = parse_capabilities(&DEFAULT_RELAY_CAPABILITIES)?;
+    for entry in &mut entries {
+        match entry.ty {
+            CAPABILITY_TRANSCRIPT_COMMIT => entry.value = descriptor.to_vec(),
+            CAPABILITY_ROLE => entry.value = vec![role],
+            _ => {}
+        }
+    }
+    update_suite_list(&encode_capabilities(&entries)?, suites, true)
+}
+
+#[test]
+fn read_profile_binds_exactly_one_role_and_the_signed_descriptor() {
+    let suites = [HandshakeSuite::Nk3PqForwardSecure];
+    let client = update_suite_list(&DEFAULT_CLIENT_CAPABILITIES, &suites, true).unwrap();
+    let descriptor = [8; 32];
+    for role in [1, 2, 4] {
+        let relay = read_relay_capabilities(descriptor, role, &suites).unwrap();
+        let params = RuntimeParams {
+            descriptor_commit: &descriptor,
+            relay_capabilities: &relay,
+            client_capabilities: &client,
+            ..RuntimeParams::soranet_defaults()
+        };
+        validate_runtime_configuration(&params).unwrap();
+        assert!(
+            parse_capabilities(&relay)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.ty == CAPABILITY_ROLE && entry.value == [role])
+        );
+    }
+    for role in [0, 3, 5, 6, 7, 8] {
+        assert!(read_relay_capabilities(descriptor, role, &suites).is_err());
+    }
+    assert!(read_relay_capabilities([0; 32], 1, &suites).is_err());
+    assert!(read_relay_capabilities(descriptor, 1, &[]).is_err());
+}
+
 /// Parameters controlling the runtime handshake.
 #[derive(Clone)]
 pub struct RuntimeParams<'a> {

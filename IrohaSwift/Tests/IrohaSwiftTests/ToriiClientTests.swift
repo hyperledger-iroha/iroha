@@ -15,6 +15,24 @@ func testFeePaymentObject(_ intent: FeePaymentIntent) -> [String: Any] {
     return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
 }
 
+func pipelineStatusAbsenceResponse(
+    for request: URLRequest,
+    hash: String,
+    rejectCode: String? = nil
+) -> (HTTPURLResponse, Data) {
+    var headers = ["Content-Type": "application/json"]
+    headers["X-Iroha-Reject-Code"] = rejectCode
+    let response = HTTPURLResponse(
+        url: request.url!, statusCode: 404, httpVersion: nil,
+        headerFields: headers
+    )!
+    let body = """
+    {"code":"pipeline_transaction_status_not_found","message":"No transaction status is available for the exact requested hash and scope.",
+     "details":{"pipeline_transaction_status_not_found":{"hash":"\(hash)","scope":"global"}}}
+    """
+    return (response, Data(body.utf8))
+}
+
 /// Deterministic stand-in for the exact Norito body encoder supplied by an app.
 /// Receipt-verifier tests separately pin the protocol domain and hash marker.
 func encodeTestCanonicalOnboardingBody(
@@ -234,9 +252,9 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertThrowsError(try JSONEncoder().encode(forged))
     }
 
-    func testRamLfeEncryptionRefusalDoesNotImplyUncertainAssetTransferSubmission() {
+    func testLocalRefusalDoesNotImplyUncertainAssetTransferSubmission() {
         XCTAssertNil(ToriiClient.uncertainDetachedAssetTransferPostCause(
-            ToriiClientError.ramLfeEncryptionUnavailable
+            ToriiClientError.invalidURL("/v1/transactions")
         ))
     }
 
@@ -251,6 +269,22 @@ final class ToriiClientTests: XCTestCase {
     }()
 
     private static let pipelineHash = String(repeating: "d", count: 64)
+    private static let pipelineHashLiteral = "hash:" + pipelineHash.uppercased() + "#F071"
+
+    private static let receiptSigner = "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"
+    private static let receiptSignature = String(repeating: "AB", count: 64)
+
+    private static func transactionHeaders(_ hash: String) -> [String: String] {
+        ["Content-Type": "application/json", "x-iroha-entrypoint-hash": hash,
+         "x-iroha-signed-transaction-hash": hash]
+    }
+
+    private static func transactionReceipt(_ hash: String) throws -> Data {
+        let literal = try XCTUnwrap(ToriiCanonicalHashLiteral.literal(fromNormalizedHex: hash))
+        return Data("""
+        {"payload":{"entrypoint_hash":"\(literal)","signed_transaction_hash":"\(literal)","submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
+        """.utf8)
+    }
     private let canonicalSigningSeed = Data(repeating: 0x41, count: 32)
     private let onboardingToken = String(repeating: "T", count: 32)
     private let encodedRoseAssetID = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
@@ -266,6 +300,10 @@ final class ToriiClientTests: XCTestCase {
     private var authority: String {
         try! Keypair(privateKeyBytes: canonicalSigningSeed)
             .accountId(networkPrefix: AccountId.defaultNetworkPrefix)
+    }
+
+    private var feeWitness: AuthorityWitness {
+        .single(algorithm: .ed25519, publicKey: try! Keypair(privateKeyBytes: canonicalSigningSeed).publicKey)
     }
 
     private var canonicalReadAuth: ToriiCanonicalRequestAuth {
@@ -687,7 +725,7 @@ final class ToriiClientTests: XCTestCase {
         return canonicalHex
     }
 
-    private func makeSignedIdentifierReceiptPayload(policyId: String = "phone#retail",
+    private func makeSignedIdentifierReceiptPayload(policyId: String = "email#retail",
                                                     accountId: String,
                                                     opaqueId: String,
                                                     receiptHash: String,
@@ -770,7 +808,7 @@ final class ToriiClientTests: XCTestCase {
 
     private func ramLfeProgramPoliciesJSON(
         programId: String = "identifier_lookup_retail",
-        owner: String = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        owner: String = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         resolverPublicKey: String = "ed25519:resolver-key",
         backend: String = "bfv-programmed-v1",
         verificationMode: String = "signed",
@@ -829,24 +867,15 @@ final class ToriiClientTests: XCTestCase {
 
     private func signedIdentifierReceiptFixture(
         payload: ToriiIdentifierResolutionPayload,
-        canonicalPayloadBytes: Data? = nil
+        canonicalPayloadBytes: Data? = nil,
+        signer: MlDsaKeypair? = nil
     ) throws -> (resolverPublicKey: String, signatureHex: String) {
-        let privateKey = Curve25519.Signing.PrivateKey()
-        let multihash = CanonicalNorito.publicKeyMultihash(
-            algorithm: .ed25519,
-            payload: privateKey.publicKey.rawRepresentation
-        )
-        let payloadBytes: Data
-        if let canonicalPayloadBytes {
-            payloadBytes = canonicalPayloadBytes
-        } else {
-            payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
-        }
-        var digest = Blake2b.hash256(payloadBytes)
-        digest[digest.count - 1] |= 0x01
-        let signature = try privateKey.signature(for: digest)
+        let keypair = try signer ?? MlDsaKeypair.generate(suite: .mlDsa87)
+        let multihash = CanonicalNorito.publicKeyMultihash(algorithm: .mlDsa87, payload: keypair.publicKey)
+        let payloadBytes = try canonicalPayloadBytes ?? ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        let signature = try keypair.sign(message: Data("iroha.identifier.resolution.v1\0".utf8) + payloadBytes)
         return (
-            resolverPublicKey: "ed25519:\(multihash)",
+            resolverPublicKey: "ml-dsa-87:\(multihash)",
             signatureHex: signature.hexUppercased()
         )
     }
@@ -988,22 +1017,22 @@ final class ToriiClientTests: XCTestCase {
     }
 
     private func identifierPolicy(
-        policyId: String = "phone#retail",
+        policyId: String = "email#retail",
         owner: String,
         resolverPublicKey: String,
         active: Bool = true,
-        backend: String = "bfv-affine-v1"
+        backend: String = "hkdf-sha3-512-prf-v1"
     ) -> ToriiIdentifierPolicySummary {
         ToriiIdentifierPolicySummary(
             policyId: policyId,
             programId: "identifier_lookup_retail",
             owner: owner,
             active: active,
-            normalization: .phoneE164,
+            normalization: .emailAddress,
             resolverPublicKey: resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
+            outputOpeningPublicKey: resolverPublicKey,
             backend: backend,
-            inputEncryption: "bfv-v1",
+            inputEncryption: nil,
             inputEncryptionPublicParameters: nil,
             inputEncryptionPublicParametersDecoded: nil,
             ramFheProfile: nil,
@@ -1077,7 +1106,7 @@ final class ToriiClientTests: XCTestCase {
             let body = """
             {
               "alias":"alice@universal",
-              "account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
               "index":7,
               "source":"world_state"
             }
@@ -1087,7 +1116,7 @@ final class ToriiClientTests: XCTestCase {
 
         let resolved = try await makeClient().resolveAccountAlias("alice@universal")
         XCTAssertEqual(resolved?.alias, "alice@universal")
-        XCTAssertEqual(resolved?.accountId, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+        XCTAssertEqual(resolved?.accountId, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
         XCTAssertEqual(resolved?.index, 7)
         XCTAssertEqual(resolved?.source, "world_state")
     }
@@ -1498,7 +1527,7 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testResolveAccountAliasRejectsRetiredAndUnknownResponseFields() async throws {
-        let accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         for retiredField in [
             "\"accountId\":\"\(accountId)\"",
             "\"account_ids\":[\"\(accountId)\"]",
@@ -1527,7 +1556,7 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testResolveAccountAliasRejectsNonExactResponseFields() async throws {
-        let accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let canonical = """
         {
           "alias":"alice@universal",
@@ -1602,7 +1631,7 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testListIdentifierPoliciesAsync() async throws {
-        let owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/identifier-policies")
             XCTAssertEqual(request.httpMethod, "GET")
@@ -1696,7 +1725,7 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testListIdentifierPoliciesRejectsNonExactMetadata() async throws {
-        let owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let canonical = """
         {
           "total": 1,
@@ -1800,7 +1829,7 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testListIdentifierPoliciesRejectsTaggedEncryptedInputMode() async throws {
-        let owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/identifier-policies")
             let response = HTTPURLResponse(
@@ -1876,7 +1905,7 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testListIdentifierPoliciesRejectsRetiredResolverCanonicalizedInputMode() async throws {
-        let owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/identifier-policies")
             let response = HTTPURLResponse(
@@ -1951,7 +1980,7 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testListRamLfeProgramPoliciesAsync() async throws {
-        let owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/ram-lfe/program-policies")
             XCTAssertEqual(request.httpMethod, "GET")
@@ -1981,7 +2010,7 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testRamLfeProgramPolicyParserRejectsNonExactFieldsAsync() async throws {
-        let owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let cases: [(field: String, body: Data)] = [
             ("ram-lfe program policy.program_id", ramLfeProgramPoliciesJSON(programId: " identifier_lookup_retail")),
             ("ram-lfe program policy.owner", ramLfeProgramPoliciesJSON(owner: "\(owner) ")),
@@ -2292,7 +2321,7 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testResolveIdentifierAsync() async throws {
-        let accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let opaqueId = "opaque:\(String(repeating: "11", count: 32))"
         let receiptHash = String(repeating: "22", count: 31) + "23"
         let uaid = "uaid:\(String(repeating: "33", count: 31))35"
@@ -2344,22 +2373,7 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(receipt?.resolvedAtMs, 42)
         XCTAssertEqual(receipt?.expiresAtMs, 142)
         XCTAssertEqual(receipt?.backend, "hkdf-sha3-512-prf-v1")
-        let policy = ToriiIdentifierPolicySummary(
-            policyId: "email#retail",
-            programId: "identifier_lookup_retail",
-            owner: accountId,
-            active: true,
-            normalization: .phoneE164,
-            resolverPublicKey: signed.resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            backend: "hkdf-sha3-512-prf-v1",
-            inputEncryption: "bfv-v1",
-            inputEncryptionPublicParameters: nil,
-            inputEncryptionPublicParametersDecoded: nil,
-            ramFheProfile: nil,
-            proofVerifier: nil,
-            note: nil
-        )
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: signed.resolverPublicKey)
         XCTAssertEqual(try receipt?.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), true)
     }
 
@@ -2496,30 +2510,17 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1",
+            backend: "hkdf-sha3-512-prf-v1",
             openingSignatureHex: "fafbfc"
         )
-        let currentSigned = try signedIdentifierReceiptFixture(payload: payload)
+        let signer = try MlDsaKeypair.generate(suite: .mlDsa87)
+        let currentSigned = try signedIdentifierReceiptFixture(payload: payload, signer: signer)
         let legacySigned = try signedIdentifierReceiptFixture(
             payload: payload,
-            canonicalPayloadBytes: payloadBytesWithLegacyFlatOpeningSignature(payload)
+            canonicalPayloadBytes: payloadBytesWithLegacyFlatOpeningSignature(payload),
+            signer: signer
         )
-        let policy = ToriiIdentifierPolicySummary(
-            policyId: "phone#retail",
-            programId: "identifier_lookup_retail",
-            owner: accountId,
-            active: true,
-            normalization: .phoneE164,
-            resolverPublicKey: currentSigned.resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            backend: "bfv-affine-v1",
-            inputEncryption: "bfv-v1",
-            inputEncryptionPublicParameters: nil,
-            inputEncryptionPublicParametersDecoded: nil,
-            ramFheProfile: nil,
-            proofVerifier: nil,
-            note: nil
-        )
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: currentSigned.resolverPublicKey)
         let currentReceipt = try JSONDecoder().decode(
             ToriiIdentifierResolutionReceipt.self,
             from: Data(try identifierReceiptJSON(
@@ -2546,7 +2547,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1",
+            backend: "hkdf-sha3-512-prf-v1",
             openingSignatureHex: String(repeating: "fa", count: 64)
         )
         let mutatedPayload = makeSignedIdentifierReceiptPayload(
@@ -2554,26 +2555,11 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1",
+            backend: "hkdf-sha3-512-prf-v1",
             openingSignatureHex: String(repeating: "fb", count: 64)
         )
         let signed = try signedIdentifierReceiptFixture(payload: originalPayload)
-        let policy = ToriiIdentifierPolicySummary(
-            policyId: "phone#retail",
-            programId: "identifier_lookup_retail",
-            owner: accountId,
-            active: true,
-            normalization: .phoneE164,
-            resolverPublicKey: signed.resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            backend: "bfv-affine-v1",
-            inputEncryption: "bfv-v1",
-            inputEncryptionPublicParameters: nil,
-            inputEncryptionPublicParametersDecoded: nil,
-            ramFheProfile: nil,
-            proofVerifier: nil,
-            note: nil
-        )
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: signed.resolverPublicKey)
         let originalReceipt = try JSONDecoder().decode(
             ToriiIdentifierResolutionReceipt.self,
             from: Data(try identifierReceiptJSON(
@@ -2600,14 +2586,14 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let mutatedPayload = makeSignedIdentifierReceiptPayload(
             accountId: accountId,
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "25",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: originalPayload)
         let policy = identifierPolicy(
@@ -2634,7 +2620,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let params = MlDsaSuite.mlDsa65.parameters()
         let publicKey = Data(repeating: 0xA5, count: params.publicKeyLength)
@@ -2682,7 +2668,7 @@ final class ToriiClientTests: XCTestCase {
         }
     }
 
-    func testIdentifierReceiptVerifierPinsEachMlDsaProtocolSuite() throws {
+    func testIdentifierReceiptVerifierRequiresMlDsa87AndTheCompleteResolutionMessage() throws {
         try requireNativeTestCapability(
             NoritoNativeBridge.shared.mldsaSupported,
             "ML-DSA bridge is unavailable in this environment."
@@ -2693,11 +2679,10 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
-        var message = Blake2b.hash256(payloadBytes)
-        message[message.count - 1] |= 0x01
+        let message = Data("iroha.identifier.resolution.v1\0".utf8) + payloadBytes
 
         for suite in MlDsaSuite.allCases {
             let keypair = try MlDsaKeypair.generate(suite: suite)
@@ -2709,33 +2694,52 @@ final class ToriiClientTests: XCTestCase {
                     let policy = identifierPolicy(owner: accountId, resolverPublicKey: resolverPublicKey)
                     XCTAssertEqual(
                         try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical),
-                        suite == expectedSuite,
-                        "signature, key and resolver suite must agree"
+                        suite == .mlDsa87 && expectedSuite == .mlDsa87,
+                        "only ML-DSA-87 resolver signatures are admissible"
                     )
                 }
             }
         }
+        let signer = try MlDsaKeypair.generate(suite: .mlDsa87)
+        let key = CanonicalNorito.publicKeyMultihash(algorithm: .mlDsa87, payload: signer.publicKey)
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: key)
+        var prehash = Blake2b.hash256(payloadBytes)
+        prehash[prehash.count - 1] |= 0x01
+        for invalid in [prehash, payloadBytes, Data("iroha.ram_lfe.execution.v1\0".utf8) + payloadBytes] {
+            let signature = try signer.sign(message: invalid)
+            let receipt = try identifierReceipt(payload: payload, signatureHex: signature.hexUppercased())
+            XCTAssertFalse(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical))
+        }
+        let short = try identifierReceipt(payload: payload, signatureHex: String(
+            repeating: "11", count: MlDsaSuite.mlDsa87.parameters().signatureLength - 1
+        ))
+        XCTAssertFalse(try short.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical))
     }
 
-    func testIdentifierReceiptRejectsMalformedEd25519AttestationRBeforeCryptoKit() throws {
+    func testIdentifierReceiptRejectsValidAndMalformedEd25519Attestations() throws {
         let accountId = try canonicalOwnerLiteral()
         let payload = makeSignedIdentifierReceiptPayload(
             accountId: accountId,
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
-        let signed = try signedIdentifierReceiptFixture(payload: payload)
+        let key = Curve25519.Signing.PrivateKey()
+        let multihash = CanonicalNorito.publicKeyMultihash(algorithm: .ed25519, payload: key.publicKey.rawRepresentation)
+        let bytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        let message = Data("iroha.identifier.resolution.v1\0".utf8) + bytes
+        let signed = try key.signature(for: message)
+        XCTAssertTrue(key.publicKey.isValidSignature(signed, for: message))
         let policy = identifierPolicy(
             owner: accountId,
-            resolverPublicKey: signed.resolverPublicKey
+            resolverPublicKey: multihash
         )
         let validReceipt = try identifierReceipt(
             payload: payload,
-            signatureHex: signed.signatureHex
+            signatureHex: signed.hexUppercased()
         )
-        XCTAssertEqual(try validReceipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), true)
+        XCTAssertEqual(try validReceipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), false)
 
         let smallOrderR = Data([
             0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2754,7 +2758,7 @@ final class ToriiClientTests: XCTestCase {
             ("small-order", smallOrderR),
             ("noncanonical", noncanonicalR),
         ] {
-            var signature = try XCTUnwrap(Data(hexString: signed.signatureHex))
+            var signature = signed
             signature.replaceSubrange(0..<replacementR.count, with: replacementR)
             let receipt = try identifierReceipt(
                 payload: payload,
@@ -2772,14 +2776,14 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let mutatedPayload = makeSignedIdentifierReceiptPayload(
             accountId: accountId,
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))37",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: originalPayload)
         let policy = identifierPolicy(
@@ -2806,12 +2810,12 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let receipt = try identifierReceipt(payload: payload, signatureHex: signed.signatureHex)
         let policy = identifierPolicy(
-            policyId: "email#retail",
+            policyId: "phone#retail",
             owner: accountId,
             resolverPublicKey: signed.resolverPublicKey
         )
@@ -2832,7 +2836,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let otherSigned = try signedIdentifierReceiptFixture(payload: payload)
@@ -2858,7 +2862,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let receipt = try identifierReceipt(payload: payload, signatureHex: signed.signatureHex)
@@ -2888,7 +2892,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let multihash = try XCTUnwrap(signed.resolverPublicKey.split(separator: ":").last)
@@ -2923,7 +2927,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let receipt = try identifierReceipt(payload: payload, signatureHex: signed.signatureHex)
@@ -2976,7 +2980,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let multihash = try XCTUnwrap(signed.resolverPublicKey.split(separator: ":").last)
@@ -3722,7 +3726,16 @@ final class ToriiClientTests: XCTestCase {
 
         let payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload)
         XCTAssertEqual(sha256Hex(payloadBytes), try string(fixture, "canonical_payload_sha256"))
-        XCTAssertEqual(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId), true)
+        // This BFV/Ed25519 vector remains a codec diagnostic only.
+        let diagnosticKey = try ToriiIdentifierReceiptVerifier.parsePublicKey(policy.resolverPublicKey)
+        var diagnosticDigest = Blake2b.hash256(payloadBytes)
+        diagnosticDigest[diagnosticDigest.count - 1] |= 0x01
+        XCTAssertEqual(diagnosticDigest, Data(hexString: try string(fixture, "iroha_prehash_hex")))
+        XCTAssertTrue(try ToriiIdentifierReceiptVerifier.verify(
+            algorithm: diagnosticKey.algorithm, publicKey: diagnosticKey.publicKey, message: diagnosticDigest,
+            signature: XCTUnwrap(Data(hexString: XCTUnwrap(receipt.attestation.signature)))
+        ))
+        XCTAssertFalse(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId))
 
         for vector in try objectArray(fixture, "attestation_vectors") {
             let name = try string(vector, "name")
@@ -4008,7 +4021,7 @@ final class ToriiClientTests: XCTestCase {
     }
 
     func testIdentifierReceiptCanonicalPayloadRejectsLegacyReceiptAndSignature() throws {
-        let accountId = "sorauﾛ1NiGｸﾛﾋRuﾎQtﾐpヱﾈｻHﾍﾐ3RZﾕYdvbｺhcｽG8A8ｿRﾗeP1E463"
+        let accountId = "soraQﾌﾕCBヰhXtnﾄFWﾄﾊQaﾍDDCﾌMﾊnｵﾕLYPcfuﾛUhﾏﾄrXヰvﾌKｾxeﾙjﾊCBﾈPDﾒHqwSLJMB7"
         let receiptJSON = """
         {
           "payload":{
@@ -4100,7 +4113,7 @@ final class ToriiClientTests: XCTestCase {
         let payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload)
         XCTAssertFalse(payloadBytes.isEmpty)
         XCTAssertEqual(sha256Hex(payloadBytes), try string(fixture, "canonical_payload_sha256"))
-        XCTAssertTrue(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId))
+        XCTAssertFalse(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId))
         let legacySignatureReceipt = try identifierReceipt(
             payload: receipt.payload,
             signatureHex: "4B26BF33F721C551C13F102D4D7F483CB8DD8A13FD6BF4ED26C845E2B69D5D0124B8CFA05493772F6748A42408EEE4542C470B284AB87F686B423F9DF87C8D00"
@@ -4835,7 +4848,8 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testSubmitTransactionAsync() async throws {
-        let transaction = try canonicalSignedPipelineTransaction()
+        let envelope = try tcMakePipelineEnvelope(marker: 0x11)
+        let transaction = envelope.norito
         StubURLProtocol.handler = { request in
             switch request.url?.path {
             case "/v1/node/capabilities":
@@ -4852,11 +4866,8 @@ final class ToriiClientTests: XCTestCase {
                 let response = HTTPURLResponse(url: request.url!,
                                                statusCode: 202,
                                                httpVersion: nil,
-                                               headerFields: ["Content-Type": "application/json"])!
-                let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"signer"},"signature":"deadbeef"}
-                """.data(using: .utf8)!
-                return (response, body)
+                                               headerFields: Self.transactionHeaders(envelope.hashHex))!
+                return (response, try Self.transactionReceipt(envelope.hashHex))
             default:
                 XCTFail("unexpected request: \(request.url?.path ?? "")")
                 let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -4865,11 +4876,11 @@ final class ToriiClientTests: XCTestCase {
         }
 
         let payload = try await makeClient().submitTransaction(data: transaction)
-        XCTAssertEqual(payload?.hash, Self.pipelineHash)
+        XCTAssertEqual(payload?.hash, envelope.hashHex)
         XCTAssertEqual(payload?.payload.submittedAtMs, 1)
         XCTAssertEqual(payload?.payload.submittedAtHeight, 2)
-        XCTAssertEqual(payload?.payload.signer, "signer")
-        XCTAssertEqual(payload?.signature, "deadbeef")
+        XCTAssertEqual(payload?.payload.signer, Self.receiptSigner)
+        XCTAssertEqual(payload?.signature, Self.receiptSignature)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -4952,23 +4963,150 @@ final class ToriiClientTests: XCTestCase {
         }
     }
 
+    func testSharedRustTransactionReceiptMatchesSignedIntent() throws {
+        struct Fixture: Decodable {
+            let signed_transaction_versioned_hex: String
+            let signed_transaction_hash_hex: String
+            let receipt: ToriiSubmitTransactionResponse
+            let receipt_norito_base64: String
+        }
+        let fixtures = repositoryRootURL().appendingPathComponent("fixtures/sdk")
+        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(
+            contentsOf: fixtures.appendingPathComponent("transaction_submission_receipt_v1.json")
+        ))
+        let wire = try XCTUnwrap(Data(hexString: fixture.signed_transaction_versioned_hex))
+        XCTAssertEqual(try ToriiClient.externalIntentHash(canonicalV1: wire), fixture.signed_transaction_hash_hex)
+        XCTAssertEqual(fixture.receipt.hash, fixture.signed_transaction_hash_hex)
+        XCTAssertEqual(fixture.receipt.payload.signedTransactionHash, fixture.signed_transaction_hash_hex)
+
+        #if canImport(Darwin)
+        let norito = try XCTUnwrap(Data(base64Encoded: fixture.receipt_norito_base64))
+        let json = try XCTUnwrap(NoritoNativeBridge.shared.decodeTransactionReceipt(norito))
+        let bridged = try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(bridged.hash, fixture.receipt.hash)
+        XCTAssertEqual(bridged.payload.signedTransactionHash, fixture.receipt.payload.signedTransactionHash)
+        XCTAssertEqual(bridged.payload.signer, fixture.receipt.payload.signer)
+        XCTAssertEqual(bridged.signature, fixture.receipt.signature)
+        #endif
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmissionBindsPersistedEnvelopeHashBeforeDispatch() async throws {
+        struct Wire: Decodable {
+            let signed_transaction_versioned_hex: String
+            let signed_transaction_hash_hex: String
+        }
+        struct Nexus: Decodable { let expected: Wire }
+        let fixtures = repositoryRootURL().appendingPathComponent("fixtures/sdk")
+        let ed25519 = try JSONDecoder().decode(Wire.self, from: Data(
+            contentsOf: fixtures.appendingPathComponent("transaction_submission_receipt_v1.json")
+        ))
+        let mlDsa = try JSONDecoder().decode(Nexus.self, from: Data(
+            contentsOf: fixtures.appendingPathComponent("nexus_connect_transfer_ml_dsa_v1.json")
+        )).expected
+        let client = makeClient()
+        let sdk = IrohaSDK(toriiClient: client)
+        StubURLProtocol.handler = { _ in
+            XCTFail("Mismatched transaction hash reached HTTP dispatch")
+            throw URLError(.badURL)
+        }
+        for fixture in [ed25519, mlDsa] {
+            let wire = try XCTUnwrap(Data(hexString: fixture.signed_transaction_versioned_hex))
+            var hash = try XCTUnwrap(Data(hexString: fixture.signed_transaction_hash_hex))
+            let envelope = SignedTransactionEnvelope(
+                norito: wire, signedTransaction: Data(wire.dropFirst()), payload: nil, transactionHash: hash
+            )
+            try envelope.validateSubmissionHash()
+
+            hash[0] ^= 1 // Keep the typed hash marker intact.
+            let stale = SignedTransactionEnvelope(
+                norito: wire, signedTransaction: envelope.signedTransaction, payload: nil, transactionHash: hash
+            )
+            let reopened = try JSONDecoder().decode(SignedTransactionEnvelope.self, from: JSONEncoder().encode(stale))
+            do {
+                _ = try await sdk.submitAndWait(envelope: reopened)
+                XCTFail("SDK submitted an envelope with a stale polling key")
+            } catch ToriiClientError.invalidPayload(let message) {
+                XCTAssertTrue(message.contains("envelope hash"))
+            }
+            do {
+                _ = try await client.submitNexusTransaction(reopened)
+                XCTFail("Nexus submitted an envelope with a stale polling key")
+            } catch ToriiClientError.invalidPayload(let message) {
+                XCTAssertTrue(message.contains("envelope hash"))
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitTransactionBindsEmptyAcknowledgementAndReceiptToLocalHash() async throws {
+        let envelope = try tcMakePipelineEnvelope(marker: 0x11)
+        let hash = envelope.hashHex
+        let valid = Self.transactionHeaders(hash)
+        let signed = "x-iroha-signed-transaction-hash"
+        let entrypoint = "x-iroha-entrypoint-hash"
+        let receipt = try Self.transactionReceipt(hash)
+        let duplicate = Data(#"{"payload":{},"#.utf8) + receipt.dropFirst()
+        let cases: [([String: String], Data)] = [
+            ([entrypoint: hash], Data()),
+            ([signed: hash], Data()),
+            ([entrypoint: hash.uppercased(), signed: hash], Data()),
+            ([entrypoint: hash, signed: "\(hash), \(hash)"], Data()),
+            ([entrypoint: hash, signed: hash, "x-iroha-reject-code": "rejected"], Data()),
+            (Self.transactionHeaders(Self.pipelineHash), Data()),
+            (valid, try Self.transactionReceipt(Self.pipelineHash)),
+            (valid, duplicate),
+        ]
+        for (headers, data) in cases {
+            StubURLProtocol.handler = { request in
+                if request.url?.path == "/v1/node/capabilities" {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                                   headerFields: ["Content-Type": "application/json"])!
+                    return (response, self.nodeCapabilitiesBody())
+                }
+                XCTAssertEqual(request.url?.path, "/v1/pipeline/transactions")
+                return (HTTPURLResponse(url: request.url!, statusCode: 202, httpVersion: nil,
+                                        headerFields: headers)!, data)
+            }
+            do {
+                _ = try await makeClient().submitTransaction(data: envelope.norito)
+                XCTFail("accepted invalid acknowledgement \(headers)")
+            } catch ToriiClientError.invalidPayload { }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitTransactionRejectsMisroutedAcknowledgementOrRefusal() async throws {
+        let envelope = try tcMakePipelineEnvelope(marker: 0x11)
+        let headers = Self.transactionHeaders(envelope.hashHex)
+        for status in [202, 400] {
+            StubURLProtocol.handler = { request in
+                if request.url?.path == "/v1/node/capabilities" {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                                   headerFields: ["Content-Type": "application/json"])!
+                    return (response, self.nodeCapabilitiesBody())
+                }
+                let other = URL(string: "https://other.example/v1/pipeline/transactions")!
+                return (HTTPURLResponse(url: other, statusCode: status, httpVersion: nil,
+                                        headerFields: headers)!, Data())
+            }
+            await assertToriiInvalidPayload(contains: "response URL") {
+                _ = try await self.makeClient().submitTransaction(data: envelope.norito)
+            }
+        }
+    }
+
     func testSubmitTransactionResponseDecodesCanonicalJsonReceiptFields() throws {
         let body = """
         {
           "payload": {
-            "entrypoint_hash": "\(Self.pipelineHash)",
-            "signed_transaction_hash": "\(String(repeating: "b", count: 64))",
+            "entrypoint_hash": "\(Self.pipelineHashLiteral)",
+            "signed_transaction_hash": "hash:\(String(repeating: "B", count: 64))#ABA2",
             "submitted_at_ms": 1,
             "submitted_at_height": 2,
-            "signer": {
-              "algorithm": "ed25519",
-              "payload": "node-key"
-            }
+            "signer": "\(Self.receiptSigner)"
           },
-          "signature": {
-            "algorithm": "ed25519",
-            "payload": "receipt-signature"
-          }
+          "signature": "\(Self.receiptSignature)"
         }
         """.data(using: .utf8)!
 
@@ -4977,41 +5115,91 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(receipt.hash, Self.pipelineHash)
         XCTAssertEqual(receipt.payload.entrypointHash, Self.pipelineHash)
         XCTAssertEqual(receipt.payload.signedTransactionHash, String(repeating: "b", count: 64))
-        XCTAssertEqual(receipt.payload.signerValue["algorithm"], .string("ed25519"))
-        XCTAssertEqual(receipt.payload.signerValue["payload"], .string("node-key"))
-        XCTAssertEqual(receipt.signatureValue["algorithm"], .string("ed25519"))
-        XCTAssertEqual(receipt.signatureValue["payload"], .string("receipt-signature"))
-        XCTAssertEqual(receipt.payload.signer, #"{"algorithm":"ed25519","payload":"node-key"}"#)
-        XCTAssertEqual(receipt.signature, #"{"algorithm":"ed25519","payload":"receipt-signature"}"#)
+        XCTAssertEqual(receipt.payload.signer, Self.receiptSigner)
+        XCTAssertEqual(receipt.signature, Self.receiptSignature)
 
         let missingNullableHash = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: missingNullableHash)
         )
 
         let unknownPayloadField = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"node","legacy":null},"signature":"sig"}
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)","legacy":null},"signature":"\(Self.receiptSignature)"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: unknownPayloadField)
         )
 
         let retiredStringNumber = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":"1","submitted_at_height":2,"signer":"node"},"signature":"sig"}
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":"1","submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: retiredStringNumber)
         )
+    }
 
-        let evenHashMarker = String(Self.pipelineHash.dropLast()) + "c"
-        let retiredUntypedHash = """
-        {"payload":{"entrypoint_hash":"\(evenHashMarker)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
-        """.data(using: .utf8)!
-        XCTAssertThrowsError(
-            try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: retiredUntypedHash)
-        )
+    func testSubmitTransactionResponseRejectsMalformedNoritoHashes() throws {
+        // A Torii HTTP 202 receipt decoded by NoritoBridge supplied this hash and checksum.
+        let hex = "765C0E84B209AAE1806F7C20042A856C6FE19B5FDFFE8C492F666B2936DBC7AD"
+        let valid = "hash:\(hex)#ACB2"
+        XCTAssertTrue(ToriiCanonicalWire.isCanonicalHash(valid))
+        let invalidHashes = [
+            "hash:\(hex)#ACB3", "hash:\(hex)#acb2", "hash:\(hex)", hex, hex.lowercased(),
+            // Correct checksums isolate the case and typed-hash marker checks.
+            "hash:\(hex.lowercased())#50BD", "hash:\(String(repeating: "D", count: 63))C#8096",
+        ]
+        for invalid in invalidHashes {
+            XCTAssertFalse(ToriiCanonicalWire.isCanonicalHash(invalid), invalid)
+            for (entrypoint, signed) in [(invalid, valid), (valid, invalid)] {
+                let body = """
+                {"payload":{"entrypoint_hash":"\(entrypoint)","signed_transaction_hash":"\(signed)",
+                "submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
+                """
+                let field = entrypoint == invalid ? "entrypoint_hash" : "signed_transaction_hash"
+                XCTAssertThrowsError(try JSONDecoder().decode(
+                    ToriiSubmitTransactionResponse.self, from: Data(body.utf8)
+                )) { error in
+                    guard case DecodingError.dataCorrupted(let context) = error else {
+                        return XCTFail("Unexpected error for \(invalid): \(error)")
+                    }
+                    XCTAssertEqual(context.codingPath.last?.stringValue, field)
+                }
+            }
+        }
+    }
+
+    func testSubmitTransactionReceiptRejectsMalformedSignerAndSignature() throws {
+        let valid = try Self.transactionReceipt(Self.pipelineHash)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: valid) as? [String: Any])
+        let payload = try XCTUnwrap(object["payload"] as? [String: Any])
+        let invalidSigners: [Any] = [
+            ["algorithm": "ed25519", "payload": "node-key"], NSNull(), "",
+            Self.receiptSigner.uppercased(), Self.receiptSigner.lowercased(),
+            "0001FF", "ed0101FF", "ed0120" + String(repeating: "00", count: 32),
+            "ea0130" + String(repeating: "00", count: 48),
+            "ed01ffffffffffffffffff01FF",
+        ]
+        for signer in invalidSigners {
+            var modified = payload
+            modified["signer"] = signer
+            var response = object
+            response["payload"] = modified
+            let bytes = try JSONSerialization.data(withJSONObject: response)
+            XCTAssertThrowsError(try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: bytes))
+        }
+        let invalidSignatures: [Any] = [
+            ["algorithm": "ed25519", "payload": "receipt-signature"], NSNull(), "", "ABC", "0XAB",
+            Self.receiptSignature.lowercased(), String(repeating: "00", count: 64),
+            String(repeating: "AB", count: MlDsaSuite.mlDsa87.parameters().signatureLength + 1),
+        ]
+        for signature in invalidSignatures {
+            var response = object
+            response["signature"] = signature
+            let bytes = try JSONSerialization.data(withJSONObject: response)
+            XCTAssertThrowsError(try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: bytes))
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -5032,11 +5220,8 @@ final class ToriiClientTests: XCTestCase {
                 let response = HTTPURLResponse(url: request.url!,
                                                statusCode: 202,
                                                httpVersion: nil,
-                                               headerFields: ["Content-Type": "application/json"])!
-                let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"json-signer"},"signature":"cafe"}
-                """.data(using: .utf8)!
-                return (response, body)
+                                               headerFields: Self.transactionHeaders(Self.pipelineHash))!
+                return (response, try Self.transactionReceipt(Self.pipelineHash))
             default:
                 XCTFail("unexpected request: \(request.url?.path ?? "")")
                 let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -5057,8 +5242,8 @@ final class ToriiClientTests: XCTestCase {
 
         let payload = try await client.submitTransaction(jsonData: Data("{\"version\":1,\"content\":{}}".utf8))
         XCTAssertEqual(payload?.hash, Self.pipelineHash)
-        XCTAssertEqual(payload?.payload.signer, "json-signer")
-        XCTAssertEqual(payload?.signature, "cafe")
+        XCTAssertEqual(payload?.payload.signer, Self.receiptSigner)
+        XCTAssertEqual(payload?.signature, Self.receiptSignature)
     }
 
     private func sha256Hex(_ data: Data) -> String {
@@ -5640,9 +5825,10 @@ final class ToriiClientTests: XCTestCase {
                 let response = HTTPURLResponse(url: request.url!,
                                                statusCode: 202,
                                                httpVersion: nil,
-                                               headerFields: ["Content-Type": "application/json"])!
+                                               headerFields: ["Content-Type": "application/json",
+                                                               "x-iroha-entrypoint-hash": Self.pipelineHash])!
                 let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":3,"submitted_at_height":4,"signer":"entry-signer"},"signature":"feedface"}
+                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":3,"submitted_at_height":4,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
                 """.data(using: .utf8)!
                 return (response, body)
             default:
@@ -5654,10 +5840,11 @@ final class ToriiClientTests: XCTestCase {
 
         let payload = try await makeClient().submitTransactionEntrypoint(data: Data([0xAA, 0xBB]))
         XCTAssertEqual(payload?.hash, Self.pipelineHash)
+        XCTAssertNil(payload?.payload.signedTransactionHash)
         XCTAssertEqual(payload?.payload.submittedAtMs, 3)
         XCTAssertEqual(payload?.payload.submittedAtHeight, 4)
-        XCTAssertEqual(payload?.payload.signer, "entry-signer")
-        XCTAssertEqual(payload?.signature, "feedface")
+        XCTAssertEqual(payload?.payload.signer, Self.receiptSigner)
+        XCTAssertEqual(payload?.signature, Self.receiptSignature)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -6318,7 +6505,7 @@ final class ToriiClientTests: XCTestCase {
             "dns_servers": [],
             "tunnel_addresses": ["10.208.0.2/32"],
             "mtu_bytes": 1280,
-            "helper_ticket_hex": "5356504e48543100" + String(repeating: "00", count: 780),
+            "helper_ticket_hex": "5356504e48543100" + String(repeating: "00", count: 781),
             "bytes_in": 0,
             "bytes_out": 0,
             "status": "active"
@@ -7129,7 +7316,7 @@ final class ToriiClientTests: XCTestCase {
         let sessionId = String(repeating: "44", count: 16)
         let paymentHash = String(repeating: "22", count: 32)
         let meteringKey = String(repeating: "33", count: 32)
-        let helperTicketHex = "5356504e48543100" + String(repeating: "00", count: 780)
+        let helperTicketHex = "5356504e48543100" + String(repeating: "00", count: 781)
         let auth = ToriiCanonicalRequestAuth(accountId: "alice@universal",
                                              privateKey: Data(repeating: 7, count: 32))
         var callCount = 0
@@ -7199,14 +7386,14 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(fetched?.paymentTransactionHash, paymentHash)
         XCTAssertEqual(fetched?.relayMldsa65PublicKeyHex, vpnRelayMldsa65PublicKeyHex)
         XCTAssertEqual(created.helperTicketHex, helperTicketHex)
-        XCTAssertEqual(created.helperTicketHex.utf8.count, 1_576)
+        XCTAssertEqual(created.helperTicketHex.utf8.count, 1_578)
     }
 
     func testVpnSessionRejectsNonCanonicalHelperTicketHex() throws {
         let sessionId = String(repeating: "11", count: 16)
         let quoteId = String(repeating: "33", count: 32)
         let paymentHash = String(repeating: "22", count: 32)
-        let validHelperTicketHex = "5356504e48543100" + String(repeating: "00", count: 780)
+        let validHelperTicketHex = "5356504e48543100" + String(repeating: "00", count: 781)
 
         func sessionData(helperTicketHex: String) throws -> Data {
             let payload: [String: Any] = [
@@ -7763,87 +7950,144 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(session.proofSummary?.proofs.first?.origin, stubSummary.proofs.first?.origin)
     }
 
+    private func explorerAccountQrSample() throws -> [String: Any] {
+        let url = repositoryRootURL().appendingPathComponent("fixtures/account/id_commitment_qr_vectors.json")
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let sample = try XCTUnwrap(fixture["svg_sample"] as? [String: String])
+        let symbols = try XCTUnwrap(fixture["symbols"] as? [[String: Any]])
+        let symbol = try XCTUnwrap(symbols.first {
+            $0["case_id"] as? String == sample["case_id"] && $0["sentinel"] as? String == sample["sentinel"]
+        })
+        let literal = try XCTUnwrap(symbol["literal"] as? String)
+        return [
+            "canonical_id": literal, "literal": literal, "network_prefix": 753,
+            "error_correction": "M", "modules": 192,
+            "qr_version": try XCTUnwrap(symbol["version"] as? Int), "svg": try XCTUnwrap(sample["svg"])
+        ]
+    }
+
     @available(iOS 15.0, macOS 12.0, *)
     func testGetExplorerAccountQrDecodesResponse() async throws {
-        StubURLProtocol.handler = { request in
-            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV/qr")
-            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
-            XCTAssertNil(components?.queryItems)
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {
-                "canonical_id":"i105example",
-                "literal":"i105example",
-                "network_prefix":0,
-                "error_correction":"M",
-                "modules":192,
-                "qr_version":5,
-                "svg":"<svg viewBox=\\"0 0 192 192\\"></svg>"
+        let sample = try explorerAccountQrSample()
+        let account = try XCTUnwrap(sample["canonical_id"] as? String)
+        let body = try JSONSerialization.data(withJSONObject: sample)
+        let other = try AccountIdVectors.load().positive("V1").i105Sora
+        func respond(to requested: String, with data: Data) {
+            StubURLProtocol.handler = { request in
+                XCTAssertEqual(request.url?.path, "/v1/explorer/accounts/\(requested)/qr")
+                XCTAssertNil(request.url?.query)
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                               headerFields: ["Content-Type": "application/json"])!
+                return (response, data)
             }
-            """.data(using: .utf8)!
-            return (response, body)
         }
 
-        let qr = try await makeClient().getExplorerAccountQr(accountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-        XCTAssertEqual(qr.canonicalId, "i105example")
-        XCTAssertEqual(qr.literal, "i105example")
-        XCTAssertEqual(qr.networkPrefix, 0)
+        let client = makeClient(operatorSigningContext: nil, includeCanonicalReadAuth: false)
+        respond(to: account, with: body)
+        let qr = try await client.getExplorerAccountQr(accountId: account)
+        XCTAssertEqual(qr.canonicalId, account)
+        XCTAssertEqual(qr.literal, account)
+        XCTAssertEqual(qr.networkPrefix, 753)
+        XCTAssertEqual(qr.errorCorrection, "M")
         XCTAssertEqual(qr.modules, 192)
-        XCTAssertEqual(qr.qrVersion, 5)
-        XCTAssertTrue(qr.svg.contains("<svg"))
+        XCTAssertEqual(qr.qrVersion, 7)
+        XCTAssertEqual(qr.svg, sample["svg"] as? String)
+
+        respond(to: other, with: body)
+        do {
+            _ = try await client.getExplorerAccountQr(accountId: other)
+            XCTFail("Accepted a QR for a different canonical account")
+        } catch ToriiClientError.invalidPayload {}
+
+        let json = String(decoding: body, as: UTF8.self)
+        for token in ["192.0", "192e0", #"192,"modules":192"#] {
+            let invalid = json.replacingOccurrences(of: #""modules":192"#, with: #""modules":"# + token)
+            respond(to: account, with: Data(invalid.utf8))
+            do {
+                _ = try await client.getExplorerAccountQr(accountId: account)
+                XCTFail("Accepted invalid or duplicate modules field")
+            } catch ToriiClientError.decoding {}
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    func testGetExplorerAccountQrAcceptsAccountAliasPathLiteral() async throws {
-        let alias = "operator@banka.universal"
-        StubURLProtocol.handler = { request in
-            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/operator@banka.universal/qr")
-            let response = HTTPURLResponse(url: request.url!,
-                                           statusCode: 200,
-                                           httpVersion: nil,
-                                           headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {
-                "canonical_id":"i105example",
-                "literal":"operator@banka.universal",
-                "network_prefix":0,
-                "error_correction":"M",
-                "modules":192,
-                "qr_version":5,
-                "svg":"<svg viewBox=\\"0 0 192 192\\"></svg>"
-            }
-            """.data(using: .utf8)!
-            return (response, body)
+    func testGetExplorerAccountQrRejectsAliasesBeforeHTTP() async throws {
+        StubURLProtocol.handler = { _ in
+            XCTFail("An alias must be resolved separately before requesting an account QR")
+            throw URLError(.badURL)
         }
-
-        let qr = try await makeClient().getExplorerAccountQr(accountId: alias)
-        XCTAssertEqual(qr.literal, alias)
+        let client = makeClient(operatorSigningContext: nil, includeCanonicalReadAuth: false)
+        for account in ["operator@banka.universal", "operator@universal", "soraexample"] {
+            do {
+                _ = try await client.getExplorerAccountQr(accountId: account)
+                XCTFail("Accepted \(account)")
+            } catch ToriiClientError.invalidPayload {}
+        }
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testGetExplorerAccountQrDecodesAlternativeLiteral() async throws {
-        StubURLProtocol.handler = { request in
-            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV/qr")
-            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
-            XCTAssertNil(components?.queryItems)
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {
-                "canonical_id":"i105example",
-                "literal":"soraexample",
-                "network_prefix":1206,
-                "error_correction":"M",
-                "modules":192,
-                "qr_version":6,
-                "svg":"<svg class=\\"qr\\"></svg>"
-            }
-            """.data(using: .utf8)!
-            return (response, body)
+    func testExplorerAccountQrChecksIdentityAndRenderingMetadata() throws {
+        func decode(_ record: [String: Any]) throws -> ToriiExplorerAccountQr {
+            let data = try JSONSerialization.data(withJSONObject: record)
+            return try JSONDecoder().decode(ToriiExplorerAccountQr.self, from: data)
         }
+        let sample = try explorerAccountQrSample()
+        let account = try XCTUnwrap(sample["literal"] as? String)
+        let id = try AccountIdBytes.fromI105(account, expectedDiscriminant: 753)
+        for prefix: UInt16 in [0, 369, 65535] {
+            let literal = id.toI105(chainDiscriminant: prefix)
+            var record = sample
+            record["canonical_id"] = literal
+            record["literal"] = literal
+            record["network_prefix"] = prefix
+            XCTAssertEqual(try decode(record).networkPrefix, prefix)
+        }
+        for key in sample.keys {
+            var missing = sample
+            missing.removeValue(forKey: key)
+            XCTAssertThrowsError(try decode(missing), key)
+        }
+        let invalid: [[String: Any]] = [
+            ["extra": 1], ["literal": "operator@universal"], ["canonical_id": "soraexample"],
+            ["literal": "operator@universal", "canonical_id": "operator@universal"],
+            ["network_prefix": 0], ["network_prefix": 65536], ["network_prefix": "753"],
+            ["error_correction": "L"], ["modules": 191], ["qr_version": 0], ["qr_version": 8],
+            ["svg": "<svgfake></svg>"], ["svg": "<svg>"]
+        ]
+        for changes in invalid {
+            XCTAssertThrowsError(try decode(sample.merging(changes) { _, new in new }), "\(changes)")
+        }
+    }
 
-        let qr = try await makeClient().getExplorerAccountQr(accountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-        XCTAssertEqual(qr.literal, "soraexample")
-        XCTAssertEqual(qr.qrVersion, 6)
+    func testExplorerAccountQrRequiresToriiSVGLayout() throws {
+        var sample = try explorerAccountQrSample()
+        let svg = try XCTUnwrap(sample["svg"] as? String)
+        let pathStart = try XCTUnwrap(svg.range(of: #"<path d=""#)).upperBound
+        let pathEnd = try XCTUnwrap(svg.range(of: #"" fill="#, range: pathStart..<svg.endIndex)).lowerBound
+        let path = pathStart..<pathEnd
+        XCTAssertTrue(svg.contains(#"viewBox="0 0 53 53""#))
+
+        func decode(_ image: String) throws -> ToriiExplorerAccountQr {
+            sample["svg"] = image
+            let data = try JSONSerialization.data(withJSONObject: sample)
+            return try JSONDecoder().decode(ToriiExplorerAccountQr.self, from: data)
+        }
+        XCTAssertEqual(try decode(svg).svg, svg)
+        let first = "M4,4h1v1h-1z"
+        let last = "M48,48h1v1h-1z"
+        for malformed in [
+            svg.replacingOccurrences(of: "0 0 53 53", with: "0 0 57 57"),
+            svg.replacingOccurrences(of: #"width="192""#, with: #"width="53""#),
+            svg.replacingOccurrences(of: "#FFFFFF", with: "#000000"),
+            svg.replacingOccurrences(of: "</svg>", with: "<rect/></svg>"),
+            svg.replacingCharacters(in: path, with: ""),
+            svg.replacingCharacters(in: path, with: first + first),
+            svg.replacingCharacters(in: path, with: last + first),
+            svg.replacingCharacters(in: path, with: "M3,4h1v1h-1z"),
+            svg.replacingCharacters(in: path, with: "M4,49h1v1h-1z"),
+            svg.replacingCharacters(in: path, with: "M4,4h2v1h-1z")
+        ] {
+            XCTAssertThrowsError(try decode(malformed))
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -7860,8 +8104,8 @@ final class ToriiClientTests: XCTestCase {
             let query = try self.explorerQueryValues(request)
             XCTAssertEqual(query["cursor"], "Y3Vyc29y")
             XCTAssertEqual(query["limit"], "25")
-            XCTAssertEqual(query["account"], "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
-            XCTAssertEqual(query["authority"], "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+            XCTAssertEqual(query["account"], "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
+            XCTAssertEqual(query["authority"], "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
             XCTAssertEqual(query["transaction_hash"], "deadbeef")
             XCTAssertEqual(query["transaction_status"], "Committed")
             XCTAssertEqual(query["block"], "5")
@@ -7876,10 +8120,10 @@ final class ToriiClientTests: XCTestCase {
                 "next_cursor":null,
                 "items": [
                     {
-                        "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                        "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                         "created_at":"2025-01-01T00:00:00Z",
                         "kind":"Transfer",
-                        "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "10")),
+                        "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "10")),
                         "transaction_hash":"hash",
                         "transaction_status":"Committed",
                         "block":5,
@@ -7893,8 +8137,8 @@ final class ToriiClientTests: XCTestCase {
 
         let params = ToriiListQuery(
             filter: ToriiFilter.all([
-                ToriiField("account") == "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-                ToriiField("authority") == "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                ToriiField("account") == "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+                ToriiField("authority") == "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 ToriiField("transaction_hash") == "deadbeef",
                 ToriiField("transaction_status") == "Committed",
                 ToriiField("block") == 5,
@@ -7982,10 +8226,10 @@ final class ToriiClientTests: XCTestCase {
         {
             "next_cursor":null,
             "items":[{
-                "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 "created_at":"2025-06-01T10:00:00Z",
                 "kind":"Burn",
-                "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", amount: "25", kind: "Burn")),
+                "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", amount: "25", kind: "Burn")),
                 "transaction_hash":"burn_hash_1",
                 "transaction_status":"Committed",
                 "block":5,
@@ -8002,7 +8246,7 @@ final class ToriiClientTests: XCTestCase {
         let details = item.transferDetails()
         XCTAssertNotNil(details, "transferDetails() should parse Burn instructions")
 
-        let summaries = page.transferSummaries(relativeTo: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+        let summaries = page.transferSummaries(relativeTo: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
         XCTAssertEqual(summaries.count, 1, "Burn should produce exactly 1 summary")
 
         let summary = try XCTUnwrap(summaries.first)
@@ -8018,27 +8262,27 @@ final class ToriiClientTests: XCTestCase {
             "next_cursor":null,
             "items":[
                 {
-                    "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at":"2025-01-01T00:00:00Z",
                     "kind":"Transfer",
-                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "10")),
+                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "10")),
                     "transaction_hash":"transfer_hash",
                     "transaction_status":"Committed",
                     "block":1,
                     "index":0
                 },
                 {
-                    "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at":"2025-01-02T00:00:00Z",
                     "kind":"Mint",
-                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", amount: "100", kind: "Mint")),
+                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", amount: "100", kind: "Mint")),
                     "transaction_hash":"mint_hash",
                     "transaction_status":"Committed",
                     "block":2,
                     "index":0
                 },
                 {
-                    "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at":"2025-01-03T00:00:00Z",
                     "kind":"SetKeyValue",
                     "box":{"wire_id":"iroha.set_key_value","instruction":"TlJUMAAAhip9dwddTSP/bBJh2wJ4EQC3AAAAAAAAAP/ZTURJe3SjAhQTaXJvaGEuc2V0X2tleV92YWx1ZaABmAAAAAAAAABOUlQwAAB/UyvHLBBdPNY92pDgDfiZAHAAAAAAAAAAL+NHTeox43QCAQAAAGtPAAAAAEohAAAAAAAAAAEAAUgBBwFaAVkBfgFyARoBFQFuAS4BBwGZAd4BXAHAAcUBMgFNAcYB5wHqAfEBzQHUAWIBUAGGAY4BxQEyARUB3QUEbWVtbxQTEiJmaXh0dXJlIG1ldGFkYXRhIg==","framed_sha256":"63ddf1893959fa3fcf6f69e1fca581436c11ca8a4277a1e3e893f2c7718743d1"},
@@ -8100,10 +8344,10 @@ final class ToriiClientTests: XCTestCase {
                 "next_cursor":null,
                 "items": [
                     {
-                        "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                        "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                         "created_at":"2025-01-01T00:00:00Z",
                         "kind":"Transfer",
-                        "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "10")),
+                        "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "10")),
                         "transaction_hash":"hash1",
                         "transaction_status":"Committed",
                         "block":1,
@@ -8125,7 +8369,7 @@ final class ToriiClientTests: XCTestCase {
             return (response, body)
         }
 
-        let transfers = try await makeClient().getExplorerTransfers(matchingAccount: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        let transfers = try await makeClient().getExplorerTransfers(matchingAccount: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                                     assetDefinitionId: assetIdFilter)
         XCTAssertEqual(transfers.count, 1)
         XCTAssertEqual(transfers.first?.instruction.transactionHash, "hash1")
@@ -8138,7 +8382,7 @@ final class ToriiClientTests: XCTestCase {
             let query = try self.explorerQueryValues(request)
             XCTAssertEqual(query["cursor"], "Y3Vyc29y")
             XCTAssertEqual(query["limit"], "25")
-            XCTAssertEqual(query["authority"], "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+            XCTAssertEqual(query["authority"], "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
             XCTAssertEqual(query["block"], "5")
             XCTAssertEqual(query["status"], "Committed")
             XCTAssertEqual(query["asset_id"], "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
@@ -8151,7 +8395,7 @@ final class ToriiClientTests: XCTestCase {
                 "next_cursor":null,
                 "items": [
                     {
-                        "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                        "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                         "hash":"deadbeef",
                         "block":5,
                         "created_at":"2025-01-01T00:00:00Z",
@@ -8166,7 +8410,7 @@ final class ToriiClientTests: XCTestCase {
 
         let params = ToriiListQuery(
             filter: ToriiFilter.all([
-                ToriiField("authority") == "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                ToriiField("authority") == "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 ToriiField("block") == 5,
                 ToriiField("status") == "Committed",
                 ToriiField("asset_id") == "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
@@ -8216,7 +8460,7 @@ final class ToriiClientTests: XCTestCase {
             {
                 "items": [
                     {
-                        "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                        "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                         "timestamp_ms": 1234,
                         "block_index": 0,
                         "block_height": 7,
@@ -8345,7 +8589,7 @@ final class ToriiClientTests: XCTestCase {
                                            headerFields: ["Content-Type": "application/json"])!
             let body = """
             {
-                "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 "hash":"deadbeef",
                 "block":5,
                 "created_at":"2025-01-01T00:00:00Z",
@@ -8386,10 +8630,10 @@ final class ToriiClientTests: XCTestCase {
                                            headerFields: ["Content-Type": "application/json"])!
             let body = """
             {
-                "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 "created_at":"2025-01-01T00:00:00Z",
                 "kind":"Transfer",
-                "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                 "transaction_hash":"hash1",
                 "transaction_status":"Committed",
                 "block":10,
@@ -8417,7 +8661,7 @@ final class ToriiClientTests: XCTestCase {
                                            headerFields: ["Content-Type": "application/json"])!
             let body = """
             {
-                "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 "hash":"deadbeef",
                 "block":5,
                 "created_at":"2025-01-01T00:00:00Z",
@@ -8521,7 +8765,7 @@ final class ToriiClientTests: XCTestCase {
                   "next_cursor":"Y3Vyc29yLTI",
                   "items":[{
                     "id":"lot-001$commodities.sora",
-                    "owned_by":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "owned_by":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "quantity":"1",
                     "held_quantity":"0",
                     "primary_reference":"vault://receipts/1",
@@ -8537,7 +8781,7 @@ final class ToriiClientTests: XCTestCase {
                   "next_cursor":null,
                   "items":[{
                     "id":"lot-002$commodities.sora",
-                    "owned_by":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "owned_by":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "quantity":"2",
                     "held_quantity":"0",
                     "primary_reference":"vault://receipts/2",
@@ -8608,7 +8852,7 @@ final class ToriiClientTests: XCTestCase {
         let json = """
         {
             "id":"lot-001$commodities.sora",
-            "owned_by":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "owned_by":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             "quantity":"42",
             "held_quantity":"2",
             "primary_reference":"vault://receipts/2",
@@ -8683,7 +8927,7 @@ final class ToriiClientTests: XCTestCase {
             let body = """
             {
                 "id":"lot-001$commodities.sora",
-                "owned_by":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "owned_by":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 "quantity":"42",
                 "held_quantity":"2",
                 "primary_reference":"vault://receipts/2",
@@ -8713,10 +8957,10 @@ final class ToriiClientTests: XCTestCase {
             "next_cursor":"Y3Vyc29yMg",
             "items": [
                 {
-                    "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at":"2025-01-01T00:00:00Z",
                     "kind":"Transfer",
-                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                     "transaction_hash":"deadbeef",
                     "transaction_status":"Committed",
                     "block":10,
@@ -8731,10 +8975,10 @@ final class ToriiClientTests: XCTestCase {
             "next_cursor":null,
             "items": [
                 {
-                    "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at":"2025-01-01T00:00:01Z",
                     "kind":"Transfer",
-                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "7")),
+                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "7")),
                     "transaction_hash":"deadbeef",
                     "transaction_status":"Committed",
                     "block":10,
@@ -8789,10 +9033,10 @@ final class ToriiClientTests: XCTestCase {
                 "next_cursor":null,
                 "items": [
                     {
-                        "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                        "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                         "created_at":"2025-01-01T00:00:00Z",
                         "kind":"Transfer",
-                        "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                        "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                         "transaction_hash":"deadbeef",
                         "transaction_status":"Committed",
                         "block":10,
@@ -8805,7 +9049,7 @@ final class ToriiClientTests: XCTestCase {
         }
 
         _ = makeClient().getExplorerTransactionTransferSummaries(hashHex: "deadbeef",
-                                                                 matchingAccount: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D") { result in
+                                                                 matchingAccount: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8") { result in
             switch result {
             case .success(let summaries):
                 XCTAssertEqual(summaries.count, 1)
@@ -8826,20 +9070,20 @@ final class ToriiClientTests: XCTestCase {
             "next_cursor":null,
             "items": [
                 {
-                    "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at":"2025-01-01T00:00:00Z",
                     "kind":"Transfer",
-                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                     "transaction_hash":"deadbeef",
                     "transaction_status":"Committed",
                     "block":10,
                     "index":0
                 },
                 {
-                    "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at":"2025-01-01T00:00:01Z",
                     "kind":"Transfer",
-                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "7")),
+                    "box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "7")),
                     "transaction_hash":"deadbeef",
                     "transaction_status":"Committed",
                     "block":10,
@@ -8880,10 +9124,10 @@ final class ToriiClientTests: XCTestCase {
                                            headerFields: ["Content-Type": "application/json"])!
             let body = """
             {
-                "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 "created_at":"2025-01-01T00:00:00Z",
                 "kind":"Transfer",
-                "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                 "transaction_hash":"hash1",
                 "transaction_status":"Committed",
                 "block":10,
@@ -8923,10 +9167,10 @@ final class ToriiClientTests: XCTestCase {
                 "next_cursor":null,
                 "items": [
                     {
-                        "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                        "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                         "created_at":"2025-01-01T00:00:00Z",
                         "kind":"Transfer",
-                        "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "10")),
+                        "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "10")),
                         "transaction_hash":"hash1",
                         "transaction_status":"Committed",
                         "block":1,
@@ -8938,7 +9182,7 @@ final class ToriiClientTests: XCTestCase {
             return (response, body)
         }
 
-        let summaries = try await makeClient().getExplorerTransferSummaries(matchingAccount: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        let summaries = try await makeClient().getExplorerTransferSummaries(matchingAccount: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                                             assetDefinitionId: assetIdFilter)
         XCTAssertEqual(summaries.count, 1)
         XCTAssertEqual(summaries.first?.direction, .incoming)
@@ -8997,7 +9241,7 @@ final class ToriiClientTests: XCTestCase {
             return (response, body)
         }
 
-        let summaries = try await makeClient().getAccountTransferHistory(accountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        let summaries = try await makeClient().getAccountTransferHistory(accountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                                                                           cursor: "Y3Vyc29y",
                                                                           limit: 20,
                                                                           assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
@@ -9019,7 +9263,7 @@ final class ToriiClientTests: XCTestCase {
             return (response, body)
         }
 
-        _ = makeClient().getAccountTransferHistory(accountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV") { result in
+        _ = makeClient().getAccountTransferHistory(accountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ") { result in
             switch result {
             case .success(let summaries):
                 XCTAssertEqual(summaries.count, 0)
@@ -9054,7 +9298,7 @@ final class ToriiClientTests: XCTestCase {
             return (response, body)
         }
 
-        let summaries = try await makeClient().getTransactionHistory(accountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        let summaries = try await makeClient().getTransactionHistory(accountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                                                                      cursor: "Y3Vyc29y",
                                                                      limit: 5)
         XCTAssertEqual(summaries.count, 0)
@@ -9075,7 +9319,7 @@ final class ToriiClientTests: XCTestCase {
             return (response, body)
         }
 
-        _ = makeClient().getTransactionHistory(accountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV") { result in
+        _ = makeClient().getTransactionHistory(accountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ") { result in
             switch result {
             case .success(let summaries):
                 XCTAssertEqual(summaries.count, 0)
@@ -9114,10 +9358,10 @@ final class ToriiClientTests: XCTestCase {
                     "next_cursor":"Y3Vyc29yMg",
                     "items": [
                         {
-                            "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                            "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                             "created_at":"2025-01-01T00:00:00Z",
                             "kind":"Transfer",
-                            "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "10")),
+                            "box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "10")),
                             "transaction_hash":"hash1",
                             "transaction_status":"Committed",
                             "block":1,
@@ -9132,10 +9376,10 @@ final class ToriiClientTests: XCTestCase {
                     "next_cursor":null,
                     "items": [
                         {
-                            "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                            "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                             "created_at":"2025-01-01T00:00:01Z",
                             "kind":"Transfer",
-                            "box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                            "box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                             "transaction_hash":"hash2",
                             "transaction_status":"Committed",
                             "block":2,
@@ -9149,7 +9393,7 @@ final class ToriiClientTests: XCTestCase {
         }
 
         var summaries: [ToriiExplorerTransferSummary] = []
-        for try await summary in makeClient().iterateAccountTransferHistory(accountId: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        for try await summary in makeClient().iterateAccountTransferHistory(accountId: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                                             limit: 1) {
             summaries.append(summary)
         }
@@ -9183,7 +9427,7 @@ final class ToriiClientTests: XCTestCase {
         }
 
         let stream = makeClient().iterateAccountTransferHistory(
-            accountId: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+            accountId: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
         )
         do {
             for try await _ in stream {
@@ -9212,7 +9456,7 @@ final class ToriiClientTests: XCTestCase {
                 "items": [
                     [
                         "id": "plan#subs",
-                        "provider": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                        "provider": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                         "pricing": ["kind": "fixed"]
                     ]
                 ],
@@ -9227,12 +9471,12 @@ final class ToriiClientTests: XCTestCase {
             return (response, data)
         }
 
-        let query = ToriiListQuery(filter: ToriiField("provider") == "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", limit: 10, includeTotal: true)
+        let query = ToriiListQuery(filter: ToriiField("provider") == "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", limit: 10, includeTotal: true)
         let response = try await makeClient().subscriptionPlans.page(query)
         XCTAssertEqual(response.total, 1)
         let item = try XCTUnwrap(response.items.first)
         XCTAssertEqual(item.id, "plan#subs")
-        XCTAssertEqual(item.provider, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+        XCTAssertEqual(item.provider, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -9251,7 +9495,7 @@ final class ToriiClientTests: XCTestCase {
                         "status": "active",
                         "plan_id": "plan#subs",
                         "invoice": ["amount": "120"],
-                        "plan": ["provider": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"]
+                        "plan": ["provider": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"]
                     ]
                 ],
                 "next_cursor": NSNull(),
@@ -9265,7 +9509,7 @@ final class ToriiClientTests: XCTestCase {
             return (response, data)
         }
 
-        let query = ToriiListQuery(filterText: #"owned_by = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D" and provider = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV" and status = "active""#, limit: 25, includeTotal: true)
+        let query = ToriiListQuery(filterText: #"owned_by = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8" and provider = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ" and status = "active""#, limit: 25, includeTotal: true)
         let response = try await makeClient().subscriptions.page(query)
         XCTAssertEqual(response.total, 1)
         let record = try XCTUnwrap(response.items.first)
@@ -9282,7 +9526,7 @@ final class ToriiClientTests: XCTestCase {
                 "subscription_id": "sub-1$subscriptions",
                 "subscription": ["status": "active"],
                 "invoice": NSNull(),
-                "plan": ["provider": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"]
+                "plan": ["provider": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"]
             ]
             let response = HTTPURLResponse(url: request.url!,
                                            statusCode: 200,
@@ -9295,7 +9539,7 @@ final class ToriiClientTests: XCTestCase {
         let record = try await makeClient().getSubscription(subscriptionId: "sub-1$subscriptions")
         XCTAssertEqual(record?.subscriptionId, "sub-1$subscriptions")
         if case let .string(provider)? = record?.plan?["provider"] {
-            XCTAssertEqual(provider, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+            XCTAssertEqual(provider, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
         } else {
             XCTFail("missing plan provider")
         }
@@ -9572,7 +9816,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         networkId: NetworkId = TestNetworkIds.canonical,
         domainOverride: Data? = nil,
         authority: String =
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         backend: String = "pipa-r/pasta",
         name: String = "vk_main",
         version: UInt32 = 1,
@@ -9674,7 +9918,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         networkDomain.writeUInt32LE(0)
         networkDomain.writeField(networkId.bytes)
         let authorityPayload = try! AccountAddress.parseEncoded(authority)
-            .compactNoritoAccountControllerPayload()
+            .noritoAccountIdPayload()
         var feeAuthority = CompactNoritoWriter()
         feeAuthority.writeField(uint64(0))
         feeAuthority.writeField(Data([0]))
@@ -9795,7 +10039,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         effectiveHeight: String = "4200"
     ) -> String {
         """
-        {"change_set":\(runtimeChangeSetJSON(effectiveHeight: effectiveHeight)),"status":\(status),"proposed_ms":1000,"approved_height":40,"approved_ms":2000,"notice":{"blocks":3600,"ms":1209600000,"approval_cushion_ms":86400000},"attestations":[]}
+        {"change_set":\(runtimeChangeSetJSON(effectiveHeight: effectiveHeight)),"status":\(status),"proposed_ms":1000,"approved_height":40,"approved_ms":2000,"notice":{"blocks":3600,"ms":1209600000,"approval_cushion_ms":86400000},"support_window_blocks":10800,"attestations":[]}
         """
     }
 
@@ -9804,7 +10048,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             .map { "{\"id_hex\":\"\($0.id)\",\"record\":\($0.record)}" }
             .joined(separator: ",")
         return """
-        {"selection_id_hex":"\(String(repeating: "1", count: 64))","selection":{"kernel":"\(String(repeating: "5", count: 64))","commitment_profile":"\(String(repeating: "6", count: 64))","services_profile":"\(String(repeating: "7", count: 64))","installed_storage":[],"active":[],"bindings":[],"restrictions":[],"completion_closures":[]},"committee":["\(Self.runtimeCommitteeKey)"],"committee_digest_hex":"\(String(repeating: "d", count: 64))","items":[\(renderedItems)]}
+        {"selection_id_hex":"\(String(repeating: "1", count: 64))","selection":{"kernel":"\(String(repeating: "5", count: 64))","commitment_profile":"\(String(repeating: "6", count: 64))","services_profile":"\(String(repeating: "7", count: 64))","installed_storage":[],"active":[],"bindings":[],"restrictions":[],"completion_closures":[]},"committee":["\(Self.runtimeCommitteeKey)"],"items":[\(renderedItems)]}
         """
     }
 
@@ -9844,7 +10088,6 @@ final class ToriiClientHeaderTests: XCTestCase {
         XCTAssertEqual(snapshot.selectionIdHex, String(repeating: "1", count: 64))
         XCTAssertEqual(snapshot.selection["kernel"], .string(String(repeating: "5", count: 64)))
         XCTAssertEqual(snapshot.committee, [Self.runtimeCommitteeKey])
-        XCTAssertEqual(snapshot.committeeDigestHex, String(repeating: "d", count: 64))
         XCTAssertEqual(
             snapshot.items.map(\.idHex),
             [scheduledId, explicitScheduledId, cancelledId, activatedId, lapsedId]
@@ -9861,6 +10104,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         XCTAssertEqual(record.notice.blocks, 3_600)
         XCTAssertEqual(record.notice.ms, 1_209_600_000)
         XCTAssertEqual(record.notice.approvalCushionMs, 86_400_000)
+        XCTAssertEqual(record.supportWindowBlocks, 10_800)
         XCTAssertEqual(record.json["approved_height"], .number(40))
         XCTAssertEqual(record.json["attestations"], .array([]))
     }
@@ -9879,6 +10123,11 @@ final class ToriiClientHeaderTests: XCTestCase {
             runtimeUpgradesSnapshotJSON(items: [(id, runtimeChangeSetRecordJSON(status: #"{"kind":"Activated","content":4200.0}"#))]),
             runtimeUpgradesSnapshotJSON(items: [(id, runtimeChangeSetRecordJSON(status: scheduled, effectiveHeight: "9007199254740992"))]),
             runtimeUpgradesSnapshotJSON(items: [(id.uppercased(), runtimeChangeSetRecordJSON(status: scheduled))]),
+            // The retired committee digest is an unknown field: attestations name no committee.
+            runtimeUpgradesSnapshotJSON(items: []).replacingOccurrences(
+                of: "\"items\":[]",
+                with: "\"committee_digest_hex\":\"\(String(repeating: "d", count: 64))\",\"items\":[]"
+            ),
             runtimeUpgradesSnapshotJSON(items: [
                 (id, runtimeChangeSetRecordJSON(status: scheduled).replacingOccurrences(of: ",\"attestations\":[]", with: "")),
             ]),
@@ -9892,6 +10141,25 @@ final class ToriiClientHeaderTests: XCTestCase {
                     return XCTFail("unexpected error: \(error)")
                 }
             }
+        }
+    }
+
+    func testRuntimeChangeSetRecordRequiresAPositiveSupportWindow() throws {
+        let record = runtimeChangeSetRecordJSON(status: #"{"kind":"Scheduled"}"#)
+        let field = #""support_window_blocks":10800,"#
+        let large = record.replacingOccurrences(of: field, with: #""support_window_blocks":9223372036854775809,"#)
+        let decoded = try decodeExactRuntimeJSON(ToriiRuntimeChangeSetRecord.self, large)
+        XCTAssertEqual(decoded.supportWindowBlocks, 9_223_372_036_854_775_809)
+        XCTAssertEqual(decoded.json["support_window_blocks"], .integer("9223372036854775809"))
+        for invalid in [
+            "",
+            #""support_window_blocks":0,"#,
+            #""support_window_blocks":18446744073709551616,"#,
+            #""support_window_blocks":"1","#,
+            #""support_window_blocks":1.0,"#,
+        ] {
+            let json = record.replacingOccurrences(of: field, with: invalid)
+            XCTAssertThrowsError(try decodeExactRuntimeJSON(ToriiRuntimeChangeSetRecord.self, json), json)
         }
     }
 
@@ -10653,7 +10921,7 @@ final class ToriiClientHeaderTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testRegisterVerifyingKeyReturnsUnsignedTransactionDraft() async throws {
         let requestBody = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -10690,7 +10958,7 @@ final class ToriiClientHeaderTests: XCTestCase {
 
     func testRegisterVerifyingKeyRejectsInvalidSchemaHash() {
         let requestBody = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -10708,7 +10976,7 @@ final class ToriiClientHeaderTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testVerifyingKeyTransactionDraftRejectsMalformedOrRetiredFields() async throws {
         let request = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -10807,7 +11075,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             session: session
         )
         let request = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -10847,7 +11115,7 @@ final class ToriiClientHeaderTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testRegisterVerifyingKeyRejectsSemanticallySubstitutedDrafts() async throws {
         let request = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -10882,7 +11150,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             (
                 "wrong authority",
                 canonicalVerifyingKeyTransactionPayload(
-                    authority: "sorauﾛ1NfｺｷﾘcﾙｦEﾑgsKti4Zﾘ6HKｳZCﾅｸｼ16fvSｲymｶｻﾘﾎ29JNWE"
+                    authority: "soraQﾌﾔfowﾐﾘｼﾈsLehﾓﾜﾎﾘciｴEﾀU2EﾎｱﾙPXwﾙ8HxｴﾍｹRyPGﾖeBtb3RﾉHﾁUﾂﾀXuE3PKN5E"
                 ),
                 "requested authority"
             ),
@@ -10916,7 +11184,7 @@ final class ToriiClientHeaderTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testRegisterVerifyingKeyRejectsGenesisUnknownLegacyAndUnmarkedTransactionDomains() async throws {
         let request = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -10980,11 +11248,49 @@ final class ToriiClientHeaderTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testFeeQuoteRejectsWitnessForAnotherAccountBeforeDispatch() async throws {
+        StubURLProtocol.handler = { _ in
+            XCTFail("A mismatched witness must fail before dispatch")
+            throw NSError(domain: "stub", code: -1)
+        }
+        let wrongKey = try Keypair(privateKeyBytes: Data(repeating: 0x42, count: 32))
+        await assertToriiInvalidPayload(contains: "authority_witness") {
+            _ = try await self.makeClient().quoteAndApplyFees(
+                unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                authorityWitness: .single(algorithm: .ed25519, publicKey: wrongKey.publicKey),
+                canonicalAuth: self.canonicalReadAuth
+            )
+        }
+        let draft = try CanonicalUnsignedTransactionTestSupport.genericPayload(authority: authority)
+        do {
+            _ = try await InstructionTransactionV1.quotedPayload(
+                draftFeePayment: .authority(chargeLimits: [], gasLimit: nil),
+                client: makeClient(),
+                transactionKey: wrongKey,
+                canonicalAuth: canonicalReadAuth,
+                chainDiscriminant: AccountId.defaultNetworkPrefix,
+                build: { _ in draft }
+            )
+            XCTFail("Expected transaction key binding rejection")
+        } catch SwiftTransactionEncoderError.invalidInput(let message) {
+            XCTAssertTrue(message.contains("transaction authority"))
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testFeeQuoteSendsOnlyCanonicalNetworkTransactionDomain() async throws {
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/fees/quote")
             let body = self.bodyJSON(from: request)
+            XCTAssertEqual(Set(body.keys), Set(["payload", "authority_witness"]))
+            let witness = try XCTUnwrap(body["authority_witness"] as? [String: String])
+            let key = try Keypair(privateKeyBytes: self.canonicalSigningSeed)
+            XCTAssertEqual(witness, [
+                "kind": "Single",
+                "payload": CanonicalNorito.publicKeyMultihash(algorithm: .ed25519, payload: key.publicKey)
+            ])
             let payload = body["payload"] as? [String: Any]
+            XCTAssertNil(payload?["authority_witness"])
             let domain = payload?["domain"] as? [String: Any]
             XCTAssertEqual(domain?["kind"] as? String, "network")
             XCTAssertEqual(
@@ -11020,6 +11326,7 @@ final class ToriiClientHeaderTests: XCTestCase {
 
         let quote = try await makeClient().quoteFees(
             unsignedPayload: try canonicalUnsignedFeePayload(),
+            authorityWitness: self.feeWitness,
             canonicalAuth: canonicalReadAuth
         )
 
@@ -11031,6 +11338,12 @@ final class ToriiClientHeaderTests: XCTestCase {
         let alias = "alice@paynet"
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Iroha-Account"), alias)
+            let body = self.bodyJSON(from: request)
+            let witness = try XCTUnwrap(body["authority_witness"] as? [String: String])
+            let transactionKey = try Keypair(privateKeyBytes: self.canonicalSigningSeed)
+            XCTAssertEqual(witness["payload"], CanonicalNorito.publicKeyMultihash(
+                algorithm: .ed25519, payload: transactionKey.publicKey
+            ))
             let response = HTTPURLResponse(
                 url: request.url!,
                 statusCode: 200,
@@ -11052,17 +11365,16 @@ final class ToriiClientHeaderTests: XCTestCase {
                 )
             )
         }
-        let aliasAuth = ToriiCanonicalRequestAuth(
-            accountId: alias,
-            privateKey: canonicalReadAuth.privateKey
-        )
-
-        let quote = try await makeClient().quoteFees(
-            unsignedPayload: try canonicalUnsignedFeePayload(),
+        let aliasAuth = canonicalReadAuth(accountId: alias, privateKeyByte: 0x42)
+        let unsigned = try canonicalUnsignedFeePayload()
+        let result = try await makeClient().quoteAndApplyFees(
+            unsignedPayload: unsigned,
+            authorityWitness: self.feeWitness,
             canonicalAuth: aliasAuth
         )
 
-        XCTAssertEqual(quote.intent, .authority(chargeLimits: [], gasLimit: nil))
+        XCTAssertEqual(result.quote.intent, .authority(chargeLimits: [], gasLimit: nil))
+        XCTAssertEqual(result.payload, unsigned)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -11111,6 +11423,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             await XCTAssertThrowsErrorAsync(
                 try await makeClient().quoteFees(
                     unsignedPayload: try canonicalUnsignedFeePayload(),
+                    authorityWitness: self.feeWitness,
                     canonicalAuth: canonicalReadAuth
                 )
             ) { error in
@@ -11122,10 +11435,8 @@ final class ToriiClientHeaderTests: XCTestCase {
         }
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testFeeQuoteResponseBodyLimitAppliesBeforeSuccessAndErrorHandling() async throws {
-        let maximumBytes = 65_536
-        let validQuote = Data(
+    private var acceptedAuthorityQuote: Data {
+        Data(
             """
             {
               "intent":{"payer":"authority","value":{"charge_limits":[],"gas_limit":null}},
@@ -11136,6 +11447,32 @@ final class ToriiClientHeaderTests: XCTestCase {
             }
             """.utf8
         )
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeQuoteRejectsMisroutedAndContradictorySuccess() async throws {
+        for misrouted in [false, true] {
+            StubURLProtocol.handler = { request in
+                let url = misrouted ? URL(string: "https://other.example/v1/fees/quote")! : request.url!
+                var headers = ["Content-Type": "application/json"]
+                if !misrouted { headers["X-Iroha-Reject-Code"] = "capacity" }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                        headerFields: headers)!, self.acceptedAuthorityQuote)
+            }
+            await assertToriiInvalidPayload(contains: misrouted ? "response URL" : "rejection header") {
+                _ = try await self.makeClient().quoteFees(
+                    unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                    authorityWitness: self.feeWitness,
+                    canonicalAuth: self.canonicalReadAuth
+                )
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeQuoteResponseBodyLimitAppliesBeforeSuccessAndErrorHandling() async throws {
+        let maximumBytes = 65_536
+        let validQuote = acceptedAuthorityQuote
         XCTAssertLessThan(validQuote.count, maximumBytes)
 
         func body(padding validPrefix: Data, to count: Int) -> Data {
@@ -11159,6 +11496,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         install(status: 200, body: body(padding: validQuote, to: maximumBytes))
         _ = try await makeClient().quoteFees(
             unsignedPayload: try canonicalUnsignedFeePayload(),
+            authorityWitness: self.feeWitness,
             canonicalAuth: canonicalReadAuth
         )
 
@@ -11166,6 +11504,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         await assertToriiInvalidPayload(contains: "response exceeded") {
             _ = try await self.makeClient().quoteFees(
                 unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                authorityWitness: self.feeWitness,
                 canonicalAuth: self.canonicalReadAuth
             )
         }
@@ -11174,6 +11513,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         do {
             _ = try await makeClient().quoteFees(
                 unsignedPayload: try canonicalUnsignedFeePayload(),
+                authorityWitness: self.feeWitness,
                 canonicalAuth: canonicalReadAuth
             )
             XCTFail("exact-limit error response must reach status handling")
@@ -11188,6 +11528,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         await assertToriiInvalidPayload(contains: "response exceeded") {
             _ = try await self.makeClient().quoteFees(
                 unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                authorityWitness: self.feeWitness,
                 canonicalAuth: self.canonicalReadAuth
             )
         }
@@ -11221,6 +11562,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         await assertToriiInvalidPayload(contains: "response Content-Type") {
             _ = try await self.makeClient().quoteFees(
                 unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                authorityWitness: self.feeWitness,
                 canonicalAuth: self.canonicalReadAuth
             )
         }
@@ -11272,11 +11614,8 @@ final class ToriiClientHeaderTests: XCTestCase {
         }
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testFeeSponsorProgramLookupResponseBodyLimitAppliesBeforeStatusAndDecode() async throws {
-        let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
-        let maximumBytes = 65_536
-        let validProgram = Data(
+    private func activeSponsorProgram(_ requested: FeeSponsorProgramId) -> Data {
+        Data(
             """
             {
               "id":{"sponsor":"\(authority)","name":"\(requested.name)"},
@@ -11285,6 +11624,43 @@ final class ToriiClientHeaderTests: XCTestCase {
             }
             """.utf8
         )
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeSponsorProgramRequiresDirectUnambiguousResponse() async throws {
+        let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
+        let validProgram = activeSponsorProgram(requested)
+        func install(status: Int, misrouted: Bool) {
+            StubURLProtocol.handler = { request in
+                let other = URL(string: "https://other.example/v1/fee-sponsor-programs/by-id")!
+                var headers = ["Content-Type": "application/json"]
+                if !misrouted { headers["X-Iroha-Reject-Code"] = "program_not_found" }
+                let response = HTTPURLResponse(url: misrouted ? other : request.url!,
+                                               statusCode: status, httpVersion: nil, headerFields: headers)!
+                return (response, status == 200 ? validProgram : Data())
+            }
+        }
+        for (status, misrouted) in [(200, true), (404, true), (200, false)] {
+            install(status: status, misrouted: misrouted)
+            await assertToriiInvalidPayload(contains: misrouted ? "response URL" : "rejection header") {
+                _ = try await self.makeClient().getFeeSponsorProgram(id: requested, canonicalAuth: self.canonicalReadAuth)
+            }
+        }
+        install(status: 404, misrouted: false)
+        do {
+            _ = try await makeClient().getFeeSponsorProgram(id: requested, canonicalAuth: canonicalReadAuth)
+            XCTFail("A direct 404 must reach API error handling")
+        } catch ToriiClientError.api(let error) {
+            XCTAssertEqual(error.status, 404)
+            XCTAssertEqual(error.rejectCode, "program_not_found")
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeSponsorProgramLookupResponseBodyLimitAppliesBeforeStatusAndDecode() async throws {
+        let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
+        let maximumBytes = 65_536
+        let validProgram = activeSponsorProgram(requested)
         XCTAssertLessThan(validProgram.count, maximumBytes)
 
         func body(padding validPrefix: Data, to count: Int) -> Data {
@@ -11345,15 +11721,7 @@ final class ToriiClientHeaderTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testFeeSponsorProgramLookupRequiresOneJsonResponseMediaType() async throws {
         let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
-        let validProgram = Data(
-            """
-            {
-              "id":{"sponsor":"\(authority)","name":"\(requested.name)"},
-              "payout_account":"\(authority)",
-              "lifecycle":{"state":"active","value":null}
-            }
-            """.utf8
-        )
+        let validProgram = activeSponsorProgram(requested)
         let invalidContentTypes: [String?] = [
             nil,
             "text/plain",
@@ -11458,6 +11826,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             await assertToriiInvalidPayload(contains: "domain") {
                 _ = try await makeClient().quoteFees(
                     unsignedPayload: try canonicalUnsignedFeePayload(domain: item.value),
+                    authorityWitness: self.feeWitness,
                     canonicalAuth: canonicalReadAuth
                 )
             }
@@ -11468,6 +11837,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             await assertToriiInvalidPayload(contains: alias) {
                 _ = try await makeClient().quoteFees(
                     unsignedPayload: payload,
+                    authorityWitness: self.feeWitness,
                     canonicalAuth: canonicalReadAuth
                 )
             }
@@ -11477,6 +11847,7 @@ final class ToriiClientHeaderTests: XCTestCase {
         await assertToriiInvalidPayload(contains: "exact TransactionPayload field set") {
             _ = try await makeClient().quoteFees(
                 unsignedPayload: missingAttachments,
+                authorityWitness: self.feeWitness,
                 canonicalAuth: canonicalReadAuth
             )
         }
@@ -11485,7 +11856,7 @@ final class ToriiClientHeaderTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testRegisterVerifyingKeyRequiresHttp200AndUniqueResponseFields() async throws {
         let request = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -11538,7 +11909,7 @@ final class ToriiClientHeaderTests: XCTestCase {
 
     func testRegisterVerifyingKeyRejectsPaddedSelectorMetadata() {
         let base = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -11589,7 +11960,7 @@ final class ToriiClientHeaderTests: XCTestCase {
 
     func testRegisterVerifyingKeyRejectsVkLengthMismatch() {
         var requestBody = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -11608,7 +11979,7 @@ final class ToriiClientHeaderTests: XCTestCase {
 
     func testRegisterVerifyingKeyRejectsLengthOnlyVerifierMaterial() {
         var requestBody = ToriiVerifyingKeyRegisterRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 1,
@@ -11725,7 +12096,7 @@ final class ToriiClientHeaderTests: XCTestCase {
 
         for backend in unsupported {
             let registerRequest = ToriiVerifyingKeyRegisterRequest(
-                authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 backend: backend,
                 name: "vk_main",
                 version: 1,
@@ -11741,7 +12112,7 @@ final class ToriiClientHeaderTests: XCTestCase {
             }
 
             let updateRequest = ToriiVerifyingKeyUpdateRequest(
-                authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 backend: backend,
                 name: "vk_main",
                 version: 2,
@@ -11838,7 +12209,7 @@ final class ToriiClientHeaderTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testUpdateVerifyingKeyReturnsUnsignedTransactionDraft() async throws {
         var requestBody = ToriiVerifyingKeyUpdateRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 2,
@@ -11897,7 +12268,7 @@ final class ToriiClientHeaderTests: XCTestCase {
 
     func testUpdateVerifyingKeyRejectsInvalidCommitmentHex() {
         var requestBody = ToriiVerifyingKeyUpdateRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             backend: "pipa-r/pasta",
             name: "vk_main",
             version: 2,
@@ -12086,9 +12457,9 @@ data: {"category":"Data","event":"VerifyingKey","summary":"VerifyingKey(Register
     func testStreamExplorerTransactionsAsync() async throws {
         let ssePayload = """
 id: 1
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","hash":"hash1","block":100,"created_at":"2025-01-01T00:00:00Z","executable":"Instructions","status":"Committed"}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","hash":"hash1","block":100,"created_at":"2025-01-01T00:00:00Z","executable":"Instructions","status":"Committed"}
 
-data: {"authority":"sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D","hash":"hash2","block":101,"created_at":"2025-01-02T00:00:00Z","executable":"Instructions","status":"Rejected"}
+data: {"authority":"soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8","hash":"hash2","block":101,"created_at":"2025-01-02T00:00:00Z","executable":"Instructions","status":"Rejected"}
 
 """
             .data(using: .utf8)!
@@ -12115,13 +12486,13 @@ data: {"authority":"sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼ�
         var iterator = stream.makeAsyncIterator()
 
         let first = try await iterator.next()
-        XCTAssertEqual(first?.authority, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+        XCTAssertEqual(first?.authority, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
         XCTAssertEqual(first?.hash, "hash1")
         XCTAssertEqual(first?.block, 100)
         XCTAssertEqual(first?.status, "Committed")
 
         let second = try await iterator.next()
-        XCTAssertEqual(second?.authority, "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+        XCTAssertEqual(second?.authority, "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
         XCTAssertEqual(second?.hash, "hash2")
         XCTAssertEqual(second?.block, 101)
         XCTAssertEqual(second?.status, "Rejected")
@@ -12133,7 +12504,7 @@ data: {"authority":"sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼ�
     @available(iOS 15.0, macOS 12.0, *)
     func testStreamExplorerInstructionsAsync() async throws {
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
 
 """
             .data(using: .utf8)!
@@ -12153,7 +12524,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
         var iterator = stream.makeAsyncIterator()
 
         let first = try await iterator.next()
-        XCTAssertEqual(first?.authority, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+        XCTAssertEqual(first?.authority, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
         XCTAssertEqual(first?.kind, "Transfer")
         XCTAssertEqual(first?.transactionHash, "hash1")
         XCTAssertEqual(first?.transactionStatus, "Committed")
@@ -12169,11 +12540,11 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
     @available(iOS 15.0, macOS 12.0, *)
     func testStreamExplorerTransfersAsync() async throws {
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "6")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":2}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "6")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":2}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Mint","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", amount: "1", kind: "Mint")),"transaction_hash":"hash2","transaction_status":"Committed","block":10,"index":1}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Mint","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", amount: "1", kind: "Mint")),"transaction_hash":"hash2","transaction_status":"Committed","block":10,"index":1}
 
 """
             .data(using: .utf8)!
@@ -12189,7 +12560,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             return (response, ssePayload)
         }
 
-        let stream = makeClient().streamExplorerTransfers(matchingAccount: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        let stream = makeClient().streamExplorerTransfers(matchingAccount: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                           assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
         var iterator = stream.makeAsyncIterator()
 
@@ -12197,8 +12568,8 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
         XCTAssertEqual(first?.instruction.transactionHash, "hash1")
         switch first?.details {
         case .asset(let asset):
-            XCTAssertEqual(asset.senderAccountId, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-            XCTAssertEqual(asset.destinationAccountId, "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+            XCTAssertEqual(asset.senderAccountId, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
+            XCTAssertEqual(asset.destinationAccountId, "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
             XCTAssertEqual(asset.assetDefinitionId, "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
             XCTAssertEqual(asset.amount, "5")
         default:
@@ -12212,9 +12583,9 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
     @available(iOS 15.0, macOS 12.0, *)
     func testStreamExplorerTransferSummariesAsync() async throws {
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "6")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":1}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "6")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":1}
 
 """
             .data(using: .utf8)!
@@ -12230,14 +12601,14 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             return (response, ssePayload)
         }
 
-        let stream = makeClient().streamExplorerTransferSummaries(matchingAccount: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        let stream = makeClient().streamExplorerTransferSummaries(matchingAccount: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                                   assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
         var iterator = stream.makeAsyncIterator()
 
         let summary = try await iterator.next()
         XCTAssertEqual(summary?.transactionHash, "hash1")
-        XCTAssertEqual(summary?.senderAccountId, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-        XCTAssertEqual(summary?.receiverAccountId, "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+        XCTAssertEqual(summary?.senderAccountId, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
+        XCTAssertEqual(summary?.receiverAccountId, "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
         XCTAssertEqual(summary?.assetDefinitionId, "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
         XCTAssertEqual(summary?.amount, "5")
         XCTAssertEqual(summary?.direction, .incoming)
@@ -12253,20 +12624,20 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             "next_cursor":null,
             "items": [
                 {
-                    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at": "2025-01-01T00:00:00Z",
                     "kind": "Transfer",
-                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                     "transaction_hash": "hash1",
                     "transaction_status": "Committed",
                     "block": 10,
                     "index": 0
                 },
                 {
-                    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at": "2025-01-01T00:00:00Z",
                     "kind": "Transfer",
-                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "6")),
+                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "6")),
                     "transaction_hash": "hash3",
                     "transaction_status": "Committed",
                     "block": 10,
@@ -12278,11 +12649,11 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             .data(using: .utf8)!
 
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "7")),"transaction_hash":"hash2","transaction_status":"Committed","block":11,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "7")),"transaction_hash":"hash2","transaction_status":"Committed","block":11,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "8")),"transaction_hash":"hash4","transaction_status":"Committed","block":11,"index":1}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "8")),"transaction_hash":"hash4","transaction_status":"Committed","block":11,"index":1}
 
 """
             .data(using: .utf8)!
@@ -12304,7 +12675,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
                 XCTAssertNil(query["page"])
                 XCTAssertNil(query["per_page"])
                 let expectedFilter = (ToriiField("kind") == "Transfer")
-                    .and(ToriiField("account") == "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+                    .and(ToriiField("account") == "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
                     .and(ToriiField("asset_id") == "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
                 let filterData = try JSONSerialization.data(withJSONObject: XCTUnwrap(query["filter"]))
                 XCTAssertEqual(try ToriiFilter(jsonData: filterData), expectedFilter)
@@ -12325,7 +12696,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             throw ToriiClientError.invalidResponse
         }
 
-        let stream = makeClient().streamAccountTransferHistory(accountId: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        let stream = makeClient().streamAccountTransferHistory(accountId: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                                limit: 2,
                                                                assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
                                                                lastEventId: "5")
@@ -12349,10 +12720,10 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             "next_cursor":null,
             "items": [
                 {
-                    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at": "2025-01-01T00:00:00Z",
                     "kind": "Transfer",
-                    "box": \(try explorerBatchBoxFixture([("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", "62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "5"), ("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", "62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "5")])),
+                    "box": \(try explorerBatchBoxFixture([("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", "62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "5"), ("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", "62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "5")])),
                     "transaction_hash": "hash1",
                     "transaction_status": "Committed",
                     "block": 10,
@@ -12377,7 +12748,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
                 XCTAssertNil(query["cursor"])
                 XCTAssertEqual(query["limit"] as? Int, 1)
                 let expectedFilter = (ToriiField("kind") == "Transfer")
-                    .and(ToriiField("account") == "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+                    .and(ToriiField("account") == "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
                 let filterData = try JSONSerialization.data(withJSONObject: XCTUnwrap(query["filter"]))
                 XCTAssertEqual(try ToriiFilter(jsonData: filterData), expectedFilter)
                 let response = HTTPURLResponse(url: url,
@@ -12389,7 +12760,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             throw ToriiClientError.invalidResponse
         }
 
-        let stream = makeClient().streamAccountTransferHistory(accountId: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        let stream = makeClient().streamAccountTransferHistory(accountId: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                                limit: 1,
                                                                maxItems: 2)
         var iterator = stream.makeAsyncIterator()
@@ -12504,9 +12875,9 @@ data: {"code":"stream_lagged","message":"The stream lost buffered events.","drop
     @available(iOS 15.0, macOS 12.0, *)
     func testExplorerTransactionsPublisherDeliversItems() throws {
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","hash":"hash1","block":100,"created_at":"2025-01-01T00:00:00Z","executable":"Instructions","status":"Committed"}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","hash":"hash1","block":100,"created_at":"2025-01-01T00:00:00Z","executable":"Instructions","status":"Committed"}
 
-data: {"authority":"sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D","hash":"hash2","block":101,"created_at":"2025-01-02T00:00:00Z","executable":"Instructions","status":"Rejected"}
+data: {"authority":"soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8","hash":"hash2","block":101,"created_at":"2025-01-02T00:00:00Z","executable":"Instructions","status":"Rejected"}
 
 """
             .data(using: .utf8)!
@@ -12546,7 +12917,7 @@ data: {"authority":"sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼ�
     @available(iOS 15.0, macOS 12.0, *)
     func testExplorerInstructionsPublisherDeliversItems() throws {
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
 
 """
             .data(using: .utf8)!
@@ -12588,11 +12959,11 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
     @available(iOS 15.0, macOS 12.0, *)
     func testExplorerTransfersPublisherDeliversRecords() throws {
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "6")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":1}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "6")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":1}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Mint","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", amount: "1", kind: "Mint")),"transaction_hash":"hash2","transaction_status":"Committed","block":10,"index":1}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Mint","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", amount: "1", kind: "Mint")),"transaction_hash":"hash2","transaction_status":"Committed","block":10,"index":1}
 
 """
             .data(using: .utf8)!
@@ -12612,7 +12983,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
         let completionExpectation = expectation(description: "publisher completed")
 
         var records: [ToriiExplorerTransferRecord] = []
-        client.explorerTransfersPublisher(matchingAccount: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        client.explorerTransfersPublisher(matchingAccount: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                            assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
                                            scheduler: nil)
             .sink { completion in
@@ -12634,9 +13005,9 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
     @available(iOS 15.0, macOS 12.0, *)
     func testExplorerTransferSummariesPublisherDeliversItems() throws {
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "6")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":1}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "6")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":1}
 
 """
             .data(using: .utf8)!
@@ -12659,7 +13030,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
 
         var summaries: [ToriiExplorerTransferSummary] = []
         client.explorerTransferSummariesPublisher(lastEventId: "7",
-                                                   matchingAccount: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+                                                   matchingAccount: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                    assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
                                                    scheduler: nil)
             .sink { completion in
@@ -12686,20 +13057,20 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             "next_cursor":null,
             "items": [
                 {
-                    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at": "2025-01-01T00:00:00Z",
                     "kind": "Transfer",
-                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                     "transaction_hash": "hash1",
                     "transaction_status": "Committed",
                     "block": 10,
                     "index": 0
                 },
                 {
-                    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at": "2025-01-01T00:00:00Z",
                     "kind": "Transfer",
-                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "6")),
+                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "6")),
                     "transaction_hash": "hash3",
                     "transaction_status": "Committed",
                     "block": 10,
@@ -12711,11 +13082,11 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             .data(using: .utf8)!
 
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:00Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),"transaction_hash":"hash1","transaction_status":"Committed","block":10,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "7")),"transaction_hash":"hash2","transaction_status":"Committed","block":11,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "7")),"transaction_hash":"hash2","transaction_status":"Committed","block":11,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "8")),"transaction_hash":"hash4","transaction_status":"Committed","block":11,"index":1}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "8")),"transaction_hash":"hash4","transaction_status":"Committed","block":11,"index":1}
 
 """
             .data(using: .utf8)!
@@ -12737,7 +13108,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
                 XCTAssertNil(query["page"])
                 XCTAssertNil(query["per_page"])
                 let expectedFilter = (ToriiField("kind") == "Transfer")
-                    .and(ToriiField("account") == "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+                    .and(ToriiField("account") == "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
                     .and(ToriiField("asset_id") == "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
                 let filterData = try JSONSerialization.data(withJSONObject: XCTUnwrap(query["filter"]))
                 XCTAssertEqual(try ToriiFilter(jsonData: filterData), expectedFilter)
@@ -12765,7 +13136,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
         let completionExpectation = expectation(description: "publisher completed")
 
         var hashes: [String] = []
-        client.accountTransferHistoryPublisher(accountId: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+        client.accountTransferHistoryPublisher(accountId: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                cursor: "Y3Vyc29y",
                                                limit: 2,
                                                assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
@@ -12794,20 +13165,20 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             "next_cursor":null,
             "items": [
                 {
-                    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at": "2025-01-01T00:00:00Z",
                     "kind": "Transfer",
-                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                     "transaction_hash": "deadbeef",
                     "transaction_status": "Committed",
                     "block": 10,
                     "index": 0
                 },
                 {
-                    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at": "2025-01-01T00:00:00Z",
                     "kind": "Transfer",
-                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "6")),
+                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "6")),
                     "transaction_hash": "deadbeef",
                     "transaction_status": "Committed",
                     "block": 10,
@@ -12819,11 +13190,11 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             .data(using: .utf8)!
 
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "7")),"transaction_hash":"deadbeef","transaction_status":"Committed","block":11,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "7")),"transaction_hash":"deadbeef","transaction_status":"Committed","block":11,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "8")),"transaction_hash":"deadbeef","transaction_status":"Committed","block":11,"index":2}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "8")),"transaction_hash":"deadbeef","transaction_status":"Committed","block":11,"index":2}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:02Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "9")),"transaction_hash":"otherhash","transaction_status":"Committed","block":11,"index":1}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:02Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "9")),"transaction_hash":"otherhash","transaction_status":"Committed","block":11,"index":1}
 
 """
             .data(using: .utf8)!
@@ -12844,7 +13215,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
                 XCTAssertNil(query["limit"])
                 let expectedFilter = (ToriiField("transaction_hash") == "deadbeef")
                     .and(ToriiField("kind") == "Transfer")
-                    .and(ToriiField("account") == "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+                    .and(ToriiField("account") == "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
                     .and(ToriiField("asset_id") == "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
                 let filterData = try JSONSerialization.data(withJSONObject: XCTUnwrap(query["filter"]))
                 XCTAssertEqual(try ToriiFilter(jsonData: filterData), expectedFilter)
@@ -12866,7 +13237,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
         }
 
         let stream = makeClient().streamTransactionTransferSummaries(hashHex: "deadbeef",
-                                                                     matchingAccount: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+                                                                     matchingAccount: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                                      assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
                                                                      lastEventId: "12")
         var iterator = stream.makeAsyncIterator()
@@ -12891,20 +13262,20 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             "next_cursor":null,
             "items": [
                 {
-                    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at": "2025-01-01T00:00:00Z",
                     "kind": "Transfer",
-                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "5")),
+                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "5")),
                     "transaction_hash": "deadbeef",
                     "transaction_status": "Committed",
                     "block": 10,
                     "index": 0
                 },
                 {
-                    "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                    "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                     "created_at": "2025-01-01T00:00:00Z",
                     "kind": "Transfer",
-                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "6")),
+                    "box": \(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "6")),
                     "transaction_hash": "deadbeef",
                     "transaction_status": "Committed",
                     "block": 10,
@@ -12916,9 +13287,9 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
             .data(using: .utf8)!
 
         let ssePayload = """
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "7")),"transaction_hash":"deadbeef","transaction_status":"Committed","block":11,"index":0}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "7")),"transaction_hash":"deadbeef","transaction_status":"Committed","block":11,"index":0}
 
-data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", destination: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D", amount: "8")),"transaction_hash":"deadbeef","transaction_status":"Committed","block":11,"index":2}
+data: {"authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","created_at":"2025-01-01T00:00:01Z","kind":"Transfer","box":\(try explorerTransferBoxFixture(sourceAssetId: "61CtjvNd9T3THAR65GsMVHr82Bjc#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", destination: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8", amount: "8")),"transaction_hash":"deadbeef","transaction_status":"Committed","block":11,"index":2}
 
 """
             .data(using: .utf8)!
@@ -12938,7 +13309,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
                 XCTAssertNil(query["limit"])
                 let expectedFilter = (ToriiField("transaction_hash") == "deadbeef")
                     .and(ToriiField("kind") == "Transfer")
-                    .and(ToriiField("account") == "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+                    .and(ToriiField("account") == "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
                     .and(ToriiField("asset_id") == "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
                 let filterData = try JSONSerialization.data(withJSONObject: XCTUnwrap(query["filter"]))
                 XCTAssertEqual(try ToriiFilter(jsonData: filterData), expectedFilter)
@@ -12966,7 +13337,7 @@ data: {"authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽ
 
         var hashes: [String] = []
         client.transactionTransferSummariesPublisher(hashHex: "deadbeef",
-                                                     matchingAccount: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+                                                     matchingAccount: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                                                      assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
                                                      scheduler: nil)
             .sink { completion in
@@ -13073,10 +13444,10 @@ id: 43
 data: {"category":"Data","event":"ProofRejected","backend":"pipa-r/pasta","proof_hash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","call_hash":null,"envelope_hash":null,"vk_ref":null,"vk_commitment":null}
 
 id: 44
-data: {"category":"Data","event":"ProofPruned","backend":"pipa-r/pasta","removed_count":1,"remaining":9,"cap":10,"grace_blocks":2,"prune_batch":4,"pruned_at_height":77,"pruned_by":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","origin":"Insert","removed":[{"backend":"pipa-r/pasta","proof_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+data: {"category":"Data","event":"ProofPruned","backend":"pipa-r/pasta","removed_count":1,"remaining":9,"cap":10,"grace_blocks":2,"prune_batch":4,"pruned_at_height":77,"pruned_by":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","origin":"Insert","removed":[{"backend":"pipa-r/pasta","proof_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
 
 id: 45
-data: {"category":"Data","event":"ProofPruned","backend":"pipa-r/pasta","removed_count":1,"remaining":9,"cap":10,"grace_blocks":2,"prune_batch":4,"pruned_at_height":78,"pruned_by":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","origin":"Manual","removed":[{"backend":"pipa-r/pasta","proof_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+data: {"category":"Data","event":"ProofPruned","backend":"pipa-r/pasta","removed_count":1,"remaining":9,"cap":10,"grace_blocks":2,"prune_batch":4,"pruned_at_height":78,"pruned_by":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","origin":"Manual","removed":[{"backend":"pipa-r/pasta","proof_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
 
 """
             .data(using: .utf8)!
@@ -15527,7 +15898,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
 
     func testCallContractRejectsZeroGasLimit() {
         let request = ToriiContractCallRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             contractAlias: "mint::universal",
             entrypoint: "create",
             feePayment: testFeePayment(gasLimit: 0)
@@ -15541,7 +15912,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
 
     func testCallContractRejectsAmbiguousContractTarget() {
         let request = ToriiContractCallRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             contractAddress: "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh",
             contractAlias: "mint::universal",
             entrypoint: "create",
@@ -15556,7 +15927,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
 
     func testCallContractRejectsBlankEntrypoint() {
         let request = ToriiContractCallRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             contractAlias: "mint::universal",
             entrypoint: "   ",
             feePayment: testFeePayment(gasLimit: 7)
@@ -15582,7 +15953,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         let expectation = expectation(description: "propose multisig")
         let instructionsHash = String(repeating: "a", count: 64)
         let feePayment = testFeePayment()
-        let resolvedAccount = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let resolvedAccount = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let proposalId = try MultisigOccurrence.derive(
             networkId: TestNetworkIds.canonical, accountId: resolvedAccount,
             proposalNonce: String(repeating: "07", count: 32)
@@ -15616,7 +15987,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                 throw NSError(domain: "stub", code: -1)
             }
             XCTAssertEqual(json["multisig_account_alias"] as? String, "cbdc@banka")
-            XCTAssertEqual(json["signer_account_id"] as? String, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+            XCTAssertEqual(json["signer_account_id"] as? String, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
             XCTAssertEqual(json["creation_time_ms"] as? Int, 123)
             XCTAssertEqual(
                 json["fee_payment"] as? NSDictionary,
@@ -15643,7 +16014,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
 
         let request = ToriiMultisigProposeRequest(
             selector: ToriiMultisigAccountSelector(multisigAccountAlias: "cbdc@banka"),
-            signerAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            signerAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             proposalNonce: String(repeating: "07", count: 32),
             creationTimeMs: 123,
             instructions: [
@@ -15656,7 +16027,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             switch result {
             case .success(let response):
                 XCTAssertTrue(response.ok)
-                XCTAssertEqual(response.resolvedMultisigAccountId, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+                XCTAssertEqual(response.resolvedMultisigAccountId, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
                 XCTAssertEqual(response.proposalId, proposalId)
                 XCTAssertEqual(response.instructionsHash, instructionsHash)
                 XCTAssertEqual(response.creationTimeMs, 123)
@@ -15680,7 +16051,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             Fixture.self,
             from: Data(contentsOf: fixtureURL)
         ).assessment
-        let signer = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let signer = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let request = ToriiMultisigProposeRequest(
             selector: ToriiMultisigAccountSelector(multisigAccountId: signer),
             signerAccountId: signer,
@@ -15745,8 +16116,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
     }
 
     func testSwiftNexusTransferInstructionBoxUsesNativeNoritoWhenBridgeAvailable() throws {
-        let authority = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-        let destination = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+        let authority = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+        let destination = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
         let sourceAsset = "61CtjvNd9T3THAR65GsMVHr82Bjc#\(authority)"
         let instruction = try SwiftNexusTransactionCodec().buildTransferInstructionBox(
             input: NexusTransferInput(
@@ -15777,7 +16148,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             }
         }
 
-        let signer = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let signer = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let instruction = try! ToriiMultisigProposeInstruction(object: ["kind": .string("Transfer")])
         let ambiguousSelectorRequest = ToriiMultisigProposeRequest(
             selector: ToriiMultisigAccountSelector(
@@ -15820,14 +16191,14 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             let bodyData = """
-            {"ok":true,"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","instructions_hash":"aa","signing_message_b64":"not base64"}
+            {"ok":true,"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","instructions_hash":"aa","signing_message_b64":"not base64"}
             """.data(using: .utf8)!
             return (response, bodyData)
         }
 
         let request = ToriiMultisigProposeRequest(
             selector: ToriiMultisigAccountSelector(multisigAccountAlias: "cbdc@banka"),
-            signerAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            signerAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             proposalNonce: String(repeating: "07", count: 32),
             instructions: [instruction],
             feePayment: .authority(chargeLimits: [], gasLimit: nil),
@@ -15856,14 +16227,14 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             let bodyData = """
-            {"ok":false,"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"}
+            {"ok":false,"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"}
             """.data(using: .utf8)!
             return (response, bodyData)
         }
 
         let request = ToriiMultisigProposeRequest(
             selector: ToriiMultisigAccountSelector(multisigAccountAlias: "cbdc@banka"),
-            signerAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            signerAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             proposalNonce: String(repeating: "07", count: 32),
             instructions: [instruction],
             feePayment: .authority(chargeLimits: [], gasLimit: nil),
@@ -15892,14 +16263,14 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             let bodyData = """
-            {"ok":true,"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","signing_message_b64":""}
+            {"ok":true,"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","signing_message_b64":""}
             """.data(using: .utf8)!
             return (response, bodyData)
         }
 
         let request = ToriiMultisigProposeRequest(
             selector: ToriiMultisigAccountSelector(multisigAccountAlias: "cbdc@banka"),
-            signerAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            signerAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             proposalNonce: String(repeating: "07", count: 32),
             instructions: [instruction],
             feePayment: .authority(chargeLimits: [], gasLimit: nil),
@@ -15928,14 +16299,14 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             let bodyData = """
-            {"ok":true,"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","creation_time_ms":-1}
+            {"ok":true,"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","creation_time_ms":-1}
             """.data(using: .utf8)!
             return (response, bodyData)
         }
 
         let request = ToriiMultisigProposeRequest(
             selector: ToriiMultisigAccountSelector(multisigAccountAlias: "cbdc@banka"),
-            signerAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            signerAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             proposalNonce: String(repeating: "07", count: 32),
             instructions: [instruction],
             feePayment: .authority(chargeLimits: [], gasLimit: nil),
@@ -15958,7 +16329,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         let expectation = expectation(description: "propose multisig contract call")
         let instructionsHash = String(repeating: "a", count: 64)
         let feePayment = testFeePayment(gasLimit: 5)
-        let resolvedAccount = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let resolvedAccount = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let proposalId = try MultisigOccurrence.derive(
             networkId: TestNetworkIds.canonical, accountId: resolvedAccount,
             proposalNonce: String(repeating: "07", count: 32)
@@ -15991,7 +16362,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             }
             XCTAssertEqual(json["multisig_account_alias"] as? String, "cbdc@banka")
             XCTAssertNil(json["private_key"])
-            XCTAssertEqual(json["signer_account_id"] as? String, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+            XCTAssertEqual(json["signer_account_id"] as? String, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
             XCTAssertEqual(json["contract_alias"] as? String, "mint::universal")
             XCTAssertEqual(json["entrypoint"] as? String, "execute")
             XCTAssertEqual(
@@ -16011,7 +16382,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
 
         let request = ToriiMultisigContractCallProposeRequest(
             selector: ToriiMultisigAccountSelector(multisigAccountAlias: "cbdc@banka"),
-            signerAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            signerAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             proposalNonce: String(repeating: "07", count: 32),
             contractAlias: "mint::universal",
             entrypoint: "execute",
@@ -16023,7 +16394,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             switch result {
             case .success(let response):
                 XCTAssertTrue(response.ok)
-                XCTAssertEqual(response.resolvedMultisigAccountId, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+                XCTAssertEqual(response.resolvedMultisigAccountId, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
                 XCTAssertEqual(response.proposalId, proposalId)
                 XCTAssertEqual(response.instructionsHash, instructionsHash)
                 XCTAssertEqual(response.creationTimeMs, 123)
@@ -16038,8 +16409,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
     }
 
     func testSignatureB64RequestsRejectNoncanonicalBase64Text() throws {
-        let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-        let signer = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+        let account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+        let signer = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
         let canonicalSignature = Data(repeating: 0x01, count: 64).base64EncodedString()
         let invalidSignatures = [
             " \(canonicalSignature)",
@@ -16123,8 +16494,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                 throw NSError(domain: "stub", code: -1)
             }
             XCTAssertNil(json["private_key"])
-            XCTAssertEqual(json["multisig_account_id"] as? String, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-            XCTAssertEqual(json["signer_account_id"] as? String, "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+            XCTAssertEqual(json["multisig_account_id"] as? String, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
+            XCTAssertEqual(json["signer_account_id"] as? String, "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
             XCTAssertEqual(json["proposal_id"] as? String, proposalId)
             XCTAssertEqual(json["instructions_hash"] as? String, String(repeating: "a", count: 64))
             XCTAssertEqual(json["signature_b64"] as? String, "AQ==")
@@ -16133,14 +16504,14 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             let bodyData = """
-            {"ok":true,"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","submitted":true,"proposal_id":"\(proposalId)","instructions_hash":"\(String(repeating: "a", count: 64))","tx_hash_hex":"\(txHash)","executed_tx_hash_hex":"\(txHash)","creation_time_ms":123,"fee_payment":{"payer":"authority","value":{"charge_limits":[],"gas_limit":null}}}
+            {"ok":true,"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","submitted":true,"proposal_id":"\(proposalId)","instructions_hash":"\(String(repeating: "a", count: 64))","tx_hash_hex":"\(txHash)","executed_tx_hash_hex":"\(txHash)","creation_time_ms":123,"fee_payment":{"payer":"authority","value":{"charge_limits":[],"gas_limit":null}}}
             """.data(using: .utf8)!
             return (response, bodyData)
         }
 
         let request = ToriiMultisigContractCallApproveRequest(
-            selector: ToriiMultisigAccountSelector(multisigAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
-            signerAccountId: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+            selector: ToriiMultisigAccountSelector(multisigAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
+            signerAccountId: "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
             signatureB64: "AQ==",
             proposalId: proposalId,
             instructionsHash: String(repeating: "a", count: 64),
@@ -16161,7 +16532,19 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         waitForExpectations(timeout: 1)
     }
 
-    func testGetMultisigSpecDecodesResolvedAccount() {
+    private func multisigSpecFixture() throws -> (String, Data) {
+        let key = try Keypair(privateKeyBytes: canonicalSigningSeed)
+        let publicKey = CanonicalNorito.publicKeyMultihash(algorithm: .ed25519, payload: key.publicKey)
+        let spec = try MultisigSpecBuilder().setThreshold(2).setTransactionTtl(milliseconds: 60_000)
+            .addMember(publicKey: publicKey, weight: 2).build()
+        let account = try spec.accountAddress().toI105(networkPrefix: AccountId.defaultNetworkPrefix)
+        let json = String(decoding: try spec.encodeJSON(), as: UTF8.self)
+        let body = #"{"resolved_multisig_account_id":"\#(account)","spec":\#(json)}"#
+        return (account, Data(body.utf8))
+    }
+
+    func testGetMultisigSpecDecodesResolvedAccount() throws {
+        let (resolvedAccount, specBody) = try multisigSpecFixture()
         let expectation = expectation(description: "multisig spec")
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/multisig/spec")
@@ -16175,10 +16558,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            statusCode: 200,
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
-            let bodyData = """
-            {"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","spec":{"quorum":2,"transaction_ttl_ms":60000}}
-            """.data(using: .utf8)!
-            return (response, bodyData)
+            return (response, specBody)
         }
 
         let request = ToriiMultisigSpecRequest(
@@ -16187,8 +16567,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         makeClient().getMultisigSpec(request, canonicalAuth: canonicalReadAuth) { result in
             switch result {
             case .success(let response):
-                XCTAssertEqual(response.resolvedMultisigAccountId, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-                XCTAssertEqual(response.spec["quorum"], .number(2))
+                XCTAssertEqual(response.resolvedMultisigAccountId, resolvedAccount)
+                XCTAssertEqual(response.spec.policy.threshold, 2)
             case .failure(let error):
                 XCTFail("unexpected error: \(error)")
             }
@@ -16197,19 +16577,16 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         waitForExpectations(timeout: 1)
     }
 
-    func testGetMultisigSpecBindsTheSelectedConcreteAccount() {
+    func testGetMultisigSpecBindsTheSelectedConcreteAccount() throws {
+        let (resolvedAccount, specBody) = try multisigSpecFixture()
         let expectation = expectation(description: "multisig spec concrete account binding")
         expectation.expectedFulfillmentCount = 2
-        let resolvedAccount = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-        let otherAccount = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+        let otherAccount = authority
         StubURLProtocol.handler = { request in
             let response = HTTPURLResponse(url: request.url!, statusCode: 200,
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {"resolved_multisig_account_id":"\(resolvedAccount)","spec":{"quorum":2,"transaction_ttl_ms":60000}}
-            """.data(using: .utf8)!
-            return (response, body)
+            return (response, specBody)
         }
         for selected in [resolvedAccount, otherAccount] {
             let request = ToriiMultisigSpecRequest(
@@ -16234,7 +16611,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         waitForExpectations(timeout: 1)
     }
 
-    func testGetMultisigSpecAcceptsDomainScopedAlias() {
+    func testGetMultisigSpecAcceptsDomainScopedAlias() throws {
+        let (resolvedAccount, specBody) = try multisigSpecFixture()
         let expectation = expectation(description: "multisig spec with domain-scoped alias")
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/multisig/spec")
@@ -16248,10 +16626,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            statusCode: 200,
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
-            let bodyData = """
-            {"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","spec":{"quorum":2,"transaction_ttl_ms":60000}}
-            """.data(using: .utf8)!
-            return (response, bodyData)
+            return (response, specBody)
         }
 
         let request = ToriiMultisigSpecRequest(
@@ -16260,7 +16635,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         makeClient().getMultisigSpec(request, canonicalAuth: canonicalReadAuth) { result in
             switch result {
             case .success(let response):
-                XCTAssertEqual(response.resolvedMultisigAccountId, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+                XCTAssertEqual(response.resolvedMultisigAccountId, resolvedAccount)
             case .failure(let error):
                 XCTFail("unexpected error: \(error)")
             }
@@ -16288,7 +16663,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
     func testQueryMultisigProposalsDecodesEntries() {
         let expectation = expectation(description: "multisig proposals query")
         let proposalId = String(repeating: "d", count: 64)
-        let approverId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let approverId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/multisig/proposals/query")
             XCTAssertNotEqual(request.url?.path, "/v1/multisig/proposals/list")
@@ -16305,7 +16680,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             let bodyData = """
-            {"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","proposals":[{"proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","intent":{"asset_definition_id":"pkr#sbp"},"proposal":{"approvals":["\(approverId)"]},"status":"FINALIZED","terminal_at_ms":123}],"next_cursor":"page-2"}
+            {"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","proposals":[{"proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","intent":{"asset_definition_id":"pkr#sbp"},"proposal":{"approvals":["\(approverId)"]},"status":"FINALIZED","terminal_at_ms":123}],"next_cursor":"page-2"}
             """.data(using: .utf8)!
             return (response, bodyData)
         }
@@ -16336,8 +16711,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
     func testResolveMultisigProposalDecodesProposalResolveResponse() {
         let expectation = expectation(description: "multisig proposal resolve")
         let proposalId = String(repeating: "e", count: 64)
-        let approverOne = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-        let approverTwo = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+        let approverOne = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+        let approverTwo = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/multisig/proposals/resolve")
             XCTAssertNotEqual(request.url?.path, "/v1/multisig/proposals/get")
@@ -16353,7 +16728,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             let bodyData = """
-            {"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","intent":null,"proposal":{"approvals":["\(approverOne)","\(approverTwo)"]},"status":"COLLECTING_SIGNATURES","terminal_at_ms":null}
+            {"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","intent":null,"proposal":{"approvals":["\(approverOne)","\(approverTwo)"]},"status":"COLLECTING_SIGNATURES","terminal_at_ms":null}
             """.data(using: .utf8)!
             return (response, bodyData)
         }
@@ -16407,19 +16782,19 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
     func testMultisigProposalResponseRejectsMissingCurrentContractFields() throws {
         let proposalId = String(repeating: "f", count: 64)
         let missingStatus = """
-        {"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","proposal":{}}
+        {"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","proposal":{}}
         """.data(using: .utf8)!
         XCTAssertThrowsError(try JSONDecoder().decode(ToriiMultisigProposalResolveResponse.self, from: missingStatus))
 
         let unknownStatus = """
-        {"resolved_multisig_account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","intent":null,"proposal":{},"status":"READY_TO_SUBMIT","terminal_at_ms":null}
+        {"resolved_multisig_account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","proposal_id":"\(proposalId)","instructions_hash":"\(proposalId)","operation_type":"TRANSFER","intent":null,"proposal":{},"status":"READY_TO_SUBMIT","terminal_at_ms":null}
         """.data(using: .utf8)!
         XCTAssertThrowsError(try JSONDecoder().decode(ToriiMultisigProposalResolveResponse.self, from: unknownStatus))
     }
 
     func testMultisigSelectorRejectsBothAccountIdAndAlias() throws {
         let selector = ToriiMultisigAccountSelector(
-            multisigAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            multisigAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             multisigAccountAlias: "cbdc@banka"
         )
         XCTAssertThrowsError(try JSONEncoder().encode(selector)) { error in
@@ -16547,7 +16922,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
 
     func testSubmitTransactionPostsNorito() throws {
         let expectation = expectation(description: "submit transaction")
-        let transaction = try canonicalSignedPipelineTransaction()
+        let envelope = try tcMakePipelineEnvelope(marker: 0x11)
+        let transaction = envelope.norito
         StubURLProtocol.handler = { request in
             switch request.url?.path {
             case "/v1/node/capabilities":
@@ -16564,11 +16940,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                 let response = HTTPURLResponse(url: request.url!,
                                                statusCode: 202,
                                                httpVersion: nil,
-                                               headerFields: ["Content-Type": "application/json"])!
-                let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"signer"},"signature":"deadbeef"}
-                """.data(using: .utf8)!
-                return (response, body)
+                                               headerFields: Self.transactionHeaders(envelope.hashHex))!
+                return (response, try Self.transactionReceipt(envelope.hashHex))
             default:
                 XCTFail("unexpected request: \(request.url?.path ?? "")")
                 let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -16579,11 +16952,11 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         makeClient().submitTransaction(data: transaction) { result in
             switch result {
             case .success(let payload):
-                XCTAssertEqual(payload?.hash, Self.pipelineHash)
+                XCTAssertEqual(payload?.hash, envelope.hashHex)
                 XCTAssertEqual(payload?.payload.submittedAtMs, 1)
                 XCTAssertEqual(payload?.payload.submittedAtHeight, 2)
-                XCTAssertEqual(payload?.payload.signer, "signer")
-                XCTAssertEqual(payload?.signature, "deadbeef")
+                XCTAssertEqual(payload?.payload.signer, Self.receiptSigner)
+                XCTAssertEqual(payload?.signature, Self.receiptSignature)
             case .failure(let error):
                 XCTFail("unexpected error: \(error)")
             }
@@ -16592,7 +16965,75 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         waitForExpectations(timeout: 1)
     }
 
-    func testSubmitGovernanceDeployContractProposalEncodesAliasSelector() {
+    func testAnonymousParliamentDraftsMatchThePublicRustInstructions() async throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let url = root.appendingPathComponent("fixtures/governance/anonymous_ballot_http_v1/drafts.json")
+        let fixtures = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let client = makeClient()
+        let signer = try Curve25519.Signing.PrivateKey(rawRepresentation: canonicalSigningSeed).publicKey
+        let account = try XCTUnwrap(canonicalRequestAccountHeaderValue(authority))
+        for kind in ToriiParliamentAPIV1.AnonymousDraft.allCases {
+            let fixture = try XCTUnwrap(fixtures[kind.rawValue] as? [String: Any])
+            var instruction = try XCTUnwrap(fixture["request"] as? [String: Any])
+            let hex: String
+            if kind == .credentials {
+                let proof = Data(repeating: try XCTUnwrap(fixture["proof_byte"] as? UInt8),
+                                 count: try XCTUnwrap(fixture["proof_bytes"] as? Int))
+                var registration = try XCTUnwrap(instruction["registration"] as? [String: Any])
+                registration["proof"] = proof.base64EncodedString()
+                instruction["registration"] = registration
+                hex = try XCTUnwrap(fixture["payload_prefix_hex"] as? String) + proof.hexEncodedString()
+            } else {
+                hex = try XCTUnwrap(fixture["payload_hex"] as? String)
+            }
+            let frame = try XCTUnwrap(Data(hexString: hex))
+            let body = try JSONSerialization.data(withJSONObject: instruction)
+            let wireId = try XCTUnwrap(fixture["wire_id"] as? String)
+            let path = try XCTUnwrap(fixture["path"] as? String)
+            let response = try JSONSerialization.data(withJSONObject: ["wire_id": wireId, "payload_hex": hex])
+            StubURLProtocol.handler = { request in
+                let target = try XCTUnwrap(request.url)
+                XCTAssertEqual(request.httpMethod, "POST")
+                XCTAssertEqual(target.path, path)
+                XCTAssertEqual(toriiClientTestBodyData(from: request), body)
+                XCTAssertEqual(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerAccount), account)
+                XCTAssertEqual(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerPublicKey),
+                               signer.rawRepresentation.base64EncodedString())
+                let timestamp = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerTimestampMs))
+                let nonce = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerNonce))
+                let signature = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerSignature))
+                let message = try ToriiCanonicalRequest.signatureMessage(
+                    networkId: TestNetworkIds.canonical, method: "POST", url: target, body: body,
+                    timestampMs: XCTUnwrap(UInt64(timestamp)), nonce: nonce
+                )
+                XCTAssertTrue(signer.isValidSignature(try XCTUnwrap(Data(base64Encoded: signature)), for: message))
+                return (try XCTUnwrap(HTTPURLResponse(url: target, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"])), response)
+            }
+            let result = try await client.draftAnonymousParliamentInstructionV1(
+                kind, instructionJSON: body, expectedFrame: frame, canonicalAuth: canonicalReadAuth
+            )
+            XCTAssertEqual(result.wireId, wireId)
+            XCTAssertEqual(result.payloadHex, hex)
+            for bad in [["wire_id": "other", "payload_hex": hex], ["wire_id": wireId, "payload_hex": "ff"]] {
+                XCTAssertThrowsError(try ToriiParliamentAPIV1.verifyAnonymousDraftResponse(
+                    JSONSerialization.data(withJSONObject: bad), expected: result))
+            }
+            for fields in try XCTUnwrap(fixture["refused_fields"] as? [[String: Any]]) {
+                let refused = instruction.merging(fields) { _, value in value }
+                XCTAssertThrowsError(try ToriiParliamentAPIV1.checkAnonymousDraft(kind,
+                    instruction: JSONSerialization.data(withJSONObject: refused), expectedFrame: frame))
+            }
+            instruction["ballot"] = [:] as [String: Any]
+            XCTAssertThrowsError(try ToriiParliamentAPIV1.checkAnonymousDraft(kind,
+                instruction: JSONSerialization.data(withJSONObject: instruction), expectedFrame: frame))
+            XCTAssertThrowsError(try ToriiParliamentAPIV1.checkAnonymousDraft(kind,
+                instruction: body, expectedFrame: Data(frame.dropLast())))
+        }
+    }
+
+    func testDraftGovernanceDeployContractProposalEncodesAliasSelector() {
         let expectation = expectation(description: "governance proposal")
         let proposalId = String(repeating: "3", count: 64)
         let codeHash = Data(repeating: 0x44, count: 32)
@@ -16630,7 +17071,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                                                     signer: "ed25519:public",
                                                                     signature: "ed25519:signature"
                                                                    ))
-        makeClient().submitGovernanceDeployContractProposal(request, canonicalAuth: canonicalReadAuth) { result in
+        makeClient().draftGovernanceDeployContractProposal(request, canonicalAuth: canonicalReadAuth) { result in
             switch result {
             case .success(let response):
                 XCTAssertEqual(response.proposalId, proposalId)
@@ -16666,7 +17107,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             abiHash: Data(repeating: 0x55, count: 32)
         )
 
-        makeClient().submitGovernanceDeployContractProposal(
+        makeClient().draftGovernanceDeployContractProposal(
             request,
             canonicalAuth: canonicalReadAuth
         ) { result in
@@ -16778,7 +17219,7 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                                            httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             let payload = """
-            {"found":true,"proposal":{"proposer":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","kind":{"kind":"DeployContract","payload":{"proposal_operator":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","contract_address":"\(contractAddress)","code_hash":"\(codeHash.hexLowercased())","abi_hash":"\(abiHash.hexLowercased())","abi_version":1,"manifest_provenance":{"signer":"ed25519:public","signature":"ed25519:signature"}}},"created_height":42,"status":"Enacted"}}
+            {"found":true,"proposal":{"proposer":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","kind":{"kind":"DeployContract","payload":{"proposal_operator":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","contract_address":"\(contractAddress)","code_hash":"\(codeHash.hexLowercased())","abi_hash":"\(abiHash.hexLowercased())","abi_version":1,"manifest_provenance":{"signer":"ed25519:public","signature":"ed25519:signature"}}},"created_height":42,"status":"Enacted"}}
             """.data(using: .utf8)!
             return (response, payload)
         }
@@ -16997,15 +17438,34 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         waitForExpectations(timeout: 1)
     }
 
-    func testGetTransactionStatusReturnsNilFor404() {
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsContradictorySuccessAndMisroutedAbsence() async throws {
+        StubURLProtocol.handler = { request in
+            let headers = ["Content-Type": "application/json", "x-iroha-reject-code": "rejected"]
+            let body = Data("""
+                {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied","block_height":12},"scope":"global","resolved_from":"state"}
+                """.utf8)
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                    headerFields: headers)!, body)
+        }
+        await assertToriiInvalidPayload(contains: "rejection header") {
+            _ = try await self.makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+        }
+        StubURLProtocol.handler = { request in
+            var other = request
+            other.url = URL(string: "https://other.example/v1/pipeline/transactions/status")!
+            return pipelineStatusAbsenceResponse(for: other, hash: Self.pipelineHash)
+        }
+        await assertToriiInvalidPayload(contains: "response URL") {
+            _ = try await self.makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+        }
+    }
+
+    func testGetTransactionStatusReturnsNilForExactScoped404() {
         let expectation = expectation(description: "status")
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/pipeline/transactions/status")
-            let response = HTTPURLResponse(url: request.url!,
-                                           statusCode: 404,
-                                           httpVersion: nil,
-                                           headerFields: nil)!
-            return (response, nil)
+            return pipelineStatusAbsenceResponse(for: request, hash: Self.pipelineHash)
         }
 
         makeClient().getTransactionStatus(hashHex: Self.pipelineHash) { result in
@@ -17018,6 +17478,83 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             expectation.fulfill()
         }
         waitForExpectations(timeout: 1)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRequiresConsistent404RejectionHeader() async throws {
+        let client = makeClient()
+        let code = "pipeline_transaction_status_not_found"
+        StubURLProtocol.handler = { request in
+            pipelineStatusAbsenceResponse(for: request, hash: Self.pipelineHash, rejectCode: code)
+        }
+        let absent = try await client.getTransactionStatus(hashHex: Self.pipelineHash)
+        XCTAssertNil(absent)
+
+        for conflicting in ["", "route_unavailable", "\(code), \(code)"] {
+            StubURLProtocol.handler = { request in
+                pipelineStatusAbsenceResponse(for: request, hash: Self.pipelineHash, rejectCode: conflicting)
+            }
+            await assertToriiInvalidPayload(contains: "x-iroha-reject-code") {
+                _ = try await client.getTransactionStatus(hashHex: Self.pipelineHash)
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsUnboundOrMalformedAbsence() async throws {
+        let client = makeClient()
+        let sample = URLRequest(url: URL(string: "https://example.test")!)
+        let (_, body) = pipelineStatusAbsenceResponse(for: sample, hash: Self.pipelineHash)
+        let valid = String(decoding: body, as: UTF8.self)
+        let json = "application/json"
+        for (type, text) in [
+            ("text/plain", valid),
+            (json, ""),
+            (json, #"{"code":"route_not_found","message":"route missing"}"#),
+            (json, valid.replacingOccurrences(of: Self.pipelineHash, with: String(repeating: "b", count: 64))),
+            (json, valid.replacingOccurrences(of: "global", with: "local")),
+            (json, valid.replacingOccurrences(of: #""scope":"#, with: #""scope":"local","scope":"#)),
+            (json, valid.replacingOccurrences(of: #""hash":"#, with: #""other":"value","hash":"#)),
+            (json, valid.replacingOccurrences(
+                of: #""code":"pipeline_transaction_status_not_found""#, with: #""code":"route_missing""#
+            )),
+            (json, valid + String(repeating: " ", count: 4097 - valid.utf8.count)),
+        ] {
+            StubURLProtocol.handler = { request in
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": type]
+                )!
+                return (response, Data(text.utf8))
+            }
+            do {
+                _ = try await client.getTransactionStatus(hashHex: Self.pipelineHash)
+                XCTFail("Unbound HTTP 404 was reported as absence")
+            } catch ToriiClientError.invalidPayload, ToriiClientError.emptyBody {
+                // Expected. A generic or malformed 404 cannot authorize replay.
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsNonIntegerBlockHeight() async throws {
+        for height in ["1.0", "1e0"] {
+            StubURLProtocol.handler = { request in
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                let body = """
+                {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied","block_height":\(height)},"scope":"global","resolved_from":"state"}
+                """
+                return (response, Data(body.utf8))
+            }
+            do {
+                _ = try await makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+                XCTFail("Non-integer height \(height) was accepted")
+            } catch ToriiClientError.invalidPayload {
+                // Expected.
+            }
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -17069,6 +17606,49 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsHeightlessStateApplied() async throws {
+        StubURLProtocol.handler = { request in
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let body = """
+            {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}
+            """
+            return (response, Data(body.utf8))
+        }
+        do {
+            _ = try await makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+            XCTFail("Accepted state-resolved Applied without a block height")
+        } catch ToriiClientError.invalidPayload(let message) {
+            XCTAssertTrue(message.contains("positive block height"))
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testWaitSkipsHeightlessAppliedHintsUntilStateResolves() async throws {
+        var sources = ["cache", "queue", "state"].makeIterator()
+        StubURLProtocol.handler = { request in
+            let source = try XCTUnwrap(sources.next())
+            let height = source == "state" ? #","block_height":42"# : ""
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let body = """
+            {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied"\(height)},"scope":"global","resolved_from":"\(source)"}
+            """
+            return (response, Data(body.utf8))
+        }
+        let status = try await makeClient().waitForTransactionStatus(
+            hashHex: Self.pipelineHash, pollOptions: .init(pollInterval: 0, timeout: 0, maxAttempts: 3)
+        )
+        XCTAssertEqual(status.resolvedFrom, "state")
+        XCTAssertEqual(status.status.blockHeight, 42)
+        XCTAssertTrue(status.isApplied)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testGetTransactionStatusAllowsCachedTerminalHint() async throws {
         StubURLProtocol.handler = { request in
             let response = HTTPURLResponse(
@@ -17087,6 +17667,32 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         XCTAssertEqual(status?.status.kind, "Applied")
         XCTAssertEqual(status?.resolvedFrom, "cache")
         XCTAssertEqual(status?.isTerminal, false)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testWaitForTransactionStatusTimesOutInFlightRequest() async throws {
+        final class UnansweredStatusProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {}
+            override func stopLoading() {}
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [UnansweredStatusProtocol.self]
+        configuration.timeoutIntervalForResource = 2
+        let client = ToriiClient(
+            baseURL: URL(string: "https://example.test")!,
+            session: URLSession(configuration: configuration)
+        )
+        do {
+            _ = try await client.waitForTransactionStatus(
+                hashHex: Self.pipelineHash, pollOptions: .init(timeout: 0.2)
+            )
+            XCTFail("A pending read must consume the polling budget")
+        } catch PipelineStatusError.timeout(let hash, let attempts) {
+            XCTAssertEqual(hash, Self.pipelineHash)
+            XCTAssertEqual(attempts, 1)
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -17459,6 +18065,30 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                 XCTFail("\(fixtureCase.id): unexpected error: \(error)")
             }
         }
+    }
+
+    func testPipelineFinalityFlagsRequireGlobalState() throws {
+        for scope in ["local", "global"] {
+            for source in ["queue", "cache", "state"] {
+                for kind in ["Applied", "Rejected", "Expired", "Committed"] {
+                    let json = """
+                    {"hash":"\(Self.pipelineHash)","status":{"kind":"\(kind)","block_height":64},"scope":"\(scope)","resolved_from":"\(source)"}
+                    """
+                    let result = try JSONDecoder().decode(ToriiPipelineTransactionStatus.self, from: Data(json.utf8))
+                    let authoritative = scope == "global" && source == "state"
+                    XCTAssertEqual(result.state.kind, kind, json)
+                    XCTAssertEqual(result.isTerminal, authoritative && kind != "Committed", json)
+                    XCTAssertEqual(result.isApplied, authoritative && kind == "Applied", json)
+                    XCTAssertEqual(result.isRejected, authoritative && kind == "Rejected", json)
+                }
+            }
+        }
+        let missingHeight = """
+        {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}
+        """
+        let result = try JSONDecoder().decode(ToriiPipelineTransactionStatus.self, from: Data(missingHeight.utf8))
+        XCTAssertFalse(result.isTerminal)
+        XCTAssertFalse(result.isApplied)
     }
 
     func testPipelineStatusStateMapping() throws {

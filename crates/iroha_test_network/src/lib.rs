@@ -22,6 +22,7 @@ pub use disposable_rotation_ceremony::{
     run_disposable_genesis_dkg_from_configs, run_disposable_rotation_dkg,
 };
 mod development_process;
+mod durable_network;
 pub mod fslock_ports;
 pub mod genesis_support;
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub use config::chain_id;
 pub use config::genesis_participant_committee_key_instructions;
 use core::{fmt, future::Future, time::Duration};
 pub use dedicated_read::read_on_dedicated_thread;
+pub use durable_network::DurableNetworkDirectory;
 use fslock_ports::AllocatedPort;
 use futures::{prelude::*, stream::FuturesUnordered};
 use iroha::data_model::sumeragi::SumeragiStatus;
@@ -55,6 +57,7 @@ use iroha_config::base::{
     read::ConfigReader,
     toml::{TomlSource, WriteExt as _, Writer as TomlWriter},
 };
+use iroha_config::parameters::actual::NodeRole;
 use iroha_core::sumeragi::{
     consensus::{
         NPOS_TAG, PERMISSIONED_TAG, PROTO_VERSION, compute_consensus_parameters_fingerprint,
@@ -1014,15 +1017,22 @@ fn strip_config_env_overrides(cmd: &mut impl CommandEnv) {
 }
 fn generate_and_keep_temp_dir() -> PathBuf {
     prune_stale_tempdirs();
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(TEMPDIR_PREFIX).disable_cleanup(true);
-    match tempdir_in() {
-        Some(create_within) => builder.tempdir_in(create_within),
-        None => builder.tempdir(),
-    }
-    .expect("tempdir creation should work")
-    .path()
-    .to_path_buf()
+    let base = tempdir_in()
+        .map(|p| p.as_ref().to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    create_network_dir_in(&base)
+}
+fn create_network_dir_in(base: &Path) -> PathBuf {
+    // Resolve host aliases such as macOS /var before allocating any peer paths.
+    // Offline replay rejects symlink ancestors even for absent, disabled stores.
+    let base = base.canonicalize().expect("resolve test network parent");
+    tempfile::Builder::new()
+        .prefix(TEMPDIR_PREFIX)
+        .disable_cleanup(true)
+        .tempdir_in(base)
+        .expect("tempdir creation should work")
+        .path()
+        .to_path_buf()
 }
 /// Environment of a specific test network.
 ///
@@ -2664,6 +2674,7 @@ pub struct Network {
     // Configured Validator processes that can serve participant-lane
     // committees but are excluded from the signed global roster.
     committee_validators: Vec<NetworkPeer>,
+    unlisted_committee_validators: bool,
     observers: Vec<NetworkPeer>,
     observer_advertised_p2p_addresses: HashMap<PeerId, SocketAddr>,
     observer_slow_reader_relays: Option<ObserverSlowReaderRelays>,
@@ -2674,6 +2685,7 @@ pub struct Network {
     peer_startup_timeout_override: Option<Duration>,
     consensus_profile: ConsensusBootstrapProfile,
     genesis_key_pair: Option<KeyPair>,
+    genesis_creation_time_base_ms: Option<u64>,
     genesis_isi: Vec<Vec<InstructionBox>>,
     genesis_post_topology_isi: Vec<Vec<InstructionBox>>,
     // Exact complete authored policy shared by generated preview and final genesis.
@@ -2767,7 +2779,8 @@ impl Drop for Network {
         if let Some(relays) = &self.observer_slow_reader_relays {
             relays.abort();
         }
-        let keep_tempdir = std::env::var_os(KEEP_TEMPDIR_ENV).is_some();
+        let keep_tempdir = std::env::var_os(KEEP_TEMPDIR_ENV).is_some()
+            || durable_network::is_durable(&self.env.dir);
         if self
             .peers
             .iter()
@@ -3032,6 +3045,51 @@ impl Network {
     where
         I: IntoIterator<Item = usize>,
     {
+        self.start_with_layers(genesis_submitters, None).await
+    }
+
+    /// Restart a stopped network with one node-local service on the first validator.
+    ///
+    /// The service opens its durable state on the first replay. The other validators
+    /// never receive its extra configuration. Every peer reuses its retained signed
+    /// genesis and must report current-run HTTP readiness under the usual watchdogs.
+    ///
+    /// # Errors
+    /// Returns an error for a running or uninitialized network or failed startup.
+    pub async fn restart_with_first_validator_layer(&self, layer: &Table) -> Result<&Self> {
+        if self.peers.is_empty()
+            || self
+                .all_peers()
+                .any(|peer| peer.is_running() || peer.restart_genesis_file(false).is_none())
+        {
+            return Err(eyre!(
+                "restart requires stopped peers with retained genesis"
+            ));
+        }
+        self.start_with_layers([0], Some(layer)).await
+    }
+
+    // Only initial bootstrap needs a fresh wire. On service restart all peers
+    // must use the retained artifacts checked above, with the original expected
+    // hash. A fresh wire would also enable the Kura-only bootstrap fallback.
+    async fn prepare_start_genesis(
+        &self,
+        first_validator_layer: Option<&Table>,
+    ) -> Result<Option<PreparedPeerGenesis>> {
+        match first_validator_layer {
+            Some(_) => Ok(None),
+            None => PreparedPeerGenesis::prepare(self.genesis()).await.map(Some),
+        }
+    }
+
+    async fn start_with_layers<I>(
+        &self,
+        genesis_submitters: I,
+        first_validator_layer: Option<&Table>,
+    ) -> Result<&Self>
+    where
+        I: IntoIterator<Item = usize>,
+    {
         if self.all_peers().all(NetworkPeer::should_run_bind_preflight) {
             let preflight = preflight_bind_addresses(
                 self.all_peers()
@@ -3072,9 +3130,7 @@ impl Network {
                 self.peers.len()
             ));
         }
-        // Canonical encoding can be expensive in debug integration builds. Finish
-        // it once, off the async worker, before any validator starts its clock.
-        let prepared_genesis = PreparedPeerGenesis::prepare(self.genesis()).await?;
+        let prepared_genesis = self.prepare_start_genesis(first_validator_layer).await?;
         // Bind every published observer endpoint before validators start. The
         // relay retains accepted sockets and retries the private upstream until
         // the validators-first bootstrap reaches the observer stage.
@@ -3118,7 +3174,9 @@ impl Network {
                     "replica"
                 };
                 info!(index, %mnemonic, role, "starting peer bootstrap");
-                if let Some(stage_idx) = stage {
+                if prepared_genesis.is_none() {
+                    info!(index, %mnemonic, role, "restarting with retained signed genesis");
+                } else if let Some(stage_idx) = stage {
                     info!(
                         index,
                         %mnemonic,
@@ -3155,8 +3213,14 @@ impl Network {
                         tokio::time::sleep(delay).await;
                     }
                 }
-                peer.start_checked_prepared(self.config_layers(), Some(&prepared_genesis))
-                    .await?;
+                let service = first_validator_layer
+                    .filter(|_| index == 0)
+                    .map(Cow::Borrowed);
+                peer.start_checked_prepared(
+                    self.config_layers_for_peer(peer).chain(service),
+                    prepared_genesis.as_ref(),
+                )
+                .await?;
                 info!(
                     index,
                     %mnemonic,
@@ -3199,7 +3263,7 @@ impl Network {
                         );
                         peer.start_checked_prepared(
                             self.config_layers_for_peer(peer),
-                            Some(&prepared_genesis),
+                            prepared_genesis.as_ref(),
                         )
                         .await?;
                         Self::wait_for_block_1_with_watchdog(
@@ -3214,7 +3278,7 @@ impl Network {
                 });
             // Observers are started only after both validator cohorts have
             // committed the one canonical genesis. They receive the same signed
-            // block but a node-local role override, so their BLS identities
+            // block but a node-local role override, so their peer identities
             // authenticate P2P and block sync without enabling proposal or
             // voting paths.
             let observer_start_futures =
@@ -3249,7 +3313,7 @@ impl Network {
                             peer.start_checked_prepared(
                                 self.config_layers()
                                     .chain(iter::once(Cow::Owned(observer_role))),
-                                Some(&prepared_genesis),
+                                prepared_genesis.as_ref(),
                             )
                             .await?;
                             Self::wait_for_block_1_with_watchdog(
@@ -3525,7 +3589,7 @@ impl Network {
     }
     /// Base configuration of all peers.
     ///
-    /// Includes `trusted_peers` parameter, containing all currently present peers.
+    /// Includes `trusted_peers` for all listed peers, excluding unlisted candidates.
     pub fn config_layers(&self) -> impl Iterator<Item = Cow<'_, Table>> {
         self.config_layers_with_additional_peers([])
     }
@@ -3586,7 +3650,7 @@ impl Network {
             let mut trusted_peers_pop: Vec<Value> = Vec::new();
             let mut seen = HashSet::new();
             // Only validators carry a PoP into the consensus roster. Observers
-            // remain BLS-authenticated trusted peers but deliberately have no
+            // remain authenticated trusted peers but deliberately have no
             // `trusted_peers_pop` entry.
             for peer in self.peers.iter().chain(extra) {
                 let (Some(bls_pk), Some(pop_bytes)) = (peer.bls_public_key(), peer.bls_pop())
@@ -3815,6 +3879,7 @@ impl Network {
                     consensus_mode_override: None,
                     confidential_policy_hash,
                     preview_cadence_ms: None,
+                    creation_time_base_ms: self.genesis_creation_time_base_ms,
                 },
             );
         let validated = ValidatedNetworkGenesis::new(
@@ -3832,7 +3897,7 @@ impl Network {
     pub fn genesis_isi(&self) -> &Vec<Vec<InstructionBox>> {
         &self.genesis_isi
     }
-    /// BLS Proof-of-Possession entries for the current peer topology.
+    /// Validator identities and proofs of possession for the global committee.
     pub fn topology_entries(&self) -> &[GenesisTopologyEntry] {
         &self.topology_entries
     }
@@ -3849,7 +3914,14 @@ impl Network {
         self
     }
     fn trusted_peers(&self) -> UniqueVec<Peer> {
-        self.all_peers()
+        self.peers
+            .iter()
+            .chain(
+                self.committee_validators
+                    .iter()
+                    .filter(|_| !self.unlisted_committee_validators),
+            )
+            .chain(&self.observers)
             .map(|peer| Peer::new(self.advertised_p2p_address(peer), peer.network_peer_id()))
             .collect()
     }
@@ -4591,6 +4663,7 @@ impl ObserverP2pBootstrap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitteeValidatorP2pBootstrap {
     validator_count: NonZero<usize>,
+    unlisted: bool,
 }
 /// Validation error for [`CommitteeValidatorP2pBootstrap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4679,7 +4752,17 @@ impl CommitteeValidatorP2pBootstrap {
                 },
             );
         }
-        Ok(Self { validator_count })
+        Ok(Self {
+            validator_count,
+            unlisted: false,
+        })
+    }
+    /// Have supplementary candidates dial the original seeds. Their addresses
+    /// are absent from every peer's trusted list, including on restart.
+    #[must_use]
+    pub fn unlisted(mut self) -> Self {
+        self.unlisted = true;
+        self
     }
     /// Number of supplementary validator processes requested by this recipe.
     pub const fn validator_count(self) -> usize {
@@ -5273,6 +5356,7 @@ impl ParliamentTestSignerSelection {
 /// ports, which lets startup retries remain isolated from prior durable state.
 #[derive(Clone)]
 pub struct NetworkBuilder {
+    native_pq: bool,
     n_peers: usize,
     max_validator_capacity: Option<usize>,
     committee_validator_p2p_bootstrap: Option<CommitteeValidatorP2pBootstrap>,
@@ -5291,15 +5375,18 @@ pub struct NetworkBuilder {
     retained_genesis: Option<RetainedNetworkGenesis>,
     seed: Option<String>,
     genesis_key_pair: KeyPair,
+    genesis_creation_time_base_ms: Option<u64>,
     block_sync_gossip_period: Duration,
     consensus_mode: ConsensusMode,
     auto_populate_trusted_peer_pops: bool,
     genesis_committee_keys_for_global_peers: bool,
     npos_genesis_bootstrap_stake: Option<Quantity>,
+    npos_genesis_validator_metadata: Metadata,
     private_settlement_route_control: bool,
     parliament_test_signers: Option<ParliamentTestSignerSelection>,
     topology_genesis_isi: Vec<Arc<TopologyGenesisIsi>>,
     genesis_post_bootstrap_isi: Vec<Vec<InstructionBox>>,
+    durable_directory: Option<DurableNetworkDirectory>,
 }
 /// Post-topology genesis instructions derived from the signed voting topology (peer ids and
 /// proofs of possession, in topology order).
@@ -5727,6 +5814,7 @@ fn typed_sora_profile_requirements(merged: &Table) -> Result<bool> {
     let services = sorafs.storage.enabled
         || sorafs.discovery.discovery_enabled
         || sorafs.repair.enabled
+        || sorafs.repair.recovery.is_some()
         || sorafs.gc.enabled;
     let _account_address_scope = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
         chain_discriminant.unwrap(),
@@ -5754,7 +5842,10 @@ fn config_requires_sora_profile(config_layers: &[Table]) -> bool {
         || read_bool(&merged, &["sorafs", "discovery", "discovery_enabled"]).unwrap_or(false);
     let raw_sorafs_repair = read_bool(&merged, &["torii", "sorafs", "repair", "enabled"])
         .unwrap_or(false)
-        || read_bool(&merged, &["sorafs", "repair", "enabled"]).unwrap_or(false);
+        || read_bool(&merged, &["sorafs", "repair", "enabled"]).unwrap_or(false)
+        // The issuer of replacement orders has no switch. Its presence starts it.
+        || get_nested_value(&merged, &["torii", "sorafs", "repair", "recovery"]).is_some()
+        || get_nested_value(&merged, &["sorafs", "repair", "recovery"]).is_some();
     let raw_sorafs_gc = read_bool(&merged, &["torii", "sorafs", "gc", "enabled"]).unwrap_or(false)
         || read_bool(&merged, &["sorafs", "gc", "enabled"]).unwrap_or(false);
     match typed_sora_profile_requirements(&merged) {
@@ -5815,7 +5906,7 @@ fn resolve_actual_config_result(
     for layer in config_layers {
         merge_tables(&mut merged, layer);
     }
-    parse_actual_config_for_genesis_result(merged, config_layers)
+    parse_actual_config_for_genesis_result(peer, merged, config_layers)
 }
 fn resolve_final_actual_config(
     peer: &NetworkPeer,
@@ -5847,10 +5938,15 @@ fn resolve_kura_store_dir(
     };
     Ok((resolved, parameter_origin_to_string(&origin), value))
 }
-// The peer's original fixture launch plus absent safety history authorizes the first-key
+// A validator's original fixture launch plus absent safety history authorizes the first-key
 // assertion. This owner survives restarts; disappearance of either file never renews it.
-fn first_consensus_boot(run: usize, records: &Path, installation_log: &Path) -> Result<bool> {
-    if run != 1 {
+fn first_consensus_boot(
+    role: NodeRole,
+    run: usize,
+    records: &Path,
+    installation_log: &Path,
+) -> Result<bool> {
+    if role != NodeRole::Validator || run != 1 {
         return Ok(false);
     }
     for path in [records, installation_log] {
@@ -5869,10 +5965,11 @@ fn first_consensus_boot(run: usize, records: &Path, installation_log: &Path) -> 
 
 #[cfg(test)]
 fn parse_actual_config_for_genesis(
+    peer: &NetworkPeer,
     merged: Table,
     config_layers: &[Table],
 ) -> Option<iroha_config::parameters::actual::Root> {
-    match parse_actual_config_for_genesis_result(merged, config_layers) {
+    match parse_actual_config_for_genesis_result(peer, merged, config_layers) {
         Ok(config) => Some(config),
         Err(err) => {
             warn!(?err, "failed to parse merged config for genesis config");
@@ -5881,13 +5978,17 @@ fn parse_actual_config_for_genesis(
     }
 }
 fn parse_actual_config_for_genesis_result(
+    peer: &NetworkPeer,
     mut merged: Table,
     config_layers: &[Table],
 ) -> Result<iroha_config::parameters::actual::Root> {
     ensure_non_runtime_genesis_expected_hash_for_config_projection(&mut merged);
+    // Every run layer lives beside the peer's base config. The typed reader
+    // resolves relative Kura and consensus history paths against this parent
+    // before launch. An inline source would use the compiler's call site.
     let reader = ConfigReader::new()
         .with_env(MockEnv::default())
-        .with_toml_source(TomlSource::inline(merged));
+        .with_toml_source(TomlSource::new(peer.dir.join("config.base.toml"), merged));
     let sora_profile = iroha_config::sora_profile::SoraProfileSelection::from_reader(&reader);
     let user = reader
         .read_and_complete::<iroha_config::parameters::user::Root>()
@@ -6197,6 +6298,7 @@ impl NetworkBuilder {
         // Default to a fast signed localnet cadence; callers can explicitly use
         // the protocol default when timing fidelity matters more than test speed.
         let mut builder = Self {
+            native_pq: false,
             n_peers: DEFAULT_NETWORK_PEERS,
             max_validator_capacity: None,
             committee_validator_p2p_bootstrap: None,
@@ -6215,6 +6317,7 @@ impl NetworkBuilder {
             retained_genesis: None,
             seed: None,
             genesis_key_pair: SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+            genesis_creation_time_base_ms: None,
             block_sync_gossip_period: DEFAULT_BLOCK_SYNC,
             consensus_mode: ConsensusMode::Permissioned,
             auto_populate_trusted_peer_pops: true,
@@ -6222,10 +6325,12 @@ impl NetworkBuilder {
             npos_genesis_bootstrap_stake: Some(
                 SumeragiNposParameters::default().min_self_bond().clone(),
             ),
+            npos_genesis_validator_metadata: Metadata::default(),
             private_settlement_route_control: false,
             parliament_test_signers: None,
             topology_genesis_isi: Vec::new(),
             genesis_post_bootstrap_isi: Vec::new(),
+            durable_directory: None,
         };
         let mut default_layer = Table::new();
         let mut writer = TomlWriter::new(&mut default_layer);
@@ -6247,6 +6352,13 @@ impl NetworkBuilder {
         builder.config_layers.push(default_layer);
         builder
     }
+    /// Use native ML-DSA-65 keys for all consensus votes and P2P node identities.
+    #[must_use]
+    pub fn with_ml_dsa_validators(mut self) -> Self {
+        self.native_pq = true;
+        self
+    }
+
     /// Set the exact revision-4 `3f + 1` validator count for the network.
     ///
     /// Four by default. Invalid or out-of-range committee sizes panic before
@@ -6585,7 +6697,7 @@ impl NetworkBuilder {
     /// Set the signed immutable consensus block cadence.
     ///
     /// # Panics
-    /// - If `duration` is shorter than [`MIN_BLOCK_CADENCE_MS`] milliseconds.
+    /// - If `duration` is shorter than `MIN_BLOCK_CADENCE_MS` milliseconds.
     /// - If `duration` exceeds `u64::MAX` milliseconds (cannot be encoded in genesis parameters).
     pub fn with_block_cadence(mut self, duration: Duration) -> Self {
         let cadence_ms = duration.as_millis();
@@ -6656,11 +6768,9 @@ impl NetworkBuilder {
         self.genesis_committee_keys_for_global_peers = true;
         self
     }
-    /// Automatically generate BLS key material and PoP records for trusted peers.
+    /// Populate `trusted_peers_pop` with the configured validators' proofs of possession.
     ///
-    /// Enabled by default; calling this method is only necessary when chaining builder combinators.
-    /// The base config layer will include `trusted_peers_pop` entries aligning with the peers
-    /// created by the builder.
+    /// Enabled by default. Observers appear in `trusted_peers` only.
     pub fn with_auto_populated_trusted_peers(mut self) -> Self {
         self.auto_populate_trusted_peer_pops = true;
         self
@@ -6676,6 +6786,14 @@ impl NetworkBuilder {
         self.npos_genesis_bootstrap_stake = Some(stake_amount);
         self
     }
+    /// Sign the same registration metadata into every bootstrapped NPoS validator.
+    ///
+    /// Delegation terms belong here: they are immutable for the tenure, so a genesis validator
+    /// registered without them never accepts nominations.
+    pub fn with_npos_genesis_validator_metadata(mut self, metadata: Metadata) -> Self {
+        self.npos_genesis_validator_metadata = metadata;
+        self
+    }
     /// Disable the NPoS bootstrap transaction injected into genesis.
     ///
     /// Use this when the caller already provides equivalent validator bootstrap instructions.
@@ -6683,6 +6801,17 @@ impl NetworkBuilder {
         self.npos_genesis_bootstrap_stake = None;
         self
     }
+    /// Set the first generated genesis transaction's Unix time in milliseconds.
+    ///
+    /// The ordinary signer timestamps successive transactions one millisecond
+    /// apart and signs the block one millisecond later. This permits real
+    /// expiry tests from historical genesis without changing any peer clock.
+    /// Custom and retained genesis already own their signed timestamps.
+    pub fn with_genesis_creation_time_base_ms(mut self, base_ms: u64) -> Self {
+        self.genesis_creation_time_base_ms = Some(base_ms);
+        self
+    }
+
     /// Override the genesis signing key pair used to sign the manifest.
     pub fn with_genesis_keypair(mut self, key_pair: KeyPair) -> Self {
         self.genesis_key_pair = key_pair;
@@ -6956,6 +7085,8 @@ impl NetworkBuilder {
                 .build_retained_with_permit(retained, permit)
                 .expect("retained signed genesis network must validate without normalization");
         }
+        self.validate_durable_foundation();
+        let foundation = self.durable_directory.clone().zip(self.seed.clone());
         let (mut network, client_api_token, chain_discriminant) =
             self.assemble_generated_network(permit);
         let _profile =
@@ -6969,6 +7100,11 @@ impl NetworkBuilder {
             client_api_token,
             chain_discriminant,
         );
+        if let Some((directory, seed)) = foundation {
+            network
+                .retain_foundation(&directory, &seed)
+                .expect("durable network foundation must retain its exact originals");
+        }
         network
     }
     #[inline(never)]
@@ -6977,6 +7113,7 @@ impl NetworkBuilder {
         permit: NetworkPermit,
     ) -> (Network, Option<SecretString>, u16) {
         let NetworkBuilder {
+            native_pq,
             n_peers,
             max_validator_capacity,
             committee_validator_p2p_bootstrap,
@@ -6995,15 +7132,18 @@ impl NetworkBuilder {
             retained_genesis: _,
             seed,
             genesis_key_pair,
+            genesis_creation_time_base_ms,
             block_sync_gossip_period,
             consensus_mode,
             auto_populate_trusted_peer_pops,
             genesis_committee_keys_for_global_peers,
             npos_genesis_bootstrap_stake,
+            npos_genesis_validator_metadata,
             private_settlement_route_control,
             parliament_test_signers,
             topology_genesis_isi,
             genesis_post_bootstrap_isi,
+            durable_directory,
         } = self;
         let chain_discriminant = materialize_profile_account_defaults(&mut config_layers)
             .unwrap_or_else(|error| panic!("invalid test-network profile defaults: {error:#}"));
@@ -7055,7 +7195,9 @@ impl NetworkBuilder {
         // A builder is a reusable network recipe. Allocate the environment only
         // when the recipe is built so retrying a cloned recipe cannot inherit a
         // previous attempt's peer directories, Kura state, logs, or ports.
-        let env = Environment::new();
+        let env = durable_directory
+            .as_ref()
+            .map_or_else(Environment::new, DurableNetworkDirectory::environment);
         let parliament_beacon_signer_modes = parliament_test_signers
             .as_ref()
             .map(|selection| selection.resolve(n_peers));
@@ -7073,6 +7215,8 @@ impl NetworkBuilder {
                 let seed = seed.as_ref().map(|x| format!("{x}-peer-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .with_durable_seat(durable_directory.as_ref().map(|_| i))
+                    .select_native_pq(native_pq)
                     .with_parliament_beacon_signer_mode(
                         parliament_beacon_signer_modes
                             .as_ref()
@@ -7088,6 +7232,7 @@ impl NetworkBuilder {
                     .map(|x| format!("{x}-committee-validator-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .select_native_pq(native_pq)
                     .build_with_program(&env, validator_program)
             })
             .collect();
@@ -7096,6 +7241,7 @@ impl NetworkBuilder {
                 let seed = seed.as_ref().map(|x| format!("{x}-observer-{i}"));
                 NetworkPeerBuilder::new()
                     .with_seed(seed.as_ref().map(|x| x.as_bytes()))
+                    .select_native_pq(native_pq)
                     .build_with_program(
                         &env,
                         if private_settlement_route_control {
@@ -7118,7 +7264,7 @@ impl NetworkBuilder {
         assert_eq!(
             collected_entries.len(),
             peers.len(),
-            "every network peer must provide a BLS PoP"
+            "every network peer must provide a validator proof of possession"
         );
         let topology_entries: Vec<GenesisTopologyEntry> = collected_entries.clone();
         let committee_validator_entries: Vec<GenesisTopologyEntry> = committee_validators
@@ -7128,7 +7274,7 @@ impl NetworkBuilder {
         assert_eq!(
             committee_validator_entries.len(),
             committee_validators.len(),
-            "every supplementary committee validator must provide a BLS PoP"
+            "every supplementary committee validator must provide a validator proof of possession"
         );
         let observer_entries: Vec<GenesisTopologyEntry> = observers
             .iter()
@@ -7137,7 +7283,7 @@ impl NetworkBuilder {
         assert_eq!(
             observer_entries.len(),
             observers.len(),
-            "every signed observer must provide a BLS PoP"
+            "every signed observer must provide a validator proof of possession"
         );
         let peer_topology: Vec<PeerId> = peer_ids.iter().cloned().collect();
         for build in &topology_genesis_isi {
@@ -7160,6 +7306,13 @@ impl NetworkBuilder {
                 &peer_topology,
             ));
         }
+        let unlisted_committee_validators =
+            committee_validator_p2p_bootstrap.is_some_and(|config| config.unlisted);
+        let listed_committee_validators = if unlisted_committee_validators {
+            &[][..]
+        } else {
+            committee_validators.as_slice()
+        };
         let mut config_layers_for_parse = Vec::with_capacity(config_layers.len() + 3);
         config_layers_for_parse.push(
             Table::new()
@@ -7171,7 +7324,7 @@ impl NetworkBuilder {
         );
         config_layers_for_parse.push(trusted_peers_layer_for_parse_with_observer_addresses(
             &peers,
-            &committee_validators,
+            listed_committee_validators,
             &observers,
             &observer_advertised_p2p_addresses,
             auto_populate_trusted_peer_pops,
@@ -7195,6 +7348,10 @@ impl NetworkBuilder {
             .iter()
             .map(NetworkPeer::id)
             .collect::<Vec<_>>();
+        assert!(
+            custom_genesis.is_none() || genesis_creation_time_base_ms.is_none(),
+            "a custom signed genesis owns its timestamps"
+        );
         let custom_genesis_block = custom_genesis.as_ref().map(|builder_fn| {
             builder_fn(
                 peer_ids.clone(),
@@ -7475,7 +7632,7 @@ impl NetworkBuilder {
                         peer_id: peer.id(),
                         stake_account: validator_id.clone(),
                         initial_stake: stake_amount.clone(),
-                        metadata: Metadata::default(),
+                        metadata: npos_genesis_validator_metadata.clone(),
                         monetary_plan:
                             iroha_data_model::nexus::PublicLaneMonetaryPlanV1::genesis_registration(
                                 AssetId::new(stake_asset_id.clone(), validator_id.clone()),
@@ -7575,7 +7732,7 @@ impl NetworkBuilder {
         let mut final_config_layers_for_parse = Vec::with_capacity(config_layers.len() + 2);
         final_config_layers_for_parse.push(trusted_peers_layer_for_parse_with_observer_addresses(
             &peers,
-            &committee_validators,
+            listed_committee_validators,
             &observers,
             &observer_advertised_p2p_addresses,
             auto_populate_trusted_peer_pops,
@@ -7683,6 +7840,7 @@ impl NetworkBuilder {
                                 ConsensusMode::Npos => SumeragiConsensusMode::Npos,
                             }),
                             confidential_policy_hash,
+                            creation_time_base_ms: genesis_creation_time_base_ms,
                             preview_cadence_ms: Some(
                                 std::num::NonZeroU64::new(
                                     u64::try_from(block_cadence.as_millis())
@@ -7858,6 +8016,7 @@ impl NetworkBuilder {
             env,
             peers,
             committee_validators,
+            unlisted_committee_validators,
             observers,
             observer_advertised_p2p_addresses,
             observer_slow_reader_relays,
@@ -7868,6 +8027,7 @@ impl NetworkBuilder {
             peer_startup_timeout_override: peer_startup_timeout,
             consensus_profile,
             genesis_key_pair: Some(genesis_key_pair),
+            genesis_creation_time_base_ms,
             genesis_isi,
             genesis_post_topology_isi,
             generated_staking_policy,
@@ -8026,6 +8186,9 @@ struct PeerStartContext {
     kura_store_dir_key: String,
     kura_store_dir: PathBuf,
     kura_store_dir_value: String,
+    /// Whether the daemon was started with `--sora`, which the configuration loader also
+    /// receives.
+    sora_profile: bool,
 }
 fn parameter_origin_to_string(origin: &ParameterOrigin) -> String {
     match origin {
@@ -8144,6 +8307,19 @@ pub struct NetworkPeer {
     port_p2p: Arc<AllocatedPort>,
     port_api: Arc<AllocatedPort>,
 }
+// A publication cut belongs to one disposable child. The recovering
+// validator must use its normal startup path on the original ports.
+struct AmxPublicationCut<'a> {
+    journal: &'a Path,
+    destination: NetworkId,
+    index: u8,
+}
+
+struct DevelopmentRestart<'a> {
+    daemon: &'a Path,
+    cut: Option<AmxPublicationCut<'a>>,
+}
+
 impl NetworkPeer {
     fn should_run_bind_preflight(&self) -> bool {
         should_run_bind_preflight_for_runs_started(self.runs_count.load(Ordering::Relaxed))
@@ -8212,13 +8388,12 @@ impl NetworkPeer {
     ///
     /// Passed configuration must contain network topology in the `trusted_peers` parameter.
     ///
-    /// This function waits for peer server to start working,
-    /// in particular it waits for `/status` response and connects to event stream.
-    /// However it doesn't wait for genesis block to be committed.
+    /// Use [`Self::start_checked`] to wait for startup readiness.
     /// See [`Self::events`]/[`Self::once`]/[`Self::once_block`] to monitor peer's lifecycle.
     ///
-    /// # Panics
-    /// If peer was not started.
+    /// # Errors
+    /// Returns an error if an earlier run still needs [`Self::shutdown_if_started`]
+    /// or the child cannot be configured or launched.
     pub async fn start<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
@@ -8233,38 +8408,83 @@ impl NetworkPeer {
     /// The ordinary peer, provider broker and local consensus-custody startup rules still apply.
     ///
     /// # Errors
-    /// A release invocation, fresh or running seat, invalid executable or process startup fails.
+    /// Refuses a release invocation, a fresh seat, an uncleared run, an invalid executable
+    /// or a failed launch. Call [`Self::shutdown_if_started`] even after a child exits.
     pub async fn restart_with_development_daemon<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
         daemon: &Path,
     ) -> Result<()> {
-        if self.is_running() || self.runs_count.load(Ordering::Relaxed) == 0 {
-            return Err(eyre!(
-                "a comparison daemon requires a stopped, previously started seat"
-            ));
-        }
-        let program = resolve_development_binary(daemon)?;
-        self.start_prepared(config_layers, None, Some(program))
-            .await
+        self.start_prepared(
+            config_layers,
+            None,
+            Some(DevelopmentRestart { daemon, cut: None }),
+        )
+        .await
+    }
+
+    /// Restart one stopped development seat with the disposable AMX publication probe.
+    /// Subscribe to [`Self::events`] before launching to observe its exact exit status.
+    ///
+    /// # Errors
+    /// Refuses a release invocation, a fresh seat, an uncleared run, an invalid executable
+    /// or a failed launch. Call [`Self::shutdown_if_started`] even after a child exits.
+    pub async fn restart_with_amx_crash_daemon<T: AsRef<Table>>(
+        &self,
+        config_layers: impl Iterator<Item = T>,
+        daemon: &Path,
+        journal: &Path,
+        destination: NetworkId,
+        index: u8,
+    ) -> Result<()> {
+        let cut = AmxPublicationCut {
+            journal,
+            destination,
+            index,
+        };
+        self.start_prepared(
+            config_layers,
+            None,
+            Some(DevelopmentRestart {
+                daemon,
+                cut: Some(cut),
+            }),
+        )
+        .await
     }
 
     async fn start_prepared<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
         genesis: Option<&PreparedPeerGenesis>,
-        comparison: Option<ResolvedProgram>,
+        comparison: Option<DevelopmentRestart<'_>>,
     ) -> Result<()> {
         let storage_layers: Vec<Table> =
             config_layers.map(|layer| layer.as_ref().clone()).collect();
+        // A child can exit while its monitor and optional broker still belong
+        // to the previous run. Only explicit shutdown releases that slot.
+        let mut run_guard = self.run.lock().await;
+        if run_guard.is_some() {
+            return Err(eyre!(
+                "previous peer run still requires cleanup with shutdown_if_started"
+            ));
+        }
+        let comparison = if let Some(restart) = comparison {
+            if self.is_running() || self.runs_count.load(Ordering::Relaxed) == 0 {
+                return Err(eyre!(
+                    "a comparison daemon requires a stopped, previously started seat"
+                ));
+            }
+            Some((resolve_development_binary(restart.daemon)?, restart.cut))
+        } else {
+            None
+        };
         if self.should_run_bind_preflight() {
             let preflight = preflight_bind_addresses([self.p2p_address(), self.api_address()]);
             if let Err(err) = preflight {
                 return Err(err).wrap_err("preflight bind failed for peer");
             }
         }
-        let mut run_guard = self.run.lock().await;
-        assert!(run_guard.is_none(), "already running");
         let run_num = self.runs_count.fetch_add(1, Ordering::Relaxed) + 1;
         let span = info_span!(parent: &self.span, "peer_run", run_num);
         let has_genesis = genesis.is_some();
@@ -8289,6 +8509,7 @@ impl NetworkPeer {
             *probe = PeerStartupProbe::default();
         }
         let config_layers: Vec<Table> = storage_layers;
+        let use_sora_profile = config_requires_sora_profile(&config_layers);
         let config_path = self
             .write_run_config(
                 config_layers.iter().map(Cow::Borrowed),
@@ -8318,16 +8539,19 @@ impl NetworkPeer {
                 kura_store_dir_key: storage_dir_key,
                 kura_store_dir: storage_dir.clone(),
                 kura_store_dir_value: storage_dir_value,
+                sora_profile: use_sora_profile,
             });
         }
-        let use_sora_profile = config_requires_sora_profile(&config_layers);
         let explicit_comparison = comparison.is_some();
-        let irohad = if let Some(program) = comparison {
-            program
+        let (irohad, cut) = if let Some(launch) = comparison {
+            launch
         } else {
             let program = self.program.resolve_async().await?;
-            revalidate_release_prebuilt_binary(self.program.release_prebuilt_binary(), &program)?
-                .unwrap_or(program)
+            let verified = revalidate_release_prebuilt_binary(
+                self.program.release_prebuilt_binary(),
+                &program,
+            )?;
+            (verified.unwrap_or(program), None)
         };
         #[cfg(unix)]
         let broker_child = self
@@ -8345,6 +8569,7 @@ impl NetworkPeer {
                 }
             };
             first_consensus_boot(
+                configured.sumeragi.role,
                 run_num,
                 &resolve(configured.sumeragi.records_dir),
                 &resolve(configured.sumeragi.installation_log),
@@ -8365,6 +8590,18 @@ impl NetworkPeer {
                 cmd.arg("--sumeragi-assert-fresh-key");
             }
             cmd.env("KURA_STORE_DIR", storage_dir.as_os_str());
+            for name in [
+                "IROHA_TEST_AMX_CRASH_CUT",
+                "IROHA_TEST_AMX_CRASH_JOURNAL",
+                "IROHA_TEST_AMX_CRASH_NETWORK",
+            ] {
+                cmd.env_remove(name);
+            }
+            if let Some(cut) = &cut {
+                cmd.env("IROHA_TEST_AMX_CRASH_CUT", cut.index.to_string())
+                    .env("IROHA_TEST_AMX_CRASH_JOURNAL", cut.journal)
+                    .env("IROHA_TEST_AMX_CRASH_NETWORK", cut.destination.to_string());
+            }
             cmd.env_remove(private_settlement_route_control::CONTROL_DIR_ENV);
             if let Some(control) = &self.private_settlement_route_control {
                 cmd.env(
@@ -8430,6 +8667,7 @@ impl NetworkPeer {
                 .ok_or_else(|| eyre!("peer launch did not retain its shutdown input pipe"))?,
         );
         let pid = child.id();
+        let stdout_exit = Arc::new(PeerExitStdout::default());
         let stderr_log_ready = Arc::new(Notify::new());
         let (fatal_tx, fatal_rx) = watch::channel(false);
         self.is_running.store(true, Ordering::Relaxed);
@@ -8446,9 +8684,18 @@ impl NetworkPeer {
             let file = File::create(&stdout_path)
                 .await
                 .wrap_err("failed to create stdout log file")?;
+            let exit = Arc::clone(&stdout_exit);
             tasks.spawn(async move {
-                drain_log_lines(output, file, fatal_rx, is_running, |_| {}, None, "stdout").await;
-                // stdout logs are best-effort; no synchronization needed.
+                drain_log_lines(
+                    output,
+                    file,
+                    fatal_rx,
+                    is_running,
+                    |line| exit.observe(line),
+                    Some(Arc::clone(&exit.ready)),
+                    "stdout",
+                )
+                .await;
             });
         }
         {
@@ -8497,6 +8744,7 @@ impl NetworkPeer {
             events: self.events.clone(),
             block_height: self.block_height.clone(),
             fatal_rx: fatal_rx.clone(),
+            stdout_exit,
             stderr_log_ready,
             stderr_live: self.stderr_live.clone(),
         };
@@ -9179,7 +9427,7 @@ impl NetworkPeer {
     pub fn id(&self) -> PeerId {
         self.network_peer_id()
     }
-    /// [`PeerId`] representing the BLS peer identity used in topology and PoP validation.
+    /// [`PeerId`] derived from this peer's network key (BLS by default, or ML-DSA-65).
     pub fn network_peer_id(&self) -> PeerId {
         PeerId::new(self.key_pair.public_key().clone())
     }
@@ -9193,6 +9441,16 @@ impl NetworkPeer {
     /// Torii HTTP URL for this peer, e.g. `http://127.0.0.1:8080`.
     pub fn torii_url(&self) -> String {
         format!("http://{}", self.api_address())
+    }
+    /// Configuration file of this peer's latest start and whether that start passed
+    /// `--sora`, so a test can load the configuration the daemon loaded. `None` before
+    /// the first start.
+    pub fn latest_start_config(&self) -> Option<(PathBuf, bool)> {
+        self.start_context.lock().ok().and_then(|context| {
+            context
+                .as_ref()
+                .map(|context| (context.config_path.clone(), context.sora_profile))
+        })
     }
     /// Path to this peer's Kura store directory.
     ///
@@ -9322,6 +9580,13 @@ impl NetworkPeer {
         let status_timeout = policy.status_timeout;
         let request_timeout = policy.request_timeout;
         let ttl = policy.ttl;
+        // The client key is derived from the private key the caller holds; it
+        // must be the account's single key (`AccountId::new(key) == account`,
+        // `specs/account_id_commitment.md` section 6.2).
+        let public_key = PublicKey::from(account_private_key.clone());
+        account_id
+            .bind_signer_key(&public_key)
+            .expect("client account must be the single key of its private key");
         let config = ConfigReader::new()
             .without_env()
             .with_toml_source(TomlSource::inline(
@@ -9332,10 +9597,7 @@ impl NetworkPeer {
                         ["account", "chain_discriminant"],
                         i64::from(identity.chain_discriminant),
                     )
-                    .write(
-                        ["account", "public_key"],
-                        account_id.expect_single_signatory().to_string(),
-                    )
+                    .write(["account", "public_key"], public_key.to_string())
                     .write(
                         ["account", "private_key"],
                         ExposedPrivateKey(account_private_key.clone()).to_string(),
@@ -9589,6 +9851,21 @@ impl NetworkPeer {
                 ["torii", "max_content_len"],
                 toml::Value::Integer(16 * 1024 * 1024),
             );
+        // Torii takes this path verbatim. Windows needs an absolute location
+        // before the first private attachment directory can be created. Keep
+        // the normal peer-local default in the base layer so overrides win.
+        #[cfg(windows)]
+        let config = {
+            let data_dir: PathBuf = self
+                .dir
+                .join(iroha_config::parameters::defaults::torii::data_dir())
+                .components()
+                .collect();
+            config.write(
+                ["torii", "data_dir"],
+                data_dir.to_str().expect("peer Torii data path is UTF-8"),
+            )
+        };
         #[cfg(unix)]
         if let (Some(endpoint), Some(binding)) = (
             self.disposable_runtime_provider_broker_endpoint(),
@@ -9867,6 +10144,28 @@ impl NetworkPeerBuilder {
         self.seed = seed.map(Into::into);
         self
     }
+    /// Use the fixed directory name of one retained seat instead of a random one.
+    fn with_durable_seat(mut self, seat: Option<usize>) -> Self {
+        if let Some(index) = seat {
+            self.mnemonic = durable_network::seat_name(index);
+        }
+        self
+    }
+    fn select_native_pq(self, enabled: bool) -> Self {
+        if !enabled {
+            return self;
+        }
+        let key = match &self.seed {
+            Some(seed) => checked_key_pair_from_seed(
+                [seed.as_slice(), b":sumeragi-ml-dsa-65"].concat(),
+                Algorithm::MlDsa,
+            ),
+            None => KeyPair::try_random_with_algorithm(Algorithm::MlDsa)
+                .expect("generate ML-DSA-65 validator"),
+        };
+        self.with_validator_key(key)
+    }
+
     fn with_validator_key(mut self, key: KeyPair) -> Self {
         self.validator_key = Some(key);
         self
@@ -9922,8 +10221,8 @@ impl NetworkPeerBuilder {
             KeyPair::try_random_with_algorithm(Algorithm::BlsNormal)
                 .expect("generate checked random BLS keypair")
         };
-        let pop =
-            iroha_crypto::bls_normal_pop_prove(bls_key.private_key()).expect("BLS PoP generation");
+        let pop = iroha_crypto::consensus_pop_prove(bls_key.private_key())
+            .expect("validator proof of possession");
         let key_pair = bls_key.clone();
         let bls_key_pair = Some(bls_key);
         let bls_pop = Some(pop);
@@ -9931,6 +10230,13 @@ impl NetworkPeerBuilder {
         let port_api = AllocatedPort::new();
         let dir = env.dir.join(&mnemonic);
         std::fs::create_dir_all(&dir).unwrap();
+        // A retained seat continues its run sequence, so a later process restarts the
+        // original store instead of bootstrapping it from empty storage.
+        let previous_runs = if durable_network::is_durable(&env.dir) {
+            durable_network::last_run(&dir)
+        } else {
+            0
+        };
         let private_settlement_route_control =
             matches!(program, Program::IrohadPrivateSettlementRoutes)
                 .then(|| {
@@ -9964,7 +10270,7 @@ impl NetworkPeerBuilder {
             bls_pop,
             dir,
             run: Default::default(),
-            runs_count: Default::default(),
+            runs_count: Arc::new(AtomicUsize::new(previous_runs)),
             is_running: Default::default(),
             events,
             block_height,
@@ -10005,6 +10311,49 @@ fn summarize_peer_stderr(buffer: &str) -> Option<StderrSummary> {
         return None;
     }
     let total_lines = trimmed.lines().count();
+    // The daemon's error-stack attachment is independent of log filters and
+    // terminal color. Keep its bounded fields even when shutdown noise would
+    // push them out of the tail. Never copy neighboring payloads or panic text.
+    if trimmed.contains("[supervisor child=") {
+        let mut records = trimmed
+            .lines()
+            .rev()
+            .filter_map(|line| {
+                let (_, fields) = line.rsplit_once("[supervisor child=")?;
+                let (fields, _) = fields.split_once(']')?;
+                let (child, reason) = fields.split_once(" reason=")?;
+                if !(1..=48).contains(&child.len())
+                    || !child
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                    || !matches!(
+                        (child, reason),
+                        (
+                            _,
+                            "returned_before_shutdown" | "cancelled_before_shutdown" | "panicked"
+                        ) | (
+                            "torii",
+                            "server_start_failed" | "server_exit_failed" | "server_error"
+                        )
+                    )
+                {
+                    return None;
+                }
+                Some(format!("[supervisor child={child} reason={reason}]"))
+            })
+            .take(2)
+            .collect::<Vec<_>>();
+        records.reverse();
+        return Some(StderrSummary {
+            preview: if records.is_empty() {
+                "supervisor exit details unavailable".to_owned()
+            } else {
+                records.join("\n")
+            },
+            truncated: true,
+            total_lines,
+        });
+    }
     let start_line = total_lines.saturating_sub(PEER_STDERR_PREVIEW_MAX_LINES);
     let mut truncated = start_line > 0;
     let mut preview = trimmed
@@ -10112,6 +10461,41 @@ impl Drop for PeerStderrBuffer {
 }
 #[cfg(test)]
 include!("lib/peer_runtime_tests.rs");
+// Keep a single fixed label for this boot. Stdout can contain private values.
+// These observations explain log activity only. The process status is authoritative.
+#[derive(Default)]
+struct PeerExitStdout {
+    ready: Arc<Notify>,
+    marker: OnceLock<&'static str>,
+}
+
+impl PeerExitStdout {
+    fn observe(&self, line: &str) {
+        if self.marker.get().is_some() || !line.contains("ERROR") {
+            return;
+        }
+        let marker = if line.contains("Panic occurred, shutting down Iroha gracefully...") {
+            "panic_shutdown"
+        } else if line.contains("Some task panicked, shutting down everything...") {
+            "supervisor_panic"
+        } else if line.contains("Some task exited unexpectedly, shutting down everything...") {
+            "supervisor_unexpected_exit"
+        } else if line.contains("Torii failed to terminate gracefully") {
+            "torii_failure"
+        } else if line.contains("sumeragi: the instance halted") {
+            "sumeragi_instance_halted"
+        } else if line.contains("sumeragi driver thread stopped; the instance stops")
+            || line
+                .contains("sumeragi: a worker stopped and the instance with it; a restart recovers")
+        {
+            "sumeragi_worker_stopped"
+        } else {
+            return;
+        };
+        let _ = self.marker.set(marker);
+    }
+}
+
 struct PeerExit {
     child: Child,
     #[cfg(windows)]
@@ -10122,11 +10506,13 @@ struct PeerExit {
     events: broadcast::Sender<PeerLifecycleEvent>,
     block_height: watch::Sender<Option<BlockHeight>>,
     fatal_rx: watch::Receiver<bool>,
+    stdout_exit: Arc<PeerExitStdout>,
     stderr_log_ready: Arc<Notify>,
     stderr_live: Arc<StdMutex<LiveStderrState>>,
 }
 impl PeerExit {
     async fn monitor(mut self, shutdown: oneshot::Receiver<()>) -> Result<()> {
+        let pid = self.child.id();
         let status = if *self.fatal_rx.borrow() {
             self.span
                 .in_scope(|| debug!("forcing peer shutdown after fatal signal"));
@@ -10143,17 +10529,24 @@ impl PeerExit {
                 }
             }
         };
-        self.await_log_flushes().await;
+        self.await_log_flushes(status.success()).await;
         println!("TEST_NETWORK peer exited with status {status:?}");
-        self.dump_last_stderr();
+        self.dump_last_stderr(pid, status);
         self.span.in_scope(|| info!(%status, "Peer terminated"));
         let _ = self.events.send(PeerLifecycleEvent::Terminated { status });
         self.is_running.store(false, Ordering::Relaxed);
         self.block_height.send_modify(|x| *x = None);
         Ok(())
     }
-    async fn await_log_flushes(&self) {
-        self.wait_log(&self.stderr_log_ready, "stderr").await;
+    async fn await_log_flushes(&self, success: bool) {
+        let stderr = self.wait_log(&self.stderr_log_ready, "stderr");
+        if success {
+            stderr.await;
+        } else {
+            // Both drains share the same timeout window. A fast stderr EOF must
+            // not stop the stdout reader before it observes the last line.
+            tokio::join!(stderr, self.wait_log(&self.stdout_exit.ready, "stdout"));
+        }
     }
     async fn wait_log(&self, notify: &Arc<Notify>, label: &'static str) {
         if (timeout(LOG_FLUSH_TIMEOUT, notify.notified()).await).is_err() {
@@ -10279,11 +10672,22 @@ impl PeerExit {
             .wrap_err("child did not terminate after forced shutdown")?
             .wrap_err("wait failure")
     }
-    fn dump_last_stderr(&self) {
+    fn dump_last_stderr(&self, pid: Option<u32>, status: ExitStatus) {
         let guard = self
             .stderr_live
             .lock()
             .expect("stderr live buffer should not be poisoned");
+        if !status.success() {
+            eprintln!(
+                "TEST_NETWORK abnormal peer exit pid={pid:?} run={:?} status={status:?} stdout_marker={}",
+                guard.run_id,
+                self.stdout_exit
+                    .marker
+                    .get()
+                    .copied()
+                    .unwrap_or("unobserved"),
+            );
+        }
         if guard.buffer.is_empty() {
             eprintln!("TEST_NETWORK peer stderr was empty before exit");
             return;
@@ -10291,7 +10695,10 @@ impl PeerExit {
         let preview = summarize_peer_stderr(&guard.buffer)
             .map(|summary| summary.preview)
             .unwrap_or_else(|| "<stderr summary unavailable>".to_string());
-        eprintln!("TEST_NETWORK peer stderr tail:\n{preview}");
+        eprintln!(
+            "TEST_NETWORK peer stderr tail: pid={pid:?} run={:?}\n{preview}",
+            guard.run_id
+        );
     }
 }
 fn pipeline_dirs(storage_dir: &Path) -> Vec<PathBuf> {
@@ -10626,6 +11033,19 @@ mod tests {
         drop(_timeout_guard);
         let _timeout_guard = EnvVarRestore::set(NETWORK_PERMIT_WAIT_TIMEOUT_ENV, "0");
         assert_eq!(network_permit_wait_timeout(), None);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn network_dir_resolves_parent_alias_before_peer_paths_are_created() {
+        let root = tempdir().expect("temporary directory");
+        let alias = root.path().join("alias");
+        let physical = root.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        let dir = create_network_dir_in(&alias);
+        assert!(dir.is_dir());
+        assert_eq!(dir.parent(), Some(physical.as_path()));
+        assert_eq!(dir.canonicalize().unwrap(), dir);
+        assert!(!dir.join("peer/storage/snapshot").exists());
     }
     #[test]
     fn permit_dir_env_override_wins() {
@@ -11142,6 +11562,89 @@ mod tests {
         assert!(!should_run_bind_preflight_for_runs_started(1));
         assert!(!should_run_bind_preflight_for_runs_started(2));
     }
+
+    #[tokio::test]
+    async fn development_restarts_reject_fresh_and_running_seats_before_binary_resolution() {
+        let root = tempdir().unwrap();
+        let peer = NetworkPeer::builder().build(&Environment {
+            dir: root.path().to_path_buf(),
+        });
+        let destination = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            CryptoHash::prehashed([0xA5; CryptoHash::LENGTH]),
+        ));
+        let missing = root.path().join("absent");
+        for running in [false, true] {
+            peer.runs_count
+                .store(usize::from(running), Ordering::Relaxed);
+            peer.is_running.store(running, Ordering::Relaxed);
+            let layers = || std::iter::empty::<std::borrow::Cow<'static, Table>>();
+            let ordinary = peer
+                .restart_with_development_daemon(layers(), &missing)
+                .await;
+            let probe = peer
+                .restart_with_amx_crash_daemon(layers(), &missing, root.path(), destination, 0)
+                .await;
+            for result in [ordinary, probe] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("stopped, previously started seat")
+                );
+            }
+        }
+        peer.is_running.store(false, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn development_restarts_preserve_exited_run_until_explicit_cleanup() {
+        let root = tempdir().unwrap();
+        let peer = NetworkPeer::builder().build(&Environment {
+            dir: root.path().to_path_buf(),
+        });
+        // The child exited on its own. Its remaining tasks and shutdown
+        // channels still belong to the original run.
+        peer.runs_count.store(1, Ordering::Relaxed);
+        let (shutdown, mut shutdown_rx) = oneshot::channel();
+        let (fatal_tx, fatal_rx) = watch::channel(false);
+        *peer.run.lock().await = Some(PeerRun {
+            tasks: JoinSet::new(),
+            shutdown,
+            fatal_tx,
+            pid: None,
+            #[cfg(unix)]
+            broker_child: None,
+            #[cfg(unix)]
+            broker_shutdown: None,
+        });
+        assert!(!peer.is_running());
+        let destination = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            CryptoHash::prehashed([0xA5; CryptoHash::LENGTH]),
+        ));
+        let missing = root.path().join("absent");
+        let layers = || std::iter::empty::<std::borrow::Cow<'static, Table>>();
+        for result in [
+            peer.restart_with_development_daemon(layers(), &missing)
+                .await,
+            peer.restart_with_amx_crash_daemon(layers(), &missing, root.path(), destination, 0)
+                .await,
+            peer.start(layers(), None).await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("shutdown_if_started"));
+        }
+        assert_eq!(peer.runs_count.load(Ordering::Relaxed), 1);
+        assert!(!*fatal_rx.borrow());
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(peer.shutdown_if_started().await);
+        shutdown_rx.try_recv().unwrap();
+        assert!(*fatal_rx.borrow());
+        assert!(peer.run.lock().await.is_none());
+    }
+
     #[test]
     fn startup_warn_gate_waits_for_grace() {
         let grace = Duration::from_millis(25);
@@ -11757,6 +12260,32 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn peer_torii_persistence_uses_an_absolute_default_and_respects_overrides() -> Result<()> {
+        let root = tempdir()?;
+        let peer = NetworkPeer::builder().build(&Environment {
+            dir: root.path().to_path_buf(),
+        });
+        let written: Table =
+            toml::from_str(&fs::read_to_string(peer.dir.join("config.base.toml"))?)?;
+        let configured = get_nested_value(&written, &["torii", "data_dir"])
+            .and_then(Value::as_str)
+            .expect("Torii storage root in peer base config");
+        let expected = peer.dir.join("storage").join("torii");
+        assert!(Path::new(configured).is_absolute());
+        assert_eq!(Path::new(configured), expected);
+        let custom = peer.dir.join("custom-torii");
+        let override_layer = Table::new().write(
+            ["torii", "data_dir"],
+            custom.to_str().expect("UTF-8 fixture path"),
+        );
+        let actual =
+            resolve_actual_config_result(&peer, &[config::base_iroha_config(), override_layer])?;
+        assert_eq!(actual.torii.data_dir, custom);
+        Ok(())
+    }
+
+    #[test]
     fn generated_peer_base_config_parses_without_retired_load_publisher() -> Result<()> {
         let dir = tempdir()?;
         let environment = Environment {
@@ -11922,10 +12451,15 @@ mod tests {
                 kura_store_dir_key: "kura.store_dir".to_string(),
                 kura_store_dir: custom_storage_dir.clone(),
                 kura_store_dir_value: custom_storage_dir.display().to_string(),
+                sora_profile: true,
             });
         }
         assert!(peer.has_committed_block(1));
         assert!(!peer.has_committed_block(2));
+        assert_eq!(
+            peer.latest_start_config(),
+            Some((peer.dir.join("run-1-config.toml"), true))
+        );
     }
     #[test]
     fn detect_block_height_ignores_uncommitted_lane_pipeline_index() {
@@ -12286,6 +12820,35 @@ mod tests {
     fn summarize_peer_stderr_ignores_empty_input() {
         assert!(summarize_peer_stderr("").is_none());
         assert!(summarize_peer_stderr("\n\n").is_none());
+    }
+    #[test]
+    fn summarize_peer_stderr_keeps_bounded_supervisor_details_without_payloads() {
+        let returned = "[supervisor child=network_relay reason=returned_before_shutdown]";
+        let cancelled = "[supervisor child=live_queries reason=cancelled_before_shutdown]";
+        let panic = "[supervisor child=torii reason=panicked]";
+        let malformed = "[supervisor child=invalid label reason=panicked]";
+        let input = format!(
+            "{returned}\nprivate details\n\x1b[1m{cancelled}\x1b[0m\n{panic} secret\n{malformed}\n{}",
+            "shutdown noise\n".repeat(100)
+        );
+        let summary = summarize_peer_stderr(&input).expect("supervisor report");
+        assert_eq!(summary.preview, format!("{cancelled}\n{panic}"));
+        assert_eq!(summary.total_lines, 105);
+        assert!(summary.truncated);
+        for reason in ["server_start_failed", "server_exit_failed", "server_error"] {
+            let marker = format!("[supervisor child=torii reason={reason}]");
+            let input = format!("private request details\n{marker}\n");
+            assert_eq!(summarize_peer_stderr(&input).unwrap().preview, marker);
+        }
+        for invalid in [
+            malformed.to_owned(),
+            "[supervisor child=kura reason=server_start_failed]".to_owned(),
+            "[supervisor child=torii reason=private]".to_owned(),
+            format!("[supervisor child={} reason=panicked]", "s".repeat(49)),
+        ] {
+            let summary = summarize_peer_stderr(&invalid).expect("sanitized fallback");
+            assert_eq!(summary.preview, "supervisor exit details unavailable");
+        }
     }
     #[test]
     fn summarize_peer_stderr_truncates_to_tail_lines() {
@@ -13227,6 +13790,44 @@ mod tests {
             .expect("validator config reserves supplementary committee ingress lanes");
         assert_eq!(resolved.common.trusted_peers.value().others.len(), 8);
         assert!(effective_network_reply_source_capacity(&resolved.network) >= 8);
+    }
+    #[test]
+    fn unlisted_candidates_bootstrap_from_only_the_signed_founders() {
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_max_validator_capacity(7)
+                .with_npos_consensus()
+                .with_committee_validator_p2p_bootstrap(
+                    CommitteeValidatorP2pBootstrap::new(3).unwrap().unlisted(),
+                )
+                .unwrap(),
+        );
+        let founders = network
+            .validators()
+            .iter()
+            .map(NetworkPeer::network_peer_id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(founders.len(), 4);
+        assert_eq!(network.all_peers().count(), 7);
+        assert_eq!(
+            network
+                .trusted_peers()
+                .iter()
+                .map(|peer| peer.id().clone())
+                .collect::<BTreeSet<_>>(),
+            founders
+        );
+        for peer in network.committee_validators() {
+            let layers = network
+                .config_layers_for_peer(peer)
+                .map(Cow::into_owned)
+                .collect::<Vec<_>>();
+            let resolved = resolve_actual_config(peer, &layers).unwrap();
+            let trusted = resolved.common.trusted_peers.value();
+            assert_eq!(trusted.validator_roster_len(), 4);
+            assert_eq!(trusted.others.len(), 4);
+        }
     }
     #[test]
     fn committee_validator_bootstrap_rejects_an_underbudget_connection_override() {
@@ -14180,6 +14781,26 @@ mod tests {
         );
     }
     #[test]
+    fn generated_genesis_keeps_the_requested_creation_time_through_policy_binding() {
+        init_instruction_registry();
+        let base_ms = 1_760_000_000_000;
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_genesis_creation_time_base_ms(base_ms),
+        );
+        let genesis = network.genesis();
+        let mut next = u128::from(base_ms);
+        for tx in genesis.0.external_transactions() {
+            assert_eq!(tx.creation_time().as_millis(), next);
+            next += 1;
+        }
+        assert!(next > u128::from(base_ms));
+        assert_eq!(genesis.0.header().creation_time().as_millis(), next);
+        assert_network_config_binds_exact_signed_genesis_hash(&network);
+    }
+
+    #[test]
     fn network_config_layers_bind_default_and_custom_signed_genesis_expected_hashes() {
         init_instruction_registry();
         {
@@ -14382,8 +15003,7 @@ mod tests {
         .await
         .expect("first network shutdown should complete within timeout");
         drop(first);
-        // Single-peer DA startup is still stall-prone in integration paths; keep this
-        // smoke test on quorum-representative topologies to avoid lock convoy hangs.
+        // Start the second four-validator network after the first has shut down.
         let second = build_with_isolated_permit_async(second_builder).await;
         let second_timeout = second
             .peer_startup_timeout()
@@ -14423,11 +15043,9 @@ mod tests {
         if skip_network_tests("starts_single_peer_with_minimal_genesis_fallback") {
             return;
         }
-        // Single-peer DA startup is still stall-prone in test environments.
-        // Use a quorum-representative topology while preserving fallback-genesis coverage.
+        // Four validators form the smallest supported committee.
         let builder = NetworkBuilder::new()
             .with_peers(4)
-            // Fallback-genesis coverage is not a low-latency consensus gate.
             // Give follower body validation a contention-tolerant signed
             // round budget, matching the focused four-peer query surface.
             .with_block_cadence(Duration::from_secs(4));
@@ -14441,11 +15059,7 @@ mod tests {
             .expect("iroha3d binary resolution should not hang")
             .expect("iroha3d binary should resolve for fallback startup test");
         }
-        // Intentionally avoid providing a default executor sample; in CI the
-        // prebuilt samples are usually absent so JSON genesis will fail to
-        // locate `defaults/executor.to` and the harness will fall back to a
-        // minimal in-memory genesis. This test ensures that even with fallback
-        // the peer starts and commits the genesis block.
+        // The default builder generates minimal genesis directly, without an executor sample.
         // The binary was resolved above. Keep a release runner's lookup-only,
         // source-manifest-bound program contract intact for the actual startup.
         let network = build_with_isolated_permit_async(builder).await;
@@ -14730,6 +15344,47 @@ mod tests {
             genesis_account_registration_count(&network, &peer_zero_account),
             1,
             "the SoraCloud fallback must not register the caller-owned validator account again",
+        );
+    }
+    #[test]
+    fn npos_bootstrap_signs_the_validators_own_delegation_terms() {
+        use iroha_data_model::nexus::DelegationTerms;
+        init_instruction_registry();
+        let mut metadata = Metadata::default();
+        metadata.insert(DelegationTerms::COMMISSION.parse().unwrap(), 1_000_u32);
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_auto_populated_trusted_peers()
+                .with_npos_genesis_bootstrap(
+                    SumeragiNposParameters::default().min_self_bond().clone(),
+                )
+                .with_npos_genesis_validator_metadata(metadata),
+        );
+        let genesis = network.genesis();
+        let terms = genesis
+            .0
+            .external_transactions()
+            .filter_map(|transaction| match transaction.instructions() {
+                Executable::Instructions(instructions) => Some(instructions),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|instruction| {
+                instruction
+                    .as_any()
+                    .downcast_ref::<RegisterPublicLaneValidator>()
+            })
+            .map(|registration| DelegationTerms::read(&registration.metadata).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            terms,
+            vec![
+                Some(DelegationTerms {
+                    commission_bps: 1_000,
+                });
+                4
+            ]
         );
     }
     #[test]
@@ -16213,7 +16868,7 @@ mod tests {
         assert_eq!(config.account, *BOB_ID);
         assert_eq!(
             config.key_pair.public_key(),
-            BOB_ID.expect_single_signatory()
+            iroha_test_samples::BOB_KEYPAIR.public_key()
         );
         assert_eq!(config.operator_key_pair.as_ref(), Some(&peer.key_pair));
         assert_eq!(config.network_id, network.network_id());
@@ -16241,6 +16896,14 @@ mod tests {
         );
         assert_eq!(blocking.client().network_id(), client.network_id());
         assert_eq!(blocking.client().endpoint(), client.endpoint());
+    }
+    #[test]
+    #[should_panic(expected = "client account must be the single key of its private key")]
+    fn peer_async_client_factory_refuses_a_key_that_is_not_the_account_key() {
+        let network = build_with_isolated_permit(NetworkBuilder::new().with_peers(4));
+        let peer = &network.peers()[0];
+        let foreign = iroha_test_samples::ALICE_KEYPAIR.private_key().clone();
+        let _ = peer.async_client_for(&BOB_ID, foreign);
     }
     #[test]
     fn http_start_gate_requires_http_source() {
@@ -16880,6 +17543,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_restart_requires_every_retained_genesis_and_prepares_no_fresh_copy()
+    -> Result<()> {
+        let network = NetworkBuilder::new().with_peers(4).build();
+        let initial = network
+            .prepare_start_genesis(None)
+            .await?
+            .expect("first launch");
+        let layer = Table::new();
+        for peer in network.all_peers() {
+            assert!(
+                network
+                    .restart_with_first_validator_layer(&layer)
+                    .await
+                    .is_err()
+            );
+            fs::write(peer.dir.join("run-1-genesis.nrt"), initial.bytes.as_ref())?;
+        }
+        assert!(network.prepare_start_genesis(Some(&layer)).await?.is_none());
+        for peer in network.all_peers() {
+            let retained = peer.restart_genesis_file(false).expect("retained genesis");
+            assert_eq!(fs::read(retained)?, initial.bytes.as_ref());
+            assert!(!peer.is_running());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn shared_genesis_preparation_error_never_publishes_bytes() -> Result<()> {
         let network = NetworkBuilder::new().with_peers(4).build();
         let prepared = PreparedPeerGenesis::prepare_with_encoder(network.genesis(), |_| {
@@ -16964,20 +17654,59 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn consensus_history_checks_the_same_peer_paths_as_the_daemon() -> Result<()> {
+        let root = tempdir()?;
+        let role = NodeRole::Validator;
+        let env = Environment {
+            dir: root.path().to_path_buf(),
+        };
+        let peer = NetworkPeer::builder().build(&env);
+        let history = |layers: &[Table]| -> Result<(PathBuf, PathBuf)> {
+            let config = resolve_actual_config_result(&peer, layers)?;
+            Ok((
+                config.sumeragi.records_dir,
+                config.sumeragi.installation_log,
+            ))
+        };
+        let base = config::base_iroha_config();
+        let (records, log) = history(std::slice::from_ref(&base))?;
+        assert_eq!(records, peer.dir.join("storage-sumeragi-records"));
+        assert_eq!(log, peer.dir.join("storage-sumeragi-installation.log"));
+        assert!(first_consensus_boot(role, 1, &records, &log)?);
+        fs::create_dir(peer.dir.join("storage-sumeragi-records"))?;
+        assert!(!first_consensus_boot(role, 1, &records, &log)?);
+
+        let absolute_log = root.path().join("external-installation.log");
+        let overrides = Table::new()
+            .write(["sumeragi", "records_dir"], "custom-records")
+            .write(
+                ["sumeragi", "installation_log"],
+                absolute_log.to_str().expect("UTF-8 fixture path"),
+            );
+        let (records, log) = history(&[base, overrides])?;
+        assert_eq!(records, peer.dir.join("custom-records"));
+        assert_eq!(log, absolute_log);
+        fs::write(&absolute_log, b"retained installation")?;
+        assert!(!first_consensus_boot(role, 1, &records, &log)?);
+        Ok(())
+    }
+    #[test]
     fn consensus_first_boot_never_reasserts_a_key_after_history_loss() -> Result<()> {
         let root = tempdir()?;
         let records = root.path().join("custom-records");
         let log = root.path().join("custom-installation.log");
-        assert!(!first_consensus_boot(0, &records, &log)?);
-        assert!(first_consensus_boot(1, &records, &log)?);
+        let first_boot = |role, run| first_consensus_boot(role, run, &records, &log);
+        assert!(!first_boot(NodeRole::Observer, 1)?);
+        assert!(!first_boot(NodeRole::Validator, 0)?);
+        assert!(first_boot(NodeRole::Validator, 1)?);
         fs::create_dir(&records)?;
-        assert!(!first_consensus_boot(1, &records, &log)?);
+        assert!(!first_boot(NodeRole::Validator, 1)?);
         fs::remove_dir(&records)?;
         fs::write(&log, b"retained installation")?;
-        assert!(!first_consensus_boot(1, &records, &log)?);
+        assert!(!first_boot(NodeRole::Validator, 1)?);
         fs::remove_file(&log)?;
-        assert!(!first_consensus_boot(2, &records, &log)?);
-        assert!(!first_consensus_boot(3, &records, &log)?);
+        assert!(!first_boot(NodeRole::Validator, 2)?);
+        assert!(!first_boot(NodeRole::Validator, 3)?);
         Ok(())
     }
     #[test]

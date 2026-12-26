@@ -13,7 +13,7 @@ use iroha_core::{
 };
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
-    account::Account,
+    account::{Account, MultisigMember, MultisigPolicy},
     asset::{AssetBalancePolicy, AssetBalanceScope, AssetDefinition, AssetId},
     block::execution_output::TransactionResultRef,
     domain::Domain,
@@ -36,10 +36,7 @@ use iroha_executor_data_model::isi::multisig::{
 };
 use iroha_model_base::domain::DomainId;
 use iroha_torii_shared::list_query::field;
-use std::{
-    num::{NonZeroU16, NonZeroU64},
-    sync::atomic::AtomicUsize,
-};
+use std::{num::NonZeroU64, sync::atomic::AtomicUsize};
 
 fn key(seed: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
@@ -1741,17 +1738,18 @@ impl ChainFixture {
             .into(),
         ];
         let mut chain = CertifiedTestChain::start(config).expect("certified movement genesis");
-        let spec = MultisigSpec::new(
-            BTreeMap::from([
-                (AccountId::new(signer.public_key().clone()), 1),
-                (account(0xB5), 1),
-            ]),
-            NonZeroU16::new(1).unwrap(),
-            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-        );
+        let policy = MultisigPolicy::new(
+            1,
+            vec![
+                MultisigMember::new(signer.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(key(0xB5).public_key().clone(), 1).unwrap(),
+            ],
+        )
+        .unwrap();
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap());
         let register = chain.sign(
             &genesis,
-            [MultisigRegister::with_account(account(0xB4), domain, spec).into()],
+            [MultisigRegister::from_spec(domain, spec).into()],
             2_000,
         );
         assert_eq!(chain.commit_at(2_000, vec![register]), [true]);
@@ -1760,7 +1758,9 @@ impl ChainFixture {
             .view()
             .world()
             .accounts_iter()
-            .find(|account| account.id().multisig_policy().is_some())
+            .find(|account| {
+                account.id().class() == iroha_data_model::account::AccountClass::Multisig
+            })
             .expect("native registered multisig account")
             .id()
             .clone();

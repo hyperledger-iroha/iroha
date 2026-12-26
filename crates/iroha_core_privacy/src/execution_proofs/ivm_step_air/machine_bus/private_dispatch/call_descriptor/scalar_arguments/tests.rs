@@ -720,6 +720,7 @@ fn native_case(jals: bool, roles: &[CallTypeNodeV1], values: &[u64], gas: u64) -
     body.push(enc::encode_halt());
     let prepared = program(&body, call_slot, roles);
     let mut vm = ivm::IVM::new(gas);
+    vm.attach_access_logs();
     // Limb-boundary gas can exceed the minimum guest stack. Bind the original
     // VM owner to the immutable V1 policy before checking every native address.
     let top = Memory::STACK_START + ivm::IvmStackPolicy::V1.stack_limit_for_gas(gas);
@@ -1154,6 +1155,7 @@ fn genuine_scalar_failures_preserve_word_gas_order_and_cannot_publish_completion
             ];
             let p = program(&body, 5, &[role]);
             let mut vm = ivm::IVM::new(gas);
+            vm.attach_access_logs();
             vm.load_prepared(p.artifact()).unwrap();
             vm.set_zk_trace_enabled(true);
             vm.set_register(2, value);
@@ -1513,6 +1515,7 @@ fn native_second_word_gas_failure(jals: bool, post_frame: u64) {
     let p = program(&body, 6, &[boolean(), boolean()]);
     let initial = two_word_initial_gas(post_frame);
     let mut vm = ivm::IVM::new(initial);
+    vm.attach_access_logs();
     vm.load_prepared(p.artifact()).unwrap();
     vm.set_zk_trace_enabled(true);
     vm.set_register(2, 0);

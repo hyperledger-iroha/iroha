@@ -216,7 +216,7 @@ fn genuine_older_minter_state_and_retired_wallet_preserve_original_pending_retry
             height - 99,
             TIME + height - 100,
         );
-        let state = verify_minter_state(&profiles.ton, &lc, &proof, MINTER, now).unwrap();
+        let state = verify_minter_state(profiles, &lc, network, &proof, MINTER, now).unwrap();
         let cut = authenticated_cut(&proof);
         (state, proof, cut)
     };
@@ -286,10 +286,11 @@ fn genuine_older_minter_state_and_retired_wallet_preserve_original_pending_retry
         |_| {
             let changed =
                 recovery_changed(&older_state, 1, &baseline_row, &baseline_cut, &older_cut)?;
-            flows::retired_ton_outcome(
-                changed.then(Vec::new),
+            flows::ton_outcome(
+                changed.then(Vec::new).into(),
                 SccpStepOutcomeKindV1::Superseded,
                 original_hash,
+                false,
                 || Ok(Some(ton::test_wallet_retirement(8))),
             )
         },
@@ -340,7 +341,8 @@ fn retry_fixture(attempt: u64, height: u32) -> (TonMinterStateV1, RecoveryCut, E
         height - 99,
         TIME + height - 100,
     );
-    let state = verify_minter_state(&profiles.ton, &lc, &proof, MINTER, now).unwrap();
+    let state = verify_minter_state(profiles, &lc, network, &proof, MINTER, now).unwrap();
+    assert_eq!(state.as_of_s, TIME + height - 100);
     let cut = authenticated_cut(&proof);
     let items = vec![
         flows::evidence("ton.original_minter.cut", &cut).unwrap(),

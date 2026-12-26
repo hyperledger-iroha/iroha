@@ -52,9 +52,7 @@ pub fn kotodama_program(name: &str) -> Result<IvmBytecode> {
 }
 /// Build the raw IVM program used by Izanami trigger deployment.
 ///
-/// Triggers run under the interface profile (the frozen baseline engine), so this is the baseline
-/// raw program from [`ivm::prebuilt_fixtures::build_raw_trigger_program`], not a C10 predecoder
-/// fixture.
+/// Uses the canonical ABI V1 program from [`ivm::prebuilt_fixtures::build_raw_trigger_program`].
 pub fn ivm_trigger_program() -> Result<IvmBytecode> {
     Ok(IvmBytecode::from_compiled(
         ivm::prebuilt_fixtures::build_raw_trigger_program(),

@@ -202,10 +202,10 @@ impl<const VARIANT: u32, const INDEX: usize, T> DecodeVariantField<VARIANT, INDE
 pub struct CanonicalField<'a, T> {
     bytes: &'a [u8],
     decode: fn(&[u8]) -> Result<T, Error>,
-    byte_array: bool,
+    raw_bytes: bool,
 }
 impl<T> CanonicalField<'_, T> {
-    /// Borrow the exact field payload after its canonical prefix was checked.
+    /// Borrow the exact payload after its framing was checked.
     pub fn bytes(&self) -> &[u8] {
         self.bytes
     }
@@ -217,13 +217,13 @@ impl<T> CanonicalField<'_, T> {
     ///
     /// Unlike owned decoding this does not call an untrusted archived decoder;
     /// both borrow the field in place. The supplied operation must consume/check the
-    /// complete field and use its prepared storage. Fixed byte arrays keep the
-    /// existing raw-field behavior and do not acquire an extra depth or budget.
+    /// complete field and use its prepared storage. Fixed byte arrays and dense
+    /// byte elements have no nested field to charge or enter.
     pub fn with_payload<R, E>(
         self,
         decode: impl FnOnce(&[u8]) -> Result<R, DecodeIntoError<E>>,
     ) -> Result<R, DecodeIntoError<E>> {
-        if self.byte_array {
+        if self.raw_bytes {
             return decode(self.bytes);
         }
         check_decode_field_length(
@@ -266,14 +266,18 @@ where
 {
     CanonicalField {
         bytes,
-        decode: |bytes| {
-            let (value, used) = decode_field_canonical::<T>(bytes)?;
-            if used != bytes.len() {
-                return Err(Error::LengthMismatch);
-            }
-            Ok(value)
-        },
-        byte_array: false,
+        decode: decode_canonical_value::<T>,
+        raw_bytes: false,
+    }
+}
+/// One raw element of a dense byte sequence whose count was already charged.
+pub(super) fn raw_byte_element<T: for<'de> DeserializePayload<'de>>(
+    byte: &u8,
+) -> CanonicalField<'_, T> {
+    CanonicalField {
+        bytes: core::slice::from_ref(byte),
+        decode: T::__norito_scalar,
+        raw_bytes: true,
     }
 }
 /// Read a fixed byte-array field using its exact existing raw payload geometry.
@@ -290,7 +294,7 @@ pub fn framed_byte_array_field<'a, const N: usize>(
     Ok(CanonicalField {
         bytes,
         decode: |bytes| bytes.try_into().map_err(|_| Error::LengthMismatch),
-        byte_array: true,
+        raw_bytes: true,
     })
 }
 

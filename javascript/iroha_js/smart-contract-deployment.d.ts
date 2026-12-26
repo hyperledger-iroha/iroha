@@ -96,14 +96,14 @@ export interface BrowserDeploymentSubmission {
 
 export interface BrowserDeploymentNodeCapabilities {
   abi_version: 1;
-  data_model_version: 4;
+  data_model_version: 5;
   signed_transaction_schema_hash_hex: string;
   readonly [key: string]: unknown;
 }
 
 export interface ValidatedBrowserDeploymentNodeCapabilities {
   readonly abiVersion: 1;
-  readonly dataModelVersion: 4;
+  readonly dataModelVersion: 5;
   readonly signedTransactionSchemaHashHex: string;
 }
 
@@ -134,6 +134,12 @@ export interface BrowserContractDeploymentOptions
   chainId?: never;
   chainDiscriminant: BrowserTransactionUnsigned;
   authority: string;
+  /**
+   * The authority's 32-byte Ed25519 public key. Its account must be
+   * `authority` (`AccountId::new(key) == authority`); it is checked before any
+   * callback, and every signature and the manifest provenance use it.
+   */
+  signerPublicKey: Uint8Array;
   contractAlias: string;
   leaseExpiryMs?: BrowserTransactionUnsigned | null;
   ttlMs?: BrowserTransactionUnsigned | null;

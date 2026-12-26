@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 from client_test_support import CANONICAL_OWNER
+from iroha_torii_client._account_id import encode_i105_account_id
+from iroha_torii_client.account_id_commitment import AccountIdBytes
 from iroha_torii_client.governance_proposals import (
     GovernanceContractLifecycleActionKind,
     GovernanceContractLifecycleEmergencyHoldRetrospective,
@@ -93,15 +95,14 @@ def _retired_policy() -> dict[str, object]:
     }
 
 
-# Unsigned mathematical TESTDATA controllers derived by Node's built-in Ed25519
-# key derivation from five distinct fixed seeds 0x51..0x55. Only the real installed
-# Rust account codec renders/adopts them; these do not represent provider grants.
-_TESTDATA_PROVIDER_CONTROLLERS = (
-    "02000120c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a",
-    "020001202012cb90ca60e8e5d8daf66e2272d2233e0486d557e8c66141ed8920177d7eb7",
-    "02000120f80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0",
-    "020001209f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
-    "02000120c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+# Ed25519 public keys derived by Node from fixed seeds 0x51..0x55. Each
+# provider ID commits to one key. These test accounts have no provider grants.
+_TESTDATA_PROVIDER_PUBLIC_KEYS = (
+    "c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445a",
+    "2012cb90ca60e8e5d8daf66e2272d2233e0486d557e8c66141ed8920177d7eb7",
+    "f80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0",
+    "9f49439e9db095bc4111ed25d35795d831bc55a047f4b1d7f6aee3777bb41220",
+    "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
 )
 
 
@@ -111,9 +112,13 @@ _TESTDATA_XOR_ASSET_ID = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
 _TESTDATA_OTHER_ASSET_ID = "7EAD8EFYUx1aVKZPUU1fyKvr8dF1"
 
 
+def _provider(public_key_hex: str, chain_discriminant: int) -> str:
+    account = AccountIdBytes.single_key("ed25519", bytes.fromhex(public_key_hex))
+    return encode_i105_account_id(account.bytes, chain_discriminant)
+
+
 def _providers() -> list[str]:
-    from iroha_torii_client._account_id import encode_i105_account_id
-    return [encode_i105_account_id(bytes.fromhex(raw), 753) for raw in _TESTDATA_PROVIDER_CONTROLLERS]
+    return [_provider(key, 753) for key in _TESTDATA_PROVIDER_PUBLIC_KEYS]
 
 
 def _payout_binding() -> dict[str, object]:
@@ -733,10 +738,9 @@ def test_current_conversion_rejects_missing_freshness_or_invalid_native_bounds(f
 
 
 def test_conversion_requires_independent_single_provider_controllers() -> None:
-    from iroha_torii_client._account_id import encode_i105_account_id
     binding = _payout_binding()
     providers = list(binding["reference_provider_accounts"])
-    providers[1] = encode_i105_account_id(bytes.fromhex(_TESTDATA_PROVIDER_CONTROLLERS[0]), 369)
+    providers[1] = _provider(_TESTDATA_PROVIDER_PUBLIC_KEYS[0], 369)
     binding["reference_provider_accounts"] = providers
     with pytest.raises(TypeError, match="distinct single-signature provider controllers"):
         GovernanceProposalValidationFeePayoutLifecycle.from_payload({"proposal_operator": CANONICAL_OWNER, "payout_binding": binding})

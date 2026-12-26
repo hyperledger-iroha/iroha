@@ -414,8 +414,10 @@ impl RegistryReadClientV1 {
             || timeout == Duration::ZERO
             || timeout > MAX_REGISTRY_REQUEST_TIMEOUT
             || account_chain_discriminant == 0
-            || client.account().controller.single_signatory()
-                != Some(client.key_pair().public_key())
+            || client
+                .account()
+                .bind_signer_key(client.key_pair().public_key())
+                .is_err()
             || client
                 .headers()
                 .keys()
@@ -1146,6 +1148,13 @@ impl RegistrySigningClientV1 {
                 }) => RegistryErrorV1::new(
                     RegistryFailureClassV1::Permanent,
                     "MUSUBI_REGISTRY_TRANSACTION_STATUS_HASH_MISMATCH",
+                ),
+                Some(iroha::Error::ResponseBinding {
+                    operation: "pipeline.transaction_status",
+                    field: "status.block_height",
+                }) => RegistryErrorV1::new(
+                    RegistryFailureClassV1::Permanent,
+                    "MUSUBI_REGISTRY_TRANSACTION_STATUS_INVALID",
                 ),
                 _ => RegistryErrorV1::new(
                     RegistryFailureClassV1::Retryable,
@@ -3487,22 +3496,27 @@ private_key = "{}"
             RegistryTransactionStateV1::Pending
         );
         server.join().expect("cached Applied server");
-        let heightless_applied_hash = transaction_hash.clone();
-        let heightless_applied = norito::json::to_vec(&norito::json!({
-            "hash": heightless_applied_hash,
-            "status": { "kind": "Applied" },
-            "scope": "global",
-            "resolved_from": "state",
-        }))
-        .expect("heightless applied JSON");
-        let (url, server) = serve_json_once(heightless_applied);
-        let signing = signing_client_at(&url, &signer, test_network_id(0x15));
-        let error = signing
-            .transaction_application_state_v1(&transaction)
-            .expect_err("applied status without committed height is not finality evidence");
-        assert_eq!(error.class(), RegistryFailureClassV1::Permanent);
-        assert_eq!(error.code(), "MUSUBI_REGISTRY_TRANSACTION_STATUS_INVALID");
-        server.join().expect("heightless applied server");
+        for status in [
+            norito::json!({ "kind": "Applied" }),
+            norito::json!({ "kind": "Applied", "block_height": 0 }),
+        ] {
+            let hash = transaction_hash.clone();
+            let body = norito::json::to_vec(&norito::json!({
+                "hash": hash,
+                "status": status,
+                "scope": "global",
+                "resolved_from": "state",
+            }))
+            .expect("invalid Applied status JSON");
+            let (url, server) = serve_json_once(body);
+            let signing = signing_client_at(&url, &signer, test_network_id(0x15));
+            let error = signing
+                .transaction_application_state_v1(&transaction)
+                .expect_err("Applied requires a positive committed height");
+            assert_eq!(error.class(), RegistryFailureClassV1::Permanent);
+            assert_eq!(error.code(), "MUSUBI_REGISTRY_TRANSACTION_STATUS_INVALID");
+            server.join().expect("invalid Applied status server");
+        }
         let (url, server) = serve_json_once(transaction_status_body(&transaction, "Expired"));
         let signing = signing_client_at(&url, &signer, test_network_id(0x15));
         assert_eq!(
@@ -4055,17 +4069,12 @@ private_key = "{}"
             issued_at_ms: 1_000,
             expires_at_ms: 2_000,
         };
-        let receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-                public_key: broker_key.public_key().clone(),
-                signature: SignatureOf::try_from_hash(
-                    broker_key.private_key(),
-                    payload.signing_hash(),
-                )
+        let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+            public_key: broker_key.public_key().clone(),
+            signature: SignatureOf::try_from_hash(broker_key.private_key(), payload.signing_hash())
                 .expect("receipt signature"),
-            }],
-            payload,
-        };
+        }];
+        let receipt = MusubiSeedIngressReceiptV1::new(payload, approvals, None);
         let mut builder = TransactionBuilder::new(
             request.network_id(),
             request.publisher.clone(),
@@ -4858,17 +4867,16 @@ private_key = "{}"
         let mut replacement_payload = intent.staging_receipt.payload.clone();
         replacement_payload.issued_at_ms = 1_100;
         replacement_payload.expires_at_ms = 2_100;
-        let replacement_receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-                public_key: broker_key.public_key().clone(),
-                signature: SignatureOf::try_from_hash(
-                    broker_key.private_key(),
-                    replacement_payload.signing_hash(),
-                )
-                .expect("replacement receipt signature"),
-            }],
-            payload: replacement_payload,
-        };
+        let replacement_approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+            public_key: broker_key.public_key().clone(),
+            signature: SignatureOf::try_from_hash(
+                broker_key.private_key(),
+                replacement_payload.signing_hash(),
+            )
+            .expect("replacement receipt signature"),
+        }];
+        let replacement_receipt =
+            MusubiSeedIngressReceiptV1::new(replacement_payload, replacement_approvals, None);
         let conflicting_page = archive_page(&request, replacement_receipt);
         conflicting_page
             .validate()

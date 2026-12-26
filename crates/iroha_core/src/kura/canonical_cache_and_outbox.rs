@@ -165,7 +165,71 @@ impl BlockData {
     }
 }
 type BlockHeightIndex = BTreeMap<HashOf<BlockHeader>, NonZeroUsize>;
-type TransactionEntrypointHeights = BTreeMap<HashOf<TransactionEntrypoint>, BTreeSet<NonZeroUsize>>;
+type TransactionEntrypointHeights = BTreeMap<HashOf<TransactionEntrypoint>, EntrypointHeights>;
+
+// A distinct entrypoint normally occurs at a single height. Keep that
+// membership in the map node, without assuming uniqueness across carriers.
+// No empty value survives a mutation. Both representations count actual
+// height memberships in the resident inventory.
+#[derive(Debug)]
+enum EntrypointHeights {
+    One(NonZeroUsize),
+    Many(BTreeSet<NonZeroUsize>),
+}
+
+impl EntrypointHeights {
+    fn insert<K: Ord>(index: &mut BTreeMap<K, Self>, key: K, height: NonZeroUsize) -> bool {
+        use std::collections::btree_map::Entry;
+        match index.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(Self::One(height));
+                true
+            }
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                Self::One(previous) if *previous == height => false,
+                Self::One(previous) => {
+                    let both = BTreeSet::from([*previous, height]);
+                    entry.insert(Self::Many(both));
+                    true
+                }
+                Self::Many(heights) => heights.insert(height),
+            },
+        }
+    }
+
+    fn remove<K: Ord>(index: &mut BTreeMap<K, Self>, key: K, height: NonZeroUsize) -> bool {
+        use std::collections::btree_map::Entry;
+        let Entry::Occupied(mut entry) = index.entry(key) else {
+            return false;
+        };
+        match entry.get_mut() {
+            Self::One(current) => {
+                if *current != height {
+                    return false;
+                }
+                entry.remove();
+            }
+            Self::Many(heights) => {
+                if !heights.remove(&height) {
+                    return false;
+                }
+                if heights.len() == 1 {
+                    let last = *heights.first().expect("one remaining membership");
+                    entry.insert(Self::One(last));
+                }
+            }
+        }
+        true
+    }
+
+    fn to_set(&self) -> BTreeSet<NonZeroUsize> {
+        match self {
+            Self::One(height) => BTreeSet::from([*height]),
+            Self::Many(heights) => heights.clone(),
+        }
+    }
+}
+
 type TransactionAuthorityHeights = BTreeMap<AccountId, BTreeSet<NonZeroUsize>>;
 type TransactionTimestampHeights = BTreeMap<u64, BTreeSet<NonZeroUsize>>;
 type TransactionResultStatusHeights = BTreeMap<bool, BTreeSet<NonZeroUsize>>;

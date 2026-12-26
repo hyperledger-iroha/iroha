@@ -427,7 +427,7 @@ fn soracloud_status_app_for_test(nexus: iroha_config::parameters::actual::Nexus)
             audit.action,
             iroha_data_model::soracloud::SoraServiceLifecycleActionV1::Deploy
         );
-        assert_eq!(audit.signer, *authority.expect_single_signatory());
+        assert!(authority.bind_signer_key(&audit.signer).is_ok());
         assert_eq!(audit.to_version, "2026.02.0");
     }
     app
@@ -662,7 +662,8 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
     let service_name: iroha_model_base::name::Name =
         "web_portal".parse().expect("hosted topology service");
     let service_version = "2026.02.0";
-    let alice_peer_id = PeerId::from(ALICE_ID.expect_single_signatory().clone()).to_string();
+    let alice_peer_id =
+        PeerId::from(iroha_test_samples::ALICE_KEYPAIR.public_key().clone()).to_string();
     let (validator_two, validator_two_peer_id) = checked_torii_test_inrou_host_identity(
         0x7d,
         "derive canonical hosted HTTP topology second validator host fixture key",
@@ -718,10 +719,14 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
         (service_name.to_string(), service_version.to_owned()),
         bundle.clone(),
     );
+    let audit = soracloud::fixture_service_deploy_audit_event(&bundle);
+    world
+        .soracloud_service_audit_events_mut_for_testing()
+        .insert(audit.sequence, audit);
     let mut service_lease = hosted_http_service_lease_state(
         iroha_data_model::soracloud::SoraServiceLeaseStatusV1::Active,
         "50".parse().expect("runtime balance"),
-        u64::MAX,
+        1 + bundle.service.economics.lease_duration_blocks.get(),
     );
     service_lease.replica_count = bundle.service.replicas;
     let mut deployment = world
@@ -778,6 +783,7 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
                     lane_id: iroha_model_base::topology::LaneId::SINGLE,
                     validator: validator_account_id.clone(),
                     staker: validator_account_id.clone(),
+                    lots: [(1, Quantity::from(1_u64))].into(),
                     bonded: Quantity::from(1_u64),
                     pending_unbonds: BTreeMap::new(),
                     metadata: iroha_model_base::metadata::Metadata::default(),
@@ -824,8 +830,8 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
         max_cpu_millis: 2_000,
         max_memory_bytes: 2 * 1024 * 1024 * 1024,
         max_storage_bytes: 16 * 1024 * 1024 * 1024,
-        advertised_at_ms: 1,
-        heartbeat_expires_at_ms: u64::MAX,
+        advertised_at_ms: live_inrou_advert_window().0,
+        heartbeat_expires_at_ms: live_inrou_advert_window().1,
     };
     alice_capability
         .validate()
@@ -851,8 +857,8 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
         max_cpu_millis: 1_000,
         max_memory_bytes: 1024 * 1024 * 1024,
         max_storage_bytes: 8 * 1024 * 1024 * 1024,
-        advertised_at_ms: 1,
-        heartbeat_expires_at_ms: u64::MAX,
+        advertised_at_ms: live_inrou_advert_window().0,
+        heartbeat_expires_at_ms: live_inrou_advert_window().1,
     };
     validator_two_capability
         .validate()
@@ -905,34 +911,25 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
             placement_record,
         );
     let app = mk_hosted_http_app_with_world(world);
-    let topology = super::soracloud_hosted_http_topology_section(&app);
-    assert_eq!(
-        topology
-            .get("active_capability_adverts")
-            .and_then(norito::json::Value::as_u64),
-        Some(1),
-        "inactive validators must not contribute live topology adverts"
-    );
-    assert_eq!(
-        topology
-            .get("placed_host_count")
-            .and_then(norito::json::Value::as_u64),
-        Some(1),
-        "inactive validators must not contribute placed hosts"
-    );
-    assert_eq!(
-        topology
-            .get("hosted_replica_count")
-            .and_then(norito::json::Value::as_u64),
-        Some(1),
-        "inactive validators must not contribute hosted replicas"
-    );
-    assert_eq!(
-        topology
-            .get("unavailable_replica_count")
-            .and_then(norito::json::Value::as_u64),
-        Some(1)
-    );
+    let control_plane =
+        soracloud::control_plane_snapshot(&app, None, 10).expect("control-plane snapshot");
+    assert_eq!(control_plane.service_errors, []);
+    let topology = super::soracloud_hosted_http_topology_section(&control_plane);
+    // The exited validator contributes no advert, host or replica, and the active one has not
+    // reported a running guest.
+    for (field, expected) in [
+        ("active_capability_adverts", 1),
+        ("placed_host_count", 1),
+        ("desired_replica_count", 2),
+        ("assigned_replica_count", 1),
+        ("healthy_replica_count", 0),
+    ] {
+        assert_eq!(
+            topology.get(field).and_then(norito::json::Value::as_u64),
+            Some(expected),
+            "{field}"
+        );
+    }
     assert!(topology.get("backend_mix").is_none());
 }
 #[tokio::test]
@@ -960,6 +957,158 @@ async fn soracloud_runtime_status_sections_report_degraded_for_hydrating_snapsho
             .and_then(norito::json::Value::as_bool),
         Some(true)
     );
+}
+/// A snapshot of a node that runs one Inrou replica, with values that must stay on the node.
+#[cfg(feature = "app_api")]
+pub(crate) fn soracloud_runtime_snapshot_with_replica()
+-> iroha_core::soracloud_runtime::SoracloudRuntimeSnapshot {
+    let mut snapshot = sample_soracloud_runtime_snapshot(
+        iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
+    );
+    let plan = snapshot
+        .services
+        .get_mut("web_portal")
+        .and_then(|revisions| revisions.get_mut("1.0.0"))
+        .expect("sample revision");
+    plan.effective_env = BTreeMap::from([(
+        "DATABASE_PASSWORD".to_owned(),
+        "hunter2-effective-env".to_owned(),
+    )]);
+    plan.inrou = Some(iroha_core::soracloud_runtime::SoracloudRuntimeInrouPlan {
+        selected_guest_isa: iroha_data_model::soracloud::SoraInrouGuestIsaV1::X8664,
+        kernel_image_path: "/inrou/x86_64/vmlinux".to_owned(),
+        rootfs_image_path: "/inrou/x86_64/rootfs.ext4".to_owned(),
+        initrd_image_path: None,
+        root_volume_name: "root_disk".to_owned(),
+    });
+    let mut replica = hosted_http_runtime_replica_plan(
+        Path::new("/private/state/web_portal"),
+        1,
+        iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
+        Some("http://127.0.0.1:18099"),
+        Some(424_242),
+    );
+    replica.last_error = Some("cannot open /private/state/root.img".to_owned());
+    plan.local_replicas = vec![replica];
+    snapshot.hosting = iroha_core::soracloud_runtime::SoracloudRuntimeHostingStateV1::Hosting;
+    snapshot.service_failures = BTreeMap::from([(
+        "broken_portal".to_owned(),
+        "read bundle: open /private/state/broken_portal/bundle.tar: No such file".to_owned(),
+    )]);
+    snapshot.apartment_failures = BTreeMap::from([(
+        "broken_agent".to_owned(),
+        "create /private/state/broken_agent: Permission denied".to_owned(),
+    )]);
+    snapshot.last_error = Some("prune /private/state/old: Directory not empty".to_owned());
+    snapshot
+}
+/// Any account that can sign a request reads this status, so it must not show how a node runs a
+/// guest: its environment can hold credentials, and paths, pids and listeners help an attacker.
+#[tokio::test]
+#[cfg(feature = "app_api")]
+async fn soracloud_runtime_status_sections_withhold_node_local_details() {
+    let snapshot = soracloud_runtime_snapshot_with_replica();
+    let mut app = mk_app_state_for_tests();
+    Arc::get_mut(&mut app)
+        .expect("unique app state")
+        .soracloud_runtime = Some(Arc::new(TestLocalReadRuntime::snapshot_only(snapshot)));
+
+    let (service_health, runtime_pressure, runtime_manager) =
+        super::soracloud_runtime_status_sections(&app);
+    let state_dir = app
+        .soracloud_runtime
+        .as_ref()
+        .expect("runtime")
+        .state_dir()
+        .display()
+        .to_string();
+    for section in [&service_health, &runtime_pressure, &runtime_manager] {
+        let text = norito::json::to_json(section).expect("section serializes");
+        for private in [
+            "DATABASE_PASSWORD",
+            "hunter2-effective-env",
+            "effective_env",
+            "127.0.0.1",
+            "424242",
+            "/private/state",
+            "/tmp/soracloud",
+            "state_dir",
+            state_dir.as_str(),
+        ] {
+            assert!(!text.contains(private), "`{private}` leaked into {text}");
+        }
+    }
+    let replica = runtime_manager
+        .pointer("/snapshot/services/web_portal/1.0.0/local_replicas/0")
+        .expect("the replica itself stays visible");
+    for (field, expected) in [("running", true), ("listening", true), ("failed", true)] {
+        assert_eq!(
+            replica.get(field).and_then(norito::json::Value::as_bool),
+            Some(expected),
+            "{field}"
+        );
+    }
+    let status = norito::json::from_value::<
+        iroha_torii_shared::soracloud_status::SoracloudRuntimeStatus,
+    >(runtime_manager["snapshot"].clone())
+    .expect("exact public status");
+    assert_eq!(status.failed_services, ["broken_portal"]);
+    assert_eq!(status.failed_apartments, ["broken_agent"]);
+    assert!(!status.last_pass_clean);
+}
+/// A node that fences hosting, or cannot run a workload, has no plan for what it does not run.
+/// That must not read as an idle node.
+#[tokio::test]
+#[cfg(feature = "app_api")]
+async fn soracloud_runtime_status_sections_tell_blocked_nodes_from_idle_ones() {
+    use iroha_core::soracloud_runtime::{
+        SoracloudRuntimeHostingStateV1 as Local, SoracloudRuntimeSnapshot,
+    };
+    use iroha_torii_shared::soracloud_status::SoracloudHostingState as Public;
+
+    let failure = || BTreeMap::from([("broken".to_owned(), "reason".to_owned())]);
+    for (hosting, services, apartments, public, health) in [
+        (Local::Disabled, None, None, Public::Disabled, "idle"),
+        (Local::Hosting, None, None, Public::Hosting, "idle"),
+        (Local::Stopping, None, None, Public::Stopping, "idle"),
+        (Local::Fenced, None, None, Public::Fenced, "degraded"),
+        (
+            Local::Hosting,
+            Some(failure()),
+            None,
+            Public::Hosting,
+            "degraded",
+        ),
+        (
+            Local::Disabled,
+            None,
+            Some(failure()),
+            Public::Disabled,
+            "degraded",
+        ),
+    ] {
+        let snapshot = SoracloudRuntimeSnapshot {
+            hosting,
+            service_failures: services.unwrap_or_default(),
+            apartment_failures: apartments.unwrap_or_default(),
+            ..Default::default()
+        };
+        let status = crate::soracloud_status::public_runtime_status(&snapshot);
+        assert_eq!(status.hosting, public);
+        assert!(status.last_pass_clean);
+        let mut app = mk_app_state_for_tests();
+        Arc::get_mut(&mut app)
+            .expect("unique app state")
+            .soracloud_runtime = Some(Arc::new(TestLocalReadRuntime::snapshot_only(snapshot)));
+        let (service_health, _, _) = super::soracloud_runtime_status_sections(&app);
+        assert_eq!(
+            service_health
+                .get("status")
+                .and_then(norito::json::Value::as_str),
+            Some(health),
+            "{hosting:?}"
+        );
+    }
 }
 #[tokio::test]
 #[cfg(feature = "app_api")]
@@ -1141,14 +1290,19 @@ async fn telemetry_handlers_ok() {
         .into_response();
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
     // Metrics
-    let text = super::handler_metrics(
+    let response = super::handler_metrics(
         State(app.clone()),
         headers.clone(),
         axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
     )
     .await
     .expect("ok");
-    assert!(!text.is_empty());
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert!(!torii_body_bytes(response, "metrics").await.is_empty());
     app.state.metrics().set_axt_proof_cache_state(
         iroha_model_base::topology::DataSpaceId::new(1),
         "miss",
@@ -1417,13 +1571,39 @@ async fn app_api_get_by_id_not_found_returns_404() {
         );
     }
 }
-struct RuntimeApiRouterFixture {
-    router: crate::TestApiRouterRuntime,
+/// Return a minimal configuration whose durable stores live in one temporary directory.
+///
+/// Each runtime owns durable outbox writers until shutdown, so parallel router fixtures must not
+/// share the process-default checkpoint directory.
+fn isolated_router_config() -> (iroha_config::parameters::actual::Root, tempfile::TempDir) {
+    let mut cfg = crate::test_utils::mk_minimal_root_cfg();
+    let data_dir = tempfile::tempdir().expect("runtime router data directory");
+    let root = data_dir
+        .path()
+        .canonicalize()
+        .expect("canonical router data directory");
+    cfg.torii.data_dir = root.clone();
+    cfg.torii.sorafs_storage.data_dir = root.join("sorafs");
+    let por_root = cfg.torii.sorafs_storage.data_dir.join("por");
+    cfg.torii.sorafs_por.state_dir = por_root.clone();
+    cfg.torii.sorafs_por.drand.state_path =
+        por_root.join(iroha_config::parameters::defaults::sorafs::por::DRAND_STATE_FILE);
+    cfg.torii.sorafs_por.vrf_state_path =
+        por_root.join(iroha_config::parameters::defaults::sorafs::por::VRF_STATE_FILE);
+    cfg.torii.da_ingest.replay_cache_store_dir = root.join("da_replay");
+    cfg.torii.da_ingest.manifest_store_dir = root.join("da_manifests");
+    (cfg, data_dir)
+}
+pub(crate) struct RuntimeApiRouterFixture {
+    pub(crate) router: crate::TestApiRouterRuntime,
     _kiso_child: iroha_futures::supervisor::Child,
     _data_dir: tempfile::TempDir,
 }
 impl RuntimeApiRouterFixture {
-    fn native_state(chain_id: &'static str, world: World) -> (Arc<Kura>, Arc<IrohaState>) {
+    pub(crate) fn native_state(
+        chain_id: &'static str,
+        world: World,
+    ) -> (Arc<Kura>, Arc<IrohaState>) {
         let mut config = iroha_core::sumeragi::test_chain::TestChainConfig::new(world, 1_000);
         config.chain_id = ChainId::from(chain_id);
         let chain = iroha_core::sumeragi::test_chain::CertifiedTestChain::start(config)
@@ -1457,31 +1637,32 @@ impl RuntimeApiRouterFixture {
         Self::with_configured_runtime(chain_id, kura, state, runtime_deps, |_| {})
     }
 
-    fn with_configured_runtime(
+    pub(crate) fn with_configured_runtime(
         chain_id: &'static str,
         kura: Arc<Kura>,
         state: Arc<IrohaState>,
         runtime_deps: ToriiRuntimeDeps,
         configure: impl FnOnce(&mut iroha_config::parameters::actual::Root),
     ) -> Self {
-        let mut cfg = crate::test_utils::mk_minimal_root_cfg();
-        // Each runtime owns durable outbox writers until shutdown. Parallel router
-        // fixtures must not share the process-default checkpoint directory.
-        let data_dir = tempfile::tempdir().expect("runtime router data directory");
-        let root = data_dir
-            .path()
-            .canonicalize()
-            .expect("canonical router data directory");
-        cfg.torii.data_dir = root.clone();
-        cfg.torii.sorafs_storage.data_dir = root.join("sorafs");
-        let por_root = cfg.torii.sorafs_storage.data_dir.join("por");
-        cfg.torii.sorafs_por.state_dir = por_root.clone();
-        cfg.torii.sorafs_por.drand.state_path =
-            por_root.join(iroha_config::parameters::defaults::sorafs::por::DRAND_STATE_FILE);
-        cfg.torii.sorafs_por.vrf_state_path =
-            por_root.join(iroha_config::parameters::defaults::sorafs::por::VRF_STATE_FILE);
-        cfg.torii.da_ingest.replay_cache_store_dir = root.join("da_replay");
-        cfg.torii.da_ingest.manifest_store_dir = root.join("da_manifests");
+        let (torii, child, data_dir) = Self::server(chain_id, kura, state, runtime_deps, configure);
+        Self {
+            router: torii
+                .api_router_for_tests()
+                .expect("test Torii router initializes"),
+            _kiso_child: child,
+            _data_dir: data_dir,
+        }
+    }
+
+    /// Build a server without its router, with the worker and the directory that it needs.
+    pub(crate) fn server(
+        chain_id: &'static str,
+        kura: Arc<Kura>,
+        state: Arc<IrohaState>,
+        runtime_deps: ToriiRuntimeDeps,
+        configure: impl FnOnce(&mut iroha_config::parameters::actual::Root),
+    ) -> (Torii, iroha_futures::supervisor::Child, tempfile::TempDir) {
+        let (mut cfg, data_dir) = isolated_router_config();
         configure(&mut cfg);
         let (kiso, child) = KisoHandle::start(cfg.clone());
         let queue = Arc::new(Queue::from_config(
@@ -1515,16 +1696,10 @@ impl RuntimeApiRouterFixture {
             ),
         )
         .expect("valid Torii runtime API fixture");
-        Self {
-            router: torii
-                .api_router_for_tests()
-                .expect("test Torii router initializes"),
-            _kiso_child: child,
-            _data_dir: data_dir,
-        }
+        (torii, child, data_dir)
     }
 
-    async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         self.router.shutdown().await;
     }
 }
@@ -1555,7 +1730,7 @@ async fn c10_manifest_http_requires_the_original_account_and_exact_representatio
         "iroha.runtime.ivm_c10.v1",
     )
     .unwrap();
-    let (code, manifest) = kotodama_lang::compiler::Compiler::new_c10()
+    let (code, manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(
             "seiyaku QueryFixture { view fn amount() authorize(anyone) -> int { return 4; } }",
         )
@@ -1606,7 +1781,11 @@ async fn c10_manifest_http_requires_the_original_account_and_exact_representatio
         ),
         (true, "application/json", StatusCode::NOT_FOUND),
         (true, REGISTERED_MANIFEST_MEDIA_TYPE, StatusCode::OK),
-        (true, "application/json;q=0, application/vnd.iroha.c10-manifest.v1+json;q=0.8", StatusCode::OK),
+        (
+            true,
+            "application/json;q=0, application/vnd.iroha.c10-manifest.v1+json;q=0.8",
+            StatusCode::OK,
+        ),
     ] {
         let mut request = Request::builder()
             .method(HttpMethod::GET)
@@ -2154,6 +2333,14 @@ async fn appeal_finance_publication_routes_authenticate_before_decoding() {
                     snapshot.push((
                         relative,
                         Some(fs::read(&path).unwrap_or_else(|error| {
+                            // Windows denies even a read past EOF on the live
+                            // lock. Its zero length determines its exact bytes.
+                            #[cfg(windows)]
+                            if error.raw_os_error() == Some(33)
+                                && entry.metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+                            {
+                                return Vec::new();
+                            }
                             panic!("read snapshot file {}: {error}", path.display())
                         })),
                     ));

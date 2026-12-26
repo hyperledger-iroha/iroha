@@ -260,20 +260,14 @@ assert_authenticated_python_command_environment() {
     return 0
   fi
   if [[ "${AUTHENTICATED_COMMAND_NAME}" != "metadata" && \
-    "${AUTHENTICATED_COMMAND_NAME}" != "tree" && \
     "${AUTHENTICATED_COMMAND_NAME}" != "rustc" ]]; then
-    echo "error: authenticated Python build permits only metadata, tree, and rustc" >&2
+    echo "error: authenticated Python build permits only metadata and rustc" >&2
     return 1
   fi
-  if [[ "${AUTHENTICATED_COMMAND_NAME}" == "metadata" || \
-    "${AUTHENTICATED_COMMAND_NAME}" == "tree" ]]; then
+  if [[ "${AUTHENTICATED_COMMAND_NAME}" == "metadata" ]]; then
     if [[ "${CARGO+x}" != "x" || \
       "${CARGO}" != "${CARGO_WRAPPER_ENTRY_PATH}" ]]; then
-      if [[ "${AUTHENTICATED_COMMAND_NAME}" == "tree" ]]; then
-        echo "error: Maturin tree must select the authenticated Cargo wrapper" >&2
-      else
-        echo "error: Maturin metadata must select the authenticated Cargo wrapper" >&2
-      fi
+      echo "error: Maturin metadata must select the authenticated Cargo wrapper" >&2
       return 1
     fi
     for compile_environment_name in \
@@ -353,19 +347,6 @@ assert_authenticated_maturin_arguments() {
         --manifest-path "${native_manifest}"
         --locked
         --offline
-      )
-      ;;
-    tree)
-      expected_arguments=(
-        tree
-        --manifest-path "${native_manifest}"
-        --edges normal,build,dev
-        --prefix none
-        --format '{p}|{f}'
-        --color never
-        --locked
-        --offline
-        --target all
       )
       ;;
     rustc)
@@ -1042,11 +1023,6 @@ fi
 case "${command_name}" in
   metadata|rustc|build|check|test|fetch)
     ;;
-  tree)
-    if [[ -z "${IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY:-}" ]]; then
-      reject_cargo_invocation "rejected Cargo alias or external subcommand ${command_name}"
-    fi
-    ;;
   *)
     reject_cargo_invocation \
       "rejected Cargo alias or external subcommand ${command_name}"
@@ -1102,13 +1078,7 @@ while [[ "${argument_index}" -lt "${cargo_argument_limit}" ]]; do
         selected_manifest="${argument#--manifest-path=}"
       fi
       ;;
-    --target|--target=*)
-      # The authenticated, read-only cargo tree above has one exact target.
-      if [[ "${command_name}" != "tree" ]]; then
-        reject_cargo_invocation \
-          "rejected a command-line target or compiler policy override: ${argument}"
-      fi
-      ;;
+    --target|--target=*|\
     --rustc|--rustc=*|--rustc-wrapper|--rustc-wrapper=*|\
     --rustc-workspace-wrapper|--rustc-workspace-wrapper=*|\
     --rustflags|--rustflags=*)
@@ -1132,11 +1102,17 @@ while [[ "${argument_index}" -lt "${cargo_argument_limit}" ]]; do
         "rejected a command-line artifact or installation output override: ${argument}"
       ;;
     --crate-type|--crate-type=*)
-      if [[ "${command_name}" != "rustc" || \
-        -z "${IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY:-}" ]]; then
-        reject_cargo_invocation \
-          "rejected a Cargo-side compiler output override: ${argument}"
+      # assert_authenticated_maturin_arguments matched the whole Python build
+      # invocation above, so there this is the one `--crate-type cdylib`.
+      if [[ -n "${IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY:-}" && \
+        "${command_name}" == "rustc" && \
+        "${argument}" == "--crate-type" && \
+        "${original_arguments[$((argument_index + 1))]-}" == "cdylib" ]]; then
+        argument_index=$((argument_index + 2))
+        continue
       fi
+      reject_cargo_invocation \
+        "rejected a Cargo-side compiler output override: ${argument}"
       ;;
     --offline)
       assert_reinforcing_offline_option
@@ -1190,10 +1166,35 @@ done
 privacy_sdk_assert_stock_cargo_manifest \
   "${IROHA_PRIVACY_SDK_ROOT}" "${selected_manifest}" "${PYTHON_BIN}" || exit 1
 
-# The authenticated Maturin argv was matched token-for-token above.
-if [[ "${command_name}" == "rustc" && "${cargo_argument_limit}" -lt "$((argument_count - 1))" && \
-  -z "${IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY:-}" ]]; then
-  reject_cargo_invocation "rejected caller-supplied rustc-side compiler arguments"
+# The Python build passes `-C strip=none` from python/iroha_native/pyproject.toml.
+# On Darwin, Maturin 1.15.0 adds one exact, authenticated install-name pair for
+# this abi3 module. Every other post-`--` rustc surface stays closed.
+if [[ "${command_name}" == "rustc" ]]; then
+  post_rustc_argument_count=$((argument_count - cargo_argument_limit - 1))
+  if [[ -n "${IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY:-}" && \
+    "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR}" == \
+      "1.99.1-aarch64-apple-darwin" ]]; then
+    if ! assert_authenticated_maturin_darwin_rustc_policy || \
+      [[ "${post_rustc_argument_count}" -ne 4 ]] || \
+      [[ "${original_arguments[$((cargo_argument_limit + 1))]-}" != "-C" ]] || \
+      [[ "${original_arguments[$((cargo_argument_limit + 2))]-}" != "strip=none" ]] || \
+      [[ "${original_arguments[$((cargo_argument_limit + 3))]-}" != "-C" ]] || \
+      [[ "${original_arguments[$((cargo_argument_limit + 4))]-}" != \
+        "${IROHA_PRIVACY_AUTHENTICATED_MATURIN_RUSTC_LINK_ARG:-}" ]]; then
+      reject_cargo_invocation \
+        "rejected unauthenticated Maturin Darwin rustc-side compiler arguments"
+    fi
+  elif [[ -n "${IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY:-}" ]]; then
+    if [[ "${post_rustc_argument_count}" -ne 2 ]] || \
+      [[ "${original_arguments[$((cargo_argument_limit + 1))]-}" != "-C" ]] || \
+      [[ "${original_arguments[$((cargo_argument_limit + 2))]-}" != "strip=none" ]]; then
+      reject_cargo_invocation \
+        "rejected unauthenticated Maturin rustc-side compiler arguments"
+    fi
+  elif [[ "${post_rustc_argument_count}" -gt 0 ]]; then
+    reject_cargo_invocation \
+      "rejected caller-supplied rustc-side compiler arguments"
+  fi
 fi
 
 arguments=()

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sys
+from collections import UserDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
@@ -36,6 +37,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 import iroha_torii_client as torii_module  # noqa: E402
 import iroha_torii_client.client as client_module  # noqa: E402
+from iroha_torii_client.errors import ToriiUnavailableError  # noqa: E402
 from iroha_torii_client import (  # noqa: E402  (import depends on sys.path mutation)
     ContractCallDraftIntent,
     ContractCallResponse,
@@ -69,7 +71,7 @@ CANONICAL_ASSET_DEFINITION_ID = "7EAD8EFYUx1aVKZPUU1fyKvr8dF1"
 CHECKSUM_INVALID_ASSET_DEFINITION_ID = "7EAD8EFYUx1aVKZPUU1fyKvr8dF2"
 CHECKSUM_VALID_NON_UUID_V4_ASSET_DEFINITION_ID = "7EAD8EFYV3tk2BtyQaGhqhATjFy7"
 OTHER_CANONICAL_ACCOUNT = (
-    "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
+    "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3"
 )
 CHECKSUM_VALID_NON_RFC4122_ASSET_DEFINITION_ID = "7EAD8EFYUx1bhNP18PQmxXsySxi6"
 _NATIVE_AMX_VALIDATOR_SET = [
@@ -109,6 +111,7 @@ def _contract_auth(
         signer=signer,
         timestamp_ms=4_102_444_801_000,
         nonce="public-contract-prepare-test",
+        public_key=bytes(32),
     )
 
 
@@ -262,6 +265,7 @@ def _governance_auth(captured: Optional[List[bytes]] = None) -> ToriiCanonicalRe
         signer=signer,
         timestamp_ms=4_102_444_801_000,
         nonce="low-python-governance-test",
+        public_key=bytes(32),
     )
 
 
@@ -629,14 +633,70 @@ def test_sorafs_orderbook_native_parsers_reject_noncanonical_wire_values() -> No
     with pytest.raises(ValueError, match="missing value"):
         ToriiClient._parse_sorafs_orderbook_order_record(order, context="order")
 
+
+@pytest.mark.parametrize(
+    ("read", "items", "cursor", "sample"),
+    [
+        (ToriiClient.get_sorafs_orderbook, "orders", "next_after_order_id", "order"),
+        (ToriiClient.list_sorafs_orderbook_trades, "trades", "next_after_trade_id", "trade"),
+        (ToriiClient.list_sorafs_orderbook_channels, "channels", "next_after_channel_id", "channel"),
+        (ToriiClient.list_sorafs_orderbook_receipts, "receipts", "next_after_receipt_id", "receipt"),
+        (ToriiClient.list_sorafs_orderbook_events, "events", "next_after", "finalized_event"),
+    ],
+)
+def test_sorafs_orderbook_page_contract(
+    read: Callable[..., Any], items: str, cursor: str, sample: str
+) -> None:
+    payloads = _sample_sorafs_orderbook_payloads()
     page = {
         "finalized_cursor": payloads["cursor"],
-        "orders": [payloads["order"]],
+        items: [payloads[sample]],
         "has_more": True,
-        "next_after_order_id": None,
+        cursor: None,
     }
+    payload = {"source": "finalized_chain", items: page}
+    if items == "orders":
+        payload["status"] = payloads["status"]
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+
+    resource = "book" if items == "orders" else items
+    session.queue(StubResponse())
+    with pytest.raises(RuntimeError, match=f"sorafs orderbook {resource} endpoint returned no payload"):
+        read(client, limit=3, headers={"X-Trace": resource})
+    call = session.calls[-1]
+    assert call["url"].endswith(f"/v1/sorafs/orderbook/{resource}")
+    assert call["params"] == {"limit": 3}
+    assert call["headers"]["X-Trace"] == resource
+
+    session.queue(StubResponse(payload=payload))
+    with pytest.raises(ValueError, match=rf"{items}\.{cursor} presence must match has_more"):
+        read(client)
+
+    event_cursor = dict(payloads["finalized_event"])
+    del event_cursor["event"]
+    page[cursor] = event_cursor if items == "events" else payloads["fixed"](0x11)
+    session.queue(StubResponse(payload=payload))
+    assert read(client) == payload
+
+    wrong_status = dict(payload)
+    if items == "orders":
+        del wrong_status["status"]
+    else:
+        wrong_status["status"] = payloads["status"]
+    session.queue(StubResponse(payload=wrong_status))
+    with pytest.raises(ValueError, match="missing status|unknown or retired status"):
+        read(client)
+
+    page["has_more"] = False
+    session.queue(StubResponse(payload=payload))
     with pytest.raises(ValueError, match="presence must match has_more"):
-        ToriiClient._parse_sorafs_orderbook_order_page(page, context="orders")
+        read(client)
+
+    page["next_after_id"] = page.pop(cursor)
+    session.queue(StubResponse(payload=payload))
+    with pytest.raises(ValueError, match=f"missing {cursor}; unknown or retired next_after_id"):
+        read(client)
 
 
 def test_expect_status_surfaces_error_envelope_details() -> None:
@@ -770,7 +830,7 @@ VPN_QUOTE_SESSION_ID = "44" * 16
 VPN_PAYMENT_HASH = "22" * 32
 VPN_METERING_KEY = "33" * 32
 VPN_LEASE_ID = VPN_QUOTE_ID
-VPN_HELPER_TICKET_HEX = "5356504e48543100" + "00" * 780
+VPN_HELPER_TICKET_HEX = "5356504e48543100" + "00" * 781
 VPN_RELAY_ID_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 VPN_RELAY_MLDSA65_PUBLIC_KEY_HEX = "55" * 1_952
 
@@ -919,6 +979,7 @@ def _vpn_auth(captured: List[bytes]) -> ToriiCanonicalRequestAuth:
         signer=signer,
         timestamp_ms=1_700_000_001_000,
         nonce="vpn-test-nonce",
+        public_key=bytes(32),
     )
 
 
@@ -1172,6 +1233,7 @@ def test_canonical_request_auth_rejects_padded_fields_before_send() -> None:
             body=b"{}",
             timestamp_ms=1,
             nonce="",
+            public_key=bytes(32),
         )
     with pytest.raises(ValueError, match="surrounding whitespace"):
         build_canonical_request_headers(
@@ -1183,6 +1245,7 @@ def test_canonical_request_auth_rejects_padded_fields_before_send() -> None:
             body=b"{}",
             timestamp_ms=1,
             nonce="nonce",
+            public_key=bytes(32),
         )
     session = RecordingSession()
     client = ToriiClient("https://node.test", session=session)
@@ -1198,19 +1261,20 @@ def test_canonical_request_auth_rejects_padded_fields_before_send() -> None:
                 signer=signer,
                 timestamp_ms=1,
                 nonce="nonce ",
+                public_key=bytes(32),
             ),
         )
     assert session.calls == []
 
 
-def test_vpn_session_accepts_exact_lowercase_788_byte_helper_ticket() -> None:
+def test_vpn_session_accepts_exact_lowercase_789_byte_helper_ticket() -> None:
     parsed = ToriiClient._parse_vpn_session(
         _vpn_session_payload(),
         context="vpn session response",
     )
 
     assert parsed.helper_ticket_hex == VPN_HELPER_TICKET_HEX
-    assert len(parsed.helper_ticket_hex) == 1576
+    assert len(parsed.helper_ticket_hex) == 1578
     assert parsed.relay_mldsa65_public_key_hex == VPN_RELAY_MLDSA65_PUBLIC_KEY_HEX
 
 
@@ -1259,11 +1323,13 @@ def test_vpn_trust_responses_reject_invalid_mldsa65_public_key(
 )
 def test_vpn_session_rejects_noncanonical_helper_ticket(helper_ticket_hex: str) -> None:
     payload = _vpn_session_payload()
+    # The unchanged session is accepted, so only the changed ticket can cause the refusal.
+    ToriiClient._parse_vpn_session(payload, context="vpn session response")
     payload["helper_ticket_hex"] = helper_ticket_hex
 
     with pytest.raises(
         RuntimeError,
-        match=r"helper_ticket_hex must contain exactly 1576 lowercase hexadecimal characters",
+        match=r"helper_ticket_hex must contain exactly 1578 lowercase hexadecimal characters",
     ):
         ToriiClient._parse_vpn_session(payload, context="vpn session response")
 
@@ -1890,6 +1956,13 @@ def _sponsored_fee_quote_fixture() -> tuple[Dict[str, Any], Dict[str, Any]]:
     return draft, quote
 
 
+# The witness a fee quote names, in its JSON form (spec section 11 item 10): the
+# RFC 8032 Ed25519 key committed by CANONICAL_OWNER. The uppercase payload
+# makes the lowercase rejection case distinct from the canonical witness.
+_FEE_QUOTE_KEY = "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"
+_FEE_QUOTE_WITNESS = {"kind": "Single", "payload": _FEE_QUOTE_KEY}
+
+
 def _authority_fee_quote_fixture() -> tuple[Dict[str, Any], Dict[str, Any]]:
     intent = _authority_fee_payment()
     draft = {"authority": CANONICAL_OWNER, "fee_payment": copy.deepcopy(intent)}
@@ -1939,19 +2012,151 @@ def test_fee_quote_posts_exact_payload_with_authority_signature() -> None:
         signer=lambda message: signed_messages.append(message) or b"signature",
         timestamp_ms=123,
         nonce="fee-quote-nonce",
+        public_key=bytes(32),
     )
     client = ToriiClient("https://node.test", session=session)
     draft = {"authority": CANONICAL_OWNER, "fee_payment": _authority_fee_payment()}
 
-    assert client.quote_fees(draft, canonical_auth=auth) == quote
+    assert client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS) == quote
 
     call = session.calls[0]
     assert call["url"] == "https://node.test/v1/fees/quote"
-    assert json.loads(call["data"].decode("utf-8")) == {"payload": draft}
+    assert json.loads(call["data"].decode("utf-8")) == {
+        "payload": draft,
+        "authority_witness": _FEE_QUOTE_WITNESS,
+    }
     assert call["headers"]["X-Iroha-Account"] == CANONICAL_OWNER_HEADER
     assert call["headers"]["X-Iroha-Timestamp-Ms"] == "123"
     assert call["headers"]["X-Iroha-Nonce"] == "fee-quote-nonce"
     assert len(signed_messages) == 1
+
+
+@pytest.mark.parametrize("changed_response", [False, True])
+def test_fee_quote_validates_the_payload_sent_before_a_signer_edit(
+    changed_response: bool,
+) -> None:
+    draft, quote = _authority_fee_quote_fixture()
+    if changed_response:
+        quote["intent"]["value"]["gas_limit"] = 42
+
+    def signer(_message: bytes) -> bytes:
+        draft["fee_payment"]["value"]["gas_limit"] = 42
+        return b"\x44" * 64
+
+    auth = ToriiCanonicalRequestAuth(
+        network_id=GOVERNANCE_NETWORK_ID,
+        account_id=CANONICAL_OWNER,
+        signer=signer,
+        public_key=bytes(32),
+    )
+    session = RecordingSession()
+    session.queue(StubResponse(payload=quote))
+    client = ToriiClient("https://node.test", session=session)
+    if changed_response:
+        with pytest.raises(RuntimeError, match="gas bound"):
+            client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS)
+    else:
+        assert client.quote_fees(
+            draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS
+        ) == quote
+    assert len(session.calls) == 1
+    sent = json.loads(session.calls[0]["data"])["payload"]
+    assert sent["fee_payment"]["value"]["gas_limit"] is None
+    assert draft["fee_payment"]["value"]["gas_limit"] == 42
+
+
+def test_fee_quote_returns_only_the_intent_and_evidence_it_validated() -> None:
+    draft, quote = _authority_fee_quote_fixture()
+
+    class ReusedQuote(UserDict):
+        reads = 0
+
+        def __getitem__(self, key: str) -> Any:
+            value = super().__getitem__(key)
+            if key == "intent":
+                self.reads += 1
+                if self.reads > 1:
+                    value["value"]["gas_limit"] = 42
+            return value
+
+    delegated = ReusedQuote(quote)
+    accepted = client_module.validate_fee_quote_response_for_draft(draft, delegated)
+    assert accepted["intent"]["value"]["gas_limit"] is None
+    assert delegated.reads == 1
+    delegated.data["components"].append({})
+    delegated.data["decision"]["value"]["program_revision"] = 7
+    assert accepted["components"] == []
+    assert accepted["decision"]["value"]["program_revision"] is None
+
+
+def test_fee_routes_name_the_operation_when_https_is_missing() -> None:
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+    draft, _ = _authority_fee_quote_fixture()
+    signatures: List[bytes] = []
+    auth = _governance_auth(signatures)
+
+    with pytest.raises(RuntimeError, match="quote_fees.*HTTPS"):
+        client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS)
+    with pytest.raises(RuntimeError, match="get_fee_sponsor_program.*HTTPS"):
+        client.get_fee_sponsor_program(f"{CANONICAL_OWNER}/retail", canonical_auth=auth)
+    assert not session.calls
+    assert not signatures
+
+
+@pytest.mark.parametrize("operation", ["quote", "program"])
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("direct", None),
+        ("redirected", "redirect"),
+        ("other-target", "URL"),
+        ("reject", "reject-code"),
+        ("empty-reject", "reject-code"),
+    ],
+)
+def test_fee_routes_require_a_direct_consistent_response(operation, case, reason) -> None:
+    class FeeSession(RecordingSession):
+        def send(self, request, **kwargs):
+            response = super().send(request, **kwargs)
+            if case == "redirected":
+                response.history = [StubResponse(status_code=307)]
+            elif case == "other-target":
+                response.url = "https://other.test/v1/fees/quote"
+            elif case in {"reject", "empty-reject"}:
+                response.headers["X-Iroha-Reject-Code"] = "queue_full" if case == "reject" else ""
+            return response
+
+    session = FeeSession()
+    session.params["region"] = "North East"
+    draft, quote = _authority_fee_quote_fixture()
+    program = {
+        "id": {"sponsor": CANONICAL_OWNER, "name": "retail"},
+        "payout_account": CANONICAL_OWNER,
+        "lifecycle": {"state": "active", "value": None},
+    }
+    response = StubResponse(payload=quote if operation == "quote" else program)
+    session.queue(response)
+    client = ToriiClient("https://NODE.test", session=session)
+
+    def read():
+        if operation == "quote":
+            return client.quote_fees(
+                draft, canonical_auth=_governance_auth(), authority_witness=_FEE_QUOTE_WITNESS
+            )
+        return client.get_fee_sponsor_program(
+            f"{CANONICAL_OWNER}/retail", canonical_auth=_governance_auth()
+        )
+
+    if reason is None:
+        assert read() == (quote if operation == "quote" else program)
+    else:
+        with pytest.raises(RuntimeError, match=reason):
+            read()
+    assert response.was_closed
+    assert len(session.calls) == 1
+    assert session.calls[0]["allow_redirects"] is False
+    assert session.calls[0]["url"].endswith("?region=North+East")
 
 
 def test_fee_quote_accepts_parameterized_json_media_type() -> None:
@@ -1966,6 +2171,7 @@ def test_fee_quote_accepts_parameterized_json_media_type() -> None:
     result = ToriiClient("https://node.test", session=session).quote_fees(
         draft,
         canonical_auth=_governance_auth(),
+        authority_witness=_FEE_QUOTE_WITNESS,
     )
 
     assert result == quote
@@ -2004,6 +2210,7 @@ def test_fee_quote_rejects_non_json_whole_field_media_type(
         ToriiClient("https://node.test", session=session).quote_fees(
             draft,
             canonical_auth=_governance_auth(),
+            authority_witness=_FEE_QUOTE_WITNESS,
         )
     assert response.was_closed
 
@@ -2023,15 +2230,17 @@ def test_fee_quote_uses_controller_identity_and_allows_alias_auth() -> None:
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=alternate_owner,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
-    assert client.quote_fees(draft, canonical_auth=alternate_auth) == quote
+    assert client.quote_fees(draft, canonical_auth=alternate_auth, authority_witness=_FEE_QUOTE_WITNESS) == quote
 
     alias_auth = ToriiCanonicalRequestAuth(
         network_id=GOVERNANCE_NETWORK_ID,
         account_id="payer@taira",
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
-    assert client.quote_fees(draft, canonical_auth=alias_auth) == quote
+    assert client.quote_fees(draft, canonical_auth=alias_auth, authority_witness=_FEE_QUOTE_WITNESS) == quote
     assert session.calls[1]["headers"]["X-Iroha-Account"] == "payer@taira"
     assert session.calls[0]["stream"] is True
     assert first_response.was_closed
@@ -2081,10 +2290,11 @@ def test_fee_quote_rejects_non_exact_bounded_json_response(
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(RuntimeError, match=pattern):
-        client.quote_fees(_authority_fee_quote_fixture()[0], canonical_auth=auth)
+        client.quote_fees(_authority_fee_quote_fixture()[0], canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS)
     assert response.was_closed
 
 
@@ -2104,13 +2314,14 @@ def test_fee_quote_enforces_actual_response_body_ceiling(extra_byte: bool) -> No
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     if extra_byte:
         with pytest.raises(RuntimeError, match="65536-byte size bound"):
-            client.quote_fees(draft, canonical_auth=auth)
+            client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS)
     else:
-        assert client.quote_fees(draft, canonical_auth=auth) == quote
+        assert client.quote_fees(draft, canonical_auth=auth, authority_witness=_FEE_QUOTE_WITNESS) == quote
     assert response.was_closed
 
 
@@ -2401,12 +2612,14 @@ def test_fee_quote_rejects_authority_substitution_before_dispatch() -> None:
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=OTHER_CANONICAL_ACCOUNT,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(ValueError, match="must identify the payload authority"):
         client.quote_fees(
             {"authority": CANONICAL_OWNER},
             canonical_auth=auth,
+            authority_witness=_FEE_QUOTE_WITNESS,
         )
 
     assert session.calls == []
@@ -2450,12 +2663,14 @@ def test_fee_quote_rejects_substituted_selection(
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(RuntimeError, match="changed the requested payer"):
         client.quote_fees(
             {"authority": CANONICAL_OWNER, "fee_payment": requested},
             canonical_auth=auth,
+            authority_witness=_FEE_QUOTE_WITNESS,
         )
 
 
@@ -2477,6 +2692,7 @@ def test_fee_sponsor_program_lookup_is_account_signed_and_exact() -> None:
         signer=lambda _message: b"signature",
         timestamp_ms=124,
         nonce="program-lookup-nonce",
+        public_key=bytes(32),
     )
     client = ToriiClient("https://node.test", session=session)
 
@@ -2540,6 +2756,7 @@ def test_fee_sponsor_program_lookup_pins_sponsor_by_controller_identity() -> Non
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     result = client.get_fee_sponsor_program(
@@ -2569,6 +2786,7 @@ def test_fee_sponsor_program_lookup_rejects_substituted_response_id() -> None:
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(RuntimeError, match="does not match the requested program"):
@@ -3207,10 +3425,13 @@ def test_pipeline_status_finality_helpers_require_exact_authoritative_state(
     applied: bool,
     failure: bool,
 ) -> None:
+    status: dict[str, object] = {"kind": kind}
+    if kind == "Applied" and resolved_from == "state":
+        status["block_height"] = 7
     parsed = ToriiClient._parse_pipeline_status_response(
         {
             "hash": "cd" * 32,
-            "status": {"kind": kind},
+            "status": status,
             "scope": scope,
             "resolved_from": resolved_from,
         },
@@ -3249,8 +3470,26 @@ def test_pipeline_status_parser_rejects_retired_detail_fields(
         )
 
 
-@pytest.mark.parametrize("block_height", [None, 0, -1, True, 1.5])
-def test_pipeline_status_parser_rejects_non_positive_or_non_integer_height(
+@pytest.mark.parametrize("scope", ["global", "local"])
+def test_pipeline_status_state_applied_needs_block_height(scope: str) -> None:
+    from iroha_torii_client.client import PipelineTransactionStatus, PipelineTransactionStatusResponse
+
+    payload = {
+        "hash": "cd" * 32,
+        "status": {"kind": "Applied"},
+        "scope": scope,
+        "resolved_from": "state",
+    }
+    with pytest.raises(RuntimeError, match="block_height"):
+        ToriiClient._parse_pipeline_status_response(payload, context="pipeline status")
+    response = PipelineTransactionStatusResponse(
+        "cd" * 32, PipelineTransactionStatus("Applied", None), scope, "state"
+    )
+    assert not response.is_authoritatively_applied
+
+
+@pytest.mark.parametrize("block_height", [None, 0, -1, True, 1.5, 1 << 64])
+def test_pipeline_status_parser_rejects_invalid_wire_height(
     block_height: object,
 ) -> None:
     payload = {
@@ -3829,7 +4068,7 @@ def test_governance_selectors_reject_before_transport(selector: str) -> None:
         lambda: client.get_governance_locks(selector, canonical_auth=_governance_auth()),
         lambda: client.get_governance_referendum(selector, canonical_auth=_governance_auth()),
         lambda: client.get_governance_tally(selector, canonical_auth=_governance_auth()),
-        lambda: client.submit_plain_ballot(
+        lambda: client.draft_plain_ballot(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             referendum_id=selector,
@@ -3839,7 +4078,7 @@ def test_governance_selectors_reject_before_transport(selector: str) -> None:
             direction="Aye",
             canonical_auth=_governance_auth(),
         ),
-        lambda: client.submit_zk_ballot_v1(
+        lambda: client.draft_zk_ballot_v1(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             election_id=selector,
@@ -4227,12 +4466,13 @@ def test_list_telemetry_peers_info_rejects_camelcase_config_fields() -> None:
 
 def test_get_health_status_returns_plain_text() -> None:
     session = RecordingSession()
-    session.queue(StubResponse(text="Healthy"))
+    session.queue(StubResponse(text="Healthy", headers={"Content-Type": "text/plain; charset=utf-8"}))
     client = ToriiClient("http://node.test", session=session)
 
     assert client.get_health_status() == "Healthy"
-    assert session.calls[0]["url"].endswith("/v1/health")
+    assert session.calls[0]["url"] == "http://node.test/health"
     assert session.calls[0]["method"] == "GET"
+    assert session.calls[0]["headers"]["Accept"] == "text/plain"
 
 
 def test_retired_runtime_upgrade_manifest_surface_is_absent() -> None:
@@ -4253,14 +4493,40 @@ def test_retired_runtime_upgrade_manifest_surface_is_absent() -> None:
     assert "GovernanceRuntimeUpgradeManifest" not in torii_module.__all__
 
 
-def test_get_node_version_returns_string() -> None:
+def test_get_node_version_returns_signed_block_wire_version_as_text() -> None:
     session = RecordingSession()
-    session.queue(StubResponse(text="2.1.0-dev"))
+    session.queue(StubResponse(text="1", headers={"Content-Type": "text/plain; charset=utf-8"}))
     client = ToriiClient("http://node.test", session=session)
 
-    assert client.get_node_version() == "2.1.0-dev"
-    assert session.calls[0]["url"].endswith("/v1/version")
+    assert client.get_node_version() == "1"
+    assert session.calls[0]["url"] == "http://node.test/v1/api/version"
     assert session.calls[0]["method"] == "GET"
+    assert session.calls[0]["headers"]["Accept"] == "text/plain, application/json"
+
+
+def test_get_node_version_rejects_unapplied_genesis() -> None:
+    session = RecordingSession()
+    session.queue(StubResponse(503, text="genesis not applied"))
+    client = ToriiClient("http://node.test", session=session)
+
+    with pytest.raises(ToriiUnavailableError) as error:
+        client.get_node_version()
+    assert error.value.status == 503
+    assert [call["url"] for call in session.calls] == ["http://node.test/v1/api/version"]
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("get_health_status", "/health"), ("get_node_version", "/v1/api/version")],
+)
+def test_plain_text_probes_reject_empty_responses(method: str, path: str) -> None:
+    session = RecordingSession()
+    session.queue(StubResponse(text=" \r\n"))
+    client = ToriiClient("http://node.test", session=session)
+
+    with pytest.raises(RuntimeError, match=f"^{path} response was empty$"):
+        getattr(client, method)()
+    assert [call["url"] for call in session.calls] == ["http://node.test" + path]
 
 
 def test_get_time_now_parses_snapshot() -> None:
@@ -4340,65 +4606,55 @@ def test_get_time_status_parses_histogram_payload() -> None:
     assert call["headers"]["Accept"] == "application/json"
 
 
-def test_get_explorer_account_qr_parses_payload_and_params() -> None:
+@pytest.fixture
+def explorer_qr_payload() -> Dict[str, Any]:
+    path = PACKAGE_ROOT.parent / "fixtures/account/id_commitment_qr_vectors.json"
+    vectors = json.loads(path.read_text(encoding="utf-8"))
+    sample = vectors["svg_sample"]
+    symbol = next(
+        s for s in vectors["symbols"]
+        if s["case_id"] == sample["case_id"] and s["sentinel"] == sample["sentinel"]
+    )
+    return {
+        "canonical_id": symbol["literal"],
+        "literal": symbol["literal"],
+        "network_prefix": 753,
+        "error_correction": "M",
+        "modules": 192,
+        "qr_version": symbol["version"],
+        "svg": sample["svg"],
+    }
+
+
+def test_get_explorer_account_qr_parses_payload_and_params(explorer_qr_payload) -> None:
     session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "canonical_id": CANONICAL_OWNER,
-                "literal": CANONICAL_OWNER,
-                "network_prefix": 26,
-                "error_correction": "quartile",
-                "modules": 33,
-                "qr_version": 5,
-                "svg": "<svg></svg>",
-            }
-        )
-    )
+    session.queue(StubResponse(payload=explorer_qr_payload))
     client = ToriiClient("http://node.test", session=session)
+    account_id = explorer_qr_payload["canonical_id"]
 
-    qr = client.get_explorer_account_qr(CANONICAL_OWNER)
+    qr = client.get_explorer_account_qr(account_id)
 
-    assert qr == ExplorerAccountQr(
-        canonical_id=CANONICAL_OWNER,
-        literal=CANONICAL_OWNER,
-        network_prefix=26,
-        error_correction="quartile",
-        modules=33,
-        qr_version=5,
-        svg="<svg></svg>",
-    )
+    assert qr == ExplorerAccountQr(**explorer_qr_payload)
     call = session.calls[0]
     assert call["method"] == "GET"
-    assert call["url"].endswith(f"/v1/explorer/accounts/{quote(CANONICAL_OWNER, safe='')}/qr")
+    assert call["url"].endswith(f"/v1/explorer/accounts/{quote(account_id, safe='')}/qr")
     assert call["params"] == {}
     assert call["headers"]["Accept"] == "application/json"
     assert all(not name.lower().startswith("x-iroha-") for name in call["headers"])
 
 
-def test_get_explorer_account_qr_optionally_signs_exact_final_path() -> None:
+def test_get_explorer_account_qr_optionally_signs_exact_final_path(explorer_qr_payload) -> None:
     session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "canonical_id": CANONICAL_OWNER,
-                "literal": CANONICAL_OWNER,
-                "network_prefix": 26,
-                "error_correction": "quartile",
-                "modules": 33,
-                "qr_version": 5,
-                "svg": "<svg></svg>",
-            }
-        )
-    )
+    session.queue(StubResponse(payload=explorer_qr_payload))
+    account_id = explorer_qr_payload["canonical_id"]
     captured: List[bytes] = []
     auth = _governance_auth(captured)
     client = ToriiClient("https://node.test", session=session)
 
-    qr = client.get_explorer_account_qr(CANONICAL_OWNER, canonical_auth=auth)
+    qr = client.get_explorer_account_qr(account_id, canonical_auth=auth)
 
-    exact_path = f"/v1/explorer/accounts/{quote(CANONICAL_OWNER, safe='')}/qr"
-    assert qr.canonical_id == CANONICAL_OWNER
+    exact_path = f"/v1/explorer/accounts/{quote(account_id, safe='')}/qr"
+    assert qr.canonical_id == account_id
     assert captured == [
         canonical_network_request_signature_message(
             auth.network_id,
@@ -4416,63 +4672,69 @@ def test_get_explorer_account_qr_optionally_signs_exact_final_path() -> None:
     assert "X-Iroha-Signature" in call["headers"]
 
 
-def test_get_explorer_account_qr_accepts_account_alias_path_literal() -> None:
+def test_get_explorer_account_qr_requires_i105_before_http() -> None:
     session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "canonical_id": CANONICAL_OWNER,
-                "literal": "operator@banka.universal",
-                "network_prefix": 26,
-                "error_correction": "quartile",
-                "modules": 33,
-                "qr_version": 5,
-                "svg": "<svg></svg>",
-            }
-        )
-    )
     client = ToriiClient("http://node.test", session=session)
-
-    qr = client.get_explorer_account_qr("operator@banka.universal")
-
-    assert qr.literal == "operator@banka.universal"
-    call = session.calls[0]
-    assert call["method"] == "GET"
-    assert call["url"].endswith("/v1/explorer/accounts/operator%40banka.universal/qr")
-    assert call["params"] == {}
+    for invalid in ("operator@banka.universal", "operator@universal", " " + CANONICAL_OWNER):
+        with pytest.raises(ValueError):
+            client.get_explorer_account_qr(invalid)
+    assert session.calls == []
 
 
-def test_get_explorer_account_qr_normalizes_payload_variants() -> None:
+def test_get_explorer_account_qr_binds_request_and_rejects_duplicate_keys(explorer_qr_payload) -> None:
     session = RecordingSession()
-    session.queue(
-        StubResponse(
-            payload={
-                "canonicalId": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-                "literal": "sorabobacct",
-                "networkPrefix": 27,
-                "errorCorrection": "medium",
-                "modules": 41,
-                "qrVersion": 7,
-                "svg": "<svg/>",
-            }
-        )
-    )
     client = ToriiClient("http://node.test", session=session)
+    session.queue(StubResponse(payload=explorer_qr_payload))
+    with pytest.raises(ValueError, match="requested account"):
+        client.get_explorer_account_qr(CANONICAL_OWNER)
+    duplicate = b'{"modules":192,' + json.dumps(explorer_qr_payload).encode()[1:]
+    session.queue(StubResponse(raw=duplicate))
+    with pytest.raises(ValueError, match="duplicate"):
+        client.get_explorer_account_qr(explorer_qr_payload["canonical_id"])
 
-    qr = client.get_explorer_account_qr("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
 
-    assert qr == ExplorerAccountQr(
-        canonical_id="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-        literal="sorabobacct",
-        network_prefix=27,
-        error_correction="medium",
-        modules=41,
-        qr_version=7,
-        svg="<svg/>",
-    )
-    call = session.calls[0]
-    assert call["params"] == {}
-    assert call["headers"]["Accept"] == "application/json"
+def test_get_explorer_account_qr_refuses_alternate_shapes(explorer_qr_payload) -> None:
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+    account_id = explorer_qr_payload["canonical_id"]
+    camel_case = dict(explorer_qr_payload)
+    camel_case["canonicalId"] = camel_case.pop("canonical_id")
+    for payload in (
+        camel_case,
+        {**explorer_qr_payload, "extra": True},
+        {**explorer_qr_payload, "literal": "operator@banka.universal"},
+        {**explorer_qr_payload, "network_prefix": 0},
+        {**explorer_qr_payload, "network_prefix": "753"},
+        {**explorer_qr_payload, "error_correction": "medium"},
+        {**explorer_qr_payload, "modules": 192.0},
+        {**explorer_qr_payload, "qr_version": "7"},
+        {**explorer_qr_payload, "qr_version": 8},
+        {**explorer_qr_payload, "svg": "<svg-malformed></svg>"},
+    ):
+        session.queue(StubResponse(payload=payload))
+        with pytest.raises((TypeError, ValueError)):
+            client.get_explorer_account_qr(account_id)
+
+
+def test_get_explorer_account_qr_rejects_invalid_svg_layout(explorer_qr_payload) -> None:
+    session = RecordingSession()
+    client = ToriiClient("http://node.test", session=session)
+    svg = explorer_qr_payload["svg"]
+    total = 25 + 4 * explorer_qr_payload["qr_version"]
+    first = "M4,4h1v1h-1z"
+    for changed in (
+        svg.replace(f'viewBox="0 0 {total} {total}"', 'viewBox="0 0 99 99"'),
+        svg.replace('height="192"', 'height="193"'),
+        svg.replace("#FFFFFF", "#FF0000"),
+        re.sub(r'<path d="[^"]+"', '<path d=""', svg),
+        svg.replace("</svg>", "<rect/></svg>"),
+        svg.replace(first, "M3,4h1v1h-1z", 1),
+        svg.replace(first, first + first, 1),
+        svg.replace(first, "M6,4h1v1h-1z", 1),
+    ):
+        session.queue(StubResponse(payload={**explorer_qr_payload, "svg": changed}))
+        with pytest.raises(ValueError, match="QR"):
+            client.get_explorer_account_qr(explorer_qr_payload["canonical_id"])
 
 
 def test_get_node_capabilities_parses_snapshot() -> None:
@@ -4594,16 +4856,16 @@ def test_mock_server_advertises_current_data_model_version() -> None:
         )
         response.raise_for_status()
 
-        assert response.json()["data_model_version"] == 4
+        assert response.json()["data_model_version"] == 5
     finally:
         server.stop()
 
 
-def test_mock_server_pipeline_receipt_keeps_explicit_signed_hash_slot() -> None:
+def test_mock_server_pipeline_receipt_binds_both_hashes() -> None:
     server = ToriiMockServer().start()
     try:
         base_url = server.base_url.rstrip("/")
-        transaction_hash = "a" * 64
+        transaction_hash = "ab" * 32
         config = requests.post(
             f"{base_url}/__mock__/pipeline/config",
             json={
@@ -4621,9 +4883,10 @@ def test_mock_server_pipeline_receipt_keeps_explicit_signed_hash_slot() -> None:
         response.raise_for_status()
 
         payload = response.json()["payload"]
-        assert payload["entrypoint_hash"] == transaction_hash
-        assert "signed_transaction_hash" in payload
-        assert payload["signed_transaction_hash"] is None
+        assert response.headers["x-iroha-entrypoint-hash"] == transaction_hash
+        assert response.headers["x-iroha-signed-transaction-hash"] == transaction_hash
+        assert payload["entrypoint_hash"] == _canonical_hash(0xAB)
+        assert payload["signed_transaction_hash"] == payload["entrypoint_hash"]
 
         status = requests.get(
             f"{base_url}/v1/pipeline/transactions/status",
@@ -4939,7 +5202,6 @@ def test_runtime_metrics_parser_rejects_retired_and_malformed_counters(
 
 _RUNTIME_SELECTION_ID = "5a" * 32
 _RUNTIME_SUCCESSOR_ID = "6b" * 32
-_RUNTIME_COMMITTEE_DIGEST = "7c" * 32
 _RUNTIME_PROPOSAL_WIRE_ID = "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal"
 
 
@@ -4972,6 +5234,7 @@ def _runtime_change_set_item(
                 "ms": 1_209_600_000,
                 "approval_cushion_ms": 86_400_000,
             },
+            "support_window_blocks": 10_800,
             "attestations": [],
         },
     }
@@ -4991,7 +5254,6 @@ def _runtime_upgrades_payload(*items: Dict[str, Any]) -> Dict[str, Any]:
             "completion_closures": [],
         },
         "committee": list(_NATIVE_AMX_VALIDATOR_SET),
-        "committee_digest_hex": _RUNTIME_COMMITTEE_DIGEST,
         "items": list(items),
     }
 
@@ -5157,6 +5419,7 @@ def test_list_runtime_upgrades_parses_selection_and_change_sets() -> None:
         _runtime_change_set_item("bb" * 32, 120, {"kind": "Scheduled"}),
         _runtime_change_set_item("cc" * 32, 140, {"kind": "Cancelled", "content": 101}),
     )
+    payload["items"][0]["record"]["support_window_blocks"] = 1 << 63
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
     client = ToriiClient(
@@ -5171,9 +5434,11 @@ def test_list_runtime_upgrades_parses_selection_and_change_sets() -> None:
     assert snapshot.selection_id_hex == _RUNTIME_SELECTION_ID
     assert snapshot.selection == payload["selection"]
     assert snapshot.committee == _NATIVE_AMX_VALIDATOR_SET
-    assert snapshot.committee_digest_hex == _RUNTIME_COMMITTEE_DIGEST
+    assert not hasattr(snapshot, "committee_digest_hex")
     assert [item.id_hex for item in snapshot.items] == ["aa" * 32, "bb" * 32, "cc" * 32]
     scheduled, scheduled_without_content, cancelled = snapshot.items
+    assert scheduled.support_window_blocks == 1 << 63
+    assert cancelled.support_window_blocks == 10_800
     assert scheduled.status == RuntimeChangeSetStatus(kind="Scheduled", height=None)
     assert scheduled_without_content.status == RuntimeChangeSetStatus(
         kind="Scheduled", height=None
@@ -5240,13 +5505,29 @@ def _retired_manifest_record(payload: Dict[str, Any]) -> None:
             r"committee\[0\] must be an exact canonical public-key multihash",
         ),
         (
-            lambda payload: payload.__setitem__("committee_digest_hex", "7C" * 32),
-            "committee_digest_hex must be an exact lowercase 32-byte hex string",
+            lambda payload: payload.__setitem__("committee_digest_hex", "7c" * 32),
+            "contains unsupported fields: committee_digest_hex",
         ),
         (lambda payload: payload["items"].reverse(), "ordered by effective height, then id"),
         (
             lambda payload: payload["items"].append(copy.deepcopy(payload["items"][-1])),
             "must be unique",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].pop("support_window_blocks"),
+            "missing required fields: support_window_blocks",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].__setitem__("support_window_blocks", 0),
+            "support_window_blocks must be positive",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].__setitem__("support_window_blocks", True),
+            "support_window_blocks must be an unsigned 64-bit JSON integer",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].__setitem__("support_window_blocks", 1 << 64),
+            "support_window_blocks must be an unsigned 64-bit JSON integer",
         ),
         (
             lambda payload: payload["items"][0]["record"]["change_set"].__setitem__(
@@ -5469,7 +5750,7 @@ def test_get_uaid_portfolio_rejects_invalid_lsb() -> None:
 
 def test_get_uaid_bindings_fetches_dataspace_accounts() -> None:
     uaid_literal = "uaid:" + "bb" * 32
-    second_account = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
+    second_account = "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3"
     session = RecordingSession()
     session.queue(
         StubResponse(
@@ -5480,7 +5761,7 @@ def test_get_uaid_bindings_fetches_dataspace_accounts() -> None:
                         "dataspace_id": 9,
                         "dataspace_alias": "alpha",
                         "accounts": [
-                            "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+                            "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
                             second_account,
                         ],
                     }
@@ -5493,7 +5774,7 @@ def test_get_uaid_bindings_fetches_dataspace_accounts() -> None:
     bindings = client.get_uaid_bindings(uaid_literal)
 
     assert bindings.dataspaces[0].accounts == [
-        "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+        "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
         second_account,
     ]
     assert session.calls[0]["params"] == {}
@@ -5511,7 +5792,7 @@ def test_get_uaid_bindings_rejects_padded_account() -> None:
                         "dataspace_id": 9,
                         "dataspace_alias": "alpha",
                         "accounts": [
-                            " sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+                            " soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
                         ],
                     }
                 ],
@@ -5540,7 +5821,7 @@ def _uaid_manifests_payload(uaid_literal: str) -> Dict[str, Any]:
                     "revocation": {"epoch": 44, "reason": "duplicate"},
                 },
                 "accounts": [
-                    "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+                    "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
                 ],
                 "manifest": {
                     "version": 1,
@@ -6560,7 +6841,7 @@ def test_contract_prepare_signs_exact_public_request_and_requires_matching_autho
     expected = client_module.build_canonical_request_headers(
         account_id=auth.account_id, network_id=auth.network_id, method="POST",
         path="/v1/contracts/call", body=call["data"], signer=lambda message: b"\x44" * 64,
-        timestamp_ms=auth.timestamp_ms, nonce=auth.nonce,
+        timestamp_ms=auth.timestamp_ms, nonce=auth.nonce, public_key=auth.public_key,
     )
     for field, value in expected.items():
         assert call["headers"][field] == value
@@ -6937,3 +7218,59 @@ def test_sccp_evidence_response_errors_preserve_original_codec_cause(
     with pytest.raises(RuntimeError, match="sumeragi evidence listing.items") as raised:
         _read_sccp_evidence(source)
     assert isinstance(raised.value.__cause__, cause)
+
+
+@pytest.mark.parametrize(
+    "witness",
+    [
+        None,
+        _FEE_QUOTE_KEY,
+        {"kind": "single", "payload": _FEE_QUOTE_KEY},
+        {"kind": "Single", "payload": _FEE_QUOTE_KEY.lower()},
+        {"kind": "Single", "payload": _FEE_QUOTE_KEY + "00"},
+        {"kind": "Single", "payload": "ed011f" + "AB" * 31},
+        {"kind": "Single", "payload": _FEE_QUOTE_KEY, "extra": True},
+        {"kind": "Multisig", "payload": {"version": 1, "threshold": 2,
+                                         "members": [{"public_key": _FEE_QUOTE_KEY, "weight": 1}]}},
+        {"kind": "Multisig", "payload": {"version": 1, "threshold": 1,
+                                         "members": [{"public_key": _FEE_QUOTE_KEY, "weight": True}]}},
+    ],
+)
+def test_fee_quote_requires_a_well_formed_authority_witness(witness: Any) -> None:
+    session = RecordingSession()
+    client = ToriiClient("https://node.test", session=session)
+    # A W3 refusal is an AuthorityWitnessError (a ValueError); a shape refusal a TypeError.
+    with pytest.raises((TypeError, ValueError), match="quote_fees.authority_witness"):
+        client.quote_fees(
+            _authority_fee_quote_fixture()[0],
+            canonical_auth=_governance_auth(),
+            authority_witness=witness,
+        )
+    assert session.calls == []
+
+
+def test_fee_quote_names_a_multisig_witness_canonically() -> None:
+    from iroha_torii_client._authority_witness import (
+        AuthorityWitnessMember,
+        multisig_authority_witness,
+    )
+
+    draft, quote = _authority_fee_quote_fixture()
+    session = RecordingSession()
+    session.queue(StubResponse(payload=quote))
+    witness = {
+        "kind": "Multisig",
+        "payload": {"version": 1, "threshold": 1, "members": [{"public_key": _FEE_QUOTE_KEY, "weight": 1}]},
+    }
+    assert ToriiClient("https://node.test", session=session).quote_fees(
+        draft, canonical_auth=_governance_auth(), authority_witness=witness
+    ) == quote
+    assert json.loads(session.calls[0]["data"].decode("utf-8"))["authority_witness"] == witness
+    typed = multisig_authority_witness(
+        1, 1, [AuthorityWitnessMember("ed25519", bytes.fromhex(_FEE_QUOTE_KEY[6:]), 1)]
+    )
+    session.queue(StubResponse(payload=quote))
+    ToriiClient("https://node.test", session=session).quote_fees(
+        draft, canonical_auth=_governance_auth(), authority_witness=typed
+    )
+    assert json.loads(session.calls[1]["data"].decode("utf-8"))["authority_witness"] == witness

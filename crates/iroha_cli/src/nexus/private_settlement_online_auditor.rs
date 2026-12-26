@@ -1006,7 +1006,7 @@ mod tests {
         block::BlockHeader,
         nexus::{
             PrivateSettlementAuditPolicyBodyV1, PrivateSettlementAuditorV1,
-            PrivateSettlementHybridPublicKeyV1,
+            PrivateSettlementCapsulePaddingV1, PrivateSettlementHybridPublicKeyV1,
         },
     };
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
@@ -1126,6 +1126,7 @@ mod tests {
                 activation_height: 1,
                 retirement_height: None,
                 min_approvals: 1,
+                capsule_padding: PrivateSettlementCapsulePaddingV1::KiB16,
                 auditors: vec![PrivateSettlementAuditorV1 {
                     auditor_id: AccountId::new(signing.public_key().clone()),
                     signing_key: signing.public_key().clone(),

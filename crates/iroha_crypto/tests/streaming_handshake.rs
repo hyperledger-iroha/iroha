@@ -1217,10 +1217,6 @@ fn streaming_session_rejects_all_zero_embedded_kyber_public_key() {
 }
 #[test]
 fn kyber_key_update_roundtrip() {
-    if cfg!(feature = "sm") {
-        eprintln!("skipping kyber_key_update_roundtrip under sm feature");
-        return;
-    }
     let publisher_keys = checked_ed25519_streaming_keypair();
     let viewer_keypair = checked_ed25519_streaming_keypair();
     let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
@@ -2182,10 +2178,6 @@ fn restore_from_snapshot_rejects_kyber_remote_fingerprint_drift() {
 }
 #[test]
 fn kyber_content_key_update_roundtrip() {
-    if cfg!(feature = "sm") {
-        eprintln!("skipping kyber_content_key_update_roundtrip under sm feature");
-        return;
-    }
     let publisher_keys = checked_ed25519_streaming_keypair();
     let viewer_keys = checked_ed25519_streaming_keypair();
     let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
@@ -2489,10 +2481,6 @@ fn kyber_process_remote_key_update_rejects_replay() {
 }
 #[test]
 fn kyber_content_key_update_rejects_truncated_payload() {
-    if cfg!(feature = "sm") {
-        eprintln!("skipping kyber_content_key_update_rejects_truncated_payload under sm feature");
-        return;
-    }
     let publisher_keys = checked_ed25519_streaming_keypair();
     let viewer_keys = checked_ed25519_streaming_keypair();
     let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();
@@ -2557,10 +2545,6 @@ fn kyber_content_key_update_rejects_truncated_payload() {
 }
 #[test]
 fn kyber_content_key_update_rejects_id_regression() {
-    if cfg!(feature = "sm") {
-        eprintln!("skipping kyber_content_key_update_rejects_id_regression under sm feature");
-        return;
-    }
     let publisher_keys = checked_ed25519_streaming_keypair();
     let viewer_keys = checked_ed25519_streaming_keypair();
     let (publisher_hpke_public, publisher_hpke_secret) = mlkem_keypair_bytes();

@@ -18,7 +18,13 @@ pub fn attempt(error: PrivateSettlementPolicyParameterErrorV1) -> ExecutionAttem
     }
 }
 
-/// Read the immutable baseline only when the exact committed extension is absent.
+/// Read the committed private-settlement policy and validate its protocol binding.
+///
+/// Supply the parameters and private-note protocol from the same committed height.
+/// Only an absent extension selects the immutable baseline.
+///
+/// # Errors
+/// A local codec refusal defers the read. A malformed or inconsistent policy is rejected.
 pub fn read(
     parameters: &Parameters,
     protocol: Option<&PrivacyProtocolPolicyV1>,

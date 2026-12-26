@@ -5,7 +5,11 @@ use axum::{Router, routing::post};
 use base64::Engine as _;
 use http_body_util::BodyExt as _;
 use iroha_core::{queue::Queue, state::World};
-use iroha_data_model::{account::AccountId, transaction::TransactionBuilder};
+use iroha_data_model::{
+    Registrable,
+    account::{Account, AccountController, AccountId},
+    transaction::TransactionBuilder,
+};
 use iroha_primitives::nonzero;
 use iroha_torii::NoritoJson;
 use norito::json;
@@ -16,19 +20,36 @@ fn checked_vk_post_authority_fixture() -> iroha_crypto::KeyPair {
         .expect("generate checked ZK VK POST authority fixture keypair")
 }
 #[test]
-fn vk_post_authority_fixture_uses_checked_ed25519_key_generation() {
+fn vk_post_authority_fixture_uses_checked_default_key_generation() {
+    // The authority only names the account of unsigned drafts and signs nothing on a chain,
+    // so it keeps the default algorithm.
     let key_pair = checked_vk_post_authority_fixture();
     let algorithm = key_pair
         .public_key()
         .try_algorithm()
         .expect("fixture VK POST public key has a valid algorithm");
-    assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
+    assert_eq!(algorithm, iroha_crypto::Algorithm::default());
 }
 #[tokio::test]
 async fn vk_register_update_return_unsigned_local_signing_drafts() {
+    // Neither route takes a public key. Its fee quote needs the authority's
+    // recorded controller, which an account row alone does not provide.
+    let kp = checked_vk_post_authority_fixture();
+    let authority = AccountId::new(kp.public_key().clone());
+    let unrecorded = AccountId::new(checked_vk_post_authority_fixture().public_key().clone());
+    let accounts = [&authority, &unrecorded].map(|id| Account::new(id.clone()).build(id));
+    let mut world = World::with([], accounts, []);
+    assert!(
+        world
+            .insert_account_controller_for_testing(
+                &authority,
+                &AccountController::single(kp.public_key().clone()),
+            )
+            .expect("draft controller must match its authority")
+    );
     // Fee quotes read the committed root fee policy that authenticated genesis authors.
     let chain = iroha_core::sumeragi::test_chain::CertifiedTestChain::start(
-        iroha_core::sumeragi::test_chain::TestChainConfig::new(World::new(), 1_000),
+        iroha_core::sumeragi::test_chain::TestChainConfig::new(world, 1_000),
     )
     .expect("original signed genesis");
     let state = Arc::clone(chain.state());
@@ -66,19 +87,6 @@ async fn vk_register_update_return_unsigned_local_signing_drafts() {
                 }
             }),
         );
-    // Helper: build headers
-    let _json_ct = {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        );
-        h
-    };
-    // Prepare a keypair whose public key matches the authority account id.
-    let kp = checked_vk_post_authority_fixture();
-    let exposed = iroha_crypto::ExposedPrivateKey(kp.private_key().clone());
-    let authority = AccountId::new(kp.public_key().clone());
     // 1) Register (vk_bytes omitted; provide commitment_hex only)
     let body_reg_value = iroha_torii::json_object(vec![
         iroha_torii::json_entry("authority", &authority.clone()),
@@ -203,6 +211,31 @@ async fn vk_register_update_return_unsigned_local_signing_drafts() {
             .as_ref()
             .to_vec()
     );
+    for (route, mut body) in [
+        ("/v1/zk/vk/register", body_reg_value),
+        ("/v1/zk/vk/update", body_upd_value),
+    ] {
+        body.as_object_mut().expect("draft request").insert(
+            "authority".to_owned(),
+            json::to_value(&unrecorded).expect("unrecorded authority"),
+        );
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(route)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(json::to_json(&body).unwrap()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST, "{route}");
+        // This direct router has no response negotiation layer. Torii's
+        // default error envelope is binary Norito.
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let error: iroha_torii_shared::ErrorEnvelope =
+            norito::decode_from_bytes(&bytes).expect("draft quote error");
+        assert_eq!(error.code, "query_validation_failed");
+        assert!(error.message.contains("authority has no controller record"));
+    }
+    let exposed = iroha_crypto::ExposedPrivateKey(kp.private_key().clone());
     let legacy_body = json::to_json(&iroha_torii::json_object(vec![
         iroha_torii::json_entry("authority", &authority),
         iroha_torii::json_entry("private_key", &exposed),

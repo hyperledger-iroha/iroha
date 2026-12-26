@@ -3,7 +3,10 @@
 #[cfg(test)]
 mod source_refusal_tests;
 
+pub(in crate::sumeragi) mod retired;
 pub mod sccp;
+mod taira;
+pub(crate) use taira::TairaLaneSource;
 
 use crate::execution_attempt::{
     ExecutionAttemptError as Attempt, canonical_decode_attempt_error, norito_decode_attempt_error,
@@ -31,7 +34,7 @@ use crate::{
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_crypto::HashOf;
 use iroha_data_model::{
-    block::{BlockHeader, consensus::LaneEvidenceScope},
+    block::{BlockHeader, SharedSignedBlock, consensus::LaneEvidenceScope},
     sumeragi_finality::MAX_FINALITY_BLOCK_BYTES,
 };
 use iroha_model_base::topology::LaneId;
@@ -42,10 +45,6 @@ enum TipPayloadRead {
     Ready(LanePayload),
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Variants retain their original paid owners across suspension and retry without new unbudgeted allocations."
-)]
 enum AuthorityRead {
     Payload(LanePayloadRead),
     Config(LaneAuthorityRead),
@@ -128,6 +127,21 @@ impl HistoryCapture {
         if tip.height() < 2 {
             return Ok(None);
         }
+        if kura.has_taira_archive() {
+            // The same view must bind the commissioned foundation before its guard
+            // retires. The physical walk opens only after releasing this view.
+            let cut = kura
+                .upgrade_checkpoint()
+                .ok_or_else(|| invalid("Taira lane history requires the original foundation"))?;
+            if crate::runtime::checkpoint::committed_anchor(view.world()).is_none_or(|anchor| {
+                anchor.record.height != cut.height
+                    || &anchor.record.block_hash != cut.block_hash.as_ref()
+            }) {
+                return Err(
+                    invalid("Taira lane foundation differs from the original State").into(),
+                );
+            }
+        }
         let policy = if read_policy {
             view.world()
                 .sumeragi_npos_parameters()
@@ -174,9 +188,11 @@ pub(in crate::sumeragi) struct HistoryScan {
     instance: iroha_sumeragi::types::Hash32,
     policy: Option<(u64, u64)>,
     verifier: NativeExecutionEvidenceVerifier,
+    taira: Option<taira::LaneHistory>,
+    archived_proof: Option<iroha_data_model::sumeragi_finality::SumeragiFinalityProof>,
     selected: LaneSelection,
     next: u64,
-    current: Option<iroha_data_model::block::SharedSignedBlock>,
+    current: Option<SharedSignedBlock>,
     current_bytes: Option<ChargedBuffer<u8>>,
     artifacts: Option<PrefixArtifactsRead>,
     genesis_bytes: Option<ChargedBuffer<u8>>,
@@ -245,6 +261,7 @@ impl HistoryScan {
                 .checked_add(state_bound)
                 .and_then(|bytes| bytes.checked_mul(height))
                 .ok_or_else(|| invalid("native authority history bound overflow"))?;
+            let taira = taira::LaneHistory::open(&capture)?;
             let archive = NativeContextArchive::open_existing(
                 &capture.kura,
                 capture.budget.clone(),
@@ -260,6 +277,7 @@ impl HistoryScan {
             );
             Ok((
                 archive,
+                taira,
                 instance,
                 NativeExecutionEvidenceLimits {
                     max_carriers: height,
@@ -269,7 +287,7 @@ impl HistoryScan {
                 },
             ))
         })();
-        let (archive, instance, limits) = match prepared {
+        let (archive, taira, instance, limits) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => return Err((capture, error)),
         };
@@ -305,6 +323,8 @@ impl HistoryScan {
             instance,
             policy,
             verifier,
+            taira,
+            archived_proof: None,
             selected: LaneSelection::new(lane, incarnation),
             next: 1,
             current: None,
@@ -359,24 +379,50 @@ impl HistoryScan {
     // Local archive admission refusal leaves the verified prefix, selected original record,
     // exact current carrier and retained directory descriptor untouched for the next call.
     pub(in crate::sumeragi) fn complete(&mut self) -> Result<(), Attempt<io::Error>> {
-        self.progress().map_err(original_history_attempt)
+        self.progress(None).map_err(original_history_attempt)
     }
 
-    fn progress(&mut self) -> Result<(), Attempt<io::Error>> {
+    // Kura can decline to publish a recent cache entry if its length changed
+    // between locks. Growth permits another read of this same index only.
+    // It cannot prove inclusion, change our captured tip or supply authority.
+    fn require_carrier(
+        &self,
+        before: usize,
+        block: Option<SharedSignedBlock>,
+    ) -> io::Result<SharedSignedBlock> {
+        block.ok_or_else(|| {
+            if !cfg!(all(test, sumeragi_core_mutation = "HC895"))
+                && before as u64 >= self.next
+                && self.kura.blocks_count() > before
+            {
+                pending("Global append raced the historical carrier read")
+            } else {
+                invalid("native carrier is missing from the captured committed prefix")
+            }
+        })
+    }
+
+    fn progress(
+        &mut self,
+        mut lookup: Option<&mut retired::Lookup>,
+    ) -> Result<(), Attempt<io::Error>> {
         self.completed = false;
         while self.next <= self.height {
-            if self.current.is_none() {
-                let index = usize::try_from(self.next)
-                    .ok()
-                    .and_then(NonZeroUsize::new)
-                    .ok_or_else(|| invalid("native carrier height overflow"))?;
+            let index = usize::try_from(self.next)
+                .ok()
+                .and_then(NonZeroUsize::new)
+                .ok_or_else(|| invalid("native carrier height overflow"))?;
+            let archived = self
+                .taira
+                .as_ref()
+                .is_some_and(|scan| self.next <= scan.boundary.last_archived);
+            if !archived && self.current.is_none() {
+                let before = self.kura.blocks_count();
                 let block = self
                     .kura
                     .get_block(index, &self.budget)
-                    .map_err(|error| error.map_rejection(io::Error::other))?
-                    .ok_or_else(|| {
-                        invalid("native carrier is missing from the captured committed prefix")
-                    })?;
+                    .map_err(|error| error.map_rejection(io::Error::other))?;
+                let block = self.require_carrier(before, block)?;
                 let length = norito::canonical_frame_len(block.as_ref())
                     .map_err(invalid)?
                     .checked_add(1)
@@ -388,15 +434,23 @@ impl HistoryScan {
                 }
                 self.current = Some(block);
             }
-            let block = self.current.as_ref().expect("retained original carrier");
-            if self.next == self.height && block.hash() != self.carrier {
+            let hash = if archived {
+                self.kura
+                    .get_durable_block_hash(index)
+                    .ok_or_else(|| invalid("missing Taira lane history journal slot"))?
+            } else {
+                self.current
+                    .as_ref()
+                    .expect("retained original carrier")
+                    .hash()
+            };
+            if self.next == self.height && hash != self.carrier {
                 return Err(
                     invalid("native authority prefix differs from captured State tip").into(),
                 );
             }
             if self.evidence_cut.is_some_and(|scope| {
-                self.next == scope.admission_parent_height
-                    && block.hash() != scope.admission_parent_hash
+                self.next == scope.admission_parent_height && hash != scope.admission_parent_hash
             }) {
                 return Err(invalid("lane evidence admission parent carrier differs").into());
             }
@@ -406,7 +460,7 @@ impl HistoryScan {
                         self.archive
                             .take()
                             .expect("original archive owner")
-                            .read_job(self.next, block.hash()),
+                            .read_job(self.next, hash),
                     );
                 }
                 let bytes = loop {
@@ -415,7 +469,16 @@ impl HistoryScan {
                         Ok(None) => {}
                         Err(NativeContextArchiveError::Io(error))
                             if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(error) => return Err(archive_error(error)),
+                        Err(error) => {
+                            let error = archive_error(error);
+                            return Err(if self.taira.is_some() {
+                                error.map_rejection(|error| io::Error::new(error.kind(), format!(
+                                    "required original Taira lane context at height {}: {error}", self.next
+                                )))
+                            } else {
+                                error
+                            });
+                        }
                     }
                 };
                 self.archive = Some(
@@ -426,101 +489,31 @@ impl HistoryScan {
                 );
                 self.current_bytes = Some(bytes);
             }
-            // Large certificate fields and the exact proposal image acquire real owners
-            // before verification can advance/poison its prefix. A refusal preserves both
-            // archive bytes and partial artifact acquisition from this original carrier.
-            let artifacts = if self.next > 1 {
-                let read = self.artifacts.take().unwrap_or_else(|| {
-                    PrefixArtifactsRead::new(Clone::clone(block), self.budget.clone())
-                });
-                match read.complete(&self.budget) {
-                    Ok(artifacts) => Some(artifacts),
-                    Err((read, error)) => {
-                        self.artifacts = Some(read);
-                        return Err(prefix_error(error));
-                    }
-                }
+            if self.taira.is_some() {
+                self.observe_taira(hash, lookup.as_deref_mut())?;
             } else {
-                None
-            };
-            let bytes = self.current_bytes.take().expect("original context bytes");
-            let selected_height = self.selected_height();
-            let selected = &mut self.selected;
-            let authority = &mut self.authority;
-            let budget = &self.budget;
-            let network = self.network;
-            let genesis_bytes = &mut self.genesis_bytes;
-            let accept_genesis = |genesis: crate::state::VerifiedNativeExecutionCarrier| {
-                let bytes = genesis_bytes
-                    .take()
-                    .ok_or("original genesis archive owner is missing")?;
-                if selected
-                    .observe(1, genesis.lanes())
-                    .map_err(|error| error.to_string())?
-                {
-                    *authority = Some(AuthorityRead::Payload(LanePayloadRead::from_verified(
-                        bytes,
-                        budget.clone(),
-                        network,
-                        &genesis,
-                    )));
-                }
-                Ok(())
-            };
-            let receipt = match artifacts {
-                Some(artifacts) => self.verifier.push_prepared_height_with_genesis(
-                    artifacts,
-                    bytes.as_slice(),
-                    accept_genesis,
-                ),
-                None => self.verifier.push_shared_height_with_genesis(
-                    Clone::clone(block),
-                    bytes.as_slice(),
-                    accept_genesis,
-                ),
-            }
-            .map_err(invalid)?;
-            if let Some(receipt) = receipt {
-                if self.next == self.height && !receipt.matches_original_tip(self.original_tip) {
-                    return Err(invalid(
-                        "verified authority prefix differs from original native execution result",
-                    )
-                    .into());
-                }
-                if let Some(scope) = self.evidence_cut
-                    && self.next == scope.admission_parent_height
-                    && !receipt.matches_claimed_cut(
-                        scope.admission_parent_height,
-                        scope.admission_parent_hash,
-                        iroha_sumeragi::types::Hash32(scope.admission_parent_core_hash),
-                        iroha_sumeragi::types::Hash32(scope.admission_parent_result),
-                    )
-                {
-                    return Err(invalid(
-                        "lane evidence parent differs from its original execution",
-                    )
-                    .into());
-                }
-                if selected.observe(receipt.block().header().height().get(), receipt.lanes())? {
-                    *authority = Some(AuthorityRead::Payload(LanePayloadRead::from_verified(
-                        bytes,
-                        budget.clone(),
-                        network,
-                        &receipt,
-                    )));
-                } else if self.next == selected_height {
-                    self.tip_payload = Some(TipPayloadRead::Pending(
-                        LanePayloadRead::from_verified(bytes, budget.clone(), network, &receipt),
-                    ));
-                }
-            } else {
-                *genesis_bytes = Some(bytes);
+                self.observe_native(lookup.as_deref_mut())?;
             }
             self.current = None;
             self.next = self
                 .next
                 .checked_add(1)
                 .ok_or_else(|| invalid("native authority height exhausted"))?;
+            // The retired reader serves multiple peers on one thread. Yield between
+            // carriers without dropping the original archive, verifier or partial reads.
+            if lookup.is_some() && self.next <= self.height {
+                return Ok(());
+            }
+        }
+        if let Some(lookup) = lookup {
+            let Some((lane, incarnation, instance)) = lookup.retired() else {
+                self.authority = None;
+                self.completed = true;
+                return Ok(());
+            };
+            self.lane = lane;
+            self.incarnation = incarnation;
+            self.instance = instance;
         }
         self.archive
             .as_ref()
@@ -587,6 +580,109 @@ impl HistoryScan {
                 }
             }
         }
+    }
+
+    fn observe_native(
+        &mut self,
+        mut lookup: Option<&mut retired::Lookup>,
+    ) -> Result<(), Attempt<io::Error>> {
+        let block = self.current.as_ref().expect("retained original carrier");
+        // Large certificate fields and the exact proposal image acquire real owners
+        // before verification can advance/poison its prefix. A refusal preserves both
+        // archive bytes and partial artifact acquisition from this original carrier.
+        let artifacts = if self.next > 1 {
+            let read = self.artifacts.take().unwrap_or_else(|| {
+                PrefixArtifactsRead::new(Clone::clone(block), self.budget.clone())
+            });
+            match read.complete(&self.budget) {
+                Ok(artifacts) => Some(artifacts),
+                Err((read, error)) => {
+                    self.artifacts = Some(read);
+                    return Err(prefix_error(error));
+                }
+            }
+        } else {
+            None
+        };
+        let bytes = self.current_bytes.take().expect("original context bytes");
+        let selected_height = self.selected_height();
+        let selected = &mut self.selected;
+        let mut observe = |receipt: &crate::state::VerifiedNativeExecutionCarrier| {
+            if let Some(lookup) = lookup.as_deref_mut() {
+                return lookup.observe(receipt, selected);
+            }
+            selected.observe(receipt.block().header().height().get(), receipt.lanes())
+        };
+        let authority = &mut self.authority;
+        let budget = &self.budget;
+        let network = self.network;
+        let genesis_bytes = &mut self.genesis_bytes;
+        let accept_genesis = |genesis: crate::state::VerifiedNativeExecutionCarrier| {
+            let bytes = genesis_bytes
+                .take()
+                .ok_or("original genesis archive owner is missing")?;
+            if observe(&genesis).map_err(|error| error.to_string())? {
+                *authority = Some(AuthorityRead::Payload(LanePayloadRead::from_verified(
+                    bytes,
+                    budget.clone(),
+                    network,
+                    &genesis,
+                )));
+            }
+            Ok(())
+        };
+        let receipt = match artifacts {
+            Some(artifacts) => self.verifier.push_prepared_height_with_genesis(
+                artifacts,
+                bytes.as_slice(),
+                accept_genesis,
+            ),
+            None => self.verifier.push_shared_height_with_genesis(
+                Clone::clone(block),
+                bytes.as_slice(),
+                accept_genesis,
+            ),
+        }
+        .map_err(invalid)?;
+        if let Some(receipt) = receipt {
+            if self.next == self.height && !receipt.matches_original_tip(self.original_tip) {
+                return Err(invalid(
+                    "verified authority prefix differs from original native execution result",
+                )
+                .into());
+            }
+            if let Some(scope) = self.evidence_cut
+                && self.next == scope.admission_parent_height
+                && !receipt.matches_claimed_cut(
+                    scope.admission_parent_height,
+                    scope.admission_parent_hash,
+                    iroha_sumeragi::types::Hash32(scope.admission_parent_core_hash),
+                    iroha_sumeragi::types::Hash32(scope.admission_parent_result),
+                )
+            {
+                return Err(
+                    invalid("lane evidence parent differs from its original execution").into(),
+                );
+            }
+            if observe(&receipt)? {
+                *authority = Some(AuthorityRead::Payload(LanePayloadRead::from_verified(
+                    bytes,
+                    budget.clone(),
+                    network,
+                    &receipt,
+                )));
+            } else if self.next == selected_height {
+                self.tip_payload = Some(TipPayloadRead::Pending(LanePayloadRead::from_verified(
+                    bytes,
+                    budget.clone(),
+                    network,
+                    &receipt,
+                )));
+            }
+        } else {
+            *genesis_bytes = Some(bytes);
+        }
+        Ok(())
     }
 
     pub(super) fn finish(self) -> Option<LaneAuthority> {
@@ -1124,20 +1220,95 @@ mod artifact_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+impl HistoryScan {
+    pub(super) fn expect_substituted_namespace_for_test(&mut self, namespace: &'static str) {
+        assert!(self.completed);
+        self.archive
+            .as_mut()
+            .expect("completed original archive")
+            .expect_substituted_namespace_for_test(namespace);
+    }
+}
+
 #[cfg(test)]
 mod capture_tests {
     use super::*;
 
     #[test]
+    fn concurrent_append_retries_the_original_carrier_but_stable_absence_fails() {
+        let (mut chain, record, _epoch) = super::super::tests::fixed_lane_chain();
+        let mut scan = HistoryScan::open(chain.state(), record.lane, record.incarnation)
+            .unwrap()
+            .unwrap();
+        let original = scan.original_tip;
+        let before = scan.kura.blocks_count();
+        assert!(before > 0);
+        assert_eq!(
+            scan.require_carrier(before, None).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Reproduce the cache miss with a real append between the two observations.
+        chain.commit(Vec::new());
+        let after = scan.kura.blocks_count();
+        assert!(after > before);
+        let charged = scan.budget.reserved_bytes();
+        assert_eq!(
+            scan.require_carrier(before, None).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock,
+            "a concurrent append must preserve the original history scan"
+        );
+        for count in [0, after, after + 1] {
+            assert_eq!(
+                scan.require_carrier(count, None).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(scan.budget.reserved_bytes(), charged);
+        assert_eq!(scan.next, 1);
+        assert!(!scan.completed && scan.authority.is_none());
+        scan.complete().unwrap();
+        assert_eq!(scan.original_tip, original);
+        let Some(TipPayloadRead::Ready(payload)) = &scan.tip_payload else {
+            panic!("original carrier required after retry");
+        };
+        assert_eq!(payload.carrier().1, original.height());
+        assert_eq!(payload.carrier().2, original.iroha_hash());
+    }
+
+    #[test]
     fn original_cut_capture_does_not_open_the_archive_and_never_upgrades_to_a_successor() {
         let (mut chain, record, _epoch) = super::super::tests::fixed_lane_chain();
         let state = Clone::clone(chain.state());
+        let path = chain.kura().store_root().join("native-contexts");
+        #[cfg(windows)]
+        let path = {
+            // Kura pins the archive directory on NTFS. Prove it cannot move, then
+            // make the first actual record unavailable throughout the capture.
+            let error = std::fs::rename(&path, path.with_extension("capture-held")).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(32));
+            path.join(format!(
+                "{:020}-{}.nrt",
+                1,
+                hex::encode(chain.genesis().hash().as_ref())
+            ))
+        };
+        let held = path.with_extension("capture-held");
+        std::fs::rename(&path, &held).unwrap();
+        #[cfg(windows)]
+        assert!(matches!(
+            NativeContextArchive::open_existing(
+                chain.kura(),
+                state.ivm_execution_budget(),
+                chain.kura().native_context_archive_max_bytes(),
+            )
+            .unwrap()
+            .read_exact(1, chain.genesis().hash()),
+            Err(NativeContextArchiveError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
         let generation = state.state_view_generation();
         let view = state.view();
         let original = view.native_execution_tip().unwrap();
-        let path = chain.kura().store_root().join("native-contexts");
-        let held = path.with_extension("capture-held");
-        std::fs::rename(&path, &held).unwrap();
         let captured = HistoryCapture::from_view(&state, &view, generation)
             .unwrap()
             .unwrap();

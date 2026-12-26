@@ -23,6 +23,39 @@ fn renders_declared_tree_in_order_without_generated_commands() {
 }
 
 #[test]
+fn nested_custom_usages_stay_with_their_visible_sections() {
+    let command = Command::new("tool")
+        .display_name("Tool")
+        .override_usage("root usage")
+        .subcommand(Command::new("hidden").hide(true).override_usage("skip"))
+        .subcommand(
+            Command::new("group")
+                .display_name("Group")
+                .override_usage("group usage")
+                .subcommand(Command::new("leaf").override_usage("leaf `value`\ncontinued")),
+        )
+        .subcommand(Command::new("last").override_usage("last usage"));
+    let rendered = render_markdown(command);
+    let sections: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("## ") || line.starts_with("**Usage:**"))
+        .collect();
+    assert_eq!(
+        sections,
+        [
+            "## `Tool`",
+            "**Usage:** `root usage`",
+            "## `Tool Group`",
+            "**Usage:** `Tool group usage`",
+            "## `Tool Group leaf`",
+            "**Usage:** ``Tool Group leaf `value` continued``",
+            "## `Tool last`",
+            "**Usage:** `Tool last usage`",
+        ]
+    );
+}
+
+#[test]
 fn inherited_arguments_do_not_duplicate_declared_documentation() {
     let command = Command::new("tool")
         .arg(

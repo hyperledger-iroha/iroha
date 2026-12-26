@@ -20,14 +20,14 @@ private def condition : Condition → String
     "!matches!(self.status," ++ String.intercalate " | " (ss.map fun s =>
       "GovernanceAttemptStatusV1::" ++ statusName s) ++ ")"
   | .otherBlock =>
-    "receipt.anchor.height != self.height || receipt.anchor.timestamp_ms != self.timestamp_ms"
+    "receipt.anchor.height != height || receipt.anchor.timestamp_ms != timestamp_ms"
   | .outOfOrder =>
-    "self.receipts.last().is_some_and(|last| receipt.anchor.position <= last.anchor.position)"
+    "previous.last().is_some_and(|last| receipt.anchor.position <= last.borrow().anchor.position)"
   | .repeated =>
-    "self.receipts.iter().any(|held| held.governance_attempt_id == receipt.governance_attempt_id)"
+    "previous.iter().any(|held| held.borrow().governance_attempt_id == receipt.governance_attempt_id)"
   | .badSize =>
     "!u64::try_from(bytes).is_ok_and(|bytes| bytes <= RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1)"
-  | .full => "!self.fits()"
+  | .full => "!Self::count_fits(previous.len())"
 
 private def failure : Failure → String
   | .zeroHeight => "RuntimeEnactmentReceiptErrorV1::ZeroHeight"
@@ -42,7 +42,7 @@ private def failure : Failure → String
 private def command : Command → String
   | .reject cond why => "if " ++ condition cond ++ " { return Err(" ++ failure why ++ "); }"
   | .validate => "receipt.validate().map_err(Error::Receipt)?;"
-  | .measure => "let bytes = norito::canonical_frame_len(&receipt).map_err(|_| Error::Oversized)?;"
+  | .measure => "let bytes = norito::canonical_frame_len(receipt).map_err(|_| Error::Oversized)?;"
   | .reserve n => s!"self.receipts.try_reserve({n}).map_err(|_| Error::Allocation)?;"
   | .push => "self.receipts.push(receipt);"
 
@@ -54,8 +54,23 @@ def main : IO Unit := IO.println <| Lean.Json.compress <| Lean.Json.mkObj [
       .ExecutionFailed].map statusName) ++ ",}"),
   ("count", s!"pub const RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1: u32 = {maxCount};"),
   ("frame", s!"pub const RUNTIME_ENACTMENT_RECEIPT_MAX_BYTES_V1: u64 = {maxFrame};"),
-  ("fits", "#[must_use] pub fn fits(&self) -> bool { u64::try_from(self.receipts.len()).unwrap_or(u64::MAX) < u64::from(RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1) }"),
+  ("fits", "#[must_use] pub fn fits(&self) -> bool { Self::count_fits(self.receipts.len()) }"),
+  ("count_fits", "fn count_fits(count: usize) -> bool { u64::try_from(count).unwrap_or(u64::MAX) < u64::from(RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1) }"),
   ("validate", "pub fn validate(&self) -> Result<(), RuntimeEnactmentReceiptErrorV1> { " ++ code validateCode),
-  ("admit", "pub fn admit(&mut self, receipt: RuntimeEnactmentReceiptV1,) -> Result<(), RuntimeEnactmentResultsErrorV1> { use RuntimeEnactmentResultsErrorV1 as Error; " ++ code admitCode),
+  ("check_next", "fn check_next(height: u64, timestamp_ms: u64,
+      previous: &[impl std::borrow::Borrow<RuntimeEnactmentReceiptV1>],
+      receipt: &RuntimeEnactmentReceiptV1,) -> Result<(), RuntimeEnactmentResultsErrorV1> {
+      use RuntimeEnactmentResultsErrorV1 as Error; " ++ code checkNextCode),
+  ("validate_ordered", "pub fn validate_ordered(receipts: &[&RuntimeEnactmentReceiptV1],)
+      -> Result<(), RuntimeEnactmentResultsErrorV1> {
+      let Some(first) = receipts.first() else {return Ok(());};
+      for (index, receipt) in receipts.iter().enumerate() {
+        Self::check_next(first.anchor.height, first.anchor.timestamp_ms, &receipts[..index], receipt,)?;
+      }
+      Ok(()) }"),
+  ("admit", "pub fn admit(&mut self, receipt: RuntimeEnactmentReceiptV1,)
+      -> Result<(), RuntimeEnactmentResultsErrorV1> {
+      use RuntimeEnactmentResultsErrorV1 as Error;
+      Self::check_next(self.height, self.timestamp_ms, &self.receipts, &receipt)?; " ++ code publishCode),
   ("new", "#[must_use] pub const fn new(height: u64, timestamp_ms: u64) -> Self { Self { height, timestamp_ms, receipts: Vec::new(), } }"),
   ("finish", "#[must_use] pub fn finish(self) -> Vec<RuntimeEnactmentReceiptV1> { self.receipts }")]

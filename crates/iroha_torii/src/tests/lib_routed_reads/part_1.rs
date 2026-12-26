@@ -104,7 +104,7 @@ fn torii_explicit_lane_route_rejects_inactive_autoscale_range_lane() {
     let authority = routed_read_test_account(0x7e);
     let mut app = mk_app_state_for_tests_with_world(world_with_account(&authority));
     let (inactive_lane, _) = configure_corrupt_inactive_autoscale_range_route_for_test(&mut app);
-    let err = torii_route_for_lane_id(app.as_ref(), inactive_lane)
+    let err = torii_route_for_public_lane_id(app.as_ref(), inactive_lane)
         .expect_err("explicit lane routing must not expose inactive autoscale-range lanes");
     let Error::PushIntoQueue { source, .. } = err else {
         panic!("inactive explicit lane routing should report route unavailability");
@@ -145,6 +145,304 @@ fn public_lane_route_rejects_restricted_selector_like_absent() {
         torii_route_for_public_lane_id(app.as_ref(), LaneId::SINGLE).is_ok(),
         "the active public lane remains addressable",
     );
+}
+#[tokio::test]
+async fn public_lane_reads_bind_visible_selector_and_data_space_on_local_and_proxy_paths() {
+    let account = routed_read_test_account(0x79);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world_and_nexus(
+        world_with_account(&account),
+        crate::tests_runtime_handlers::private_ingress_nexus_for_test(),
+    );
+    let (lane, space) = configure_private_ingress_routes_for_test(&mut app);
+    let restricted = RoutingDecision::new(lane, space);
+    let public = torii_route_for_public_lane_id(&app, LaneId::SINGLE).unwrap();
+    let other = torii_route_for_public_lane_id(&app, LaneId::new(1)).unwrap();
+    let stale = RoutingDecision::new(public.lane_id, other.dataspace_id);
+    let path = |route: RoutingDecision| vec![route.lane_id.as_u32().to_string()];
+    let rewards = encode_torii_proxy_query(&routing::PublicLaneRewardsQueryParams {
+        account: Some(account.to_string()),
+        asset_id: None,
+    })
+    .unwrap();
+    for (endpoint, query) in [
+        (ToriiReadEndpointV1::NexusPublicLaneValidators, None),
+        (ToriiReadEndpointV1::NexusPublicLaneStake, None),
+        (ToriiReadEndpointV1::NexusPublicLaneRewards, rewards),
+    ] {
+        for via in ["local", "proxy"] {
+            let request = |hint, args| {
+                torii_read_request(
+                    endpoint,
+                    ToriiFanoutRouteScopeV1::AllDataspaces,
+                    hint,
+                    args,
+                    query.clone(),
+                    Vec::new(),
+                )
+            };
+            for (route, hint, args) in [
+                (public, public, path(other)),
+                (restricted, restricted, path(restricted)),
+                (stale, stale, path(public)),
+                (public, other, path(public)),
+                (public, public, Vec::new()),
+                (public, public, [path(public), path(other)].concat()),
+            ] {
+                let read = request(hint, args);
+                let response = if via == "proxy" {
+                    execute_incoming_torii_read_request_locally_bounded(&app, read, route).await
+                } else {
+                    execute_torii_read_request_locally(&app, read, route, via).await
+                };
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "{via} {endpoint:?}"
+                );
+                assert!(!response.headers().contains_key("x-iroha-route-lane-id"));
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("x-iroha-route-dataspace-id")
+                );
+            }
+            let read = request(other, path(other));
+            let response = if via == "proxy" {
+                execute_incoming_torii_read_request_locally_bounded(&app, read, other).await
+            } else {
+                execute_torii_read_request_locally(&app, read, other, via).await
+            };
+            assert_eq!(response.status(), StatusCode::OK, "{via} {endpoint:?}");
+            assert_eq!(response.headers()["x-iroha-routed-by"], via);
+            assert_eq!(response.headers()["x-iroha-route-lane-id"], "1");
+            assert_eq!(response.headers()["x-iroha-route-dataspace-id"], "1");
+            assert_eq!(
+                response.headers()[PUBLIC_LANE_INCARNATION].as_bytes(),
+                check_public_lane_destination(&app, other)
+                    .unwrap()
+                    .to_string()
+                    .as_bytes(),
+            );
+            assert_eq!(response_json(response).await["lane_id"].as_u64(), Some(1));
+        }
+    }
+}
+#[cfg(feature = "connect")]
+#[tokio::test]
+async fn public_lane_dispatch_hides_stale_routes_before_generic_proxy_diagnostics() {
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world_and_nexus(
+        iroha_core::state::World::default(),
+        crate::tests_runtime_handlers::private_ingress_nexus_for_test(),
+    );
+    let (restricted, space) = configure_private_ingress_routes_for_test(&mut app);
+    let public = torii_route_for_public_lane_id(&app, LaneId::SINGLE).unwrap();
+    let fanout = ToriiReadFanoutProxyRequestV1 {
+        endpoint: ToriiReadEndpointV1::NexusPublicLaneValidators,
+        route_scope: ToriiFanoutRouteScopeV1::AllDataspaces,
+        merge: ToriiReadFanoutMergeV1::List,
+        path_args: vec![public.lane_id.as_u32().to_string()],
+        query_string: None,
+        body: Vec::new(),
+        response_format: ToriiProxyResponseFormatV1::Json,
+    };
+    let request =
+        new_torii_proxy_request(&app, ToriiProxyRequestKindV1::ReadFanout(fanout)).unwrap();
+    let response =
+        execute_incoming_torii_proxy_request(&app, request, app.local_peer_id.clone()).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(
+        !response
+            .headers()
+            .contains_key("x-iroha-route-dataspace-id")
+    );
+    for (route, expected) in [
+        (
+            RoutingDecision::new(restricted, space),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            RoutingDecision::new(public.lane_id, space),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            RoutingDecision::new(LaneId::new(999), space),
+            StatusCode::NOT_FOUND,
+        ),
+        (public, StatusCode::OK),
+    ] {
+        let read = torii_read_request(
+            ToriiReadEndpointV1::NexusPublicLaneValidators,
+            ToriiFanoutRouteScopeV1::VisibleAccount {
+                caller_account_id: None,
+            },
+            route,
+            vec![route.lane_id.as_u32().to_string()],
+            None,
+            Vec::new(),
+        );
+        let request = new_torii_proxy_request(&app, ToriiProxyRequestKindV1::Read(read)).unwrap();
+        let response =
+            execute_incoming_torii_proxy_request(&app, request, app.local_peer_id.clone()).await;
+        assert_eq!(response.status(), expected, "{route:?}");
+        if expected.is_success() {
+            assert!(public_lane_headers_match(response.headers(), route));
+        } else {
+            for key in [
+                "x-iroha-route-lane-id",
+                "x-iroha-route-dataspace-id",
+                "x-iroha-route-unavailable-reason",
+            ] {
+                assert!(!response.headers().contains_key(key));
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn public_lane_upstream_binds_exact_headers_and_every_returned_row() {
+    let mut app = mk_app_state_for_tests_with_world(iroha_core::state::World::default());
+    let route = torii_route_for_public_lane_id(&app, LaneId::SINGLE).unwrap();
+    let incarnation = check_public_lane_destination(&app, route).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    Arc::get_mut(&mut app).unwrap().public_dataspace_upstreams = Arc::new(BTreeMap::from([(
+        route.dataspace_id,
+        format!("http://{address}"),
+    )]));
+    let valid = r#"{"lane_id":0,"items":[{"lane_id":0}],"total":1}"#;
+    let upstream = axum::Router::new().route(
+        "/v1/nexus/public-lanes/0/validators",
+        axum::routing::get(move |uri: axum::http::Uri| async move {
+            let case = uri.query().unwrap_or_default();
+            let mut reply = Response::builder().header("content-type", "application/json");
+            if case != "reserved=missing" {
+                reply = reply.header("x-iroha-route-lane-id", "0");
+            }
+            if case == "reserved=duplicate" {
+                reply = reply.header("x-iroha-route-lane-id", "0");
+            }
+            let space = if case == "reserved=space" { "1" } else { "0" };
+            reply = reply.header("x-iroha-route-dataspace-id", space);
+            if case != "reserved=unbound" {
+                let claim = if case == "reserved=recreated" {
+                    iroha_crypto::Hash::new(b"retired incarnation")
+                } else {
+                    incarnation
+                };
+                reply = reply.header(PUBLIC_LANE_INCARNATION, claim.to_string());
+            }
+            if case == "reserved=ambiguous" {
+                reply = reply.header(PUBLIC_LANE_INCARNATION, incarnation.to_string());
+            }
+            let body = match case {
+                "reserved=denied" => {
+                    reply = reply.status(StatusCode::FORBIDDEN);
+                    "upstream details"
+                }
+                "reserved=hidden" => {
+                    reply = reply.status(StatusCode::NOT_FOUND);
+                    "upstream details"
+                }
+                "reserved=envelope" => r#"{"lane_id":1,"items":[],"total":0}"#,
+                "reserved=row" => r#"{"lane_id":0,"items":[{"lane_id":1}],"total":1}"#,
+                _ => valid,
+            };
+            reply.body(Body::from(body)).unwrap()
+        }),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, upstream.into_make_service())
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    for (case, expected) in [
+        ("missing", StatusCode::BAD_GATEWAY),
+        ("duplicate", StatusCode::BAD_GATEWAY),
+        ("space", StatusCode::BAD_GATEWAY),
+        ("unbound", StatusCode::BAD_GATEWAY),
+        ("recreated", StatusCode::BAD_GATEWAY),
+        ("ambiguous", StatusCode::BAD_GATEWAY),
+        ("envelope", StatusCode::BAD_GATEWAY),
+        ("row", StatusCode::BAD_GATEWAY),
+        ("hidden", StatusCode::NOT_FOUND),
+        ("denied", StatusCode::NOT_FOUND),
+        ("valid", StatusCode::OK),
+    ] {
+        let response = execute_torii_single_route_read(
+            &app,
+            route,
+            ToriiReadEndpointV1::NexusPublicLaneValidators,
+            vec!["0".to_owned()],
+            Some(format!("reserved={case}")),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(response.status(), expected, "{case}");
+        if expected.is_success() {
+            assert_eq!(response.headers()["x-iroha-routed-by"], "external");
+            assert!(public_lane_headers_match(response.headers(), route));
+            assert_eq!(
+                response.headers()[PUBLIC_LANE_INCARNATION].as_bytes(),
+                incarnation.to_string().as_bytes()
+            );
+            assert_eq!(
+                response_json(response).await,
+                norito::json::from_str::<Value>(valid).unwrap()
+            );
+        } else {
+            assert!(!response.headers().contains_key(PUBLIC_LANE_INCARNATION));
+            assert!(!response.headers().contains_key("x-iroha-route-lane-id"));
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("x-iroha-route-dataspace-id")
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), ROUTED_READ_TEST_BODY_BYTES)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("upstream details"));
+        }
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+#[tokio::test]
+async fn public_lane_collector_discards_remote_denials_before_reading_the_body() {
+    let app = mk_app_state_for_tests_with_world(iroha_core::state::World::default());
+    let route = torii_route_for_public_lane_id(&app, LaneId::SINGLE).unwrap();
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+    ] {
+        let pin =
+            pin_public_lane_read(&app, ToriiReadEndpointV1::NexusPublicLaneStake, route).unwrap();
+        let reply = Response::builder()
+            .status(status)
+            .header("x-iroha-route-lane-id", "9")
+            .header(PUBLIC_LANE_INCARNATION, "hidden")
+            .body(Body::from("private refusal details"))
+            .unwrap();
+        let mut budget = routed_read_test_budget();
+        let denied = bound_torii_single_route_response(
+            reply,
+            ToriiProxyResponseFormatV1::Json,
+            &mut budget,
+            pin,
+        )
+        .await
+        .expect_err("a hidden route must discard the upstream reply");
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        assert!(!denied.headers().contains_key(PUBLIC_LANE_INCARNATION));
+        assert!(!denied.headers().contains_key("x-iroha-route-lane-id"));
+        let bytes = axum::body::to_bytes(denied.into_body(), ROUTED_READ_TEST_BODY_BYTES)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private refusal details"));
+    }
 }
 #[test]
 fn torii_fanout_route_discovery_excludes_inactive_autoscale_range_lane() {
@@ -3422,6 +3720,82 @@ async fn canonical_visibility_busy_source_is_capacity_and_preserves_request_nonc
 
 #[cfg(feature = "app_api")]
 #[tokio::test]
+async fn soracloud_policy_revoke_waits_for_authentication_before_single_dispatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt as _;
+
+    let _guard = crate::tests_runtime_handlers::app_auth_test_guard(
+        crate::app_auth::CanonicalRequestAuthConfig::default(),
+    );
+    let key_pair = routed_read_ed25519_test_keypair(0x99);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let mut app = mk_app_state_for_tests_with_world(world_with_account(&authority));
+    Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_secs(5);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = calls.clone();
+    let path = route_catalog::application_api::SORACLOUD_AGENT_POLICY_REVOKE_POST.path();
+    let router = axum::Router::new()
+        .route(
+            path,
+            axum::routing::post(move || {
+                let calls = handler_calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            enforce_soracloud_signed_mutation_request,
+        ));
+    let body = br#"{"apartment_name":"ops_agent","capability":"agent.autonomy.run"}"#;
+    let headers = crate::tests_runtime_handlers::signed_network_app_headers(
+        app.state.network_id_ref(),
+        &authority,
+        &key_pair,
+        &Method::POST,
+        &path.parse().unwrap(),
+        body,
+    );
+    let request = || {
+        let mut request = Request::post(path).body(Body::from(body.to_vec())).unwrap();
+        *request.headers_mut() = headers.clone();
+        request
+    };
+
+    let pool = &app.query_fanout_inflight;
+    let before = pool.available_permits();
+    let occupied = pool.try_acquire_parts([pool.capacity_bytes()]).unwrap();
+    let (release, holder) = hold_canonical_auth_publication_for_test(app.state.clone());
+    let mut waiting = Box::pin(router.clone().oneshot(request()));
+    assert!(
+        futures::poll!(waiting.as_mut()).is_pending(),
+        "wait for the authentication owner"
+    );
+    drop(occupied);
+    assert!(
+        futures::poll!(waiting.as_mut()).is_pending(),
+        "wait for the State publication"
+    );
+    assert!(app.auth_publication_waiters.reserved_bytes() > 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(release);
+    holder.join().expect("release original writer");
+
+    assert_eq!(waiting.await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(app.auth_publication_waiters.reserved_bytes(), 0);
+    assert_eq!(pool.available_permits(), before);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        router.oneshot(request()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
 async fn signed_accounts_get_waits_for_publication_and_preserves_replay_boundary() {
     use tower::ServiceExt as _;
     let key_pair = routed_read_ed25519_test_keypair(0x98);
@@ -3503,7 +3877,7 @@ async fn signed_accounts_get_grows_owner_for_valid_large_multisig_witness() {
             .collect(),
     )
     .expect("48-member policy");
-    let authority = AccountId::new_multisig(policy);
+    let authority = AccountId::new_multisig(policy.clone());
     let mut app = canonical_accounts_portal_app_for_test(&authority);
     // Fail-fast admission keeps all memory limits while letting the 48-signature
     // owner-growth and replay assertions run independently of debug-build scheduling.
@@ -3525,17 +3899,26 @@ async fn signed_accounts_get_grows_owner_for_valid_large_multisig_witness() {
         )
         .expect("exact request hash"),
         signatures: Vec::new(),
+        policy: policy.clone(),
     };
     let message = crate::app_auth::canonical_request_witness_message(&witness)
         .expect("witness signing message");
     witness.signatures = signers
         .iter()
         .map(|key| CanonicalRequestSignatureWitnessV1 {
-            signer: key.public_key().clone(),
+            member: u16::try_from(
+                policy
+                    .members()
+                    .iter()
+                    .position(|member| member.public_key() == key.public_key())
+                    .expect("signer is a member"),
+            )
+            .expect("member index"),
             signature: iroha_crypto::Signature::try_new(key.private_key(), &message)
                 .expect("sign exact canonical witness"),
         })
         .collect();
+    witness.signatures.sort_by_key(|entry| entry.member);
     let encoded = crate::app_auth::witness_header_value(&witness).expect("valid bounded witness");
     let decoded_bytes = base64::engine::general_purpose::STANDARD
         .decode(&encoded)

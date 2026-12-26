@@ -9,7 +9,9 @@ use iroha::{
         account::{AccountId, address::ChainDiscriminantGuard},
     },
 };
-use iroha_crypto::{ExposedPrivateKey, KeyPair, MAX_PRIVATE_KEY_FILE_BYTES, PrivateKey, PublicKey};
+use iroha_crypto::{
+    Algorithm, ExposedPrivateKey, KeyPair, MAX_PRIVATE_KEY_FILE_BYTES, PrivateKey, PublicKey,
+};
 use iroha_fs::PublishMode;
 use iroha_model_base::chain::ChainId;
 use norito::json;
@@ -260,10 +262,31 @@ impl WalletStore {
     /// # Errors
     /// Rejects invalid context, existing names, random-generation failure, or unsafe storage.
     pub fn create(&self, name: &str, network: &WalletNetwork) -> Result<WalletInfo> {
+        self.create_with_algorithm(name, network, Algorithm::default())
+    }
+
+    /// Create a local single-key ML-DSA-65 spending account for Stock settlement.
+    ///
+    /// The Stock profile fixes the algorithm independently of the general wallet default.
+    /// This installs only the wallet signer. Gameplay keys stay outside wallet custody.
+    ///
+    /// # Errors
+    /// Rejects invalid context, existing names, unsafe storage, or unavailable or failed
+    /// ML-DSA-65 key generation. No other signature algorithm is tried.
+    pub fn create_stock(&self, name: &str, network: &WalletNetwork) -> Result<WalletInfo> {
+        self.create_with_algorithm(name, network, Algorithm::MlDsa)
+    }
+
+    fn create_with_algorithm(
+        &self,
+        name: &str,
+        network: &WalletNetwork,
+        algorithm: Algorithm,
+    ) -> Result<WalletInfo> {
         validate_name(name)?;
         network.validate()?;
-        let key =
-            KeyPair::try_random().map_err(|_| eyre!("native wallet key generation failed"))?;
+        let key = KeyPair::try_random_with_algorithm(algorithm)
+            .map_err(|_| eyre!("native wallet key generation failed"))?;
         self.install(name, network, &key)
     }
 

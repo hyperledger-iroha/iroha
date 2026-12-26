@@ -21,6 +21,8 @@ mod gov_plain_missing_ref;
 mod gov_plain_revote_monotonic;
 #[path = "../gov_propose_validation.rs"]
 mod gov_propose_validation;
+#[path = "../gov_protected_gate.rs"]
+mod gov_protected_gate;
 #[path = "../gov_referendum_window_guard.rs"]
 mod gov_referendum_window_guard;
 #[path = "../gov_slash_restitution.rs"]

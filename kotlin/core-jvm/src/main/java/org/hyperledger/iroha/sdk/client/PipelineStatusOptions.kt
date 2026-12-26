@@ -3,9 +3,13 @@ package org.hyperledger.iroha.sdk.client
 /**
  * Configuration for polling Torii pipeline status endpoints.
  *
- * Success is deliberately not configurable: exact canonical `Applied` is the
- * only status that proves execution. Exact canonical `Rejected` and `Expired`
- * are the only terminal failures. Every other status remains progress.
+ * Only state-resolved `Applied` proves execution. State-resolved `Rejected` and
+ * `Expired` are terminal failures. Queue and cache observations remain progress.
+ *
+ * [intervalMillis] of zero schedules the next read immediately, without retrying inline.
+ * [timeoutMillis] covers both in-flight requests and intervals between them.
+ * A null timeout disables this deadline. Zero expires before the first request.
+ * [maxAttempts] limits the number of completed observations, including HTTP 404.
  */
 class PipelineStatusOptions(
     intervalMillis: Long = 1_000L,

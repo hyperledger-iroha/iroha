@@ -17,7 +17,6 @@ import org.hyperledger.iroha.sdk.client.TairaTestnetProfile
 import org.hyperledger.iroha.sdk.core.model.Executable
 import org.hyperledger.iroha.sdk.core.model.ExecutableBatchItem
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
-import org.hyperledger.iroha.sdk.core.model.InstructionBox
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.core.model.TransactionPayload
 import org.hyperledger.iroha.sdk.core.model.WirePayload
@@ -31,6 +30,8 @@ import org.hyperledger.iroha.sdk.norito.SchemaHash
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.MethodSource
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -328,22 +329,25 @@ class MusubiInstructionsV1FixtureTest {
                 network, authority, bytes, bytes, bytes, floor, expected,
             )
 
-        // This identity fits an Absent Check; its second occurrence in Present exceeds 4 KiB.
-        val fittingAuthority = authority(32)
-        val absent = check(fittingAuthority, MusubiPinOutboxCheckExpectationV1.Absent)
-        assertTrue(absent.concreteFrame().size in 2049..4096)
-        val row = MusubiPinOutboxHighWaterV1(
-            1, network, fittingAuthority, bytes, BigInteger.ONE, bytes, BigInteger.ONE, bytes,
-        )
-        val presentError = assertFailsWith<IllegalArgumentException> {
-            check(fittingAuthority, MusubiPinOutboxCheckExpectationV1.Present(row))
+        // Each occurrence carries one fixed-size commitment, independent of policy size.
+        fun frames(count: Int): Pair<ByteArray, ByteArray> {
+            val account = authority(count)
+            val row = MusubiPinOutboxHighWaterV1(
+                1, network, account, bytes, BigInteger.ONE, bytes, BigInteger.ONE, bytes,
+            )
+            val absent = check(account, MusubiPinOutboxCheckExpectationV1.Absent).concreteFrame()
+            val present = check(account, MusubiPinOutboxCheckExpectationV1.Present(row)).concreteFrame()
+            assertTrue(absent.size < present.size)
+            assertTrue(present.size <= 4_096)
+            return absent to present
         }
-        assertEquals("Musubi pin-outbox Check exceeds its frame bound", presentError.message)
 
-        val absentError = assertFailsWith<IllegalArgumentException> {
-            check(authority(64), MusubiPinOutboxCheckExpectationV1.Absent)
-        }
-        assertEquals("Musubi pin-outbox Check exceeds its frame bound", absentError.message)
+        val (absent32, present32) = frames(32)
+        val (absent64, present64) = frames(64)
+        assertEquals(absent32.size, absent64.size)
+        assertEquals(present32.size, present64.size)
+        assertTrue(!absent32.contentEquals(absent64))
+        assertTrue(!present32.contentEquals(present64))
     }
 
     @Test
@@ -495,6 +499,7 @@ class MusubiInstructionsV1FixtureTest {
                         receipt.payload.expiresAtMs,
                     ),
                     receipt.approvals,
+                    receipt.signerPolicy,
                 ),
                 register.bigInteger("expected_policy_revision"),
             )
@@ -502,7 +507,7 @@ class MusubiInstructionsV1FixtureTest {
     }
 
     @Test
-    fun `typed constructors match every Rust-owned wire layer`() {
+    fun `Rust fixture declares the complete Musubi mutation registry`() {
         val fixture = fixture()
         assertEquals("iroha-musubi-instructions-v1", fixture["format"])
         assertEquals(1L, fixture["fixture_version"])
@@ -518,59 +523,77 @@ class MusubiInstructionsV1FixtureTest {
 
         val fixtureCases = cases(fixture)
         assertEquals(EXPECTED_CASE_IDS, fixtureCases.map { it["id"] })
-        fixtureCases.forEach { case ->
-            val mutation = mutation(case)
-            assertEquals(case["wire_id"], mutation.wireId)
-            assertEquals(case["concrete_schema_name"], mutation.schemaName)
-            assertEquals(
-                case["concrete_schema_hash"],
-                SchemaHash.hash16(mutation.schemaName).toHex(),
-            )
-            assertEquals(NoritoHeader.COMPACT_LEN.toLong(), case["header_flags"])
-            assertContentEquals(hex(case.string("bare_payload_hex")), mutation.barePayload)
-            assertContentEquals(hex(case.string("concrete_frame_hex")), mutation.concreteFrame)
+    }
 
-            val concrete = NoritoHeader.decode(
-                mutation.concreteFrame,
-                SchemaHash.hash16(mutation.schemaName),
-            )
-            concrete.header.validateChecksum(concrete.payload)
-            assertEquals(NoritoHeader.COMPACT_LEN, concrete.header.flags)
-            assertContentEquals(mutation.barePayload, concrete.payload)
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("instructionCaseIds")
+    fun `typed constructors match every Rust-owned wire layer`(id: String) {
+        val case = cases(fixture()).single { it["id"] == id }
+        val mutation = mutation(case)
+        val barePayload = mutation.barePayload()
+        val concreteFrame = mutation.concreteFrame()
+        val box = mutation.toInstructionBox()
+        assertEquals(case["wire_id"], mutation.wireId)
+        assertEquals(case["concrete_schema_name"], mutation.schemaName)
+        assertEquals(
+            case["concrete_schema_hash"],
+            SchemaHash.hash16(mutation.schemaName).toHex(),
+        )
+        assertEquals(NoritoHeader.COMPACT_LEN.toLong(), case["header_flags"])
+        assertContentEquals(hex(case.string("bare_payload_hex")), barePayload)
+        assertContentEquals(hex(case.string("concrete_frame_hex")), concreteFrame)
 
-            assertEquals(InstructionKind.CUSTOM, mutation.box.kind)
-            val wire = assertIs<WirePayload>(mutation.box.payload)
-            assertEquals(mutation.wireId, wire.wireName)
-            assertContentEquals(mutation.concreteFrame, wire.payloadBytes)
+        val concrete = NoritoHeader.decode(
+            concreteFrame,
+            SchemaHash.hash16(mutation.schemaName),
+        )
+        concrete.header.validateChecksum(concrete.payload)
+        assertEquals(NoritoHeader.COMPACT_LEN, concrete.header.flags)
+        assertContentEquals(barePayload, concrete.payload)
 
-            val standalone = NoritoJavaCodecAdapter.encodeInstructionBox(mutation.box)
-            assertContentEquals(
-                hex(case.string("standalone_instruction_box_frame_hex")),
-                standalone,
-            )
-            val boxed = NoritoHeader.decode(
-                standalone,
-                SchemaHash.hash16(INSTRUCTION_BOX_SCHEMA),
-            )
-            boxed.header.validateChecksum(boxed.payload)
-            assertEquals(NoritoHeader.COMPACT_LEN, boxed.header.flags)
-            assertContentEquals(hex(case.string("instruction_box_pair_hex")), boxed.payload)
-        }
+        assertEquals(InstructionKind.CUSTOM, box.kind)
+        val wire = assertIs<WirePayload>(box.payload)
+        assertEquals(mutation.wireId, wire.wireName)
+        assertContentEquals(concreteFrame, wire.payloadBytes)
+
+        val standalone = NoritoJavaCodecAdapter.encodeInstructionBox(box)
+        assertContentEquals(
+            hex(case.string("standalone_instruction_box_frame_hex")),
+            standalone,
+        )
+        val boxed = NoritoHeader.decode(
+            standalone,
+            SchemaHash.hash16(INSTRUCTION_BOX_SCHEMA),
+        )
+        boxed.header.validateChecksum(boxed.payload)
+        assertEquals(NoritoHeader.COMPACT_LEN, boxed.header.flags)
+        assertContentEquals(hex(case.string("instruction_box_pair_hex")), boxed.payload)
+    }
+
+    @Test
+    fun `a mutation creates fresh frames and preserves its boxed payload`() {
+        val case = cases(fixture()).single { it["id"] == "assert-prerelease-digest" }
+        val instruction = mutation(case)
+        val box = instruction.toInstructionBox()
+        instruction.barePayload().fill(0)
+        instruction.concreteFrame().fill(0)
+
+        val expected = hex(case.string("concrete_frame_hex"))
+        assertContentEquals(expected, instruction.concreteFrame())
+        assertContentEquals(expected, assertIs<WirePayload>(box.payload).payloadBytes)
     }
 
     @Test
     fun `one transaction batch preserves every fixture instruction pair inline`() {
         val fixtureCases = cases(fixture())
-        val mutations = fixtureCases.map(::mutation)
+        val boxes = fixtureCases.map { mutation(it).toInstructionBox() }
         val transaction = TransactionPayload(
             networkId = TestNetworkIds.canonical(),
             authority = AccountAddress
                 .fromAccount(TestEd25519Keys.publicKey(0x5a), "ed25519")
                 .toI105(TairaTestnetProfile.I105_DISCRIMINANT),
             creationTimeMs = 1_735_555_000_000L,
-            executable = Executable.batch(
-                mutations.map { ExecutableBatchItem.instruction(it.box) },
-            ),
+            executable = Executable.batch(boxes.map { ExecutableBatchItem.instruction(it) }),
             feePayment = FeePaymentIntent.authority(emptyList()),
         )
         val encoded = NoritoJavaCodecAdapter(TairaTestnetProfile.I105_DISCRIMINANT)
@@ -907,27 +930,21 @@ class MusubiInstructionsV1FixtureTest {
             .objectValue("semantic")
         val decision = parseGovernanceDecision(recover.objectValue("decision"))
         val packageId = parsePackage(recover.objectValue("package"))
-        val sortedBytes = hex(
-            "0a010100020002" +
-                "01000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84" +
-                "0100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        val first = MultisigMemberPayload(
+            0x01,
+            1,
+            hex("5c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84"),
         )
-        val reversedBytes = hex(
-            "0a010100020002" +
-                "0100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737" +
-                "01000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84",
+        val second = MultisigMemberPayload(
+            0x01,
+            2,
+            hex("d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"),
         )
-        val sortedAddress = AccountAddress.fromCanonicalBytes(sortedBytes)
+        // Construction sorts member inputs, so both orders name one account.
+        val sortedAddress = AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(1, 2, listOf(first, second)))
+        val reversedAddress = AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(1, 2, listOf(second, first)))
+        assertContentEquals(sortedAddress.canonicalBytes, reversedAddress.canonicalBytes)
         val sortedOwner = sortedAddress.toI105(TairaTestnetProfile.I105_DISCRIMINANT)
-        // External encodings must already be canonical; construction sorts member inputs.
-        assertFailsWith<AccountAddressException> {
-            AccountAddress.fromCanonicalBytes(reversedBytes)
-        }
-        val policy = requireNotNull(sortedAddress.multisigPolicyPayload())
-        val reversedAddress = AccountAddress.fromMultisigPolicy(
-            MultisigPolicyPayload.of(policy.version, policy.threshold, policy.members.reversed()),
-        )
-        assertContentEquals(sortedBytes, reversedAddress.canonicalBytes)
         val reversedOwner = reversedAddress.toI105(TairaTestnetProfile.I105_DISCRIMINANT)
         assertEquals(sortedOwner, reversedOwner)
 
@@ -954,7 +971,7 @@ class MusubiInstructionsV1FixtureTest {
         }
     }
 
-    private fun mutation(case: MutableMap<String, Any?>): MutationEncoding {
+    private fun mutation(case: MutableMap<String, Any?>): MusubiInstructionsV1.Mutation {
         val semantic = case.objectValue("semantic")
         return when (case.string("id")) {
             "accept-root-max-revision" -> {
@@ -963,17 +980,10 @@ class MusubiInstructionsV1FixtureTest {
                     "invite_id",
                     "expected_governance_revision",
                 )
-                val value = MusubiInstructionsV1.AcceptMusubiPackageMaintainerV1(
+                MusubiInstructionsV1.AcceptMusubiPackageMaintainerV1(
                     parsePackage(semantic.objectValue("package")),
                     parseDigest(semantic["invite_id"]),
                     semantic.bigInteger("expected_governance_revision"),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.AcceptMusubiPackageMaintainerV1.WIRE_ID,
-                    MusubiInstructionsV1.AcceptMusubiPackageMaintainerV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             "revoke-domain-invitation" -> {
@@ -982,46 +992,25 @@ class MusubiInstructionsV1FixtureTest {
                     "invite_id",
                     "expected_governance_revision",
                 )
-                val value = MusubiInstructionsV1.RevokeMusubiPackageMaintainerInvitationV1(
+                MusubiInstructionsV1.RevokeMusubiPackageMaintainerInvitationV1(
                     parsePackage(semantic.objectValue("package")),
                     parseDigest(semantic["invite_id"]),
                     semantic.bigInteger("expected_governance_revision"),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.RevokeMusubiPackageMaintainerInvitationV1.WIRE_ID,
-                    MusubiInstructionsV1.RevokeMusubiPackageMaintainerInvitationV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "register-alias-domain-target" -> {
                 semantic.requireKeys("alias", "target", "expected_pricing_revision")
-                val value = MusubiInstructionsV1.RegisterMusubiAliasV1(
+                MusubiInstructionsV1.RegisterMusubiAliasV1(
                     MusubiAliasNameV1(newtypeText(semantic["alias"])),
                     parsePackage(semantic.objectValue("target")),
                     semantic.bigInteger("expected_pricing_revision"),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.RegisterMusubiAliasV1.WIRE_ID,
-                    MusubiInstructionsV1.RegisterMusubiAliasV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "assert-prerelease-digest" -> {
                 semantic.requireKeys("release", "expected_digest")
-                val value = MusubiInstructionsV1.AssertMusubiReleaseDigestV1(
+                MusubiInstructionsV1.AssertMusubiReleaseDigestV1(
                     parseRelease(semantic.objectValue("release")),
                     parseDigest(semantic["expected_digest"]),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.AssertMusubiReleaseDigestV1.WIRE_ID,
-                    MusubiInstructionsV1.AssertMusubiReleaseDigestV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             "retire-location-max-revision" -> {
@@ -1031,18 +1020,11 @@ class MusubiInstructionsV1FixtureTest {
                     "expected_location_revision",
                     "reason",
                 )
-                val value = MusubiInstructionsV1.RetireMusubiArchiveLocationV1(
+                MusubiInstructionsV1.RetireMusubiArchiveLocationV1(
                     parseDigest(semantic["archive_id"]),
                     parseDigest(semantic["location_id"]),
                     semantic.bigInteger("expected_location_revision"),
                     MusubiReasonV1(newtypeText(semantic["reason"])),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.RetireMusubiArchiveLocationV1.WIRE_ID,
-                    MusubiInstructionsV1.RetireMusubiArchiveLocationV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             "unyank-domain-release-high-revision" -> {
@@ -1052,47 +1034,26 @@ class MusubiInstructionsV1FixtureTest {
                     "reason",
                     "expected_yank_revision",
                 )
-                val value = MusubiInstructionsV1.SetMusubiReleaseYankV1(
+                MusubiInstructionsV1.SetMusubiReleaseYankV1(
                     parseRelease(semantic.objectValue("release")),
                     semantic.boolean("yanked"),
                     MusubiReasonV1(newtypeText(semantic["reason"])),
                     semantic.bigInteger("expected_yank_revision"),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.SetMusubiReleaseYankV1.WIRE_ID,
-                    MusubiInstructionsV1.SetMusubiReleaseYankV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "remove-root-maintainer-high-revision" -> {
                 semantic.requireKeys("package", "account", "expected_governance_revision")
-                val value = MusubiInstructionsV1.RemoveMusubiPackageMaintainerV1(
+                MusubiInstructionsV1.RemoveMusubiPackageMaintainerV1(
                     parsePackage(semantic.objectValue("package")),
                     semantic.string("account"),
                     semantic.bigInteger("expected_governance_revision"),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.RemoveMusubiPackageMaintainerV1.WIRE_ID,
-                    MusubiInstructionsV1.RemoveMusubiPackageMaintainerV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "register-domain-namespace-max-generation" -> {
                 semantic.requireKeys("binding", "expected_policy_revision")
-                val value = MusubiInstructionsV1.RegisterMusubiNamespaceBindingV1(
+                MusubiInstructionsV1.RegisterMusubiNamespaceBindingV1(
                     parseNamespaceBinding(semantic.objectValue("binding")),
                     semantic.bigInteger("expected_policy_revision"),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.RegisterMusubiNamespaceBindingV1.WIRE_ID,
-                    MusubiInstructionsV1.RegisterMusubiNamespaceBindingV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             "invite-domain-maintainer-max-expiry" -> {
@@ -1104,7 +1065,7 @@ class MusubiInstructionsV1FixtureTest {
                     "expires_at_height",
                     "expected_governance_revision",
                 )
-                val value = MusubiInstructionsV1.InviteMusubiPackageMaintainerV1(
+                MusubiInstructionsV1.InviteMusubiPackageMaintainerV1(
                     parsePackage(semantic.objectValue("package")),
                     parseDigest(semantic["invite_id"]),
                     semantic.string("invited_account"),
@@ -1112,28 +1073,14 @@ class MusubiInstructionsV1FixtureTest {
                     semantic.bigInteger("expires_at_height"),
                     semantic.bigInteger("expected_governance_revision"),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.InviteMusubiPackageMaintainerV1.WIRE_ID,
-                    MusubiInstructionsV1.InviteMusubiPackageMaintainerV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "promote-root-member-to-owner-high-revision" -> {
                 semantic.requireKeys("package", "account", "role", "expected_governance_revision")
-                val value = MusubiInstructionsV1.SetMusubiPackageMaintainerRoleV1(
+                MusubiInstructionsV1.SetMusubiPackageMaintainerRoleV1(
                     parsePackage(semantic.objectValue("package")),
                     semantic.string("account"),
                     parsePackageRole(semantic["role"]),
                     semantic.bigInteger("expected_governance_revision"),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.SetMusubiPackageMaintainerRoleV1.WIRE_ID,
-                    MusubiInstructionsV1.SetMusubiPackageMaintainerRoleV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             "recover-domain-package-three-owners" -> {
@@ -1143,20 +1090,13 @@ class MusubiInstructionsV1FixtureTest {
                     "owners",
                     "expected_governance_revision",
                 )
-                val value = MusubiInstructionsV1.RecoverMusubiPackageV1(
+                MusubiInstructionsV1.RecoverMusubiPackageV1(
                     parseGovernanceDecision(semantic.objectValue("decision")),
                     parsePackage(semantic.objectValue("package")),
                     semantic.arrayValue("owners").map {
                         it as? String ?: error("fixture recovery owner must be a string")
                     },
                     semantic.bigInteger("expected_governance_revision"),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.RecoverMusubiPackageV1.WIRE_ID,
-                    MusubiInstructionsV1.RecoverMusubiPackageV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             "retarget-one-character-alias-high-revision" -> {
@@ -1166,18 +1106,11 @@ class MusubiInstructionsV1FixtureTest {
                     "target",
                     "expected_history_revision",
                 )
-                val value = MusubiInstructionsV1.RetargetMusubiAliasV1(
+                MusubiInstructionsV1.RetargetMusubiAliasV1(
                     parseGovernanceDecision(semantic.objectValue("decision")),
                     MusubiAliasNameV1(newtypeText(semantic["alias"])),
                     parsePackage(semantic.objectValue("target")),
                     semantic.bigInteger("expected_history_revision"),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.RetargetMusubiAliasV1.WIRE_ID,
-                    MusubiInstructionsV1.RetargetMusubiAliasV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             "takedown-max-major-prerelease" -> {
@@ -1187,33 +1120,19 @@ class MusubiInstructionsV1FixtureTest {
                     "reason",
                     "expected_artifact_governance_revision",
                 )
-                val value = MusubiInstructionsV1.SetMusubiArtifactTakedownV1(
+                MusubiInstructionsV1.SetMusubiArtifactTakedownV1(
                     parseGovernanceDecision(semantic.objectValue("decision")),
                     parseRelease(semantic.objectValue("release")),
                     MusubiReasonV1(newtypeText(semantic["reason"])),
                     semantic.bigInteger("expected_artifact_governance_revision"),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.SetMusubiArtifactTakedownV1.WIRE_ID,
-                    MusubiInstructionsV1.SetMusubiArtifactTakedownV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "register-archive-max-bounds-signed-receipt" -> {
                 semantic.requireKeys("commitment", "staging_receipt", "expected_policy_revision")
-                val value = MusubiInstructionsV1.RegisterMusubiArchiveV1(
+                MusubiInstructionsV1.RegisterMusubiArchiveV1(
                     parseArchiveCommitment(semantic.objectValue("commitment")),
                     parseSeedIngressReceipt(semantic.objectValue("staging_receipt")),
                     semantic.bigInteger("expected_policy_revision"),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.RegisterMusubiArchiveV1.WIRE_ID,
-                    MusubiInstructionsV1.RegisterMusubiArchiveV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             "advance-signed-pin-outbox-inventory" -> {
@@ -1221,7 +1140,7 @@ class MusubiInstructionsV1FixtureTest {
                     "network_id", "pin_authority", "session_id", "expected_revision",
                     "expected_inventory_digest", "inventory_digest",
                 )
-                val value = MusubiInstructionsV1.AdvanceMusubiPinOutboxV1(
+                MusubiInstructionsV1.AdvanceMusubiPinOutboxV1(
                     NetworkId.parse(semantic.string("network_id")),
                     semantic.string("pin_authority"),
                     fixedBytes32(semantic["session_id"]),
@@ -1229,36 +1148,15 @@ class MusubiInstructionsV1FixtureTest {
                     fixedBytes32(semantic["expected_inventory_digest"]),
                     fixedBytes32(semantic["inventory_digest"]),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.AdvanceMusubiPinOutboxV1.WIRE_ID,
-                    MusubiInstructionsV1.AdvanceMusubiPinOutboxV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "check-authority-wide-pin-outbox-absent", "check-complete-pin-outbox-present" -> {
-                val value = parsePinOutboxCheck(semantic)
-                MutationEncoding(
-                    MusubiInstructionsV1.CheckMusubiPinOutboxV1.WIRE_ID,
-                    MusubiInstructionsV1.CheckMusubiPinOutboxV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
+                parsePinOutboxCheck(semantic)
             }
             "register-provider-bundle-attestation" -> {
                 semantic.requireKeys("attestation", "expected_location_revision")
-                val value = MusubiInstructionsV1.RegisterMusubiProviderBundleAttestationV1(
+                MusubiInstructionsV1.RegisterMusubiProviderBundleAttestationV1(
                     parseProviderAttestation(semantic.objectValue("attestation")),
                     semantic.bigInteger("expected_location_revision"),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.RegisterMusubiProviderBundleAttestationV1.WIRE_ID,
-                    MusubiInstructionsV1.RegisterMusubiProviderBundleAttestationV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             "add-location-three-signed-providers" -> {
@@ -1272,7 +1170,7 @@ class MusubiInstructionsV1FixtureTest {
                     "expires_at_epoch",
                     "expected_location_revision",
                 )
-                val value = MusubiInstructionsV1.AddMusubiArchiveLocationV1(
+                MusubiInstructionsV1.AddMusubiArchiveLocationV1(
                     parseDigest(semantic["archive_id"]),
                     parseDigest(semantic["location_id"]),
                     parseDigest(semantic["pin_manifest"]),
@@ -1284,13 +1182,6 @@ class MusubiInstructionsV1FixtureTest {
                     semantic.bigInteger("expires_at_epoch"),
                     semantic.bigInteger("expected_location_revision"),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.AddMusubiArchiveLocationV1.WIRE_ID,
-                    MusubiInstructionsV1.AddMusubiArchiveLocationV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "publish-delegated-domain-release" -> {
                 semantic.requireKeys(
@@ -1300,7 +1191,7 @@ class MusubiInstructionsV1FixtureTest {
                     "expected_policy_revision",
                     "expected_governance_revision",
                 )
-                val value = MusubiInstructionsV1.PublishMusubiReleaseV1(
+                MusubiInstructionsV1.PublishMusubiReleaseV1(
                     MusubiNamespaceV1(newtypeText(semantic["namespace"])),
                     parsePublication(semantic.objectValue("publication")),
                     semantic["namespace_delegation"]?.let {
@@ -1309,42 +1200,21 @@ class MusubiInstructionsV1FixtureTest {
                     semantic.bigInteger("expected_policy_revision"),
                     semantic.optionalBigInteger("expected_governance_revision"),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.PublishMusubiReleaseV1.WIRE_ID,
-                    MusubiInstructionsV1.PublishMusubiReleaseV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "replace-domain-metadata-high-revision" -> {
                 semantic.requireKeys("package", "metadata", "expected_metadata_revision")
-                val value = MusubiInstructionsV1.SetMusubiPackageMetadataV1(
+                MusubiInstructionsV1.SetMusubiPackageMetadataV1(
                     parsePackage(semantic.objectValue("package")),
                     parseMetadata(semantic.objectValue("metadata")),
                     semantic.bigInteger("expected_metadata_revision"),
                 )
-                MutationEncoding(
-                    MusubiInstructionsV1.SetMusubiPackageMetadataV1.WIRE_ID,
-                    MusubiInstructionsV1.SetMusubiPackageMetadataV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
-                )
             }
             "set-allowlisted-policy-repriced-aliases" -> {
                 semantic.requireKeys("decision", "policy", "expected_policy_revision")
-                val value = MusubiInstructionsV1.SetMusubiRegistryPolicyV1(
+                MusubiInstructionsV1.SetMusubiRegistryPolicyV1(
                     parseGovernanceDecision(semantic.objectValue("decision")),
                     parseRegistryPolicy(semantic.objectValue("policy")),
                     semantic.bigInteger("expected_policy_revision"),
-                )
-                MutationEncoding(
-                    MusubiInstructionsV1.SetMusubiRegistryPolicyV1.WIRE_ID,
-                    MusubiInstructionsV1.SetMusubiRegistryPolicyV1.SCHEMA_NAME,
-                    value.barePayload(),
-                    value.concreteFrame(),
-                    value.toInstructionBox(),
                 )
             }
             else -> error("unknown Musubi instruction fixture case ${case["id"]}")
@@ -1395,7 +1265,7 @@ class MusubiInstructionsV1FixtureTest {
     private fun parseSeedIngressReceipt(
         value: MutableMap<String, Any?>,
     ): MusubiSeedIngressReceiptV1 {
-        value.requireKeys("payload", "approvals")
+        value.requireKeys("payload", "approvals", "signer_policy")
         val payload = value.objectValue("payload")
         payload.requireKeys("version", "binding", "issued_at_ms", "expires_at_ms")
         assertEquals(BigInteger.ONE, payload.bigInteger("version"))
@@ -1436,13 +1306,30 @@ class MusubiInstructionsV1FixtureTest {
                     approval.string("signature"),
                 )
             },
+            parseSignerPolicy(value["signer_policy"]),
+        )
+    }
+
+    /** The fixture's `signer_policy`: `null` for a single-key account. */
+    private fun parseSignerPolicy(value: Any?): MusubiSignerPolicyV1? {
+        if (value == null) return null
+        val policy = value.objectValue()
+        policy.requireKeys("version", "threshold", "members")
+        assertEquals(BigInteger.ONE, policy.bigInteger("version"))
+        return MusubiSignerPolicyV1(
+            policy.bigInteger("threshold").intValueExact(),
+            policy.arrayValue("members").map { raw ->
+                val member = raw.objectValue()
+                member.requireKeys("public_key", "weight")
+                MusubiSignerPolicyMemberV1(member.string("public_key"), member.bigInteger("weight").intValueExact())
+            },
         )
     }
 
     private fun parseProviderAttestation(
         value: MutableMap<String, Any?>,
     ): MusubiProviderBundleVerificationAttestationV1 {
-        value.requireKeys("payload", "approvals")
+        value.requireKeys("payload", "approvals", "signer_policy")
         val payload = value.objectValue("payload")
         payload.requireKeys("version", "binding")
         assertEquals(BigInteger.ONE, payload.bigInteger("version"))
@@ -1507,6 +1394,7 @@ class MusubiInstructionsV1FixtureTest {
                     approval.string("signature"),
                 )
             },
+            parseSignerPolicy(value["signer_policy"]),
         )
     }
 
@@ -1708,7 +1596,7 @@ class MusubiInstructionsV1FixtureTest {
     private fun parseNamespaceDelegation(
         value: MutableMap<String, Any?>,
     ): MusubiNamespaceDelegationV1 {
-        value.requireKeys("payload", "approvals")
+        value.requireKeys("payload", "approvals", "signer_policy")
         val payload = value.objectValue("payload")
         payload.requireKeys(
             "version",
@@ -1735,6 +1623,7 @@ class MusubiInstructionsV1FixtureTest {
                     approval.string("signature"),
                 )
             },
+            parseSignerPolicy(value["signer_policy"]),
         )
     }
 
@@ -2040,14 +1929,6 @@ class MusubiInstructionsV1FixtureTest {
     private fun newtypeText(value: Any?): String =
         value.arrayValue().single() as? String ?: error("fixture newtype must contain text")
 
-    private class MutationEncoding(
-        val wireId: String,
-        val schemaName: String,
-        val barePayload: ByteArray,
-        val concreteFrame: ByteArray,
-        val box: InstructionBox,
-    )
-
     companion object {
         private const val INSTRUCTION_BOX_SCHEMA =
             "(alloc::string::String, alloc::vec::Vec<u8>)"
@@ -2055,6 +1936,9 @@ class MusubiInstructionsV1FixtureTest {
         private const val INSTRUCTION_BATCH_ITEM_TAG = 0L
         private val U64_MAX = BigInteger("18446744073709551615")
         private val BYTE_MAX = BigInteger.valueOf(255)
+        @JvmStatic
+        private fun instructionCaseIds(): List<String> = EXPECTED_CASE_IDS
+
         private val EXPECTED_CASE_IDS = listOf(
             "accept-root-max-revision",
             "revoke-domain-invitation",

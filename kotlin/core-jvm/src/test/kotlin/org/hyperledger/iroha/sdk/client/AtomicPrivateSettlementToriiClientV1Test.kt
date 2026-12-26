@@ -15,6 +15,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.security.KeyPairGenerator
+import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -25,6 +26,7 @@ import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 
 class AtomicPrivateSettlementToriiClientV1Test {
@@ -39,7 +41,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
 
     @Test
     fun sharedNoritoJsonFixturePinsEveryPreparedRouteAndTopLevelShape() {
-        val routes = fixture.listField("request_routes")
+        val routes = fixture.listField("request_routes") + fixture.listField("retained_read_routes")
         assertEquals(AtomicPrivateSettlementOperationV1.entries.size, routes.size)
         routes.forEach { entryValue ->
             val entry = entryValue.asObject("request route")
@@ -75,7 +77,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "settlement-leg-status-1",
+            "settlement-leg-status-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
 
         val received = client.getLegStatus(payload, auth).join()
@@ -101,7 +103,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "settlement-phase-certificate-recovery-1",
+            "settlement-phase-certificate-recovery-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
 
         val received = client(executor).getPhaseCertificates(payload, auth()).join()
@@ -322,6 +324,128 @@ class AtomicPrivateSettlementToriiClientV1Test {
     }
 
     @Test
+    fun retainedLegReadsSignAndVerifyTheExactRouteBodyAndResponse() {
+        val role = OperatorSigningContext(
+            TestNetworkIds.canonical(),
+            "ed0120${"35".repeat(32)}",
+        ) { ByteArray(64) { 11 } }
+        val operations = listOf(
+            AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+            AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE,
+        )
+        for (operation in operations) {
+            val proof = operation == AtomicPrivateSettlementOperationV1.RETAINED_PROOF
+            val requestBody = linkedMapOf<String, Any?>(
+                "manifest" to mapOf("network_id" to TestNetworkIds.canonical().literal),
+                "availability" to mapOf("certificate" to "request-fixture"),
+            )
+            if (!proof) requestBody["audit_policy"] = mapOf("policy" to "requested-policy")
+            val request = AtomicPrivateSettlementPreparedRequestV1.fromNativePreparedJson(
+                operation, JsonEncoder.encode(requestBody).toByteArray(StandardCharsets.UTF_8),
+            )
+            val response = if (proof) {
+                committeeProofResponse() - setOf("audit_approvals", "lifecycle") + ("authoritative_height" to 43)
+            } else {
+                fixture.objectField("responses").objectField("auditor_capsule") - setOf("lifecycle", "responder_attestation")
+            }
+            val raw = ("  " + JsonEncoder.encode(response) + "\n").toByteArray(StandardCharsets.UTF_8)
+            val executor = CapturingSettlementExecutor(rawJsonResponse(raw))
+            val verifier = RecordingSettlementResponseVerifier()
+            val client = client(executor, verifier)
+            val received = if (proof) {
+                client.getRetainedProof(payload, request, role).join()
+            } else {
+                client.getRetainedCapsule(payload, request, role).join()
+            }
+            assertEquals("/api" + operation.path.replace("{payload_digest}", payload.pathComponent()), executor.request.uri.path)
+            assertEquals("POST", executor.request.method)
+            assertEquals(RequestReplayPolicy.ONE_SHOT, executor.request.replayPolicy)
+            assertTrue(executor.request.headers.containsKey(OperatorRequestSigner.HEADER_SIGNATURE))
+            assertFalse(executor.request.headers.containsKey(CanonicalRequestSigner.HEADER_SIGNATURE))
+            assertContentEquals(request.bytes(), executor.request.body)
+            assertEquals(operation, verifier.retainedOperation)
+            assertContentEquals(executor.request.body, verifier.retainedRequest)
+            assertContentEquals(raw, verifier.retainedResponse)
+            assertContentEquals(raw, received.bytes())
+            assertContentEquals(TestNetworkIds.canonical().bytes(), verifier.retainedNetwork)
+            assertContentEquals(payload.bytes(), verifier.retainedPayload)
+            assertTrue(received.toString().contains("[REDACTED]"))
+
+            val unavailable = object : AtomicPrivateSettlementResponseVerifierV1 by verifier {
+                override fun requireRetainedReadsAvailable() = error("retained verifier unavailable")
+            }
+            val unused = CapturingSettlementExecutor(rawJsonResponse(raw))
+            val unavailableClient = client(unused, unavailable)
+            assertFailsWith<java.util.concurrent.CompletionException> {
+                if (proof) unavailableClient.getRetainedProof(payload, request, role).join()
+                else unavailableClient.getRetainedCapsule(payload, request, role).join()
+            }
+            assertEquals(0, unused.invocationCount)
+            assertFailsWith<IllegalArgumentException> {
+                if (proof) unavailableClient.getRetainedCapsule(payload, request, role)
+                else unavailableClient.getRetainedProof(payload, request, role)
+            }
+            assertEquals(0, unused.invocationCount)
+            val rejected = client(
+                CapturingSettlementExecutor(rawJsonResponse(raw)),
+                RecordingSettlementResponseVerifier(rejectionMessage = "retained verification failed"),
+            )
+            val failure = assertFailsWith<java.util.concurrent.CompletionException> {
+                if (proof) rejected.getRetainedProof(payload, request, role).join()
+                else rejected.getRetainedCapsule(payload, request, role).join()
+            }
+            assertEquals("atomic private settlement response is invalid", failure.cause?.message)
+        }
+    }
+
+    @Test
+    fun retainedNativeVerifiersRejectMalformedMaterialUnderTheRequestedIdentity() {
+        val verifier = AtomicPrivateSettlementNativeResponseVerifierV1
+        verifier.requireRetainedReadsAvailable()
+        val vectors = fixture.objectField("retained_vectors")
+        val network = vectors.stringField("network_hex").hexToByteArray()
+        val digest = vectors.stringField("payload_hex").hexToByteArray()
+        val substituted = digest.copyOf()
+        substituted[0] = (substituted[0].toInt() xor 1).toByte()
+        val malformed = "{}".toByteArray(StandardCharsets.UTF_8)
+        val cases = listOf(
+            "proof" to verifier::verifyRetainedProofResponse,
+            "capsule" to verifier::verifyRetainedCapsuleResponse,
+        )
+        for ((kind, verify) in cases) {
+            val request = JsonEncoder.encode(vectors.objectField("${kind}_request")).toByteArray(StandardCharsets.UTF_8)
+            val fields = vectors.objectField("${kind}_response")
+            val response = JsonEncoder.encode(fields).toByteArray(StandardCharsets.UTF_8)
+            verify(response, request, network, digest)
+            if (kind == "proof") {
+                val encoded = fields.stringField("proof")
+                val proof = Base64.getDecoder().decode(encoded)
+                assertTrue(encoded.endsWith("=") && Base64.getEncoder().encodeToString(proof) == encoded)
+                // Keep the signed bytes intact and vary only their JSON representation.
+                val alternatives = listOf(proof.map { it.toInt() and 0xff }, encoded.removeSuffix("="))
+                for (alternative in alternatives) {
+                    val changed = JsonEncoder.encode(fields + ("proof" to alternative))
+                    assertFailsWith<IllegalStateException> {
+                        verify(changed.toByteArray(StandardCharsets.UTF_8), request, network, digest)
+                    }
+                }
+            }
+            assertFailsWith<IllegalStateException> {
+                verify(response, request, network, substituted)
+            }
+            assertFailsWith<IllegalStateException> {
+                verify(malformed, malformed, TestNetworkIds.canonical().bytes(), payload.bytes())
+            }
+            assertFailsWith<IllegalArgumentException> {
+                verify(malformed, ByteArray(0), TestNetworkIds.canonical().bytes(), payload.bytes())
+            }
+            assertFailsWith<IllegalArgumentException> {
+                verify(malformed, malformed, ByteArray(31), payload.bytes())
+            }
+        }
+    }
+
+    @Test
     fun missingVerifierFailsEveryRestrictedRouteBeforeHttpWithRedactedError() {
         val responses = fixture.objectField("responses")
         val roleContext = OperatorSigningContext(
@@ -397,13 +521,11 @@ class AtomicPrivateSettlementToriiClientV1Test {
         fun changedAttestation(
             source: Map<String, Any?>,
             updateBody: MutableMap<String, Any?>.() -> Unit = {},
-            signature: String? = null,
         ): Map<String, Any?> {
             val changed = LinkedHashMap(source)
             val attestation = LinkedHashMap(source.objectField("responder_attestation"))
             val body = LinkedHashMap(attestation.objectField("body")).apply(updateBody)
             attestation["body"] = body
-            if (signature != null) attestation["signature"] = signature
             changed["responder_attestation"] = attestation
             return changed
         }
@@ -413,8 +535,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
             changedAttestation(capsule, { this["network_id"] = identifiers.stringField("payload_json") }),
             changedAttestation(capsule, { this["payload_digest"] = identifiers.stringField("bundle_json") }),
             changedAttestation(capsule, { this["responder"] = "" }),
-            changedAttestation(capsule, signature = "AQ=="),
-        )
+        ) + malformedMemberSignatureCandidates(capsule)
         invalidCapsules.forEachIndexed { index, candidate ->
             val error = assertFailsWith<java.util.concurrent.CompletionException>("capsule $index") {
                 client(CapturingSettlementExecutor(jsonResponse(candidate)))
@@ -436,21 +557,32 @@ class AtomicPrivateSettlementToriiClientV1Test {
                 this["lifecycle"] = mapOf("status" to "collecting", "value" to null)
             },
             changedAttestation(approval, { this["responder"] = "" }),
-            changedAttestation(approval, signature = "AQ=="),
+        ) + malformedMemberSignatureCandidates(approval)
+        fun routeSubstitution(field: String, replacement: Any): Map<String, Any?> {
+            val substitution = LinkedHashMap(approval)
+            val authority = LinkedHashMap(substitution.objectField("committee_authority"))
+            val route = LinkedHashMap(authority.objectField("route"))
+            route[field] = replacement
+            authority["route"] = route
+            substitution["committee_authority"] = authority
+            return substitution
+        }
+        val authoritySubstitutions = listOf(
+            routeSubstitution("dataspace_id", 8L),
+            routeSubstitution("lane_id", 4L),
+            routeSubstitution("lane_incarnation", identifiers.stringField("bundle_json")),
+            changedAttestation(
+                approval,
+                { this["authority_digest"] = identifiers.stringField("bundle_json") },
+            ),
         )
-        val authoritySubstitution = LinkedHashMap(approval)
-        val authority = LinkedHashMap(authoritySubstitution.objectField("committee_authority"))
-        val route = LinkedHashMap(authority.objectField("route"))
-        route["dataspace_id"] = 8L
-        authority["route"] = route
-        authoritySubstitution["committee_authority"] = authority
         val expired = LinkedHashMap(approval)
         expired["authoritative_height"] = 201L
         expired["responder_attestation"] = changedAttestation(
             approval,
             { this["authoritative_height"] = 201L },
         )["responder_attestation"]
-        val boundInvalidApprovals = invalidApprovals + authoritySubstitution + expired
+        val boundInvalidApprovals = invalidApprovals + authoritySubstitutions + expired
         boundInvalidApprovals.forEachIndexed { index, candidate ->
             val request = auditApprovalRequest()
             val error = assertFailsWith<java.util.concurrent.CompletionException>("approval $index") {
@@ -496,6 +628,36 @@ class AtomicPrivateSettlementToriiClientV1Test {
             AtomicPrivateSettlementPreparedRequestV1.fromNativePreparedJson(
                 AtomicPrivateSettlementOperationV1.AUDIT_APPROVAL,
                 """{"approval":{"fractional":1e0}}""".toByteArray(StandardCharsets.UTF_8),
+            )
+        }
+    }
+
+    @Test
+    fun restrictedAttestationsAdmitAnMlDsa65MemberSignatureFromAnMlDsa65Responder() {
+        val responses = fixture.objectField("responses")
+        val roleContext = OperatorSigningContext(
+            TestNetworkIds.canonical(),
+            "ed0120${"32".repeat(32)}",
+        ) { ByteArray(64) { 8 } }
+        val signature = memberSignature("ml_dsa65", 3_309)
+        assertEquals(4_412, signature.objectField("signature").stringField("bytes").length)
+        for (responder in listOf(mlDsa65Responder(), mlDsa65Responder(prefix = ""))) {
+            val verifier = RecordingSettlementResponseVerifier()
+            val capsule = withResponder(responses.objectField("auditor_capsule"), responder, signature)
+            client(CapturingSettlementExecutor(jsonResponse(capsule)), verifier)
+                .getAuditorCapsule(payload, auditorCapsuleRequest(), roleContext)
+                .join()
+            assertContentEquals(
+                JsonEncoder.encode(capsule).toByteArray(StandardCharsets.UTF_8),
+                verifier.capsuleResponse,
+            )
+            val approval = withResponder(responses.objectField("audit_approval"), responder, signature)
+            client(CapturingSettlementExecutor(jsonResponse(approval)), verifier)
+                .submitAuditApproval(payload, auditApprovalRequest(), roleContext)
+                .join()
+            assertContentEquals(
+                JsonEncoder.encode(approval).toByteArray(StandardCharsets.UTF_8),
+                verifier.approvalResponse,
             )
         }
     }
@@ -722,7 +884,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
             """{"transaction":{}}""".toByteArray(StandardCharsets.UTF_8),
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         assertFailsWith<IllegalArgumentException> { client.uploadLeg(wrong, auth) }
 
         val approval = auditApprovalRequest()
@@ -801,7 +963,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
         "audit_policy" to emptyMap<String, Any?>(),
         "committee_authority" to emptyMap<String, Any?>(),
         "statement" to emptyMap<String, Any?>(),
-        "proof" to "opaque-proof",
+        "proof" to fixture.objectField("responses").objectField("committee_proof").stringField("proof"),
         "delta" to emptyMap<String, Any?>(),
         "audit_approvals" to emptyList<Any?>(),
         "audit_capsule_digest" to identifiers.stringField("payload_json"),
@@ -830,23 +992,27 @@ class AtomicPrivateSettlementToriiClientV1Test {
     private fun auditApprovalRequest(
         networkId: String = TestNetworkIds.canonical().literal,
         legOrdinal: Int = 0,
-        dataspaceId: Long = 7,
         expiryHeight: Long = 200,
     ): AtomicPrivateSettlementPreparedRequestV1 {
+        val acknowledgement = fixture.objectField("responses").objectField("audit_approval")
         val body = linkedMapOf<String, Any?>(
             "version" to 1,
             "network_id" to networkId,
             "bundle_id" to identifiers.stringField("bundle_json"),
             "leg_ordinal" to legOrdinal,
-            "dataspace_id" to dataspaceId,
+            "route" to acknowledgement.objectField("committee_authority").objectField("route"),
             "auditor_id" to "auditor-test",
             "audit_policy_digest" to identifiers.stringField("payload_json"),
             "audit_key_epoch" to 1,
+            "statement_digest" to identifiers.stringField("payload_json"),
             "proof_digest" to identifiers.stringField("payload_json"),
             "capsule_digest" to identifiers.stringField("payload_json"),
             "delta_digest" to identifiers.stringField("payload_json"),
-            "old_root" to "11".repeat(32),
-            "new_root" to "22".repeat(32),
+            "anchor_root" to "11".repeat(32),
+            "authority_digest" to acknowledgement.objectField("responder_attestation")
+                .objectField("body")
+                .stringField("authority_digest"),
+            "authority_context_height" to 100,
             "expiry_height" to expiryHeight,
         )
         val request = linkedMapOf<String, Any?>(
@@ -864,10 +1030,111 @@ class AtomicPrivateSettlementToriiClientV1Test {
         )
     }
 
+    private fun leb128Hex(value: Int): String {
+        val out = StringBuilder()
+        var remaining = value
+        do {
+            val low = remaining and 0x7f
+            remaining = remaining ushr 7
+            out.append("%02x".format(if (remaining == 0) low else low or 0x80))
+        } while (remaining != 0)
+        return out.toString()
+    }
+
+    /**
+     * Canonical ML-DSA-65 PeerId: multicodec `0xee` and the payload length as lowercase LEB128
+     * hex, then the 1952-byte key in uppercase hex.
+     */
+    private fun mlDsa65Responder(prefix: String = "ml-dsa:", fill: Int = 0x5a): String =
+        prefix + leb128Hex(0xee) + leb128Hex(1_952) + "%02X".format(fill).repeat(1_952)
+
+    private fun taggedSignature(suite: Any?, signature: Any?): Map<String, Any?> =
+        linkedMapOf("suite" to suite, "signature" to signature)
+
+    private fun memberSignature(suite: String, length: Int): Map<String, Any?> =
+        taggedSignature(
+            suite,
+            linkedMapOf("bytes" to Base64.getEncoder().encodeToString(ByteArray(length) { 1 })),
+        )
+
+    private fun withResponder(
+        source: Map<String, Any?>,
+        responder: String,
+        signature: Any?,
+    ): Map<String, Any?> {
+        val changed = LinkedHashMap(source)
+        val attestation = LinkedHashMap(source.objectField("responder_attestation"))
+        val body = LinkedHashMap(attestation.objectField("body"))
+        body["responder"] = responder
+        attestation["body"] = body
+        attestation["signature"] = signature
+        changed["responder_attestation"] = attestation
+        return changed
+    }
+
+    /** Suite-tagged signatures the syntax preflight refuses before native verification. */
+    private fun malformedMemberSignatureCandidates(
+        valid: Map<String, Any?>,
+    ): List<Map<String, Any?>> {
+        val attestation = valid.objectField("responder_attestation")
+        val blsResponder = attestation.objectField("body").stringField("responder")
+        val blsBytes = attestation.objectField("signature").objectField("signature").stringField("bytes")
+        val mlDsa = memberSignature("ml_dsa65", 3_309)
+        val mlDsaBytes = mlDsa.objectField("signature").stringField("bytes")
+        val blsSignatures = listOf<Any?>(
+            // The bare base64 string used before suite tags.
+            blsBytes,
+            "AQ==",
+            null,
+            emptyList<Any?>(),
+            taggedSignature("ml_dsa87", mapOf("bytes" to blsBytes)),
+            taggedSignature("BLS_NORMAL", mapOf("bytes" to blsBytes)),
+            taggedSignature(1L, mapOf("bytes" to blsBytes)),
+            linkedMapOf("suite" to "bls_normal", "signature" to mapOf("bytes" to blsBytes), "extra" to 1L),
+            mapOf("suite" to "bls_normal"),
+            mapOf("signature" to mapOf("bytes" to blsBytes)),
+            taggedSignature("bls_normal", mapOf("bytes" to blsBytes, "extra" to 1L)),
+            taggedSignature("bls_normal", emptyMap<String, Any?>()),
+            taggedSignature("bls_normal", blsBytes),
+            memberSignature("bls_normal", 95),
+            memberSignature("bls_normal", 97),
+            memberSignature("bls_normal", 3_309),
+            // Non-canonical alphabets and spellings of 96 bytes.
+            taggedSignature("bls_normal", mapOf("bytes" to blsBytes.dropLast(1) + "-")),
+            taggedSignature("bls_normal", mapOf("bytes" to blsBytes.dropLast(1) + "_")),
+            taggedSignature("bls_normal", mapOf("bytes" to " " + blsBytes.drop(1))),
+            taggedSignature("bls_normal", mapOf("bytes" to blsBytes.dropLast(4) + "AQE=")),
+        )
+        val mlDsaSignatures = listOf<Any?>(
+            memberSignature("ml_dsa65", 3_308),
+            memberSignature("ml_dsa65", 3_310),
+            memberSignature("ml_dsa65", 96),
+            taggedSignature("ml_dsa65", mapOf("bytes" to mlDsaBytes.dropLast(1) + "_")),
+            taggedSignature("ml_dsa65", mapOf("bytes" to mlDsaBytes.dropLast(4) + "AQE=")),
+        )
+        // The responder key must be in the signature's suite.
+        val suiteMismatches = listOf(
+            withResponder(valid, blsResponder, mlDsa),
+            withResponder(valid, mlDsa65Responder(), memberSignature("bls_normal", 96)),
+        )
+        val malformedResponders = listOf(
+            mlDsa65Responder(prefix = "ml-dsa-87:"),
+            mlDsa65Responder(prefix = "bls_normal:"),
+            mlDsa65Responder(fill = 0),
+            mlDsa65Responder().lowercase(),
+            mlDsa65Responder().dropLast(2),
+            " " + mlDsa65Responder(),
+        )
+        return blsSignatures.map { withResponder(valid, blsResponder, it) } +
+            mlDsaSignatures.map { withResponder(valid, mlDsa65Responder(), it) } +
+            suiteMismatches +
+            malformedResponders.map { withResponder(valid, it, mlDsa) }
+    }
+
     private fun sponsorAuth(): ToriiCanonicalRequestAuth =
         ToriiCanonicalRequestAuth(
             "alice@universal",
-            RequestSigner.ed25519(KeyPairGenerator.getInstance("Ed25519").generateKeyPair().private),
+            RequestSigner.ed25519(KeyPairGenerator.getInstance("Ed25519").generateKeyPair().private), TestEd25519Keys.publicKey(0x01),
         )
 
     private fun renderThrowable(error: Throwable): String {
@@ -951,6 +1218,20 @@ private object AcceptingSettlementResponseVerifier :
         requestedPayloadDigest: ByteArray,
     ) = Unit
 
+    override fun verifyRetainedProofResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) = Unit
+
+    override fun verifyRetainedCapsuleResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) = Unit
+
     override fun verifyAuditorCapsuleResponse(
         responseJson: ByteArray,
         requestJson: ByteArray,
@@ -972,6 +1253,16 @@ private class RecordingSettlementResponseVerifier(
     private val rejectionMessage: String? = null,
 ) : AtomicPrivateSettlementResponseVerifierV1 {
     var availabilityChecks: Int = 0
+        private set
+    var retainedOperation: AtomicPrivateSettlementOperationV1? = null
+        private set
+    var retainedRequest: ByteArray? = null
+        private set
+    var retainedResponse: ByteArray? = null
+        private set
+    var retainedNetwork: ByteArray? = null
+        private set
+    var retainedPayload: ByteArray? = null
         private set
     var committeeResponse: ByteArray? = null
         private set
@@ -1013,6 +1304,41 @@ private class RecordingSettlementResponseVerifier(
         committeeResponse = responseJson.copyOf()
         committeeNetwork = expectedNetworkId.copyOf()
         committeePayload = requestedPayloadDigest.copyOf()
+    }
+
+    override fun verifyRetainedProofResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) = recordRetained(
+        AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+        responseJson, requestJson, expectedNetworkId, requestedPayloadDigest,
+    )
+
+    override fun verifyRetainedCapsuleResponse(
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) = recordRetained(
+        AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE,
+        responseJson, requestJson, expectedNetworkId, requestedPayloadDigest,
+    )
+
+    private fun recordRetained(
+        operation: AtomicPrivateSettlementOperationV1,
+        responseJson: ByteArray,
+        requestJson: ByteArray,
+        expectedNetworkId: ByteArray,
+        requestedPayloadDigest: ByteArray,
+    ) {
+        rejectIfConfigured()
+        retainedOperation = operation
+        retainedResponse = responseJson.copyOf()
+        retainedRequest = requestJson.copyOf()
+        retainedNetwork = expectedNetworkId.copyOf()
+        retainedPayload = requestedPayloadDigest.copyOf()
     }
 
     override fun verifyAuditorCapsuleResponse(

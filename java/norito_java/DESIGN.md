@@ -48,10 +48,9 @@
   `(u64, enum(Name|Code), boolean)` rows.
 - Schema hashing: first 16 bytes of domain-separated SHA-256 over the canonical type name.
 - CLI utility: `NoritoDump` prints header fields for inspection.
-- Tests: standalone harness under `src/test/java` covering header roundtrips,
-  encode/decode for primitives, sequences, options, struct adapters,
-  checksum mismatch, sequence layout, streaming telemetry, and control
-  frame roundtrips.
+- Java-source tests in Kotlin's `core-jvm` cover header roundtrips, primitives,
+  sequences, options, struct adapters, checksum mismatches, streaming telemetry
+  and control frames.
 
 ## Directory Layout
 - `java/norito_java/src/main/java/org/hyperledger/iroha/norito/`
@@ -69,21 +68,20 @@ Run `cd kotlin && ./gradlew :core-jvm:test --tests
 The test runtime enables assertions, and Java consumers compile against JDK 8.
 
 ## Compression Profiles & Packaging
-- `CompressionConfig.zstdProfile(profile, payloadLen)` accepts the typed `FAST`,
+- `NoritoCodec.CompressionConfig.zstdProfile(profile, payloadLen)` accepts the typed `FAST`,
   `BALANCED`, and `COMPACT` profiles. The levels mirror the Python
   binding so tests remain aligned across languages:
 
-  | Profile   | Payload buckets (bytes)                                            | Level |
-  |-----------|--------------------------------------------------------------------|-------|
+  | Profile   | Payload size (bytes) → Zstandard level |
+  |-----------|----------------------------------------|
   | `FAST`    | `[0, 64 KiB) → 1`, `[64 KiB, 512 KiB) → 2`, `[512 KiB, 4 MiB) → 3`, `≥ 4 MiB → 4` |
   | `BALANCED`| `[0, 64 KiB) → 3`, `[64 KiB, 512 KiB) → 5`, `[512 KiB, 4 MiB) → 7`, `≥ 4 MiB → 9` |
   | `COMPACT` | `[0, 64 KiB) → 7`, `[64 KiB, 512 KiB) → 11`, `[512 KiB, 4 MiB) → 15`, `≥ 4 MiB → 19` |
 
-  The helper clamps the final level to the canonical Zstandard range `[1, 22]`
-  and rejects negative payload lengths.
-- Publishing: Gradle includes `maven-publish`; use `./gradlew publishToMavenLocal`
-  with `-PnoritoJavaVersion=...` to publish the `org.hyperledger.iroha:norito-java`
-  artifact for local consumption.
+  The profile helper rejects negative payload lengths. Explicit `zstd(level)`
+  calls reject levels outside `[1, 22]`.
+- Follow the [local publishing instructions](README.md#packaging) for
+  `org.hyperledger.iroha:norito-java`.
 - Packaging guidance for the JNI backend:
   1. Consume the transitive `com.github.luben:zstd-jni:1.5.7-25` dependency from `norito-java` and
      keep any centrally constrained version aligned.
@@ -96,12 +94,11 @@ The test runtime enables assertions, and Java consumers compile against JDK 8.
 - norito-java currently avoids the Foreign Function & Memory API to keep the
   artifact usable with Android and Java 21 toolchains; buffer paths operate
   on `ByteBuffer` without preview or Panama dependencies.
-- Additional vectorized CRC/varint paths can build on these entrypoints later,
-  but the pure-Java implementation remains the source of truth.
+- The Kotlin `core-jvm` codec is the canonical JVM implementation for Kotlin
+  and Java consumers.
 
 ## Maintenance Notes
-- Run `scripts/check_norito_bindings_sync.sh` (a thin shell wrapper around the
-  Python helper) to ensure updates to the Rust codec are mirrored in the Python,
-  Java, and Kotlin bindings. CI should invoke the script directly. The Norito
+- Run `scripts/check_norito_bindings_sync.sh` to check the Python and Kotlin
+  codecs, including Java callers of the Kotlin implementation. The Norito
   Rust crate's `build.rs` keeps ordinary Cargo builds lightweight and only runs
   the sync guard when `NORITO_CHECK_BINDINGS_SYNC=1` is set.

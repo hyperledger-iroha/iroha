@@ -6,8 +6,8 @@ set -euo pipefail
 # Prerequisites: Rust/Cargo; shipping Linux preflight also needs Python 3.10+. Set
 # BUILD_PROFILE to select a non-default Cargo profile (for example `deploy`).
 # Keep package defaults so the daemon retains ordinary SIMD/Metal selection.
-# The Linux release adds the signed, embedded IVM CUDA path automatically;
-# source/bundle admission fails closed until qualified PTX is present.
+# Linux builds retain CPU execution when the reviewed source has no PTX.
+# A supplied CUDA bundle must match the source-approved key and manifest.
 
 usage() {
   cat <<'EOF'
@@ -50,8 +50,7 @@ build_args+=(--target "$target")
 echo "Building canonical binaries (iroha, iroha3d, sorafs_governance_dag, external signer)..."
 daemon_features="irohad/external-software-signer-bin,iroha_cli/cli"
 # Debug development remains driver/toolkit independent without a release bundle.
-# Every non-debug Linux artifact is a shipping CUDA candidate and must
-# compare the held source bundle with its source-approved signer/manifest pins.
+# Check the source-owned acceleration selection before a shipping build.
 if [[ "${BUILD_PROFILE:-dev}" != "dev" && "${BUILD_PROFILE:-dev}" != "debug" ]]; then
   case "$target" in
     *-linux-*)

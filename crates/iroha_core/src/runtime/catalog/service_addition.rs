@@ -3,8 +3,8 @@ use super::*;
 
 #[derive(Clone, Debug)]
 pub(super) struct Composition {
-    services: DefinitionId,
-    replacements: BTreeMap<DefinitionId, DefinitionId>,
+    pub(super) services: DefinitionId,
+    pub(super) replacements: BTreeMap<DefinitionId, DefinitionId>,
     active: Vec<DefinitionId>,
     addition: AdditionDefinitions,
 }
@@ -28,12 +28,126 @@ impl Composition {
 }
 
 impl ReleaseCatalog {
-    /// Exact auxiliary binding owner of a services profile composed by the Parliament bootstrap.
-    pub(crate) fn parliament_binding_owner(&self, services: DefinitionId) -> Option<DefinitionId> {
-        self.parliament_anonymous_compositions
+    /// Parliament can propose C10 only after the root selects its result owner. Reuse the
+    /// exact descriptors compiled for the other order (C10 followed by Parliament). Both
+    /// compositions preserve the predecessor interfaces, and only C10 widens storage.
+    pub(super) fn compose_c10_after_parliament(&mut self) -> Result<(), CatalogError> {
+        let mut successors = BTreeMap::new();
+        let missing = || CatalogError::Addition {
+            module: additions::IVM_C10.module.into(),
+            reason: "missing compiled C10 and Parliament composition".into(),
+        };
+        for (profile, c10) in &self.c10_compositions {
+            let Some(parliament) = self.parliament_anonymous_compositions.get(profile) else {
+                continue;
+            };
+            let combined = self
+                .parliament_anonymous_compositions
+                .get(&c10.services)
+                .ok_or_else(missing)?;
+            let mut replacements = BTreeMap::new();
+            for (old, before) in &parliament.replacements {
+                let intermediate = c10.replacements.get(old).ok_or_else(missing)?;
+                let after = combined
+                    .replacements
+                    .get(intermediate)
+                    .ok_or_else(missing)?;
+                replacements.insert(*before, *after);
+            }
+            replacements.insert(
+                parliament.addition.implementation,
+                combined.addition.implementation,
+            );
+            let mut addition = c10.addition.clone();
+            addition.implementation = *combined
+                .replacements
+                .get(&addition.implementation)
+                .ok_or_else(missing)?;
+            successors.insert(
+                parliament.services,
+                Composition {
+                    services: combined.services,
+                    replacements,
+                    active: c10.active.clone(),
+                    addition,
+                },
+            );
+        }
+        self.c10_compositions.extend(successors);
+        Ok(())
+    }
+
+    /// Match the auxiliary bindings of a compact trigger witness to the exact
+    /// implementations and interfaces compiled for this services profile.
+    pub(crate) fn supports_lifecycle_bindings(&self, selection: &RootSelectionV1) -> bool {
+        if self.unsupported_stock(selection).is_some() {
+            return false;
+        }
+        let profile = selection.services_profile;
+        let matches = |family: additions::Addition,
+                       compiled: Option<&AdditionDefinitions>,
+                       required: bool| {
+            let mut seen = 0;
+            for binding in &selection.bindings {
+                let wire = binding.wire_id.as_str();
+                if family.instructions.contains(&wire) {
+                    let Some(expected) = compiled else {
+                        return false;
+                    };
+                    let owner = if crate::runtime::stock_replay::selected(selection) {
+                        self.stock
+                            .replacements
+                            .get(&expected.implementation)
+                            .copied()
+                            .unwrap_or(expected.implementation)
+                    } else {
+                        expected.implementation
+                    };
+                    if binding.implementation != owner
+                        || expected.interfaces.get(wire) != Some(&binding.interface)
+                    {
+                        return false;
+                    }
+                    seen += 1;
+                }
+            }
+            // The data model separately rejects duplicate and split groups.
+            seen == family.instructions.len() || (!required && seen == 0)
+        };
+        let c10 = self
+            .c10_compositions
             .values()
-            .find(|composition| composition.services == services)
-            .map(|composition| composition.addition.implementation)
+            .find(|c| c.services == profile);
+        let parliament = self
+            .parliament_anonymous_compositions
+            .values()
+            .find(|c| c.services == profile);
+        let contract = self
+            .contract_lifecycle_compositions
+            .get(&profile)
+            .filter(|c| {
+                selection.active.binary_search(&c.host).is_ok()
+                    && selection
+                        .installed_storage
+                        .binary_search(&c.registry)
+                        .is_ok()
+            });
+        matches(additions::IVM_C10, c10.map(|c| &c.addition), c10.is_some())
+            && matches(
+                additions::PARLIAMENT_ANONYMOUS,
+                parliament.map(|c| &c.addition),
+                parliament.is_some(),
+            )
+            && matches(
+                additions::RUNTIME_LIFECYCLE,
+                self.runtime_lifecycle_compositions.get(&profile),
+                false,
+            )
+            && matches(
+                additions::CONTRACT_LIFECYCLE,
+                contract.map(|c| &c.addition),
+                false,
+            )
     }
 
     /// Compile every currently supported native service family before publishing migrations.
@@ -45,7 +159,6 @@ impl ReleaseCatalog {
         &mut self,
         module: &str,
         service: ServiceEntryV1,
-        host: Option<DefinitionId>,
         event: Option<DefinitionId>,
         widen_replacements: bool,
     ) -> Result<BTreeMap<DefinitionId, Composition>, CatalogError> {
@@ -111,8 +224,7 @@ impl ReleaseCatalog {
                         &mut implementation.writes,
                         &mut implementation.scans,
                     ] {
-                        touched.extend(base.storage.values().copied());
-                        *touched = sorted(core::mem::take(touched));
+                        declare(touched, base.storage.values().copied());
                     }
                 }
                 replacements.insert(
@@ -189,12 +301,36 @@ impl ReleaseCatalog {
             );
             let implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
+            // Index the same lifecycle owner a root would select if it installed the
+            // lifecycle tables first. This publishes no extra descriptor and installs
+            // neither the registry nor its independently governed contract bridge.
+            if (module == additions::IVM_C10.module
+                || module == additions::NATIVE_AMX_CAPTURE.module
+                || module == additions::RUNTIME_RETIREMENT.module
+                || module == additions::PARLIAMENT_ANONYMOUS.module)
+                && let Some(mut lifecycle) =
+                    self.runtime_lifecycle_compositions.get(profile).cloned()
+            {
+                lifecycle.implementation = *replacements
+                    .get(&lifecycle.implementation)
+                    .ok_or_else(|| failure("missing kernel lifecycle replacement"))?;
+                self.runtime_lifecycle_compositions
+                    .insert(services, lifecycle);
+                if let Some(mut bridge) = self.contract_lifecycle_compositions.get(profile).cloned()
+                {
+                    bridge.addition.implementation = *replacements
+                        .get(&bridge.addition.implementation)
+                        .ok_or_else(|| failure("missing contract lifecycle replacement"))?;
+                    self.contract_lifecycle_compositions
+                        .insert(services, bridge);
+                }
+            }
             compositions.insert(
                 *profile,
                 Composition {
                     services,
                     replacements,
-                    active: host.into_iter().chain(event).collect(),
+                    active: event.into_iter().collect(),
                     addition: AdditionDefinitions {
                         module: base.module,
                         implementation,
@@ -229,6 +365,40 @@ impl ReleaseCatalog {
         let failure = |reason: &str| CatalogError::Addition {
             module: composition.addition.module.into(),
             reason: reason.into(),
+        };
+        // Once the Stock migration has retired, a later services change must select the
+        // same storage owners as applying those services before the Stock cutover.
+        let mut projected;
+        let composition = if crate::runtime::stock_replay::selected(current) {
+            let before = self
+                .stock
+                .owners
+                .get(&current.services_profile)
+                .ok_or_else(|| failure("missing selected Stock checkpoint owner"))?;
+            let after = self
+                .stock
+                .owners
+                .get(&composition.services)
+                .ok_or_else(|| failure("the services have no Stock checkpoint owner"))?;
+            if before.interfaces != after.interfaces || self.unsupported_stock(current).is_some() {
+                return Err(failure(
+                    "service composition changes the Stock checkpoint interface",
+                ));
+            }
+            projected = composition.clone();
+            let owner = |id: &DefinitionId| self.stock.replacements.get(id).copied().unwrap_or(*id);
+            projected.replacements = composition
+                .replacements
+                .iter()
+                .map(|(old, new)| (owner(old), owner(new)))
+                .collect();
+            projected
+                .replacements
+                .insert(before.implementation, after.implementation);
+            projected.addition.implementation = owner(&composition.addition.implementation);
+            &projected
+        } else {
+            composition
         };
         let addition = &composition.addition;
         let mut successor = current.clone();

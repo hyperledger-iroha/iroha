@@ -15,7 +15,9 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use ed25519_dalek::VerifyingKey;
+use futures::{StreamExt as _, stream::FuturesUnordered};
 use hex::FromHexError;
+use iroha_crypto::is_public_ip;
 use norito::json::{self, Value};
 use rand::{rand_core::TryRng as _, rngs::SysRng};
 use reqwest::{
@@ -28,10 +30,10 @@ use sorafs_manifest::{
     StreamTokenV1, decode_manifest_v1_canonical, validate_manifest_root_cid,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fmt,
     future::Future,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::IpAddr,
     num::NonZeroUsize,
     pin::Pin,
     sync::{
@@ -48,6 +50,16 @@ pub use generated_local::{
     GeneratedLocalProviderTransportV1, GeneratedLocalPublicationHttpClientV1,
     GeneratedLocalPublicationTransportErrorV1, GeneratedLocalPublicationTransportV1,
 };
+mod approval;
+pub use approval::{
+    MAX_COUNCIL_ENVELOPE_BYTES, MAX_GATEWAY_APPROVAL_ENVELOPE_BYTES, ManifestApprovalEvidence,
+    decode_manifest_approval_base64, decode_manifest_approval_envelope,
+    validate_manifest_approval_envelope, verify_council_submission,
+    verify_manifest_approval_envelope,
+};
+mod availability;
+pub use availability::SkippedGatewayProvider;
+mod range;
 mod source;
 pub use source::{GatewaySourceErrorV1, GatewaySourceLimitsV1, GatewayVerifiedPayloadV1};
 const HEADER_SORA_NONCE: &str = "x-sorafs-nonce";
@@ -65,7 +77,8 @@ pub(crate) const GATEWAY_COMPLIANCE_DENIED_CODE: &str = "gateway_compliance_deni
 pub(crate) const GATEWAY_COMPLIANCE_SOURCE_BASELINE: &str = "baseline";
 /// Legal or safety hold decision source.
 pub(crate) const GATEWAY_COMPLIANCE_SOURCE_LEGAL_SAFETY_HOLD: &str = "legal_safety_hold";
-const MAX_GATEWAY_PROVIDERS: usize = 256;
+/// Most providers that one gateway fetch may name.
+pub const MAX_GATEWAY_PROVIDERS: usize = 256;
 const MAX_DNS_ADDRESSES_PER_HOST: usize = 16;
 const MAX_PROVIDER_NAME_BYTES: usize = 128;
 const MAX_CHUNKER_HANDLE_BYTES: usize = 128;
@@ -78,6 +91,10 @@ const MAX_STREAM_TOKEN_ID_BYTES: usize = 128;
 const STREAM_TOKEN_CLOCK_SKEW_SECS: u64 = 60;
 const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const GATEWAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for a manifest before one more provider is asked for it.
+const MANIFEST_ANSWER_PATIENCE: Duration = Duration::from_secs(2);
+/// Most providers asked for the manifest at once. Each answer may use the response limit.
+const MAX_MANIFEST_REQUESTS: usize = 4;
 /// HTTP request issued by the gateway fetcher.
 pub(crate) struct HttpRequest {
     pub url: Url,
@@ -157,7 +174,10 @@ impl HttpEngine for ReqwestEngine {
             let max_response_bytes = request.max_response_bytes.min(MAX_GATEWAY_RESPONSE_BYTES);
             let mut builder = client.get(request.url);
             builder = builder.headers(request.headers);
-            let mut response = builder.send().await.map_err(HttpError::Transport)?;
+            let mut response = builder
+                .send()
+                .await
+                .map_err(|error| HttpError::Transport(error.without_url()))?;
             let status = response.status();
             let headers = response.headers().clone();
             if response
@@ -175,11 +195,10 @@ impl HttpEngine for ReqwestEngine {
                 .unwrap_or(0)
                 .min(max_response_bytes);
             let mut body = Vec::with_capacity(initial_capacity);
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|source| HttpError::Body { status, source })?
-            {
+            while let Some(chunk) = response.chunk().await.map_err(|source| HttpError::Body {
+                status,
+                source: source.without_url(),
+            })? {
                 let next_len =
                     body.len()
                         .checked_add(chunk.len())
@@ -204,7 +223,7 @@ impl HttpEngine for ReqwestEngine {
     }
 }
 /// Provider configuration required to contact a Torii gateway.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GatewayProviderInput {
     /// Human-friendly alias used in orchestrator reports.
     pub name: String,
@@ -221,6 +240,12 @@ pub struct GatewayProviderInput {
     pub stream_token_b64: String,
     /// Optional admin endpoint exposing `/privacy/events` for relay telemetry.
     pub privacy_events_url: Option<String>,
+}
+impl fmt::Debug for GatewayProviderInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayProviderInput")
+            .finish_non_exhaustive()
+    }
 }
 impl GatewayProviderInput {
     /// Parse one operator provider specification of comma-separated `key=value` pairs.
@@ -289,14 +314,34 @@ impl GatewayProviderInput {
         })
     }
 }
+/// Validate the exact lowercase CIDv1 representation accepted by gateway clients.
+/// A manifest digest alone does not identify its DAG root.
+pub fn validate_gateway_manifest_cid_hex(cid: &str) -> Result<(), GatewayBuildError> {
+    if cid.len() != MAX_MANIFEST_ROOT_CID_BYTES * 2
+        || cid.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
+        return Err(GatewayBuildError::InvalidExpectedManifestCid);
+    }
+    let mut bytes = [0; MAX_MANIFEST_ROOT_CID_BYTES];
+    hex::decode_to_slice(cid, &mut bytes)
+        .map_err(|_| GatewayBuildError::InvalidExpectedManifestCid)?;
+    validate_manifest_root_cid(
+        &bytes,
+        sorafs_manifest::MANIFEST_DAG_CODEC,
+        BLAKE3_256_MULTIHASH_CODE,
+    )
+    .map_err(|_| GatewayBuildError::InvalidExpectedManifestCid)?;
+    Ok(())
+}
+
 /// Shared manifest context supplied to the gateway fetcher.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GatewayFetchConfig {
     /// Hex-encoded manifest identifier used in the chunk endpoints.
     pub manifest_id_hex: String,
     /// Chunker handle advertised by the manifest (e.g. `sorafs.sf1@1.0.0`).
     pub chunker_handle: String,
-    /// Optional governance envelope to satisfy gateway policy checks.
+    /// Canonical base64 of the exact council-approval JSON for this manifest and profile.
     pub manifest_envelope_b64: Option<String>,
     /// Optional client label for rate limiting / audit purposes.
     pub client_id: Option<String>,
@@ -310,6 +355,11 @@ pub struct GatewayFetchConfig {
     /// Optional cache version to enforce on successful gateway responses.
     pub expected_cache_version: Option<String>,
 }
+impl fmt::Debug for GatewayFetchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayFetchConfig").finish_non_exhaustive()
+    }
+}
 impl GatewayFetchConfig {
     /// Normalise the manifest identifier for routing.
     fn manifest_id_normalised(&self) -> String {
@@ -320,12 +370,14 @@ impl GatewayFetchConfig {
 #[derive(Clone)]
 pub struct GatewayFetchContext {
     providers: Arc<[FetchProvider]>,
+    skipped: Arc<[SkippedGatewayProvider]>,
     fetcher: GatewayFetcher,
 }
 impl std::fmt::Debug for GatewayFetchContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayFetchContext")
             .field("providers_len", &self.providers.len())
+            .field("skipped_len", &self.skipped.len())
             .field("fetcher", &"<opaque>")
             .finish()
     }
@@ -333,10 +385,15 @@ impl std::fmt::Debug for GatewayFetchContext {
 impl GatewayFetchContext {
     /// Build a gateway fetch context from the supplied manifest and provider inputs.
     ///
+    /// This looks up the provider host names and can block for up to the connect timeout.
+    /// A provider without a usable address, or whose token is outside its lifetime, is left
+    /// out and reported by [`Self::skipped_providers`].
+    ///
     /// # Errors
     ///
     /// Returns [`GatewayBuildError`] when provider identifiers, stream tokens, or headers are
-    /// malformed, or when the stream token metadata is inconsistent with the manifest context.
+    /// malformed, when the stream token metadata is inconsistent with the manifest context, or
+    /// when no provider remains. The last case returns the reason of the first provider.
     pub fn new(
         config: GatewayFetchConfig,
         providers: impl IntoIterator<Item = GatewayProviderInput>,
@@ -403,6 +460,7 @@ impl GatewayFetchContext {
         Self::build_with_selected_engine(
             config,
             [provider],
+            Vec::new(),
             Arc::new(ReqwestEngine::new(client)),
             Some(selected),
         )
@@ -449,25 +507,7 @@ impl GatewayFetchContext {
         if inputs.is_empty() {
             return Err(GatewayBuildError::NoProviders);
         }
-        let mut resolved_hosts = BTreeMap::<String, Vec<SocketAddr>>::new();
-        for input in &inputs {
-            let base_url = parse_base_url(&input.base_url).map_err(|source| {
-                GatewayBuildError::InvalidBaseUrl {
-                    provider_id: input.provider_id_hex.clone(),
-                    source,
-                }
-            })?;
-            resolve_public_host(&base_url, &mut resolved_hosts)?;
-            if let Some(raw) = input.privacy_events_url.as_deref() {
-                let privacy_url = parse_privacy_url(raw).map_err(|source| {
-                    GatewayBuildError::InvalidPrivacyUrl {
-                        provider_id: input.provider_id_hex.clone(),
-                        source,
-                    }
-                })?;
-                resolve_public_host(&privacy_url, &mut resolved_hosts)?;
-            }
-        }
+        let reachable = availability::resolve_providers(inputs, connect_timeout)?;
         let mut client_builder = Client::builder()
             .no_proxy()
             .no_gzip()
@@ -481,24 +521,32 @@ impl GatewayFetchContext {
         if let Some(roots) = tls_roots {
             client_builder = client_builder.tls_certs_only(roots);
         }
-        for (host, addresses) in &resolved_hosts {
+        for (host, addresses) in &reachable.addresses {
             client_builder = client_builder.resolve_to_addrs(host, addresses);
         }
         let client = client_builder
             .build()
             .map_err(GatewayBuildError::ClientBuild)?;
-        Self::build_with_engine(config, inputs, Arc::new(ReqwestEngine::new(client)))
+        Self::build_with_selected_engine(
+            config,
+            reachable.inputs,
+            reachable.skipped,
+            Arc::new(ReqwestEngine::new(client)),
+            None,
+        )
     }
+    #[cfg(test)]
     pub(crate) fn build_with_engine(
         config: GatewayFetchConfig,
         providers: impl IntoIterator<Item = GatewayProviderInput>,
         engine: Arc<dyn HttpEngine>,
     ) -> Result<Self, GatewayBuildError> {
-        Self::build_with_selected_engine(config, providers, engine, None)
+        Self::build_with_selected_engine(config, providers, Vec::new(), engine, None)
     }
     fn build_with_selected_engine(
         config: GatewayFetchConfig,
         providers: impl IntoIterator<Item = GatewayProviderInput>,
+        mut skipped: Vec<SkippedGatewayProvider>,
         engine: Arc<dyn HttpEngine>,
         selected: Option<&AuthenticatedGeneratedLocalProviderTransportV1>,
     ) -> Result<Self, GatewayBuildError> {
@@ -512,17 +560,29 @@ impl GatewayFetchContext {
                     maximum: MAX_GATEWAY_PROVIDERS,
                 });
             }
-            let descriptor = ProviderDescriptor::from_input(
+            let name = input.name.clone();
+            if skipped.iter().any(|other| other.name == name) {
+                return Err(GatewayBuildError::DuplicateProvider { provider_id: name });
+            }
+            match ProviderDescriptor::from_input(
                 &config,
                 input,
                 &mut provider_map,
                 &mut provider_ids,
                 selected,
-            )?;
-            fetch_providers.push(descriptor.provider.clone());
+            ) {
+                Ok(descriptor) => fetch_providers.push(descriptor.provider),
+                Err(reason) if reason.leaves_other_providers_usable() => {
+                    skipped.push(SkippedGatewayProvider { name, reason });
+                }
+                Err(reason) => return Err(reason),
+            }
         }
         if fetch_providers.is_empty() {
-            return Err(GatewayBuildError::NoProviders);
+            return Err(skipped
+                .into_iter()
+                .next()
+                .map_or(GatewayBuildError::NoProviders, |first| first.reason));
         }
         let fetcher = GatewayFetcher {
             inner: Arc::new(GatewayFetcherInner {
@@ -539,8 +599,14 @@ impl GatewayFetchContext {
         };
         Ok(Self {
             providers: fetch_providers.into(),
+            skipped: skipped.into(),
             fetcher,
         })
+    }
+    /// Providers that were left out because they cannot serve now, each with the reason.
+    #[must_use]
+    pub fn skipped_providers(&self) -> &[SkippedGatewayProvider] {
+        &self.skipped
     }
     /// Clone all provider descriptors for orchestrator scheduling.
     #[must_use]
@@ -556,8 +622,9 @@ impl GatewayFetchContext {
     pub async fn execute_plan(
         &self,
         plan: &crate::CarBuildPlan,
-        options: FetchOptions,
+        mut options: FetchOptions,
     ) -> Result<FetchOutcome, MultiSourceError> {
+        options.coalesce_car_ranges = true;
         let fetcher = self.fetcher.clone();
         let providers = self.providers();
         crate::multi_fetch::fetch_plan_parallel(
@@ -595,6 +662,11 @@ impl GatewayFetcher {
             let fetcher = fetcher.clone();
             Box::pin(async move { fetcher.fetch(request).await })
         }
+    }
+    /// Lowercase hexadecimal digest of the manifest this context reads.
+    #[must_use]
+    pub fn manifest_id_hex(&self) -> &str {
+        &self.inner.manifest_id_hex
     }
     /// Fetch the manifest payload associated with this context.
     pub async fn fetch_manifest(&self) -> Result<GatewayFetchedManifest, GatewayManifestError> {
@@ -634,23 +706,41 @@ impl GatewayFetcherInner {
                 provider: provider_alias,
             });
         }
-        let digest_hex = hex::encode(request.spec.digest);
+        let mut headers = HeaderMap::new();
+        let (path, max_response_bytes) = if let Some(range) = &request.car_range {
+            let limit = range::prepare(range, &request.spec, &mut headers).ok_or_else(|| {
+                GatewayFetchError::InvalidCarRange {
+                    provider: provider_alias.clone(),
+                }
+            })?;
+            (
+                format!("v1/sorafs/storage/car/{}", self.manifest_id_hex),
+                limit,
+            )
+        } else {
+            (
+                format!(
+                    "v1/sorafs/storage/chunk/{}/{}",
+                    self.manifest_id_hex,
+                    hex::encode(request.spec.digest)
+                ),
+                (request.spec.length as usize)
+                    .saturating_add(MAX_GATEWAY_ERROR_BODY_BYTES)
+                    .min(MAX_GATEWAY_RESPONSE_BYTES),
+            )
+        };
         let url = provider
             .base_url
-            .join(&format!(
-                "v1/sorafs/storage/chunk/{}/{}",
-                self.manifest_id_hex, digest_hex
-            ))
+            .join(&path)
             .map_err(|source| GatewayFetchError::UrlJoin {
                 provider: provider_alias.clone(),
                 source,
             })?;
-        let nonce = provider.next_nonce(request.spec.chunk_index).map_err(|_| {
-            GatewayFetchError::NonceExhausted {
+        let nonce = provider
+            .next_nonce()
+            .map_err(|_| GatewayFetchError::NonceExhausted {
                 provider: provider_alias.clone(),
-            }
-        })?;
-        let mut headers = HeaderMap::new();
+            })?;
         headers.insert(
             HeaderName::from_static(HEADER_SORA_CHUNKER),
             self.chunker_header.clone(),
@@ -696,10 +786,6 @@ impl GatewayFetcherInner {
                 })?,
             );
         }
-        let max_response_bytes = usize::try_from(request.spec.length)
-            .unwrap_or(usize::MAX)
-            .saturating_add(MAX_GATEWAY_ERROR_BODY_BYTES)
-            .min(MAX_GATEWAY_RESPONSE_BYTES);
         let response = self
             .engine
             .get(HttpRequest {
@@ -725,15 +811,10 @@ impl GatewayFetcherInner {
                     evidence,
                 });
             }
-            let body = if response.body.is_empty() {
-                None
-            } else {
-                Some(truncate(&String::from_utf8_lossy(&response.body), 512))
-            };
+            // An untrusted error body can reflect the credential or the requested route.
             return Err(GatewayFetchError::UnexpectedStatus {
                 provider: provider_alias,
                 status: response.status,
-                body,
             });
         }
         let cache_version = observed_cache_version(&response.headers);
@@ -747,137 +828,140 @@ impl GatewayFetcherInner {
                 status: response.status,
             });
         }
+        if let Some(range) = request.car_range {
+            return range::verify(range, request.spec.offset, &nonce, &response).ok_or(
+                GatewayFetchError::InvalidCarRange {
+                    provider: provider_alias,
+                },
+            );
+        }
         Ok(ChunkResponse::new(response.body))
     }
+    /// Read the manifest from the first provider that has it.
+    ///
+    /// One provider is asked at a time. Another one joins when no answer arrives soon, so that
+    /// silent providers cannot use up the time of the whole retrieval.
     async fn fetch_manifest(&self) -> Result<GatewayFetchedManifest, GatewayManifestError> {
-        if self.providers.is_empty() {
-            return Err(GatewayManifestError::NoProviders);
+        let mut waiting = self.providers.iter();
+        let mut asked = FuturesUnordered::new();
+        let mut last_error = GatewayManifestError::NoProviders;
+        loop {
+            if asked.len() < MAX_MANIFEST_REQUESTS
+                && let Some((alias, runtime)) = waiting.next()
+            {
+                asked.push(self.fetch_manifest_from(alias, runtime));
+            }
+            let can_ask_another = asked.len() < MAX_MANIFEST_REQUESTS && waiting.len() > 0;
+            tokio::select! {
+                Some(answer) = asked.next() => match answer {
+                    Ok(manifest) => return Ok(manifest),
+                    Err(error) => last_error = error,
+                },
+                () = tokio::time::sleep(MANIFEST_ANSWER_PATIENCE), if can_ask_another => {}
+                else => return Err(last_error),
+            }
         }
+    }
+    async fn fetch_manifest_from(
+        &self,
+        alias: &str,
+        runtime: &ProviderRuntime,
+    ) -> Result<GatewayFetchedManifest, GatewayManifestError> {
         let manifest_path = format!("v1/sorafs/storage/manifest/{}", self.manifest_id_hex);
-        let mut last_error: Option<GatewayManifestError> = None;
-        for (alias, runtime) in &self.providers {
-            let url = match runtime.base_url.join(&manifest_path) {
-                Ok(url) => url,
-                Err(err) => {
-                    last_error = Some(GatewayManifestError::Request {
-                        provider: alias.clone(),
-                        error: format!("failed to join manifest URL: {err}"),
-                    });
-                    continue;
-                }
-            };
-            let mut headers = HeaderMap::new();
-            if let Some(envelope) = &self.manifest_envelope {
-                headers.insert(
-                    HeaderName::from_static(HEADER_SORA_MANIFEST_ENVELOPE),
-                    envelope.clone(),
-                );
-            }
-            if let Some(client) = &self.client_header {
-                headers.insert(HeaderName::from_static(HEADER_SORA_CLIENT), client.clone());
-            }
-            if let Some(blinded) = &self.blinded_header {
-                headers.insert(
-                    HeaderName::from_static(HEADER_SORA_REQ_BLINDED_CID),
-                    blinded.clone(),
-                );
-                if let Some(epoch) = &self.salt_epoch_header {
-                    headers.insert(
-                        HeaderName::from_static(HEADER_SORA_REQ_SALT_EPOCH),
-                        epoch.clone(),
-                    );
-                }
-            }
-            let response = match self
-                .engine
-                .get(HttpRequest {
-                    url,
-                    headers,
-                    max_response_bytes: MAX_GATEWAY_RESPONSE_BYTES,
-                })
-                .await
-            {
-                Ok(response) => response,
-                Err(err) => {
-                    let error = match err {
-                        HttpError::Transport(source) => format!("request failed: {source}"),
-                        HttpError::Body { source, .. } => format!("body read failed: {source}"),
-                        HttpError::ResponseTooLarge { limit, .. } => {
-                            format!("response exceeded {limit}-byte limit")
-                        }
-                        #[cfg(test)]
-                        HttpError::TestEngine(message) => message,
-                    };
-                    last_error = Some(GatewayManifestError::Request {
-                        provider: alias.clone(),
-                        error,
-                    });
-                    continue;
-                }
-            };
-            if !response.status.is_success() {
-                if let Some(evidence) = extract_failure_evidence(&response) {
-                    let detail = format!(
-                        "gateway blocked request (status={}, code={}, source={}, catalog_digest_hex={})",
-                        evidence.observed_status,
-                        evidence.code,
-                        evidence.source,
-                        evidence.catalog_digest_hex
-                    );
-                    last_error = Some(GatewayManifestError::Status {
-                        provider: alias.clone(),
-                        status: evidence.observed_status,
-                        body: Some(detail),
-                    });
-                    continue;
-                }
-                let body = if response.body.is_empty() {
-                    None
-                } else {
-                    Some(truncate(&String::from_utf8_lossy(&response.body), 512))
-                };
-                last_error = Some(GatewayManifestError::Status {
-                    provider: alias.clone(),
-                    status: response.status,
-                    body,
+        let url = match runtime.base_url.join(&manifest_path) {
+            Ok(url) => url,
+            Err(err) => {
+                return Err(GatewayManifestError::Request {
+                    provider: alias.to_owned(),
+                    error: format!("failed to join manifest URL: {err}"),
                 });
-                continue;
             }
-            let cache_version = observed_cache_version(&response.headers);
-            if let Some(expected) = &self.cache_version
-                && cache_version.as_deref() != Some(expected.as_str())
-            {
-                last_error = Some(GatewayManifestError::CacheVersionMismatch {
-                    provider: alias.clone(),
-                    expected: expected.clone(),
-                    observed: cache_version.clone(),
-                    status: response.status,
-                });
-                continue;
-            }
-            match parse_manifest_response(
-                alias,
-                &self.manifest_id_hex,
-                &response.body,
-                cache_version.clone(),
-            ) {
-                Ok(manifest) => return Ok(manifest),
-                Err(err) => last_error = Some(err),
+        };
+        let mut headers = HeaderMap::new();
+        if let Some(envelope) = &self.manifest_envelope {
+            headers.insert(
+                HeaderName::from_static(HEADER_SORA_MANIFEST_ENVELOPE),
+                envelope.clone(),
+            );
+        }
+        if let Some(client) = &self.client_header {
+            headers.insert(HeaderName::from_static(HEADER_SORA_CLIENT), client.clone());
+        }
+        if let Some(blinded) = &self.blinded_header {
+            headers.insert(
+                HeaderName::from_static(HEADER_SORA_REQ_BLINDED_CID),
+                blinded.clone(),
+            );
+            if let Some(epoch) = &self.salt_epoch_header {
+                headers.insert(
+                    HeaderName::from_static(HEADER_SORA_REQ_SALT_EPOCH),
+                    epoch.clone(),
+                );
             }
         }
-        Err(last_error.unwrap_or(GatewayManifestError::NoProviders))
+        let response = match self
+            .engine
+            .get(HttpRequest {
+                url,
+                headers,
+                max_response_bytes: MAX_GATEWAY_RESPONSE_BYTES,
+            })
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                let error = match err {
+                    HttpError::Transport(source) => format!("request failed: {source}"),
+                    HttpError::Body { source, .. } => format!("body read failed: {source}"),
+                    HttpError::ResponseTooLarge { limit, .. } => {
+                        format!("response exceeded {limit}-byte limit")
+                    }
+                    #[cfg(test)]
+                    HttpError::TestEngine(message) => message,
+                };
+                return Err(GatewayManifestError::Request {
+                    provider: alias.to_owned(),
+                    error,
+                });
+            }
+        };
+        if !response.status.is_success() {
+            if let Some(evidence) = extract_failure_evidence(&response) {
+                let detail = format!(
+                    "gateway blocked request (status={}, code={}, source={}, catalog_digest_hex={})",
+                    evidence.observed_status,
+                    evidence.code,
+                    evidence.source,
+                    evidence.catalog_digest_hex
+                );
+                return Err(GatewayManifestError::Status {
+                    provider: alias.to_owned(),
+                    status: evidence.observed_status,
+                    body: Some(detail),
+                });
+            }
+            return Err(GatewayManifestError::Status {
+                provider: alias.to_owned(),
+                status: response.status,
+                body: None,
+            });
+        }
+        let cache_version = observed_cache_version(&response.headers);
+        if let Some(expected) = &self.cache_version
+            && cache_version.as_deref() != Some(expected.as_str())
+        {
+            return Err(GatewayManifestError::CacheVersionMismatch {
+                provider: alias.to_owned(),
+                expected: expected.clone(),
+                observed: cache_version.clone(),
+                status: response.status,
+            });
+        }
+        parse_manifest_response(alias, &self.manifest_id_hex, &response.body, cache_version)
     }
 }
 fn header_value(value: impl AsRef<str>) -> Result<HeaderValue, InvalidHeaderValue> {
     HeaderValue::from_str(value.as_ref())
-}
-fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut truncated = text.chars().take(max).collect::<String>();
-    truncated.push('…');
-    truncated
 }
 fn observed_cache_version(headers: &HeaderMap) -> Option<String> {
     headers
@@ -920,9 +1004,19 @@ fn extract_failure_evidence(response: &HttpResponse) -> Option<GatewayFailureEvi
     if object.len() != 3 {
         return None;
     }
-    let code = object.get("error")?.as_str()?;
-    let source = object.get("source")?.as_str()?;
-    let catalog_digest_hex = object.get("catalog_digest_hex")?.as_str()?;
+    let code = object.get("code")?.as_str()?;
+    object.get("message")?.as_str()?;
+    let details = object.get("details")?.as_object()?;
+    // Use Torii's canonical ErrorEnvelope. Legacy top-level evidence is discarded by
+    // its HTTP boundary and must not become an alternate client authority path.
+    if details.len() != 4
+        || details.get("layer")?.as_str()? != "gateway_compliance"
+        || details.get("field")?.as_str()? != "catalog_digest_hex"
+    {
+        return None;
+    }
+    let source = details.get("reject_code")?.as_str()?;
+    let catalog_digest_hex = details.get("actual")?.as_str()?;
     if code != GATEWAY_COMPLIANCE_DENIED_CODE
         || !is_canonical_gateway_compliance_source(source)
         || !is_canonical_catalog_digest_hex(catalog_digest_hex)
@@ -948,29 +1042,27 @@ pub(crate) fn is_canonical_catalog_digest_hex(digest: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
-#[derive(Debug)]
 struct ProviderRuntime {
     base_url: Url,
     stream_token: HeaderValue,
-    token_id: String,
     ttl_epoch: u64,
-    nonce_prefix: [u8; 16],
+    nonce_key: [u8; 32],
     nonce: AtomicU64,
     _privacy_events_url: Option<Url>,
 }
 impl ProviderRuntime {
-    fn next_nonce(&self, chunk_index: usize) -> Result<String, NonceExhausted> {
+    fn next_nonce(&self) -> Result<String, NonceExhausted> {
         let counter = self
             .nonce
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| NonceExhausted)?;
-        Ok(format!(
-            "{}-{}-{chunk_index}-{counter}",
-            self.token_id,
-            hex::encode(self.nonce_prefix)
-        ))
+        // An opaque nonce keeps the token ID, chunk position and shared process
+        // prefix out of the echoed header. A fresh per-context key separates sessions.
+        Ok(blake3::keyed_hash(&self.nonce_key, &counter.to_le_bytes())
+            .to_hex()
+            .to_string())
     }
 }
 #[derive(Debug, Clone, Copy)]
@@ -1018,36 +1110,28 @@ impl NormalisedConfig {
             }
         })?;
         let manifest_envelope = if let Some(value) = manifest_envelope_b64 {
-            let trimmed = value.trim();
-            if trimmed != value
-                || trimmed.is_empty()
-                || trimmed.len() > MAX_MANIFEST_ENVELOPE_BASE64_BYTES
+            let decoded = decode_manifest_approval_base64(&value).map_err(|reason| {
+                GatewayBuildError::InvalidHeader {
+                    header: HEADER_SORA_MANIFEST_ENVELOPE,
+                    reason,
+                }
+            })?;
+            let approval = verify_manifest_approval_envelope(&decoded).map_err(|_| {
+                GatewayBuildError::InvalidHeader {
+                    header: HEADER_SORA_MANIFEST_ENVELOPE,
+                    reason: "manifest envelope must contain valid council-approval JSON",
+                }
+            })?;
+            if hex::encode(approval.manifest_digest()) != manifest_id
+                || approval.profile() != chunker_handle
             {
                 return Err(GatewayBuildError::InvalidHeader {
                     header: HEADER_SORA_MANIFEST_ENVELOPE,
-                    reason: "manifest envelope must be non-empty and within the size limit",
-                });
-            }
-            let decoded = STANDARD.decode(trimmed.as_bytes()).map_err(|_| {
-                GatewayBuildError::InvalidHeader {
-                    header: HEADER_SORA_MANIFEST_ENVELOPE,
-                    reason: "manifest envelope must contain valid base64",
-                }
-            })?;
-            if decoded.is_empty() {
-                return Err(GatewayBuildError::InvalidHeader {
-                    header: HEADER_SORA_MANIFEST_ENVELOPE,
-                    reason: "manifest envelope must not be empty",
-                });
-            }
-            if STANDARD.encode(&decoded) != trimmed {
-                return Err(GatewayBuildError::InvalidHeader {
-                    header: HEADER_SORA_MANIFEST_ENVELOPE,
-                    reason: "manifest envelope must use canonical base64",
+                    reason: "council approval differs from the requested manifest or chunker",
                 });
             }
             Some(
-                HeaderValue::from_str(trimmed).map_err(|_| GatewayBuildError::InvalidHeader {
+                HeaderValue::from_str(&value).map_err(|_| GatewayBuildError::InvalidHeader {
                     header: HEADER_SORA_MANIFEST_ENVELOPE,
                     reason: "manifest envelope must contain valid ASCII",
                 })?,
@@ -1072,27 +1156,9 @@ impl NormalisedConfig {
         } else {
             None
         };
-        let expected_manifest_cid_hex = match expected_manifest_cid_hex {
-            Some(cid) => {
-                if cid.len() != MAX_MANIFEST_ROOT_CID_BYTES * 2
-                    || !cid
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                {
-                    return Err(GatewayBuildError::InvalidExpectedManifestCid);
-                }
-                let bytes =
-                    hex::decode(&cid).map_err(|_| GatewayBuildError::InvalidExpectedManifestCid)?;
-                validate_manifest_root_cid(
-                    &bytes,
-                    sorafs_manifest::chunker_registry::MANIFEST_DAG_CODEC,
-                    BLAKE3_256_MULTIHASH_CODE,
-                )
-                .map_err(|_| GatewayBuildError::InvalidExpectedManifestCid)?;
-                Some(cid)
-            }
-            None => None,
-        };
+        if let Some(cid) = expected_manifest_cid_hex.as_deref() {
+            validate_gateway_manifest_cid_hex(cid)?;
+        }
         let (blinded_header, salt_epoch_header) = match (blinded_cid_b64, salt_epoch) {
             (Some(blinded), Some(epoch)) => {
                 let trimmed = blinded.trim();
@@ -1195,9 +1261,6 @@ impl ProviderDescriptor {
         if provider_id.iter().all(|byte| *byte == 0) {
             return Err(GatewayBuildError::ZeroProviderId);
         }
-        if !provider_ids.insert(provider_id) {
-            return Err(GatewayBuildError::DuplicateProviderId { provider_id_hex });
-        }
         let gateway_public_key = decode_gateway_public_key(&input.gateway_public_key_hex)?;
         let base_url = match selected {
             Some(local) => local.validate_input(&input)?,
@@ -1252,6 +1315,11 @@ impl ProviderDescriptor {
             return Err(GatewayBuildError::FutureStreamToken {
                 provider_id: provider_id_hex.clone(),
             });
+        }
+        // Only an entry with a current token uses its provider. An outdated token beside a
+        // fresh one for the same provider is skipped, not a contradiction.
+        if !provider_ids.insert(provider_id) {
+            return Err(GatewayBuildError::DuplicateProviderId { provider_id_hex });
         }
         if token.body.token_id.is_empty()
             || token.body.token_id.len() > MAX_STREAM_TOKEN_ID_BYTES
@@ -1343,28 +1411,29 @@ impl ProviderDescriptor {
         let provider = FetchProvider::new(input.name.clone())
             .with_max_concurrent_chunks(capacity)
             .with_metadata(metadata);
-        let mut nonce_prefix = [0u8; 16];
+        let mut nonce_key = [0u8; 32];
         let mut rng = SysRng;
-        rng.try_fill_bytes(&mut nonce_prefix)
+        rng.try_fill_bytes(&mut nonce_key)
             .map_err(|source| GatewayBuildError::RandomBytes {
                 message: source.to_string(),
             })?;
-        if nonce_prefix.iter().all(|byte| *byte == 0) {
+        if nonce_key.iter().all(|byte| *byte == 0) {
             return Err(GatewayBuildError::RandomBytes {
-                message: "operating system returned an all-zero nonce prefix".to_owned(),
+                message: "operating system returned an all-zero nonce key".to_owned(),
             });
         }
+        let mut stream_token = HeaderValue::from_str(&input.stream_token_b64).map_err(|_| {
+            GatewayBuildError::InvalidHeader {
+                header: HEADER_SORA_STREAM_TOKEN,
+                reason: "stream token must contain valid ASCII",
+            }
+        })?;
+        stream_token.set_sensitive(true);
         let runtime = ProviderRuntime {
             base_url,
-            stream_token: HeaderValue::from_str(input.stream_token_b64.trim()).map_err(|_| {
-                GatewayBuildError::InvalidHeader {
-                    header: HEADER_SORA_STREAM_TOKEN,
-                    reason: "stream token must contain valid ASCII",
-                }
-            })?,
-            token_id: token.body.token_id.clone(),
+            stream_token,
             ttl_epoch: token.body.ttl_epoch,
-            nonce_prefix,
+            nonce_key,
             nonce: AtomicU64::new(0),
             _privacy_events_url: privacy_events_url,
         };
@@ -1462,73 +1531,6 @@ fn parse_gateway_url(value: &str) -> Result<Url, GatewayUrlError> {
         _ => {}
     }
     Ok(url)
-}
-fn is_public_ip(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => {
-            let [first, second, third, _] = address.octets();
-            !address.is_private()
-                && !address.is_loopback()
-                && !address.is_link_local()
-                && !address.is_broadcast()
-                && !address.is_documentation()
-                && !address.is_unspecified()
-                && !address.is_multicast()
-                && first != 0
-                && !(first == 100 && (64..=127).contains(&second))
-                && !(first == 192 && second == 0 && third == 0)
-                && !(first == 192 && second == 88 && third == 99)
-                && !(first == 198 && (18..=19).contains(&second))
-                && first < 240
-        }
-        IpAddr::V6(address) => {
-            let segments = address.segments();
-            let global_unicast = segments[0] & 0xe000 == 0x2000;
-            let documentation = (segments[0] == 0x2001 && segments[1] == 0x0db8)
-                || (segments[0] == 0x3fff && segments[1] & 0xf000 == 0);
-            let special_purpose = segments[0] == 0x2001 && segments[1] <= 0x01ff;
-            let six_to_four = segments[0] == 0x2002;
-            global_unicast
-                && !documentation
-                && !special_purpose
-                && !six_to_four
-                && !address.is_loopback()
-                && !address.is_unspecified()
-                && !address.is_multicast()
-        }
-    }
-}
-fn resolve_public_host(
-    url: &Url,
-    resolved_hosts: &mut BTreeMap<String, Vec<SocketAddr>>,
-) -> Result<(), GatewayBuildError> {
-    let host = url
-        .host_str()
-        .ok_or(GatewayBuildError::GatewayDnsResolution)?;
-    if url
-        .host()
-        .is_some_and(|host| matches!(host, url::Host::Ipv4(_) | url::Host::Ipv6(_)))
-    {
-        return Ok(());
-    }
-    if resolved_hosts.contains_key(host) {
-        return Ok(());
-    }
-    let port = url.port_or_known_default().unwrap_or(443);
-    let mut addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| GatewayBuildError::GatewayDnsResolution)?
-        .collect::<Vec<_>>();
-    addresses.sort_unstable();
-    addresses.dedup();
-    if addresses.is_empty()
-        || addresses.len() > MAX_DNS_ADDRESSES_PER_HOST
-        || addresses.iter().any(|address| !is_public_ip(address.ip()))
-    {
-        return Err(GatewayBuildError::GatewayDnsResolution);
-    }
-    resolved_hosts.insert(host.to_owned(), addresses);
-    Ok(())
 }
 #[derive(Debug, Error)]
 pub enum GatewayUrlError {
@@ -1954,6 +1956,9 @@ pub enum GatewayFetchError {
         /// Minimum delay before another request to this provider.
         retry_after: Duration,
     },
+    /// The range did not reproduce the requested canonical CAR and authenticated chunk geometry.
+    #[error("provider `{provider}` CAR range failed verification")]
+    InvalidCarRange { provider: String },
     #[error("no configuration registered for provider `{provider}`")]
     UnknownProvider { provider: String },
     #[error("provider `{provider}` stream token expired before request dispatch")]
@@ -2015,11 +2020,10 @@ pub enum GatewayFetchError {
         provider: String,
         evidence: GatewayFailureEvidence,
     },
-    #[error("provider `{provider}` returned unexpected status {status}: {body:?}")]
+    #[error("provider `{provider}` returned unexpected status {status}")]
     UnexpectedStatus {
         provider: String,
         status: StatusCode,
-        body: Option<String>,
     },
     #[cfg(test)]
     #[error("provider `{provider}` test-engine error: {message}")]
@@ -2262,6 +2266,111 @@ mod tests {
         object.insert("chunk_profile_handle".to_owned(), Value::String(profile));
         Value::Object(object)
     }
+    /// Answers a manifest request by host name: `silent*` never, `good*` with the manifest
+    /// after 100 ms, and every other host with an error at once.
+    struct ManifestEngine {
+        body: Vec<u8>,
+        asked: Mutex<Vec<(String, Duration)>>,
+        started: tokio::time::Instant,
+    }
+    impl HttpEngine for ManifestEngine {
+        fn get(&self, request: HttpRequest) -> HttpFuture {
+            let host = request.url.host_str().unwrap().to_owned();
+            self.asked
+                .lock()
+                .unwrap()
+                .push((host.clone(), self.started.elapsed()));
+            let body = self.body.clone();
+            Box::pin(async move {
+                if host.starts_with("silent") {
+                    // The real client gives up after its request time limit.
+                    tokio::time::sleep(GATEWAY_REQUEST_TIMEOUT).await;
+                    return Err(HttpError::TestEngine("timed out".to_owned()));
+                }
+                if !host.starts_with("good") {
+                    return Err(HttpError::TestEngine("no manifest here".to_owned()));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(HttpResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body,
+                })
+            })
+        }
+    }
+    async fn fetch_manifest_from_hosts(
+        hosts: impl IntoIterator<Item = String>,
+    ) -> (
+        Result<GatewayFetchedManifest, GatewayManifestError>,
+        Arc<ManifestEngine>,
+    ) {
+        let response = fixture_manifest_response();
+        let text = |name: &str| {
+            response
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned()
+        };
+        let profile = text("chunk_profile_handle");
+        let engine = Arc::new(ManifestEngine {
+            body: json::to_vec(&response).unwrap(),
+            asked: Mutex::default(),
+            started: tokio::time::Instant::now(),
+        });
+        let inputs = hosts.into_iter().enumerate().map(|(index, host)| {
+            let id = hex::encode([u8::try_from(index + 1).unwrap(); 32]);
+            let token = sample_stream_token(&sample_manifest_cid_hex(), &id, &profile, 2);
+            GatewayProviderInput {
+                name: host.clone(),
+                base_url: format!("https://{host}.example/"),
+                ..gateway_provider_input(&token)
+            }
+        });
+        let context = GatewayFetchContext::build_with_engine(
+            gateway_config(&text("manifest_digest_hex"), &profile),
+            inputs,
+            engine.clone(),
+        )
+        .unwrap();
+        (context.fetch_manifest().await, engine)
+    }
+    #[tokio::test(start_paused = true)]
+    async fn silent_providers_do_not_use_up_the_time_for_the_manifest() {
+        let hosts = (0..30)
+            .map(|index| format!("silent{index}"))
+            .chain(["good".to_owned()]);
+        let (manifest, engine) = fetch_manifest_from_hosts(hosts).await;
+        manifest.expect("one provider has the manifest");
+        // Asked one after another, thirty silent providers would take fifteen minutes.
+        let elapsed = engine.started.elapsed();
+        assert!(elapsed < Duration::from_secs(300), "{elapsed:?}");
+        let asked = engine.asked.lock().unwrap();
+        // No more than the limit may wait for an answer at the same time.
+        for (index, (_, at)) in asked.iter().enumerate().skip(MAX_MANIFEST_REQUESTS) {
+            let earlier = asked[index - MAX_MANIFEST_REQUESTS].1;
+            assert!(*at >= earlier + GATEWAY_REQUEST_TIMEOUT, "{asked:?}");
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_manifest_answer_asks_no_second_provider() {
+        let (manifest, engine) =
+            fetch_manifest_from_hosts(["good1", "good2", "good3"].map(str::to_owned)).await;
+        manifest.expect("every provider has the manifest");
+        assert_eq!(engine.asked.lock().unwrap().len(), 1);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_manifest_answer_asks_the_next_provider_at_once() {
+        let (manifest, engine) =
+            fetch_manifest_from_hosts((0..9).map(|index| format!("bad{index}"))).await;
+        assert!(matches!(
+            manifest,
+            Err(GatewayManifestError::Request { .. })
+        ));
+        assert_eq!(engine.asked.lock().unwrap().len(), 9);
+        assert_eq!(engine.started.elapsed(), Duration::ZERO);
+    }
     #[test]
     fn manifest_response_requires_canonical_manifest_bound_metadata() {
         let canonical = fixture_manifest_response();
@@ -2347,6 +2456,33 @@ mod tests {
             Arc::new(MockHttpEngine::new(HashMap::new())),
         )
     }
+    #[test]
+    fn gateway_rejects_substituted_approval_before_provider_selection() {
+        let (manifest, envelope) = approval::tests::fixture();
+        let digest = hex::encode(manifest.digest().unwrap().as_bytes());
+        let header = STANDARD.encode(norito::json::to_vec(&envelope).unwrap());
+        let mut config = gateway_config(&digest, &chunker_handle());
+        config.manifest_envelope_b64 = Some(STANDARD.encode(b"unverified"));
+        assert!(NormalisedConfig::from_config(config.clone()).is_err());
+        config.manifest_envelope_b64 = Some(header);
+        assert!(NormalisedConfig::from_config(config.clone()).is_ok());
+        config.manifest_id_hex = "00".repeat(32);
+        assert!(NormalisedConfig::from_config(config.clone()).is_err());
+        config.manifest_id_hex = digest;
+        config.chunker_handle = "sf1".into();
+        assert!(NormalisedConfig::from_config(config).is_err());
+    }
+    #[test]
+    fn approval_header_requires_exact_bounded_base64() {
+        for input in ["", " ", " YQ==", "YQ== ", "Y Q==", "YQ", "YR=="] {
+            assert!(decode_manifest_approval_base64(input).is_err());
+        }
+        let bytes = vec![0x41; MAX_GATEWAY_APPROVAL_ENVELOPE_BYTES];
+        let header = STANDARD.encode(&bytes);
+        assert_eq!(decode_manifest_approval_base64(&header).unwrap(), bytes);
+        assert!(decode_manifest_approval_base64(&(header + "AAAA")).is_err());
+    }
+
     #[test]
     fn manifest_envelope_rejects_invalid_base64() {
         let config = GatewayFetchConfig {
@@ -2530,14 +2666,21 @@ mod tests {
             .providers
             .get("alpha")
             .expect("provider runtime");
-        let first = runtime.next_nonce(7).expect("first nonce");
-        let second = runtime.next_nonce(7).expect("second nonce");
+        let first = runtime.next_nonce().expect("first nonce");
+        let second = runtime.next_nonce().expect("second nonce");
         assert_ne!(first, second);
-        assert!(first.ends_with("-7-0"));
-        assert!(second.ends_with("-7-1"));
-        assert_eq!(first.split('-').nth_back(2).map(str::len), Some(32));
+        for nonce in [first, second] {
+            assert_eq!(nonce.len(), 64);
+            assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(!nonce.contains(&token.body.token_id));
+        }
+        assert!(runtime.stream_token.is_sensitive());
+        let input = gateway_provider_input(&token);
+        assert!(!format!("{input:?}").contains(&input.stream_token_b64));
+        let config = gateway_config(&manifest_id, &profile);
+        assert!(!format!("{config:?}").contains(&manifest_id));
         runtime.nonce.store(u64::MAX, Ordering::Relaxed);
-        assert!(runtime.next_nonce(7).is_err());
+        assert!(runtime.next_nonce().is_err());
     }
     #[test]
     fn provider_configuration_rejects_invalid_token_lifetimes() {
@@ -2618,6 +2761,69 @@ mod tests {
                 [gateway_provider_input(&oversized_lifetime)]
             ),
             Err(GatewayBuildError::InvalidStreamTokenLifetime { .. })
+        ));
+    }
+    #[test]
+    fn an_expired_token_leaves_the_other_providers_usable() {
+        let manifest_id = "11".repeat(32);
+        let profile = chunker_handle();
+        let config = || gateway_config(&manifest_id, &profile);
+        let token = |provider: &str, age: u64| {
+            let mut body =
+                sample_stream_token(&sample_manifest_cid_hex(), provider, &profile, 2).body;
+            body.issued_at -= age;
+            body.ttl_epoch = body.issued_at + 60;
+            StreamTokenV1::sign(body, &gateway_signing_key()).expect("sign")
+        };
+        let named = |name: &str, token: &StreamTokenV1| GatewayProviderInput {
+            name: name.to_owned(),
+            ..gateway_provider_input(token)
+        };
+        let live = named("live", &token(&provider_id_hex(), 0));
+        let expired = named("expired", &token(&"cd".repeat(32), 120));
+
+        let context = build_test_context(config(), [expired.clone(), live.clone()]).unwrap();
+        assert_eq!(context.providers().len(), 1);
+        assert_eq!(context.providers()[0].id().as_str(), "live");
+        let [skipped] = context.skipped_providers() else {
+            panic!("one provider must be left out");
+        };
+        assert_eq!(skipped.name, "expired");
+        assert!(matches!(
+            skipped.reason,
+            GatewayBuildError::ExpiredStreamToken { .. }
+        ));
+
+        // An outdated token beside a fresh one for the same provider is left out as well.
+        let outdated = named("outdated", &token(&provider_id_hex(), 120));
+        for inputs in [
+            [outdated.clone(), live.clone()],
+            [live.clone(), outdated.clone()],
+        ] {
+            let context = build_test_context(config(), inputs).unwrap();
+            assert_eq!(context.providers().len(), 1);
+            assert_eq!(context.providers()[0].id().as_str(), "live");
+            assert_eq!(context.skipped_providers()[0].name, "outdated");
+        }
+
+        // A wrong input is still refused, also next to a provider that is left out.
+        let mut forged = named("forged", &token(&"ef".repeat(32), 0));
+        forged.gateway_public_key_hex = hex::encode(
+            SigningKey::from_bytes(&[0x43; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        assert!(matches!(
+            build_test_context(config(), [expired.clone(), live.clone(), forged]),
+            Err(GatewayBuildError::InvalidStreamTokenSignature { .. })
+        ));
+        let same_name = GatewayProviderInput {
+            name: expired.name.clone(),
+            ..live
+        };
+        assert!(matches!(
+            build_test_context(config(), [expired, same_name]),
+            Err(GatewayBuildError::DuplicateProvider { .. })
         ));
     }
     #[test]
@@ -2770,6 +2976,22 @@ mod tests {
         ));
     }
     #[test]
+    fn gateway_cid_text_rejects_digests_and_noncanonical_cids() {
+        let valid = hex::encode(sorafs_manifest::canonical_manifest_root_cid([0xab; 32]));
+        validate_gateway_manifest_cid_hex(&valid).unwrap();
+        for invalid in [
+            valid.to_uppercase(),
+            "ab".repeat(32),
+            "ab".repeat(36),
+            format!("{}zz", &valid[..valid.len() - 2]),
+        ] {
+            assert!(matches!(
+                validate_gateway_manifest_cid_hex(&invalid),
+                Err(GatewayBuildError::InvalidExpectedManifestCid)
+            ));
+        }
+    }
+    #[test]
     fn expected_manifest_cid_accepts_actual_native_root_and_fixture() {
         let fixture = decode_manifest_v1_canonical(include_bytes!(
             "../../../fixtures/sorafs_manifest/ci_sample/manifest.to"
@@ -2848,7 +3070,9 @@ mod tests {
     async fn gateway_fetcher_serves_chunk_successfully() {
         let payload = sample_payload(8 * 1024);
         let plan = plan_for_payload(&payload);
-        let manifest_id_hex = manifest_id_from_payload(&payload);
+        let (manifest, envelope) = approval::tests::fixture();
+        let manifest_id_hex = hex::encode(manifest.digest().unwrap().as_bytes());
+        let approval_header = STANDARD.encode(norito::json::to_vec(&envelope).unwrap());
         let manifest_cid_hex = manifest_root_cid_for_payload(&payload);
         let provider_id = provider_id_hex();
         let chunker_handle = chunker_handle();
@@ -2878,7 +3102,7 @@ mod tests {
         let config = GatewayFetchConfig {
             manifest_id_hex: manifest_id_hex.clone(),
             chunker_handle: chunker_handle.clone(),
-            manifest_envelope_b64: Some("ZW52ZWxvcGU=".to_string()),
+            manifest_envelope_b64: Some(approval_header.clone()),
             client_id: Some("orchestrator".to_string()),
             expected_manifest_cid_hex: Some(manifest_cid_hex),
             blinded_cid_b64: None,
@@ -2938,7 +3162,7 @@ mod tests {
                 .headers
                 .get(HEADER_SORA_MANIFEST_ENVELOPE)
                 .and_then(|value| value.to_str().ok()),
-            Some("ZW52ZWxvcGU=")
+            Some(approval_header.as_str())
         );
         assert_eq!(
             request
@@ -2969,6 +3193,7 @@ mod tests {
             .expect("clock after epoch")
             .as_secs();
         let request = FetchRequest {
+            car_range: None,
             provider: Arc::new(context.providers()[0].clone()),
             spec: plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone(),
             attempt: 1,
@@ -3122,6 +3347,7 @@ mod tests {
         let provider: FetchProvider = context.providers()[0].clone();
         let spec: ChunkFetchSpec = plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone();
         let request = FetchRequest {
+            car_range: None,
             provider: Arc::new(provider),
             spec,
             attempt: 1,
@@ -3187,7 +3413,7 @@ mod tests {
                 status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
                 headers: HeaderMap::new(),
                 body: format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"legal_safety_hold","catalog_digest_hex":"{CATALOG_DIGEST_HEX}"}}"#
+                    r#"{{"code":"gateway_compliance_denied","message":"governed gateway compliance denied the request","details":{{"layer":"gateway_compliance","reject_code":"legal_safety_hold","field":"catalog_digest_hex","actual":"{CATALOG_DIGEST_HEX}"}}}}"#
                 )
                 .into_bytes(),
             },
@@ -3215,6 +3441,7 @@ mod tests {
             GatewayFetchContext::build_with_engine(config, [provider_input], engine.clone())
                 .expect("context");
         let request = FetchRequest {
+            car_range: None,
             provider: Arc::new(context.providers()[0].clone()),
             spec: plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone(),
             attempt: 1,
@@ -3295,6 +3522,7 @@ mod tests {
             GatewayFetchContext::build_with_engine(config, [provider_input], engine.clone())
                 .expect("context");
         let request = FetchRequest {
+            car_range: None,
             provider: Arc::new(context.providers()[0].clone()),
             spec: plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone(),
             attempt: 1,
@@ -3354,7 +3582,7 @@ mod tests {
                 status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
                 headers,
                 body: format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{CATALOG_DIGEST_HEX}"}}"#
+                    r#"{{"code":"gateway_compliance_denied","message":"governed gateway compliance denied the request","details":{{"layer":"gateway_compliance","reject_code":"baseline","field":"catalog_digest_hex","actual":"{CATALOG_DIGEST_HEX}"}}}}"#
                 )
                 .into_bytes(),
             },
@@ -3381,6 +3609,7 @@ mod tests {
         let context = GatewayFetchContext::build_with_engine(config, [provider_input], engine)
             .expect("context");
         let request = FetchRequest {
+            car_range: None,
             provider: Arc::new(context.providers()[0].clone()),
             spec: plan.try_chunk_fetch_specs().expect("valid CAR plan")[0].clone(),
             attempt: 1,
@@ -3405,7 +3634,7 @@ mod tests {
                 status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
                 headers: HeaderMap::new(),
                 body: format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"{source}","catalog_digest_hex":"{CATALOG_DIGEST_HEX}"}}"#
+                    r#"{{"code":"gateway_compliance_denied","message":"governed gateway compliance denied the request","details":{{"layer":"gateway_compliance","reject_code":"{source}","field":"catalog_digest_hex","actual":"{CATALOG_DIGEST_HEX}"}}}}"#
                 )
                 .into_bytes(),
             };
@@ -3419,83 +3648,95 @@ mod tests {
     #[test]
     fn failure_evidence_rejects_noncanonical_status_body_and_sources() {
         const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let uppercase_digest = DIGEST.to_ascii_uppercase();
-        let malformed_digest = format!("{}g", &DIGEST[..63]);
+        let canonical = format!(
+            r#"{{"code":"gateway_compliance_denied","message":"governed gateway compliance denied the request","details":{{"layer":"gateway_compliance","reject_code":"baseline","field":"catalog_digest_hex","actual":"{DIGEST}"}}}}"#
+        );
+        let denied = StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS;
         let cases = [
             (
                 "legacy code",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                r#"{"error":"denylisted","source":"baseline","catalog_digest_hex":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#.to_owned(),
+                denied,
+                canonical.replace("gateway_compliance_denied", "denylisted"),
             ),
             (
                 "rewritten forbidden status",
                 StatusCode::FORBIDDEN,
-                format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{DIGEST}"}}"#
-                ),
+                canonical.clone(),
             ),
             (
                 "missing code",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                format!(r#"{{"source":"baseline","catalog_digest_hex":"{DIGEST}"}}"#),
+                denied,
+                canonical.replace(r#""code":"gateway_compliance_denied","#, ""),
             ),
             (
                 "missing source",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                format!(
-                    r#"{{"error":"gateway_compliance_denied","catalog_digest_hex":"{DIGEST}"}}"#
-                ),
+                denied,
+                canonical.replace(r#""reject_code":"baseline","#, ""),
             ),
             (
                 "missing digest",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                r#"{"error":"gateway_compliance_denied","source":"baseline"}"#.to_owned(),
+                denied,
+                canonical.replace(&format!(r#","actual":"{DIGEST}""#), ""),
             ),
             (
                 "unknown source",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"unknown","catalog_digest_hex":"{DIGEST}"}}"#
-                ),
+                denied,
+                canonical.replace("baseline", "unknown"),
             ),
             (
                 "allow source no_match",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"no_match","catalog_digest_hex":"{DIGEST}"}}"#
-                ),
+                denied,
+                canonical.replace("baseline", "no_match"),
             ),
             (
                 "allow source accepted_appeal",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"accepted_appeal","catalog_digest_hex":"{DIGEST}"}}"#
-                ),
+                denied,
+                canonical.replace("baseline", "accepted_appeal"),
             ),
             (
                 "uppercase digest",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{uppercase_digest}"}}"#
-                ),
+                denied,
+                canonical.replace(DIGEST, &DIGEST.to_ascii_uppercase()),
             ),
             (
                 "malformed digest",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{malformed_digest}"}}"#
+                denied,
+                canonical.replace(DIGEST, &format!("{}g", &DIGEST[..63])),
+            ),
+            ("short digest", denied, canonical.replace(DIGEST, "abcd")),
+            (
+                "extra legacy field",
+                denied,
+                canonical.replacen("{", r#"{"error":"gateway_compliance_denied","#, 1),
+            ),
+            (
+                "wrong layer",
+                denied,
+                canonical.replace(r#""layer":"gateway_compliance""#, r#""layer":"other""#),
+            ),
+            (
+                "wrong field",
+                denied,
+                canonical.replace("catalog_digest_hex", "provider_id_hex"),
+            ),
+            (
+                "missing human message",
+                denied,
+                canonical.replace(
+                    r#""message":"governed gateway compliance denied the request","#,
+                    "",
                 ),
             ),
             (
-                "short digest",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                r#"{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"abcd"}"#.to_owned(),
+                "unexpected detail",
+                denied,
+                canonical.replace(r#""details":{"#, r#""details":{"hint":"extra","#),
             ),
             (
-                "extra legacy message",
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                "retired top-level evidence",
+                denied,
                 format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{DIGEST}","message":"blocked"}}"#
+                    r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{DIGEST}"}}"#
                 ),
             ),
         ];
@@ -3545,7 +3786,7 @@ mod tests {
                 status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
                 headers,
                 body: format!(
-                    r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{DIGEST}"}}"#
+                    r#"{{"code":"gateway_compliance_denied","message":"governed gateway compliance denied the request","details":{{"layer":"gateway_compliance","reject_code":"baseline","field":"catalog_digest_hex","actual":"{DIGEST}"}}}}"#
                 )
                 .into_bytes(),
             };
@@ -3622,6 +3863,7 @@ mod tests {
     }
     include!("gateway/canonical_token_tests.rs");
     include!("gateway/retrieval_quota_tests.rs");
+    include!("gateway/range_tests.rs");
     #[test]
     fn provider_spec_parses_canonical_keys_and_normalises_hex() {
         let provider_id = "AB".repeat(32);

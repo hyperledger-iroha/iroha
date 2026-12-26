@@ -137,6 +137,17 @@ fn original_proposal(state: &Arc<State>, network: NetworkId, shared: bool) -> Ve
             &signed.encode_versioned(),
         )
         .unwrap();
+        assert!(
+            decoded
+                .single_ed25519_batch_parts(
+                    &network,
+                    parameters.sumeragi().max_clock_drift(),
+                    parameters.transaction(),
+                    policy,
+                    &crate::tx::AdmissionTime::fixed_for_test(signed.creation_time()),
+                )
+                .is_some()
+        );
         assert!(decoded.record_verified_ed25519(state, policy).is_some());
         contexts.push(ExternalExecutionContext::new(
             signed.hash_as_entrypoint(),
@@ -189,7 +200,7 @@ fn measure_snapshot(
     let mut pipeline = view.pipeline().clone();
     pipeline.workers = 8;
     let parallelism = crate::state::PipelineParallelism::new(&pipeline);
-    let snapshot = StaticValidationData {
+    let mut snapshot = StaticValidationData {
         expected_block_height: 2,
         max_clock_drift: params.sumeragi().max_clock_drift(),
         tx_params: params.transaction(),
@@ -197,6 +208,7 @@ fn measure_snapshot(
         pipeline_parallelism: parallelism,
         pipeline_cfg: pipeline,
         aggregate_lane: LaneId::SINGLE,
+        inputs_checked: ValidBlock::inputs_checked_for_test(&block),
     };
     let workers = snapshot.pipeline_parallelism.pool();
     assert!(workers.is_some());
@@ -222,7 +234,13 @@ fn measure_snapshot(
                 }
                 Vec::new()
             } else {
-                ValidBlock::validate_execution_context_alignment(&block, context, pool).unwrap()
+                ValidBlock::validate_execution_context_alignment(
+                    &block,
+                    context,
+                    pool,
+                    &snapshot.inputs_checked,
+                )
+                .unwrap()
             }
         });
         let prepared = sample(round, shape, mode, "metadata", || {
@@ -233,6 +251,7 @@ fn measure_snapshot(
                         .then(|| crate::tx::Ed25519EvidenceContext::new(state, policy)),
                     pool,
                     identities,
+                    &snapshot.inputs_checked,
                 )
             };
             if mode == Mode::Baseline {
@@ -258,22 +277,40 @@ fn measure_snapshot(
             std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
+                        let mut verdicts = vec![None; prepared.len()];
                         ValidBlock::verify_ed25519_groups(
                             &signed,
                             &prepared,
                             snapshot.pipeline_cfg.signature_batch_max_ed25519,
                             pool,
-                        )
+                            &crate::tx::BatchGate {
+                                expected_network_id: state.network_id_ref(),
+                                max_clock_drift: snapshot.max_clock_drift,
+                                limits: snapshot.tx_params,
+                                admission_policy: Some(policy),
+                                now: block.header().creation_time(),
+                            },
+                            &mut verdicts,
+                        );
+                        verdicts
                     })
                     .join()
                     .unwrap()
             })
-        })
-        .unwrap();
-        assert!(checked.iter().all(|checked| *checked));
+        });
+        assert!(
+            checked
+                .iter()
+                .all(|verdict| matches!(verdict, Some(crate::tx::SignatureCheck::Verified(_))))
+        );
         let (committed, carriers) = sample(round, shape, mode, "replay", || {
             let transactions = state.transactions.view();
-            ValidBlock::committed_transaction_heights(&block, &prepared, &transactions)
+            ValidBlock::committed_transaction_heights(
+                &block,
+                &prepared,
+                &transactions,
+                &snapshot.inputs_checked,
+            )
         });
         if mode == Mode::Baseline {
             return;
@@ -287,7 +324,7 @@ fn measure_snapshot(
                 &block,
                 state.network_id_ref(),
                 authority,
-                &snapshot,
+                &mut snapshot,
                 &committed,
                 &carriers,
                 &prepared,

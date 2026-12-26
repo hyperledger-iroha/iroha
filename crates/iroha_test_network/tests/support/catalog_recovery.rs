@@ -6,8 +6,15 @@
 //! fixed canonical result-bearing carrier reader.
 use super::*;
 use iroha::client::Client;
+use iroha_data_model::sumeragi_lanes::SumeragiLaneMerge;
 use iroha_genesis::ValidatedGenesisBundle;
 use std::path::PathBuf;
+
+#[path = "catalog_paid_aliases.rs"]
+pub(crate) mod paid;
+
+/// A new fixed lane starts after two more global blocks (sumeragi_lanes.md §2.2).
+pub(crate) const CATALOG_ACTIVATION_BLOCKS: u64 = 2;
 
 pub(crate) struct CatalogPeer {
     pub client: Client,
@@ -37,12 +44,13 @@ pub(crate) struct CatalogFixture {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     FullReplay,
-    SnapshotRestore,
+    SnapshotReplay,
     Complete,
 }
 
 pub(crate) struct CatalogScenario {
     fixture: CatalogFixture,
+    paid: paid::Deployment,
     finality: FixtureFinality,
     before: LaneLifecycleStatusV1,
     after: LaneLifecycleStatusV1,
@@ -407,6 +415,62 @@ async fn assert_resolution_delegation(fixture: &CatalogFixture) -> Result<()> {
     Ok(())
 }
 
+// Each permission change is the sole input to a fresh block of the new lane.
+// A higher global carrier alone cannot establish continuity after replay.
+fn check_lane_step(previous: Option<&SumeragiLaneMerge>, next: &SumeragiLaneMerge) -> Result<()> {
+    ensure!(
+        next.incarnation != [0; 32]
+            && next.from == next.to
+            && previous.map_or(next.from == 1, |prior| {
+                prior.incarnation == next.incarnation
+                    && prior.lane == next.lane
+                    && prior.to.checked_add(1) == Some(next.from)
+            }),
+        "catalog recovery skipped, repeated or replaced a certified lane block"
+    );
+    Ok(())
+}
+
+#[test]
+fn catalog_replay_requires_the_exact_next_height_and_incarnation() -> Result<()> {
+    let first = SumeragiLaneMerge {
+        lane: LaneId::new(9),
+        incarnation: [1; 32],
+        from: 1,
+        to: 1,
+        tip_hash: [2; 32],
+        tip_result: [3; 32],
+    };
+    let second = SumeragiLaneMerge {
+        from: 2,
+        to: 2,
+        ..first
+    };
+    check_lane_step(None, &first)?;
+    check_lane_step(Some(&first), &second)?;
+    assert!(check_lane_step(None, &second).is_err());
+    for wrong in [
+        first,
+        SumeragiLaneMerge {
+            from: 3,
+            to: 3,
+            ..second
+        },
+        SumeragiLaneMerge { to: 3, ..second },
+        SumeragiLaneMerge {
+            incarnation: [4; 32],
+            ..second
+        },
+        SumeragiLaneMerge {
+            lane: LaneId::new(8),
+            ..second
+        },
+    ] {
+        assert!(check_lane_step(Some(&first), &wrong).is_err());
+    }
+    Ok(())
+}
+
 async fn assert_catalog_and_history(
     scenario: &CatalogScenario,
     permission_present: bool,
@@ -444,6 +508,7 @@ async fn assert_catalog_and_history(
             permissions.contains(&permission(fixture.added_dataspace)) == permission_present,
             "replayed permission state differs from committed history"
         );
+        let mut previous = None;
         for applied in history {
             let current = canonical_execution(
                 finality,
@@ -459,27 +524,45 @@ async fn assert_catalog_and_history(
                 current == applied.canonical_block,
                 "recovery changed a historical executed block"
             );
+            if applied.lane == fixture.added_lane {
+                let cache = finality.peers[&peer.peer_id]
+                    .lock()
+                    .map_err(|_| eyre!("catalog proof cache poisoned"))?;
+                let merge = cache.verified[&applied.height]
+                    .block()
+                    .lane_merge()
+                    .and_then(|section| section.merges.first())
+                    .ok_or_else(|| eyre!("authenticated lane merge missing"))?;
+                check_lane_step(previous.as_ref(), merge)?;
+                previous = Some(*merge);
+            }
         }
+        scenario.paid.verify(peer, finality).await?;
         Ok::<(), eyre::Report>(())
     }))
     .await?;
     Ok(())
 }
 
-pub(crate) fn replayed_complete_history(logs: &[PathBuf], minimum_height: u64) -> Result<bool> {
+// Strict startup publishes completion only after checking the replayed State
+// commitment and admission window. A progress record at the tip is too early.
+pub(crate) fn replayed_complete_history(logs: &[PathBuf], expected_height: u64) -> Result<bool> {
+    const COMPLETE: &str = "Strict startup replay complete";
+    ensure!(expected_height > 0, "missing committed replay height");
     for path in logs {
         for line in BufReader::new(fs::File::open(path)?).lines() {
             let line = line?;
-            if !line.contains("Replaying authenticated complete Kura prefix") {
+            if !line.contains(COMPLETE) {
                 continue;
             }
             let record: Value = json::from_str(&line)?;
-            let fields = record.get("fields").unwrap_or(&record);
-            if fields.get("start_height").and_then(Value::as_u64) == Some(1)
-                && fields
-                    .get("generic_replay_height")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|height| height >= minimum_height)
+            if record.get("target").and_then(Value::as_str) == Some("iroha_core::sumeragi::node")
+                && record.get("fields").is_some_and(|fields| {
+                    fields.get("message").and_then(Value::as_str) == Some(COMPLETE)
+                        && fields.get("restored_height").and_then(Value::as_u64) == Some(0)
+                        && fields.get("stored_height").and_then(Value::as_u64)
+                            == Some(expected_height)
+                })
             {
                 return Ok(true);
             }
@@ -488,10 +571,35 @@ pub(crate) fn replayed_complete_history(logs: &[PathBuf], minimum_height: u64) -
     Ok(false)
 }
 
+#[test]
+fn full_replay_requires_the_nodes_completion_at_the_exact_unsnapshotted_tip() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let logs = [root.path().join("stdout"), root.path().join("stderr")];
+    let complete = r#"{"level":"INFO","fields":{"message":"Strict startup replay complete","stored_height":186,"restored_height":0,"elapsed_ms":"19094"},"target":"iroha_core::sumeragi::node"}"#;
+    fs::write(&logs[0], "unrelated startup output\n")?;
+    for wrong in [
+        complete.replace("complete", "progress"),
+        complete.replace("complete", "complete pending"),
+        complete.replace("::node", "::other"),
+        complete.replace("\"restored_height\":0", "\"restored_height\":128"),
+        complete.replace("\"restored_height\":0,", ""),
+        complete.replace("186", "\"186\""),
+    ] {
+        fs::write(&logs[1], wrong)?;
+        assert!(!replayed_complete_history(&logs, 186)?);
+    }
+    fs::write(&logs[1], complete)?;
+    assert!(replayed_complete_history(&logs, 186)?);
+    assert!(!replayed_complete_history(&logs, 185)?);
+    assert!(!replayed_complete_history(&logs, 187)?);
+    assert!(replayed_complete_history(&logs, 0).is_err());
+    Ok(())
+}
+
 impl CatalogScenario {
     /// Commit an expansion and the first new-lane permission grant. All inputs
     /// describe the already running real-custody fixture; no daemon is started here.
-    pub(crate) async fn begin(fixture: CatalogFixture) -> Result<Self> {
+    pub(crate) async fn begin(fixture: CatalogFixture, paid: paid::Deployment) -> Result<Self> {
         let finality = finality_from_genesis(&fixture)?;
         ensure!(
             fixture.delegator != fixture.grantee
@@ -620,8 +728,8 @@ impl CatalogScenario {
         )
         .await?;
         ensure!(
-            changed.height > old.height,
-            "catalog transition must follow existing committed history"
+            changed.height == old.height + 1,
+            "catalog transition must immediately follow the original route write"
         );
         let (after, runtime) = lifecycle_and_runtime(&fixture.peers[0]).await?;
         let runtime =
@@ -658,6 +766,35 @@ impl CatalogScenario {
         );
         runtime.canonical_hash()?;
         assert_resolution_delegation(&fixture).await?;
+        // Creation happens in the expansion block. Its lane cannot certify a
+        // grant until active_from has been applied, and an idle chain never
+        // advances. Prove that the original route still executes at both
+        // intervening heights and retain each proof across both restarts.
+        let created_at = changed.height;
+        let mut history = vec![old, changed];
+        for offset in 1..=CATALOG_ACTIVATION_BLOCKS {
+            let expected = created_at + offset;
+            let activity = submit_on_route(
+                &fixture,
+                &finality,
+                vec![
+                    Log::new(
+                        Level::INFO,
+                        format!("original route during catalog activation at height {expected}"),
+                    )
+                    .into(),
+                ],
+                fixture.old_route.0,
+                fixture.old_route.1,
+                None,
+            )
+            .await?;
+            ensure!(
+                activity.height == expected,
+                "original route missed catalog activation height {expected}"
+            );
+            history.push(activity);
+        }
         let granted = submit_on_route(
             &fixture,
             &finality,
@@ -674,16 +811,18 @@ impl CatalogScenario {
         )
         .await?;
         ensure!(
-            granted.height > changed.height,
-            "new-lane transaction must follow catalog activation"
+            granted.height == created_at + CATALOG_ACTIVATION_BLOCKS + 1,
+            "new-lane grant must execute at the first height after activation"
         );
+        history.push(granted);
         let scenario = Self {
             fixture,
+            paid,
             finality,
             before,
             after,
             runtime,
-            history: vec![old, changed, granted],
+            history,
             committee,
             phase: Phase::FullReplay,
         };
@@ -734,15 +873,15 @@ impl CatalogScenario {
         );
         self.history.push(revoked);
         self.assert_history(false).await?;
-        self.phase = Phase::SnapshotRestore;
+        self.phase = Phase::SnapshotReplay;
         Ok(self.replay_height())
     }
 
-    /// Call only after a fresh process loads the complete native signed snapshot
-    /// at or above the returned revocation height and regains admission.
-    pub(crate) async fn after_snapshot_restore(&mut self) -> Result<()> {
+    /// Call after all four validators have declined the World-only snapshot,
+    /// replayed the revocation from signed history and regained admission.
+    pub(crate) async fn after_snapshot_replay(&mut self) -> Result<()> {
         ensure!(
-            self.phase == Phase::SnapshotRestore,
+            self.phase == Phase::SnapshotReplay,
             "catalog snapshot phase repeated or out of order"
         );
         self.assert_history(false).await?;
@@ -763,7 +902,7 @@ impl CatalogScenario {
         .await?;
         ensure!(
             resumed.height > self.replay_height(),
-            "signed-snapshot recovery did not resume new-lane finality"
+            "replay with signed snapshots did not resume new-lane finality"
         );
         self.history.push(resumed);
         let old_resumed = submit_on_route(

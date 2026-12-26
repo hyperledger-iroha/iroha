@@ -1,18 +1,28 @@
 package org.hyperledger.iroha.sdk.client.transport
 
 import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.net.URI
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import org.hyperledger.iroha.sdk.client.AmbiguousTransactionSubmissionException
 import org.hyperledger.iroha.sdk.client.ClientConfig
+import org.hyperledger.iroha.sdk.client.ClientObserver
+import org.hyperledger.iroha.sdk.client.ClientResponse
 import org.hyperledger.iroha.sdk.client.HttpClientTransport
 import org.hyperledger.iroha.sdk.client.HttpTransportExecutor
+import org.hyperledger.iroha.sdk.client.PipelineStatusOptions
+import org.hyperledger.iroha.sdk.client.TransactionTimeoutException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class HttpTransportScopeTest {
@@ -151,6 +161,283 @@ class HttpTransportScopeTest {
         assertTrue(backendClosed)
         scope.close()
         assertEquals(2, disposed)
+    }
+
+    @Test
+    fun scheduledPollHonorsDeadlineWhileRetryOrObserverIsBlocked() {
+        val hash = "ab".repeat(32)
+        val timeoutMs = 500L
+        val queued = TransportResponse.builder().setStatusCode(200).addHeader("Content-Type", "application/json").setBody(
+            """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}""".toByteArray(),
+        ).build()
+        for (stage in listOf("dispatch", "request", "status", "response", "failure")) {
+            var calls = 0
+            val blocked = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val lateResponse = CompletableFuture<TransportResponse>()
+            fun overrun() {
+                blocked.countDown()
+                check(release.await(8, TimeUnit.SECONDS))
+            }
+            val backend = object : HttpTransportExecutor {
+                override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
+                    if (++calls == 2) {
+                        if (stage == "dispatch") {
+                            overrun()
+                            return lateResponse
+                        }
+                        if (stage == "failure") return CompletableFuture<TransportResponse>().also {
+                            it.completeExceptionally(IOException("connection reset"))
+                        }
+                        if (stage == "response") return CompletableFuture.completedFuture(
+                            TransportResponse.builder().setStatusCode(503).build(),
+                        )
+                    }
+                    return CompletableFuture.completedFuture(queued)
+                }
+            }
+            val observer = object : ClientObserver {
+                override fun onRequest(request: TransportRequest) {
+                    if (calls == 1 && stage == "request") {
+                        overrun()
+                        throw IOException("request observer failed")
+                    }
+                }
+                override fun onResponse(request: TransportRequest, response: ClientResponse) {
+                    if (calls == 2 && stage == "response") overrun()
+                }
+                override fun onFailure(request: TransportRequest, error: Throwable) {
+                    if (stage == "failure") overrun()
+                }
+            }
+            val interval = if (stage == "dispatch") 0L else 1L
+            val options = PipelineStatusOptions(intervalMillis = interval, timeoutMillis = timeoutMs, observer = { _, _, attempt ->
+                if (attempt == 2 && stage == "status") {
+                    overrun()
+                    throw IOException("status observer failed")
+                }
+            })
+            HttpClientTransport(backend, ClientConfig.builder().addObserver(observer).build()).use { client ->
+                val result = client.waitForTransactionStatus(hash, options)
+                try {
+                    assertTrue(blocked.await(3, TimeUnit.SECONDS), stage)
+                    val error = assertFailsWith<ExecutionException>(stage) { result.get(3, TimeUnit.SECONDS) }
+                    val timeout = assertIs<TransactionTimeoutException>(error.cause, stage)
+                    assertEquals(hash, timeout.hashHex)
+                    assertEquals(if (stage == "status") 2 else 1, timeout.attempts)
+                    assertEquals(if (stage == "request") 1 else 2, calls)
+                } finally {
+                    release.countDown()
+                }
+                if (stage == "dispatch") {
+                    assertFailsWith<CancellationException> { lateResponse.get(3, TimeUnit.SECONDS) }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun closeStopsABlockedRetryAndCancelsItsLateResponse() {
+        val entered = CountDownLatch(1)
+        val interrupted = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val backend = object : DeferredBackend() {
+            override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
+                val pending = super.execute(request)
+                if (responses.size == 2) {
+                    entered.countDown()
+                    try {
+                        check(release.await(8, TimeUnit.SECONDS))
+                    } catch (_: InterruptedException) {
+                        interrupted.countDown()
+                    }
+                }
+                return pending
+            }
+        }
+        val hash = "ab".repeat(32)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val wait = client.waitForTransactionStatus(hash, PipelineStatusOptions(intervalMillis = 0))
+            backend.responses.single().complete(
+                TransportResponse.builder().setStatusCode(200).addHeader("Content-Type", "application/json").setBody(
+                    """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}""".toByteArray(),
+                ).build(),
+            )
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS))
+                client.close()
+                assertTrue(wait.isCancelled)
+                assertTrue(interrupted.await(3, TimeUnit.SECONDS))
+                assertFailsWith<CancellationException> { backend.responses.last().get(3, TimeUnit.SECONDS) }
+                assertEquals(0, backend.closes)
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun synchronousBackendFailureSettlesTheWaitWithoutADeadline() {
+        for (cause in listOf(IOException("unavailable"), AssertionError("backend failed"))) {
+            val backend = object : HttpTransportExecutor {
+                override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> = throw cause
+            }
+            HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+                val result = client.waitForTransactionStatus("ab".repeat(32), PipelineStatusOptions(timeoutMillis = null))
+                val error = assertFailsWith<ExecutionException> { result.get(3, TimeUnit.SECONDS) }
+                assertSame(cause, error.cause)
+            }
+        }
+    }
+
+    @Test
+    fun checkedRequestObserverFailureCompletesFirstAndSubsequentPolls() {
+        val hash = "ab".repeat(32)
+        for (failedAttempt in 1..2) {
+            val backend = DeferredBackend()
+            val cause = IOException("status request refused")
+            var requests = 0
+            val config = ClientConfig.builder().addObserver(object : ClientObserver {
+                override fun onRequest(request: TransportRequest) {
+                    if (++requests == failedAttempt) throw cause
+                }
+            }).build()
+            HttpClientTransport(backend, config).use { client ->
+                val result = client.waitForTransactionStatus(
+                    hash, PipelineStatusOptions(intervalMillis = 1, timeoutMillis = null),
+                )
+                if (failedAttempt == 2) {
+                    backend.responses.single().complete(
+                        TransportResponse.builder()
+                            .setStatusCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody(
+                                """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}"""
+                                    .toByteArray(),
+                            ).build(),
+                    )
+                }
+                val failure = assertFailsWith<ExecutionException> { result.get(3, TimeUnit.SECONDS) }
+                assertSame(cause, failure.cause)
+                assertEquals(failedAttempt - 1, backend.responses.size)
+            }
+        }
+    }
+
+    @Test
+    fun asynchronousStatusObserverErrorCompletesTheWait() {
+        val backend = DeferredBackend()
+        val hash = "ab".repeat(32)
+        val cause = AssertionError("status observer failed")
+        val options = PipelineStatusOptions(timeoutMillis = null, observer = { _, _, _ -> throw cause })
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val result = client.waitForTransactionStatus(hash, options)
+            backend.responses.single().complete(
+                TransportResponse.builder()
+                    .setStatusCode(200)
+                    .addHeader("Content-Type", "application/json")
+                    .setBody(
+                        """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"state"}"""
+                            .toByteArray(),
+                    ).build(),
+            )
+            val failure = assertFailsWith<ExecutionException> { result.get(3, TimeUnit.SECONDS) }
+            assertSame(cause, failure.cause)
+        }
+    }
+
+    @Test
+    fun reconciliationPreservesTransportFailureWhenFailureObserverThrows() {
+        val backend = DeferredBackend()
+        val observerError = IOException("telemetry unavailable")
+        var observed: Throwable? = null
+        val config = ClientConfig.builder().addObserver(object : ClientObserver {
+            override fun onFailure(request: TransportRequest, error: Throwable) {
+                throw observerError
+            }
+        }).addObserver(object : ClientObserver {
+            override fun onFailure(request: TransportRequest, error: Throwable) {
+                observed = error
+                throw error
+            }
+        }).build()
+        HttpClientTransport(backend, config).use { client ->
+            val result = client.waitForTransactionStatus("ab".repeat(32), PipelineStatusOptions(timeoutMillis = null))
+            val cause = IOException("status connection reset")
+            backend.responses.single().completeExceptionally(cause)
+            val failure = assertFailsWith<ExecutionException> { result.get(3, TimeUnit.SECONDS) }
+            assertSame(cause, failure.cause)
+            assertSame(cause, observed)
+            assertSame(observerError, cause.suppressed.single())
+        }
+    }
+
+    @Test
+    fun zeroPollingBudgetDoesNotDispatch() {
+        val backend = DeferredBackend()
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val result = client.waitForTransactionStatus("ab".repeat(32), PipelineStatusOptions(timeoutMillis = 0))
+            val error = assertFailsWith<ExecutionException> { result.get(1, TimeUnit.SECONDS) }
+            assertEquals(0, assertIs<TransactionTimeoutException>(error.cause).attempts)
+            assertTrue(backend.responses.isEmpty())
+        }
+    }
+
+    @Test
+    fun reconciliationTimesOutDuringAnOpenStatusRequest() {
+        val backend = DeferredBackend()
+        val hash = "ab".repeat(32)
+        val ambiguous = AmbiguousTransactionSubmissionException(hash, 202, null, null, null)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val result = ambiguous.reconcileWith(client, PipelineStatusOptions(timeoutMillis = 500))
+            val error = assertFailsWith<ExecutionException> { result.get(3, TimeUnit.SECONDS) }
+            val timeout = assertIs<TransactionTimeoutException>(error.cause)
+            assertEquals(hash, timeout.hashHex)
+            assertEquals(0, timeout.attempts)
+            assertEquals(null, timeout.lastPayload)
+            assertFailsWith<CancellationException> { backend.responses.single().get(1, TimeUnit.SECONDS) }
+        }
+    }
+
+    @Test
+    fun cachedAppliedDoesNotExtendThePollingDeadlineThroughTheNextInterval() {
+        val backend = DeferredBackend()
+        val hash = "ab".repeat(32)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val result = client.waitForTransactionStatus(
+                hash, PipelineStatusOptions(intervalMillis = 60_000, timeoutMillis = 500),
+            )
+            backend.responses.single().complete(
+                TransportResponse.builder()
+                    .setStatusCode(200)
+                    .addHeader("Content-Type", "application/json")
+                    .setBody(
+                        """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"cache"}"""
+                            .toByteArray(),
+                    )
+                    .build(),
+            )
+            val error = assertFailsWith<ExecutionException> { result.get(3, TimeUnit.SECONDS) }
+            val timeout = assertIs<TransactionTimeoutException>(error.cause)
+            assertEquals(1, timeout.attempts)
+            assertEquals("cache", timeout.lastPayload?.get("resolved_from"))
+            assertEquals(1, backend.responses.size)
+        }
+    }
+
+    @Test
+    fun cancellingOnePollReleasesOnlyItsOwnStatusRequest() {
+        val backend = DeferredBackend()
+        val options = PipelineStatusOptions(timeoutMillis = null)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val first = client.waitForTransactionStatus("ab".repeat(32), options)
+            val second = client.waitForTransactionStatus("cd".repeat(32), options)
+            assertTrue(first.cancel(false))
+            assertTrue(backend.responses.first().isCancelled)
+            assertFalse(second.isDone)
+            assertFalse(backend.responses.last().isDone)
+            assertEquals(0, backend.closes)
+        }
     }
 
     @Test

@@ -4,11 +4,42 @@ use super::*;
 use crate::account::{MultisigMember, MultisigPolicy};
 use iroha_crypto::{Algorithm, HashOf, KeyPair};
 
+fn account_key(seed: u8) -> iroha_crypto::PublicKey {
+    KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+        .public_key()
+        .clone()
+}
+
 fn account(seed: u8) -> AccountId {
-    AccountId::new(
-        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
-            .public_key()
-            .clone(),
+    AccountId::new(account_key(seed))
+}
+
+/// The single-key controller of [`account`]`(seed)`.
+fn controller(seed: u8) -> AccountController {
+    AccountController::single(account_key(seed))
+}
+
+/// A policy map entry: the account of `controller`, with `controller`.
+fn entry(controller: AccountController) -> (AccountId, AccountController) {
+    (controller.account_id().expect("live key"), controller)
+}
+
+/// The policy map entry of [`account`]`(seed)`.
+fn authority(seed: u8) -> (AccountId, AccountController) {
+    entry(controller(seed))
+}
+
+/// A threshold-one multisig controller over the keys of `members`.
+fn multisig_controller(members: &[u8]) -> AccountController {
+    AccountController::multisig(
+        MultisigPolicy::new(
+            1,
+            members
+                .iter()
+                .map(|seed| MultisigMember::new(account_key(*seed), 1).unwrap())
+                .collect(),
+        )
+        .unwrap(),
     )
 }
 
@@ -29,8 +60,8 @@ fn policy() -> StreamTokenGatewayPolicyV1 {
             lease_ttl_ms: 120_000,
         },
         compliance_gateway_id,
-        operators: BTreeSet::from([account(1)]),
-        observers: BTreeSet::from([account(2)]),
+        operators: BTreeMap::from([authority(1)]),
+        observers: BTreeMap::from([authority(2)]),
         valid_from_unix_ms: 1_800_000_000_000,
         valid_until_unix_ms: 1_800_003_600_000,
         max_observation_age_ms: 30_000,
@@ -54,7 +85,7 @@ fn policy_digest_binds_every_semantic_field_and_excludes_only_itself() {
     assert_eq!(arbitrary_digest.calculate_policy_digest().unwrap(), digest);
     assert!(arbitrary_digest.validate().is_err());
 
-    let mutations: [fn(&mut StreamTokenGatewayPolicyV1); 12] = [
+    let mutations: [fn(&mut StreamTokenGatewayPolicyV1); 14] = [
         |p| {
             p.network_id = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
                 b"other-network",
@@ -67,10 +98,19 @@ fn policy_digest_binds_every_semantic_field_and_excludes_only_itself() {
         |p| p.qualification.max_tracked_tokens += 1,
         |p| p.qualification.lease_ttl_ms += 1,
         |p| {
-            p.operators.insert(account(3));
+            let (id, carried) = authority(3);
+            p.operators.insert(id, carried);
         },
         |p| {
-            p.observers.insert(account(4));
+            let (id, carried) = authority(4);
+            p.observers.insert(id, carried);
+        },
+        // The digest covers each carried controller, not only the accounts.
+        |p| {
+            p.operators.insert(account(1), controller(3));
+        },
+        |p| {
+            p.observers.insert(account(2), controller(4));
         },
         |p| p.valid_from_unix_ms += 1,
         |p| p.valid_until_unix_ms += 1,
@@ -97,8 +137,8 @@ fn policy_rejects_malformed_roles_time_scope_and_frame_size() {
         |p| p.operators.clear(),
         |p| p.observers.clear(),
         |p| p.observers = p.operators.clone(),
-        |p| p.operators = (1..=17).map(account).collect(),
-        |p| p.observers = (32..=48).map(account).collect(),
+        |p| p.operators = (1..=17).map(authority).collect(),
+        |p| p.observers = (32..=48).map(authority).collect(),
         |p| p.valid_from_unix_ms = 0,
         |p| p.valid_until_unix_ms = p.valid_from_unix_ms,
         |p| p.valid_until_unix_ms = u64::MAX,
@@ -131,8 +171,8 @@ fn replacement_rotates_authorities_and_limits_without_changing_gateway_identity(
     next.qualification.lease_ttl_ms /= 2;
     next.qualification.max_pending = 1;
     next.qualification.max_tracked_tokens = 1;
-    next.operators = BTreeSet::from([account(3)]);
-    next.observers = BTreeSet::from([account(4)]);
+    next.operators = BTreeMap::from([authority(3)]);
+    next.observers = BTreeMap::from([authority(4)]);
     next.admission_enabled = false;
     resign(&mut next);
     next.validate_replacement(&original)
@@ -173,33 +213,26 @@ fn admission_interval_is_half_open_and_disable_does_not_destroy_policy() {
 
 #[test]
 fn distinct_account_ids_cannot_hide_shared_operator_and_observer_keys() {
-    let multisig = |members: &[u8]| {
-        AccountId::new_multisig(
-            MultisigPolicy::new(
-                1,
-                members
-                    .iter()
-                    .map(|seed| {
-                        MultisigMember::new(account(*seed).expect_single_signatory().clone(), 1)
-                            .unwrap()
-                    })
-                    .collect(),
-            )
-            .unwrap(),
-        )
-    };
-    let operator = account(1);
-    let overlapping = multisig(&[1, 3]);
-    assert_ne!(operator, overlapping);
+    let operator = authority(1);
+    let overlapping = entry(multisig_controller(&[1, 3]));
+    assert_ne!(operator.0, overlapping.0);
     for (operator, observer) in [
         (operator.clone(), overlapping.clone()),
         (overlapping, operator),
-        (multisig(&[1, 3]), multisig(&[2, 3])),
+        (
+            entry(multisig_controller(&[1, 3])),
+            entry(multisig_controller(&[2, 3])),
+        ),
     ] {
         let mut policy = policy();
-        policy.operators = BTreeSet::from([operator]);
-        policy.observers = BTreeSet::from([observer]);
-        assert!(policy.operators.is_disjoint(&policy.observers));
+        policy.operators = BTreeMap::from([operator]);
+        policy.observers = BTreeMap::from([observer]);
+        assert!(
+            policy
+                .operators
+                .keys()
+                .all(|id| !policy.observers.contains_key(id))
+        );
         resign(&mut policy);
         assert_eq!(
             policy.validate(),
@@ -207,12 +240,152 @@ fn distinct_account_ids_cannot_hide_shared_operator_and_observer_keys() {
         );
     }
     let mut independent = policy();
-    independent.operators = BTreeSet::from([multisig(&[1, 3])]);
-    independent.observers = BTreeSet::from([multisig(&[2, 4])]);
+    independent.operators = BTreeMap::from([entry(multisig_controller(&[1, 3]))]);
+    independent.observers = BTreeMap::from([entry(multisig_controller(&[2, 4]))]);
     resign(&mut independent);
     independent
         .validate()
         .expect("disjoint multisig controllers");
+}
+
+/// `specs/account_id_commitment.md` section 6.2: every carried controller binds its account, in
+/// either map, or the policy is refused with `BindingMismatch`, whatever the controller's keys.
+#[test]
+fn carried_controllers_must_bind_their_accounts_in_both_maps() {
+    let valid = policy();
+    valid.validate().expect("bound controllers");
+    // Forgery: the entry names account 1 (or 2) but carries the controller of key 5, whose keys
+    // are disjoint from the other map. Only the binding refuses it.
+    let mut forged_operator = valid.clone();
+    forged_operator.operators.insert(account(1), controller(5));
+    let mut forged_observer = valid.clone();
+    forged_observer.observers.insert(account(2), controller(5));
+    // A multisig account carrying another multisig policy.
+    let multisig = entry(multisig_controller(&[3, 4]));
+    let mut forged_policy = valid.clone();
+    forged_policy
+        .operators
+        .insert(multisig.0.clone(), multisig_controller(&[3, 6]));
+    // A multisig account carrying a single key of its own policy, and the converse.
+    let mut member_for_policy = valid.clone();
+    member_for_policy
+        .operators
+        .insert(multisig.0, controller(3));
+    let mut policy_for_key = valid.clone();
+    policy_for_key
+        .observers
+        .insert(account(2), multisig_controller(&[2]));
+    for mut forged in [
+        forged_operator,
+        forged_observer,
+        forged_policy,
+        member_for_policy,
+        policy_for_key,
+    ] {
+        resign(&mut forged);
+        assert!(
+            controller_keys(forged.operator_controllers())
+                .is_disjoint(&controller_keys(forged.observer_controllers())),
+            "the carried keys alone would pass"
+        );
+        assert_eq!(
+            forged.validate(),
+            Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch)
+        );
+    }
+    // The same shapes with each account's own controller validate.
+    let mut bound = valid;
+    let (id, carried) = entry(multisig_controller(&[3, 4]));
+    bound.operators.insert(id, carried);
+    resign(&mut bound);
+    bound
+        .validate()
+        .expect("every controller binds its account");
+}
+
+/// The binding is checked before the key sets are compared, so a forged controller cannot hide
+/// a key that the named accounts really share (section 6.2, gateway Check rule).
+#[test]
+fn a_forged_controller_cannot_hide_a_key_shared_between_operators_and_observers() {
+    // Observer B is a threshold-one account over operator 1's key. Carried honestly, the key
+    // disjointness refuses the pair.
+    let observer = entry(multisig_controller(&[1]));
+    let mut honest = policy();
+    honest.observers = BTreeMap::from([observer.clone()]);
+    resign(&mut honest);
+    assert!(
+        !controller_keys(honest.operator_controllers())
+            .is_disjoint(&controller_keys(honest.observer_controllers()))
+    );
+    assert_eq!(
+        honest.validate(),
+        Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch)
+    );
+    // Carried with a forged controller over key 5, the key sets are disjoint and every other
+    // check passes; the binding of B's entry still refuses it.
+    let mut hidden = policy();
+    hidden.observers = BTreeMap::from([(observer.0, controller(5))]);
+    resign(&mut hidden);
+    assert!(
+        controller_keys(hidden.operator_controllers())
+            .is_disjoint(&controller_keys(hidden.observer_controllers()))
+    );
+    assert_eq!(
+        hidden.validate(),
+        Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch)
+    );
+}
+
+#[test]
+fn controller_keys_are_every_single_and_member_key_of_the_controllers() {
+    let key = |seed: u8| {
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone()
+    };
+    let mut policy = policy();
+    policy.operators = BTreeMap::from([authority(1), entry(multisig_controller(&[1, 3]))]);
+    let (one, three) = (key(1), key(3));
+    assert_eq!(
+        controller_keys(policy.operator_controllers()),
+        BTreeSet::from([&one, &three])
+    );
+    assert!(controller_keys(core::iter::empty()).is_empty());
+}
+
+#[test]
+fn operator_and_observer_controllers_pair_each_account_with_its_controller() {
+    let mut policy = policy();
+    let multisig_policy = MultisigPolicy::new(
+        1,
+        [3_u8, 4]
+            .iter()
+            .map(|seed| MultisigMember::new(account_key(*seed), 1).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(multisig_policy.clone());
+    policy.operators.insert(
+        multisig.clone(),
+        AccountController::Multisig(multisig_policy.clone()),
+    );
+
+    let operators: Vec<_> = policy.operator_controllers().collect();
+    assert_eq!(operators.len(), policy.operators.len());
+    for ((account, controller), (expected_account, expected_controller)) in
+        operators.iter().zip(&policy.operators)
+    {
+        assert_eq!(*account, expected_account);
+        assert_eq!(*controller, expected_controller);
+        assert!(account.is_bound_to(controller));
+        assert_eq!(controller.account_id().as_ref(), Ok(*account));
+    }
+    assert!(operators.contains(&(&multisig, &AccountController::Multisig(multisig_policy))));
+    let observers: Vec<_> = policy.observer_controllers().collect();
+    assert_eq!(
+        observers,
+        vec![(&account(2), &AccountController::single(account_key(2)))]
+    );
 }
 
 #[test]
@@ -229,6 +402,24 @@ fn policy_and_execution_roundtrip_canonical_frames_and_strict_json() {
         original
     );
     let mut value: norito::json::Value = norito::json::from_str(&json).unwrap();
+    // Each map is a JSON object keyed by the canonical account text, holding the controller.
+    for (field, seed) in [("operators", 1), ("observers", 2)] {
+        let map = value
+            .as_object()
+            .and_then(|object| object.get(field))
+            .and_then(norito::json::Value::as_object)
+            .expect("map object");
+        assert_eq!(map.len(), 1);
+        let literal = account(seed).canonical_i105().expect("account text");
+        let carried = map
+            .get(literal.as_str())
+            .cloned()
+            .expect("entry keyed by the account");
+        assert_eq!(
+            norito::json::from_value::<AccountController>(carried).expect("controller value"),
+            controller(seed)
+        );
+    }
     value
         .as_object_mut()
         .unwrap()

@@ -125,7 +125,7 @@ impl StreamTokenGatewayAdmissionProviderV1 for ProbeProvider {
     ) -> Result<StreamTokenGatewayAdmissionReadbackV1, StreamTokenGatewayAdmissionErrorV1> {
         self.inner.pending(max_items, deadline)
     }
-    fn pending_for_background(
+    fn pending_for_reconciliation(
         &self,
         max_items: u32,
         deadline: Instant,
@@ -135,7 +135,7 @@ impl StreamTokenGatewayAdmissionProviderV1 for ProbeProvider {
         StreamTokenGatewayAdmissionErrorV1,
     > {
         self.inner
-            .pending_for_background(max_items, deadline, foreground_digest)
+            .pending_for_reconciliation(max_items, deadline, foreground_digest)
     }
     fn acknowledge(
         &self,

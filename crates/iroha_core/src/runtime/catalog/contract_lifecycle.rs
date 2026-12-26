@@ -30,12 +30,7 @@ impl ReleaseCatalog {
                 abi_hash: ivm::syscalls::compute_abi_hash(
                     ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
                 ),
-                // The lifecycle policy runs on the C10 engine and is priced by its schedule.
-                metering: ivm::gas::schedule_hash_for(
-                    ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1RuntimeLifecycle)
-                        .engine(),
-                )
-                .into(),
+                metering: ivm::gas::schedule_hash().into(),
             },
         ))?;
         for (services, lifecycle) in self.runtime_lifecycle_compositions.clone() {
@@ -137,7 +132,7 @@ impl ReleaseCatalog {
             ));
         }
         let mut successor = current.clone();
-        let active = sorted(
+        let active: Vec<DefinitionId> = sorted(
             addition
                 .interfaces
                 .values()

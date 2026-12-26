@@ -126,14 +126,13 @@ pub fn prepare(
         .header()
         .confidential_features()
         .and_then(|digest| digest.zk_policy_hash)
+        && signed != release_policy
     {
-        if signed != release_policy {
-            eprintln!(
-                "signed genesis confidential policy {} differs from this transport release's handshake policy {}",
-                hex::encode(signed),
-                hex::encode(release_policy),
-            );
-        }
+        eprintln!(
+            "signed genesis confidential policy {} differs from this transport release's handshake policy {}",
+            hex::encode(signed),
+            hex::encode(release_policy),
+        );
     }
     let catalog = runtime::release_catalog()?;
     let profiles = HostProfileSet::new(
@@ -147,8 +146,7 @@ pub fn prepare(
             proto_version: u32::from(node::PROTOCOL_VERSION),
             consensus_fingerprint: instance.0,
             config: ConsensusConfigCaps {
-                // Irohad's final listener advertises the global boot policy hash at this layer.
-                execution_policy_hash: [0; 32],
+                execution_policy_hash: metadata.sumeragi_context.execution_policy_hash,
                 nexus_policy_digest: policy_digest(&config.nexus, genesis)?,
                 native_config_fingerprint: node::consensus_configuration_fingerprint(&genesis.0)?
                     .into(),
@@ -194,10 +192,11 @@ mod tests {
             .external_transactions()
             .next()
             .ok_or("empty test genesis")?
-            .authority()
-            .try_signatory()
-            .ok_or("missing test genesis key")?
-            .clone();
+            .bound_authority_witness()
+            .map_err(|_| "test genesis witness does not bind its authority")?
+            .view()
+            .single_public_key()
+            .map_err(|_| "missing test genesis key")?;
         let mut config = actual::Genesis {
             public_key: authority,
             expected_hash: block.hash(),

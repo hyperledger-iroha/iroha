@@ -31,6 +31,44 @@ impl MainResidueMixV1 {
 
     /// Add one canonical residue with its exact public challenge coordinate.
     pub(super) fn push_v1(&mut self, residue: F, alpha: &E) {
+        self.accumulate_product_v1(residue, alpha);
+        self.pending += 1;
+        if self.pending == TERMS_PER_BLOCK_V1 {
+            self.finish_full_block_v1();
+        }
+    }
+
+    /// Consume a public maximum of `length` ordered pairs. A short emitter
+    /// returns the actual count. Only the caller can publish a complete fold.
+    /// Bound the inner loop by the remaining public block space so it needs
+    /// neither a per-product reduction test nor a second private accumulator.
+    #[inline]
+    pub(super) fn extend_v1(
+        &mut self,
+        length: usize,
+        mut term: impl FnMut(usize) -> Option<(F, E)>,
+    ) -> usize {
+        let mut start = 0;
+        while start < length {
+            let count = (TERMS_PER_BLOCK_V1 - self.pending).min(length - start);
+            for index in start..start + count {
+                let Some((residue, alpha)) = term(index) else {
+                    self.pending += index - start;
+                    return index;
+                };
+                self.accumulate_product_v1(residue, &alpha);
+            }
+            start += count;
+            self.pending += count;
+            if self.pending == TERMS_PER_BLOCK_V1 {
+                self.finish_full_block_v1();
+            }
+        }
+        start
+    }
+
+    #[inline]
+    fn accumulate_product_v1(&mut self, residue: F, alpha: &E) {
         let coefficients = alpha.coefficients();
         for (lane, coefficient) in coefficients.iter().enumerate() {
             let product = u128::from(coefficient.0) * u128::from(residue.0);
@@ -38,22 +76,26 @@ impl MainResidueMixV1 {
             self.sums[lane] = sum;
             self.carries[lane] += u64::from(carry);
         }
-        self.pending += 1;
-        if self.pending == TERMS_PER_BLOCK_V1 {
-            self.flush_v1();
-        }
+    }
+
+    fn finish_full_block_v1(&mut self) {
+        self.reduce_block_v1();
+        zeroize_words_v1(&mut self.sums);
+        zeroize_words_v1(&mut self.carries);
+        self.pending = 0;
     }
 
     /// Reduce the last public block and return the exact field mixture.
     pub(super) fn finish_v1(mut self) -> E {
-        self.flush_v1();
+        if self.pending != 0 {
+            self.reduce_block_v1();
+        }
+        // Consuming self runs Drop immediately after copying out the result.
+        // The final partial block needs no additional clear for reuse.
         self.result
     }
 
-    fn flush_v1(&mut self) {
-        if self.pending == 0 {
-            return;
-        }
+    fn reduce_block_v1(&mut self) {
         let coefficients = core::array::from_fn(|lane| {
             // At most 1023 carries are possible in a public 1024-term block,
             // so this correction is a canonical field element below 2^42.
@@ -62,9 +104,6 @@ impl MainResidueMixV1 {
         self.result = self
             .result
             .add(E::from_coefficients(coefficients).expect("canonical field reduction"));
-        zeroize_words_v1(&mut self.sums);
-        zeroize_words_v1(&mut self.carries);
-        self.pending = 0;
     }
 }
 
@@ -91,10 +130,7 @@ pub(super) fn mix_indexed_residues_v1(length: usize, mut term: impl FnMut(usize)
         return alpha.mul_base(residue);
     }
     let mut mix = MainResidueMixV1::new_v1();
-    for index in 0..length {
-        let (residue, alpha) = term(index);
-        mix.push_v1(residue, &alpha);
-    }
+    mix.extend_v1(length, |index| Some(term(index)));
     mix.finish_v1()
 }
 

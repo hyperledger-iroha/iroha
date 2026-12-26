@@ -3,7 +3,7 @@
 This template provides a private workload starter for regulated PII data:
 
 - `frontend/` Vue3 control panel for challenge-signature auth + policy actions.
-- `api/server.mjs` PII API starter under `/pii/api/*` with strict authn/authz.
+- `api/server.mjs` local development server for `/api/pii/*` with strict authn/authz.
 - `policy/*.json` governance templates for consent, retention, and deletion workflows.
 - Soracloud manifests in the parent init directory (`container_manifest.json`, `service_manifest.json`).
 
@@ -43,10 +43,16 @@ npm run dev:frontend
 Populate these templates with jurisdiction-specific values and submit through
 your governance flow before production rollout.
 
+## Write the API contract
+
+The manifests run the API as an IVM contract, and this template does not contain
+that contract. `api/server.mjs` is a Node server for local development only. Write
+the contract and compile it to `build/pii-app-api.to` before you deploy.
+
 ## Deploy API service on Soracloud
 
 ```bash
-iroha soracloud service deploy \
+iroha --config "$HOME/private/client.toml" --fee-payer authority soracloud service deploy \
   --container ../container_manifest.json \
   --service ../service_manifest.json \
   --bundle-file ./build/pii-app-api.to \

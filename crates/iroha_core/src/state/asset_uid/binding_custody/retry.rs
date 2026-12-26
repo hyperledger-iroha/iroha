@@ -8,8 +8,8 @@
 //! This is decoder custody only: every binding/key and policy check still runs.
 
 use super::*;
-use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedShared};
-use iroha_data_model::asset::uid::{AllocatedAssetUidBindingV1, PendingAssetUidBindingDecodeV1};
+use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedBufferError, ChargedShared};
+use iroha_data_model::asset::uid::{AssetUidBindingV1, PendingAssetUidBindingDecodeV1};
 use std::cell::Cell;
 
 /// Shared original decoder bank retained by the native signed-source attempt.
@@ -99,7 +99,7 @@ impl Drop for BankGuard<'_> {
 }
 struct Entry {
     // Values and partial graphs retire before their source and charge metadata.
-    complete: Option<AllocatedAssetUidBindingV1>,
+    complete: Option<AssetUidBindingV1>,
     // A captured-byte rejection has no authority until the actual State read rejoins.
     rejected: Option<Error>,
     pending: PendingAssetUidBindingDecodeV1,
@@ -225,8 +225,7 @@ impl BindingInvocation {
     /// Rejoin the actual State read and complete only its original funded decoder.
     pub(crate) fn read(
         &self,
-        path: &StatePath,
-        row: Option<&[u8]>,
+        binding: Option<(&str, &[u8])>,
         definition: &AssetDefinitionId,
         account: &AccountId,
         pool: &AllocationBudget,
@@ -238,7 +237,7 @@ impl BindingInvocation {
             return Err(ExecutionAttemptError::Deferred(invariant()));
         }
         let identity = (self.transaction, read);
-        let path = path.as_ref().as_bytes();
+        let binding = binding.map(|(path, row)| (path.as_bytes(), row));
         // Completion retires decoder controls while the bank is locked. Keep
         // arbitrary original-pool callbacks outside this physical guard.
         let read_locked = || {
@@ -271,6 +270,9 @@ impl BindingInvocation {
                 match identity.cmp(&current.identity) {
                     std::cmp::Ordering::Equal => {
                         bank.current_seen = true;
+                        let Some((path, row)) = binding else {
+                            return Err(ExecutionAttemptError::Deferred(invariant()));
+                        };
                         return bank
                             .current
                             .as_mut()
@@ -280,7 +282,7 @@ impl BindingInvocation {
                     std::cmp::Ordering::Less => {
                         // Only an absent lookup may precede the next retained positive
                         // occurrence. A new row here changes the original read sequence.
-                        return if row.is_none() {
+                        return if binding.is_none() {
                             Ok(None)
                         } else {
                             Err(ExecutionAttemptError::Deferred(invariant()))
@@ -296,7 +298,7 @@ impl BindingInvocation {
                     }
                 }
             }
-            let Some(row) = row else {
+            let Some((path, row)) = binding else {
                 return Ok(None);
             };
             // Preserve the ordinary header error before path/source/metadata admission.
@@ -324,7 +326,7 @@ impl BindingInvocation {
             bank.current
                 .as_mut()
                 .expect("original inserted binding occurrence")
-                .read(path, Some(row), definition, account, pool)
+                .read(path, row, definition, account, pool)
         };
         // SPEC: §13.4 HC977 flushes actual refunds before the bank mutex unlocks.
         if cfg!(all(test, sumeragi_core_mutation = "HC977")) {
@@ -338,14 +340,11 @@ impl Entry {
     fn read(
         &mut self,
         path: &[u8],
-        row: Option<&[u8]>,
+        row: &[u8],
         definition: &AssetDefinitionId,
         account: &AccountId,
         pool: &AllocationBudget,
     ) -> Result<Option<[u8; 32]>, ExecutionAttemptError<Error>> {
-        let Some(row) = row else {
-            return Err(ExecutionAttemptError::Deferred(invariant()));
-        };
         if path.len() != self.path_len
             || row.len() != self.row_len
             || iroha_crypto::Hash::new(path) != self.path_hash
@@ -357,10 +356,6 @@ impl Entry {
                 !original.as_slice().is_empty() && original.as_slice() != row
             })
             || !self.pending.belongs_to(pool)
-            || self
-                .complete
-                .as_ref()
-                .is_some_and(|original| !original.belongs_to(pool))
         {
             return Err(ExecutionAttemptError::Deferred(invariant()));
         }
@@ -384,10 +379,7 @@ impl Entry {
         }
         self.prepare_decode(pool)?;
         validate_binding(
-            self.complete
-                .as_ref()
-                .expect("complete original binding")
-                .canonical(),
+            self.complete.as_ref().expect("complete original binding"),
             definition,
             account,
         )
@@ -416,18 +408,14 @@ impl Entry {
         &mut self,
         pool: &AllocationBudget,
     ) -> Result<(), ExecutionAttemptError<Error>> {
-        if !self.pending.belongs_to(pool)
-            || self
-                .complete
-                .as_ref()
-                .is_some_and(|value| !value.belongs_to(pool))
-        {
+        if !self.pending.belongs_to(pool) {
             return Err(ExecutionAttemptError::Deferred(invariant()));
         }
         if self.complete.is_none() {
             let original = self.row.as_ref().expect("original captured binding row");
             #[cfg(test)]
-            let decoded = observation::decode(&mut self.pending, original.as_slice(), pool);
+            let decoded =
+                observation::decode(self.identity, &mut self.pending, original.as_slice(), pool);
             #[cfg(not(test))]
             let decoded = self.pending.decode(
                 original.as_slice(),
@@ -571,8 +559,8 @@ pub mod observation {
     struct Observation {
         held: Option<iroha_allocation::AllocationReservation>,
         calls: usize,
+        occurrence: Option<(usize, usize)>,
         source: Option<usize>,
-        refuse_replacement: bool,
         replaced: bool,
     }
     thread_local! { static CURRENT: std::cell::RefCell<Option<Observation>> = const { std::cell::RefCell::new(None) }; }
@@ -589,11 +577,10 @@ pub mod observation {
             clippy::unused_self,
             reason = "the receiver proves the guard that owns this thread-local observation is still alive"
         )]
-        pub(crate) fn release_and_refuse_replacement(&self) {
+        pub(crate) fn release(&self) {
             CURRENT.with(|current| {
                 let mut current = current.borrow_mut();
                 let original = current.as_mut().unwrap();
-                original.refuse_replacement = true;
                 drop(original.held.take());
             });
         }
@@ -617,44 +604,41 @@ pub mod observation {
         }
     }
     pub(super) fn decode(
+        occurrence: (usize, usize),
         pending: &mut PendingAssetUidBindingDecodeV1,
         bytes: &[u8],
         pool: &AllocationBudget,
     ) -> Result<(), DecodeError> {
-        let deny = CURRENT.with(|current| {
+        CURRENT.with(|current| {
             let mut current = current.borrow_mut();
             let Some(original) = current.as_mut() else {
-                return false;
+                return;
             };
-            let source = bytes.as_ptr() as usize;
-            if original.source.is_some_and(|retained| retained != source) {
-                return false;
+            // A transfer can read the same account again at a different position.
+            // Track the first (transaction, read) independently of its buffer so
+            // replacing that occurrence's original bytes is still observable.
+            if *original.occurrence.get_or_insert(occurrence) != occurrence {
+                return;
             }
-            original.source = Some(source);
+            let source = bytes.as_ptr() as usize;
+            original.replaced |= *original.source.get_or_insert(source) != source;
             if original.calls == 0 {
+                // The binding's account is a 50-byte ID that retains no
+                // allocation, so the decoder controls are the binding's only
+                // charge: leave one byte less than they need.
                 let controls: usize = norito::core::PreparedDecodeWorkspace::allocation_layouts()
                     .iter()
                     .map(std::alloc::Layout::size)
                     .sum();
                 original.held = Some(
-                    pool.try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes() - controls)
-                        .unwrap(),
+                    pool.try_reserve_bytes(
+                        pool.limit_bytes() - pool.reserved_bytes() - (controls - 1),
+                    )
+                    .unwrap(),
                 );
             }
             original.calls += 1;
-            original.refuse_replacement
         });
-        let mut decode = || pending.decode(bytes, norito::canonical_decode_limits(bytes.len()));
-        if deny {
-            let (result, replaced) = crate::test_allocations::refuse_layout_occurrence_during(
-                norito::core::PreparedDecodeWorkspace::allocation_layouts()[0],
-                0,
-                decode,
-            );
-            CURRENT.with(|current| current.borrow_mut().as_mut().unwrap().replaced |= replaced);
-            result
-        } else {
-            decode()
-        }
+        pending.decode(bytes, norito::canonical_decode_limits(bytes.len()))
     }
 }

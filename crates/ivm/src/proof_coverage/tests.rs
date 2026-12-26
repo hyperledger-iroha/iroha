@@ -159,19 +159,12 @@ fn vm_error_samples() -> Vec<VMError> {
         VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { version: 9 }),
         VMError::Trap(VmTrap::MissingMaxCycles),
         VMError::Trap(VmTrap::MaxCyclesWithoutZk { max_cycles: 1 }),
-        VMError::Trap(VmTrap::ProgramVectorLengthTooLarge {
-            vector_length: 65,
-            max_allowed: 64,
-        }),
         VMError::Trap(VmTrap::ArtifactAbiHashMismatch {
             expected: [0; 32],
             actual: [1; 32],
         }),
         VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: 0 }),
-        VMError::Trap(VmTrap::InvalidVectorLength { vector_length: 0 }),
         VMError::Trap(VmTrap::MissingHalt),
-        VMError::Trap(VmTrap::VectorExtensionDisabled),
-        VMError::Trap(VmTrap::ZkExtensionDisabled),
         VMError::Trap(VmTrap::NullifierAlreadyUsed),
         VMError::Trap(VmTrap::PermissionDenied),
         VMError::Trap(VmTrap::ReentrantCall),
@@ -216,6 +209,11 @@ fn opcode_inventory_names_exactly_the_admitted_opcodes() {
         assert_eq!(
             opcode_entry(opcode).map(|entry| entry.opcode),
             wide::is_valid_opcode(opcode).then_some(opcode)
+        );
+        assert_eq!(
+            crate::gas::cost_of(u32::from(opcode) << 24).is_some(),
+            wide::is_valid_opcode(opcode),
+            "opcode 0x{opcode:02x} gas/admission mismatch"
         );
     }
     assert_eq!(summary().opcodes, 58);
@@ -1139,6 +1137,87 @@ fn completion_decision_isolates_every_blocker() {
     assert_eq!(ids.len(), Blocker::COUNT);
 }
 
+#[test]
+fn completion_rejects_missing_or_substituted_inventory_rows() {
+    use CompletionBlocker as Blocker;
+
+    let mut obligations: Vec<_> = INVOCATION_OBLIGATIONS
+        .iter()
+        .map(|entry| InvocationObligation {
+            status: CoverageStatus::Complete,
+            ..*entry
+        })
+        .collect();
+    obligations.reverse();
+    let closed = closed_inputs(&obligations);
+    assert!(completion_blockers(&closed).is_empty());
+    let check = |blocker, edit: fn(&mut InventorySummary)| {
+        let mut input = closed;
+        edit(&mut input.summary);
+        assert_eq!(completion_blockers(&input), [blocker]);
+    };
+    // Dropping a row along with its completion count leaves both counts
+    // equal. A completely omitted category similarly has zero of zero.
+    check(Blocker::SyscallsIncomplete, |c| {
+        c.syscalls = 0;
+        c.syscalls_complete = 0;
+    });
+    check(Blocker::OpcodesIncomplete, |c| {
+        c.opcodes -= 1;
+        c.opcodes_complete -= 1;
+    });
+    check(Blocker::OpcodesIncomplete, |c| {
+        c.opcodes += 1;
+        c.opcodes_complete += 1;
+    });
+    check(Blocker::OpcodesIncomplete, |c| c.opcodes_component_only = 1);
+    check(Blocker::OpcodesIncomplete, |c| c.opcodes_uncovered = 1);
+    check(Blocker::TrapKindsIncomplete, |c| {
+        c.trap_kinds = 0;
+        c.trap_kinds_complete = 0;
+    });
+    check(Blocker::TrapKindsIncomplete, |c| c.vm_errors -= 1);
+    check(Blocker::FaultCodesIncomplete, |c| {
+        c.numeric_faults = 0;
+        c.numeric_faults_complete = 0;
+    });
+    check(Blocker::FaultCodesIncomplete, |c| {
+        c.pointer_abi_faults = 0;
+        c.pointer_abi_faults_complete = 0;
+    });
+    check(Blocker::OpenSemantics, |c| c.open_semantics = 1);
+    for name in ["", " \t"] {
+        assert_eq!(
+            completion_blockers(&CompletionInputs {
+                relation: Some(name),
+                ..closed
+            }),
+            [Blocker::NoRegisteredRelation]
+        );
+    }
+    let require_open = |rows: &[InvocationObligation]| {
+        assert_eq!(
+            completion_blockers(&closed_inputs(rows)),
+            [Blocker::InvocationObligationsIncomplete]
+        );
+    };
+    require_open(&[]);
+    require_open(&obligations[1..]);
+    let original = obligations[0];
+    obligations[0] = obligations[1];
+    require_open(&obligations);
+    obligations[0] = InvocationObligation {
+        id: "unknown",
+        ..original
+    };
+    require_open(&obligations);
+    obligations[0] = InvocationObligation {
+        requirement: "different rule",
+        ..original
+    };
+    require_open(&obligations);
+}
+
 /// Compare the variants of an enum declared by `source` with inventory names.
 fn check_enum_variants(source: &str, header: &str, inventory: &[&str]) -> Result<(), String> {
     let declared = scan::enum_variants(source, header);
@@ -1267,24 +1346,17 @@ fn every_vm_error_projects_only_completed_deterministic_faults() {
         "UnsupportedProgramAbiVersion",
         "MissingMaxCycles",
         "MaxCyclesWithoutZk",
-        "ProgramVectorLengthTooLarge",
         "ArtifactAbiHashMismatch",
         "GenericSyscallNotAllowed",
     ];
-    // Faults only the C10 engine raises: the unkeyed accessor applies the projection of the
-    // interface profile, the baseline, whose wire enum has no tag for them; C10 has no wire
-    // family of its own yet (phase 5), so its projection has none either.
     let c10_only = ["ControlFlowViolation", "RegisterIntegerOverflow"];
     let samples = vm_error_samples();
     assert_eq!(samples.len(), VM_ERROR_COUNT);
     for error in samples {
         let name = vm_error_variant_name(&error);
         if c10_only.contains(&name) {
+            assert!(ivm_abi::profile::c10_wire_fault_kind(&error).is_some());
             assert!(error.fault_kind().is_none(), "{name}");
-            assert!(
-                ivm_abi::IvmEngine::C10.fault_kind(&error).is_none(),
-                "{name}"
-            );
             continue;
         }
         assert_eq!(
@@ -1409,10 +1481,14 @@ fn carrier_origins_keep_post_run_verdicts_and_local_refusals_out_of_execution_tr
         ),
         vec![TrapOrigin::OutsideInvocation],
     );
-    assert_eq!(
-        origins("crates/ivm/src/ivm/program_load.rs", "UnknownSyscall"),
-        vec![TrapOrigin::PrepareRejection],
-    );
+    // Both the shared admission validator and syscall dispatch enforce the host policy.
+    for variant in ["UnknownSyscall", "GenericSyscallNotAllowed"] {
+        assert!(origins("crates/ivm/src/ivm/program_load.rs", variant).is_empty());
+        assert_eq!(
+            origins(INTERPRETER, variant),
+            vec![TrapOrigin::PrepareRejection, TrapOrigin::SyscallTrap],
+        );
+    }
     assert_eq!(
         origins("crates/ivm_abi/src/pointer_abi.rs", "AllocatorDeferred"),
         vec![TrapOrigin::LocalDeferral],
@@ -1446,6 +1522,27 @@ fn carrier_origins_keep_post_run_verdicts_and_local_refusals_out_of_execution_tr
             origins(path, "PermissionDenied"),
             vec![TrapOrigin::HostInvariant]
         );
+    }
+}
+
+#[test]
+fn argument_record_decode_local_refusal_is_never_a_preparation_trap() {
+    let file = VM_ERROR_PRODUCERS
+        .iter()
+        .find(|file| file.path == "crates/ivm_abi/src/arguments.rs")
+        .expect("argument preparation has a reviewed producer");
+    for (variant, expected) in [
+        ("DecodeDeferred", TrapOrigin::LocalDeferral),
+        ("DecodeError", TrapOrigin::PrepareRejection),
+        ("NoritoInvalid", TrapOrigin::PrepareRejection),
+    ] {
+        let origins: Vec<_> = file
+            .groups
+            .iter()
+            .filter(|group| group.variants.contains(&variant))
+            .map(|group| group.origin)
+            .collect();
+        assert_eq!(origins, [expected], "argument record {variant}");
     }
 }
 
@@ -1618,7 +1715,6 @@ fn trap_origins_distinguish_rejections_traps_invariants_and_deferrals() {
         VmTrapKind::UnsupportedProgramAbiVersion,
         VmTrapKind::MissingMaxCycles,
         VmTrapKind::MaxCyclesWithoutZk,
-        VmTrapKind::ProgramVectorLengthTooLarge,
         VmTrapKind::ArtifactAbiHashMismatch,
     ] {
         assert_eq!(kind(prepare_only).origins(), [PrepareRejection]);
@@ -1699,12 +1795,9 @@ fn trap_origins_distinguish_rejections_traps_invariants_and_deferrals() {
             );
         }
     }
-    // A C10 run reaches its trace bound only in ZK mode, inside the loop; a baseline run also
-    // refuses at entry when an earlier run exhausted its shared cycle allowance. The executor
-    // relabels a failed migration run outside any invocation.
     assert_eq!(
         kind(VmTrapKind::ExceededMaxCycles).origins(),
-        [InitializationTrap, InterpreterTrap, OutsideInvocation]
+        [InterpreterTrap, OutsideInvocation]
     );
     assert_eq!(
         kind(VmTrapKind::AssertionFailed).origins(),
@@ -2155,6 +2248,15 @@ fn mutated_sources_fail_every_completeness_check() {
         }),
         "crates/ivm/src/contract_return_stack.rs no longer constructs VMError::CallDepthExceeded",
     );
+    rejects(
+        with("crates/ivm_abi/src/arguments.rs", &|code| {
+            code.replace(
+                "VmDeferral::DecodeDeferred(original)",
+                "other_error(original)",
+            )
+        }),
+        "crates/ivm_abi/src/arguments.rs no longer constructs VMError::DecodeDeferred",
+    );
     passes(with("crates/ivm/src/gas.rs", &|code| {
         format!(
             "{code}\nfn is_out_of_gas(error: &crate::VMError) -> bool {{\n    matches!(error, crate::VMError::Trap(crate::error::VmTrap::OutOfGas))\n}}\n"
@@ -2306,6 +2408,7 @@ fn component_claims_are_admitted_bounded_and_unregistered() {
     let mut expected = observed;
     expected.extend([
         wide::memory::LDI64,
+        wide::memory::LDLIT,
         wide::memory::LOAD64,
         wide::memory::STORE64,
         wide::control::JALR,
@@ -2332,13 +2435,9 @@ fn component_claims_are_admitted_bounded_and_unregistered() {
         crate::execution_packets::INSTRUCTION_WINDOWS,
         crate::execution_packets::MAX_STEPS + 1
     );
-    // The protected callable-depth limit and the nested-contract host limit
-    // are different bounds owned by different crates.
+    // Protected calls within one VM and nested child VMs have distinct limits.
     assert_eq!(crate::limits::MAX_CONTRACT_CALL_DEPTH, 1024);
-    assert_eq!(
-        scan::const_literal(&scan::read(CORE_HOST), "MAX_NESTED_CONTRACT_CALL_DEPTH"),
-        Some(32)
-    );
+    assert_eq!(crate::limits::MAX_NESTED_CONTRACT_CALL_DEPTH, 32);
     let restricted = |id: &str, opcode: u8| {
         component(id)
             .and_then(|entry| {
@@ -2353,6 +2452,12 @@ fn component_claims_are_admitted_bounded_and_unregistered() {
         restricted("public_scalar_segment", wide::control::JAL),
         Some("rd = r0 only; linked calls are excluded")
     );
+    for component in ["private_dispatch", "native_invocation"] {
+        assert_eq!(
+            restricted(component, wide::memory::LDLIT),
+            Some("exact address of an admitted pointer literal")
+        );
+    }
     assert!(restricted("private_dispatch", wide::control::JALR).is_some());
 }
 
@@ -2466,14 +2571,18 @@ fn open_semantics_are_unique_and_still_evidenced() {
     let default_host = scan::read_non_test("crates/ivm/src/host.rs");
     assert!(!default_host.contains("Sm2PublicKey::default_distid()"));
     assert!(default_host.contains("Sm2PublicKey::DEFAULT_DISTID"));
-    // Node-local limits that change an outcome are open, not silently bound.
+    // The statement must bind both committed output limits and the effective trace bound.
     for (id, needle) in [
         (
-            "host_output_limits_node_local",
+            "host_output_limits_statement_binding",
+            "apply_policy(parameters.pipeline_policy(), &mut effective)",
+        ),
+        (
+            "host_output_limits_statement_binding",
             "pipeline.overlay_max_instructions",
         ),
         (
-            "host_output_limits_node_local",
+            "host_output_limits_statement_binding",
             "pipeline.overlay_max_bytes",
         ),
         ("host_cycle_limit_override", "set_max_cycles("),
@@ -2509,8 +2618,8 @@ fn open_semantics_are_unique_and_still_evidenced() {
 fn coverage_is_derived_from_components_and_never_complete() {
     let counts = summary();
     assert_eq!(counts.opcodes_uncovered + counts.opcodes_component_only, 58);
-    assert_eq!(counts.opcodes_component_only, 55);
-    assert_eq!(counts.opcodes_uncovered, 3);
+    assert_eq!(counts.opcodes_component_only, 56);
+    assert_eq!(counts.opcodes_uncovered, 2);
     assert_eq!(counts.components, COMPONENTS.len());
     for entry in OPCODES.iter() {
         let covered = components_for_opcode(entry.opcode).next().is_some();
@@ -2534,7 +2643,7 @@ fn coverage_is_derived_from_components_and_never_complete() {
         .collect();
     assert_eq!(
         uncovered,
-        BTreeSet::from(["HALT", "LDLIT", "SCALL"]),
+        BTreeSet::from(["HALT", "SCALL"]),
         "opcodes without any proof component"
     );
     for entry in OPCODES.iter() {

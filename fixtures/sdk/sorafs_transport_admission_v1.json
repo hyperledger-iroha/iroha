@@ -1,0 +1,21 @@
+{
+  "schema": "iroha.sorafs.transport-admission.v1",
+  "refusal": "soranet-strict requires an established SoraNet route",
+  "cases": [
+    { "name": "defaults", "admitted": true },
+    { "name": "soranet-first", "transport_policy": "soranet-first", "admitted": true },
+    { "name": "direct-only", "transport_policy": "direct-only", "write_mode": "read-only", "admitted": true },
+    { "name": "direct override", "transport_policy": "soranet-first", "transport_policy_override": "direct-only", "admitted": true },
+    { "name": "strict", "transport_policy": "soranet-strict", "admitted": false },
+    { "name": "strict read", "transport_policy": "soranet-strict", "write_mode": "read-only", "admitted": false },
+    { "name": "strict override", "transport_policy": "soranet-first", "transport_policy_override": "soranet-strict", "admitted": false },
+    { "name": "strict override of direct", "transport_policy": "direct-only", "transport_policy_override": "soranet-strict", "admitted": false },
+    { "name": "direct override cannot relax strict", "transport_policy": "soranet-strict", "transport_policy_override": "direct-only", "admitted": false },
+    { "name": "PQ-only upload", "write_mode": "upload-pq-only", "admitted": false },
+    { "name": "PQ-only upload on a direct client", "transport_policy": "direct-only", "write_mode": "upload-pq-only", "admitted": false },
+    { "name": "strict PQ-only upload", "transport_policy": "soranet-strict", "write_mode": "upload-pq-only", "admitted": false },
+    { "name": "direct override cannot relax a PQ-only upload", "transport_policy": "direct-only", "transport_policy_override": "direct-only", "write_mode": "upload-pq-only", "admitted": false }
+  ],
+  "invalid_transport_policies": ["", "soranet_strict", "SORANET-STRICT", " soranet-strict", "strict", "soranet"],
+  "invalid_write_modes": ["", "upload_pq_only", "UPLOAD-PQ-ONLY", "upload-pq-only ", "pq-only"]
+}

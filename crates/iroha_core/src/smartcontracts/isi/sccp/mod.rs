@@ -56,9 +56,12 @@ pub mod recipients;
 pub mod reconciliation;
 pub mod reconciliation_store;
 pub mod registry;
+pub(crate) mod risk;
+mod rotation;
 pub mod self_claim;
 pub mod settle;
 pub mod store;
+pub mod verifier_budget;
 pub mod voids;
 pub mod witness;
 
@@ -80,9 +83,9 @@ use iroha_data_model::{
         error::InstructionExecutionError as Error,
         sccp::{
             AcceptSccpPausePanelSeatV1, AdvanceSccpLightClientV1, EndorseSccpFastPauseV1,
-            InitializeSccpV1, ProveSccpForgedMintV1, RecordSccpMessage,
-            ReportSccpLightClientEquivocationV1, SettleSccpV1, SubmitSccpForgeryEvidenceV1,
-            SubmitSccpInboundMessageV1, SubmitSccpOutboundVoidV1,
+            FundSccpReconciliationV1, InitializeSccpV1, ProveSccpForgedMintV1, ProveSccpRotationV1,
+            RecordSccpMessage, ReportSccpLightClientEquivocationV1, SettleSccpV1,
+            SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1, SubmitSccpOutboundVoidV1,
         },
     },
 };
@@ -99,6 +102,8 @@ pub fn is_sccp_instruction(instruction: &dyn Instruction) -> bool {
         || any.is::<EndorseSccpFastPauseV1>()
         || any.is::<iroha_data_model::isi::chain::Keepalive>()
         || any.is::<RecordSccpMessage>()
+        || any.is::<FundSccpReconciliationV1>()
+        || any.is::<ProveSccpRotationV1>()
         || any.is::<SubmitSccpInboundMessageV1>()
         || any.is::<SettleSccpV1>()
         || any.is::<SubmitSccpForgeryEvidenceV1>()
@@ -144,6 +149,7 @@ macro_rules! delegate_value_execute {
 
 delegate_value_execute! {
     RecordSccpMessage => outbound::execute_record,
+    FundSccpReconciliationV1 => reconciliation::execute_fund,
     SubmitSccpInboundMessageV1 => inbound::execute_submit_inbound,
     SettleSccpV1 => settle::execute_settle,
     SubmitSccpOutboundVoidV1 => |instruction, authority, state| voids::execute_submit_void(&instruction, authority, state),
@@ -154,6 +160,7 @@ delegate_execute! {
     InitializeSccpV1 => init::execute_initialize,
     AcceptSccpPausePanelSeatV1 => fast_pause::execute_accept,
     EndorseSccpFastPauseV1 => fast_pause::execute_endorse,
+    iroha_data_model::isi::sccp::ProveSccpRotationV1 => |instruction, _, state| rotation::execute(&instruction, state),
     ProveSccpForgedMintV1 => |instruction, authority, state| reconciliation::execute_prove(&instruction, authority, state),
     AdvanceSccpLightClientV1 => |instruction, authority, state| light_clients::execute_advance(&instruction, authority, state),
     ReportSccpLightClientEquivocationV1 => |instruction, authority, state| light_clients::execute_report_equivocation(&instruction, authority, state),
@@ -169,7 +176,7 @@ mod tests {
 
     #[test]
     fn every_v1_instruction_is_recognized_and_nothing_else_is() {
-        assert_eq!(SampleInstructions::all().len(), 11);
+        assert_eq!(SampleInstructions::all().len(), 13);
         for instruction in SampleInstructions::all() {
             assert!(is_sccp_instruction(&*instruction), "{instruction:?}");
         }

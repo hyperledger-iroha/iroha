@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from itertools import pairwise
 from typing import (
@@ -52,12 +52,15 @@ from ._canonical_values import (
     _offline_canonical_asset_definition_id,
     _offline_exact_string,
 )
+from ._authority_witness import normalize_authority_witness_json
 from ._public_key_multihash import decode_canonical_public_key_multihash
+from ._strict_json_response import decode_exact_json_bytes
 from .attachment_client import authenticated_attachment_request
 from .canonical_request_v1 import (
     CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
     CANONICAL_REQUEST_MAX_METHOD_BYTES_V1,
     CANONICAL_REQUEST_MAX_PATH_BYTES_V1,
+    CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1,
     CANONICAL_REQUEST_MAX_QUERY_PAIRS_V1,
     CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1,
     canonical_query_string,
@@ -66,10 +69,16 @@ from .canonical_request_v1 import (
     account_header_value as _canonical_account_header_value,
 )
 from .canonical_request_v1 import (
+    public_key_header_value as canonical_request_public_key_header_value,
+)
+from .canonical_request_v1 import (
     require_account_literal as _require_canonical_account_literal,
 )
 from .canonical_request_v1 import (
     require_nonce as _require_canonical_nonce,
+)
+from .canonical_request_v1 import (
+    require_public_key_bytes as _require_canonical_public_key_bytes,
 )
 from .canonical_request_v1 import (
     require_signature_bytes as _require_canonical_signature_bytes,
@@ -169,6 +178,7 @@ from .native_sumeragi import (
     parse_native_lanes_json,
     parse_native_status_json,
 )
+from .norito_frame import set_protected_namespaces_frame
 from .orderbook_submission import (
     SorafsOrderbookSubmissionAmbiguousError,
     SorafsOrderbookSubmissionIdentity,
@@ -203,9 +213,8 @@ from .vpn_validation import (
     require_vpn_trust_digest as _vpn_require_trust_digest,
 )
 
-# Bounded response reads count the bytes yielded by Requests after transfer
-# decoding. Content-Length remains an early rejection hint, never the sole
-# authority, because it may be missing, dishonest, or describe encoded bytes.
+# Bounded reads count decoded bytes independently of Content-Length. An
+# uncompressed body must also match its declared length when one is supplied.
 _KAIGI_RELAY_RESPONSE_MAX_BYTES = 64 * 1024 * 1024
 
 IROHA_POEM_KANA_HALFWIDTH = _account_id_codec.IROHA_POEM_KANA_HALFWIDTH
@@ -273,7 +282,7 @@ _APPLICATION_JSON_MEDIA_TYPE_PATTERN = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _VPN_SESSION_ID_HEX_LENGTH = 16 * 2
-_VPN_HELPER_TICKET_BYTES = 788
+_VPN_HELPER_TICKET_BYTES = 789
 _VPN_HELPER_TICKET_HEX_LENGTH = _VPN_HELPER_TICKET_BYTES * 2
 _VPN_EXIT_CLASSES = frozenset({"standard", "low-latency", "high-security"})
 _VPN_SESSION_STATUSES = frozenset({"active"})
@@ -455,6 +464,15 @@ def _canonical_numeric(value: Any, context: str) -> str:
     return value
 
 
+def _snapshot_fee_quote_value(value: Any) -> Any:
+    """Detach delegated JSON values without coercing non-array types into lists."""
+    if isinstance(value, Mapping):
+        return {key: _snapshot_fee_quote_value(value[key]) for key in value}
+    if type(value) is list:
+        return [_snapshot_fee_quote_value(item) for item in value]
+    return value
+
+
 def _fee_quote_quantity_parts(value: str) -> Tuple[int, int]:
     """Return one already-canonical Quantity as an exact mantissa/scale pair."""
 
@@ -511,9 +529,6 @@ _SORAFS_ORDERBOOK_STATUS_FIELDS = frozenset(
     }
 )
 _SORAFS_ORDERBOOK_FINALIZED_CURSOR_FIELDS = frozenset({"height", "block_hash"})
-_SORAFS_ORDERBOOK_ORDER_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "orders", "has_more", "next_after_order_id"}
-)
 _SORAFS_ORDERBOOK_ORDER_RECORD_FIELDS = frozenset(
     {
         "order_id",
@@ -530,9 +545,6 @@ _SORAFS_ORDERBOOK_ORDER_RECORD_FIELDS = frozenset(
         "cancelled_policy_digest",
     }
 )
-_SORAFS_ORDERBOOK_TRADE_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "trades", "has_more", "next_after_trade_id"}
-)
 _SORAFS_ORDERBOOK_TRADE_RECORD_FIELDS = frozenset(
     {
         "trade_id",
@@ -544,9 +556,6 @@ _SORAFS_ORDERBOOK_TRADE_RECORD_FIELDS = frozenset(
         "book_revision",
         "recorded_at_unix",
     }
-)
-_SORAFS_ORDERBOOK_CHANNEL_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "channels", "has_more", "next_after_channel_id"}
 )
 _SORAFS_ORDERBOOK_CHANNEL_RECORD_FIELDS = frozenset(
     {
@@ -566,9 +575,6 @@ _SORAFS_ORDERBOOK_CHANNEL_RECORD_FIELDS = frozenset(
         "updated_at_unix",
     }
 )
-_SORAFS_ORDERBOOK_RECEIPT_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "receipts", "has_more", "next_after_receipt_id"}
-)
 _SORAFS_ORDERBOOK_RECEIPT_RECORD_FIELDS = frozenset(
     {
         "receipt_id",
@@ -582,9 +588,6 @@ _SORAFS_ORDERBOOK_RECEIPT_RECORD_FIELDS = frozenset(
 )
 _SORAFS_ORDERBOOK_EVENT_CURSOR_FIELDS = frozenset(
     {"sequence", "block_height", "block_hash", "event_index"}
-)
-_SORAFS_ORDERBOOK_EVENT_PAGE_FIELDS = frozenset(
-    {"finalized_cursor", "events", "has_more", "next_after"}
 )
 _SORAFS_ORDERBOOK_FINALIZED_EVENT_FIELDS = frozenset(
     {"sequence", "block_height", "block_hash", "event_index", "event"}
@@ -604,10 +607,6 @@ _SORAFS_ORDERBOOK_LEDGER_EVENT_FIELDS = frozenset(
 )
 
 
-def _parse_i105_sentinel_and_payload(encoded: str) -> Tuple[str, int, str]:
-    return _account_id_codec.parse_i105_sentinel_and_payload(encoded)
-
-
 def _decode_i105_string(encoded: str) -> bytes:
     return _account_id_codec.decode_canonical_i105_account_id(encoded)
 
@@ -619,7 +618,7 @@ def _decode_canonical_i105_string(encoded: str) -> bytes:
 
 
 def _fee_quote_account_ids_have_same_identity(left: str, right: str) -> bool:
-    """Compare exact I105 displays by their universal account-controller bytes."""
+    """Compare exact I105 displays by their 50-byte account IDs."""
 
     try:
         return secrets.compare_digest(
@@ -648,11 +647,12 @@ def inspect_i105_network_prefix(
 
     This helper intentionally does not convert between network prefixes. Account
     and address prefixes identify separate networks, so callers can inspect or
-    enforce a prefix but must not silently rewrite it.
+    enforce a prefix but must not silently rewrite it. The Rust owner decodes the
+    literal, and the sentinel is the text before the decoded address's payload.
     """
 
-    sentinel, discriminant, _ = _parse_i105_sentinel_and_payload(encoded)
-    _decode_i105_string(encoded)
+    canonical = _decode_i105_string(encoded)
+    sentinel, discriminant = _account_id_codec.split_i105_sentinel(encoded, canonical)
     if (
         expected_chain_discriminant is not None
         and discriminant != int(expected_chain_discriminant)
@@ -698,7 +698,7 @@ __all__ = [
     "GovernanceContractLifecycle",
     "GovernanceContractResponse",
     "BallotDraftResult",
-    "ProtectedNamespacesApplyResult",
+    "ProtectedNamespacesDraft",
     "ProtectedNamespacesStatus",
     "PeerInfo",
     "PeerTelemetryConfig",
@@ -813,6 +813,8 @@ __all__ = [
     "CANONICAL_REQUEST_MAX_METHOD_BYTES_V1",
     "CANONICAL_REQUEST_MAX_PATH_BYTES_V1",
     "CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1",
+    "CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1",
+    "canonical_request_public_key_header_value",
     "canonical_query_string",
     "canonical_request_message",
     "canonical_network_request_signature_message",
@@ -837,6 +839,8 @@ HEADER_ACCOUNT = "X-Iroha-Account"
 HEADER_SIGNATURE = "X-Iroha-Signature"
 HEADER_TIMESTAMP_MS = "X-Iroha-Timestamp-Ms"
 HEADER_NONCE = "X-Iroha-Nonce"
+# Names a single-key signer; not part of the signed message (account_id_commitment.md 6.3).
+HEADER_PUBLIC_KEY = "X-Iroha-Public-Key"
 HEADER_OPERATOR_PUBLIC_KEY = "X-Iroha-Operator-Public-Key"
 HEADER_OPERATOR_TIMESTAMP_MS = "X-Iroha-Operator-Timestamp-Ms"
 HEADER_OPERATOR_NONCE = "X-Iroha-Operator-Nonce"
@@ -1028,8 +1032,10 @@ def _read_bounded_response_body(
     response: requests.Response,
     maximum_body_bytes: int,
     context: str,
+    *,
+    check_deadline: Optional[Callable[[], object]] = None,
 ) -> bytes:
-    """Drain one streamed response through a strict actual-byte bound and close it."""
+    """Read bounded decoded bytes, checking the wait budget between chunks, then close."""
 
     if (
         isinstance(maximum_body_bytes, bool)
@@ -1047,8 +1053,13 @@ def _read_bounded_response_body(
                 raise ValueError(
                     f"{context} response Content-Length must be a canonical unsigned decimal integer"
                 )
+            # HEAD and 304 can advertise the length of a separate representation.
+            method = getattr(getattr(response, "request", None), "method", None)
+            status = getattr(response, "status_code", None)
             maximum_literal = str(maximum_body_bytes)
-            if len(raw_content_length) > len(maximum_literal) or (
+            if method == "HEAD" or status in (204, 205, 304) or status in range(100, 200):
+                raw_content_length = None
+            elif len(raw_content_length) > len(maximum_literal) or (
                 len(raw_content_length) == len(maximum_literal)
                 and raw_content_length > maximum_literal
             ):
@@ -1057,7 +1068,11 @@ def _read_bounded_response_body(
                 )
 
         body = bytearray()
+        if check_deadline is not None:
+            check_deadline()
         for chunk in response.iter_content(chunk_size=8192, decode_unicode=False):
+            if check_deadline is not None:
+                check_deadline()
             if not chunk:
                 continue
             if not isinstance(chunk, (bytes, bytearray)):
@@ -1067,6 +1082,13 @@ def _read_bounded_response_body(
                     f"{context} response exceeds its {maximum_body_bytes}-byte size bound"
                 )
             body.extend(chunk)
+        # Requests yields decoded chunks, whereas Content-Length counts encoded bytes.
+        if (
+            raw_content_length is not None
+            and response.headers.get("Content-Encoding", "identity").strip().lower() == "identity"
+            and raw_content_length != str(len(body))
+        ):
+            raise ValueError(f"{context} response Content-Length does not match its body")
         return bytes(body)
     finally:
         response.close()
@@ -1187,13 +1209,21 @@ def canonical_network_request_signature_message(
 
 @dataclass(frozen=True)
 class ToriiCanonicalRequestAuth:
-    """Signer configuration for app-facing Torii endpoints."""
+    """Signer configuration for app-facing Torii endpoints.
+
+    ``signer`` only signs; it may be a remote or hardware signer that cannot name its
+    key. ``public_key`` (required, keyword-only) is the signer's canonical public-key
+    bytes without an algorithm tag; requests send it in ``X-Iroha-Public-Key``, because
+    Torii never derives the key from ``account_id``
+    (``specs/account_id_commitment.md`` sections 6.3 and 6.7).
+    """
 
     network_id: str
     account_id: str
     signer: Callable[[bytes], Union[bytes, bytearray, memoryview]]
     timestamp_ms: Optional[int] = None
     nonce: Optional[str] = None
+    public_key: bytes = field(kw_only=True)
 
     def __post_init__(self) -> None:
         _offline_hash_literal(self.network_id, "ToriiCanonicalRequestAuth.network_id")
@@ -1213,6 +1243,14 @@ class ToriiCanonicalRequestAuth:
                 self.nonce,
                 "ToriiCanonicalRequestAuth.nonce",
             )
+        object.__setattr__(
+            self,
+            "public_key",
+            _require_canonical_public_key_bytes(
+                self.public_key,
+                "ToriiCanonicalRequestAuth.public_key",
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -1320,12 +1358,18 @@ def build_canonical_request_headers(
     network_id: str,
     timestamp_ms: Optional[int] = None,
     nonce: Optional[str] = None,
+    public_key: Union[bytes, bytearray, memoryview],
 ) -> Dict[str, str]:
-    """Build exact-network headers for the target spelling Requests will send."""
+    """Build exact-network headers for the target spelling Requests will send.
+
+    ``public_key`` is the signer's canonical key bytes, sent unsigned in
+    ``X-Iroha-Public-Key``; it is not part of the signed message.
+    """
 
     account = _require_canonical_account_literal(account_id, "account_id")
     if not callable(signer):
         raise TypeError("signer must be callable")
+    public_key_header = canonical_request_public_key_header_value(public_key, "public_key")
     effective_timestamp = _require_u64(
         timestamp_ms if timestamp_ms is not None else int(time.time() * 1000),
         "timestamp_ms",
@@ -1351,12 +1395,14 @@ def build_canonical_request_headers(
         nonce=effective_nonce,
     )
     signature = _require_canonical_signature_bytes(signer(message), "signer")
-    return {
+    headers = {
         HEADER_ACCOUNT: _canonical_account_header_value(account, _decode_canonical_i105_string),
         HEADER_SIGNATURE: base64.b64encode(signature).decode("ascii"),
         HEADER_TIMESTAMP_MS: str(effective_timestamp),
         HEADER_NONCE: effective_nonce,
+        HEADER_PUBLIC_KEY: public_key_header,
     }
+    return headers
 
 
 def _require_exact_non_empty_string(value: Any, context: str) -> str:
@@ -1514,6 +1560,65 @@ def _require_optional_u64(value: Any, context: str) -> Optional[int]:
         return None
     return _require_u64(value, context)
 
+
+_ACCOUNT_QR_SQUARE = re.compile(r"M([1-9][0-9]?),([1-9][0-9]?)h1v1h-1z")
+
+
+def _validate_account_qr_svg(svg: str, version: int) -> None:
+    """Check the renderer's single path and quiet zone, without decoding the symbol."""
+    width = 17 + 4 * version
+    total = width + 8
+    start = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" '
+        f'viewBox="0 0 {total} {total}" shape-rendering="crispEdges">'
+        '<rect width="100%" height="100%" fill="#FFFFFF"/><path d="'
+    )
+    end = '" fill="#000000"/></svg>'
+    if not svg.startswith(start) or not svg.endswith(end) or len(svg) <= len(start) + len(end):
+        raise ValueError("invalid explorer account QR SVG")
+    pos = len(start)
+    previous = -1
+    while pos < len(svg) - len(end):
+        square = _ACCOUNT_QR_SQUARE.match(svg, pos)
+        if square is None:
+            raise ValueError("invalid explorer account QR path")
+        x, y = int(square[1]) - 4, int(square[2]) - 4
+        index = y * width + x
+        if not (0 <= x < width and 0 <= y < width and previous < index):
+            raise ValueError("invalid explorer account QR module layout")
+        previous = index
+        pos = square.end()
+
+
+def _validate_explorer_account_qr(payload: Any) -> Mapping[str, Any]:
+    """Validate the account metadata and exact SVG layout for both Python clients."""
+    fields = {
+        "canonical_id": str, "literal": str, "network_prefix": int,
+        "error_correction": str, "modules": int, "qr_version": int, "svg": str,
+    }
+    if not isinstance(payload, Mapping) or payload.keys() != fields.keys():
+        raise TypeError("explorer account QR requires exactly the seven response fields")
+    if any(type(payload[key]) is not kind for key, kind in fields.items()):
+        raise TypeError("invalid explorer account QR field type")
+    literal = payload["literal"]
+    prefix = payload["network_prefix"]
+    if literal != payload["canonical_id"] or len(literal) > 72 or not 0 <= prefix <= 65535:
+        raise ValueError("invalid explorer account QR identity")
+    _account_id_codec.decode_canonical_i105_account_id(literal, expected_discriminant=prefix)
+
+    # Level M capacities after UTF-8 ECI 26 and a single byte segment.
+    # Every 50-byte I105 commitment fits versions 5 through 10.
+    capacities = (83, 105, 121, 151, 179, 212)
+    size = len(literal.encode("utf-8"))
+    version = next((i for i, capacity in enumerate(capacities, 5) if size <= capacity), None)
+    if (
+        payload["error_correction"] != "M"
+        or payload["modules"] != 192
+        or payload["qr_version"] != version
+    ):
+        raise ValueError("invalid explorer account QR parameters")
+    _validate_account_qr_svg(payload["svg"], payload["qr_version"])
+    return payload
 
 
 @dataclass(frozen=True)
@@ -1759,10 +1864,10 @@ class RuntimeChangeSetStatus:
 class RuntimeUpgradeListItem:
     """One recorded change set returned by `/v1/runtime/upgrades`.
 
-    The typed fields are the ones a client acts on. ``record`` keeps the complete
-    ``ChangeSetRecordV1`` object as Torii returned it: the change set with its
-    published definitions and transitions, the approval times and the validator
-    attestations.
+    The support window starts at ``effective_height`` and lasts
+    ``support_window_blocks`` blocks. ``record`` keeps the complete
+    ``ChangeSetRecordV1`` returned by Torii, including published definitions,
+    transitions, approval times and validator attestations.
     """
 
     id_hex: str
@@ -1771,6 +1876,7 @@ class RuntimeUpgradeListItem:
     successor_hex: str
     status: RuntimeChangeSetStatus
     notice: RuntimeNotice
+    support_window_blocks: int
     record: Dict[str, Any]
 
 
@@ -1780,15 +1886,15 @@ class RuntimeUpgradesSnapshot:
 
     ``selection_id_hex`` is the identity a new change set names as its
     predecessor and ``selection`` the committed ``RootSelectionV1`` object.
-    ``committee`` lists the validator public keys that attest a change set
-    before it activates, and ``committee_digest_hex`` is the digest each
-    attestation binds. ``items`` are ordered by effective height, then identity.
+    ``committee`` lists the validator keys scheduled for the next block.
+    Membership can change before activation. Signed support follows
+    the validator key.
+    ``items`` are ordered by effective height, then identity.
     """
 
     selection_id_hex: str
     selection: Dict[str, Any]
     committee: List[str]
-    committee_digest_hex: str
     items: List[RuntimeUpgradeListItem]
 
 
@@ -1859,7 +1965,6 @@ _RUNTIME_UPGRADES_SNAPSHOT_FIELDS = (
     "selection_id_hex",
     "selection",
     "committee",
-    "committee_digest_hex",
     "items",
 )
 _RUNTIME_UPGRADE_ITEM_FIELDS = ("id_hex", "record")
@@ -1870,6 +1975,7 @@ _RUNTIME_CHANGE_SET_RECORD_FIELDS = (
     "approved_height",
     "approved_ms",
     "notice",
+    "support_window_blocks",
     "attestations",
 )
 _RUNTIME_NOTICE_FIELDS = ("blocks", "ms", "approval_cushion_ms")
@@ -1878,44 +1984,9 @@ _RUNTIME_CHANGE_SET_HEIGHT_STATUSES = ("Activated", "Lapsed", "Cancelled")
 
 
 
-_OFFLINE_MAX_U64 = (1 << 64) - 1
 _SUMERAGI_EVIDENCE_COUNT_JSON_MAX_BYTES = 1 * 1024
 _SUMERAGI_EVIDENCE_LIST_JSON_MAX_BYTES = 1 * 1024 * 1024
 _OFFLINE_HASH_LITERAL_RE = re.compile(r"^hash:([0-9A-F]{64})#([0-9A-F]{4})$")
-
-
-def _offline_canonical_account_id_bytes(value: Any, context: str) -> bytes:
-    account_id = _offline_exact_string(value, context)
-    try:
-        return _account_id_codec.decode_canonical_i105_account_id(account_id)
-    except ValueError as error:
-        raise RuntimeError(f"{context} must be a canonical I105 AccountId") from error
-
-
-def _offline_asset_id_components(
-    value: Any,
-    context: str,
-) -> Tuple[str, bytes]:
-    asset_id = _offline_exact_string(value, context)
-    parts = asset_id.split("#")
-    if len(parts) not in (2, 3) or not all(parts):
-        raise RuntimeError(
-            f"{context} must use <asset-definition>#<account> with an optional "
-            "#dataspace:<u64> suffix"
-        )
-    definition = _offline_canonical_asset_definition_id(
-        parts[0], f"{context}.definition"
-    )
-    account = _offline_canonical_account_id_bytes(parts[1], f"{context}.account")
-    if len(parts) == 3:
-        scope = parts[2]
-        if re.fullmatch(r"dataspace:(?:0|[1-9][0-9]*)", scope) is None:
-            raise RuntimeError(
-                f"{context}.scope must use canonical dataspace:<u64> syntax"
-            )
-        if int(scope.removeprefix("dataspace:")) > _OFFLINE_MAX_U64:
-            raise RuntimeError(f"{context}.scope dataspace id must fit u64")
-    return definition, account
 
 
 def _fee_quote_asset_sort_key(asset_definition_id: str) -> bytes:
@@ -2010,88 +2081,12 @@ def _multisig_norito_struct(fields: Iterable[bytes]) -> bytes:
     return b"".join(_multisig_norito_field(field) for field in fields)
 
 
-def _multisig_norito_const_vec_bytes(value: bytes) -> bytes:
-    return len(value).to_bytes(8, "little") + b"".join(
-        _multisig_norito_field(bytes((byte,))) for byte in value
-    )
-
-
-_MULTISIG_CURVE_ALGORITHM_TAG = {
-    1: 0,
-    4: 1,
-    3: 2,
-    5: 3,
-    2: 4,
-    10: 5,
-    11: 6,
-    12: 7,
-    13: 8,
-    14: 9,
-    15: 10,
-}
-
-
 def _multisig_account_id_archive(account_id: str) -> bytes:
     canonical = _account_id_codec.decode_canonical_i105_account_id(account_id)
-    controller_tag = canonical[1]
-    cursor = 2
-
-    def public_key_archive(curve: int, public_key: bytes) -> bytes:
-        try:
-            algorithm_tag = _MULTISIG_CURVE_ALGORITHM_TAG[curve]
-        except KeyError as exc:
-            raise RuntimeError("unsupported account controller curve") from exc
-        return _multisig_norito_const_vec_bytes(
-            bytes((algorithm_tag,)) + public_key
-        )
-
-    if controller_tag in (0, 2):
-        curve = canonical[cursor]
-        cursor += 1
-        if controller_tag == 0:
-            key_length = canonical[cursor]
-            cursor += 1
-        else:
-            key_length = int.from_bytes(canonical[cursor : cursor + 2], "big")
-            cursor += 2
-        public_key = canonical[cursor : cursor + key_length]
-        if cursor + key_length != len(canonical):
-            raise RuntimeError("invalid canonical account controller width")
-        return (0).to_bytes(4, "little") + _multisig_norito_field(
-            public_key_archive(curve, public_key)
-        )
-
-    if controller_tag != 1:
-        raise RuntimeError("unsupported account controller tag")
-    version = canonical[cursor]
-    threshold = int.from_bytes(canonical[cursor + 1 : cursor + 3], "big")
-    member_count = int.from_bytes(canonical[cursor + 3 : cursor + 5], "big")
-    cursor += 5
-    members = []
-    for _ in range(member_count):
-        curve = canonical[cursor]
-        weight = int.from_bytes(canonical[cursor + 1 : cursor + 3], "big")
-        key_length = int.from_bytes(canonical[cursor + 3 : cursor + 5], "big")
-        cursor += 5
-        public_key = canonical[cursor : cursor + key_length]
-        cursor += key_length
-        members.append(
-            _multisig_norito_struct(
-                (
-                    public_key_archive(curve, public_key),
-                    weight.to_bytes(2, "little"),
-                )
-            )
-        )
-    if cursor != len(canonical):
-        raise RuntimeError("invalid canonical multisig account width")
-    members_archive = member_count.to_bytes(8, "little") + b"".join(
-        _multisig_norito_field(member) for member in members
-    )
-    policy = _multisig_norito_struct(
-        (bytes((version,)), threshold.to_bytes(2, "little"), members_archive)
-    )
-    return (1).to_bytes(4, "little") + _multisig_norito_field(policy)
+    try:
+        return _account_id_codec.encode_account_id_norito(canonical)
+    except _account_id_codec.AccountIdLayoutError as error:
+        raise RuntimeError(f"invalid canonical account ID: {error}") from error
 
 
 def _multisig_fee_payment_archive(intent: Mapping[str, Any]) -> bytes:
@@ -2912,12 +2907,15 @@ class PipelineTransactionStatusResponse:
 
     @property
     def is_authoritatively_applied(self) -> bool:
-        """Return whether this is exact global, state-resolved Applied finality."""
+        """Return whether global state proves Applied at a positive block height."""
 
+        height = self.status.block_height
         return (
             self.status.kind == "Applied"
             and self.scope == "global"
             and self.resolved_from == "state"
+            and type(height) is int
+            and 0 < height < 1 << 64
         )
 
     @property
@@ -3037,12 +3035,136 @@ class BallotDraftResult:
     tx_instructions: List[TransactionInstruction]
 
 
+def protected_namespace_list(namespaces: Sequence[str]) -> List[str]:
+    """Return the exact namespace tokens, rejecting what the node would reject."""
+
+    if isinstance(namespaces, (str, bytes)):
+        raise TypeError("namespaces must be a sequence of strings")
+    values = list(namespaces)
+    for index, value in enumerate(values):
+        if not isinstance(value, str):
+            raise TypeError(f"namespaces[{index}] must be a string")
+        if re.fullmatch(r"[!-~]+", value) is None:
+            raise ValueError(
+                f"namespaces[{index}] must be a non-empty ASCII token without whitespace"
+            )
+        if value in values[:index]:
+            raise ValueError(f"namespaces[{index}] is a duplicate")
+    return values
+
+
+def _require_requested_protected_namespaces_payload(
+    signable: str,
+    *,
+    network_id: bytes,
+    authority: str,
+    instruction: bytes,
+    context: str,
+) -> None:
+    """Reject a signable payload that differs from the request.
+
+    The network, authority, instruction, fee terms, metadata and attachments must
+    be exactly the requested ones. Creation time, time to live and nonce are not
+    checked.
+    """
+
+    wire_id = b"iroha.set_parameter"
+    boxed = _multisig_norito_struct(
+        (
+            _multisig_norito_field(wire_id),
+            len(instruction).to_bytes(8, "little") + instruction,
+        )
+    )
+    expected = {
+        "domain": (0).to_bytes(4, "little") + _multisig_norito_field(network_id),
+        "authority": _multisig_account_id_archive(authority),
+        "executable": (0).to_bytes(4, "little")
+        + _multisig_norito_field((1).to_bytes(8, "little") + _multisig_norito_field(boxed)),
+        "fee_payment": _multisig_fee_payment_archive(
+            {"payer": "authority", "value": {"charge_limits": [], "gas_limit": None}}
+        ),
+        "metadata": bytes(8),
+        "attachments": b"\x00",
+    }
+    try:
+        payload = _trusted_intent_archive(signable, f"{context} signable_transaction_b64")
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
+    bindings = _transaction_payload_bindings(payload)
+    for name, value in expected.items():
+        if getattr(bindings, name) != value:
+            raise RuntimeError(
+                f"{context} signable transaction does not match the requested {name}"
+            )
+
+
 @dataclass(frozen=True)
-class ProtectedNamespacesApplyResult:
-    """Outcome of ``POST /v1/gov/protected-namespaces``."""
+class ProtectedNamespacesDraft:
+    """Unsigned draft from ``POST /v1/gov/protected-namespaces``; it changes nothing by itself."""
 
     ok: bool
-    applied: int
+    namespace_count: int
+    submitted: bool
+    tx_instructions: List[TransactionInstruction]
+    signable_transaction_b64: Optional[str]
+
+    @classmethod
+    def from_payload(
+        cls, payload: Any, request: Mapping[str, Any], *, network_id: bytes
+    ) -> "ProtectedNamespacesDraft":
+        """Return the draft only if it carries exactly the change that ``request`` asks for."""
+
+        context = "protected namespaces draft response"
+        if not isinstance(payload, Mapping) or set(payload) != {
+            "ok",
+            "namespace_count",
+            "submitted",
+            "tx_instructions",
+            "signable_transaction_b64",
+        }:
+            raise RuntimeError(f"{context} must contain exactly the draft fields")
+        if payload["ok"] is not True or payload["submitted"] is not False:
+            raise RuntimeError(f"{context} must be an unsubmitted draft")
+        count = payload["namespace_count"]
+        if type(count) is not int or count != len(request["namespaces"]):
+            raise RuntimeError(f"{context} namespace_count does not match the requested list")
+        instructions = payload["tx_instructions"]
+        if (
+            not isinstance(instructions, list)
+            or len(instructions) != 1
+            or not isinstance(instructions[0], Mapping)
+            or set(instructions[0]) != {"wire_id", "payload_hex"}
+            or instructions[0]["wire_id"] != "iroha.set_parameter"
+        ):
+            raise RuntimeError(
+                f"{context} must contain exactly one iroha.set_parameter instruction"
+            )
+        payload_hex = instructions[0]["payload_hex"]
+        expected = set_protected_namespaces_frame(request["namespaces"])
+        if payload_hex != expected.hex():
+            raise RuntimeError(f"{context} instruction does not match the requested list")
+        signable = payload["signable_transaction_b64"]
+        if (signable is not None) != ("authority" in request):
+            raise RuntimeError(
+                f"{context} must carry a signable transaction exactly when authority is requested"
+            )
+        if signable is not None:
+            _require_requested_protected_namespaces_payload(
+                signable,
+                network_id=network_id,
+                authority=request["authority"],
+                instruction=expected,
+                context=context,
+            )
+        return cls(
+            ok=True,
+            namespace_count=count,
+            submitted=False,
+            tx_instructions=[
+                TransactionInstruction(wire_id="iroha.set_parameter", payload_hex=payload_hex)
+            ],
+            signable_transaction_b64=signable,
+        )
 
 
 @dataclass(frozen=True)
@@ -3456,7 +3578,6 @@ _PIPELINE_PREFLIGHT_SECTION_FIELDS: Dict[str, Tuple[str, ...]] = {
         "signature_batch_max_bls",
         "overlay_max_instructions",
         "ivm_max_cycles_upper_bound",
-        "ivm_admission_cycle_limit",
         "ivm_max_decoded_instructions",
     ),
     "queue": ("size", "queued", "inflight"),
@@ -3509,7 +3630,6 @@ class PipelinePreflightPipeline:
     signature_batch_max_bls: int
     overlay_max_instructions: int
     ivm_max_cycles_upper_bound: int
-    ivm_admission_cycle_limit: int
     ivm_max_decoded_instructions: int
 
 
@@ -3762,28 +3882,55 @@ class ToriiClient(
         return peers
 
     def get_health_status(self) -> str:
-        """Return the plain-text payload exposed by ``GET /v1/health``."""
+        """Return the plain-text liveness response from ``GET /health``."""
 
-        response = self._request("GET", "/v1/health")
+        response = self._request("GET", "/health", headers={"Accept": "text/plain"})
         self._expect_status(response, {200})
         text = response.text.strip()
         if not text:
-            raise RuntimeError("/v1/health response was empty")
+            raise RuntimeError("/health response was empty")
         return text
 
     def get_node_version(self) -> str:
-        """Return the node version string exposed by ``GET /v1/version``."""
+        """Return the signed block wire version from ``GET /v1/api/version``."""
 
-        response = self._request("GET", "/v1/version")
+        # The version handler returns text, while the public API also negotiates
+        # JSON for error responses. A text-only request is rejected with 406.
+        response = self._request(
+            "GET", "/v1/api/version", headers={"Accept": "text/plain, application/json"}
+        )
         self._expect_status(response, {200})
         text = response.text.strip()
         if not text:
-            raise RuntimeError("/v1/version response was empty")
+            raise RuntimeError("/v1/api/version response was empty")
         return text
 
     # ------------------------------------------------------------------
     # SoraFS orderbook
     # ------------------------------------------------------------------
+    def _read_sorafs_orderbook_page(
+        self,
+        resource: str,
+        parse: Callable[..., Dict[str, Any]],
+        *,
+        context: str,
+        headers: Optional[Mapping[str, str]],
+        **query: Any,
+    ) -> Dict[str, Any]:
+        """Fetch a finalized orderbook page with an optional ID cursor."""
+
+        response = self._request(
+            "GET",
+            f"/v1/sorafs/orderbook/{resource}",
+            params=self._sorafs_orderbook_read_params(context=context, **query),
+            headers=self._sorafs_orderbook_headers(headers=headers, context=context),
+        )
+        self._expect_status(response, {200})
+        payload = self._maybe_json(response)
+        if payload is None:
+            raise RuntimeError(f"sorafs orderbook {resource} endpoint returned no payload")
+        return parse(payload, context=f"sorafs orderbook {resource} response")
+
     def get_sorafs_orderbook(
         self,
         *,
@@ -3795,26 +3942,16 @@ class ToriiClient(
     ) -> Dict[str, Any]:
         """Fetch one finalized native order page and authoritative ledger status."""
 
-        response = self._request(
-            "GET",
-            "/v1/sorafs/orderbook/book",
-            params=self._sorafs_orderbook_read_params(
-                expected_finalized_height=expected_finalized_height,
-                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
-                after_id_hex=after_id_hex,
-                limit=limit,
-                context="get_sorafs_orderbook",
-            ),
-            headers=self._sorafs_orderbook_headers(
-                headers=headers,
-                context="get_sorafs_orderbook",
-            ),
+        return self._read_sorafs_orderbook_page(
+            "book",
+            self._parse_sorafs_orderbook_book,
+            context="get_sorafs_orderbook",
+            expected_finalized_height=expected_finalized_height,
+            expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+            after_id_hex=after_id_hex,
+            limit=limit,
+            headers=headers,
         )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("sorafs orderbook book endpoint returned no payload")
-        return self._parse_sorafs_orderbook_book(payload, context="sorafs orderbook book response")
 
     def list_sorafs_orderbook_trades(
         self,
@@ -3827,28 +3964,15 @@ class ToriiClient(
     ) -> Dict[str, Any]:
         """List finalized native SoraFS orderbook trades."""
 
-        response = self._request(
-            "GET",
-            "/v1/sorafs/orderbook/trades",
-            params=self._sorafs_orderbook_read_params(
-                expected_finalized_height=expected_finalized_height,
-                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
-                after_id_hex=after_id_hex,
-                limit=limit,
-                context="list_sorafs_orderbook_trades",
-            ),
-            headers=self._sorafs_orderbook_headers(
-                headers=headers,
-                context="list_sorafs_orderbook_trades",
-            ),
-        )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("sorafs orderbook trades endpoint returned no payload")
-        return self._parse_sorafs_orderbook_trade_page_response(
-            payload,
-            context="sorafs orderbook trades response",
+        return self._read_sorafs_orderbook_page(
+            "trades",
+            self._parse_sorafs_orderbook_trade_page_response,
+            context="list_sorafs_orderbook_trades",
+            expected_finalized_height=expected_finalized_height,
+            expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+            after_id_hex=after_id_hex,
+            limit=limit,
+            headers=headers,
         )
 
     def list_sorafs_orderbook_channels(
@@ -3862,28 +3986,15 @@ class ToriiClient(
     ) -> Dict[str, Any]:
         """List finalized native SoraFS settlement channels."""
 
-        response = self._request(
-            "GET",
-            "/v1/sorafs/orderbook/channels",
-            params=self._sorafs_orderbook_read_params(
-                expected_finalized_height=expected_finalized_height,
-                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
-                after_id_hex=after_id_hex,
-                limit=limit,
-                context="list_sorafs_orderbook_channels",
-            ),
-            headers=self._sorafs_orderbook_headers(
-                headers=headers,
-                context="list_sorafs_orderbook_channels",
-            ),
-        )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("sorafs orderbook channels endpoint returned no payload")
-        return self._parse_sorafs_orderbook_channel_page_response(
-            payload,
-            context="sorafs orderbook channels response",
+        return self._read_sorafs_orderbook_page(
+            "channels",
+            self._parse_sorafs_orderbook_channel_page_response,
+            context="list_sorafs_orderbook_channels",
+            expected_finalized_height=expected_finalized_height,
+            expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+            after_id_hex=after_id_hex,
+            limit=limit,
+            headers=headers,
         )
 
     def list_sorafs_orderbook_receipts(
@@ -3897,28 +4008,15 @@ class ToriiClient(
     ) -> Dict[str, Any]:
         """List finalized native SoraFS settlement receipts."""
 
-        response = self._request(
-            "GET",
-            "/v1/sorafs/orderbook/receipts",
-            params=self._sorafs_orderbook_read_params(
-                expected_finalized_height=expected_finalized_height,
-                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
-                after_id_hex=after_id_hex,
-                limit=limit,
-                context="list_sorafs_orderbook_receipts",
-            ),
-            headers=self._sorafs_orderbook_headers(
-                headers=headers,
-                context="list_sorafs_orderbook_receipts",
-            ),
-        )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("sorafs orderbook receipts endpoint returned no payload")
-        return self._parse_sorafs_orderbook_receipt_page_response(
-            payload,
-            context="sorafs orderbook receipts response",
+        return self._read_sorafs_orderbook_page(
+            "receipts",
+            self._parse_sorafs_orderbook_receipt_page_response,
+            context="list_sorafs_orderbook_receipts",
+            expected_finalized_height=expected_finalized_height,
+            expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+            after_id_hex=after_id_hex,
+            limit=limit,
+            headers=headers,
         )
 
     def list_sorafs_orderbook_events(
@@ -3976,9 +4074,9 @@ class ToriiClient(
         *,
         canonical_auth: Optional[ToriiCanonicalRequestAuth] = None,
     ) -> ExplorerAccountQr:
-        """Fetch optionally account-signed QR metadata for an Explorer account."""
+        """Fetch the QR for an exact I105 literal, optionally signing the HTTP request."""
 
-        canonical = self._normalize_canonical_account_id(account_id, "account_id")
+        canonical = self._require_exact_i105_account_id(account_id, "account_id")
         path = f"/v1/explorer/accounts/{quote(canonical, safe='')}/qr"
         if canonical_auth is None:
             response = self._request(
@@ -3995,11 +4093,7 @@ class ToriiClient(
                 context="explorer account QR",
             )
         self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("explorer account QR endpoint returned no payload")
-        mapping = self._ensure_mapping(payload, "explorer account QR response")
-        return self._parse_explorer_account_qr(mapping, context="explorer account QR response")
+        return ExplorerAccountQr(**self._explorer_account_qr_response(response, canonical))
 
     # ------------------------------------------------------------------
     # Configuration & time surfaces
@@ -5490,7 +5584,7 @@ class ToriiClient(
         try:
             return cls._validate_fee_quote_response_for_draft_inner(
                 unsigned_payload,
-                response,
+                _snapshot_fee_quote_value(response),
             )
         except RuntimeError:
             raise
@@ -5502,18 +5596,32 @@ class ToriiClient(
         unsigned_payload: Mapping[str, Any],
         *,
         canonical_auth: ToriiCanonicalRequestAuth,
+        authority_witness: Any,
     ) -> Dict[str, Any]:
         """Quote the exact unsigned transaction via ``POST /v1/fees/quote``.
 
         The returned ``intent`` may replace only the draft's fee maxima before
         the exact payload is signed. It must not change the selected payer,
         sponsor-program revision, or executable gas bound.
+
+        ``authority_witness`` is the witness the signed transaction will carry, in
+        its JSON form (``{"kind": "Single", "payload": "<key multihash>"}`` or
+        ``{"kind": "Multisig", "payload": {"version", "threshold", "members"}}``):
+        the fee basis counts its bytes (``specs/account_id_commitment.md`` section
+        5.8). Torii refuses a witness that does not bind the payload authority,
+        even if an off-chain signing key authenticates the request.
         """
 
         if not isinstance(unsigned_payload, Mapping):
             raise TypeError("quote_fees.unsigned_payload must be an object")
+        witness_json = normalize_authority_witness_json(
+            authority_witness, "quote_fees.authority_witness"
+        )
+        # A signing callback may edit the caller's request. Use the same
+        # authority and detached fee selection for dispatch and validation.
+        draft = dict(unsigned_payload)
         authority = self._require_exact_i105_account_id(
-            unsigned_payload.get("authority"),
+            draft.get("authority"),
             "quote_fees.unsigned_payload.authority",
         )
         canonical_auth = self._require_canonical_auth(
@@ -5531,18 +5639,19 @@ class ToriiClient(
             raise ValueError(
                 "quote_fees.canonical_auth.account_id must identify the payload authority"
             )
-        self._normalize_fee_payment_intent(
-            unsigned_payload.get("fee_payment"),
+        draft["fee_payment"] = self._normalize_fee_payment_intent(
+            draft.get("fee_payment"),
             context="quote_fees.unsigned_payload.fee_payment",
         )
         if urlsplit(self._base_url).scheme.lower() != "https":
-            raise RuntimeError("Sora VPN requests require an HTTPS Torii base URL")
+            raise RuntimeError("quote_fees requires an HTTPS Torii base URL")
         data = self._encode_json_body(
             {
                 "payload": self._clone_json_value(
-                    unsigned_payload,
+                    draft,
                     context="quote_fees.unsigned_payload",
-                )
+                ),
+                "authority_witness": witness_json,
             }
         )
         headers = self._canonical_request_headers(
@@ -5562,17 +5671,13 @@ class ToriiClient(
             allow_retry=False,
             allow_redirects=False,
         )
-        self._expect_status(
-            response,
-            (200,),
-            maximum_body_bytes=_FEE_QUOTE_RESPONSE_MAX_BYTES,
-            context="fee quote response",
+        payload = self._fee_json_response(
+            response, _FEE_QUOTE_RESPONSE_MAX_BYTES, "fee quote response"
         )
-        payload = self._fee_quote_json_response(response)
         if payload is None:
             raise RuntimeError("fee quote endpoint returned no payload")
         response_payload = dict(self._ensure_mapping(payload, "fee quote response"))
-        return self._validate_fee_quote_response_for_draft(unsigned_payload, response_payload)
+        return self._validate_fee_quote_response_for_draft(draft, response_payload)
 
     def get_fee_sponsor_program(
         self,
@@ -5609,7 +5714,7 @@ class ToriiClient(
         sponsor = requested_id["sponsor"]
         name = requested_id["name"]
         if urlsplit(self._base_url).scheme.lower() != "https":
-            raise RuntimeError("Sora VPN requests require an HTTPS Torii base URL")
+            raise RuntimeError("get_fee_sponsor_program requires an HTTPS Torii base URL")
         path = "/v1/fee-sponsor-programs/by-id"
         data = self._encode_json_body({"program_id": literal})
         headers = self._canonical_request_headers(
@@ -5632,13 +5737,7 @@ class ToriiClient(
             allow_retry=False,
             allow_redirects=False,
         )
-        self._expect_status(
-            raw_response,
-            (200,),
-            maximum_body_bytes=_FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES,
-            context="fee sponsor program response",
-        )
-        payload = self._bounded_strict_json_object_response(
+        payload = self._fee_json_response(
             raw_response,
             _FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES,
             "fee sponsor program response",
@@ -6128,21 +6227,34 @@ class ToriiClient(
         )
         return GovernanceProposalDraft(proposal_id=proposal_id, tx_instructions=instructions)
 
-    def apply_protected_namespaces(
+    def draft_protected_namespaces(
         self,
         namespaces: Sequence[str],
-    ) -> ProtectedNamespacesApplyResult:
-        """Apply the `gov_protected_namespaces` parameter."""
+        *,
+        authority: Optional[str] = None,
+    ) -> ProtectedNamespacesDraft:
+        """Draft the transaction that replaces the protected contract namespaces.
 
-        cleaned = [ns.strip() for ns in namespaces if ns and ns.strip()]
-        body = self._post_json(
+        ``namespaces`` is the complete new list. The request is signed with the
+        client's ``operator_signing_context`` and changes nothing on the chain.
+        A draft that carries any other change is refused. Sign and submit the
+        returned one with an account that holds ``CanSetParameters``.
+        ``signable_transaction_b64`` is ``None`` unless ``authority`` names that
+        account.
+        """
+
+        request: Dict[str, Any] = {"namespaces": protected_namespace_list(namespaces)}
+        if authority is not None:
+            request["authority"] = self._require_exact_i105_account_id(authority, "authority")
+        response = self._operator_post(
             "/v1/gov/protected-namespaces",
-            {"namespaces": cleaned},
-            context="protected namespaces apply",
+            json.dumps(request, separators=(",", ":")).encode("utf-8"),
         )
-        return ProtectedNamespacesApplyResult(
-            ok=bool(body.get("ok")),
-            applied=self._coerce_int(body.get("applied"), "protected.applied"),
+        self._expect_status(response, {200})
+        return ProtectedNamespacesDraft.from_payload(
+            self._maybe_json(response),
+            request,
+            network_id=bytes.fromhex(self._operator_signing_context.network_id[5:69]),
         )
 
     def get_protected_namespaces(
@@ -7183,123 +7295,125 @@ class ToriiClient(
         return value
 
     @classmethod
-    def _parse_sorafs_orderbook_book(cls, payload: Any, *, context: str) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "status", "orders"}),
-            context,
+    def _parse_sorafs_orderbook_book(
+        cls, payload: Any, *, context: str
+    ) -> Dict[str, Any]:
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="orders",
+            cursor="next_after_order_id",
+            normalizer=cls._parse_sorafs_orderbook_order_record,
         )
-        return {
-            "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "status": cls._parse_sorafs_orderbook_ledger_status(
-                record.get("status"),
-                context=f"{context}.status",
-            ),
-            "orders": cls._parse_sorafs_orderbook_order_page(
-                record.get("orders"),
-                context=f"{context}.orders",
-            ),
-        }
 
     @classmethod
     def _parse_sorafs_orderbook_trade_page_response(
-        cls,
-        payload: Any,
-        *,
-        context: str,
+        cls, payload: Any, *, context: str
     ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "trades"}),
-            context,
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="trades",
+            cursor="next_after_trade_id",
+            normalizer=cls._parse_sorafs_orderbook_trade_record,
         )
-        return {
-            "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "trades": cls._parse_sorafs_orderbook_trade_page(
-                record.get("trades"),
-                context=f"{context}.trades",
-            ),
-        }
 
     @classmethod
     def _parse_sorafs_orderbook_channel_page_response(
-        cls,
-        payload: Any,
-        *,
-        context: str,
+        cls, payload: Any, *, context: str
     ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "channels"}),
-            context,
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="channels",
+            cursor="next_after_channel_id",
+            normalizer=cls._parse_sorafs_orderbook_channel_record,
         )
-        return {
-            "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "channels": cls._parse_sorafs_orderbook_channel_page(
-                record.get("channels"),
-                context=f"{context}.channels",
-            ),
-        }
 
     @classmethod
     def _parse_sorafs_orderbook_receipt_page_response(
-        cls,
-        payload: Any,
-        *,
-        context: str,
+        cls, payload: Any, *, context: str
     ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "receipts"}),
-            context,
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="receipts",
+            cursor="next_after_receipt_id",
+            normalizer=cls._parse_sorafs_orderbook_receipt_record,
         )
-        return {
-            "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "receipts": cls._parse_sorafs_orderbook_receipt_page(
-                record.get("receipts"),
-                context=f"{context}.receipts",
-            ),
-        }
 
     @classmethod
     def _parse_sorafs_orderbook_event_page_response(
+        cls, payload: Any, *, context: str
+    ) -> Dict[str, Any]:
+        return cls._parse_sorafs_orderbook_page_response(
+            payload,
+            context=context,
+            items="events",
+            cursor="next_after",
+            normalizer=cls._parse_sorafs_orderbook_finalized_event,
+        )
+
+    @classmethod
+    def _parse_sorafs_orderbook_page_response(
         cls,
         payload: Any,
         *,
         context: str,
+        items: str,
+        cursor: str,
+        normalizer: Callable[..., Dict[str, Any]],
     ) -> Dict[str, Any]:
+        """Validate the finalized page and require ledger status on the book alone."""
+
         record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            frozenset({"source", "events"}),
-            context,
-        )
-        return {
+        fields = {"source", items}
+        if items == "orders":
+            fields.add("status")
+        cls._require_exact_sorafs_orderbook_fields(record, frozenset(fields), context)
+        result: Dict[str, Any] = {
             "source": cls._require_sorafs_orderbook_source(
-                record.get("source"),
-                f"{context}.source",
-            ),
-            "events": cls._parse_sorafs_orderbook_event_page(
-                record.get("events"),
-                context=f"{context}.events",
+                record.get("source"), f"{context}.source"
             ),
         }
+        if items == "orders":
+            result["status"] = cls._parse_sorafs_orderbook_ledger_status(
+                record.get("status"), context=f"{context}.status"
+            )
+        page_context = f"{context}.{items}"
+        page = cls._ensure_mapping(record.get(items), page_context)
+        cls._require_exact_sorafs_orderbook_fields(
+            page, frozenset({"finalized_cursor", items, "has_more", cursor}), page_context
+        )
+        has_more = cls._require_sorafs_orderbook_bool(
+            page.get("has_more"), f"{page_context}.has_more"
+        )
+        cursor_context = f"{page_context}.{cursor}"
+        next_after = page.get(cursor)
+        if next_after is not None:
+            # Events resume from a ledger position. Other collections resume by ID.
+            if items == "events":
+                next_after = cls._parse_sorafs_orderbook_event_cursor(
+                    next_after, context=cursor_context
+                )
+            else:
+                next_after = cls._parse_sorafs_orderbook_fixed_bytes32(
+                    next_after, context=cursor_context
+                )
+        if has_more != (next_after is not None):
+            raise ValueError(f"{cursor_context} presence must match has_more")
+
+        result[items] = {
+            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
+                page.get("finalized_cursor"), context=f"{page_context}.finalized_cursor"
+            ),
+            items: cls._parse_sorafs_orderbook_array(
+                page.get(items), context=f"{page_context}.{items}", normalizer=normalizer
+            ),
+            "has_more": has_more,
+            cursor: next_after,
+        }
+        return result
 
     @classmethod
     def _parse_sorafs_orderbook_ledger_status(
@@ -7358,211 +7472,6 @@ class ToriiClient(
                 record.get("block_hash"),
                 context=f"{context}.block_hash",
             ),
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_order_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_ORDER_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
-            record.get("next_after_order_id"),
-            context=f"{context}.next_after_order_id",
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after_order_id",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "orders": cls._parse_sorafs_orderbook_array(
-                record.get("orders"),
-                context=f"{context}.orders",
-                normalizer=cls._parse_sorafs_orderbook_order_record,
-            ),
-            "has_more": has_more,
-            "next_after_order_id": next_after,
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_trade_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_TRADE_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
-            record.get("next_after_trade_id"),
-            context=f"{context}.next_after_trade_id",
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after_trade_id",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "trades": cls._parse_sorafs_orderbook_array(
-                record.get("trades"),
-                context=f"{context}.trades",
-                normalizer=cls._parse_sorafs_orderbook_trade_record,
-            ),
-            "has_more": has_more,
-            "next_after_trade_id": next_after,
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_channel_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_CHANNEL_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
-            record.get("next_after_channel_id"),
-            context=f"{context}.next_after_channel_id",
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after_channel_id",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "channels": cls._parse_sorafs_orderbook_array(
-                record.get("channels"),
-                context=f"{context}.channels",
-                normalizer=cls._parse_sorafs_orderbook_channel_record,
-            ),
-            "has_more": has_more,
-            "next_after_channel_id": next_after,
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_receipt_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_RECEIPT_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
-            record.get("next_after_receipt_id"),
-            context=f"{context}.next_after_receipt_id",
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after_receipt_id",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "receipts": cls._parse_sorafs_orderbook_array(
-                record.get("receipts"),
-                context=f"{context}.receipts",
-                normalizer=cls._parse_sorafs_orderbook_receipt_record,
-            ),
-            "has_more": has_more,
-            "next_after_receipt_id": next_after,
-        }
-
-    @classmethod
-    def _parse_sorafs_orderbook_event_page(
-        cls,
-        payload: Any,
-        *,
-        context: str,
-    ) -> Dict[str, Any]:
-        record = cls._ensure_mapping(payload, context)
-        cls._require_exact_sorafs_orderbook_fields(
-            record,
-            _SORAFS_ORDERBOOK_EVENT_PAGE_FIELDS,
-            context,
-        )
-        has_more = cls._require_sorafs_orderbook_bool(
-            record.get("has_more"),
-            f"{context}.has_more",
-        )
-        next_after_payload = record.get("next_after")
-        next_after = (
-            None
-            if next_after_payload is None
-            else cls._parse_sorafs_orderbook_event_cursor(
-                next_after_payload,
-                context=f"{context}.next_after",
-            )
-        )
-        cls._validate_sorafs_orderbook_page_cursor(
-            has_more,
-            next_after,
-            context=f"{context}.next_after",
-        )
-        return {
-            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
-                record.get("finalized_cursor"),
-                context=f"{context}.finalized_cursor",
-            ),
-            "events": cls._parse_sorafs_orderbook_array(
-                record.get("events"),
-                context=f"{context}.events",
-                normalizer=cls._parse_sorafs_orderbook_finalized_event,
-            ),
-            "has_more": has_more,
-            "next_after": next_after,
         }
 
     @classmethod
@@ -7974,8 +7883,8 @@ class ToriiClient(
         value: Any,
         *,
         context: str,
-        normalizer: Any,
-    ) -> List[Any]:
+        normalizer: Callable[..., Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
         if type(value) is not list:
             raise TypeError(f"{context} must be a list")
         if len(value) > _SORAFS_ORDERBOOK_QUERY_MAX_ITEMS:
@@ -8091,16 +8000,6 @@ class ToriiClient(
         if source != "finalized_chain":
             raise ValueError(f"{context} must be finalized_chain")
         return source
-
-    @staticmethod
-    def _validate_sorafs_orderbook_page_cursor(
-        has_more: bool,
-        next_after: Any,
-        *,
-        context: str,
-    ) -> None:
-        if has_more != (next_after is not None):
-            raise ValueError(f"{context} presence must match has_more")
 
     @classmethod
     def _normalize_sorafs_orderbook_xor_quantity(cls, value: Any, context: str) -> str:
@@ -8552,21 +8451,24 @@ class ToriiClient(
                 f"{context} must use Content-Type application/json"
             )
 
-    @staticmethod
-    def _fee_quote_json_response(
-        response: requests.Response,
+    def _fee_json_response(
+        self, response: requests.Response, maximum_body_bytes: int, context: str,
     ) -> Optional[Mapping[str, Any]]:
-        return ToriiClient._bounded_strict_json_object_response(
-            response,
-            _FEE_QUOTE_RESPONSE_MAX_BYTES,
-            "fee quote response",
+        self._expect_status(
+            response, (200,), maximum_body_bytes=maximum_body_bytes, context=context,
         )
+        if _read_header_value(response.headers, "x-iroha-reject-code") is not None:
+            response.close()
+            raise RuntimeError(f"{context} HTTP 200 must not include x-iroha-reject-code")
+        return self._bounded_strict_json_object_response(response, maximum_body_bytes, context)
 
     @staticmethod
     def _bounded_strict_json_object_response(
         response: requests.Response,
         maximum_body_bytes: int,
         context: str,
+        *,
+        check_deadline: Optional[Callable[[], object]] = None,
     ) -> Optional[Mapping[str, Any]]:
         ToriiClient._require_application_json_media_type(response, context)
         try:
@@ -8574,6 +8476,7 @@ class ToriiClient(
                 response,
                 maximum_body_bytes,
                 context,
+                check_deadline=check_deadline,
             )
         except (TypeError, ValueError) as exc:
             raise RuntimeError(str(exc)) from exc
@@ -8771,46 +8674,18 @@ class ToriiClient(
         return instructions
 
     @staticmethod
-    def _parse_explorer_account_qr(
-        value: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> ExplorerAccountQr:
-        record = ToriiClient._ensure_mapping(value, context)
-        canonical = ToriiClient._require_non_empty_string(
-            record.get("canonical_id", record.get("canonicalId")),
-            f"{context}.canonical_id",
+    def _explorer_account_qr_response(
+        response: requests.Response,
+        requested: str,
+    ) -> Mapping[str, Any]:
+        # Even a fully dark version 10 symbol has only 57² unit squares.
+        payload = decode_exact_json_bytes(
+            response.content, "explorer account QR response", maximum_bytes=64 * 1024
         )
-        literal = ToriiClient._require_non_empty_string(
-            record.get("literal"),
-            f"{context}.literal",
-        )
-        network_prefix = ToriiClient._coerce_int(
-            record.get("network_prefix", record.get("networkPrefix")),
-            f"{context}.network_prefix",
-        )
-        error_correction = ToriiClient._require_non_empty_string(
-            record.get("error_correction", record.get("errorCorrection")),
-            f"{context}.error_correction",
-        )
-        modules = ToriiClient._coerce_int(record.get("modules"), f"{context}.modules")
-        qr_version = ToriiClient._coerce_int(
-            record.get("qr_version", record.get("qrVersion")),
-            f"{context}.qr_version",
-        )
-        svg = ToriiClient._require_non_empty_string(
-            record.get("svg"),
-            f"{context}.svg",
-        )
-        return ExplorerAccountQr(
-            canonical_id=canonical,
-            literal=literal,
-            network_prefix=network_prefix,
-            error_correction=error_correction,
-            modules=modules,
-            qr_version=qr_version,
-            svg=svg,
-        )
+        record = _validate_explorer_account_qr(payload)
+        if record["literal"] != requested:
+            raise ValueError("explorer account QR does not match the requested account")
+        return record
 
     def _parse_status_payload(
         self,
@@ -8927,6 +8802,8 @@ class ToriiClient(
             if value < minimum:
                 qualifier = "positive" if positive else "non-negative"
                 raise RuntimeError(f"{prefix}.{field} must be {qualifier}")
+            if value > (1 << 64) - 1:
+                raise RuntimeError(f"{prefix}.{field} must be an unsigned 64-bit integer")
             return value
 
         def _preflight_string(field: str) -> str:
@@ -9052,12 +8929,6 @@ class ToriiClient(
                 ivm_max_cycles_upper_bound=_preflight_unsigned(
                     pipeline,
                     "ivm_max_cycles_upper_bound",
-                    f"{context}.pipeline",
-                    positive=True,
-                ),
-                ivm_admission_cycle_limit=_preflight_unsigned(
-                    pipeline,
-                    "ivm_admission_cycle_limit",
                     f"{context}.pipeline",
                     positive=True,
                 ),
@@ -11180,15 +11051,13 @@ class ToriiClient(
         block_height = None
         if "block_height" in status_record:
             raw_block_height = status_record["block_height"]
-            if (
-                isinstance(raw_block_height, bool)
-                or not isinstance(raw_block_height, int)
-                or raw_block_height <= 0
-            ):
+            if type(raw_block_height) is not int or not 0 < raw_block_height < 1 << 64:
                 raise RuntimeError(
-                    f"{context}.status.block_height must be a positive integer"
+                    f"{context}.status.block_height must be a positive u64"
                 )
             block_height = raw_block_height
+        if status_kind == "Applied" and resolved_from == "state" and block_height is None:
+            raise RuntimeError(f"{context}.status.block_height is required for state-resolved Applied")
         return PipelineTransactionStatusResponse(
             hash=ToriiClient._require_exact_signed_transaction_hash(
                 record.get("hash"),
@@ -11936,11 +11805,6 @@ class ToriiClient(
             except TypeError as exc:
                 raise RuntimeError(str(exc)) from exc
             committee.append(literal)
-        committee_digest_hex = ToriiClient._require_exact_lower_hex_string(
-            record["committee_digest_hex"],
-            context=f"{context}.committee_digest_hex",
-            expected_length=64,
-        )
         items_payload = record["items"]
         if not isinstance(items_payload, list):
             raise RuntimeError(f"{context}.items must be a list")
@@ -11960,7 +11824,6 @@ class ToriiClient(
             selection_id_hex=selection_id_hex,
             selection=dict(selection),
             committee=committee,
-            committee_digest_hex=committee_digest_hex,
             items=items,
         )
 
@@ -12003,6 +11866,11 @@ class ToriiClient(
         )
         for field in ("proposed_ms", "approved_height", "approved_ms"):
             ToriiClient._require_wire_u64(record[field], f"{record_context}.{field}")
+        support_window_blocks = ToriiClient._require_wire_u64(
+            record["support_window_blocks"], f"{record_context}.support_window_blocks"
+        )
+        if support_window_blocks == 0:
+            raise RuntimeError(f"{record_context}.support_window_blocks must be positive")
         attestations = record["attestations"]
         if not isinstance(attestations, list) or not all(
             isinstance(attestation, Mapping) for attestation in attestations
@@ -12015,6 +11883,7 @@ class ToriiClient(
             successor_hex=successor,
             status=status,
             notice=notice,
+            support_window_blocks=support_window_blocks,
             record=dict(record),
         )
 

@@ -70,58 +70,16 @@ pub struct SubmitDomainEndorsement {
 impl crate::seal::Instruction for RegisterDomainCommittee {}
 impl crate::seal::Instruction for SetDomainEndorsementPolicy {}
 impl crate::seal::Instruction for SubmitDomainEndorsement {}
-fn endorsement_decode_flags() -> u8 {
-    norito::core::effective_decode_flags().unwrap_or_else(norito::core::default_encode_flags)
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for RegisterDomainCommittee {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = endorsement_decode_flags();
-        let mut offset = 0usize;
-        let committee = super::decode_aos_canonical_field::<crate::nexus::DomainCommittee>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { committee }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for SetDomainEndorsementPolicy {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = endorsement_decode_flags();
-        let mut offset = 0usize;
-        let domain = super::decode_aos_canonical_field::<iroha_model_base::domain::DomainId>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        let policy = super::decode_aos_canonical_field::<crate::nexus::DomainEndorsementPolicy>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { domain, policy }, offset))
-    }
-}
-impl<'a> norito::core::DecodeFromSlice<'a> for SubmitDomainEndorsement {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let flags = endorsement_decode_flags();
-        let mut offset = 0usize;
-        let endorsement = super::decode_aos_canonical_field::<crate::nexus::DomainEndorsement>(
-            super::read_aos_field(bytes, &mut offset, flags)?,
-            flags,
-        )?;
-        if offset != bytes.len() {
-            return Err(norito::core::Error::LengthMismatch);
-        }
-        norito::core::note_payload_access(bytes, offset);
-        Ok((Self { endorsement }, offset))
-    }
-}
+super::impl_aos_decode_from_slice!(RegisterDomainCommittee {
+    committee: crate::nexus::DomainCommittee,
+});
+super::impl_aos_decode_from_slice!(SetDomainEndorsementPolicy {
+    domain: iroha_model_base::domain::DomainId,
+    policy: crate::nexus::DomainEndorsementPolicy,
+});
+super::impl_aos_decode_from_slice!(SubmitDomainEndorsement {
+    endorsement: crate::nexus::DomainEndorsement,
+});
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -27,6 +27,33 @@ export class PetalError extends Error {
   }
 }
 
+function isByte(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 255;
+}
+
+/** Validates a lane header `{tag, frame}`. */
+export function requireHeader(header) {
+  if (
+    header === null ||
+    typeof header !== "object" ||
+    !isByte(header.tag) ||
+    !Number.isInteger(header.frame) ||
+    header.frame < 0 ||
+    header.frame > 0xffff
+  ) {
+    throw new TypeError("lane header must be {tag: 0..=255, frame: 0..=65535}");
+  }
+  return header;
+}
+
+/** Wrap an integer frame index to the unsigned 16-bit counter. */
+export function frameNumber(frame) {
+  if (!Number.isInteger(frame)) {
+    throw new TypeError("frame must be an integer");
+  }
+  return ((frame % 65536) + 65536) % 65536;
+}
+
 /** Returns a byte view of `value` without copying typed-array inputs. */
 export function toBytes(value, name) {
   if (value instanceof Uint8Array) {
@@ -42,7 +69,7 @@ export function toBytes(value, name) {
     const out = new Uint8Array(value.length);
     for (let index = 0; index < value.length; index += 1) {
       const byte = value[index];
-      if (!Number.isInteger(byte) || byte < 0 || byte > 255) {
+      if (!isByte(byte)) {
         throw new TypeError(`${name} must contain only bytes (0..=255)`);
       }
       out[index] = byte;
@@ -108,4 +135,41 @@ export function deepFreeze(value) {
     return Object.freeze(value);
   }
   return value;
+}
+
+/**
+ * The two-means threshold of the first `count` values: start at their mean, then move to the
+ * midpoint of the means of the values above and at or below the threshold, at most eight times,
+ * stopping when it moves less than 1e-4 or one side is empty. Sums run in the order given.
+ */
+export function twoMeans(values, count = values.length) {
+  let sum = -0;
+  for (let index = 0; index < count; index += 1) sum += values[index];
+  let threshold = sum / count;
+  for (let round = 0; round < 8; round += 1) {
+    let low = 0;
+    let lows = 0;
+    let high = 0;
+    let highs = 0;
+    for (let index = 0; index < count; index += 1) {
+      const value = values[index];
+      if (value > threshold) {
+        high += value;
+        highs += 1;
+      } else {
+        low += value;
+        lows += 1;
+      }
+    }
+    if (lows === 0 || highs === 0) {
+      break;
+    }
+    const next = 0.5 * (low / lows + high / highs);
+    const moved = Math.abs(next - threshold);
+    threshold = next;
+    if (moved < 1e-4) {
+      break;
+    }
+  }
+  return threshold;
 }

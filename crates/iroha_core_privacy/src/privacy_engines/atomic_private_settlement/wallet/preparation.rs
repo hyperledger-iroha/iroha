@@ -7,7 +7,8 @@ mod custody;
 use crate::privacy_engines::{
     atomic_private_settlement::{
         audit::{
-            PrivateSettlementAuditCryptoErrorV1, seal_private_settlement_audit_capsule_v1_with_rng,
+            PrivateSettlementAuditCryptoErrorV1, private_settlement_capsule_plaintext_fits_v1,
+            seal_private_settlement_audit_capsule_v1_with_rng,
         },
         relation::{
             AtomicPrivateSettlementRelationErrorV1, atomic_private_settlement_program_id_v1,
@@ -15,8 +16,7 @@ use crate::privacy_engines::{
     },
     ivm_private_note::derive_note_nullifier_for_namespace_v1,
     proof_managed_accumulator::{
-        ProofManagedAccumulatorErrorV1, append_proof_managed_commitments_v1,
-        validate_proof_managed_frontier_v1,
+        ProofManagedAccumulatorErrorV1, validate_proof_managed_frontier_v1,
     },
     prover_randomness::{TryCryptoProverRandomnessErrorV1, derive_healthy_try_crypto_seed_v1},
 };
@@ -27,8 +27,8 @@ use iroha_data_model::{
         PrivateSettlementProofProfileV1, VerifiedPrivateSettlementOpeningsV1,
     },
     privacy::{
-        PrivacyNamespaceScopeV1, PrivacyPoolProgramNamespaceV1, PrivacyRootV1,
-        PrivacyRuntimeNamespaceV1, PrivacyRuntimeProtocolIdV1,
+        PrivacyNamespaceScopeV1, PrivacyPoolProgramNamespaceV1, PrivacyRuntimeNamespaceV1,
+        PrivacyRuntimeProtocolIdV1,
     },
 };
 
@@ -62,12 +62,89 @@ impl std::fmt::Debug for AtomicPrivateSettlementAuthorizedWalletLegV1 {
     }
 }
 
+/// A leg's canonical audit plaintext does not fit the capsule class its governed policy fixes.
+///
+/// This refusal is local to the wallet's owner. It holds the leg ordinal, the governed class and
+/// the exact canonical plaintext length in memory; the length is reachable only through
+/// [`Self::plaintext_bytes`]. Display names the leg and the class only, Debug redacts the length,
+/// and the type has no codec, so the length never reaches a journal, wire, bridge diagnostic,
+/// log or telemetry record through it. It names no other class: settlement never retries a leg
+/// in a class its policy does not fix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AtomicPrivateSettlementCapsuleFitErrorV1 {
+    leg_ordinal: u8,
+    class: PrivateSettlementCapsulePaddingV1,
+    plaintext_bytes: usize,
+}
+impl AtomicPrivateSettlementCapsuleFitErrorV1 {
+    /// Ordinal of the refused leg in its intent.
+    #[must_use]
+    pub fn leg_ordinal(&self) -> u8 {
+        self.leg_ordinal
+    }
+    /// Padding class the leg's governed audit policy fixes.
+    #[must_use]
+    pub fn class(&self) -> PrivateSettlementCapsulePaddingV1 {
+        self.class
+    }
+    /// Exact canonical plaintext length of the refused leg, for the wallet's owner only.
+    /// It depends on private controllers, signers and memo: never journal, log or send it.
+    #[must_use]
+    pub fn plaintext_bytes(&self) -> usize {
+        self.plaintext_bytes
+    }
+}
+impl std::fmt::Debug for AtomicPrivateSettlementCapsuleFitErrorV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AtomicPrivateSettlementCapsuleFitErrorV1")
+            .field("leg_ordinal", &self.leg_ordinal)
+            .field("class", &self.class)
+            .field("plaintext_bytes", &format_args!("<redacted>"))
+            .finish()
+    }
+}
+impl std::fmt::Display for AtomicPrivateSettlementCapsuleFitErrorV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "private settlement leg {} does not fit the {:?} audit capsule class its policy fixes",
+            self.leg_ordinal, self.class
+        )
+    }
+}
+impl std::error::Error for AtomicPrivateSettlementCapsuleFitErrorV1 {}
+
+/// Require a canonical audit plaintext of `plaintext_bytes` to fit the governed `class`.
+///
+/// The decision is the sealer's own frame-capacity calculation
+/// ([`private_settlement_capsule_plaintext_fits_v1`]), so the boundaries agree exactly: an
+/// empty plaintext and one byte above the class capacity are refused.
+/// # Errors
+/// The local typed fit refusal for this leg and class.
+pub fn check_atomic_private_settlement_capsule_fit_v1(
+    leg_ordinal: u8,
+    class: PrivateSettlementCapsulePaddingV1,
+    plaintext_bytes: usize,
+) -> Result<(), AtomicPrivateSettlementCapsuleFitErrorV1> {
+    if private_settlement_capsule_plaintext_fits_v1(class, plaintext_bytes) {
+        return Ok(());
+    }
+    Err(AtomicPrivateSettlementCapsuleFitErrorV1 {
+        leg_ordinal,
+        class,
+        plaintext_bytes,
+    })
+}
+
 /// Closed preparation failures preserve the existing cryptographic/resource causes.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum AtomicPrivateSettlementPreparationErrorV1 {
     /// Context, user intent or exact signed opening does not agree.
     #[error("private preparation context or authorized opening differs")]
     Binding,
+    /// The leg's exact canonical plaintext does not fit its governed capsule class.
+    #[error(transparent)]
+    CapsuleFit(#[from] AtomicPrivateSettlementCapsuleFitErrorV1),
     /// Existing canonical codec failed without exposing witness contents.
     #[error("private preparation canonical encoding failed")]
     Encoding,
@@ -107,9 +184,52 @@ pub fn prepare_atomic_private_settlement_authorization_inputs_v1(
     [PrivacyNullifierV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
     AtomicPrivateSettlementPreparationErrorV1,
 > {
+    prepare_authorization_inputs_v1(
+        LegIntentV1::Ordinary(intent),
+        ordinal,
+        openings,
+        spending_secrets,
+    )
+}
+
+/// Derive input openings and stable nullifiers for signatures on a priced leg.
+/// Inactive covers take the priced bundle identifier in their memo domain.
+///
+/// # Errors
+/// An invalid priced intent, foreign leg, wrong shape, bad secret or duplicate nullifier.
+pub fn prepare_priced_private_settlement_authorization_inputs_v1(
+    intent: &PricedSettlementIntentV1,
+    ordinal: u8,
+    openings: &mut [PrivateSettlementAuditNoteOpeningV1],
+    spending_secrets: &[[u8; 32]; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+) -> Result<
+    [PrivacyNullifierV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+    AtomicPrivateSettlementPreparationErrorV1,
+> {
+    prepare_authorization_inputs_v1(
+        LegIntentV1::Priced(intent),
+        ordinal,
+        openings,
+        spending_secrets,
+    )
+}
+
+fn prepare_authorization_inputs_v1(
+    intent: LegIntentV1<'_>,
+    ordinal: u8,
+    openings: &mut [PrivateSettlementAuditNoteOpeningV1],
+    spending_secrets: &[[u8; 32]; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+) -> Result<
+    [PrivacyNullifierV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+    AtomicPrivateSettlementPreparationErrorV1,
+> {
     use AtomicPrivateSettlementPreparationErrorV1 as E;
     intent.validate().map_err(|_| E::Binding)?;
-    let leg = intent.legs.get(usize::from(ordinal)).ok_or(E::Binding)?;
+    let leg = intent
+        .material()
+        .legs
+        .get(usize::from(ordinal))
+        .ok_or(E::Binding)?;
     if openings.len() != PRIVATE_SETTLEMENT_INPUT_SLOTS_V1 {
         return Err(E::Binding);
     }
@@ -143,16 +263,20 @@ pub fn prepare_atomic_private_settlement_authorization_inputs_v1(
 /// frontier is rehashed, stable nullifiers and ordered outputs are checked against the exact
 /// authenticated replay tables, and original payer/view authorizations are verified by the
 /// existing relation. The draft is deliberately incomplete until actual values exist; no fake
-/// proof, ciphertext or nonzero placeholder is accepted as an authenticated artifact.
+/// proof, ciphertext or nonzero placeholder is accepted as an authenticated artifact. The
+/// capsule class is the one the leg's verified audit policy revision fixes; the caller does not
+/// choose it. A leg whose exact canonical plaintext does not fit that class is refused with the
+/// local typed [`AtomicPrivateSettlementCapsuleFitErrorV1`] before any nullifier, output or
+/// proof work.
 /// # Errors
 /// Foreign context/intent, unavailable original secrets/entropy, bad authorization or membership,
-/// replay conflict, malformed frontier, fixed resource refusal or proof/self-verification failure.
+/// replay conflict, malformed frontier, capsule class fit, fixed resource refusal or
+/// proof/self-verification failure.
 pub fn prepare_atomic_private_settlement_leg_v1(
     manifest: &PrivateSettlementProofIntentV1,
     ordinal: u8,
     context: &VerifiedPrivateSettlementOpeningsV1<'_, '_>,
     wallet: AtomicPrivateSettlementAuthorizedWalletLegV1,
-    padding: PrivateSettlementCapsulePaddingV1,
 ) -> Result<AtomicPrivateSettlementPreparedLegV1, AtomicPrivateSettlementPreparationErrorV1> {
     use AtomicPrivateSettlementPreparationErrorV1 as E;
     let cut = context.context().pool_cut();
@@ -171,6 +295,16 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     if manifest.expiry_height != context.expiry_height() {
         return Err(E::Binding);
     }
+    // Exact private fit before any nullifier, output, capsule or proof work. Preparation below
+    // rewrites only fixed-width fields, so this is the canonical length sealed; the seal
+    // requires that equality and the sealer checks the encoded bytes again.
+    let plaintext_bytes =
+        norito::canonical_frame_len(&wallet.plaintext).map_err(|_| E::Encoding)?;
+    check_atomic_private_settlement_capsule_fit_v1(
+        ordinal,
+        policy.body.capsule_padding,
+        plaintext_bytes,
+    )?;
     let program_id = atomic_private_settlement_program_id_v1()?;
     let namespace = PrivacyRuntimeNamespaceV1::new(
         PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
@@ -188,7 +322,7 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     )?;
     let AtomicPrivateSettlementAuthorizedWalletLegV1 {
         mut plaintext,
-        inputs,
+        mut inputs,
     } = wallet;
     if plaintext.leg_ordinal != ordinal
         || plaintext.asset_definition_id != governance.body.asset_definition_id
@@ -196,10 +330,52 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     {
         return Err(E::Binding);
     }
-    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     // Private construction state only. The fully bound public statement is validated below
-    // after its real nullifiers, encrypted outputs, successor root and capsule exist.
+    // after its real nullifiers, encrypted outputs and capsule exist. The leg anchors at
+    // the authenticated cut's head, the newest root this wallet has verified. Validators
+    // append its outputs to whatever head is current when the bundle finalizes.
+    let account_funding = if let Some(batch) = &plaintext.account_batch {
+        let opening = plaintext.inputs.first().ok_or(E::Binding)?;
+        let temporary =
+            crate::privacy_engines::proof_managed_accumulator::private_settlement_funding_path_v1(
+                namespace,
+                pool.tree_size,
+                pool.leaf,
+                &pool.ommers,
+                pool.root,
+                opening.commitment,
+            )?;
+        if inputs[0].leaf_position != temporary.position
+            || inputs[0].authentication_path != temporary.path
+        {
+            return Err(E::Binding);
+        }
+        if plaintext.inputs.get(1).is_some_and(|note| note.active) {
+            temporary
+                .update_prior_path(inputs[1].leaf_position, &mut inputs[1].authentication_path)?;
+        }
+        Some(
+            iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1 {
+                batch_digest: Hash::new(
+                    batch
+                        .authorization_for_pools(manifest.legs.iter().map(|leg|(leg.route,leg.pool_id)))
+                        .map_err(|_| E::Binding)?,
+                ),
+                commitment: opening.commitment,
+                retirement_nonce: iroha_data_model::nexus::account_bridge::PrivateSettlementAccountTicketSecretV1::new(
+                    zeroize::Zeroizing::new(plaintext.outputs.first().ok_or(E::Binding)?.note.blinding)
+                ).map_err(|_|E::Binding)?.retirement_nonce(plaintext.network_id),
+                root: temporary.root,
+                position: temporary.position,
+                path: temporary.path,
+            },
+        )
+    } else {
+        None
+    };
     let mut statement = PrivateSettlementProofStatementV1 {
+        account_funding,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),
@@ -210,10 +386,8 @@ pub fn prepare_atomic_private_settlement_leg_v1(
         authority_context_height: cut.height(),
         pool_id: pool.pool_id,
         asset_binding_commitment: leg.asset_binding_commitment,
-        old_root: pool.root,
-        new_root: PrivacyRootV1::new([0; 32]),
-        old_epoch: pool.epoch,
-        new_epoch: pool.epoch.checked_add(1).ok_or(E::Binding)?,
+        anchor_root: pool.root,
+        anchor_epoch: pool.epoch,
         nullifiers: Vec::new(),
         output_commitments: Vec::new(),
         encrypted_outputs: Vec::new(),
@@ -227,7 +401,7 @@ pub fn prepare_atomic_private_settlement_leg_v1(
         reimbursement_leg_ordinal: manifest.reimbursement_leg_ordinal,
         expiry_height: manifest.expiry_height,
     };
-    prepare_input_openings_from_bound_context_v1(manifest, ordinal, &mut plaintext.inputs)?;
+    prepare_input_openings_from_bound_context_v1(manifest.into(), ordinal, &mut plaintext.inputs)?;
     for (opening, secret) in plaintext.inputs.iter().zip(&inputs) {
         if derive_note_authority_v1(&secret.spending_secret).map_err(|_| E::Binding)?
             != opening.spending_authority
@@ -275,19 +449,13 @@ pub fn prepare_atomic_private_settlement_leg_v1(
         cut.verify_output_absent(*commitment)
             .map_err(|_| E::Binding)?;
     }
-    let successor = append_proof_managed_commitments_v1(
-        namespace,
-        pool.tree_size,
-        pool.leaf,
-        &pool.ommers,
-        pool.root,
-        &statement.output_commitments,
-    )?;
-    statement.new_root = successor.root;
     plaintext
         .validate_against_proof_intent(manifest)
         .map_err(|_| E::Binding)?;
     let canonical = Zeroizing::new(norito::encode_canonical(&plaintext).map_err(|_| E::Encoding)?);
+    if canonical.len() != plaintext_bytes {
+        return Err(E::Binding);
+    }
     let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
         &canonical,
         PrivateSettlementAuditAadV1 {
@@ -305,7 +473,6 @@ pub fn prepare_atomic_private_settlement_leg_v1(
             audit_key_epoch: policy.body.key_epoch,
             plaintext_commitment: statement.audit_plaintext_commitment,
         },
-        padding,
         policy,
         &mut rand::rngs::SysRng,
     )?;
@@ -344,3 +511,7 @@ pub fn prepare_atomic_private_settlement_leg_v1(
         },
     )?)
 }
+
+#[cfg(test)]
+#[path = "preparation/received_proof.rs"]
+mod received_proof;

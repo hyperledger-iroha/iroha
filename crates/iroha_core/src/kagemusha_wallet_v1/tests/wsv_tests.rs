@@ -18,6 +18,12 @@ use iroha_executor_data_model::permission::asset_definition::CanManageKagemushaW
 use iroha_primitives::numeric::{Numeric, NumericSpec, Quantity};
 use mv::storage::StorageReadOnly as _;
 
+#[path = "redemption.rs"]
+mod redemption;
+
+#[path = "held_fee_recovery.rs"]
+mod held_fee_recovery;
+
 #[path = "spartan_registry.rs"]
 mod spartan_registry;
 
@@ -844,13 +850,56 @@ fn unavailable_production_artifacts_retain_local_deferral_and_no_activation() {
 
 #[test]
 fn production_suffix_actions_are_refused_without_wallet_effects_or_proof_work() {
+    assert_suffix_refusal(false);
+}
+
+#[test]
+fn indexed_ledger_keeps_the_production_suffix_refusal() {
+    assert_suffix_refusal(true);
+}
+
+fn assert_suffix_refusal(indexed: bool) {
+    use iroha_data_model::block::consensus::SumeragiRootScope;
     use iroha_data_model::isi::{
         error::{InstructionExecutionError, InvalidParameterError},
         kagemusha_wallet::{KagemushaWalletLedgerActionV1 as Action, KagemushaWalletLedgerV1},
     };
     let memory = Memory::new();
     let mut state = world_state(&memory, true);
+    if indexed {
+        // Boxed dispatch requires the original root before it enters the selected handler.
+        // Bind the fixture's Global scope once, before the first committed wallet row.
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            crate::sumeragi::lanes::routing::test_support::metadata(SumeragiRootScope::Global),
+            state.world.sccp_committee_generations.allocation_budget(),
+        )
+        .unwrap();
+        parameters.commit();
+    }
     register(&mut state, &memory, 1).unwrap();
+    if indexed {
+        crate::runtime::activate_additions_for_testing(
+            &state.world,
+            crate::runtime::catalog::additions::KAGEMUSHA_REDEMPTION.module,
+        )
+        .unwrap();
+        let view = state.view();
+        let binding = view
+            .world
+            .runtime_selection()
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == KagemushaWalletLedgerV1::WIRE_ID)
+            .unwrap();
+        assert_eq!(
+            crate::runtime::release_catalog()
+                .unwrap()
+                .native_module(&binding.implementation),
+            Some(crate::runtime::catalog::additions::KAGEMUSHA_REDEMPTION.module)
+        );
+    }
     let actions = [
         Action::SuffixUnloadBegin {
             wallet: [2; 32],
@@ -891,14 +940,21 @@ fn production_suffix_actions_are_refused_without_wallet_effects_or_proof_work() 
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
-            let failure = instruction
-                .execute(&memory.authority, tx)
-                .expect_err("held suffix action must not enter its proof or payout handler");
+            let failure = if indexed {
+                assert_eq!(
+                    crate::executor::root_scope::execution_root_scope(tx).unwrap(),
+                    SumeragiRootScope::Global
+                );
+                let boxed: iroha_data_model::isi::InstructionBox = instruction.into();
+                boxed.execute(&memory.authority, tx)
+            } else {
+                instruction.execute(&memory.authority, tx)
+            }.expect_err("held suffix action must not enter its proof or payout handler");
             assert!(matches!(
                 failure,
                 InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(ref message))
                     if message == "KAGEMUSHA suffix Unload is not admitted by the active ledger implementation"
-            ));
+            ), "indexed={indexed}, suffix action {index} returned {failure:?}");
             assert!(tx.borrow_execution_deferral().is_none());
             assert_eq!(tx.zk_confidential_ops_in_tx, 0);
             assert_eq!(tx.zk_verify_calls_in_tx, 0);
@@ -1416,6 +1472,13 @@ fn retained_request_normalizes_distinct_payer_completions_without_replacing_sign
 
 #[test]
 fn real_fee_payout_requires_retained_history_and_never_requires_receive() {
+    run_fee_payout(false);
+}
+#[test]
+fn indexed_fee_preserves_principal_across_retry_and_snapshot() {
+    run_fee_payout(true);
+}
+fn run_fee_payout(indexed: bool) {
     let mut memory = Memory::new();
     memory.history = true;
     let claim: KagemushaWalletFeeClaimV1 = fixture("KagemushaWalletFeeClaimV1");
@@ -1431,7 +1494,28 @@ fn real_fee_payout_requires_retained_history_and_never_requires_receive() {
         Err(Error::Unavailable)
     ));
     let history = memory.fee_inputs(&claim).unwrap();
+    let mut command = memory.active();
+    let fee = claim
+        .verify(
+            &memory.registration.scheme,
+            &history.request,
+            &history.payer,
+            &history.certificates,
+        )
+        .unwrap()
+        .fee;
+    command.amount = fee.checked_add(7).unwrap();
+    let selected = indexed.then(|| redemption::successor(&state));
     transact(&mut state, 2, |tx| {
+        if let Some(selected) = selected {
+            let activation = fixture("KagemushaWalletActivationV1");
+            activate(
+                &mut wsv::WsvLedger::new(tx, &memory.authority)?,
+                &Verifier::new(true),
+                &activation,
+            )?;
+            redemption::funded(tx, &memory, selected, &command)?;
+        }
         let mut ledger = wsv::WsvLedger::new(tx, &memory.authority)?;
         ledger.retain_credential(
             &(CredentialRecord {
@@ -1442,6 +1526,9 @@ fn real_fee_payout_requires_retained_history_and_never_requires_receive() {
         ledger.retain_request(history.request.clone())
     })
     .unwrap();
+    if indexed {
+        redemption::check(&state, &command, command.amount);
+    }
     let paid = transact(&mut state, 3, |tx| {
         pay_fee(
             &mut wsv::WsvLedger::new(tx, &memory.authority)?,
@@ -1475,6 +1562,10 @@ fn real_fee_payout_requires_retained_history_and_never_requires_receive() {
         ))
         .unwrap()
     );
+    if indexed {
+        assert_eq!(paid.amount, fee);
+        redemption::check(&state, &command, 7);
+    }
 }
 
 #[test]
@@ -2212,6 +2303,15 @@ impl suffix::SuffixTransaction for InstalledWsv<'_, '_, '_> {
 
 #[test]
 fn suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve() {
+    run_suffix_payout(false);
+}
+
+#[test]
+fn indexed_suffix_discharge_requires_a_complete_actual_payout() {
+    run_suffix_payout(true);
+}
+
+fn run_suffix_payout(indexed: bool) {
     use super::suffix_tests::{Double, build_suffix};
     use iroha_data_model::isi::kagemusha_wallet::{
         KagemushaWalletLedgerActionV1 as Action, KagemushaWalletLedgerV1,
@@ -2224,6 +2324,10 @@ fn suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve() {
     memory.balances.insert(suffix.beneficiary.clone(), 0);
     let mut state = world_state(&memory, true);
     register(&mut state, &memory, 1).unwrap();
+    let selected = indexed.then(|| redemption::successor(&state));
+    let mut command = memory.active();
+    command.wallet = suffix.wallet;
+    command.amount = suffix.terms.amount;
     let wallet_key = storage::key(storage::WALLET, suffix.scheme, suffix.wallet);
     transact(&mut state, 2, |tx| {
         let record = WalletRecord {
@@ -2235,6 +2339,9 @@ fn suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve() {
         tx.world
             .kagemusha_wallet_ledger
             .insert(wallet_key, storage::encode(&record)?);
+        if let Some(selected) = selected {
+            redemption::funded(tx, &memory, selected, &command)?;
+        }
         Ok(())
     })
     .unwrap();
@@ -2287,6 +2394,9 @@ fn suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve() {
         )
     })
     .unwrap();
+    if indexed {
+        redemption::check(&state, &command, command.amount);
+    }
     // Appends commit in reverse order, each in its own block.
     transact(&mut state, 4, |tx| {
         suffix::append(
@@ -2309,6 +2419,9 @@ fn suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve() {
         }),
         Err(Error::Unavailable)
     ));
+    if indexed {
+        redemption::check(&state, &command, command.amount);
+    }
     transact(&mut state, 5, |tx| {
         suffix::append(
             &mut installed(tx, &relayer)?,
@@ -2318,6 +2431,9 @@ fn suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve() {
         )
     })
     .unwrap();
+    if indexed {
+        redemption::check(&state, &command, command.amount);
+    }
     let reserve_before = balance(&state, &memory, &memory.registration.reserve);
     let account_before = balance(&state, &memory, &suffix.account);
     let payout = transact(&mut state, 6, |tx| {
@@ -2365,6 +2481,9 @@ fn suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve() {
         balance(&state, &memory, &suffix.beneficiary),
         quantity(suffix.terms.online_charge)
     );
+    if indexed {
+        redemption::check(&state, &command, 0);
+    }
     let view = state.view();
     let world = view.world.kagemusha_wallet_ledger();
     assert_eq!(
@@ -2385,4 +2504,99 @@ fn suffix_unload_stages_route_stage_and_pay_once_through_the_real_reserve() {
             .map(Vec::as_slice))
         .is_err()
     );
+}
+
+/// Exercise a runtime handoff while the registered reserve backs a real WSV Load.
+/// The test verifier supplies the package verdict. No proof validity or finality is inferred.
+/// Keep the State in this fixture. Both checks borrow the same World across payout and retry.
+pub(crate) fn with_funded_redemption<T>(
+    next_height: u64,
+    handoff: impl FnOnce(&State) -> T,
+    after_drain: impl FnOnce(&State, T),
+) {
+    use iroha_data_model::isi::kagemusha_wallet::{
+        KagemushaWalletLedgerActionV1 as Action, KagemushaWalletLedgerV1,
+    };
+
+    let mut memory = Memory::new();
+    let mut command = memory.active();
+    let claim: KagemushaWalletUnloadClaimV1 = fixture("KagemushaWalletUnloadClaimV1");
+    command.amount = claim.verify(&memory.registration.scheme).unwrap().amount;
+    let KagemushaWalletUnloadChargeV1::Quoted { quote, beneficiary } = &claim.charge else {
+        panic!("expected the charged Unload fixture")
+    };
+    let charge = quote.body.online_charge;
+    assert!(charge > 0 && charge < command.amount);
+    assert_eq!(claim.account, memory.authority);
+    assert_ne!(&claim.account, beneficiary);
+    memory.balances.entry(beneficiary.clone()).or_insert(0);
+    let mut state = world_state(&memory, true);
+    register(&mut state, &memory, 1).unwrap();
+    let selected = redemption::successor(&state);
+    let reserve = &memory.registration.reserve;
+    let reserve_before = balance(&state, &memory, reserve);
+    let payer_before = balance(&state, &memory, &claim.account);
+    let beneficiary_before = balance(&state, &memory, beneficiary);
+    let quantity = |value| {
+        Quantity::from_canonical_numeric(Numeric::new(value, memory.registration.asset.scale))
+            .unwrap()
+    };
+    let principal = quantity(command.amount);
+    let activation = fixture("KagemushaWalletActivationV1");
+    transact(&mut state, 2, |tx| {
+        activate(
+            &mut wsv::WsvLedger::new(tx, &memory.authority)?,
+            &Verifier::new(true),
+            &activation,
+        )?;
+        redemption::funded(tx, &memory, selected, &command)
+    })
+    .unwrap();
+    let backed = |state: &State| {
+        redemption::check(state, &command, command.amount);
+        assert_eq!(
+            balance(state, &memory, reserve),
+            reserve_before.checked_add(&principal).unwrap()
+        );
+        assert_eq!(
+            balance(state, &memory, &claim.account),
+            payer_before.checked_sub(&principal).unwrap()
+        );
+        assert_eq!(balance(state, &memory, beneficiary), beneficiary_before);
+    };
+    backed(&state);
+    let result = handoff(&state);
+    backed(&state);
+
+    let unload = KagemushaWalletLedgerV1::new(
+        command.scheme,
+        Action::Unload(claim.to_canonical_bytes().unwrap()),
+    )
+    .into();
+    let redeem = |tx: &mut StateTransaction<'_, '_>| {
+        assert!(crate::runtime::resolve_executing(tx, &unload)?.is_some());
+        pay_unload(
+            &mut wsv::WsvLedger::new(tx, &memory.authority)?,
+            &Verifier::new(true),
+            &claim,
+        )
+    };
+    let paid = transact(&mut state, next_height, redeem).unwrap();
+    let settled = |state: &State| {
+        redemption::check(state, &command, 0);
+        assert_eq!(balance(state, &memory, reserve), reserve_before);
+        assert_eq!(
+            balance(state, &memory, &claim.account),
+            payer_before.checked_sub(&quantity(charge)).unwrap()
+        );
+        assert_eq!(
+            balance(state, &memory, beneficiary),
+            beneficiary_before.checked_add(&quantity(charge)).unwrap()
+        );
+    };
+    settled(&state);
+    let retry = transact(&mut state, next_height + 1, redeem).unwrap();
+    assert_eq!(retry, paid);
+    settled(&state);
+    after_drain(&state, result);
 }

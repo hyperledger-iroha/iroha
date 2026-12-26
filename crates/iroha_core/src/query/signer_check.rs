@@ -382,29 +382,59 @@ pub fn validate_account_transaction_envelope_v1(payload: &TransactionPayload) ->
             return Err(Error::Transaction);
         }
         let frame = bounded_frame(payload)?;
-        let payload = norito::decode_canonical::<TransactionPayload>(&frame)
+        let mut payload = norito::decode_canonical::<TransactionPayload>(&frame)
             .map_err(|_| Error::Transaction)?;
+        // The payload carries no key, and a signed transaction carries its authority's witness.
+        // Every account ID is 50 bytes and every Ed25519 witness has one layout, so the
+        // placeholder key's account and witness give the exact canonical envelope layout.
+        let placeholder = envelope_placeholder_key();
+        payload.authority = AccountId::new(placeholder.clone());
         let builder = TransactionBuilder::from_payload(payload).map_err(|_| Error::Transaction)?;
         // The ordinary builder has no multisig authorization. A single Ed25519 signature is
         // always 64 bytes, so this private, invalid placeholder has its exact canonical layout.
         // Neither this synthetic transaction nor its bytes may escape as signing authority.
         let entry = TransactionEntrypoint::External(
-            builder.build_with_signature(Signature::from_bytes(&[0; 64])),
+            builder
+                .try_build_with_signature(Signature::from_bytes(&[0; 64]), placeholder)
+                .map_err(|_| Error::Transaction)?,
         );
         bounded_entry(&entry).map(|_| ())
     })
 }
 
+/// The Ed25519 key whose account and witness stand in for an authority's own when only the
+/// signed envelope's layout is counted. It authorizes nothing. Its seed is a fixed public
+/// constant: key generation refuses an all-zero Ed25519 seed.
+fn envelope_placeholder_key() -> &'static iroha_crypto::PublicKey {
+    static KEY: std::sync::LazyLock<iroha_crypto::PublicKey> = std::sync::LazyLock::new(|| {
+        iroha_crypto::KeyPair::from_seed(vec![0x01; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone()
+    });
+    &KEY
+}
+
 /// The first-release native profile has one Ed25519 account and no algorithm fallback.
 pub fn validate_native_signatory_v1(authority: &AccountId) -> Result<(), Error> {
-    if authority
-        .try_signatory()
-        .and_then(|key| key.try_algorithm().ok())
-        != Some(Algorithm::Ed25519)
-    {
+    if authority.single_key_algorithm() != Ok(Algorithm::Ed25519) {
         return Err(Error::Transaction);
     }
     Ok(())
+}
+
+/// The signer key of a native signed transaction: its single-key authority witness after steps
+/// W1 to W4 (`specs/account_id_commitment.md` sections 5.2 and 5.3). No key is read from the
+/// authority ID or from an unchecked witness.
+pub(crate) fn native_signer_key(
+    signed: &SignedTransaction,
+) -> Result<iroha_crypto::PublicKey, Error> {
+    let bound = signed
+        .bound_authority_witness()
+        .map_err(|_| Error::Transaction)?;
+    bound
+        .view()
+        .single_public_key()
+        .map_err(|_| Error::Transaction)
 }
 
 /// Retain the exact native External frame without cloning the borrowed signed graph.
@@ -435,11 +465,26 @@ pub(crate) fn native_signed_transaction_frame_within_attempt_v1(
 fn validate_native_signed_profile_v1(
     signed: &SignedTransaction,
 ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
-    validate_native_signatory_v1(signed.authority())?;
+    // The signed profile's algorithm is the bound single key's (`specs/account_id_commitment.md`
+    // sections 5.2 and 5.3): steps W1 to W4 and W2b (no bundle on a single-key authority) run
+    // first, so neither the ID's algorithm nor the unsigned bundle's presence is read. An
+    // unsigned payload has no witness; `validate_native_signatory_v1` reads its ID instead.
+    // The borrowed referenced keys refuse a multisig without allocating its member list
+    // (review round 3A, A5).
+    if !matches!(
+        signed
+            .bound_authority_witness()
+            .and_then(|bound| bound.referenced_keys()),
+        Ok(iroha_data_model::transaction::ReferencedKeys::Single {
+            algorithm: Algorithm::Ed25519,
+            ..
+        })
+    ) {
+        return Err(Error::Transaction.into());
+    }
     if signed.network_id().is_none()
         || signed.time_to_live().is_none()
         || signed.attachments().is_some()
-        || signed.multisig_signatures().is_some()
         || signed.payload().validate_fee_payment_intent().is_err()
     {
         return Err(Error::Transaction.into());
@@ -468,10 +513,7 @@ fn native_signed_entry_frame_within_v1(
     let hash = HashOf::try_new(signed.payload()).map_err(native_codec_attempt_error)?;
     iroha_crypto::verify_signature_borrowed(
         &signed.signature().0,
-        signed
-            .authority()
-            .try_signatory()
-            .ok_or(Error::Transaction)?,
+        &native_signer_key(signed)?,
         hash.as_ref(),
     )
     .map_err(|_| Error::Transaction)?;

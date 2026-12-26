@@ -1,8 +1,5 @@
-// Independent prechange scalar oracle for the bounded auxiliary replay optimization.
-//
-// This test-only oracle preserves the source13 recurrences verbatim. It is not
-// a production compatibility path. The saved numeric recurrence is also independent
-// of the new step kernel, including the material-owned event extraction.
+// Independent scalar oracle for the current bounded auxiliary replay.
+// The numeric recurrence also uses independent material-owned event extraction.
 
 fn scalar_reference_v1(
     material: &ZkX509Rfc5280StarkBaseMaterialV1,
@@ -110,13 +107,23 @@ fn scalar_reference_v1(
             };
             if gate == F::ONE {
                 let child_count = if table { row[BASE_D] } else { row[BASE_G] };
-                product = product.mul(grammar_ordinal_factor_v1(
-                    row[BASE_DOCUMENT],
-                    row[BASE_PARENT],
-                    row[BASE_CHILD],
-                    child_count,
-                    lane,
-                    challenges,
+                // Independent scalar layout of the domain-95 child and TLV span.
+                product = product.mul(compress_tuple_v1(
+                    [
+                        F(95),
+                        row[BASE_DOCUMENT],
+                        row[BASE_PARENT],
+                        row[BASE_CHILD],
+                        child_count,
+                        row[BASE_START],
+                        row[BASE_CONTENT_END],
+                        F::ZERO,
+                        F::ZERO,
+                        F::ZERO,
+                        F::ZERO,
+                        F::ZERO,
+                    ],
+                    challenges.tuple[lane],
                 ));
             }
             values.push(if after_column { product } else { before });
@@ -257,10 +264,17 @@ fn scalar_reference_v1(
         )?;
         let fixed = material.fixed_row(row_index)?;
         let query_gate = if lookup.node {
+            // One signatureValue node per active signature group. Derive this
+            // from the fixed schedule independently of the replay's IS_WRITE
+            // cell, which the signature AIR constrains to first * active.
+            let signature_node = fixed[ZkX509Rfc5280StarkFamilyV1::SignatureScalar as usize]
+                .mul(fixed[FIX_LOCAL_FIRST])
+                .mul(row[BASE_ACTIVE]);
             serial_gate
                 .add(output_source_node_query_gate_v1(&row, &fixed))
                 .add(path_len::node_query_gate(&row, &fixed))
                 .add(copy_census::node_query_gate(&row, &fixed))
+                .add(signature_node)
         } else {
             row[BASE_SERIAL_BYTE_QUERY_ACTIVE]
         };
@@ -323,7 +337,7 @@ fn scalar_reference_v1(
 }
 
 #[test]
-#[ignore = "complete280-column prechange scalar/batch parity; run optimized"]
+#[ignore = "complete 280-column independent scalar/batch parity; run optimized"]
 fn rfc_auxiliary_batch_matches_independent_scalar_for_all_280_columns() {
     let trace = canonical_trace_v1();
     let material = build_zk_x509_rfc5280_stark_base_material_v1(&trace).unwrap();

@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import secrets
 import shlex
 import shutil
@@ -226,7 +227,8 @@ def _stat_unchanged(before: os.stat_result, after: os.stat_result) -> bool:
     )
 
 
-def _bounded_relative_path(relative: str) -> None:
+def _bounded_relative_path(relative: str) -> Path:
+    """Validate the snapshot bounds and return the parsed path for the caller."""
     candidate = Path(relative)
     if (
         not relative
@@ -236,6 +238,7 @@ def _bounded_relative_path(relative: str) -> None:
         or len(relative.encode("utf-8", "surrogateescape")) > _MAX_TREE_PATH_BYTES
     ):
         raise ValueError(f"unsafe or over-limit snapshot path: {relative!r}")
+    return candidate
 
 
 _DIRECTORY_FLAGS = (
@@ -322,6 +325,10 @@ def _open_child_directory_at(
     display: Path | str,
 ) -> int:
     descriptor = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+    # O_DIRECTORY already verified the type at open. A previously observed
+    # entry still needs the full metadata comparison against this descriptor.
+    if before is None and _DIRECTORY_FLAGS & getattr(os, "O_DIRECTORY", 0):
+        return descriptor
     opened = os.fstat(descriptor)
     if not stat.S_ISDIR(opened.st_mode) or (
         before is not None and not _stat_unchanged(before, opened)
@@ -332,8 +339,7 @@ def _open_child_directory_at(
 
 
 def _open_relative_parent_fd(root_fd: int, relative: str) -> tuple[int, str]:
-    _bounded_relative_path(relative)
-    parts = Path(relative).parts
+    parts = _bounded_relative_path(relative).parts
     descriptor = os.dup(root_fd)
     try:
         for component in parts[:-1]:
@@ -349,8 +355,7 @@ def _open_relative_parent_fd(root_fd: int, relative: str) -> tuple[int, str]:
 
 
 def _ensure_relative_parent_fd(root_fd: int, relative: str) -> tuple[int, str]:
-    _bounded_relative_path(relative)
-    parts = Path(relative).parts
+    parts = _bounded_relative_path(relative).parts
     descriptor = os.dup(root_fd)
     try:
         for component in parts[:-1]:
@@ -1893,8 +1898,8 @@ def git_index_entries(
             relative = encoded_path.decode("utf-8", "surrogateescape")
         except (ValueError, UnicodeError) as error:
             raise ValueError("malformed Git index inventory") from error
-        _bounded_relative_path(relative)
-        if (not Path(relative).parts or str(Path(relative)) != relative
+        candidate = _bounded_relative_path(relative)
+        if (not candidate.parts or str(candidate) != relative
                 or mode not in ("100644", "100755", "120000", "160000")
                 or stage_text not in ("0", "1", "2", "3")
                 or not _valid_git_oid(oid)
@@ -1909,8 +1914,8 @@ def git_index_entries(
 
 def _valid_git_oid(value: str) -> bool:
     return (isinstance(value, str) and len(value) in (40, 64)
-            and all(character in "0123456789abcdef" for character in value)
-            and any(character != "0" for character in value))
+            and re.fullmatch("[0-9a-f]+", value) is not None
+            and value != "0" * len(value))
 
 
 @contextmanager
@@ -1984,8 +1989,8 @@ def _source_fingerprint_fd(
     with ExitStack() as witnesses:
         records = {}
         for relative, oid in sorted(gitlinks.items()):
-            _bounded_relative_path(relative)
-            if not Path(relative).parts or str(Path(relative)) != relative or not _valid_git_oid(oid):
+            candidate = _bounded_relative_path(relative)
+            if not candidate.parts or str(candidate) != relative or not _valid_git_oid(oid):
                 raise ValueError(f"invalid local gitlink object identity: {relative}")
             records[relative] = witnesses.enter_context(
                 _uninitialized_gitlink_record(root_fd, relative, oid)
@@ -2358,6 +2363,23 @@ def normalized_cargo_args(raw: Sequence[str], jobs: int) -> list[str]:
     if cargo_args[0] not in ("build", "check", "test"):
         raise ValueError("Cargo subcommand must be build, check, or test")
     separator = cargo_args.index("--") if "--" in cargo_args else len(cargo_args)
+    # Canonicalize Cargo's short manifest selector before both confinement and
+    # snapshot remapping. Only value-free flags can precede m in a cluster.
+    expanded = []
+    for argument in cargo_args[:separator]:
+        if argument.startswith("-") and not argument.startswith("--"):
+            short = argument[1:].lstrip("vqr")
+            if short.startswith("m"):
+                flags = argument[:-len(short)]
+                if flags != "-":
+                    expanded.append(flags)
+                expanded.append("--manifest-path")
+                if short[1:]:
+                    expanded.append(short[1:].removeprefix("="))
+                continue
+        expanded.append(argument)
+    cargo_args = expanded + cargo_args[separator:]
+    separator = len(expanded)
     cargo_controls = cargo_args[:separator]
     if "--locked" not in cargo_controls:
         cargo_args.insert(1, "--locked")
@@ -2392,6 +2414,22 @@ def normalized_cargo_args(raw: Sequence[str], jobs: int) -> list[str]:
         additions.extend(["--jobs", str(jobs)])
     cargo_args[separator:separator] = additions
     return cargo_args
+
+
+def relative_cargo_manifest(value: str, root: Path) -> Path:
+    """Confine the manifest and its target while retaining Cargo's source directory."""
+    manifest = root / value
+    # Cargo resolves package sources relative to the directory of Cargo.toml,
+    # even when the file is a symlink to a shared manifest elsewhere.
+    directory = manifest.parent.resolve()
+    resolved_root = root.resolve()
+    if not (
+        directory.is_relative_to(resolved_root)
+        and manifest.resolve().is_relative_to(resolved_root)
+        and manifest.is_file()
+    ):
+        raise ValueError("--manifest-path must name a manifest inside the repository")
+    return directory.relative_to(resolved_root) / manifest.name
 
 
 def validate_cargo_controls(
@@ -2430,16 +2468,18 @@ def validate_cargo_controls(
             argument.startswith(option + "=") for argument in controls
         ):
             raise ValueError(f"Cargo controls require exactly one {option}")
+    manifest_seen = False
     index = 0
     while index < len(controls):
         argument = controls[index]
         if argument in (
             "--artifact-dir",
+            "--build-dir",
             "--config",
             "--lockfile-path",
             "--target-dir",
         ) or argument.startswith(
-            ("--artifact-dir=", "--config=", "--lockfile-path=", "--target-dir=")
+            ("--artifact-dir=", "--build-dir=", "--config=", "--lockfile-path=", "--target-dir=")
         ):
             option = argument.split("=", 1)[0]
             raise ValueError(f"{option} is controlled by the profiler")
@@ -2453,7 +2493,7 @@ def validate_cargo_controls(
             validate_target_triple(argument.split("=", 1)[1])
         if argument == "--manifest-path":
             index += 1
-            if index == len(controls) or controls[index].startswith("-"):
+            if index == len(controls) or not controls[index] or controls[index].startswith("-"):
                 raise ValueError("--manifest-path requires a path value")
             value = controls[index]
         elif argument.startswith("--manifest-path="):
@@ -2468,14 +2508,10 @@ def validate_cargo_controls(
                 )
             index += 1
             continue
-        manifest = Path(value)
-        if not manifest.is_absolute():
-            manifest = root / manifest
-        manifest = manifest.resolve()
-        if not resolve_inside(manifest, root) or not manifest.is_file():
-            raise ValueError(
-                "--manifest-path must name a manifest inside the repository"
-            )
+        if manifest_seen:
+            raise ValueError("multiple Cargo manifest selectors")
+        relative_cargo_manifest(value, root)
+        manifest_seen = True
         index += 1
     for argument in cargo_args[separator + 1 :]:
         if exposes_caller_root(argument):
@@ -2496,18 +2532,12 @@ def cargo_execution_args(
         argument = execution[index]
         if argument == "--manifest-path":
             value_index = index + 1
-            manifest = Path(execution[value_index])
-            if not manifest.is_absolute():
-                manifest = caller_root / manifest
-            relative = manifest.resolve(strict=True).relative_to(caller_root)
+            relative = relative_cargo_manifest(execution[value_index], caller_root)
             execution[value_index] = str(source_root / relative)
             index += 2
             continue
         if argument.startswith("--manifest-path="):
-            manifest = Path(argument.split("=", 1)[1])
-            if not manifest.is_absolute():
-                manifest = caller_root / manifest
-            relative = manifest.resolve(strict=True).relative_to(caller_root)
+            relative = relative_cargo_manifest(argument.split("=", 1)[1], caller_root)
             execution[index] = f"--manifest-path={source_root / relative}"
         index += 1
     return execution

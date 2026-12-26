@@ -399,8 +399,8 @@ fn payload_decode_refusal_retains_available_owner_without_negative_cache() {
             assert_eq!(std::ptr::from_ref(block.source()), source);
             assert_eq!(block.payload().as_slice().as_ptr(), payload);
             assert!(block.admitted_to(&budget));
-            // Every refusal retains both original workspace controls. Only
-            // a completed leaf owns the additional exact signature control.
+            // Every refusal retains both original workspace controls. A completed
+            // leaf also owns its signature control and original refund route.
             let attempt = worker.signature_decode.as_ref().unwrap();
             assert_eq!(attempt.block_hash, hash);
             assert_eq!(attempt.source, block);
@@ -436,7 +436,11 @@ fn payload_decode_refusal_retains_available_owner_without_negative_cache() {
             }
             assert_eq!(
                 budget.reserved_bytes(),
-                retained + decoder_controls + usize::from(signatures_completed) * signature_control
+                retained
+                    + decoder_controls
+                    + usize::from(signatures_completed)
+                        * (signature_control
+                            + iroha_allocation::RetainedAttemptCredits::allocation_layout().size())
             );
         }
         drop(epoch);
@@ -1181,6 +1185,166 @@ fn prepared_block_moves_original_graph_and_rejects_replaced_shared_control() {
     });
 }
 
+fn changed_execution_metadata(original: &SignedBlock) -> SignedBlock {
+    let mut changed = original.clone();
+    changed
+        .set_execution_outputs(
+            changed.execution_outputs().to_vec(),
+            changed.committed_fragment_count().unwrap() + 1,
+            changed.fastpq_transcripts().clone(),
+            changed.axt_envelopes().unwrap_or_default().to_vec(),
+            changed.axt_policy_snapshot().cloned().unwrap_or_default(),
+            changed
+                .axt_transitioned_dataspaces()
+                .cloned()
+                .unwrap_or_default(),
+            &iroha_data_model::block::output_budget::ExecutionOutputLimits {
+                max_outputs: u32::MAX,
+                max_output_bytes: u64::MAX,
+                max_total_output_bytes: u64::MAX,
+                max_executed_wire_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+    changed
+}
+
+#[test]
+fn publication_refuses_durable_substitution_with_identical_header_and_certificate() {
+    use iroha_data_model::block::SharedSignedBlock;
+
+    with_worker(|chain, worker, _, events| {
+        let (body, qc) = executed(chain, worker);
+        let overlay = original_overlay(worker);
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let staged = worker.context.staging.get(&qc.block_hash).unwrap();
+        let changed = changed_execution_metadata(staged.executed.as_ref());
+        assert_eq!(changed.header(), staged.executed.header());
+        assert_eq!(
+            changed.commit_certificate(),
+            staged.executed.commit_certificate()
+        );
+        assert_ne!(
+            changed.executed_block_wire_identity().unwrap(),
+            staged.executed.executed_block_wire_identity().unwrap()
+        );
+        let substitute = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+            .unwrap()
+            .initialize(changed);
+        chain.kura().store_block(substitute).unwrap();
+        let error = worker
+            .commit(&body, &qc)
+            .expect_err("durable output substitution");
+        assert!(error.to_string().contains("durable block"), "{error}");
+        assert_eq!(original_overlay(worker), overlay);
+        assert_eq!(worker.state.committed_height(), 1);
+        assert!(events.try_recv().is_err());
+    });
+}
+
+#[test]
+fn kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope() {
+    use crate::{kura::INDEX_TREE_REUSES, sumeragi::block_store::PreparedIndexWitness};
+    use iroha_data_model::block::SharedSignedBlock;
+    use norito::core::{DecodeFlagsGuard, EncodeWorkLimits, with_bounded_encode_work};
+
+    with_worker(|chain, worker, blocks, _| {
+        let (body, qc) = executed(chain, worker);
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let PublicationPhase::Prepared {
+            staged,
+            prepared_wire,
+            ..
+        } = &worker.live.as_ref().unwrap().phase
+        else {
+            panic!("original prepared owner");
+        };
+        let block = &staged.executed;
+        let witness = |block| PreparedIndexWitness {
+            block,
+            prepared: prepared_wire,
+            checked: None,
+            proposal: None,
+        };
+        let independent = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+            .unwrap()
+            .initialize(block.as_ref().clone());
+        assert_eq!(
+            independent.encode_wire().unwrap(),
+            block.encode_wire().unwrap()
+        );
+        assert!(witness(block).covers(block));
+        assert!(!witness(block).covers_structure(block));
+        assert!(!witness(block).covers(&independent));
+        assert!(!witness(&independent).covers(&independent));
+        {
+            let _flags = DecodeFlagsGuard::enter(0);
+            assert!(!witness(block).covers(block));
+        }
+        norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+            || assert!(!witness(block).covers(block)),
+        );
+        with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_frame_bytes: 4096,
+                max_byte_visits: 4096,
+                max_operations: 4096,
+                max_depth: 64,
+            },
+            || {
+                assert!(!witness(block).covers(block));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        INDEX_TREE_REUSES.set(0);
+        blocks.append(&body, &qc).unwrap();
+        assert_eq!(INDEX_TREE_REUSES.get(), 1);
+        let kura = chain.kura();
+        let hash = block.network_input_hashes().next().unwrap();
+        let heights = kura.get_block_heights_by_entrypoint_hash(hash).unwrap();
+        assert_eq!(
+            heights,
+            std::collections::BTreeSet::from([std::num::NonZeroUsize::new(2).unwrap()])
+        );
+
+        let proposal = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+            .unwrap()
+            .initialize(block.canonical_resultless_proposal().unwrap());
+        assert_eq!(proposal.hash(), block.hash());
+        assert!(matches!(
+            kura.store_block_with_index_witness(proposal, Some(witness(block))),
+            Err(crate::kura::Error::CanonicalBlockWireMismatch { height: 2 })
+        ));
+        assert_eq!(INDEX_TREE_REUSES.get(), 1);
+        assert_eq!(
+            kura.get_block_heights_by_entrypoint_hash(hash).unwrap(),
+            heights
+        );
+
+        // Each exact durable retry still compares the canonical bytes. A
+        // public store and a byte-identical new allocation both rehash.
+        kura.store_block(block.clone()).unwrap();
+        kura.store_block_with_index_witness(independent.clone(), Some(witness(block)))
+            .unwrap();
+        assert_eq!(INDEX_TREE_REUSES.get(), 1);
+        assert_eq!(
+            kura.get_block_heights_by_entrypoint_hash(hash).unwrap(),
+            heights
+        );
+        kura.store_block_with_index_witness(block.clone(), Some(witness(block)))
+            .unwrap();
+        assert_eq!(INDEX_TREE_REUSES.get(), 2);
+        assert_eq!(
+            kura.get_block_heights_by_entrypoint_hash(hash).unwrap(),
+            heights
+        );
+        worker.commit(&body, &qc).unwrap();
+    });
+}
+
 #[test]
 fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append() {
     use iroha_data_model::block::SharedSignedBlock;
@@ -1227,26 +1391,7 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
 
         // Only the wire identity distinguishes this change to result metadata:
         // the signed proposal, certificate and both Merkle commitments still match.
-        let mut changed = staged.executed.as_ref().clone();
-        changed
-            .set_execution_outputs(
-                changed.execution_outputs().to_vec(),
-                changed.committed_fragment_count().unwrap() + 1,
-                changed.fastpq_transcripts().clone(),
-                changed.axt_envelopes().unwrap_or_default().to_vec(),
-                changed.axt_policy_snapshot().cloned().unwrap_or_default(),
-                changed
-                    .axt_transitioned_dataspaces()
-                    .cloned()
-                    .unwrap_or_default(),
-                &iroha_data_model::block::output_budget::ExecutionOutputLimits {
-                    max_outputs: u32::MAX,
-                    max_output_bytes: u64::MAX,
-                    max_total_output_bytes: u64::MAX,
-                    max_executed_wire_bytes: u64::MAX,
-                },
-            )
-            .unwrap();
+        let changed = changed_execution_metadata(staged.executed.as_ref());
         assert_eq!(
             changed.commit_certificate(),
             staged.executed.commit_certificate()
@@ -1293,9 +1438,57 @@ fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_
             durable.measurement().0,
             &restored.executed
         ));
+        for _ in 0..2 {
+            assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+            let retry = staging.get(&qc.block_hash).unwrap();
+            let receipt = staging.appended_identity(&retry).unwrap();
+            assert_eq!(receipt.measurement().1, measured);
+            assert!(SharedSignedBlock::ptr_eq(
+                receipt.measurement().0,
+                &restored.executed
+            ));
+        }
         worker.commit(&body, &qc).unwrap();
         assert_eq!(worker.state.committed_height(), 2);
     });
+}
+
+#[test]
+fn restaging_cannot_create_or_resurrect_an_append_measurement() {
+    for metered_prepare in [false, true] {
+        with_worker(move |chain, worker, blocks, _| {
+            let (body, qc) = executed(chain, worker);
+            let staging = worker.context.staging.clone();
+            assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+            let staged = staging.get(&qc.block_hash).unwrap();
+            assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+            assert!(staging.appended_identity(&staged).is_none());
+            blocks.append(&body, &qc).unwrap();
+            assert!(staging.appended_identity(&staged).is_some());
+            if metered_prepare {
+                let PublicationPhase::Prepared { prepared_wire, .. } =
+                    &worker.live.as_ref().unwrap().phase
+                else {
+                    panic!("original prepared owner");
+                };
+                norito::with_decode_limits_scope(
+                    norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+                    || staging.stage_prepared(staged.clone(), prepared_wire),
+                );
+            } else {
+                // Even the original allocation needs an eligible prepare.
+                staging.stage(staged.clone());
+            }
+            assert!(staging.appended_identity(&staged).is_none());
+            assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+            assert!(staging.appended_identity(&staged).is_none());
+            // Reading an already committed height does not mint a new receipt.
+            blocks.append(&body, &qc).unwrap();
+            assert!(staging.appended_identity(&staged).is_none());
+            worker.commit(&body, &qc).unwrap();
+            assert_eq!(worker.state.committed_height(), 2);
+        });
+    }
 }
 
 #[test]
@@ -1647,6 +1840,7 @@ fn original_worker_consuming_failure_halts_driver_status_without_reexecution() {
             Box::new(crypto)
         };
         let (mut kernel, _) = Kernel::start(KernelStart {
+            body_custody: crate::sumeragi::driver::custody::BodyCustody::unbounded(),
             allocation_budget: chain.state().ivm_execution_budget(),
             local: LocalParams::default(),
             init: Init {
@@ -1995,6 +2189,10 @@ fn result_encoding_capacity_retry_keeps_original_execution_and_allocation_custod
     // original-pool refusal and synchronous refund observations.
     let _state_retirement = crossbeam_epoch::pin();
     with_worker(|chain, worker, blocks, events| {
+        let queue = Arc::new(Queue::for_certified_fixture(chain.execution_time_source()));
+        let (reply, result) = mpsc::sync_channel(1);
+        worker.serve(Request::AttachQueue(Arc::clone(&queue), reply));
+        assert_eq!(result.recv().unwrap(), Ok(()));
         let block = proposal(chain, worker);
         let block_hash = block.hash(&**worker.context.crypto.as_ref().unwrap());
         let mut occupied = None;
@@ -2042,6 +2240,11 @@ fn result_encoding_capacity_retry_keeps_original_execution_and_allocation_custod
             .as_ptr();
         let witness = iroha_crypto::HashOf::new(pending.witness.wire());
         let event_count = pending.events.len();
+        let other = Arc::new(Queue::for_certified_fixture(chain.execution_time_source()));
+        let (reply, result) = mpsc::sync_channel(1);
+        worker.serve(Request::AttachQueue(other, reply));
+        assert!(result.recv().unwrap().is_err());
+        assert!(Arc::ptr_eq(worker.queue.as_ref().unwrap(), &queue));
         for _ in 0..2 {
             assert!(matches!(
                 worker.execute(&block, block_hash, false),
@@ -2074,6 +2277,10 @@ fn result_encoding_capacity_retry_keeps_original_execution_and_allocation_custod
         };
         assert!(worker.finishing.is_none());
         let live = worker.live.as_ref().unwrap();
+        assert!(Arc::ptr_eq(
+            live.publication_queue.as_ref().unwrap(),
+            &queue
+        ));
         assert_eq!(
             std::ptr::from_ref(live.overlay.as_deref().unwrap()),
             overlay
@@ -2190,11 +2397,11 @@ fn assert_certificate_allocation_retry(
                         availability_pointer = Some(bytes.as_slice().as_ptr());
                     }
                     if encoded == occupy_after_part {
-                        // The immutable block shell is admitted before consuming any original
-                        // certificate parts. Leave exactly its real layout available when this
-                        // fixture targets the later certificate-control admission boundary.
+                        // Leave room for the one signed input and block shell when
+                        // targeting the later certificate-control admission boundary.
                         let block_control = if occupy_after_part == 3 {
                             iroha_data_model::block::SharedSignedBlock::allocation_layout().size()
+                                + size_of::<iroha_crypto::HashOf<TransactionEntrypoint>>()
                         } else {
                             0
                         };
@@ -3694,8 +3901,7 @@ fn native_context_archive_failure_preserves_original_bytes_until_durable_acknowl
         worker.prepare(&block, &qc).unwrap();
         blocks.append(&block, &qc).unwrap();
         let directory = chain.kura().store_root().join("native-contexts");
-        let hidden = directory.with_extension("temporarily-unavailable");
-        std::fs::rename(&directory, &hidden).unwrap();
+        let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&directory);
         assert!(
             worker
                 .commit(&block, &qc)
@@ -3707,7 +3913,7 @@ fn native_context_archive_failure_preserves_original_bytes_until_durable_acknowl
         assert_eq!(worker.applied.0, 1);
         assert!(worker.live.as_ref().unwrap().overlay.is_none());
         let pending = worker.pending_commit.as_ref().unwrap();
-        let event_count = pending.events.len();
+        let event_count = pending.event_count();
         assert!(event_count > 0);
         assert_eq!(pending.native_contexts.canonical_bytes().as_ptr(), pointer);
         assert_eq!(pending.native_contexts.canonical_bytes(), bytes);
@@ -3733,7 +3939,7 @@ fn native_context_archive_failure_preserves_original_bytes_until_durable_acknowl
             assert_eq!(worker.applied.0, 1);
             assert!(events.try_recv().is_err());
         }
-        std::fs::rename(&hidden, &directory).unwrap();
+        unavailable.restore();
         let next = worker.commit(&block, &qc).unwrap();
         assert!(worker.pending_commit.is_none());
         assert_eq!(worker.applied, (2, qc.block_hash));
@@ -3883,6 +4089,10 @@ fn native_context_archive_preparation_refuses_foreign_pool_without_reexecuting()
 
 #[test]
 fn original_lane_policy_proposal_refusal_retains_worker_owner_and_exact_queued_retry() {
+    // Pin before the worker constructs its private State pool. Genesis
+    // retires charged generations that can otherwise be reclaimed between
+    // the two budget observations, independently of proposal construction.
+    let _state_retirement = crossbeam_epoch::pin();
     // Queue admission and proposal construction observe the same original local clock.
     let (_, time) = iroha_primitives::time::TimeSource::new_mock(Duration::from_millis(2_001));
     with_worker_from_clock(
@@ -3946,6 +4156,7 @@ fn original_lane_policy_proposal_refusal_retains_worker_owner_and_exact_queued_r
                 .to_owned();
             let budget = worker.state.ivm_execution_budget();
             let charged = budget.reserved_bytes();
+            crate::unit_test_support::exercise_fixture_reclamation();
             let returned =
                 norito::with_decode_limits_scope(limits, || worker.build(2, 0, 1 << 20, 100));
             let Err(PublicationError::Deferred(returned)) = returned else {
@@ -4296,8 +4507,13 @@ fn global_build_carries_a_transaction_of_the_payload_limit_less_the_reserve() {
         },
         privacy::PrivacyConsensusLimitsV1,
     };
-    const INCLUDABLE: u32 = 32 * 1024;
+    // The smallest committed transaction cap (`MAX_TX_BYTES_FLOOR_V1`).
+    const INCLUDABLE: u32 = 1024 * 1024;
     const MAX_BLOCK_BYTES: u32 = BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES + INCLUDABLE;
+    assert_eq!(
+        u64::from(INCLUDABLE),
+        iroha_data_model::parameter::system::MAX_TX_BYTES_FLOOR_V1
+    );
     assert_eq!(
         PAYLOAD_OVERHEAD,
         BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES as usize
@@ -4310,7 +4526,7 @@ fn global_build_carries_a_transaction_of_the_payload_limit_less_the_reserve() {
             let mut world = World::new();
             let mut limits = PrivacyConsensusLimitsV1::taira_default();
             // This small ordinary-Log fixture needs one coherent committed policy: every
-            // contained privacy byte bound also fits its 32 KiB transaction cap, and one
+            // contained privacy byte bound also fits its 1 MiB transaction cap, and one
             // maximal privacy action fits with its required context (one signer).
             let signatures = std::num::NonZeroU64::MIN;
             let action = INCLUDABLE
@@ -4325,7 +4541,9 @@ fn global_build_carries_a_transaction_of_the_payload_limit_less_the_reserve() {
             limits.max_action_bytes = action;
             limits.max_privacy_bytes_per_transaction = INCLUDABLE;
             limits.max_privacy_bytes_per_block = INCLUDABLE;
-            limits.max_statement_and_encrypted_output_bytes_per_transaction = action;
+            limits.max_statement_and_encrypted_output_bytes_per_transaction = action.min(
+                iroha_data_model::privacy::TAIRA_PRIVACY_MAX_STATEMENT_AND_ENCRYPTED_OUTPUT_BYTES_PER_TRANSACTION_V1,
+            );
             limits
                 .validate()
                 .expect("coherent small fixture privacy limits");
@@ -4741,13 +4959,7 @@ fn original_worker_world_cut_physical_allocator_refusal_retains_tail_and_publica
         assert_eq!(worker.prepare(&block, &qc).unwrap(), Some(qc.result));
         blocks.append(&block, &qc).unwrap();
         let layout = completion_observer::control_layout();
-        let (result, denied) = crate::test_allocations::refuse_one_layout_during(layout, || {
-            worker.commit(&block, &qc)
-        });
-        assert!(
-            denied,
-            "the actual publisher requested the final shell allocation"
-        );
+        let result = completion_observer::refuse_control_during(|| worker.commit(&block, &qc));
         let Err(PublicationError::Deferred(reason)) = result else {
             panic!("actual physical refusal remains retryable publication")
         };

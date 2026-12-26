@@ -909,7 +909,9 @@ impl PorProofSampleV1 {
         Ok(())
     }
 }
-/// PoR proof submitted by the provider.
+/// Signed sample commitments submitted by the provider. Authenticated live
+/// ingress separately checks the corresponding CAR leaf bytes and paths
+/// against the approved finalized pin before recording a response.
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "sorafs_manifest::por::PorProofV1")]
 #[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, JsonSerialize, PartialEq, Eq)]
@@ -1054,7 +1056,8 @@ impl From<&PorProofV1> for PorProofSigningPayloadV1 {
     }
 }
 impl PorProofV1 {
-    /// Validates the proof payload.
+    /// Validate the shape of the signed commitments. This check alone never
+    /// establishes that a provider returned the sampled bytes.
     pub fn validate(&self) -> Result<(), PorProofValidationError> {
         preflight_por_proof_len(self, POR_PROOF_MAX_CANONICAL_BYTES_V1)?;
         if self.version != POR_PROOF_VERSION_V1 {

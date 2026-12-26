@@ -54,7 +54,11 @@ and wire definitions below describe that candidate, not a claim of release or li
    both at once) makes the node abstain from signing wherever it may already have signed (§7.4 R2,
    R6). Storage that is *corrupt* halts that instance (§12.5). A safety record is never rolled back:
    record files are never restored from backups or copied (§7.4 record provenance); a rolled-back
-   record is outside the model, exactly like a second Byzantine node.
+   record is outside the model, exactly like a second Byzantine node. A node restored from an image
+   (records, installation log and block store together) therefore counts among the `f` faults.
+   SR46 (§12.5) halts it when it happens to verify one of its own signatures that its record does
+   not cover; this detection is opportunistic, it does not move the node back into the honest set,
+   and §7.4 rule 5 is the operator's remedy.
 4. **Network.** Partial synchrony: there is an unknown Global Stabilisation Time (GST) after which
    every message between honest validators is delivered within an unknown bound `Δ`. Before GST
    messages may be dropped, delayed, duplicated, reordered. Any peer (member or not) may relay,
@@ -70,16 +74,21 @@ and wire definitions below describe that candidate, not a claim of release or li
    executor MAY answer `Failed` from a local wall-clock comparison (`ClockAhead`,
    `StaleDueWork`) for a block executed with `certified = false`. This is liveness-only: it
    delays only that node's Prepare vote and is never a validity verdict.
-6. **Cryptography.** EUF-CMA signatures with aggregation. Production: BLS12-381 in the min-pk
-   setting, `iroha_crypto::Algorithm::BlsNormal` (public key = compressed G1 point, 48 bytes;
-   signature and aggregate = compressed G2 point, 96 bytes). Proof-of-possession is checked by the
-   application when a key enters a committee, so rogue-key attacks are excluded. Collision-resistant
-   `H`. The simulator uses a fake scheme with identical interfaces and provenance tracking (§13).
+6. **Cryptography.** Signed genesis fixes the initial voting suite. Section 10 governs a later NPoS handoff. The application
+   checks possession of every committee key. The simulator uses a fake scheme with identical
+   interfaces and provenance tracking (§13). Combined runtime and network qualification remain open.
 
-   **Consensus signing suite (application binding).** The current signer/verifier migration
-   is implemented; combined runtime and network qualification remain open. Production
-   signatures of kinds `0x01`–`0x05` (§3.3) and of the RS16 availability statements (§12.8) are
-   made and checked only through the consensus API `iroha_crypto::bls::consensus`. It signs
+   **ML-DSA-65.** Each public key has 1,952 bytes. Its possession proof signs the public key
+   bytes with context `iroha.sumeragi.validator-pop.v1`. Each consensus signature covers the
+   complete allowlisted preimage `P` below with context `iroha.sumeragi.consensus.v1`. The
+   certificate carries the 3,309-byte detached signatures in signer bitmap order, exactly one
+   per selected signer. The verifier checks every signature against that position's key and
+   preimage, including each timeout's own view. The native ML-DSA committee limit is 31.
+
+   **BLS-normal.** BLS12-381 uses min-pk with a compressed 48-byte G1 public key and a
+   compressed 96-byte G2 signature or aggregate. BLS signatures of kinds `0x01`–`0x05`
+   (§3.3) and of the RS16 availability statements (§12.8) use the consensus API
+   `iroha_crypto::bls::consensus`. It signs
    `m = SHA-256(P)` for an allowlisted preimage `P`, as `sk · hash_to_G2(m, DST_SIG)` with
    `DST_SIG = ASCII("BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_")`, the IETF min-pk
    proof-of-possession ciphersuite. `ConsensusDigest::from_preimage(P)` returns `SHA-256(P)` iff
@@ -119,6 +128,7 @@ and wire definitions below describe that candidate, not a claim of release or li
    |---|---|---|
    | Sumeragi kinds `0x01`–`0x05`; RS16 statements | `DST_SIG` | `SHA-256(P)`, allowlist only |
    | Consensus-key proof of possession | w3f transcript | `H("iroha:bls:pop:v1" ‖ pk)` |
+   | Parliament candidate testing consent ([§12.3](parliament_private_ballot_design.md#123-shipping-under-the-live-upgrade-foundation)) | w3f transcript | `PARLIAMENT_CANDIDATE_ACTIVATION_SIGNATURE_DOMAIN_V1` followed by the canonical Norito plan. Verify four individual signatures in roster order. |
    | P2P handshake and relay digests; Torii finality attestation; block-header signatures; `SignatureOf`; genesis signature; consensus-key lifecycle certificates; private settlement; jurisdiction; BLS account controllers; SoraFS | w3f transcript (unchanged) | unchanged bytes |
 
    Only the consensus API hashes under `DST_SIG`, so no signature obtained in another context (a
@@ -127,6 +137,14 @@ and wire definitions below describe that candidate, not a claim of release or li
    DST, and the Ethereum sync-committee verifier stays a separate verify-only API that shares only
    hash-to-curve with the consensus API. `TODO:` unify every other BLS signature on RFC 9380
    suites in a later release.
+
+   **Post-quantum status.** These signatures are classical. An adversary able to forge BLS12-381
+   could forge votes, certificates, committee handoffs, probe echoes and availability
+   authorizations, whatever algorithm accounts use. The proposed hybrid design keeps this suite
+   byte-identical and adds an ML-DSA-65 half that must also verify (exactly `q` signatures in
+   signer order per certificate), activated by a governed suite change at an epoch boundary
+   after the first release ([PQ finality](sumeragi_pq_finality.md)). Hybrid components exist,
+   but production consensus still uses BLS12-381 alone.
 7. **Execution.** `exec(S_{h−1}, B) → Valid(R, S_h) | Invalid` is a deterministic pure function of
    the committed parent state and the block; it terminates within a chain-parameter budget
    (`E_max`, enforced by gas/size limits). `R` is a 32-byte execution commitment (§4.1; for
@@ -199,11 +217,26 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    (`Init.demotion_window`; it is not a chain parameter and never changes, so every node uses the
    same window). The core holds every header of `J_h` when it enters `h`: entry requires
    `applied ≥ h − 2`, `BlockApplied` events arrive in height order and carry the applied header
-   (§6.13), and `Init` carries the last `W + 2` headers. A member `m ∈ C_h` is a *candidate*
-   if `m ∈ skipped_leaders_j` (§3.2: the leaders of views of height `j` that ended without a
-   commit) for some `j ∈ J_h`; `last(m)` = the highest such `j`. `D_h` = the candidates sorted by
-   (`last` descending, canonical index ascending), truncated to the first `f_h`. Only headers up
-   to `h − 2` are used because a node enters `h` before it necessarily holds block `h − 1` (§6.8).
+   (§6.13), and `Init` carries the last `W + 2` headers. The header of `j ∈ J_h` is *evidence*
+   if `skipped_leaders_j` has at most `f_h` entries (`skip_is_evidence`). A member `m ∈ C_h` is a
+   *candidate* if `m ∈ skipped_leaders_j` (§3.2: the leaders of views of height `j` that ended
+   without a commit) for some evidence header `j ∈ J_h`; `last(m)` = the highest such `j`. `D_h` =
+   the candidates sorted by (`last` descending, canonical index ascending), truncated to the first
+   `f_h`. Only headers up to `h − 2` are used because a node enters `h` before it necessarily holds
+   block `h − 1` (§6.8).
+   *Why the evidence test.* An idle chain proposes nothing (§6.10), so its views end in TCs and
+   the first block after it names the leaders of those views although none of them failed;
+   counting them would demote the `f` lowest canonical indices among responsive members, let
+   whoever times the first transaction choose them, and displace a crashed member from `D_h`
+   (`machine::tests::idle_demotion`). At most `f` members are faulty, so a header naming more than
+   `f` distinct members skipped an honest one, and the committed data cannot tell which: it is
+   evidence against none of them. A header naming at most `f` could come from crashed or
+   withholding leaders alone and is kept, so in executions where only faulty leaders fail `D_h` is
+   unchanged; no rule over the header alone keeps all such headers and drops more
+   (`Sumeragi.Demotion.evidence_iff`). Work arriving within the first `f` views of an idle height
+   commits the same header as a crash of those views' leaders, so they are still demoted
+   (`idle_arrival_within_f_views_matches_a_crash`, §15 Q9). The key count includes keys outside
+   `C_h`; within one committee it is the number of distinct members.
    Nothing else demotes a member: silent or slow set-A members and proxy tails are handled by the
    stage ladder alone (§5.2).
 3. **Non-demoted list.** `nd_h` = the members of `C_h \ D_h` in `perm_C` order;
@@ -561,6 +594,14 @@ struct Echo {
 While `awaiting` (§6.8) a node's `Status` has `height = tip.height + 1`, `view = 0`,
 `committed_qc = tip.commit_qc`, no `high_pqc`, `high_tc` or `proposal_hash`, and
 `want_proposal = false`.
+
+**Peer admission.** Before a consensus connection reaches `Ready`, its signed hello must
+carry the nonzero `execution_policy_hash` from the original signed genesis. A zero or
+different digest raises `HandshakeExecutionPolicyMismatch` before any consensus traffic.
+Exact `NetworkId`, instance `I` (the live `consensus_fingerprint`), the native configuration
+fingerprint (protocol, initial epoch and explicit parameters) and Nexus policy digest retain
+independent checks. Checkpoint recovery and governed selection changes preserve the genesis
+digest. Peers must implement the active host profiles (§6 of `live_runtime_upgrades.md`).
 
 **Wire tags, version and traffic classes.** A `WireMessage` travels as one canonical Norito frame
 (`WireMessage::encode` / `decode`). Its enum tag (a `u32`) is the variant's position in the list
@@ -989,14 +1030,16 @@ without changing its canonical bytes or any validity result.
 
 **First-proposal ownership.** `BuiltPayload` carries the original paid application bytes and
 source-bound `ProposalAdmission` through control-witness construction and asynchronous RS16
-authoring. At the actual first proposal signature, the retained owner compares that original
-timestamp with the current injected wall clock; a backstep withholds publication without
-re-encoding, restamping or replacing the source. Repeated builder and original-body recovery
-requests lend the same charged admission owner. A builder whose input custody retired during
-encoding retries selection instead of publishing that retired work. An unsigned durable
-proposal reservation reacquires admission from its exact original available body, preserving
-the request identity while its worker remains pending. Successful proposal signatures are
-persisted before publication and authenticated on restore; their exact bytes may be re-sent.
+authoring. Before first signing the owner checks that the fresh request uses the builder's
+allocation and the original timestamp does not exceed the current wall clock. For direct
+global Queue inputs, the original prepaid lease is shared with the signing owner. A
+nonblocking check under the original Queue fence refuses first signing on contention,
+expiry, withdrawal or a changed incarnation, including after asynchronous authoring.
+A clock backstep delays publication without replacing the source. If input custody retires during
+encoding, selection retries. Repeated requests borrow the same charged admission. After
+restart, unsigned reservations reacquire admission by authenticated block hash and exact
+payload bytes. A pending request keeps its identity. The node persists successful signatures
+before publication and authenticates them on restore before resending the exact signed bytes.
 A genuinely matching PrepareQC held by Core exempts certified re-proposals (§6.10).
 
 **Verification.** Full-State CT1 and certified-flag forwarding have Core controls HC257/HC258
@@ -1180,7 +1223,7 @@ Failure coverage:
 - silent, invalid or equivocating leader → no quorum in the view → view timer (or at once, on a
   signed defect or proven equivocation, §6.6) → TC → next leader
   (a different non-demoted member); the failed leader is recorded in `skipped_leaders` and demoted
-  for `W` heights. A crashed member is therefore demoted at its first turn as leader, after at most
+  for `W` heights when the committed header names at most `f` skipped leaders (§2.1). A crashed member is therefore demoted at its first turn as leader, after at most
   one proxy-tail turn (stage 2) and the set-A turns in between (stage 1; after the first, the hint
   removes the `t_retx` wait). Exception: a re-proposal keeps its original header, whose
   `skipped_leaders` lists only views before its `origin_view` (§3.2), so a leader that fails in a
@@ -1297,7 +1340,8 @@ that a mutation targets the actual current validation site.
 
 ### 6.1 Intake filter (all messages)
 
-1. Drop if `msg.instance ≠ I`.
+1. Drop if `msg.instance ≠ I`. A `Status`, a `SyncResponse` or a round message then passes the
+   own-history check (SR46, §12.5) before rules 2-4 handle it.
 2. **Service messages** (`Status`, `SyncRequest`, `SyncResponse`, `PayloadRequest`, `PayloadManifest`, `PayloadChunk`)
    bypass the round-height filter; they go to §6.9 / §6.11. Actual rows reach a worker only
    for an outstanding exact-height/hash want, with the authenticated transport sender preserved.
@@ -1435,6 +1479,11 @@ it, §12.3 O2.)
 
 ### 6.4 On `Vote x` (from the wire; own votes enter at step 4 through `pool_insert`)
 
+Before the live vote window, §7.4 may independently collect a delayed Prepare
+for either acknowledged local view. A successful insertion requests replay.
+It cannot raise a stage, insert into a live pool or sign a message. The ordinary
+handler still applies its window.
+
 1. Require `x.height == h`, `x.view ∈ {view−1, view, view+1}`, `x.signer < n`; else drop.
 2. If `x.kind == Prepare`, `me == P(h, x.view)` and this node holds a PrepareQC of `x.view`:
    `Send` it to `x.signer` (at most once per signer and view; no signature check is needed to
@@ -1542,7 +1591,9 @@ On `t` (height `h`, from the wire):
   given up on `w*`, so joining can never be forced by `f` Byzantine nodes alone.
 
 On `tc` (height `h`; from wire, from a proposal's `justify`, from `Status`, or formed locally):
-1. Verify (§3.4) unless formed locally or cached. Failure → drop.
+1. Verify (§3.4) unless formed locally or cached. Failure → drop. If `tc.view = u64::MAX` → drop
+   whole: no view follows it, and rules 2–3 alone would leave the lock above `view`. Only `q`
+   timeouts of view `u64::MAX` can form it, which needs `2^64 − 1` view changes of the height.
 2. If `high_tc` is `None` or `tc.view > high_tc.view`: `high_tc = tc`.
 3. If `tc.high_pqc = Some(Q)`: run §6.5 steps 2a and 2c on `Q` (lock and want only, §6.5).
 4. If `tc.view ≥ view`: `advance_to(tc.view + 1)`; then, if `L(h, tc.view + 1) ≠ me` and `tc`
@@ -1726,7 +1777,16 @@ key, `timeout_view < v`, and no proposal recorded at `(h, v)`.
    that template, the exact config and original funded payload. The worker completes canonical
    encoding and original signatures; Core accepts `PayloadAuthored` only for that request,
    header (apart from its computed availability digest), complete source and original pool.
-   It then stores the body and persists the exact unsigned proposal reservation. Immediately
+   Before reserving the view, ask the original owner whether to defer the reservation.
+   A busy Queue, a retired admission or an overtaken lane publication returns Core to
+   a local retry wait of `min(build_timeout, payload_retry_interval)` from now.
+   A nonempty build can already have consumed its only readiness signal. This
+   wait preserves the view deadline and accepts matching readiness as in rule 2.
+   A builder rechecks its retained paid selection on
+   retry. Contention alone does not retire it. A changed publication generation cannot
+   become current again. Previously reserved, recovered and certified proposals never
+   take this path.
+   Otherwise store the body and persist the exact unsigned proposal reservation. Immediately
    before a fresh first signature, `sign_proposal` checks the original application admission;
    refusal retains the same body and owner. Persist the successful signature before broadcasting
    or accepting the proposal locally, under the existing durability barrier. A certified
@@ -1758,7 +1818,8 @@ retry.
   this round's rebroadcast. Otherwise:
   1. Re-send `mine.timeout` by broadcast only if `timeout_view == Some(view)` and
      `mine.timeout.view == view`.
-  2. Leader of `(h, view)` holding its proposal: re-send it (with its original availability table) once per member per
+  2. Run the bounded delayed Prepare replay of §7.4 once.
+  3. Leader of `(h, view)` holding its proposal: re-send it (with its original availability table) once per member per
      view, to each member whose latest `Status` is for `(h, view)`, was received at least
      `rebroadcast_interval` after the proposal was first sent, and does not report
      `proposal_hash == bh`. Members that learn `bh` otherwise (PrepareQC, Status) pull the body
@@ -1767,7 +1828,7 @@ retry.
   A leader of `(h, view)` holding its proposal that receives, from a peer among its `recipients`
   (§6.0), a `Status` for `(h, view)` with `want_proposal` set and without `proposal_hash == bh`
   re-sends the proposal (with its original availability table) to that member at once — no interval gate — at most once
-  per member per view (independently of rule 2 above). Only members that lack the proposal and
+  per member per view (independently of rule 3 above). Only members that lack the proposal and
   entered late or hold evidence of it set the flag (proposal request, below), and the cap holds
   however many flagged `Status` messages arrive, so this cannot amplify: at most one extra proposal carrier
   copy per member per view.
@@ -1831,14 +1892,14 @@ On `Status s` from peer `p` (`p` is the authenticated sender, §1.4), in this or
    a source.
 
 No message is ever tracked for delivery: a lost message is replaced by the next re-send of the
-sender's current state, and memory holds only the current state.
+sender's current state, including the bounded delayed Prepare collectors in §7.4.
 
 ### 6.12 Round synchronisation (`advance_to(w)`, `w > view`)
 
 `view = w; t_enter = now; t_prop = t_body = None; proposal = None; build = None; late_entry = false; asked = false;
 stage = initial stage (§5.2 hint); t_ready = t_pqc = t_lastvote = None; mine.prepare =
-mine.commit = None; repropose = false;` (recorded votes are never re-sent once the view changed)
-drop vote pools (and their `reported` keys) outside `{w−1, w, w+1}`; drop the proposal want;
+mine.commit = None; repropose = false;` (current-view retransmission stops)
+drop live vote pools (and their `reported` keys) outside `{w−1, w, w+1}`; drop the proposal want;
 `keep = [blocks of high_pqc and high_tc.high_pqc]`; `blocks :=` the bodies of `keep` and of
 `pending_apply`; `discard_exec(keep)` (§6.2; the executor cancels the rest and prioritises the
 next `Execute`; the current proposal's body and execution are dropped unless it is one of these,
@@ -1952,6 +2013,7 @@ killed by a named deterministic test:
 | MS48 | control completion accepts another exact source | `det_s48_control_response_requires_exact_request_epoch_view_and_parent_source` | — | O-SIGN |
 | SR44 | All signatures and certificate/header hashes bind the installed scheduling epoch and complete context | §3.3, §10 | MS43 |
 | SR45 | Authority activation is atomic only after its certified predecessor boundary is applied | §6.13, §10 | MS44 |
+| SR46 | A verified signature of the signing key that its safety record does not cover halts the instance before the message is handled and durably bars the native key on restart (§7.4 rule 6, opportunistic rollback detection; a rolled-back node still counts among the `f` faults); a message whose first such claim does not verify is a forgery and is dropped unhandled | §1.3, §7.4 rules 5-6, §12.5 | MS85, MS85b, HC838 |
 
 ### 7.2 Lock
 
@@ -1996,6 +2058,7 @@ struct SafetyRecord {
     timeout: Option<(u64, Option<Qc>)>,              // (view, exact PrepareQC carried) of the last timeout reserved for signing
     lock: Option<Qc>,                                // high_pqc at write time; also the record of every Commit (§6.5)
     high_tc: Option<TimeoutCert>,                    // high_tc at write time (the certificate that justified the view)
+    first_prepare: Option<(RecordedVote, Signature)>, // earlier acknowledged local Prepare for delayed replay
 }
 ```
 A current-only canonical Norito envelope binds the consensus signature-suite identity and the
@@ -2032,17 +2095,132 @@ admission before first signing. Successful Prepare bytes are persisted through t
 safety barrier before they enter a vote pool or transport. They are reused exactly on retry,
 rebroadcast and restart. There is no alternate signature journal or retired-layout decoder.
 
-**Body durability.** Every body the core accepts is handed to `StoreBody`, and a `PersistSafety`
-is durable only after every earlier `StoreBody` (§12.3 O2). Hence the body of every block this node
-proposed or Prepare-voted is durable before that signature leaves the node. The driver keeps stored
-bodies of height `x` until `x` is applied (the committed body then lives in the block store).
-Consequence (liveness): the block of every PrepareQC is durably held by ≥ `q − f ≥ f + 1` honest
-members until its height is applied, and every committed block is held by them until its height is
-durably in their block stores. Bodies must not be deleted merely because a newer Prepare
-replaced an earlier local record: an older valid PrepareQC may still arrive and require that
-body. The production store has a finite 1 GiB cap and fails closed on exhaustion. An unbounded
-sequence of uncommitted views can exhaust it; safe earlier reclamation requires an additional
-availability proof and is not implemented. This limitation never authorizes an empty block.
+**Body durability.** The driver admits bodies before Core takes custody. For one instance, let
+`M` be the committed `max_block_bytes` plus the maximum availability frame and 64 KiB for
+framing. The driver sizes the store for `B + M`, where `B = max(1 GiB, 22·M)`; admissions use
+the `B` of the current `max_block_bytes`. Its byte limit keeps the largest size
+reached during that run. At equal settings, plan for `(1 + lanes) × (B + M)` logical bytes per
+node, plus filesystem overhead. Otherwise sum the limits of the individual stores.
+
+The committed body at `applied + 1` may use the extra record, including when the ordinary
+4,096 entries are occupied. Other bodies named by a held certificate can use the regular byte
+budget while entry slots remain. A fresh proposal may raise the total entry count to at
+most 4,090. This leaves six slots even when signatures on tiny bodies would otherwise fill
+the entry limit. Restored entries count regardless of provenance. Fresh proposals also leave
+six maximum records of byte capacity for certified bodies, counting bytes already occupied
+by currently certificate-named bodies toward the byte reserve. A capacity refusal defers delivery locally. An outstanding want stays
+open for retry. Every body Core accepts enters the ordered `StoreBody` queue. A proposal or
+Prepare signature can leave the node only after its body and covering safety record are durable
+(§12.3 O2).
+
+Application retires the height's body files. A failed publication keeps its original bytes
+for retry. Once its height is applied, the next distinct write drops the pending original, also
+when that write precedes the height's prune in the queue. Earlier release of durable bodies
+uses a durable safety record of the same height. The driver protects the record's lock and
+`high_tc.high_pqc` blocks and every body Core still holds, wants or names. A different signed body can be released only if the
+durable lock's view exceeds the upper bound on all its local proposal and Prepare signing views.
+A known unsigned body outside the keep set can be released on a durable record without a lock.
+Signing reservations count even if the signer failed. A newly stored body inherits the greatest
+forgotten signing view of its height. Files found on restart carry an unknown signing view and
+stay until apply unless one key, including retired keys in the count, covers the
+whole signing history. For that sole signing member after authenticated R4 restore,
+the maximum of the last proposal and Prepare reservations bounds every signing view
+at the record's height. Both reservation kinds advance monotonically, including on
+signer refusal. No reservations, no eligible signer, an unverified record or any
+other height supplies no bound. Attaching the inventory preserves queued records,
+covers absent hashes at the same height and takes the maximum with any already
+routed reservations. This recovers an upper bound only. It never triggers deletion.
+Release still requires a strictly higher durable lock and the keep checks above
+(see `BodyRetention.restoredCommitRetained`). The block of the highest honest lock stays held by its honest Prepare signers:
+releasing it needs a durable lock at a higher view, and no honest member holds one.
+
+When a durable record permits release of one unapplied body, the file store marks
+unfinished physical reads matching the height, block hash and removed file identity
+under the same operation lock as removal, before syncing the directory. A failed
+sync leaves that notification in force. The retry must sync even if the name is
+now absent. New reads of that name wait for the
+released descriptors to close. The interrupted reads discard their partial bytes
+and check committed storage with their original authority. If neither store has
+the body, Serve stays silent and Fetch can request it from peers. A missing file
+alone does not authorize cancellation.
+Reusing a name grants no authority over its new file. Retirement at an applied height
+still requires authenticated committed storage for a read interrupted by pruning.
+
+Every lock above a committed block's commit view certifies that same block (§7.5). Under the
+checked-lock, tracked-signature and ordered-write hypotheses, every live quorum therefore
+contains an honest commit-view Prepare signer that stored the body and cannot release it under
+this rule (`BodyRetention.liveCommittedHolder`). Continued retrieval requires intact storage and
+service. An older PrepareQC can still arrive, so replacing a Prepare record alone cannot free
+its body. Repeated uncommitted views can fill the fresh share. Without a recoverable
+certificate this can still stall the height (§8.1 and §15 Q2).
+
+**Delayed Prepare replay.** At each height an unlocked validator retains the first
+acknowledged local Prepare as the seed for the first collector. At dispatch of a safety write the native driver selects
+the exact local vote matching the record's key, instance, scheduled epoch, height, view,
+block, result and signature. A failed signing reservation supplies no vote. Only successful
+completion of that very in-flight sequence can acknowledge it. A higher watermark or
+a failed or superseded write supplies no acknowledgement. Core rechecks the live slot
+and active signing context at acknowledgement. If `q < n`, a strictly newer acknowledged
+local Prepare seeds the second collector. Replacing it retires that collector's
+peer votes and preserves the entire first collector. Each seed requires an original
+successful write and live vote. A peer can supply neither seed.
+If `q = n`, only the first collector is available.
+
+When a strictly newer reservation replaces the first acknowledged Prepare, the
+driver includes that first vote and its signature in `first_prepare` at dispatch.
+A successor can already be queued when the preceding write completes. The
+attachment binds the active key, instance, epoch and height. An unsigned newer
+reservation can carry this evidence but cannot supply its own replay vote.
+The field costs at most one view, two hashes and one signature plus Norito
+framing per record. R1 verifies the signature over the original Prepare
+preimage and requires a later reservation in the same record. The evidence
+does not affect the signing watermark, lock, release decisions or resume view.
+
+Restart discards the entire RAM set, its request bit and any peer signatures. On an
+intact store the native driver confirms the safety record file's directory sync
+before returning a present record, including when a failed final sync left a complete
+replacement visible. Failure stops startup. The file itself was synced before rename.
+In the ordered writer, durable body publication precedes this safety record write.
+As elsewhere, a restored or uncertain store must be quarantined under rule 5.
+
+After R1 and R4 verify the original tip's immediate successor, the native driver may
+seed the empty collectors from the active key's preserved first Prepare and the
+last reservation if signed. Check each independently in that order, stopping
+after the first eligible seed if `q = n`. Require the original unchanged tip, no
+pending startup safety write, the active instance, height, epoch, key and seat,
+no halt or lock (including a QC in retained timeout or justification evidence), and
+the exact height and block hash in the same instance's nonempty body records.
+The inventory tests presence under intact custody, never authenticates a payload.
+Recheck the stored signature against the exact Prepare preimage and scheduled
+committee. Do not sign, restore peer votes, reset a timeout fence, reconstruct a
+superseded vote, load the old vote into live routing or grant execution authority.
+The resumed view's ordinary R4 rules still apply. Wire votes and quorums are unchanged.
+
+A body admission refusal with a retained seed requests replay. Inserting an
+eligible peer Prepare into either collector also requests replay. A duplicate
+does not trigger a request. Only a distinct committee signer for that seed's
+exact value and view can occupy one of the other `q − 1` slots. Each seed becomes
+eligible two views after its signing view. Send at most one message per normal
+rebroadcast opportunity. When an eligible collector holds `q` votes, send only the
+verified PrepareQC formed from its own votes, preferring the first complete
+collector. Otherwise alternate the eligible original local votes, starting with
+the first. Refused aggregation keeps
+the inputs for retry. The QC enters only by the ordinary wire paths. A verified lock,
+including a higher conflicting nested PrepareQC, stops this replay. So do a height or
+authority change and loss of the signing role. The requests themselves confer no signing,
+lock, execution or release authority. All output remains behind O2.
+
+With an exact quorum of live holders of the same original votes, one active request,
+fair rebroadcast, delivery and successful aggregation, after all leave the live window
+either an honest holder learns a lock or the request reaches all these holders. Assume one responsive holder collects this
+view and every other required signer keeps it as its first or stable latest seed.
+Each such signer then sends a matching vote within two eligible opportunities
+unless it has a completed QC. The collector can form the exact quorum. Its original honest Prepare signers still hold the body
+unless a higher lock intervened (`BodyRetention.replayPrepareHolder` under tracked
+reservations, intact storage and ordered writes). With ordinary fair service, timeout
+propagation and an honest leader, a certified re-proposal uses the reserved capacity.
+Application retires the height. This argument requires responsive senders of the
+original quorum. It does not assume a Byzantine signer will send a withheld vote.
 
 **Persist-before-send (O2).** No externally visible effect of anything a node does after a
 `PersistSafety` may exist outside the node until that record is durable: no message, no
@@ -2060,7 +2238,10 @@ record to describe the key's latest signatures for `I`. Therefore:
 1. A record file is written only by `PersistSafety` and by the installation event below. It MUST
    NOT be restored from a backup, copied to another disk or node, or moved together with a key;
    backups MUST exclude record files. (A rolled-back record would let R3/R4 sign again below the
-   key's real history; like a second Byzantine node, this is outside the model, §1.3.)
+   key's real history; like a second Byzantine node, this is outside the model, §1.3. Volume, VM
+   and filesystem snapshots and disk clones are backups. The default `records_dir` and
+   installation log are siblings of the block store, so such a snapshot restores all three
+   consistently and rule 3 does not see it; rule 5 is the operator's remedy.)
 2. **Installation event.** The driver keeps, outside the record files (e.g. in the node's key
    store), a durable *installation log*: one entry per key stating whether the key was generated
    on this node or imported (from a KMS, a backup or another node), and one entry per
@@ -2071,8 +2252,25 @@ record to describe the key's latest signatures for `I`. Therefore:
    None}`, unless a record file for `(I, K)` already exists (the installation event never replaces
    a record file: a rolled-back log can lack the entry of a record in use); then it writes and
    syncs the `(I, K)` entry; only then does it start the core. A key generated on this node and
-   never exported cannot have signed for `I` anywhere else, so a dataspace or lane created after
-   the key was installed gets its initial record automatically.
+   never exported cannot have signed for `I` anywhere else. A lane may nevertheless have signed
+   **here** before a log restore. Its additional installation rule follows.
+
+   **Lane incarnations (HC839).** A global installation entry and even a matching store id
+   do not authorize a fresh record for a lane missing from the log. The log has no global
+   height. After authenticated replay and global installation, before starting any driver,
+   freeze the higher of the applied global height and the configured key's decoded global
+   record height (the block store can lose its tail). An absent, undecodable or mismatched
+   global record gives no authority this boot, even if the key later anchors through R2.
+
+   For an unlogged lane with no record file, write the initial record only if the committed
+   incarnation's `active_from` is strictly above this bound and the same key's global instance
+   entry follows its most recent key mark. Check the reconciled log under the installation
+   lock. A subsequent import mark, including rule 3 after quarantine, revokes that authority.
+   Neither generation nor an assertion for the global instance overrides this check.
+   Otherwise log the pair with the file still missing and start it unanchored (R2).
+   Rule 2 still preserves a surviving file. Rule 5 still applies to any uncertain image,
+   including a matching rollback of global blocks, records and log together. See
+   `sumeragi_lanes.md` §4.1 and `missing_installation_for_an_active_lane_is_record_loss`.
 3. **Store id.** "Generated on this node" is bound to the record store. Every log entry is written
    with a freshly drawn random 128-bit *store id*: the driver writes and syncs the id in a file
    next to the record files (part of the record store: never backed up or restored, like the
@@ -2096,6 +2294,54 @@ record to describe the key's latest signatures for `I`. Therefore:
    key store, import from a KMS) or restoring the key store from a backup therefore yields
    `Absent` for every missing record unless the operator asserts, per instance, that the key has
    never signed there.
+5. **Restoration.** The node cannot tell a restored record store from the original. After an
+   uncertain restoration (any restore or clone of an image that contains `records_dir`, any copy
+   of record files, or any doubt) the operator starts the node once with the one-shot
+   `--sumeragi-storage-restored`. This node-local safety action removes trust in the node's own
+   records. Before the record store opens, the node durably renames `records_dir` to an unused
+   sibling `<name>.quarantined-<k>`. It refuses paths that would move the installation log,
+   Kura or the retained body store. The node never reads the quarantined records. Rule 3 marks
+   even locally generated keys imported. Every logged `(I, K)` is `Absent` (rule 4), so every key
+   anchors through R2 and abstains through `t' + 2` (Lemma 0). After a crash, pass the flag
+   again. The atomic rename leaves either the old store or the quarantined one. Repeating the
+   flag after a completed start quarantines the newly created store. The flag conflicts with
+   `--sumeragi-assert-fresh-key`. Anchoring needs `2f + 1` other members, so at
+   most `f` validators of a committee are quarantined at once. Missing history (records or
+   installation log) never authorizes `--sumeragi-assert-fresh-key`, because a key whose history
+   was lost may already have signed: generated launchers assert freshness only by consuming the
+   one-shot first-boot token the generator wrote, and otherwise refuse to start without history
+   until the operator chooses quarantine and re-anchoring of the same key or a key rotation.
+6. **Own history.** While a key signs, SR46 (§12.5) checks each arriving message for signatures of
+   that key that its record does not cover and verifies the first one the message claims. A
+   verified one proves a rolled-back record or a second signer of the key: the node reports
+   `RecordContradicted` and halts with `SafetyRecordInconsistent`, and the operator applies rule 5
+   or rotates the key (MS85, `det_s85_rolled_back_record_halts_on_own_uncovered_qc`). A claim that
+   does not verify is a forgery, because honest peers send and relay only verified signatures, so
+   the whole message is dropped unhandled; every model treats it as a lost message, and the check
+   costs at most one verification per message (MS85b,
+   `sr46_a_forged_own_claim_drops_the_whole_message`). Detection is opportunistic and never
+   replaces rule 5.
+
+   **Durable refusal.** The native driver commits this stop before polling any output of the
+   input, publishing its status or notifying observers. A directory named
+   `<H(key) hex>.contradicted` at the root of `records_dir` records the contradiction for the
+   active key shared by the global instance and its lanes. The driver makes the records root
+   durable, creates the entry and syncs the root, including on retry. Record writes cannot
+   replace this entry. On I/O failure the shared storage gate closes and the driver retries
+   with persistence backoff. A permanent failure prevents completion of the stop. After sync
+   the gate stays closed and the driver reports `SafetyRecordInconsistent`. Already admitted
+   operations retain their original owners. No new operation may enter.
+
+   A crash with no surviving entry loses the triggering input. No output of that step has
+   escaped and no successful halt has been announced. Restart has the same obligations as
+   before receipt, including rule 5. An unreported rollback can still sign and still counts
+   against the fault budget. Once any entry survives, even if the final sync was interrupted,
+   startup refuses that key before installation or a fresh-key assertion. A malformed entry
+   also refuses. The native startup error is `DriverError::Config(ConfigError::InvalidInit(..))`.
+   A replacement active key may start with the old key retired. The old marker remains.
+   Rule 5 moves the marker aside with the records and keeps the installation log. A previously
+   installed key then takes R2. See HC838, `contradiction_refuses_restart_until_quarantine` and
+   `contradiction_crash_matrix_refuses_every_surviving_marker`.
 
 **Restart.** `Init` carries, for every configured or retired key (**Keys** below),
 `RecordState = Present(bytes) | Absent`,
@@ -2197,7 +2443,16 @@ of one validator: a key rotation replaces the old key by the new one at a single
 are members). A key that is no longer configured for signing but has an installation-log entry
 for `I` is *retired*: the driver keeps its record and still passes it in `Init`, and `restore`
 treats it like any other key (R1–R6, probing and the probe-answer rule) except that it never
-signs. The driver never drops a retired key's record or its log entries: with the `(I, K)` entry
+signs. Under the installation lock, both global and lane startup preserve the supplied
+key order and append each omitted key from a valid `(I, K)` log entry once, in first
+installation order. Only this exact instance counts, including the lane incarnation.
+Each discovered key gets a retired slot and a real record read. An I/O error stops
+startup, corruption goes through R1 and absence goes through R2. Discovery never
+seeds a record or grants signing authority. The temporary index holds one reference
+per distinct key for this instance. Any additional retired slot disables the single-key
+body ceiling (`BodyRetention.omittedKeyDisablesCeiling`).
+
+The driver never drops a retired key's record or its log entries: with the `(I, K)` entry
 in the log, a dropped record would be `Absent` at every later restart (rule 4 above), leaving the
 key unanchored and the node answering no probe (§6.11) until it anchors again; nodes restarting
 together in that state could not anchor one another. Size bound: the record store holds one
@@ -2314,9 +2569,15 @@ deterministic execution `R = exec(S_{h−1}, B)`. Apply re-checks it (O3, SR34).
 
 ### 8.1 Assumptions after GST
 
-Transaction progress requires valid work available to an eligible honest leader and durable
-body storage with room to preserve each prepared proposal (§7.4). An idle chain, a permanently
-invalid workload, or exhausted durable storage has no height-progress guarantee. Sparse local
+Transaction progress requires valid work available to an eligible honest leader, and durable
+body storage that can admit each proposal (§7.4). A node whose uncertified share is full of bodies
+it signed above its lock admits no fresh proposal at that height. If `f + 1` honest members are in
+that state, §7.4 can still recover a common delayed Prepare quorum. Without such a quorum
+or another available certificate the height has no progress guarantee. Admission can defer a body while timeout,
+vote and serving work continues. The next certified body to apply has its own record of
+headroom. This argument assumes the underlying storage can complete its ordered writes. An idle
+chain, a permanently invalid workload, or exhausted durable storage has no height-progress
+guarantee. Sparse local
 queues may require multiple leader turns; the continuous-load per-gap bounds below do not
 apply while the current leader has no work.
 
@@ -2361,10 +2622,13 @@ simulator's post-heal delays respect this, and §9.4 validates the nominal case.
   not depend on the §9.2 adaptation (which only prices failed views at later heights; payload
   progress under executions longer than the payload views' timers does, §9.2).
 - **L4 A good view commits.** Consider a view `w` whose leader is honest, entered by all honest
-  within `σ`, with `T(level) ≥ T_req` and valid work available. The leader builds at TC entry
-  or at `pace` (view 0), then proposes the nonempty result. A fresh honest block is valid. A re-proposed block has a PrepareQC, so ≥ 1 honest node
-  computed `Valid(Q.result)` and, by determinism, all honest do; its body is durably held by
-  ≥ `f + 1` honest members (§7.4), so the leader and the voters fetch it within `3Δ + F`. A node
+  within `σ`, with `T(level) ≥ T_req`, valid work available and sufficient admission capacity
+  (§8.1). A re-proposal of the highest honest lock has its body durably held by that lock's
+  `≥ f + 1` honest Prepare signers (§7.4), so the leader and the voters fetch it within
+  `3Δ + F`; any other re-proposal assumes its body is retrievable within that time. The leader
+  builds at TC entry or at `pace` (view 0), then proposes the nonempty result. A fresh honest
+  block is valid. A re-proposed block has a PrepareQC, so at least one honest member computed
+  `Valid(Q.result)` and, by determinism, all honest members do. A node
   that enters `h` late (after apply, sync or a restart) gets the proposal from the leader within
   `2Δ` of entering, through its `want_proposal` Status (§6.11), which the leader acts on even
   when the rest of that `Status` is over its rate limit; a member whose copy was lost asks the
@@ -2379,6 +2643,9 @@ simulator's post-heal delays respect this, and §9.4 validates the nominal case.
   broadcast voting forms
   the PrepareQC and CommitQC within `2Δ + 2δ ≤ (1−φ)·T`. No honest node times out first, so the
   CommitQC exists and reaches every honest node within `σ`.
+  A TC whose `high_pqc` is below some honest lock can name a block that every honest
+  signer released. That view may fail. A higher lock can reach other honest members through
+  timeouts (§6.7 step 3).
 - **L5 Honest leaders recur.** The leaders of any `f + 1` consecutive views of a height are
   `f + 1` consecutive entries of `nd_h`, hence distinct (§2.1, slot substitution rotates views
   over non-demoted members only), so one is correct.
@@ -2388,8 +2655,10 @@ simulator's post-heal delays respect this, and §9.4 validates the nominal case.
   durably (§7.4). So `pending_apply` drains, `applied` advances, and the next configuration becomes
   known.
 
-**Bound (used by O-LIVE).** After heal/GST at time `t_g`, every honest running node commits a new
-height by `t_g + B_live` with
+**Bound (used by O-LIVE).** Assume §8.1 and that the first `f + 1` views with sufficiently
+long timers include an honest leader with a fresh or retrievable body as required by L4.
+L5 alone gives only leader recurrence. Under these assumptions, after heal/GST at time
+`t_g`, every honest running node commits a new height by `t_g + B_live` with
 `B_view = T_max_eff + payload_retry_interval + 2·build_timeout + 2·rebroadcast_interval + 4Δ + F`
 and
 `B_live = (f + 2 + level_cap) · B_view + ⌈lag / sync_batch⌉ · (sync_retry + 2Δ + sync_batch · (E_max + A_max))`,
@@ -2417,8 +2686,11 @@ measured `t_retx`, because a Byzantine proxy tail can inflate the measured value
 - **P4** Crashed member: per `W` consecutive heights, at most one gap up to
   `P(0) + T(start) + G_norm`, plus `2·t̂ + Δ` when `a_h = q` (then the crashed member is view 1's
   proxy tail, §2.1) — its view-0 leader turn; it is demoted two heights later — plus one more
-  such gap for every honest leader recorded in `skipped_leaders` inside the window (an honest
-  skip, e.g. through a poison transaction, can displace it from `D_h` because `|D_h| ≤ f`); at most
+  such gap for every honest leader recorded in an evidence header (§2.1, at most `f` skipped
+  leaders) inside the window (an honest skip, e.g. through a poison transaction or work arriving
+  within the first `f` views of an idle height, can displace it from `D_h` because `|D_h| ≤ f`; an
+  idle run of more than `f` views cannot); a height whose header names more than `f` members,
+  including the crashed one, does not record it either, so it is demoted at its next such turn; at most
   two P3 gaps (its proxy-tail turn before that, and, when `a_h = q`, the height right after it)
   and at most one P2 gap (its first set-A height with the hint off); every other gap meets P1. A
   failed view followed by a re-proposal does not record its leader (§5.2); scenarios that check
@@ -2471,13 +2743,14 @@ turns in exchange for no absence records in headers.
 
 | Item | Bound | Discarded |
 |---|---|---|
-| vote pools | `3 views × 2 kinds × n` votes | on view advance (outside `{v−1, v, v+1}`), all on commit |
+| live vote pools | `3 views × 2 kinds × n` votes | on view advance (outside `{v−1, v, v+1}`), all on commit |
+| delayed Prepare replay | a first collector and, if `q < n`, a latest collector of `q` votes each, plus one driver dispatch cell, independent of views. Core counts both live and replay votes within `8n`. For `n = 3f + 1 ≤ 31` the new state needs at most `42·size_of::<Vote>() + size_of::<Option<(u64, Vote)>>()` bytes plus one vector header, request and alternation bits, refusal counter, padding and allocator overhead. On the tested 64-bit layout, 42 votes and the dispatch cell require 11,704 inline bytes (42 × 272 + 280). The 43 detached ML-DSA-65 signatures require up to 142,287 bytes (43 × 3,309), for a total of 153,991 bytes before allocator overhead (`BodyRetention.replaySlotsBound` and `PrepareReplay.flatGlobal`). Forming one QC temporarily borrows up to `q` vote references before the ordinary formation and verification scratch allocations. | Replay retires at lock, height change, loss of authority, halt or restart. The R4 seed reuses one of the same slots and borrows the existing inventory. The driver cell is replaced at the next write or consumed on exact success. |
 | timeouts | `n` (highest-view per signer) | on commit |
 | fresh proposal parts | one payload ≤ `max_block_bytes`, one inline 2048-byte control witness | proposal, view advance or height advance |
 | application-control ingress | one timestamp per current member; driver one pending 2048-byte partial per sender | bounded cadence; obsolete source or halt clears |
 | certificates | `high_pqc`, `high_tc`, `tip.commit_qc`; `cert_cache` ≤ `4n` digests (LRU) | replaced monotonically / LRU / on commit |
 | block bodies in memory | ≤ 6: current proposal, `high_pqc`'s, `high_tc.high_pqc`'s, 2 `pending_apply`, 1 in flight | `advance_to` keeps only `high_pqc`'s, `high_tc.high_pqc`'s and `pending_apply`'s; height entry keeps only `pending_apply`'s (all reloadable from the body store) |
-| body store (driver, disk) | finite configured capacity (production default 1 GiB), fail closed if exhausted; no unproved early deletion | when the height is applied |
+| body store (driver, disk) | node-local byte and entry limits under the capacity rule of §7.4, with one extra record for the next committed body to apply | at apply; earlier once a durable lock supersedes every view at which this node signed the body, or at a durable record when the body is unsigned and outside the keep set (§7.4) |
 | `exec` entries | one per body in memory, plus `tip.exec_req` | at every `DiscardExecution` not keeping them (view change, commit); all on height entry except `tip.exec_req` (cleared by its answer) |
 | probe table | ≤ `n` member keys of `C_{tip.height+2}` | entries of other keys at height entry; all when the key is anchored |
 | keys (configured and retired) and their records | one per key with an installation-log entry for `I`; records ≤ ~3 KB each on disk (§7.4 Keys) | never: retired records are kept |
@@ -2489,8 +2762,10 @@ turns in exchange for no absence records in headers.
 | evidence dedup set (`reported`) | ≤ `3 views × (3n + 1)` keys | with the vote pools' window; all on height entry (evidence itself is emitted immediately) |
 
 No in-memory structure grows with the number of views, with time, or with message volume; the
-only on-disk structure that does is the body store, by one header-sized body per failed view until
-the height is applied. Messages for
+only on-disk structure that does is the body store. It grows by one body of up to
+`max_block_bytes` plus its frame per view in which this node signed a fresh candidate above its
+lock that never became certified, until the height is applied or admission refuses further
+uncertified bodies. Messages for
 heights `> h` (other than those listed in §6.1) and views outside the window are dropped, not
 queued; rebroadcast re-delivers the current state later.
 
@@ -2648,7 +2923,7 @@ chain's `a_max`, `e_max`. Defaults: n = 4 → 16.1 s; n = 22 → 19.6 s; both �
 `max_block_bytes + 2·FRAME_OVERHEAD > transport_limit` (§12.3 O10). The latter leaves room
 for a local sync budget of at least `max_block_bytes + FRAME_OVERHEAD` and its bounded
 outer response allowance. The first-release transport budget is 16 MiB plus both allowances,
-within the 17 MiB P2P plaintext cap. `Δ_nom` must cover manifest and complete encoded-row delivery for
+within the default 32 MiB P2P plaintext cap. `Δ_nom` must cover manifest and complete encoded-row delivery for
 each maximum payload to the intended peer list, including RS16 expansion, table/signature
 bytes, worker time and framing. The earlier raw-payload-only uplink estimate does not apply.
 The application SHOULD choose limits using measured complete delivery cost or operators raise
@@ -2666,6 +2941,43 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    exact committee geometry/order, complete PoPs, generation ownership and certified decision.
    The core checks ID equality, interval membership, exact epoch continuity and retained-generation
    committee equality. Context IDs never depend on which exact quorum produced a local receipt.
+   Ordinary candidate admission, activation, rebinding and election use the incumbent voting
+   algorithm. Each election filters by one algorithm before selecting the largest allowed
+   `3f+1` committee. The baseline ranks eligible seats by the authenticated
+   seed and peer ID. A root selecting `iroha.npos.election.v1` uses
+   [nomination-weighted sequential Phragmén](npos_election.md).
+   Stake affects the selection only. Each seat has one vote. Fewer than four eligible
+   seats yield no preparation.
+
+   **Governed voting upgrade.** An authorized `SetParameter` may publish
+   `validator_voting_upgrade_v1` on an existing NPoS network. Its closed fields are
+   `network_id` (original genesis), `selection_epoch` E (strictly future, E+2 representable),
+   `source` (BLS-normal) and `target` (ML-DSA-65). Reject another network, genesis,
+   a different incumbent algorithm, or replacement before completion of the prior E+2
+   handoff. Validators must implement both verifiers before governance uses this rule.
+   The order opens target candidate admission through E. All stake, consent, proof,
+   liability, key lead-time and eligibility checks still apply. Candidate registration
+   cannot change the voting roster.
+
+   Only at E does the original B−1 State order select ML-DSA-65 seats. Mark the resulting
+   preparation version 2. All fields retain their canonical positions. The version is
+   covered by the frozen transition ID and hence the beacon session ID. The E+1 voters
+   certify version 2 `Activate` for E+2 only for that exact target, with full readiness,
+   custody and installed beacon credentials. Missing readiness yields version 1
+   `RetainAndCancel` for the exact frozen ID. An empty election or cancellation cannot
+   retry automatically. The next simultaneous election follows the actual E+1 outcome.
+   Ordinary preparations, activations, retention and genesis keep version 1.
+   Reject mixed committees, downgrade, gratuitous version 2 or an ordinary version 1
+   suite change. A handoff changes neither the network ID nor any earlier certificate.
+
+   Full, portable and sparse verification link every activation and cancellation to the
+   incumbent-certified selecting boundary. Verify the transition ID, preparing authority,
+   bounds, generation, original roster and beacon session. Retain the outstanding selection
+   across page boundaries and bounded pruning. A reader missing this evidence must recover
+   it before accepting the change. Verify each height with the keys authorized for that
+   height, including the old quorum at the activation boundary. Supplementary execution
+   signatures remain independent. A BLS trust root stays classical and NPoS still requires
+   the threshold BLS pulse. No voting order changes the separate Stock wallet trust policy.
 2. **Lagged parameters, applied authority.** Ordinary chain parameters retain lag two. At the
    penultimate height `B−1`, `BlockApplied` installs an explicit pending slot for `B+1`.
    It MUST NOT install a prospective roster or copy incumbents into that slot. Height `B` is
@@ -2680,11 +2992,31 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    most two heights ahead of durable application, using the certified speculative parent state.
 4. **Preparation and activation.** The application freezes a complete candidate committee one
    epoch ahead, prepares its keys and DKG, then verifies every target seat's custody and the
-   finalized transcript. The current exact quorum authorizes atomic activation. A missed cutoff
+   finalized transcript. For a boundary at height `B`, target owners may publish credentials
+   through `B−2` and each seat may submit its proof through `B−1`. This leaves a full response
+   block after publication before the boundary reads its parent. A credentialed cancellation
+   excludes each missing seat from new draws until the owner and that peer renew against
+   the certified cancellation hash. Without credentials, defer nonincumbent nominees for
+   one draw without assigning individual fault. Neither rule shortens existing service.
+   Restore rejects a suspension that predates a later selection of the same peer, including
+   a pending attempt. Continued service under the retained authority is not a fresh draw.
+   The current exact quorum authorizes atomic activation. A missed cutoff
    is a certified cancellation plus a new scheduling authorization retaining the existing
    immutable generation. Subsequent selection creates a new transition/transcript. A frozen
    committee cannot shrink or reroll in place. Key rotation takes effect only with its complete
    authenticated context, never through an in-place core config replacement.
+   In a DKG, the recipient signs its encryption key and acceptance. The dealer signs its
+   commitment and encrypted share. Each signature uses the exact seat identity. Even partial
+   transcripts must use one native suite. Restart verification preserves the original roster,
+   session and signed rows. This changes no threshold group, share proof or pulse. NPoS still
+   requires threshold BLS for randomness. The public-state allowance for a global beacon
+   installation authorized by an ML-DSA roster includes two detached signatures per target
+   seat and directed edge, plus each target public key, including canonical byte framing at the
+   31-seat maximum. A BLS incumbent may use the same allowance only for the exact
+   ML-DSA target session of a certified voting upgrade, during its live preparation window
+   and with the installed predecessor. The incumbent still supplies the exact signing quorum.
+   The transcript itself cannot select the allowance. The 4 MiB base remains the limit for
+   every other lifecycle action. The signed transaction and block limits still apply.
 5. **Fresh scheduling and obligations.** Even retained committees receive fresh authenticated
    epoch leader randomness, consumed by the actual topology permutation. Retention extends a
    generation's lifetime and makes no forward-security claim. Exit requests do not end voting
@@ -2789,11 +3121,24 @@ and dataspaces `D1..Dk`, each a separate core instance with its own committee.
 
 1. **Finality.** A DS block is final when its DS CommitQC exists (DS-local finality). A global
    block is final when its global CommitQC exists. Neither depends on the other.
-2. **Begin (G).** An AMX transaction `X` (`x = H(X)`, participant set, global deadline height `d`)
-   is first committed in `G` as `Begin{x, participants, d}` at a global height `b < d`. From then on
+2. **Begin (G).** An AMX transaction `X` (`x = H(X)`, participant set, global deadline height `d`
+   and exclusive signed expiry `t = expires_at_ms`) is first committed in `G` as
+   `Begin{x, participants, d, t}` at height `b < d` with ledger time before `t`. From then on
    `G`'s state knows `x`; a second `Begin` for `x` is rejected.
 3. **Prepare (DS).** Each participant `Di` includes `X` with a `G` proof of `Begin` (§11.7) in a
-   DS block. DS execution checks the proof and that `x ∉ prepared_Di`, adds `x` to `prepared_Di`,
+   DS block. A bank debit requires the owner's current direct `CanPrepareAmx` grant to the
+   carrier for the exact balance, both roots, participant instance, data space and digest of
+   all terms. The private root enforces the debit owner's authority on direct grants and
+   revocations even with an installed executor. The relay verifies the grant before signing
+   and again after transport preflight, before dispatch. The bank checks it again during
+   execution, including after retry. A Global Begin alone never grants consent.
+   Revocation before Prepare prevents escrow. An existing Yes survives revocation.
+   Before voting Yes the bank checks the exact scoped payment to the beneficiary as
+   well as the debit to custody. A closed receiver or insufficient holding capacity
+   produces No. Failed policy reads and resource refusals produce no vote.
+   Outstanding Yes records reserve holding capacity for delivery to the beneficiary
+   and refund to the payer until the bank applies a certified decision.
+   DS execution checks the proof and that `x ∉ prepared_Di`, adds `x` to `prepared_Di`,
    and either escrows (locks) the touched state and records `Prepared{x, Di, Yes, effects_hash}`,
    or records `Prepared{x, Di, No}`; the record is committed in `R_Di`. A second inclusion of `x` is
    a rejected transaction. If `Di` already holds a proof of `G`'s decision for `x`, it records `No`
@@ -2802,14 +3147,20 @@ and dataspaces `D1..Dk`, each a separate core instance with its own committee.
    in `R_Di`. `G`'s executor verifies it with the foreign-committee tracker (§11.7). Relaying
    affects liveness only; the validators of each participant SHOULD relay their own `Prepared`
    records (their payload builders include pending proofs).
-5. **Decide (G).** `G`'s execution records `Decision{x, Commit}` in the first global block at
-   height `≤ d` that holds `Yes` proofs from every participant; `Decision{x, Abort}` on the first
-   valid `No` proof, or deterministically in the first global block with height `> d` if no decision
-   exists yet (`G` knows `x` from `Begin`, so abort needs no proof). One decision per `x`,
-   immutable; later proofs for `x` are ignored.
+5. **Decide (G).** `G` records `Decision{x, Commit}` in the first global block at height
+   `≤ d` and ledger time `< t` that holds `Yes` proofs from every participant.
+   The first valid `No` decides Abort. An undecided obligation aborts in the first block
+   with height `> d` or ledger time `≥ t`. On an idle root the relay submits a funded
+   `ExpireAmxV1` for that Begin. Its local clock only schedules the attempt. Execution
+   checks the block coordinates and rejects premature or already decided expiry.
+   Each decision is immutable. Later proofs for `x` are ignored.
 6. **Settle (DS).** Each `Di` includes the decision proof (global header, global CommitQC, Merkle
    proof of the decision) in a later DS block; DS execution verifies it, checks
    `x ∈ prepared_Di \ settled_Di`, applies or releases the escrow, and adds `x` to `settled_Di`.
+   Only the original paid Yes permits a custody debit. Commit pays the recorded
+   beneficiary and Abort returns the funds to the original payer. Later ordinary
+   transfer controls cannot cancel or redirect this entitlement. The bank checks
+   the retained custody, balance scope, accounts, backing and exact arithmetic.
    **A DS MUST NOT release a `Yes` escrow by any other means** (no local timeout, no operator
    release). Escrow is bounded in global heights (`G` decides by `d + 1`) but not in wall-clock
    time: it lasts while `G` is halted or while no decision proof is relayed.
@@ -2840,6 +3191,9 @@ and dataspaces `D1..Dk`, each a separate core instance with its own committee.
    advance to `e + 1` it needs a *handoff proof*: the header of height `s − 1` (`s` = first height of
    epoch `e + 1`), its CommitQC verified under `C_{J,e}`, and a proof of the complete authenticated next epoch context in
    `R_{s−1}`. Handoffs are relayed in sequence, one per epoch even if the committee is unchanged.
+   A replay of the previous handoff is a no-op only when the certified final block
+   of the previous epoch authenticates the complete installed successor. Earlier
+   blocks and conflicting successors fail even after the tracker advances.
    Members removed at an epoch start therefore cannot certify any height of a later epoch. A proof
    for an epoch beyond `e` waits for the handoffs; if they do not arrive before `d`, `X` aborts.
 8. **Properties.** Atomicity: all participants apply `X` iff `G` recorded `Commit`, `G` records
@@ -2859,13 +3213,21 @@ its own State, Kura, allocation pool and mandatory native context archive. Nativ
 instructions, signed-genesis installation and managed original G1/H2 acquisition exist.
 Explicit administrative parent registration retains its original signer, fee/time terms and
 signed transaction until independently verified Global execution supplies success or rejection.
-Managed lifecycle qualification, complete outbound proof custody, durable validator relaying
-and whole-network qualification remain open.
+The [native AMX relay](native_amx_relay.md) supervises funded delivery from the original
+certified records. A verified handoff on the destination advances the route's authority
+even when a different carrier delivered it. Only authenticated execution of the exact local
+carrier can resolve its signed fee identity. Each finite handoff scan shares its proof
+allowance with that carrier and preserves progress across restart.
+The [three-root tests](../integration_tests/README.md#autonomous-two-bank-amx-acceptance)
+exercise paid delivery, idle expiry, rotation and ten relay crash boundaries. Managed
+lifecycle, complete outbound proof funding under resource pressure and whole-network
+release qualification remain open.
 Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
 
 - *Transaction and records* (`iroha_data_model::sumeragi_amx`): `X` is `AmxTransactionV1`, 2–16
   legs in strictly increasing dataspace order (an opaque payload per participant), the deadline
-  `d` and a client nonce; `x = H("iroha/sumeragi/amx/transaction/v1" ‖ norito(X))`. The records
+  `d`, exclusive expiry `expires_at_ms` and a client nonce. The identifier is
+  `x = H("iroha/sumeragi/amx/transaction/v1" ‖ norito(X))`. The records
   are `AmxBeginV1`, `AmxPreparedV1` and `AmxDecisionV1`.
 - *Record proofs*: the instance that creates a record writes it into the block's execution
   witness under the reserved key `0xD9 ‖ kind ‖ x`, so the ordinary-write root of `R` commits it
@@ -2906,8 +3268,8 @@ Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
   unchanged `.nrt` before publishing State. Selection uses the complete committed witness,
   so same-block pruning or settlement cannot erase a historical Prepared record. The frame
   binds the original signed carrier, ordinary-write root, transaction/key/value digest,
-  participant and authenticated signed G1/H2 parent. It contains no parent signing or fee
-  authority; those remain unresolved. Both original buffers survive local refusal; commit
+  participant and authenticated signed G1/H2 parent. The configured parent route supplies
+  separate signing and fee authority. Both original buffers survive local refusal. Commit
   acknowledgement follows create-only durable publication, and authenticated native replay
   checks existing bytes without replacing them. The borrowed
   `query::native_receipts::prepared_amx_relays(view, height)` selects that carrier from the
@@ -2921,9 +3283,10 @@ Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
   instruction graph. The copied descriptor is only a durable identity and route selector;
   it cannot decode or reconstruct proof authority. Fresh signing after restart requires
   reauthentication of the source. Delivery supplies no signing or fee authority and does
-  not acknowledge the intent. The authorized parent signer/fee boundary,
-  durable transaction journal and autonomous submission remain unimplemented; this is not
-  submitted relay or complete H2 qualification.
+  not acknowledge the intent. The [supervised native relay](native_amx_relay.md)
+  checks the route, persists the exact signed carrier and dispatch intent, and recovers
+  authenticated execution independently of the business decision. Whole-network H2
+  qualification remains open.
 - *Packed context records* (`query::native_context_archive::packed`): a `.nrt` record may be
   stored as an exact partition of its canonical bytes into inline runs and content-addressed
   `piece-<hash>.ncs` files shared between records: the lane records and signer custody (not the
@@ -2948,19 +3311,28 @@ Choices beyond the rules above are Appendix E, E58 (node) and E59 (simulator).
   participant dataspaces with their trackers and the transactions whose deadline has not passed.
   `RegisterAmxDataspaceV1` (in genesis, or by an authority holding `CanSetParameters`) anchors a
   tracker at an authenticated epoch context of the dataspace's instance; `BeginAmxV1` (item 2),
-  `RelayAmxPreparedV1` (items 4–5) and `RelayAmxHandoffV1` (item 7) are its transactions. After
-  every block's transactions the deadline step aborts each undecided transaction with `d < h` and
-  drops each transaction with `d < h` from the state; its `Decision` stays provable from the
-  block that recorded it.
+  `RelayAmxPreparedV1` (items 4–5), `ExpireAmxV1` (item 5) and `RelayAmxHandoffV1` (item 7)
+  are its transactions. After every block's transactions the deadline step aborts each
+  undecided transaction due by height or ledger time and prunes all due entries. Each
+  `Decision` stays provable from the block that recorded it.
 - *Participant* (`AmxParticipantStateV1` over the `AmxEscrow` interface that a dataspace's
   executor implements): prepare (item 3), settle (item 6) and `G`'s handoffs. A `Prepare` is also
   rejected once the participant has verified a `G` block above `d`: `G` has then decided `x`, and
   without this vote only `Abort`. The fallible escrow interface preserves a host's typed local
   failure separately from protocol rejection: refused preparation emits no vote, and refused
   apply/release changes neither the prepared entry nor the verified global-height cursor.
-  The same proof can retry against the original escrow. Native signed-genesis installation
-  retains the participant graph and exact escrows in its original State pool. Complete outbound
-  proof funding, managed lifecycle qualification and durable validator relaying remain open.
+  The same proof can retry against the original escrow. At capacity the participant
+  counts rows that would survive the incoming proof's authenticated height. A full
+  table may reuse an obsolete row on that transition. Every unresolved Yes stays
+  protected, and a failed host call leaves both tables and the height unchanged.
+  Native signed-genesis installation
+  retains the participant graph and exact escrows in its original State pool.
+  The resident monetary table corresponds exactly to the retained Yes votes, including
+  their outcomes. An authenticated advance may retire a closed escrow only with its
+  expired prepared row. A late decision may close and retire it in one transition.
+  The signed blocks retain history. The custody account stays protected permanently.
+  Restore rejects a missing, detached or inconsistent original record. The relay's
+  bounded journal and pending proof slots have separate custody from these monetary records.
   Root startup derives its Kura and configured chain identity from the original State; callers
   cannot supply a second store or chain identity. Component tests run separate signed
   Permissioned/Bootstrap dataspace roots through the production driver, with full-width IDs,
@@ -3034,7 +3406,7 @@ must not be presented as an entire-world scaling result.
 pub struct Core { /* §6.0 */ }
 impl Core {
     pub fn new(local: LocalParams, init: Init, signers: Vec<Arc<dyn Signer>>, crypto: Box<dyn Crypto>,
-               body_budget: AllocationBudget, now: Millis)
+               body_budget: AllocationBudget, now: Millis, stored: &[(u64, Hash32, u64)])
                -> Result<(Core, Vec<Action>), ConfigError>;  // applies R1–R6 (§7.4)
     pub fn handle(&mut self, now: Millis, event: Event) -> Vec<Action>;
     pub fn next_wakeup(&self) -> Millis;                   // earliest deadline; driver sends Tick
@@ -3300,8 +3672,10 @@ native parent, State publication generation, height, view, byte limit and execut
 every request first reads and authenticates the physical canonical parent. The actual Queue
 mutation fence captures the admission high-water before selection. Each original funded
 Queue owner carries a checked, non-reusable incarnation, and each prepaid selected-input row
-binds its exact hash and incarnation. Capture refuses rows admitted after the selection;
-lending rechecks the exact live incarnations, pending status and expiry. Unrelated insertion
+binds its exact hash and incarnation. Capture requires the selected resident shell under
+the mutation fence and refuses rows admitted after the selection. A copy of the same
+signed envelope cannot replace a resident shell. Lending rechecks the exact live
+incarnations, pending status and expiry. Unrelated insertion
 or removal preserves the completed payload, while selected removal or same-hash readmission
 revokes it. Exhaustion latches refusal before a new input or fee reservation can publish.
 The earliest actual selected-input expiry bounds physical retention; the Worker
@@ -3334,17 +3708,16 @@ affected default-stack component controls must pass before liveness qualificatio
 
 A retained partial global builder must pass those fresh parent and current-scope checks
 before returning its first completed output. Its signed lane merge section must equal the
-current proposal from the actual lane journals, including its time floor; newly mandatory
-lane work withdraws the old plan. Every selected Queue input, including in a mixed payload,
-retains its original admission receipt before encoding. Selected-input removal or readmission,
-actual expiry or completed State publication withdraws that receipt, so a later request rebuilds from current
-inputs. The Worker checks this non-lending storage lease before unrelated State/native
-refusals and includes its actual earliest expiry in the idle receive timeout. Thus expired
-partial bytes refund even while their physical parent remains unavailable without a new build
-request. A lane-only source borrows no Queue admission or residence deadline. A genuine busy reader or publisher,
-typed resource refusal or unavailable physical parent preserves the same paid partial job
-and permits no output; restoring the unchanged original source can finish the same encoded
-backing without replacement or reencoding.
+current proposal from the actual lane journals, including its time floor. Newly mandatory
+lane work withdraws the old plan. Every direct Queue input needs its original lease before
+assembly. The Worker rechecks it against the exact completed allocation before each handoff
+to Core, including mixed payloads and cached admissions. Withdrawal, same-hash readmission,
+expiry or State publication revokes it. The Worker checks the lease before probing State
+or native storage and sets its idle timeout to the earliest input expiry. Expired partial
+bytes refund even while their parent remains unavailable and no new build is requested.
+Lane-only work needs no Queue admission or residence deadline. A busy reader or publisher,
+typed resource refusal or unavailable physical parent preserves the paid job without lending
+it. The unchanged original source can finish the same backing without reencoding.
 
 ### 12.3 Ordering and scheduling guarantees the driver MUST honour
 
@@ -3355,8 +3728,9 @@ backing without replacement or reencoding.
   `StoreBody` takes effect only after that record is durable. In particular `Send`, `Broadcast`,
   `CommitBlock` (and anything later served from the block store), `ServeBlocks`, `ServePayload`,
   `FetchPayload`, `DisseminatePayload` and `ReportEvidence` wait. A `PersistSafety` counts as durable only after every
-  `StoreBody` emitted before it is durable. Records replace each other atomically; a failed write
-  is retried (the instance is silent meanwhile), never skipped.
+  earlier `StoreBody` for an unapplied height is durable. Records replace each other atomically.
+  A failed write retries in order. A newer record of the same key may take over the barrier,
+  and application retires queued body writes through the applied height (§7.4).
 - **O3 Commit order.** `CommitBlock` actions are applied strictly in height order. The block and
   its CommitQC are durable in the block store before `BlockApplied` is reported, and
   `BlockApplied` events are reported in height order, one per height, each with the header of the
@@ -3365,8 +3739,16 @@ backing without replacement or reencoding.
   begins may execute again. If the original commitment differs from `commit_qc.result`, it
   reports `ApplyDiverged`; it cannot replace that execution by rerunning it. A missing cache
   entry is never reported as divergence. After preparation the original overlay, capture and
-  certificate remain pinned through reversible refusal. Publication errors are typed: a
-  `Retryable` refusal retains that owner. Certificate authority-read and certificate-part/control
+  certificate remain pinned through reversible refusal. Preparation admits the ordered input
+  hashes in the State execution pool before consuming the original witnessed block. That same
+  journal releases Queue fees at State visibility and retires the entries from the same Queue
+  only after archive capture succeeds. The executor accepts one Queue identity for its
+  lifetime. A different attachment is refused even while signing, validation or result
+  encoding waits for resources. A retry retains the original notification buffers.
+  Restaging the same immutable block preserves its successful append receipt. State verifies
+  the canonical executed wire of any independently restored Kura block against the witness,
+  even when its header and certificate match. A `Retryable` refusal retains that owner.
+  Certificate authority-read, input-journal and certificate-part/control
   allocation refusals carry `Deferred` with their original typed source through preparation and
   the queued commit; their diagnostic text is not allocation authority. The scheduler retains
   the exact pool release observation through backoff until preparation completes. Release-driven
@@ -3420,6 +3802,10 @@ backing without replacement or reencoding.
   decoded objects and canonical frame classification (§3.5); no payload-presence sniffing or
   second availability frame schema is used. Egress/ingress prioritize control > proposal >
   bulk, with a guaranteed minimum share for bulk so acquisition and sync can progress.
+  Before per-instance dispatch, the shared node ingress polls the proposal FIFO first
+  on the fifth receive and bulk first on the tenth of each ten receives. Empty FIFOs
+  yield immediately to the ordinary priority order. Refusals count toward the cycle,
+  so a busy lane cannot starve a disjoint lane's waiting manifest or rows with controls.
 - **O9 Instance isolation.** Each instance has its own event loop, its own record files and O2
   barrier, its own ingress queues and network quotas. A stalled or flooding instance never delays
   another instance's events, persistence or messages.
@@ -3443,8 +3829,9 @@ epoch_length }` arrive in `HeightConfig` (§10.1); `demotion_window` arrives in
 
 The core halts an instance (`Action::Halt`, then emits nothing but serving) **only** on:
 1. a corrupt or incompatible local safety envelope, any retained or nested certificate that
-   fails verification under its authenticated height committee and current suite (R1, R5), or a
-   committed body that does not extend the committed parent (§6.9 rule 6, local corruption);
+   fails verification under its authenticated height committee and current suite (R1, R5), a
+   committed body that does not extend the committed parent (§6.9 rule 6, local corruption), or a
+   verified own signature that the safety record does not cover (SR46, below);
 2. a detected safety violation (§7.6: a valid CommitQC conflicting with a committed block);
 3. `ApplyDiverged` — the local state or executor disagrees with a certified result, so the node
    cannot follow the agreed chain; it needs an operator restore (state snapshot or re-sync);
@@ -3455,6 +3842,36 @@ The core halts an instance (`Action::Halt`, then emits nothing but serving) **on
    visible, or was lost. The driver suppresses queued consensus effects and stops executor
    scheduling immediately. Pending safety-record writes retain their ordering and serving
    continues; only explicit recovery/restart may resume this instance.
+
+**Own history (SR46).** An honest node records every signature before sending it (SR23) and never
+rolls its record back (§7.4 record provenance), so its record covers every signature of its key
+that exists. While the instance runs and a key signs at the current height `h` (anchored, not
+abstaining, not awaiting; §7.4 Keys), the core checks each arriving message before §6.1 rules 2-4
+handle it: the signature of a proposal of `(h, v)` whose leader `L(h, v)` is that key; a vote; a
+PrepareQC or CommitQC; a timeout with its `high_pqc`; a TC with its entries and `high_pqc`; a
+`Status`'s `committed_qc`, `high_pqc` and `high_tc`; and a sync response's CommitQCs. A proposal's
+`justify` travels as a TC on its own, and dropping a signed proposal would lose the evidence of
+its defects. It considers only objects of heights `h` and `h + 1` whose configuration is known and
+whose epoch is that configuration's, and the key's index in that committee. The record covers a
+signature at a lower height than its own; at its own height and epoch, a proposal of view `≤
+proposal.view`, a Prepare of view `≤ prepare.view`, a Commit of view `≤ lock.view` and a timeout
+of view `≤ timeout.view` (the O-PBS oracle's rule); nothing at a higher height. The first
+uncovered own signature a message claims is verified once under `C_x` without the verification
+cache. For a TC, the timeout entries are examined first. Their aggregate authenticates the signed
+`hq` values independently of the attached PrepareQC's aggregate. The ordinary TC acceptance rule
+in §3.4 still requires full verification of the attached PrepareQC. If the own signature verifies,
+the core reports `LocalFault(RecordContradicted { kind, height, view })`,
+halts with `SafetyRecordInconsistent` and drops the message. If it does not, the message is a
+forgery (honest peers send and relay only verified signatures) and is dropped, so the check adds
+at most one verification to a message and spares the handler's. Covered and unsigned objects are
+not verified by this check, so forged signer bits, bad aggregates and replays of covered
+signatures never halt a node, and EUF-CMA (§1.6) keeps any peer from producing an uncovered
+signature of an honest key. The scope is the signing key only because R2 and R6 make a key abstain
+wherever its lost or newer record may have signed. Probe echoes and RS16 manifests and rows carry
+no sign-once obligation and are exempt. Detection is opportunistic: a rolled-back node that
+receives none of its own uncovered signatures is not detected, may sign below its real history,
+and remains one of the `f` faults (§1.3); §7.4 rule 5 (quarantine and R2 re-anchoring) is the
+remedy, and an operator who sees `RecordContradicted` applies it or rotates the key.
 
 A signer refusal yields `Action::LocalFault(LocalFault::SigningFailed { kind, height, view,
 error })` and no signature or associated effect. This applies to Proposal, Prepare, Commit,
@@ -3539,6 +3956,10 @@ of valid shares from that committee forms and installs the next CommitQC.
 The application time bound assumes bounded body, file and worker service and
 eventual clearing of due timers. The joined native replay follows the same QC
 through delayed body delivery, Kura refusal and retry, State and Core.
+The Rust restart control drops pending feedback before Core acknowledges the
+paid block. A fresh Kernel reads the reopened safety record and cold-replayed
+certified tip. It must have no outstanding application at that height and must
+extend the same result as the uninterrupted execution.
 The [global worker proof](../formal/lean/README.md#global-kura-append-retry-and-recovery)
 derives those replies from execution, historical authority, frame identity,
 Kura journals, State visibility and archive observations. Under the honest signing
@@ -3593,8 +4014,8 @@ certificate under its authenticated historical authority. Missing frames, missin
 reordered keys, incomplete or forged proofs of possession and broken parent links are errors;
 local append history is not a substitute for verification. The canonical result preimage is
 at most 64 KiB and decodes under explicit Norito collection, field, allocation and nesting
-limits. Authority has exactly 4..31 members in `3f + 1` geometry, 48-byte BLS-normal keys and
-96-byte proofs. Genesis block and transaction signatures are verified against its network-pinned
+limits. Authority has exactly 4..31 members in `3f + 1` geometry and the uniform key and
+proof widths specified by §1 item 6. Genesis block and transaction signatures are verified against its network-pinned
 body before the reader uses its registered authority. Genesis's `Genesis` receipt authenticates
 that signed body, not the result-only execution preimage added afterwards: `R_g` is anchored by
 the verified height-2 certificate's signed `parent_result`, or by independent deterministic
@@ -3721,9 +4142,25 @@ row commitment must match. Only that exact verified reconstruction can become im
 `AvailableBody`. A portable proof reader may use `verify_availability` and `verify_payload`
 with caller-owned scratch; those borrowed checks cannot manufacture native custody.
 
+**Native row scheduling.** The node's availability worker can share the State pipeline
+pool for independent row digests and individual BLS signature checks. It verifies the
+manifest signature before scheduling row signatures. For tables of at least six rows,
+the worker joins up to 32 indices at a time in fixed stack storage. Authoring and
+restoration use the same schedule for hashes when the codeword spans at least 256 KiB.
+Missing results are computed locally. The caller consumes results and reports the
+first error in signed index order. Signing and its retry prefix stay sequential.
+The Core event loop, owners without a pool, nested worker calls and ML-DSA signature
+checks run serially. Native and caller-funded verifiers can borrow a parsed BLS point
+from their own proof-of-possession credentials only for a byte-identical public key.
+Every signature still undergoes individual verification. Scheduling leaves the signed
+layout, frame, original allocation owner, row quorum and custody checks unchanged.
+
 **Worker and persistence contract.**
 
 1. `AuthorPayload` retains the original funded nonempty builder payload and exact header/config.
+   The worker checks the header's instance against its own instance and the height against
+   the original epoch before using the selected proposer key. The authenticated source
+   binds the final header hash only after the availability digest is known.
    `PayloadAuthoring` computes the codeword and all original signatures once. A local allocation
    refusal retains completed phases and the same owners; no refusal becomes `EMPTY` or invalid
    execution. `PayloadAuthored` returns exact custody for the original request. Core rechecks
@@ -3753,10 +4190,16 @@ with caller-owned scratch; those borrowed checks cannot manufacture native custo
    recovery, never a new execution or fabricated successful apply.
 6. `DisseminatePayload` and `ServePayload` derive rows from the original retained codeword or
    exact restored payload and reuse all original authorizations. No post-commit signing occurs.
-   The worker sends the manifest, then the systematic rows of every stripe, then all parity
-   rows. Each row keeps its canonical signed index. In the absence of loss, custody can be
-   reconstructed immediately after `d × stripe_count` rows. The author worker retains its
-   verified table and the exact codeword it signed across the durable-body barrier. The
+   The worker sends the manifest, then all systematic columns, then all parity columns.
+   With `S` stripes of width `d + p`, it sends the row at signed index
+   `s × (d + p) + j` at zero-based row ordinal `j × S + s` for each recipient.
+   Only admission advances that recipient's cursor. Lossless reconstruction still needs
+   `d × S` rows. Any one burst of up to `p × S` missing row messages removes at most
+   `p` rows per stripe, so the other rows suffice without a second request. This bound
+   counts whole row messages. Interleaving can delay a second repair in the same stripe.
+   More than `p` losses in one stripe still require another request.
+   The author worker retains its verified table and the exact codeword it signed
+   across the durable-body barrier. The
    released body must share both original byte owners to reuse this stream. The sender advances
    at most four recipients per worker turn. A backpressured recipient keeps its original send
    ticket while ready recipients continue. When all remaining recipients are blocked, the
@@ -3824,6 +4267,11 @@ correspondence remain assumptions.
 - Single-threaded discrete-event scheduler in virtual milliseconds; every random choice comes
   from one seeded PRNG; a failing run is reproduced from `(scenario, seed)`. Seed count via
   `SUMERAGI_SIM_SEEDS` (CI default 200 per scenario; nightly 10 000).
+- Nightly discovery must include the clock-wait and certified re-proposal controls,
+  final-payment recovery after idle periods, and the signer controls. The signer
+  run includes both RS16 authoring refusals (manifest and row) alongside machine
+  signing, retry and restart. A matching transcript that omits a required case
+  from discovery and execution still fails reconciliation.
 - Runs the **unmodified** `Core` (no simulation branches in protocol code) with a fake driver per
   node honouring §12.3: network model (per-link delay distribution, bandwidth, loss, duplication,
   reordering, asymmetric partitions, delay spikes); per-node clock offset and drift; per-node
@@ -3884,7 +4332,7 @@ correspondence remain assumptions.
 | O-CERT | Certificate integrity: every QC/TC an honest core accepts is ground-truth valid: exactly `q_h` distinct members of `C_h`, every signature genuinely produced for exactly that preimage and instance, TC `high_pqc` equal to the true maximum. |
 | O-LIVE | After heal time `t_g` (partitions healed, loss at the scenario's post-heal level, `≥ q` honest running, where a node with an unanchored key counts as faulty until it anchors and a node whose key abstains at a height counts as faulty at that height, §7.4 R2, R6), every honest running node commits a new height by `t_g + B_live` (§8.2) and again within every later window of `B_live`. |
 | O-PERF | The scenario's performance bounds P1–P6 (§8.2) hold after `t_g`; F35 checks the leader-turn bound of sparse local work (E62). |
-| O-CQ | Chain quality: in scenarios without crashes, over every window of `4n` committed heights that starts at least `W` heights after both `t_g` and the last height whose `skipped_leaders` names an honest member (honest demotions pass slots to successors, which may be Byzantine), the share of blocks proposed by honest members is ≥ `(n − f)/n − 0.05`. |
+| O-CQ | Chain quality: in scenarios without crashes, over every window of `4n` committed heights that starts at least `W` heights after both `t_g` and the last height whose evidence header (§2.1) names an honest member in `skipped_leaders` (honest demotions pass slots to successors, which may be Byzantine), the share of blocks proposed by honest members is ≥ `(n − f)/n − 0.05`. |
 | O-TXP | Transaction progress: with a poison transaction present, every non-poison transaction submitted after `t_g` commits within `B_live`. |
 | O-MEM | Bounded memory and storage: after every event, `status().footprint` of each core and each fake body store is within the §8.4 bounds computed from `n` and the config; for a host that owns its scheduling (§13.5), its queues (`Host::backlog`: held effects, queued records and bodies, executor operations other than `Execute`s, serving requests) are within bounds that do not grow with time. |
 | O-HALT | No honest halt, except at a node where the scenario injected record corruption or a divergent executor. |
@@ -3895,8 +4343,10 @@ correspondence remain assumptions.
 
 ### 13.3 Fault scenarios (each over `n ∈ {1, 4, 5, 7, 22}` where meaningful)
 
-F4's eight-height progress requirement is observed for at least the configured 40/60 s
-window. If heights remain, the simulator captures each unfinished honest replica's existing
+F1 at 22 validators and F4 require eight heights after the fault window.
+The simulator observes at least the configured 40 or 60 seconds. In F1 seed 7
+the last crash leaves seven commits at 40 seconds. The eighth must still meet
+the original deadline. If heights remain, the simulator captures each unfinished honest replica's existing
 absolute O-LIVE deadline and fixed height target. Only a timely, oracle-observed commit may
 start the next already-derived O-LIVE window; restarting a timer or changing the liveness
 precondition grants no extension to a captured deadline. An empty event queue crosses that
@@ -3904,10 +4354,17 @@ same deadline and fails. All normal per-event and final oracles remain enabled. 
 `f04_progress_*` regressions cover slow leader rotations, noncommitting hosts, empty queues,
 changed oracle windows and commits after the captured deadline.
 
-F1 crashed leaders (≤ f, permanent) · F2 silent proxy tail · F3 withholding proxy tail (forms QCs,
+F1 crashed leaders (≤ f, permanent), rotating through the 22-member committee
+and the seven-member demoted-slot attack every eight seeds. The same Byzantine
+successor is silent when leading and may also withhold both vote phases or just
+Commit (ML18, seeds 3, 11 and 27 respectively for silence alone and the two
+combinations) · F2 silent proxy tail · F3 withholding proxy tail (forms QCs,
 delivers to a chosen subset / one node / nobody) · F4 silent or slow set-A members · F5
-equivocating leader (two blocks to two halves) · F6 `f` Byzantine members withholding their votes
-(in set A, as proxy tails, or both) while leading correctly · F7 adversarial TC composition
+equivocating leader (two blocks to two halves) · F6 up to `f` Byzantine members
+(alternating one and seven at `n = 22`) withhold their own votes while leading correctly.
+Each eight-seed rotation covers both fault counts. Rotations alternate between
+withholding both phases and sending Prepare while withholding Commit, including
+retries (ML22). Forwarded votes retain their original signer · F7 adversarial TC composition
 (Byzantine aggregators build TCs from the lowest-`hq` timeouts; network delays lock holders'
 timeouts) · F8 split-brain (selective CommitQC delivery + partition of the committer) · F9 loss
 10/20/30 %, 5 % duplication, reordering · F10 delay spikes (10× Δ windows, heavy tails) · F11
@@ -3928,16 +4385,41 @@ heights, oversize messages · F19 poison payload (executor rejects every block h
 → early timeout, quarantine and a later nonempty retry · F20 cross-instance replay with shared keys · F21
 nondeterministic executor at one honest node (only that node may halt) · F22 idle chain for 10⁵
 retry intervals (zero committed idle heights, bounded live memory) · F23 `n ∉ {3f+1}` (5, 6, 8) with `f` Byzantine and
-partitions · F24 injected safety-record corruption (that node halts, others continue); record
-deletion (that key is unanchored until its probe succeeds); record deletion together with Kura
+partitions · F24 rotates each corruption, deletion and forged-parent slot through
+4, 7, 5 and 22 members over four eight-seed cycles. It exercises injected
+safety-record corruption and forged parents. On the first restart after the crash,
+O-HALT requires the targeted Core to report `SafetyRecordCorrupt` or
+`SafetyRecordInconsistent`, respectively, with the retained tip unchanged. A
+later halt cannot satisfy this check. The other members must continue to make
+progress. For R5, start at the seeded member and proceed in cyclic order at the
+original crash time. Choose the first member whose own durable record has a
+parent certificate and whose store can be truncated to the preceding height.
+Fail the scenario if no member qualifies. Seed 266 covers a member that has
+applied height 7 without recording a parent. Crash, truncate, forge and restart
+the same selected replica. The record
+must then be two heights above the retained tip. A one-block cut can instead
+exercise R4 or leave an older record outside the restart path. The simulator
+models a proposal reservation without a successful signature for this fault.
+An existing proposal signature authenticates the original parent. Seed 10
+checks that retaining it after the parent changes fails the earlier R1 check.
+For each lost record, the targeted machine and instance must restart unanchored
+before any probe reply and finish running with the key anchored. Seed 25 checks
+both conditions independently of the remaining quorum's progress. Seed 1 deletes
+two records simultaneously at `n = 7` during a 10× delay spike with exactly five
+other members available to answer probes (MS31c, MS31d).
+Other cases include record deletion together with Kura
 tail loss of up to 40 heights (whole-volume restore that excludes records) under the F8 / MS10a
 adversary; key reinstallation (all instances `Absent`); a dataspace instance created after key
 installation, whose record is later deleted; the key store (with its installation log) restored
 from a backup older than a dataspace instance, once with that instance's record deleted and once
 onto a new, empty record store (both → `Absent` for that instance, never an initial record, and
 the existing records of other instances stay `Present`); probe echoes forged, replayed or
-relayed by Byzantine peers. A node whose record was deleted counts as one of the `f` faults until
-it anchors: no F24 script pairs a deletion with `f` other members that ignore probes (Byzantine,
+relayed by Byzantine peers; a whole-image rollback of one node (key store with its installation
+log, store id, records, bodies and block store restored together from a snapshot taken some
+heights earlier while the others continue), which counts as one of the `f` faults from the
+restore on and may halt only with `SafetyRecordInconsistent` (SR46). A node whose record was
+deleted counts as one of the `f` faults until it anchors: no F24 script pairs a deletion with
+`f` other members that ignore probes (Byzantine,
 crashed or partitioned from the prober; the Byzantine members of the F8 / MS10a adversary answer
 probes), and O-LIVE counts that node as faulty until it anchors · F25 relay tampering: availability carrier or actual rows withheld or corrupted, copies from
 non-members, duplicates with the same `bh`, delivered before and after the genuine proposal · F26
@@ -3975,7 +4457,9 @@ for a late body · F37
 exact-quorum adversary (`sim::scenarios::exact_quorum_adversary`): a Byzantine aggregator
 over-aggregates genuine votes into `q + 1`-signer certificates; the certificates must be refused
 while exact-quorum traffic still commits. The named test
-`exact_quorum_under_genuine_superset_attack` checks certificate validity and continued progress
+`exact_quorum_under_genuine_superset_attack` requires each seed to deliver a superset
+to an honest Core still at the attacked height. It checks all signing preimages,
+the aggregate and the final committed block and result
 → O-CERT, O-LIVE · F38 a lane
 instance next to the global one (`specs/sumeragi_lanes.md` §4.1): the lane's pinned committee is
 four of the global validators, every other machine follows the lane as an observer (a node runs
@@ -3993,14 +4477,69 @@ execute only as certified. Every run requires five new commits after 30 s (varia
 windows detect a stall before the general O-LIVE deadline. → O-TIME, O-LIVE, O-AGR, O-FAULT
 (the guard permits only `ExecutorFailed`, never `ExecutionMismatch`).
 
+F40 is a fixed driver test outside the randomized sweeps. In
+`f40_signed_prefix_recovers_with_quorum_under_pressure` (seed 0, four honest
+members), drop votes and bare QCs for 20 s. Measure the charged files at 14 s, limit
+one or two stores to those bytes plus seven maximum records, and restart member 0
+while the blackout continues. The signed prefix must remain intact through the
+blackout. Three non-restarted validators retain the same earlier successful Prepare.
+All four must apply after healing, including when two lack fresh capacity.
+
+Two further runs fill all four stores to the measured six-second prefix. With
+a 1,024-byte payload limit and 768 bytes of padding, one transaction fits per
+payload even as the backlog grows. This keeps the second block within the same
+fresh share after the first height is pruned. Before crashing at 36 seconds each
+member must have durably advanced at least two views beyond its last Prepare.
+`f40_all_holders_restart_after_the_last_signed_view` restarts every member.
+`f40_two_restarted_and_two_live_holders_recover_the_last_signed_view` restarts
+only members 0 and 1. Their collectors can use the newer relay from live members
+2 and 3. Both keep the signed bodies, heal at 42 seconds and require application
+by every replica and the ordinary three-height progress check within 80 seconds.
+No store grows beyond its configured limit.
+
+Two uneven-prefix tests restart all four members after each held the same
+signed view-0 Prepare. The last reservations split two against two in
+`f40_restarts_recover_the_first_prepare_after_a_two_two_split` and four ways in
+`f40_restarts_recover_the_first_prepare_after_four_distinct_last_views`.
+The driver measures actual records and sets each member's fresh byte share
+to its own signed prefix. Restart at 36 or 90 seconds respectively, heal six
+seconds later and require the original view-0 block and result to commit in
+a higher view. Each member must apply at least three heights within 80 seconds
+of healing and respect its own byte limit. Neither test assumes a quorum among
+the last votes or permits a new signature in a timed-out view.
+
+In `f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum`, each
+member holds two signed bodies unique to its store. Restart all four with
+their fresh shares full. After healing, observe a driver admission refusal
+and advancing views while checking that every signed body and vote survives.
+Restart the same stores again with room for one additional maximum record
+on exactly three members. Those members must Prepare a fresh block and all
+four must apply at least three heights. This control depends on restored
+capacity. Progress under sustained pressure remains open (§15.2).
+
 ### 13.4 Mutations that MUST be detected
 
-Each mutation exists only in a test build (`cfg(sumeragi_mutation = "Mxx")`) and is exactly the
-code change given in the table: a named function (§6.0 names; "fake driver" means the
-simulator's driver, and the production driver in §13.5) and the change made to it. CI runs a
-**meta-check**: for every mutation it builds the mutated crate, runs the named deterministic
-test(s) of that row, and fails unless at least one of them fails; the unmutated build must pass
-them all. CI additionally runs the listed randomized scenario (≤ 200 seeds) as a second line.
+Run `python3 scripts/sumeragi_mutation_gate.py --list` to enumerate the protocol
+registry, including the epoch and control rules in §7.1 and the ME and MR regressions.
+Repeat with each owner flag from `.github/workflows/nightly_sumeragi.yml` to list the
+other registries (`--core`, `--model`, `--daemon`, `--sdk`, `--payment`, `--deploy`, `--torii`,
+`--norito`, `--p2p`). Each listing gives the current IDs, named tests and scenarios.
+
+Each mutation changes one rule in its owner's test build. Protocol switches use
+`cfg(sumeragi_mutation = "Mxx")`. The tables use the function names from §6.0 and
+“fake driver” means the simulator's driver. CI requires the unmutated build to pass
+every selected test. For each mutant at least one declared deterministic control must
+fail. Where the registry specifies causes, every such control must fail at its own
+declared assertion. CI also runs each listed randomized scenario at 200 seeds.
+If the unmutated build does not pass as a whole, a kill stands only when a control
+that failed on the mutant passed unmutated, or, where the registry specifies causes,
+when all of them did. Otherwise the mutant's verdict is `not_proven`: its report row
+lists the failed controls without a passing unmutated result, and the gate exits with
+status 1.
+The gate verifies successful seed totals in the selected test's captured output.
+The ordered fold reports the first failing seed and the number of failures.
+An assertion that aborts a mutant before the fold completes leaves its seed
+totals unreported. Such a failure supplies no evidence of a complete sweep.
 Every named test was checked against the other guards of this specification so that the mutated
 rule is the only thing standing between the scenario and the failure; where an in-process guard
 masks a rule (noted in the table), the test uses a restart or a nested certificate instead.
@@ -4045,10 +4584,12 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS20c | `VerifiedAvailability::check_payload`: payload hash equality skipped, retaining length | `signed_inconsistent_codeword_and_payload_commitments_are_rejected`: valid original row signatures cannot authorize a reconstructed payload with another signed payload hash | — | O-VAL |
 | MS20d | `VerifiedManifest::reconstruct`: regenerated row commitments skipped, retaining codec and row shape checks | `signed_inconsistent_codeword_and_payload_commitments_are_rejected`: k correct received rows cannot authorize a signed inconsistent withheld parity row | — | O-VAL |
 | MS20e | `VerifiedAvailability::check_codeword`: complete re-encoded row commitments skipped, retaining codeword shape | `stored_body_restoration_checks_actual_codeword_without_resigning_or_copying_payload`, `signed_inconsistent_codeword_and_payload_commitments_are_rejected`: stored and portable payloads must match every original signed row commitment, including withheld rows | — | O-VAL |
+| MS20f | `ManifestConfig::source_config`: copy the request's configuration instead of sharing its handle | `availability::artifact::tests::rebuilt_body_shares_the_funded_configuration_of_its_request`: a body rebuilt from received rows holds the same funded configuration as its request, and the charge returns only after the last holder drops | — | A funded configuration is never copied outside its original pool |
 | MS21 | `commit_height` step 1 — no verification when the CommitQC came from a `Status` or a proposal's `parent_qc` | `det_s21_forged_commitqc_via_status`, `det_s21_forged_commitqc_via_parent_qc`: forged CommitQC for h → no commit | Byzantine Status/proposal with a forged CommitQC | O-CERT, O-AGR |
+| MS21b | `commit_height` step 1 — no verification when the CommitQC came from a `Qc` message, the route a set-B member that signed nothing commits by | `det_s21_set_b_member_applies_only_a_verified_commitqc_message`: a forged aggregate signature → no commit, no `CommitBlock`; the genuine CommitQC then applies the held body, with no vote or record written | Byzantine `Qc` with a forged CommitQC | O-CERT, O-AGR |
 | MS22 | `on_sync_response` — `block_hash(header) == c.block_hash` and the parent checks deleted | `det_s22_sync_forged_block`: a genuine CommitQC paired with a forged block → rejected, no commit | F17 Byzantine responder | O-VAL, O-AGR |
 | MS23 | `try_prepare` — `route(vote)` emitted before `persist()` | `det_s23_crash_between_persist_and_durable`: equivocating leader (twins B, B′); X Prepares B; crash before the record is durable; restart; B′ delivered → the network never carries Prepares of X for both B and B′ | F13 targeted | O-PBS, O-SIGN |
-| MS24 | fake driver — the O2 barrier holds only `Send`/`Broadcast` | `det_s24_local_cqc_not_exposed_before_durable`: X = P forms CommitQC(B,v) including its undurable Commit, W sync-requests, X crashes → nothing carrying X's signature left X; the two-block commit of the revision-2 review scenario is impossible | F13 at every I/O completion | O-PBS, O-AGR |
+| MS24 | fake driver — the O2 barrier holds only `Send`/`Broadcast` | `det_s24_local_cqc_not_exposed_before_durable_strong` checks that when X = P forms CommitQC(B,v) including its undurable Commit, W sync-requests and X crashes, nothing carrying that signature leaves X. `det_s24_o2_barrier_holds_every_effect` checks ordered release of all visible effects after durability and loss on an earlier crash. | F13 at every I/O completion | O-PBS, O-AGR |
 | MS25 | `persist` — does not copy `high_pqc` into `safety.lock` | `det_s25_lock_persisted_with_commit`: X Commits at (h,v); the CommitQC reaches only W; X crashes before timing out; restart; X times out → hq = v | F8 + F13 (Commit, CommitQC to one node, crash before timing out) | O-SIGN, O-AGR |
 | MS26 | `sign_timeout` — `safety.timeout` not set (forget-timeout) | `det_s26_forget_timeout`: durable timeout at v (hq = None), crash, restart, deliver PQC(B, v) → no Commit at v | targeted restart after timeout while v+1 commits C | O-SIGN, O-AGR |
 | MS27 | `try_prepare` — `safety.prepare` not set (forget-prepare) | `det_s2_s27_prepare_once_across_restart` (as MS2) | F5 + F13 churn | O-SIGN |
@@ -4059,34 +4600,42 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS31c | `on_status` — answers probes while a configured key is unanchored or abstaining | `det_s31c_abstaining_node_does_not_answer`: Y has an `Absent` record (unanchored); X's probe → Y sends no `Status` with `echo`; after Y is anchored and past `abstain_below` → it answers | F24 with two simultaneous deletions | O-SIGN, O-AGR |
 | MS31d | `on_status` — counts every `Status` from a member of `C_{t'+2}` as a probe reply for its sender (`echo` not required) | `det_s31d_stale_status_is_not_a_reply`: X's record deleted; a `Status` Y sent before X's crash (height ≤ t'+1) arrives late, Y's fresh reply reports t'+2 → X stays unanchored | F24 + F10 | O-SIGN, O-AGR |
 | MS31e | `on_status` step 1 — the echo signature is not verified (a reply counts for the key its `Echo` names) | `det_s31e_echo_signature`: n=4 (W, X, Y honest; Z harness-Byzantine, leader of (t+3, 0)); X Prepared B at (t+3, 0), then lost its record and its Kura above t; W and Y are in round t+3; X restarts at tip t; Z sends X, with X's nonce, echoes that name W and Y, report height t+1 and carry Z's signature, plus its own valid echo → X stays unanchored; X syncs to t+2; Y's valid echo (height t+3) reaches X only relayed by Z, W's directly → X anchors at t' = t+2 (a relayed signed echo counts) and never Prepares Z's twin B′ at (t+3, 0) | F24 with forged, replayed and relayed echoes | O-SIGN, O-AGR |
-| MS32a | `restore` step 2 — R5 commits `parent_commit_qc` without verifying it | `det_s32a_r5_forged_parent_qc`: record at t+2 (valid checksum) whose `parent_commit_qc` does not verify under `C_{t+1}` → `Halt(SafetyRecordInconsistent)`, no commit | F26 at R5 | expects `Halt` |
+| MS31f | F24 allows but does not require the corrupt record to halt the targeted replica | `det_s31f_f24_requires_the_corrupted_record_to_halt_on_restart`: seed 0 omits only the corrupt record. O-HALT must detect the missing `SafetyRecordCorrupt` outcome even if the other members progress | deterministic | O-HALT |
+| MS31g | F24 skips the unanchored state at restart | `det_s31g_f24_requires_unanchored_restart_after_record_deletion`: seed 25 omits only the deletion. An intact record must fail the restart check. | deterministic | O-SIGN |
+| MS31h | F24 skips recovery of the targeted replica | `det_s31h_f24_requires_the_deleted_replica_to_recover`: seed 25 omits only the restart. Three validators still make progress while the fourth remains offline. | deterministic | O-LIVE |
+| MS32a | `restore` step 2 — R5 commits `parent_commit_qc` without verifying it | `det_s32a_r5_forged_parent_qc`: record at t+2 (valid checksum) whose `parent_commit_qc` does not verify under `C_{t+1}` → `Halt(SafetyRecordInconsistent)`, no commit | F24 forged record parent + F26 Byzantine responders at R5 | expects `Halt` |
 | MS32b | `restore` step 3 — R6 classified as R3 | `det_s32b_store_behind_record`: record at t+5 with a Commit (lock) at (t+5, v); Kura at t; restart → X signs nothing below t+5 and resumes at t+5 with the lock | F27 Kura tail loss | O-SIGN, O-AGR |
 | MS32c | `on_body` (§6.9 rule 6) — the parent-link check of the `pending_apply` flush deleted | `det_s32c_r5_block_not_extending_tip`: R5 with a harness-valid CommitQC(t+1) whose block's parent is not the local tip (simulated block-store corruption) → `Halt(SafetyRecordInconsistent)` when the body arrives, no `CommitBlock` | — | expects `Halt` |
+| MS32d | F24 allows but does not require the forged record parent to halt the targeted replica | `det_s32d_f24_requires_the_forged_parent_to_halt_on_restart`: seed 2 omits only the forged record parent. O-HALT must detect the missing `SafetyRecordInconsistent` outcome even if the other members progress | deterministic | O-HALT |
+| MS32e | F24 always drops one block before forging the parent | `det_s32e_f24_restarts_from_the_forged_parent_at_r5` checks the retained tip, parent height, forged hash and durable encoding before restart. Seed 2 leaves height 13 at R4 after a one-block cut. | deterministic | R5 |
+| MS32f | F24 keeps a successful proposal signature bound to the old parent | `det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit` checks both R1 outcomes at seed 10. The reservation retains all voting constraints and reaches the parent check. | deterministic | R1, R5 |
+| MS32g | F24 checks the halt only at the end of the run | `det_s32g_f24_rejects_a_halt_only_on_a_later_restart` delays the seed 2 forgery until a second restart. The first restart with the genuine parent must fail the scenario even if the second one halts. | deterministic | O-HALT |
+| MS32h | F24 crashes the initial draw even when its record lacks a parent | `det_s32h_f24_forges_an_existing_durable_parent` checks seed 266 at the original crash time, the victim's own R5 tip and forged parent, the first restart halt and continued progress. | deterministic | O-HALT, O-LIVE |
 | MS33a | fake driver record store — one file per instance for all keys | `det_s33_key_rotation_restart` (a): rotation K1 → K2 at h_new, restarts at h_new − 1 and h_new → each key keeps its own record, no halt, no double signature | F28 | O-SIGN, O-HALT |
 | MS33b | `enter_height` — `signer` = the first configured key, regardless of membership in `C_h` | `det_s33_key_rotation_restart` (a): X signs at h_new with K2, never with K1 | F28 | O-SIGN, O-LIVE |
 | MS33c | `restore` — keys classified against the pre-R5 tip rather than the advanced tip | `det_s33_key_rotation_restart` (b): one authenticated committee, K1 retired after its real height-t+1 round, active K2 with a real record at t+2; truncate the store to t and retain both original records → start in round t+2 from K2's record, exactly one `CommitBlock` for t+1, the tip never moves back | F28 with R4/R5 splits | O-AGR, O-SIGN |
-| MS33d | fake driver record store — the store-id comparison deleted (a rolled-back log is trusted: a key it lists as generated on this node gets an initial record for every instance the log lacks) | `det_s33d_installation_log_rollback`: key K generated on X; dataspace instance I created later (initial record, `(I, K)` entry, new store id); X Prepares B at (t+1, 0) for I, block store at t; X's key store is restored from a snapshot taken before I existed and X's record for I is deleted; restart → the driver marks K imported, `Init` carries `Absent` for (I, K), and X does not Prepare the twin B′ at (t+1, 0); variant: the same old key store onto a new, empty record store → `Absent` likewise | F24 (key store restored from an older backup) | O-SIGN, O-AGR, direct assertion on `Init` |
-| MS34 | fake driver apply — the commitment comparison skipped | `det_s34_apply_divergence_halts`: X's executor diverges deterministically (cached and re-executed commitments differ from `commit_qc.result`) → `ApplyDiverged` → `Halt` | F21 | O-VAL, O-HALT |
+| MS33d | fake driver record store — the store-id comparison deleted (a rolled-back log is trusted: a key it lists as generated on this node gets an initial record for every instance the log lacks) | `det_s33d_installation_log_rollback`: key K generated on X; dataspace instance I created later (initial record, `(I, K)` entry, new store id); X Prepares B at (t+1, 0) for I, block store at t; X's key store is restored from a snapshot taken before I existed and X's record for I is deleted; restart → the driver marks K imported, `Init` carries `Absent` for (I, K), and X does not Prepare the twin B′ at (t+1, 0); variant: the same old key store onto a new, empty record store → `Absent` likewise | F24 (seeds 5 and 13 exercise restoration with a missing record and an empty store) | O-SIGN, O-AGR, direct assertion on `Init`, every restored key marked imported before instance installation |
+| MS34 | fake driver apply — the commitment comparison skipped | `det_s34_apply_divergence_halts_strong` checks that when cached or re-executed commitments differ from `commit_qc.result`, X halts with `ApplyDiverged` before applying the divergent block. | F21 with the O3 halt oracle (`f21_divergent_executor_halts`) | O-VAL, O-HALT |
 | MS35 | `on_manifest_rejected`: an unsigned availability-carrier rejection early-times-out the held current-view proposal | `det_s35_relay_tamper_no_evidence`: altered or stripped carrier bytes cannot accuse or time out the original author; the genuine carrier still executes and Prepares | F25 | O-EVID, O-PERF |
 | MS36a | `on_executed` step 3 — the certified branch (`Invalid` for a certified block, or `Valid(R ≠ expected_R)`) handled like uncertified `Invalid` | `det_s36_certified_mismatch_is_local` (a): re-proposal of certified B; X's executor returns `Invalid` → `LocalFault(ExecutionMismatch)`, no early timeout, no `PayloadRejected`; X still Commit-votes on PQC | F21 | O-FAULT, O-LIVE |
 | MS36b | `on_executed` step 2 — `Failed` handled like `Invalid` | `det_s36_certified_mismatch_is_local` (b): uncertified block, executor returns `Failed` → `LocalFault(ExecutorFailed)`, retry, no early timeout, no `PayloadRejected` | F15 with injected `Failed` | O-FAULT, O-LIVE |
 | MS37 | `on_qc` step 1 — the §7.6 monitor branch deleted | `det_s37_conflicting_commitqc_halts` (harness keys): conflicting CommitQC for `tip.height` → `Halt(SafetyViolation)` | — | expects `Halt` |
 | MS38 | `on_vote` — `pool_insert` before the signature check | `det_s38_forged_votes_never_pooled`: n=4, `q − 1` forged Commit votes under honest signer indices plus one genuine one reach `P` → no CommitQC, no commit, no stage change; the genuine votes still form a QC later | F18 with forged-signature votes at every node | O-CERT, O-AGR |
-| MS39 | `verify_qc` — accepts more than `q` genuine signers | `det_s39_qc_exact_signer_count`: exact `q` subsets verify for Prepare/Commit; `q + 1` genuine signers are rejected | — | O-CERT |
+| MS39 | `verify_qc` — accepts more than `q` genuine signers | `det_s39_qc_exact_signer_count`: exact `q` subsets verify for Prepare/Commit; `q + 1` genuine signers are rejected | F37 | O-CERT |
 | MS40 | `verify_tc_inner` — accepts more than `q` genuine timeout entries | `det_s40_tc_exact_signer_count`: both full and cached-high-QC paths reject under/over counts while accepting differing exact-quorum subsets; TC formation from a larger pool projects exactly `q` | — | O-CERT |
 | MS41 | `form_qc` — emits a QC from more than `q` votes | `det_s41_form_qc_exact_signer_count`: each vote kind accepts exactly `q` and rejects `q - 1` / `q + 1` inputs; preserved signer order | — | O-CERT |
 | MS42 | `PublicationRecoveryRequired` handler — ignores the irreversible local failure | `det_s42_original_publication_recovery_halts`: the original publication cannot retry, so halt immediately, sign/schedule nothing and retain serving | — | O-HALT, O-SIGN |
 | MS49 | Native codec converts a captured original local decoder refusal to malformed-frame text | `scoped_decode_refusal_is_not_malformed_native_evidence`, `codec_resource_errors_survive_lossless_norito_conversion`: preserve the canonical `DecodeLocalRefusal` and its counter owner, retry identical bytes outside the refused scope, and reject raw diagnostics, stale scope replay and corrupt frames | — | original refusal owner and exact retry |
 | MS50 | Static byte-domain length violations become retryable local resource refusals | `protocol_byte_lengths_are_terminal_codec_errors`: reject empty or oversized availability rows and oversized control witnesses as malformed bytes; valid rows still retry after local decode limits are removed | — | permanent wire bounds versus local limits |
-| MS51 | `request_exec` — emits `Execute { certified: false }` for a block that a held PrepareQC certifies (the application clock guard of §4.5 then applies to certified re-proposals) | `f33_hidden_prepareqc_due_work_block_commits_after_lag`: n=4 F33 with the simulator's clock guard, every transaction applies due work; a Byzantine proxy tail hides PQC(B) of a due-work block B; the views fail until a TC carries PQC(B) and B is re-proposed past `sumeragi.due_work_max_lag_ms` of the honest wall clocks → each tested seed records an honest execution of B with `certified = true` (CT5 skipped), and B commits in a later view. `det_s51_execute_certified_flag`: a fresh block and its retry after `Failed(ClockAhead)` are executed with `certified = false`; after TC(1) carries the hidden PQC(B, 0), the re-proposal and its retry after `Failed(StaleDueWork)` are executed with `certified = true`, and X Prepares `Q.result`; on a second core, a PQC(C, 0) formed by the others reaches X while the guard refuses C, and the retry of C is executed with `certified = true` (the node's lock); X never Prepares while refusing C and Commit-votes only after the others' QC. `det_s51_reproposal_q_certifies_without_matching_lock` isolates Q as the only certificate of the executed block while X retains a newer lock on a different block | F39 | Direct certified/vote assertions, O-LIVE |
+| MS51 | `request_exec` — emits `Execute { certified: false }` for a block that a held PrepareQC certifies (the application clock guard of §4.5 then applies to certified re-proposals) | `f33_hidden_prepareqc_due_work_block_commits_after_lag`: n=4 F33 with the simulator's clock guard, every transaction applies due work; a Byzantine proxy tail hides PQC(B) of a due-work block B; the views fail until a TC carries PQC(B) and B is re-proposed past `sumeragi.due_work_max_lag_ms` of the honest wall clocks → each tested seed records an honest execution of B with `certified = true` (CT5 skipped), and B commits in a later view. `det_s51_execute_certified_flag`: a fresh block and its retry after `Failed(ClockAhead)` are executed with `certified = false`; after TC(1) carries the hidden PQC(B, 0), the re-proposal and its retry after `Failed(StaleDueWork)` are executed with `certified = true`, and X Prepares `Q.result`; on a second core, a PQC(C, 0) formed by the others reaches X while the guard refuses C, and the retry of C is executed with `certified = true` (the node's lock); X never Prepares while refusing C and Commit-votes only after the others' QC. `det_s51_reproposal_q_certifies_without_matching_lock` isolates Q as the only certificate of the executed block while X retains a newer lock on a different block. `delayed_prepare_below_quorum_survives_empty_timeouts_and_nested_revelation` requires certified execution after the delayed disclosure in §15 Q2 | F39 | Direct certified/vote assertions, O-LIVE |
 | MS52 | fake driver executor (the simulator's model of §4.5) — CT1 deleted: an honest executor never answers `Failed(ClockAhead)` | `clock_guard_certified_time_within_two_drifts`: n=4, two honest wall clocks at `+max_clock_drift_ms`, one at real time; a Byzantine member that votes proposes in turn blocks dated `+2·max_clock_drift_ms` and far-future blocks → the far-future blocks are refused and never commit, and every committed block time is within `2·max_clock_drift_ms` of the smallest honest wall clock. Under MS52 a far-future block commits. `clock_guard_liveness_with_f_plus_one_slow_clocks` also detects it; `guard_rules_and_leads` unconditionally checks CT1's exact boundary | F39 | Direct comparison, O-TIME |
 | MS53 | Accept a zero-length proposal at a later view | `empty_proposals_are_rejected_at_every_view`: reject empty fresh proposals and certified re-proposals at every view | — | O-SIGN, nonempty work |
-| MS54 | A refused local signature is published and pooled | `det_signing_refusal_prepare_preserves_reservation_without_pooling`: refusal retains the reservation, emits only a local fault and permits only the identical retry | — | O-SIGN, O-CERT |
+| MS54 | A refused local signature is published and pooled | `det_signing_refusal_prepare_preserves_reservation_without_pooling` and `det_signing_refusal_commit_preserves_lock_without_pooling` must both detect a vote escaping their respective signing paths. Refusal retains the reservation or lock and permits only the identical retry. | — | O-SIGN, O-CERT |
 | MS55 | A refused aggregation is accepted as a locally formed certificate | `det_aggregation_refusal_retains_verified_votes_without_certificates`: QC/TC refusals retain verified votes and publish no certificate | — | O-CERT |
 | MS56 | Safety envelope accepts another consensus suite or certified-result contract identity | `det_s56_safety_record_refuses_other_protocol_identity`: a checksummed foreign envelope is refused without reinterpretation | — | O-SIGN |
 | MS57 | Restart skips verification of retained or nested QCs and TCs | `det_s57_restart_verifies_every_retained_certificate`, `det_s57_recommit_refuses_unverified_retained_lock_before_advancing_tip`: every corrupted retained/nested certificate refuses startup before installing a lock or advancing the tip | — | O-CERT, O-SIGN |
 | MS58 | Skip aggregation retry from retained verified input votes | `det_aggregation_refusal_retains_verified_votes_without_certificates`: recovery of the local backend permits an exact-quorum QC or TC on the bounded retry cadence | — | O-LIVE, O-CERT |
-| MS59 | RS16 authoring substitutes a signature after local refusal | `det_signing_refusal_manifest_retains_original_request`, `det_signing_refusal_row_retains_completed_signatures`: no completed body appears and the identical original request resumes | — | O-SIGN |
+| MS59 | RS16 authoring substitutes a signature after local refusal | Both `det_signing_refusal_manifest_retains_original_request` and `det_signing_refusal_row_retains_completed_signatures` must detect loss of the original refusal. The baseline resumes the identical request and preserves completed signatures. | — | O-SIGN |
 | MS60 | Skip reserved local signature retry on the rebroadcast cadence | `det_signing_refusal_proposal_preserves_reservation_without_publication`, `det_signing_refusal_timeout_preserves_original_high_qc_on_retry`: backend recovery resumes only the identical reserved preimage on a due tick | — | O-LIVE, O-SIGN |
 | MS61 | General Status admission suppresses a probe retry after refused Echo signing | `det_signing_refusal_echo_does_not_consume_rate_limit`: refusal consumes no successful-Echo allowance, identical retry succeeds and subsequent successful sends remain rate-limited | — | O-LIVE |
 | MS62 | A retained earlier-view Timeout suppresses current-view signing retry | `det_signing_refusal_current_timeout_retries_with_prior_timeout_retained`: the current reserved Timeout retries despite an earlier successful Timeout | — | O-LIVE, O-SIGN |
@@ -4105,9 +4654,21 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS82 | Shared semantic QC accepts a same-wire replacement source control | `qc_custody::tests::shared_qc_refuses_same_wire_replacement_and_different_source_span`: shared QC retry must retain the exact original immutable source control; the sole prepared field kernel keeps exact canonical wire and full immutable source ownership | — | No substituted source, pool or range can confer QC custody |
 | MS83 | Shared semantic QC accepts a foreign-pool source control | `qc_custody::tests::shared_qc_requires_leaf_and_control_to_share_the_exact_original_pool`: shared QC source control must belong to the original byte pool; the sole prepared field kernel keeps exact canonical wire and full immutable source ownership | — | No substituted source, pool or range can confer QC custody |
 | MS81 | R1 accepts a proposal reservation whose TC high-PQC names another block | `det_s81_unsigned_proposal_restart_refuses_mismatched_high_pqc`, `det_s81_signed_proposal_restart_refuses_mismatched_high_pqc`: genuine current-committee certificates for A cannot restore a reservation for B, even with a valid stored proposal signature; `restart_matching_proposal_high_pqc_preserves_certified_execution` retains matching unsigned recovery and signed retransmission | — | Corrupt record halts before signing, held-state installation or certified execution |
+| MQ1 | `PqVerifier::verify_list` (hybrid suite, not yet selected by `Core`) — accepts a list longer than the signer set | `pq::tests::pq_list_must_hold_exactly_one_signature_per_signer`: a CommitQC list with one extra genuine signature is refused; repeated and short lists are refused | — | Exactly one ML-DSA signature per signer (`sumeragi_pq_finality.md` section 4.4) |
+| MQ2 | `PqVerifier::verify_list` — accepts an absent list | `pq::tests::pq_absent_list_is_refused_under_the_hybrid_suite`: empty QC and TC lists are refused | — | The suite comes from the authenticated configuration, never from the certificate |
+| MQ3 | `PqVerifier::verify_list` — a signature passes under any signer's key | `pq::tests::pq_list_is_bound_to_signer_positions`: swapped and duplicated signatures are refused | — | Position binding (Lean `HybridOrigin.listAgg`) |
+| MQ4 | `PqVerifier::verify_list` — signature `i` is checked under seat `i`'s key instead of signer `s_i`'s | `pq::tests::pq_list_uses_each_signers_own_seat_key`: under signers {1, 2, 3} a list by seats {0, 1, 2} is refused and the genuine list passes | — | Seat binding |
+| MQ5 | `PqSignatures::put_digest_suffix` — omits the signatures from the certificate digest | `pq::tests::pq_digest_suffix_binds_every_signature`: lists differing in one signature give different suffixes and digests | — | Digest injectivity (Appendix E, E9) |
+| MQ6 | `PqRoster::new` — accepts a key shared by two seats | `pq::tests::pq_roster_refuses_a_key_shared_by_two_seats` | — | Distinct seat keys (premise of Lean `HybridOrigin.routeOrigin_of_list`) |
+| MQ7 | `HybridVerifier::verify_qc` accepts a classical verdict without checking the ML-DSA list | `pq::tests::hybrid_qc_requires_both_halves_at_the_authenticated_height` | — | Paired certificate origin (Lean `HybridOrigin.checked_of_pq`) |
+| MQ8 | Paired QC formation omits the output aggregate check | `pq::tests::formation_output::hybrid_qc_rechecks_aggregate_before_returning_the_pair` | — | Invalid local BLS aggregate cannot leave formation |
+| MQ9 | Paired TC formation omits the output aggregate check | `pq::tests::formation_output::hybrid_tc_rechecks_aggregate_before_returning_the_pair` | — | Invalid local BLS aggregate cannot leave formation |
 | MS64 | Parent-only R5 recommit waits for the successor authority that applying the parent activates | `det_s64_recommit_parent_only_record_authenticates_boundary_before_resuming`, `det_s33_key_rotation_restart`: independently verify the parent CommitQC, recommit it once, then authenticate and restore the successor key's reservation; retained successor-height QCs/TCs still require their own authenticated authority before any installation | — | O-LIVE, O-CERT |
 | MS65 | Simulated execution and first-Prepare admission omit CT5 | `clock_guard_due_work_lower_bound_at_first_prepare`: a Byzantine voter backdates due-work proposals beyond the allowed lag; the first genuine honest Prepare oracle detects stale acceptance, while the baseline rejects stale proposals and permits honest leaders to progress | F39 | O-TIME |
 | MS66 | Fake driver executor omits CT1's clock-drift allowance | `clock_guard_accepts_exact_drift_allowance`: an honest block exactly one allowed drift ahead of a slow honest voter remains admissible, and all-honest skewed clocks keep committing without refusals or committed-view changes; `clock_guard_liveness_with_f_plus_one_slow_clocks` also exercises this allowance across four- and seven-node worlds | F39 | Direct assertion, O-LIVE |
+| MS85 | SR46 deleted: a verified own signature that the safety record does not cover is ignored | `det_s85_rolled_back_record_halts_on_own_uncovered_qc`: n = 4; X Prepares and Commits B at (1, 0), then restarts from its record taken before the Prepare with the block store at 0 (an image rollback; R4 accepts it); a PrepareQC(B, 0) carrying X's genuine bit arrives → `LocalFault(RecordContradicted { Prepare, 1, 0 })`, `Halt(SafetyRecordInconsistent)`, and X signs nothing after the restart (not the twin B′ either); `sr46_own_vote_and_status_certificate_halt_a_rolled_back_record` (X's Commit vote relayed, X's CommitQC in a `Status`); negatives in `sr46_intact_lost_and_forged_histories_never_halt` (covered votes and QCs replayed before and after a restart; an `Absent` record; a bad aggregate, a signer superset, height `h + 2`, a tampered own vote) | F24 image rollback | Direct assertion, O-HALT, O-SIGN, O-AGR |
+| MS85b | SR46 drop deleted: a message whose own-key claim does not verify is handed to its handler | `sr46_a_forged_own_claim_drops_the_whole_message`: n = 4; a `Status` carries a valid `CommitQC(B, 0)` and a TC at view 5 that names X with a bad aggregate; X verifies the TC once, raises no fault and does not halt, and the whole message is dropped (B stays uncommitted); the same `Status` without the TC commits B | — | Direct assertion |
+| MS86 | Accept invalid historical Prepare evidence in a durable record | `machine::tests::handlers::first_prepare_survives_a_later_reservation_and_restart` | Restart must reject invalid historical Prepare evidence. |
 
 
 
@@ -4129,17 +4690,18 @@ and MS30.
 | ML2 | `on_tick`, rebroadcast rule 1 deleted | `det_l2_lost_timeout_resent`: the first broadcast of every timeout is dropped → TC forms after the re-sends | F9 20 % | O-LIVE |
 | ML3 | `try_prepare`/`try_commit` — condition "in set A or stage ≥ 1" replaced by "in set A" | `det_l3_setb_joins_stage1` (a): n=4, a non-P set-A member silent → view 0 commits through set B | n=7: two Byzantine set-A members withhold votes but lead correctly | O-PERF P2, O-LIVE |
 | ML4 | stage-2 triggers (a) and (c) deleted (only `anchor + φ·T` remains) | `det_l4_stage2_timing`: silent P → stage 2 at `t_lastvote + 2·t_retx` (asserted time) | F3 | O-PERF P3 |
-| ML5a | `on_tick` — vote retransmit deleted | `det_l5_lost_vote_retransmitted` (a): X's Prepare to P dropped once → re-sent at `t_vote + t_retx` | F9 5 % at n=22 | O-PERF P1 |
+| ML5a | `on_tick` — vote retransmit deleted | `det_l5_lost_vote_retransmitted_strong` checks Prepare and Commit retransmission times and recipients when stage changes cannot mask a missed retry, including the lost Prepare due at `t_vote + t_retx`. | F9 and F9r (vote blackout until GST) | O-PERF P1 |
 | ML5b | `on_vote` step 2 (PrepareQC answer) deleted | `det_l5_lost_vote_retransmitted` (b): P holds PQC(v); a retransmitted Prepare of v arrives → P sends the PQC to that voter | F9 5 % at n=22 | O-PERF P1 |
 | ML6 | §9.2 decay branch deleted | `det_l6_level_decays`: after `decay_after` fast commits the start level drops by one | F15 transient | O-PERF P1 |
 | ML7 | `demoted_set` returns ∅ | `det_l7_demotion_golden`: leader of (h,0) silent, commit at view 1 → from h + 2 it is in `D`, its slot's view-0 leader is its successor, other heights' leaders unchanged | F1 | O-PERF P4 |
+| ML7b | `demoted_set_by` — `skip_is_evidence` deleted (headers naming more than `f` skipped leaders demote) | `det_l7b_idle_heights_are_not_evidence`: n = 7, a header naming `f + 1` members demotes nobody and one naming every member after a crash keeps the crashed member alone in `D`, while `f` names would displace it; `det_l7b_idle_views_are_not_evidence`: n = 4, views 0 and 1 end in TCs, the block commits at view 2 → `D` stays empty for `2n` heights; `idle_period_never_demotes_a_responsive_leader`: n = 4 cluster idle until view 5, then work → `D_3 = D_4 = ∅` | — (deterministic) | O-PERF P4, O-CQ |
 | ML8 | `timeout_insert` — join rule deleted | `det_l8_join_f_plus_1`: `f + 1` other members' timeouts at w ≥ view → X signs a timeout at w | F11 | O-LIVE |
 | ML9 | `persist` — `high_tc` not copied | `det_l9_restart_after_tc_entry`: n=4, D silent, X alone forms TC(6), enters 7, times out, restarts → all reach 7 and commit | F13 + F11 | O-LIVE |
-| ML10 | `on_proposal` step 8 — `StoreBody` omitted | `det_l10_cluster_restart_lock_no_cqc`: PQC(B) locked everywhere, no CQC, whole-cluster restart → B is re-proposed and commits | F32 | O-LIVE |
+| ML10 | `on_proposal` step 8 — `StoreBody` omitted | `det_l10_cluster_restart_lock_no_cqc_strong` crashes the cluster after every node locks PQC(B) and before any CQC forms. With B's proposer still down, the restarted validators recover the original body, commit B and advance. | F32 and F32s (up to f proposers remain down) | O-LIVE |
 | ML11 | `on_block_request` — ignores requests for heights ≤ `tip.height` | `det_l11_pending_apply_after_peers_moved_on`: X committed h without the body while peers moved on → X's `PayloadRequest` is answered, `pending_apply` drains | F16 joiners; equivocating leader | O-LIVE |
 | ML12 | fake driver scheduler — FIFO ingress without the O5 priority lanes | `det_l12_tick_ahead_of_flood`: a flood of `Status` at the rate limit → every `Tick` handled within `ε_tick` | F29 | O-PERF P6, O-LIVE |
 | ML13 | Suppress fresh payload building after view 0 | `det_l13_late_views_build_nonempty_work` | F19 | O-VAL, O-TXP |
-| ML14 | fake builder — ignores `PayloadRejected` | `det_l14_poison_quarantined`: poison transaction proposed once, then never again by that builder; other transactions commit | F19 | O-TXP |
+| ML14 | fake builder — ignores `PayloadRejected` | `det_l14_poison_quarantined_strong` checks that each builder proposes the poison transaction at most once and quarantines only that transaction. The other transactions commit. | F19 | O-TXP |
 | ML15 | `on_tick`, Status — keepalive cadence only | `det_l15_unsettled_status_rate`: X at view > 0 broadcasts `Status` every `rebroadcast_interval` | F13 + F11 | O-LIVE |
 | ML16 | `initial_stage` returns 0 | `det_l16_hint_from_parent_commitqc`: n=7, parent CommitQC with a set-B signer → a set-B member sends its Prepare to `P` as soon as it is ready, before `t_ready + t_retx`; parent CommitQC of set A only → it does not | F6 at n=22, one withholding member, lossless | O-PERF P2 |
 | ML17 | `discard_exec` — emits the action but leaves the `exec` entries | `det_l17_hidden_pqc_reexecutes` (below) | F33 | O-LIVE, O-FAULT |
@@ -4164,16 +4726,19 @@ and MS30.
 | ML35 | `entry_bytes` — an entry is charged the former allowance (its table plus 256 + 2048 bytes and 64 per skipped leader) instead of its canonical encoding plus native allowances | `det_l35_sync_buffer_charges_canonical_entry_bytes`: n=4, `sync_max_bytes = max_block_bytes + FRAME_OVERHEAD` with a 1 MiB payload; a member's hint and one response of two honest entries then forged, well-formed entries (1 024 skipped 128-byte leaders, full witness and table, unverifiable CommitQC) that wait for `C_3` → the buffered entries hold at most `2·sync_max_bytes` canonical bytes, the buffer holds exactly their charges, and the response is cut at the first entry that no longer fits | none; deterministic accounting boundary | direct assertion (§8.4 sync buffer bound) |
 | ML36 | Simulator execution applies the local clock guard before rejecting the deterministic parent/input time floor | `f39_seed2572_invalid_time_floor_does_not_delay_clock_recovery`: the retained F39 seed 2572 rejects invalid stale proposals and commits at least five heights in the original [30 s, 60 s) window, with every honest replica progressing | F39 | O-LIVE, unchanged late-progress window |
 | ML37 | `on_manifest` — discard the authenticated current-round proposal hint | `det_l37_manifest_requests_missing_proposal_without_payload_custody`, `f09_seed2124_manifest_recovery_preserves_p99_bound`: the original leader's signed manifest triggers exactly one missing-proposal request before stage-2 votes; foreign, stale and forged metadata trigger none and no metadata grants payload custody | F9 seed 2124 | O-PERF P1, O-LIVE |
+| ML38 | Ignore validated peer votes for the latest collector | `machine::tests::handlers::delayed_prepare_recovers_common_latest_without_restarting_a_holder` | Live holders with split first views and a common latest view must recover its exact quorum without a restart. |
+| ML39 | Omit the acknowledged first Prepare from the later durable record | `machine::tests::handlers::first_prepare_survives_a_later_reservation_and_restart` | Dispatch must retain the first acknowledged Prepare. |
+| ML40 | Discard the first acknowledged Prepare during R4 replay recovery | `machine::tests::handlers::first_prepare_survives_a_later_reservation_and_restart` | Restart must restore both exact local Prepare seeds. |
+| ML41 | Drop the latest collector and its local vote while keeping the first collector | `machine::tests::handlers::mixed_restart_recovers_exact_newer_prepare_without_displacing_the_first` | Two restarted holders and two live holders each lack a quorum for their own seed. The latest exact acknowledged vote must reach a restarted collector. |
+| ML42 | Reserve a proposal after authoring outlives its original publication | `machine::tests::signing::superseded_authoring_rebuilds_before_reserving_the_view` | An unreserved stale completion returns to bounded build waiting and allows current work in the same view. |
+| ML43 | Wait the full empty-payload interval after a deferred nonempty build | `machine::tests::signing::superseded_authoring_rebuilds_before_reserving_the_view` | With no further arrival, the same view retries exactly at the shorter interval in either timeout order. |
 | ML26 | `on_proposal` step 2 — no early timeout on proven leader equivocation (evidence only) | `det_l25_equivocating_leader_early_timeout`: n=4, X in set A; twin B of the held A (both signed by `L(h, 0)`), with and without X's Prepare of A first → `ProposalEquivocation` evidence and exactly one timeout at view 0 (`hq = None`); no further vote at view 0, even with PQC(A); the twin again → nothing; `q − 1` other timeouts → view 1 at once; not equivocation (no evidence, no timeout): a same signed proposal with a damaged availability carrier of A, B signed by another member, B carrying A's signature, twins of view 0 after X entered view 1 | F5 | direct assertion, O-LIVE |
 
-Shared tests: `det_s2_s27_prepare_once_across_restart` kills MS2 and MS27;
-`det_s33_key_rotation_restart` (a) kills MS33a and MS33b, (b) kills MS33c;
-`det_s36_certified_mismatch_is_local` (a) kills MS36a, (b) MS36b; `det_l3_setb_joins_stage1` (a)
-kills ML3, (b) ML22; `det_l5_lost_vote_retransmitted` (a) kills ML5a, (b) ML5b;
-`det_l19_late_entrant_repush` kills ML19a, ML19b and ML19c. `det_l26_raise_only_on_slow_commit_or_exec`
-kills ML25 and `det_l25_equivocating_leader_early_timeout` ML26 (the test numbers follow the
-order in which the rules were added); `det_l26` (h) and `det_l27` (a) also kill ML28, and
-`det_l29` kills ML29 and ML30. Every other test kills exactly the mutation in its row.
+Some controls cover several mutations. For example, `det_s2_s27_prepare_once_across_restart`
+checks MS2 and MS27, and `det_l19_late_entrant_repush` checks ML19a, ML19b and ML19c.
+ML5a requires the strengthened retransmission test because stage changes can also
+resend votes. ML5b uses `det_l5_lost_vote_retransmitted` to check the proxy tail's reply.
+The gate evaluates each mutation independently.
 
 `det_l17_hidden_pqc_reexecutes` (n = 4: W, X, Y, Z; X under test; harness keys): (1) X accepts
 proposal B of `(h, v)` and emits `Execute{B, req = r1}`; the harness withholds the answer.
@@ -4207,6 +4772,7 @@ blocks.
 | MX13 | Simulator relayer omits expiry work learned from authenticated Begin | `amx_final_payment_silent_participant_requires_actionable_abort`: the only payment has one silent participant and real Yes escrow on the healthy participant; the healthy Global root must certify Abort and release that escrow without unrelated transactions or height advancement | — | Exact final obligation and escrow outcome |
 | MX14 | Simulator Global vote accepts Commit at or after signed time expiry | `det_amx_time_expiry_orders_last_yes_and_expire_identically`: last Yes and explicit Expire, in both orders at one millisecond before, exactly at and after expiry, produce one immutable Commit before the boundary and Abort at or after it | — | Exact certified-time boundary and decision |
 | MX15 | Simulator carrier classification omits Begin and Vote from stale-time admission | `det_amx_time_sensitive_carriers_refuse_stale_time_but_certified_replay_is_exempt`: original registered Begin, Vote and Expire carriers pass at the freshness boundary, defer one millisecond beyond it, and bypass that guard when the certified execution flag is set | — | Actual carrier classification and clock-admission outcome |
+| MX16 | Simulator accepts any previous-epoch certificate as a stale handoff | `det_amx_stale_handoff_requires_the_exact_authenticated_boundary` rejects an early block, a different successor and a different committee | — | Only the original boundary replays without advancing. |
 
 MX13–MX15 cover the simulator candidate for final-payment progress: signed terms bind
 an absolute ledger-time expiry; a relayer reconstructs due work from authenticated Begin
@@ -4275,18 +4841,18 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC28 | Core read-only scope decoder refusal becomes a completed query or VM error | `signed_private_manifest_query_does_not_turn_scope_refusal_into_permanent_error`, `signed_private_host_query_keeps_scope_refusal_out_of_completed_vm_errors` | The manifest query and boxed/ephemeral dispatch retain an internal `ExecutionAttemptError`; the VM host handles `Deferred` before ordinary missing/gas/permission mappings. Client transport projection may report capacity. Malformed and foreign metadata stay terminal; query permission checks borrow the exact canonical global grant without constructing a JSON token |
 | HC29 | Native lane batch decode classifies local pressure as Byzantine invalidity | `original_signed_batch_decode_preserves_exact_local_refusal_and_terminal_limits`, `authenticated_registry_batch_decode_refusal_is_retryable_not_byzantine`, `signed_four_validator_lane_execution_refusal_never_caches_invalid_or_publishes`, `signed_four_validator_lane_recovery_keeps_available_phase_and_exact_original_owners` | Exact local decoder refusal stays separate from deterministic lane admission. Signed RS16 registry reads retain the original body, QC backing, pool and store lock; execution cannot cache Invalid or publish under refusal; recovery retains its available-body phase and retries the original source. Intrinsic malformed/depth limits remain terminal. These are native storage/execution component controls; complete graph funding, signed global genesis, fees and whole-network qualification remain separate |
 | HC31 | Lane canonicalization allocates replacement input and output payloads | `signed_lane_batch_canonical_validation_preserves_original_bytes_without_new_allocations` | Decode borrows the original signed batch bytes and shared Norito canonical comparison streams over the same source. Exact allocation census must equal the original borrowed decoder, with no additional canonicalization buffer. This removes redundant payload copies; decoded-graph funding, native finality and whole-network qualification remain separate |
-| HC30 | Core registry, exact permission and fee-policy readers erase local decoder refusal | `signed_private_contract_lookup_does_not_turn_scope_refusal_into_vm_permission_denial`, `signed_private_account_permission_read_defers_without_constructing_a_json_token`, `signed_fee_runtime_read_does_not_turn_scope_refusal_into_a_nonmatching_origin`, `original_retained_fee_registry_does_not_publish_local_decode_refusal_as_malformed`, `signed_payout_scope_refusal_cannot_publish_a_parliament_terminal_outcome` | Original scope and retained grant/registry reads preserve nonserializable deferral through host, fee effects, restore and due Parliament execution; local refusal cannot publish absence, denial, exemption, Superseded or EffectFailed. Malformed/foreign/revoked inputs remain terminal; complete decoded-graph funding and whole-State restoration remain open |
+| HC30 | Core registry, exact permission and fee-policy readers erase local decoder refusal | `signed_private_contract_lookup_does_not_turn_scope_refusal_into_vm_permission_denial`, `signed_private_account_permission_read_defers_without_constructing_a_json_token`, `signed_fee_runtime_read_does_not_turn_scope_refusal_into_a_nonmatching_origin`, `original_retained_fee_registry_does_not_publish_local_decode_refusal_as_malformed`, `signed_payout_scope_refusal_cannot_publish_a_parliament_terminal_outcome`, `payload_constraints_defer_a_local_refusal` | Original scope, granted permission payload and retained grant/registry reads preserve nonserializable deferral through host, fee effects, restore and due Parliament execution; local refusal cannot publish absence, denial, exemption, Superseded or EffectFailed. Malformed/foreign/revoked inputs remain terminal; complete decoded-graph funding and whole-State restoration remain open |
 | HC32 | Shared decoder classifier erases original reward-credit, native worker, Kaigi and SCCP policy refusals | `original_fee_credit_alias_decode_refusal_preserves_balance_and_retries`, `original_fee_credit_owner_decode_refusal_preserves_exact_binding_and_retries`, `sumeragi::executor::publication_tests::context_proof_decoder_refusal_retains_original_inputs_and_retries`, `sumeragi::executor::publication_tests::native_context_archive_decoder_refusal_retains_original_execution_and_retries`, `smartcontracts::isi::kaigi::typed_deferral_tests::stored_record_refusal_is_sticky_and_retries_original_json_without_publication`, `smartcontracts::isi::kaigi::typed_deferral_tests::indexed_record_refusal_preserves_unregister_guard_and_original_retry`, `state::deserialize::kaigi_typed_deferral_tests::restored_kaigi_record_refusal_is_deferred_and_retries_original_snapshot`, `smartcontracts::isi::kaigi::relay_typed_deferral_tests::registration_refusal_preserves_original_relay_retirement_and_retry`, `smartcontracts::isi::kaigi::relay_typed_deferral_tests::feedback_refusal_preserves_both_original_relay_rows_and_retry`, `smartcontracts::isi::kaigi::relay_typed_deferral_tests::allowlist_refusal_prevents_domain_metadata_publication_and_retries_original_json`, `smartcontracts::isi::kaigi::relay_typed_deferral_tests::checked_record_writer_refusal_keeps_original_create_unpublished_and_retries`, `state::deserialize::kaigi_relay_typed_deferral_tests::restored_registration_refusal_retains_original_snapshot_and_retry`, `state::deserialize::kaigi_relay_typed_deferral_tests::restored_allowlist_refusal_retains_original_snapshot_and_retry`, `state::world_construction_tests::world_constructor_registration_refusal_is_fallible_and_retries_original_source`, `state::world_construction_tests::world_constructor_record_refusal_is_fallible_and_retries_original_source`, `smartcontracts::isi::kaigi::relay_typed_deferral_tests::lineage_refusal_preserves_original_relay_retirement_and_retry`, `smartcontracts::isi::kaigi::relay_typed_deferral_tests::primary_alias_refusal_preserves_original_registration_and_retry`, `execution_attempt::tests::json_scoped_refusal_preserves_original_context_source_and_retry`, `smartcontracts::isi::kaigi::relay_typed_deferral_tests::live_manifest_dependency_refusal_preserves_original_route_and_retry`, `smartcontracts::isi::asset::isi::sccp_balance_tests::asset_policy_decode_distinguishes_invalid_bytes_from_local_resources`, `state::asset_uid::sccp_decode_tests::binding_roster_and_usage_keep_decoder_refusals_separate_from_malformed_state`, `smartcontracts::isi::asset_uid::tests::sccp_uid_preflight_keeps_original_decode_refusal_out_of_pending_credit_results`, `smartcontracts::isi::sccp::settle::tests::uid::sccp_enrolled_precheck_retains_original_decode_refusal_without_movement`, `smartcontracts::isi::sccp::settle::tests::uid::sccp_enrollment_categories_forward_original_uid_fi_and_system_decode_refusals`, `state::retail_daily_limit_state::tests::sccp_retail_reads_preserve_decoder_refusals_and_reject_malformed_rows`, `smartcontracts::isi::asset::isi::sccp_balance_tests::sccp_fx_custody_guards_preserve_decoder_refusals`, `smartcontracts::isi::asset::isi::sccp_balance_tests::sccp_scope_and_domain_gates_preserve_original_sns_decode_refusals`, `smartcontracts::isi::sccp::settle::tests::sorafs::sccp_unrelated_sorafs_reserve_decode_refusal_aborts_release_without_pending_credit_refusal`, `smartcontracts::isi::sorafs_reserve::tests::sccp_reserve_guard_preserves_terminal_and_predecessor_decode_owners`, `smartcontracts::isi::sorafs_moderation::tests::sccp_unrelated_moderation_challenge_decode_refusal_defers_full_precheck`, `smartcontracts::isi::sorafs_moderation::tests::sccp_moderation_nested_challenge_case_and_outcome_readers_keep_original_refusal` | Reward-credit alias/owner reads preserve their exact original backing and balances. Native result-proof and archive preparation retain the original overlay, witness, input/result graph and pool through a captured enclosing decoder refusal, retry that same execution, and persist the exact archive after certified commit. Kaigi call and indexed dependency reads retain the sticky World refusal before transaction publication; the real World projection restore returns typed `ExecutionDeferred` and retries the unchanged borrowed snapshot. Registration, feedback, governance allowlist and checked Kaigi JSON writer refusals use the same original classifier; relay-registry restoration forwards the typed refusal. The manifest delegates to the sole stored registration decoder, with exact manifest predicates retained. SNS lineage and primary-alias resolution move the original typed refusal into the sticky World bridge before relay mutation. Separate genuine controls admit the exact lineage prefix before registration and feedback, preserve retained lease/Json pointers and indexes, and retry the same original finite context. The live-manifest lifecycle guard forwards indexed-record refusal into that same sticky owner before key rotation or retirement; retry against unchanged source returns the completed active-route protection. Completed SNS/record/key/relay corruption stays terminal. Fallible World construction preserves the same typed rebuild deferral before returning any World; retry retains the original pool/context and shared Json source backing. Ordinary input/index/crypto graph funding remains open. This does not authenticate complete State or close nested graph funding. The shared JSON error owner delegates an original scoped error while its exact decoder observer is active; same-source retry retains the original charged input and counter pool. A saved same-context sibling error keeps its original tag and remains terminal even after a fresh swallowed refusal. Captured decoder provenance survives scope retirement without inventing a pool waiter. Malformed commitments and intrinsic format limits remain terminal; full decoded-graph funding and network qualification remain separate SCCP controls cover metadata, UID preflight and actual movement, enrollment/FI/system membership, retail rows, FX registry, SNS scope/domain reads, reserve singleton and journal, and moderation candidate/challenge/case/outcome readers. A local refusal retains the original transaction marker and cannot become a deterministic pending-credit result; malformed rows keep their existing errors. These tests do not close shared policy graph allocation custody. |
-| HC33 | Core decode refusal classifier borrows an unrelated active scope | `norito_global_archive_cap_is_terminal_inside_an_outer_decode_scope`, `norito_inner_format_limits_are_terminal_under_a_wider_outer_scope` | Actual global archive and stricter inner field/sequence/cumulative limits remain deterministic rejections under a wider outer scope. Local retry requires the original error dimension and ceiling to match a surviving scope; genuine inherited credit allocation refusal still defers. No allocation-pool owner or release notification is invented |
+| HC33 | Core decode refusal classifier borrows an unrelated active scope | `norito_stream_archive_cap_is_terminal_inside_an_outer_decode_scope`, `norito_inner_format_limits_are_terminal_under_a_wider_outer_scope` | Short slices, unverified stream declarations and stricter inner field/sequence/cumulative limits remain rejections under a wider outer scope. A verified slice above the configured ceiling defers. Other limit refusals require an exact surviving scope match. No allocation-pool owner or release notification is invented |
 | HC35 | SNS permission projection publishes an original local refusal as a completed rejection | `original_sns_alias_domain_permission_refusal_retries_without_a_rejection`, `original_sns_domain_transfer_permission_refusal_retries_without_a_rejection` | The active outer decode budget can defer authoritative SNS reads without changing original NameRecord bytes or permanently denying domain authority; the same bytes succeed after budget release |
 | HC36 | Claim fee exemption publishes original metadata or SNS refusal as a paid fee verdict | `original_claim_metadata_refusal_defers_fee_quote_and_retries_exact_payload`, `original_claim_alias_refusal_after_metadata_defers_fee_quote_and_retries` | Both original metadata reads and authoritative SNS records preserve local deferral through quotes, queue admission and the execution latch. Refusal cannot debit or publish; exact signed payloads retry after relief. Malformed/empty metadata remains completed; complete allocation funding remains separate |
-| HC37 | Canonical account or NPoS currency pin refusal becomes selector absence | `original_canonical_account_refusal_does_not_fall_through_to_alias_absence`, `original_network_xor_pin_refusal_defers_quote_and_retries_same_parameter` | Typed canonical address and original committed currency reads preserve local deferral instead of falling through to alias absence or invalid fee configuration. Exact canonical literals and parameter bytes succeed after relief; foreign, malformed and intrinsically invalid selectors remain completed |
+| HC37 | Canonical account or NPoS currency pin refusal becomes selector absence | `original_canonical_account_refusal_does_not_fall_through_to_alias_absence`, `original_network_xor_pin_refusal_defers_quote_and_retries_same_parameter` | A refusal of the actual digit, limb or output allocation for the same canonical literal defers account resolution. The original committed currency read also defers on local refusal. Exact retries succeed. The 16,384-symbol bound remains final under a live observer (B10). |
 | HC34 | Native maintenance omits applied native source accounting | `native_authorization_has_no_entry_until_an_applied_transcript_and_drops_atomically`, `native_pool_overflow_cannot_borrow_ordinary_or_governance_reservations` | Applied native maintenance transcripts own one exact native permit. No entry exists before Apply, dropping the permit releases its entry atomically, and native-pool overflow cannot consume ordinary or governance reservations. Original SNS decode refusal still defers before debit or publication; complete decoded-graph funding and accelerated whole-State restoration remain open |
-| HC40 | Account target or matcher turns an unfinished original SNS/canonical account read into a completed route | `original_account_target_refusal_never_selects_the_default_route`, `original_canonical_account_matcher_preserves_decode_refusal_and_retry`, `original_signed_account_matcher_refusal_is_not_a_mismatch_or_panic`, `original_native_policy_account_matcher_retains_refusal_before_route_selection` | Original account targets and exact, wildcard, instruction and query matchers propagate local refusal through configured and native route selection. Canonical matching uses the typed account parser without formatting panic. Ordered first-match evaluation and authoritative maintained directories remain unchanged; complete decoded-graph funding remains open |
+| HC40 | Account target or matcher turns an unfinished original SNS/canonical account read into a completed route | `original_account_target_refusal_never_selects_the_default_route`, `original_canonical_account_matcher_preserves_decode_refusal_and_retry`, `original_signed_account_matcher_refusal_is_not_a_mismatch_or_panic`, `original_native_policy_account_matcher_retains_refusal_before_route_selection` | Original account targets and exact, wildcard, instruction and query matchers propagate local refusal through configured and native route selection. The JSON reader reserves I105 scratch against its live decode budget. Both canonical readers defer on allocator refusal or a live budget limit. An overlong payload or a missing sentinel remains a completed mismatch. Ordered first-match evaluation and authoritative maintained directories remain unchanged. Complete decoded-graph funding remains open. |
 | HC42 | SNS auto-renew rejects current-owner replacement after authenticated multisig rekey | `signed_rekey_current_owner_can_replace_stale_auto_renew_configuration`, `signed_rekey_same_configuration_requires_owner_replacement_cas`, `signed_rekey_disabled_clean_record_requires_exact_owner_revision` | The current authenticated lease owner may replace or disable stale owner-pinned configuration only at the exact persisted revision. Identical stale configuration still requires Apply. The actual Time sweep authenticates the exact persisted record and admits any payment under its separate committed native-maintenance quota; intrinsic refusal advances deterministic retry state without moving balances, renewing the lease, or retaining a source entry. Prior/unrelated owners and stale revisions stay rejected; rekey never transfers debit authority implicitly |
 | HC44 | Execution worker discards original validation or prepared-certificate read refusal | `original_post_merge_validation_refusal_retains_worker_owner_and_exact_available_retry`, `original_prepared_certificate_read_refusal_retains_worker_owner_and_funded_execution` | The exact local carrier survives diagnostics with the original available source or funded execution. The same source retries without quarantine, negative verdict, publication, or replacement of an already executed overlay. Decoder counters do not invent pool release notifications |
 | HC45 | Payload worker drops the original typed local decoder refusal | `original_available_payload_local_decode_refusal_transfers_typed_original_reason_and_retry` | Original signed available custody, source and bytes remain unchanged; the worker retains the exact local reason before a diagnostic, publishes no verdict, and retries the same body after the field/allocation limit is removed. Scoped counters invent no allocation-pool release owner. |
-| HC46 | Decode classifier treats a surviving narrower caller depth as invalid | `original_surviving_narrow_decode_depth_refusal_retries_identical_bytes`, `original_available_payload_narrow_depth_refusal_transfers_typed_original_reason_and_retry` | Actual canonical bytes under a matching surviving decode-budget depth defer with their typed worker owner; exact bytes execute after scope removal. Dropped inner depth, global archive and canonical nesting ceilings remain terminal. |
+| HC46 | Decode classifier treats a surviving narrower caller depth as invalid | `original_surviving_narrow_decode_depth_refusal_retries_identical_bytes`, `original_available_payload_narrow_depth_refusal_transfers_typed_original_reason_and_retry` | Actual canonical bytes under a matching surviving decode-budget depth defer with their typed worker owner; exact bytes execute after scope removal. Dropped inner depth, unverified stream declarations and canonical nesting ceilings remain terminal. |
 | HC49 | Staking payload converts original preparation refusal into a diagnostic string | `original_staking_payload_refusal_retains_evidence_pool_and_exact_assembly_retry`, `original_staking_payload_worker_retains_pool_refusal_and_exact_queued_retry` | Payload assembly and its worker retain the exact evidence or State admission owner before diagnostics. Releasing the original occupied pool retries the same parent, evidence and queued transaction without dequeue, publication or a deterministic rejection. This boundary does not establish complete staking graph funding |
 | HC38 | Routing turns an original SNS read refusal into a completed route error | `original_dataspace_alias_read_refusal_keeps_routing_retryable`, `original_physical_policy_read_refusal_never_enters_captured_row`, `original_private_instruction_routing_refusal_latches_before_scope_verdict` | The original SNS bytes retain a typed local refusal through queue/native routing and physical capture; private execution latches it before effects. Semantic absent/inactive routes remain completed outcomes; real-network qualification and complete allocation funding remain separate |
 | HC39 | Native routing erases original root or lane-policy decode refusal | `original_root_scope_read_refusal_does_not_publish_invalid_native_context`, `original_lane_policy_read_refusal_after_root_keeps_exact_capture_retryable` | The root read and a policy read after its exact measured root prefix retain local deferral through Snapshot and pristine capture. No invalid carrier row is published, original metadata bytes remain unchanged and fresh owners retry the exact source; absence or completed malformed metadata stays distinct from local refusal |
@@ -4300,8 +4866,12 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC50 | Original signed NPoS policy read turns a local decoder refusal into missing authority | `original_npos_parameter_refusal_does_not_become_missing_staking_policy`, `original_npos_exit_policy_refusal_keeps_stake_and_same_signed_retry`, `original_npos_reserve_validation_refuses_without_changing_current_or_undo`, `original_npos_policy_refusal_preserves_host_seed_projection_and_retries`, `original_npos_policy_refusal_cannot_prune_retained_evidence`, `late_original_npos_activation_read_refusal_rolls_back_and_same_signed_retry`, `original_lane_observer_late_policy_refusal_retains_observation_and_retries` | The same original policy remains available for retry through staking preparation and signed Exit, current and undo reserve validation, host seed projection and charged evidence pruning, including cumulative refusal after completed earlier activation or lane-observer policy reads. Refusal cannot publish a deterministic rejection, clear a completed projection or release retained proof bytes. Malformed policy remains terminal; complete graph funding and whole-State restoration remain separate obligations. |
 | HC52 | Original checkpoint binary decoding becomes completed invalidity | `original_checkpoint_binary_refusal_is_local_and_retries_exact_original_source` | Exact original decoder fields survive portable checkpoint import. Core applies the shared surviving-caller-limit classifier before any rejection diagnostic; a live caller refusal retains retry while a dropped inner format ceiling remains terminal. The independently selected original checkpoint remains byte-identical and retries. This does not fund the complete decoded graph or authenticate a remotely supplied checkpoint. |
 | HC54 | Bootstrap or restored beacon custody ignores the DKG transcript's authority generation | `committee_bootstrap_rejects_genuine_dkg_from_another_generation`, `committee_restore_rejects_genuine_dkg_from_another_generation` | Genuine signed DKG transcripts for the same ordered roster and network require the exact authenticated generation. Bootstrap and installed retention restore reject foreign generations; matching-generation transcripts remain accepted. This component check does not qualify whole-node restart or committee transitions. |
+| HC1061 | Native AMX participants admit a full receiver at Prepare | `native_amx_full_receiver_votes_no_and_certified_abort_reserves_refund_capacity` | A full receiver must refuse the leg before escrow. |
+| HC1062 | Native AMX participants let unrelated credits consume pending delivery or refund capacity | `native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit` | Pending Yes must reserve delivery and refund capacity. |
+| HC1063 | Native AMX participants reapply mutable credit controls to certified settlement | `native_amx_certified_commit_reserves_receiver_capacity_and_survives_tighter_limit` | A tighter holding limit cannot veto an original certified settlement. |
+| HC1064 | Closed monetary records outlive their prepared votes | `native_amx_pruning_retires_only_closed_records_and_preserves_late_delivery` | An authenticated advance reclaims the closed row and keeps the other bank's outstanding payment through restart and late delivery. |
 | HC95 | Native AMX accepts a certified Begin for a different signed debit source | `native_amx_paid_commit_survives_certified_restart_and_rejects_bypass` | The authenticated Global Begin binds the exact transfer digest, signed source authority and dataspace custody. A genuine foreign certificate cannot authorize another signed debit. The original paid commit/restart control rejects the substituted source before escrow; local resource refusal retains the original owner for retry. This component rule does not qualify daemon supervision or validator relayers. |
-| HC55 | A fee reward claim ignores its signed custody, entitlement or beneficiary preconditions | `signed_fee_reward_claim_rejects_every_changed_binding_before_mutation` | Execution reproduces the exact lifecycle, recovered beneficiary revision, scoped XOR transfer, full accrued credit and next receipt sequence before releasing reserves. Explicit absence of a fee claim authorizes no additional payout. This component control does not qualify fee enactment or the complete monetary network lifecycle. |
+| HC55 | A fee reward claim ignores its signed custody, entitlement or beneficiary preconditions | `signed_fee_reward_claim_rejects_every_changed_binding_before_mutation` | Execution reproduces the exact lifecycle, recovered beneficiary revision, scoped XOR transfer, full accrued credit and the beneficiary’s next claim sequence before releasing reserves. Explicit absence of a fee claim authorizes no additional payout. This component control does not qualify fee enactment or the complete monetary network lifecycle. |
 | HC56 | Shared custody omits fee obligations from the combined staking and reward reserve floor | `shared_fee_stake_reward_custody_is_additive` | A source holding fee proceeds or fee rewards plus public-lane stake and rewards protects their sum. Individually backed obligations cannot authorize a debit that underfunds their combined liability. Network conservation and full restoration qualification remain separate gates. |
 | HC57 | Startup replay acknowledges a changed certificate or source as an exact retry | `completed_replay_rejects_altered_certificate_and_source_without_losing_exact_retry` | The serialized worker retains only its original completed tip and exact certificate, availability, payload and source identity after releasing the heavy execution owner. Changed retries reject; original-pool scratch refusal preserves the exact retry and a subsequent forward commit invalidates the receipt. This component control does not qualify all-seat recovery. |
 | HC58 | Shared network currency accepts a substitute asset, scoped balance policy or wrong precision | `canonical_network_xor_is_required_before_fee_reward_state_changes`, `network_xor_rejects_wrong_definition_scope_and_precision`, `staking_registration_rejects_wrong_xor_shape_with_transaction_rollback`, `public_fee_reward_claim_rejects_wrong_network_xor_without_writes_and_retries_original_plan` | `state/network_xor.rs` supplies the shared exact network identity and global scale-nine guard. Governance admission, active and restored policy, staking deposits, funded conversion and public fee-claim preparation enforce it before reserving or paying funds. The public claim control preserves original credit, receipt sequence, balances and staking principal on refusal, then retries the unchanged original authorized plan after exact currency restoration. The enacted fee asset remains distinct. Connected network conservation and full restoration remain separate qualification gates. |
@@ -4309,10 +4879,13 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC60 | Publication preparation drops the original local resource source at the scheduler handoff | `certificate_capacity_refusal_reaches_scheduler_with_original_release_and_execution` | Actual exhaustion of the original State pool at QC encoding, availability encoding and original shared-control admission retains the same execution, preimage and queued commit. The exact release observation survives the worker boundary and backoff; foreign-pool release grants no retry credit, while release of the actual occupied owner permits the unchanged prepare, append and apply. This source-retention control does not establish release-driven scheduling or complete graph funding. |
 | HC61 | Lane admission converts an original anchor-history capacity refusal into an invalid anchor verdict | `anchor_read_refusal_retains_original_lane_body_until_capacity_returns`, `anchor_history_refusal_retains_exact_source_through_lane_evidence_retry` | Admission, evidence verification and publication preserve the original anchor pool refusal without caching Invalid or changing the signed lane body. A foreign pool release grants no retry credit; releasing the actual occupied owner permits the unchanged body to reproduce its certified result. Component coverage does not qualify network scheduling. |
 | HC62 | Prepared publication accepts an independently allocated control containing identical certified bytes | `prepared_block_moves_original_graph_and_rejects_replaced_shared_control` | The original executed entrypoint graph moves without cloning into one fallibly prepaid immutable block control. Committed execution, staged publication and Kura retain the same pointer and original State pool; substituting a fully funded same-pool control with identical bytes requires recovery before State visibility. Nested graph allocation and whole-network qualification remain separate open work. |
+| HC885 | Replace the executor’s Queue after admission and before validation | `funded_queue_payment_survives_kura_crash_cuts_refusal_and_replay` | The worker refuses the replacement and retains the original payment through the final publication. |
+| HC871 | Replace the original Queue between a State refusal and archive capture | `partial_archive_failure_retains_exact_decision_and_retries_without_reexecution_or_notifications` | Fee release and pending removal keep the same Queue and charged journal from the original publication attempt. A second attachment cannot take over either operation. |
+| HC870 | Accept a different durable output attachment under the same signed header and certificate | `publication_refuses_durable_substitution_with_identical_header_and_certificate` | State publication compares a restored Kura graph with the witnessed executed wire. |
 | HC63 | State publication replaces an original pool or physical-lock refusal with a retry string | `state_publication_lock_refusals_reach_scheduler_with_original_execution_and_release`; `state_execution_and_membership_refusals_preserve_actual_release_owners` | The worker and scheduler retain the exact original State allocation, hash writer, publication participant or membership writer release observation. Unrelated releases cannot wake it, locks carry no invented allocation demand, and retry preserves the original queued execution, overlay, shared certified block and durable append before one successful application. Timer-based dispatch remains; retaining a release observation alone does not establish release-driven scheduling. |
 | HC64 | Committed archive capture replaces original authenticated-history or index contention with a retry string | `committed_archive_index_refusal_retains_original_release_and_exact_publication`; `committed_archive_cold_history_refusal_retains_original_pool_and_exact_publication` | After State is visible, the worker retains its exact pending decision, original precharged context bytes and actual history-pool or archive-index release source. An unrelated release grants no retry credit. Unchanged retry completes immutable archives and emits original events once without reapplying State; invalid certificates remain distinct failures. Native context publication performs I/O over already admitted bytes and invents no allocation source. Complete archive graph funding and release-driven network scheduling remain separate obligations. |
 | HC65 | Cold publication preparation replaces the original unfinished execution refusal with a retry string | `cold_prepare_refusal_retains_original_finishing_owner_and_exact_release`; `cold_prepare_validation_refusals_retain_original_storage_owners` | World, hash-history and membership writers, context-proof scratch, original context archive and result encoding refusals preserve the exact original pool and release observation through cold Prepare and the scheduler. Retry retains the original overlay, witness allocations and queued decision; unrelated releases and changed certificates cannot acquire its retry source. Exact validation wrapper errors retain pool demand, lock role, predecessor observation and decoder counters. Impossible layout, poisoned storage and custody-identity failures require recovery; a pool ceiling has no invented release source. Execution and native receipt failures stay typed until the terminal execution report. Mailbox contention preserves its actual lock release without invented allocation demand; physical wait registration and complete nested graph funding remain separate obligations. |
-| HC66 | Opaque host output or supplied proved replay derives unsigned staking or selected SoraFS operating authority | `raw_ivm_staking_trigger_requires_signed_monetary_plan`; `supplied_proved_staking_effects_require_signed_monetary_plan`; `delegated_trigger_cannot_exercise_selected_holder_credit_authority` | The common consumption check recursively rejects protected effects before the first queued instruction, including raw VM trigger registration and resolved multisig approval. The selected SoraFS regression exercises ordinary trigger capability delegation, including a trigger retained across activation, while preserving predecessor and direct-holder execution. Monetary rollback preserves exact XOR balances, reserves and accruals. Supplied replay coverage tests the consumption boundary; production proof acceptance remains closed until the complete native STARK execution relation exists. |
+| HC66 | Opaque host output derives unsigned staking or selected SoraFS operating authority | `raw_ivm_staking_trigger_requires_signed_monetary_plan`; `delegated_trigger_cannot_exercise_selected_holder_credit_authority` | The common consumption check recursively rejects protected effects before the first queued instruction, including raw VM trigger registration and resolved multisig approval. The selected SoraFS regression exercises ordinary trigger capability delegation, including a trigger retained across activation, while preserving predecessor and direct-holder execution. Monetary rollback preserves exact XOR balances, reserves and accruals. |
 | HC67 | Live multisig proposal reads turn an original bounded-decoder refusal into malformed authority | `live_multisig_proposal_decode_refusal_retries_original_signed_xor_transfer` | Opaque traversal and native approval retain the actual local decoder refusal before any approval or monetary write. Discarding the refused overlay and retrying the unchanged signed approval performs its exact original XOR transfer while preserving reserved staking principal. Missing, malformed and differently bound proposal rows remain deterministic outcomes. A cumulative Norito ceiling has no invented allocation pool or release notification. |
 | HC68 | A retained multisig proposal changes its body or physical source while preserving an approved hash | `live_multisig_proposal_body_binding_rolls_back_original_signed_xor_transfer`; `live_multisig_proposal_missing_malformed_and_rebound_state_are_not_deferrals`; `persisted_multisig_body_binding_and_local_refusal_reach_signed_queue_admission`; `restored_multisig_proposals_require_exact_body_and_preserve_local_read_refusal` | Native execution, queue admission and restoration share exact account/key/content validation. The occurrence control changes the account, approved hash, nonce, occurrence ID, network and TTL and requires deterministic rejection, distinct from local decoder refusal. The existing V1 typed hash streams into its hash owner and retains original serializer refusal. Rejected operations roll back their actual transaction; unchanged signed transfers and serialized state retry. Controller changes require invalidation of outstanding occurrences; original terminal history remains bound to its original identity. Valid depth chains and repeated sibling approvals retain traversal coverage. |
 | HC69 | Cancellation or expiry treats unfinished custom-instruction decoding as an ordinary nonmatch | `cancel_wrapper_decode_refusal_rolls_back_and_retries_original_signed_approval`; `expiry_child_decode_refusal_rolls_back_and_retries_original_signed_approval` | A measured original decoder budget completes the retained row read but refuses child classification. The native attempt retains that refusal before terminal records or pruning, and actual transaction rollback preserves proposal bytes. The unchanged signed approval retries with available capacity; cancellation wrappers remain excluded from terminal records, and ordinary non-multisig contents remain valid. |
@@ -4385,6 +4958,7 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC139 | Rewalk complete executed ancestry when selecting the signed-genesis root for a new certificate or native successor context | `prepared_certificate_uses_bounded_signed_root_without_rewalking_execution_history`, `successor_context_uses_original_parent_and_bounded_signed_root_without_history_rewalk` | Root instance selection consumes only the exact durable State-pinned signed genesis through the existing `CertifiedChain::new` reader. Network/journal identity, complete signed proposal commitments, genesis signatures and original decode/pool refusals remain mandatory. The original current-parent native tip read continues to authenticate execution `R` and all three parent identities; signed genesis grants no result-only genesis execution, current World authority, restoration or cached-body trust. Actual four-validator chains measure the completed original single-root/current-parent decode cut, refuse the unnecessary historical walk under that same original limit, preserve exact certificate quorum and native context negatives, and publish the unchanged original funded execution. Both test-only mutations restore only the unnecessary executed-genesis read. No history/sample edits, cached verdict, pool replacement, deadline change or whole-node qualification is introduced. |
 | HC140 | Reuse a pending-input lease after actual certified State publication withdraws its original cut | `pending_payload_lease_retires_on_actual_certified_state_publication` | A real signed clock block executes and publishes on the existing exact four-validator CertifiedTestChain. The Queue still holds the original unexecuted input, but the earlier even publication generation grants no current lease. The mutant skips only the authoritative current-lease publication-generation comparison; original State publisher Busy/release observations, Queue fence, applied-input/expiry checks and pool ownership remain. This is a component custody rule; full paid nested graph funding, whole-node/restart and full mutation qualification remain separate. |
 | HC141 | Adopt same-hash clear/readmission during an earlier pending-input selection | `pending_payload_selection_cannot_adopt_clear_and_readmission_during_selection` | Selection captures the original Queue admission high-water before its actual bounded signed-input snapshot. Clear and same-hash readmission preserve the exact ingress timestamp yet create a new checked incarnation. Capture must refuse a row whose incarnation exceeds the prior selection high-water and refund its temporary admission table; the current selection must succeed. The mutant skips only that incarnation comparison, preserving actual inputs, State generation and original mutation fence. This is a component custody rule; full paid nested graph funding, whole-node/restart and full mutation qualification remain separate. |
+| HC872 | Capture a retired handle against the new high-water after same-hash readmission | `pending_payload_selection_cannot_adopt_clear_and_readmission_during_selection` | Both handles share the identical signed frame and timestamp. Only the current resident shell with the fresh selection can acquire a lease. Each refused pair refunds its prepaid table. |
 | HC142 | Lend an original selected-input lease through a foreign Queue | `pending_payload_lease_uses_original_backing_and_retires_on_expiry_withdrawal_or_foreign_queue` | Two actual Queues admit the same signed input from the same certified State and original finite pool. Equal input bytes, pool and generation do not make their Queue identity interchangeable. The mutant skips only the authoritative current-lease Queue-address check; original State identity, generation, expiry, applied-input and hash checks remain. This is a component custody rule; full paid nested graph funding, whole-node/restart and full mutation qualification remain separate. |
 | HC143 | Treat zero or expired original selected-input residence as a current lend | `pending_payload_lease_uses_original_backing_and_retires_on_expiry_withdrawal_or_foreign_queue` | The actual mock clock advances beyond the original Queue TTL while the signed input still occupies its original Queue. Before withdrawal the original lease must already refuse lending. The mutant admits zero remaining residence and skips only the matching live-input expiry check in the authoritative current-lease read. Actual time, Queue parameters, ownership/State generations, applied-input checks and timer-only storage fallback are unchanged. This is a component custody rule; full paid nested graph funding, whole-node/restart and full mutation qualification remain separate. |
 | HC144 | Erase original pending-input capture Capacity refusal into absent work | `pending_payload_lease_preserves_original_capacity_refusal_and_refuses_generation_wrap` | The original certified State pool is genuinely saturated after a prepaid release registration. Hash-table capture must return the exact original Capacity fields and pre-refund ReleaseWait, notify after the held charge drops, and retry from the same pool. The mutant converts only a ChargedBuffer Admission failure to Ok(None), without allocating replacement backing, replacing the budget or publishing a lease; physical allocator errors remain errors. This is a component custody rule; full paid nested graph funding, whole-node/restart and full mutation qualification remain separate. |
@@ -4392,7 +4966,7 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC146 | Omit exact compiled native descriptor/key admission before State dedup publication | `unsupported_retired_and_claimed_backends_fail_state_admission`, `native_compiled_descriptor_refusal_preserves_key_admission_and_original_retry` | State preserves its payload size/budget guards and current CoreZK backend, activity, commitment and canonical metadata refusal order using a fresh one-entry admission cache. Before publishing a Native PIPA-R dedup key, supplied bounded verifier originals must match the locally compiled relation, including descriptor/parameter identity and processed key. Consistently rehashed foreign descriptors, keys, foreign relations, bare/trailing carriers and oversized originals refuse without poisoning retry; exact original native proofs/keys remain admitted and share the existing explicit/resolved-commitment dedup preimage. STARK keeps its independent admission. The test-only mutant skips only the Core caller's compiled native material guard. Lightweight preverification does not establish cryptographic verification or admit retired names, monetary authority or compatibility labels. |
 | HC147 | Replace an original native AMX archive-write pool refusal with a generic source failure | `persisted_amx_original_read_retains_acquired_inode_and_exact_pool_through_decode_refusal` | The authenticated archive reader retains the exact capacity cause, original pool and release observation; refusal is neither record absence nor substituted authority. The control saturates the actual pool after bounded acquisition, compares the original refusal and release wake, then retries the same source. |
 | HC148 | Discard an acquired original AMX archive prefix after its owning decode refuses | `persisted_amx_original_read_retains_acquired_inode_and_exact_pool_through_decode_refusal` | A pending producer keeps the original descriptor and charged complete prefix through physical and inherited decoder refusal. Replacing the pathname cannot replace that source on retry; exact charge conservation and successful verification of the same certified record are required. |
-| HC149 | Decode a native AMX leg through a fresh foreign allocation pool | `native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_exact_source` | Actual Prepare must admit compact keys, multisig member/key ledgers, transient sequence spans and Quantity digits from its original execution pool before those allocations. A genuinely occupied original pool refuses before any copied graph or alignment scratch; retry preserves the original signed source and typed refusal/release identity, and the last decoded owner refunds exactly its retained layouts. The test-only mutant substitutes a fresh pool with the same finite limit. Original Worker partial/completed decode retention is separately covered by HC150 and HC222; indirect invocation, diagnostic String custody and witness publication remain open. |
+| HC149 | Decode a native AMX leg through a fresh foreign allocation pool | `native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_exact_source` | Actual Prepare must fund the decoder controls and Quantity digits from its original execution pool before allocation. The source and destination carry inline 50-byte account IDs. Only the original digit allocation survives completion of the one-shot decode. A genuinely occupied original pool refuses before any copied graph or alignment scratch; retry preserves the original signed source and typed refusal/release identity, and the last decoded owner refunds exactly its retained layouts. The test-only mutant substitutes a fresh pool with the same finite limit. Original Worker partial/completed decode retention is separately covered by HC150 and HC222; indirect invocation, diagnostic String custody and witness publication remain open. |
 | HC150 | Retire a completed native AMX leg and its canonical decoder controls before the same Worker retry | `original_paid_amx_post_decode_refusal_retains_worker_leg_and_exact_retry` | A Candidate capacity refusal retains the actual completed graph, original pool and decoder controls with the same original signed block attempt. Releasing real capacity reruns current authority/proof/balance/fee/effect checks without materializing that canonical leg twice. This is not execution-result caching; HC222 separately covers partial decode retention; indirect/lane invocation and diagnostic custody remain TODOs. |
 | HC151 | Accept a replaced original SignedBlock input graph for completed AMX reuse | `completed_amx_worker_bank_refuses_replaced_source_parent_and_foreign_pool` | Retention binds the actual original charged RS16 source and original signed-input backing in its signature attempt, original pool. An equal-content clone cannot authorize reuse; every execution attempt separately authenticates its exact current native parent/result/epoch before borrowing completed legs. The mutant omits only the original input backing check. |
 | HC152 | Collapse distinct equal Prepare occurrences into one completed leg | `completed_amx_worker_bank_preserves_equal_occurrences_and_metadata_refusal` | Each exact signed input and instruction ordinal retains its own original leg frame and successful decoder work. Equal values do not collapse occurrences. Metadata admission occurs after completion; its refusal retains the inline completed owner and real controls, with no fresh pool or whole-frame preview. |
@@ -4461,9 +5035,9 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC219 | Returned native AMX global context deep-copies the epoch without original-pool custody | `sumeragi::amx::native::tests::returned_context::native_amx_returned_global_context_keeps_every_original_graph_charge_until_retirement` | Genuine signed genesis and real H2 authenticate the parent through the sole verifier. The returned committee Vec, compact key boxes, PoP Vecs and exact ledger remain funded by the original pool through refusal and final registration admission. Pointer identity, original release/retry and last-owner refund are mandatory; this does not close the shared verifier’s separate nested decode/crypto graph funding. |
 | HC220 | Core upload account-key reader erases its original decoder refusal into a terminal diagnostic | `state::account_key_refusal_tests::upload_account_key_preserves_original_refusal_fields_scope_and_same_source_retry` | The real upload-key reader uses the canonical Model AccountId key owner. Original scoped observer and unscoped resource fields survive unchanged, while malformed keys retain terminal context. Same source/context retry and exact original counter-owner refund are mandatory. Governance JSON fields use the canonical BTreeMap admission owner. |
 | HC221 | Public fallible World construction restores an infallible expect around its sole shared initializer | `state::world_construction_tests::world_constructor_registration_refusal_is_fallible_and_retries_original_source`, `state::world_construction_tests::world_constructor_record_refusal_is_fallible_and_retries_original_source`, `state::world_construction_tests::world_constructor_rejects_malformed_kaigi_without_panicking` | Initial storage refusal retains the original release owner before consuming entity iterators. Kaigi rebuild quotas return typed incomplete attempts, malformed sources return completed errors, and no partial World escapes. The same finite original pool/context and shared Json backing retry unchanged; physical nested graph admission remains separate. |
-| HC222 | Discard original partial AMX Worker decoder controls, completed fields and multisig member prefix after a genuine refusal | `sumeragi::executor::amx_retry_tests::partial_amx_worker_leg_refusal_retains_original_controls_and_release_wait`, `sumeragi::executor::amx_retry_tests::partial_amx_worker_leg_refusal_retains_completed_source_prefix_without_reallocation`, `sumeragi::executor::amx_retry_tests::partial_amx_worker_leg_refusal_retains_original_multisig_member_prefix_without_reallocation` | The actual original paid signed-source Worker bank retains the same finite pool, canonical controls, completed fields, member/spans/key ledgers and native digits across refusal. Its original Capacity ReleaseWait stays Pending while the external blocker lives; an unchanged retry allocates no replacement prefix. Real blocker retirement permits the same source to finish and exact last-owner refund. Every cached canonical field/element boundary still checks enclosing limits. Only the test-only omission drops that partial owner after the unchanged error. Diagnostic Strings, indirect invocation and full proof/crypto graph funding remain open. |
-| HC223 | Omit resumption of a preceding parked original AMX Worker occurrence | `sumeragi::executor::amx_retry_tests::rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later_partial_occurrence` | A late malformed Quantity rejects signed input A after both original keys and digits were admitted; a separately signed valid B still executes through actual Worker validation. The same original bank then replays A while B holds a genuine partial Capacity refusal. Each original occurrence keeps its admitted prefix and re-enters the canonical parser, without a cached verdict or replacement backing; A returns its exact canonical cause, B retains its exact ReleaseWait until real external release, and all occurrence metadata/graphs retire with the bank. The test-only omission refuses retrieval of only the preceding parked occurrence. Exact wait/generation evidence is scoped to the bank; complete State/World execution custody remains open. |
-| HC224 | Core native pulse demand also treats a committed Parliament slot row as mandatory control (`epoch_beacon::required`) | `pending_parliament_slots_create_no_native_control_demand_and_never_block_unrelated_work` | Consensus demand is the NPoS pre-boundary height only. On a Permissioned Global chain holding a sortition generation awaiting slot 9, `required` is false, no producer opens a round, signs or reports a source failure even without a beacon session, and every block of unrelated signed work with the empty control witness executes `Valid` and commits from the slot far past it. A genuine pulse carried at the slot is refused as not requested. No pulse row appears, the request stays pending on its original slot with an unchanged index, and cold replay reproduces the certified results. A timed-OVN release slot at the next height is likewise no demand. |
+| HC222 | Discard original partial AMX Worker decoder controls and completed fields after a genuine refusal | `sumeragi::executor::amx_retry_tests::partial_amx_worker_leg_refusal_retains_original_controls_and_release_wait`, `sumeragi::executor::amx_retry_tests::partial_amx_worker_leg_refusal_retains_completed_source_prefix_without_reallocation` | The actual original paid signed-source Worker bank retains the same finite pool, canonical controls, completed fields and native digits across refusal. A leg's source and receiver are 50-byte account IDs that retain no allocation, so the controls are the completed prefix when the Quantity digits refuse. Its original Capacity ReleaseWait stays Pending while the external blocker lives; an unchanged retry allocates no replacement prefix. Real blocker retirement permits the same source to finish and exact last-owner refund. Every cached canonical field/element boundary still checks enclosing limits. Only the test-only omission drops that partial owner after the unchanged error. Diagnostic Strings, indirect invocation and full proof/crypto graph funding remain open. |
+| HC223 | Omit resumption of a preceding parked original AMX Worker occurrence | `sumeragi::executor::amx_retry_tests::rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later_partial_occurrence` | A late malformed Quantity rejects signed input A after its controls and digits were admitted (its 50-byte account IDs retain no allocation); a separately signed valid B still executes through actual Worker validation. The same original bank then replays A while B holds a genuine partial Capacity refusal. Each original occurrence keeps its admitted prefix and re-enters the canonical parser, without a cached verdict or replacement backing; A returns its exact canonical cause, B retains its exact ReleaseWait until real external release, and all occurrence metadata/graphs retire with the bank. The test-only omission refuses retrieval of only the preceding parked occurrence. Exact wait/generation evidence is scoped to the bank; complete State/World execution custody remains open. |
+| HC224 | Core native pulse demand also treats a committed Parliament slot row as mandatory control (`epoch_beacon::required`) | `pending_parliament_slots_create_no_native_control_demand_and_never_block_unrelated_work` | For a root that owns global control, the signed NPoS policy requires a threshold pulse at the penultimate height or, under `PqV1`, a freeze two heights before the final height and an opening at the penultimate height. On a Permissioned Global chain holding a sortition generation awaiting slot 9, `required` is false, no producer opens a round, signs or reports a source failure even without a beacon session, and every block of unrelated signed work with the empty control witness executes `Valid` and commits from the slot far past it. A genuine pulse carried at the slot is refused as not requested. No pulse row appears, the request stays pending on its original slot with an unchanged index, and cold replay reproduces the certified results. A timed-OVN release slot at the next height is likewise no demand. |
 | HC225 | SCCP outbound: ignore the committed parent degradation run | `smartcontracts::isi::sccp::outbound::tests::degraded_parent_refuses_before_money_nonce_or_leaf_and_recovers` | A nonzero parent degraded run refuses before money, nonce, liability or leaf effects; clearing the run restores the actual paid path. |
 | HC226 | SCCP rotation X: certify the successor generation at the outgoing height | `smartcontracts::isi::sccp::hook::tests::native_heartbeat_certificate_keeps_outgoing_generation_then_uses_successor` | A genuine signed nonempty native heartbeat block seals and persists X with the outgoing generation while World installs its successor. The next native height uses the successor. This is not a 4-to-7 election qualification. |
 | HC227 | SCCP G7: end the old generation at recovery time instead of the authenticated parent time | `smartcontracts::isi::sccp::generations::tests::resync_uses_real_native_parent_time_then_boundary_rotates_again` | Recovery ends the retained predecessor at the opaque native parent height/time, then an explicit boundary may independently rotate again. The structural plan test does not certify a fabricated election. |
@@ -4504,12 +5078,21 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC333 | Accept a substituted execution source at routing-lane first Prepare signing | `native_lane_first_prepare_admission_binds_original_source_and_retains_its_charge` | The paid admission retains its original lane, epoch, height, block and execution result through the final signer check. Certification cannot exempt source substitution. |
 | HC338 | Accept a Decision read from a child root as a Global expiry decision | `native_amx_expiry_recovery_authenticates_final_decision_after_restart_and_rechecks_cached_positive` | Recovery joins the original Global root, instance, Begin, intent and authenticated Decision. A child root at the same height cannot supply that authority. |
 | HC339 | Promote a cached positive Decision height without rereading authenticated source | `native_amx_expiry_recovery_authenticates_final_decision_after_restart_and_rechecks_cached_positive` | Cached coordinates retain progress only. Capacity refusal on the original source read remains deferred, including after restart. |
-| HC340 | Treat decoded terminal expiry journal state as fresh exact-carrier evidence | `independently_decided_expiry_recovers_only_the_existing_exact_carrier_without_dispatch` | An independent Decision suppresses new expiry dispatch but does not establish an unknown existing carrier outcome. Read-only recovery requires current authenticated evidence for that exact carrier. |
+| HC340 | Treat decoded terminal expiry journal state as fresh exact-carrier evidence | `independently_decided_expiry_recovers_only_the_existing_exact_carrier_without_dispatch` | An independent Decision suppresses new expiry dispatch but does not establish an unknown existing carrier outcome. Read-only recovery requires current authenticated evidence for that exact carrier even if an unsigned replacement was opened. |
 | HC341 | Omit the exact direct private-root AMX consent classifier | `native_amx_exact_owner_grant_revocation_and_separate_relay_preserve_settlement`, `native_amx_approval_proof_requires_owner_grant_and_rechecks_exact_private_cut` | A bank must route direct account Grant/Revoke of exact `CanPrepareAmx` consent to its existing debit-owner authorization. The classifier binds the immutable parent, bank network, instance and dataspace; it grants no authority to a holder or role. Omitting it reproduces the actual paid owner-Grant rejection (`instruction has no reviewed private-root scope owner`) before consent publication. Local decode refusal remains retryable. |
 | HC342 | Acquire an unrelated destination's target graph before route selection | `native_amx_route_discovery_retains_refused_handoff_while_another_destination_advances` | Complete common-source authentication precedes route selection. A refused route retains its original funded graph while another destination can acquire and deliver only its own target graph. |
 | HC331 | Omit recovery of handoffs already applied by an independent relayer | `fresh_relayer_recovers_independent_native_handoffs_after_two_epochs_and_restart` | A fresh relay must authenticate the original successful destination effect after two epochs, even when the source epoch is no longer tracked. Local journal state, a rejected carrier, or a substituted proof cannot establish completion. |
 | HC332 | Extend the source scan frontier on every pass | `growing_source_tip_cannot_starve_pending_original_handoff_retry` | Each bounded sweep pins a finite frontier so continuous source growth cannot prevent retry of an earlier pending handoff. This scheduling control does not establish whole-network liveness. |
 | HC811 | Leave pending epoch-boundary handoffs behind the ordinary height scan | `restarted_route_visits_pending_epoch_boundaries_before_ordinary_heights` | Each sweep, and so each restart, first offers the epoch boundaries above the last handoff this process saw applied, oldest first, found by walking the authenticated epoch chain back from the tip. The heights only order discovery: every handoff is authenticated at its own height under the unchanged admission and handoff-order rules, and a refused walk leaves the boundaries to the ordinary scan. This scheduling control does not establish whole-network liveness. |
+| HC866 | Block the resident handoff behind its own occupied reservation on restart | `cold_reserved_handoff_resumes_before_any_fresh_work` | An older handoff that cannot reserve the sole pair must still allow the authenticated resident handoff to resume. Fresh deliveries remain behind the barrier until verified success. |
+| HC867 | Let a pruned destination status override the exact carrier checkpoint | `relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch` | A relay checks the authenticated terminal checkpoint for the original identity before acting on a missing locator or resending a carrier. |
+| HC868 | Walk past a certified carrier toward an inflated destination locator | `relay_recovers_exact_checkpoint_before_pruned_status_or_redispatch` | The authenticated walk saves the first matching input at its real height, even on its last permitted read. |
+| HC879 | Accept a non-owner under an installed executor | `permissive_executor_and_native_dispatch_cannot_issue_or_revoke_another_owners_amx_consent` | The private root enforces the debit owner for both Grant and Revoke before native execution. |
+| HC880 | Retransmit immediately when a carrier locator disappears | `pruned_locator_recovers_each_exact_carrier_before_retry_even_mid_walk` | The original identity retains its bounded walk through available certified history across restart. |
+| HC881 | Authorize dispatch before asynchronous transport preflight | `prepare_rechecks_the_certified_grant_after_transport_preflight` | A revocation visible at the end of preflight must prevent transmission. |
+| HC882 | Let a refused unsigned Prepare consume the only settlement proof slot | `unapproved_prepare_never_signs_or_dispatches_and_resumes_exact_signed_identity` | A second carrier can reserve the slot across restart while the original unsigned workflow survives. |
+| HC996 | Count a refused SDK preflight as a send | `refused_transport_preflight_cannot_manufacture_an_ambiguous_send` | A refused request preserves the last retry for the original signed identity. |
+| HC897 | Ignore the applied tip after an unusable relay locator | `stale_or_unavailable_locator_still_recovers_exact_final_tip` | A bounded proof walk still recovers a certified original. A miss grants no dispatch authority. |
 | HC488 | Reset a refused fresh-admission round after every source sweep | `completed_early_source_cannot_starve_later_pending_admission`, `same_height_original_ordinals_receive_fair_admission` | Earlier completed work cannot repeatedly consume capacity ahead of the exact waiting original. The finite round retains its source position through capacity refusal while admitted work continues; its cursor grants no outcome or retry authority. |
 | HC489 | Skip the original signed-custody gate before a fresh signature | `cold_journal_reset_cannot_resign_a_retained_unknown_or_applied_identity` | A decoded journal reset cannot sign again while the original identity is unknown or successful. Cold custody must contain native rejection before the existing explicit retry path can request another signature; current source, fee and debit consent still apply. |
 | HC490 | Charge authority handoff recovery against a full ordinary pending pool | `cold_full_ordinary_custody_preserves_capacity_for_one_exact_handoff_group` | One exact handoff group has bounded reserved custody even after cold restart with all ordinary slots occupied. Admission preserves every unresolved ordinary identity and refuses a second handoff group. |
@@ -4532,7 +5115,12 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC274 | Kura publication releases notify before enclosing original State owners retire | `original_kura_partial_refusal_callbacks_follow_all_state_siblings`, `original_kura_success_callbacks_follow_all_state_siblings`, `original_kura_unwind_callbacks_follow_all_state_siblings` | Partial acquisition, completion and unwind release actual Kura fences into four original fixed batches. Callbacks run only after the actual State fences and effect writers are free; exact original waits, empty-batch behavior, finite-pool refund and borrowed Kura identity remain checked. |
 | HC345 | Queue acquires SCCP committed history for ordinary nonexempt inputs | `ordinary_sccp_admission_needs_no_history_but_exempt_shapes_bind_original_time` | Ordinary fee-paying work and absent SCCP grant no exemption and need no SCCP history. An actual exempt shape with SCCP present still rejects missing original committed time before eligibility or custody. |
 | HC348 | Lane registry retirement or recovery releases original-pool callbacks under the registry lock | `original_runtime_opening_explicit_retirement_refunds_after_registry_unlock`, `original_runtime_opening_applied_retirement_refunds_after_registry_unlock`, `original_runtime_opening_recovery_refunds_after_registry_unlock`, `original_runtime_retirement_refunds_after_registry_and_runner_unlock` | Genuine signed openings retain their original bytes and refusal owners. Explicit retirement, applied-set retirement and successful recovery notify only after every registry/store guard retires; exact original State-pool refunds can reenter the registry and enclosing runner safely. |
+| HC863 | Restore a positive height without a signed staking policy | `staking_successor_requires_the_original_policy_even_without_positions` | Penalty processing requires the committed policy before the first deposit. |
+| HC864 | Skip the retained stake check when publishing lower staking limits | `staking_successor_share_cap_rejects_overbooked_positions` | A deposit and limit reduction in either order must leave the next penalty snapshot representable. |
+| HC865 | Ignore a limit reduced by an earlier invocation in the block | `staking_successor_pending_cap_rejects_excess_withdrawals` | A second withdrawal rolls back when the first fills the new limit. |
 | HC399 | Post-H1 root fee currency or sponsor custody replacement is permitted | `paid_root_fee_identity_updates_are_rejected_without_replacing_committed_custody` | Paid native SetParameter rejects registered replacement identities, retains the original policy and rejected-execution fee, and certified final-tip replay reproduces the exact output and balances. |
+| HC836 | Accept an execution-policy mismatch when the Nexus context matches | `keyed_genesis_refuses_local_tle_policy_drift_before_publication` | A different TLE session lifetime or fresh-ballot limit must refuse the original signed genesis before publishing H1 or appending to Kura. |
+| HC837 | Commit local lane annotations in the manifest State cell | `keyed_genesis_ignores_local_lane_presentation` | Identical signed genesis must produce the same keyed H1 root and result with local descriptions, operator metadata and an explicit default shard. |
 | HC398 | Duplicate original H1 root fee slots are accepted | `native_h1_rejects_missing_or_duplicate_original_root_fee_slots` | Genuine signed malformed H1 carriers execute through ValidBlock but cannot publish missing or duplicate monetary policy slots; State and Kura remain unapplied. |
 | HC397 | Root fee charges refresh from same-block parameter writes | `committed_fee_update_uses_predecessor_for_entire_block_and_survives_replay` | Every transaction in an updating block uses the predecessor fee policy; the following block applies the committed update and final-tip replay preserves exact paid outputs and State. |
 | HC396 | Root fee projection retains mutable process-local monetary terms | `committed_global_fee_policy_prevents_local_schedule_rejecting_payment`, `committed_global_fee_policy_prevents_local_schedule_changing_paid_receipt` | After identical authenticated H1, local cache edits cannot change the same signed payment's validity, monetary receipt or complete State result. Fresh-node startup still verifies both genesis policy digests. |
@@ -4575,9 +5163,11 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC902 | Omit the pending-unbond amount from the local slash publication seal | `state::output_publication::tests::slash_surface_binds_pending_amount_order_and_count_without_scratch` | The bounded local seal binds each exact deferred slash amount, order and count. |
 | HC903 | Clone a pending-unbond share before L3's original liability refusal | `smartcontracts::isi::staking::tests::sccp_liable_unbond_keeps_exact_pending_request_and_both_balances` | A well-formed L3 refusal inspects the original caller graphs without cloning them. |
 | HC904 | Replace the original slash tuple frame identity with the borrowed encoder's | `smartcontracts::isi::asset::isi::borrowed_slash_binding_preserves_exact_canonical_frame_and_alignment` | Borrowed fields preserve the exact canonical slash binding bytes and alignment. |
-| HC905 | Substitute an equal-limit pool for the SCCP forgery event graph | `smartcontracts::isi::sccp::forgery::execution::event_graph::tests::event_graph_retains_exact_original_layouts_through_publication_and_last_reader` | Event vector, offender/account backing, ledger and batch shell stay charged to the captured original pool through publication, rollback and last-reader destruction. |
+| HC905 | Substitute an equal-limit pool for the SCCP forgery event graph | `smartcontracts::isi::sccp::forgery::execution::event_graph::tests::event_graph_retains_exact_original_layouts_through_publication_and_last_reader` | Event vector, offender backing (each validator a 50-byte ID inline in it), ledger and batch shell stay charged to the captured original pool through publication, rollback and last-reader destruction. |
 | HC906 | Preflight skips the SCCP offender bound | `sumeragi::evidence::record::sccp_record::tests::offender_preflight_rejects_each_oversized_graph_before_nested_decode` | Arrays above the 31-validator maximum are refused by row count before nested decode, without allocation. |
 | HC907 | Allocate a diagnostic while projecting a local SCCP refusal | `smartcontracts::isi::sccp::forgery::execution::tests::exact_local_refusal_survives_instruction_mapping_and_protocol_error_does_not_poison` | Capacity and allocator failures keep their typed sticky source without allocating; the carrier is refused before receipts or apply. |
+| HC908 | Substitute a foreign pool for the slash exposure | `smartcontracts::isi::staking::funded_numeric_tests::slash_exposure_preserves_original_capacity_and_physical_refusal_through_debit` | The debit keeps the admitted digits until the last use. Capacity and allocator refusals retain their original causes. |
+| HC909 | Substitute a foreign pool when splitting a liable lot | `smartcontracts::isi::staking::funded_numeric_tests::slash_lots_spends_whole_lots_inline_and_defers_a_split_on_the_original_pool` | Whole lots consume no scratch digits. A partial debit preserves the original refusal and retries without altering the refused lot. |
 | HC910 | Accept a foreign action backing reservation | `sumeragi::penalties::funded_actions::tests::action_backing_rejects_foreign_reservation_before_allocation` | Original pool identity is checked before any action backing or ledger allocation. |
 | HC911 | Refund an action quantity before graph destruction | `sumeragi::penalties::funded_actions::tests::action_graph_retains_exact_layouts_pointers_and_original_pool_through_moves` | Every native-digit allocation stays charged with the immutable action graph; moves preserve backing pointers. |
 | HC912 | Convert a pending-capture refusal into an empty successful selection | `sumeragi::evidence::tests::observer_pool_is_charged_and_refusal_preserves_original_source` | Selection preserves the exact capacity observation and signed source instead of reporting absent work. |
@@ -4585,12 +5175,35 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC914 | A retryable report refusal aborts selection | `sumeragi::evidence_history::lane::tests::local_proposer_keeps_earlier_selection_and_effects_when_later_report_retries`, `sumeragi::evidence_history::lane::tests::native_lane_observer_proposes_only_original_authenticated_reports_after_local_retry` | Earlier admitted reports and the proposal's effects survive; the read stays retained; only capture and backing refusals propagate. |
 | HC915 | A selection refusal stays wrapped across the effects boundary | `sumeragi::penalties::tests::pending_selection_refusal_crosses_effects_boundary_as_bare_typed_preparation`, `sumeragi::penalties::tests::selection_report_unwraps_only_preparation_refusals` | The refusal crosses as a bare `EvidencePreparationError`, keeping its release observation for the driver. |
 | HC916 | An out-of-order key bypasses run-local deduplication | `sumeragi::penalties::funded_actions::tests::duplicate_suppression_reads_only_the_ordered_current_key_run` | Duplicate suppression reads only the current key's run; an earlier key is refused before allocation. |
+| HC917 | Proposal construction replaces funded penalty actions with an uncharged copy | `sumeragi::penalties::funded_actions::tests::proposal_actions_share_original_graph_until_last_clone` | The action array, nested keys and quantities stay charged to the original pool through the last shared proposal clone. |
+| HC1041 | Charge slash capacity for unrelated registrations sharing a peer | `sumeragi::penalties::tests::penalty_demand_excludes_unrelated_registrations_of_the_same_peer` | An unbound lane signer needs only a marker. The original owner retains its slash slot even after routing retirement. |
+| HC1046 | Hold a root registration liable at its deactivation height | `sumeragi::penalties::tests::root_liability_includes_activation_and_excludes_the_deactivation_height` | Root liability covers the original activation height and ends before the deactivation height. An offence outside that tenure reserves and applies only its marker. |
+| HC1047 | Charge slash capacity for a later activation on the original owner lane | `sumeragi::penalties::tests::lane_liability_excludes_a_later_registration_of_the_peer_on_the_same_owner_lane` | Another account can register the same peer on the owner lane later. Only the originally bound activation is slashed. |
+| HC1048 | Charge parsed lane member keys to a substitute pool | `query::native_receipts::lane_payload::authority::tests::selected_authority_matches_existing_creation_context_and_exact_original_credentials` | An exhausted original pool defers the lookup before any member key is admitted. Each parsed key keeps its exact charge until admission ends. |
+| HC1049 | Copy a lane schedule's funded configuration outside the original pool | `sumeragi::runtime_availability::tests::historical_lane_schedule_shares_one_funded_configuration_through_its_last_reader` | Every reader shares the one configuration funded at installation, also while the original pool is full. Its charge returns after the last reader drops, not when the schedule retires. |
+| HC918 | Proposal custody copies original evidence into an uncharged vector | `sumeragi::evidence::tests::proposal_preserves_original_evidence_backing_and_refunds_after_last_clone` | The selected array and every native frame retain their original backing and charges until the last proposal clone drops. |
+| HC919 | Allow a separately decoded evidence owner with the same wire and pool | `sumeragi::executor::decoded_custody_tests::original_evidence_owner_required_at_lend_and_validation_return` | Both the original lend and validation return require the very same source-bound admission graph. |
+| HC920 | Erase the original evidence decoder refusal | `execution_attempt::evidence_decode_retains_the_original_pool_or_physical_failure` | The exact pool refusal or physical allocator cause survives the decoder boundary. |
 | HC921 | Restore allocates an uncharged diagnostic | `sumeragi::evidence::record::tests::closed_native_envelope_reorders_without_accepting_bare_or_unknown_material`, `sumeragi::evidence::record::tests::retained_record_restore_keeps_resource_refusal_and_canonical_negative_priority` | Restore reports fixed allocation-free errors in the ordinary decoder's category; shared-decoder errors keep exact text. |
+| HC922 | Bypass original-pool pair comparison during root restoration | `sumeragi::evidence::codec_tests::persisted_root_decode_refusal_retains_original_validation_cut_for_retry` | Rechecking a certified pair preserves the exact first frame refusal and keeps authenticated history available for retry. |
+| HC923 | Use a foreign pool for root demotion history | `sumeragi::evidence_history::tests::root_demotion_headers_retain_original_slots_before_history_and_retry` | The exact header array must be admitted on the original execution pool before reading history. Refusal releases partial storage and the same proof can retry. |
+| HC924 | Substitute a foreign pool for mutable slash rows | `smartcontracts::isi::staking::tests::slash_row_array_uses_only_live_rows_and_preserves_original_refusals` | The live share array retains its exact execution charge until drained. Capacity and physical refusals preserve their original causes. |
+| HC925 | Admit an oversized native proof array on restore | `sumeragi::evidence::record::tests::native_restore_checks_frame_limit_before_proof_allocation` | Enforce the native byte limit before reserving the proof array. Exactly at the limit, preserve the original pool refusal. |
+| HC990 | Accept a pending observation frame from an equal-sized foreign pool | `sumeragi::evidence::tests::observation_retains_the_exact_original_wire_through_pending_custody` | Pending custody requires the actual charged canonical frame from the observing pool. |
+| HC991 | Retain an alternate authenticated single-signer lane proof after a committed signer replay | `sumeragi::evidence_history::lane::tests::lane_replay_fences_cover_alternate_signed_proofs_of_the_same_vote_slot` | Release exactly the redundant local frame on a stable original cut. Competing proposals, local refusal and same-batch overlaps cannot retire it. |
+| HC992 | Restore the current and undo evidence maps against a fresh pool | `sumeragi::evidence::record::tests::evidence_storage_restore_requires_original_pool_before_either_map` | Retain the original storage allocation refusal before either generation can be installed. |
+| HC993 | Drop a failed terminal marker's local refusal with the effects transaction | `sumeragi::penalties::tests::evidence_marker_storage_refusal_survives_child_discard_and_retries_once` | Carry the same World refusal to the parent and apply the marker exactly once on a fresh retry. |
+| HC994 | Ignore the undo row when restoring an applied native penalty | `sumeragi::evidence::lifecycle_tests::applied_native_evidence_requires_the_exact_pending_preimage` | The pending preimage must preserve the original proof, signer attribution, carrier height, view and timestamp. |
+| HC995 | Refund pending proof storage under the queue lock | `sumeragi::evidence::tests::pending_evidence_refunds_wait_for_prune_and_capture_unlock` | Failed capture and stale pruning must defer refund callbacks until the queue is unlocked. |
+| HC998 | Restore a terminal row at its first mandatory prune height | `sumeragi::evidence::lifecycle_tests::pruned_native_preimage_authenticates_the_original_carrier_and_terminal_height` | Even an exact copy of the authentic predecessor must leave the current table at this height. |
+| HC999 | Skip stale admission cleanup when a carrier has no evidence | `sumeragi::evidence_history::lane::tests::empty_successor_releases_obsolete_lane_admission_after_publication` | A paid successor releases stale proof custody when it acquires the cache. Same-generation reads retain their original owners. |
 | HC926 | Snapshot index funded from a substituted pool | `state::deserialize::snapshot_map_tests::snapshot_index_retains_exact_original_layout_and_borrows_keys_through_moves` | One exact original-pool index with borrowed keys; the captured pool refunds it. |
 | HC927 | Evidence comparison accepts any bytes | `state::deserialize::snapshot_map_tests::snapshot_comparison_streams_hash_keys_and_nested_values_without_scratch` | The allocation-free comparison rejects changed, truncated and extended bytes. |
 | HC928 | Index decode refusal labelled syntax | `state::deserialize::snapshot_map_tests::snapshot_index_defers_active_decode_refusal_without_labelling_it_evidence` | An active-scope refusal is a local restore deferral; syntax and the fixed depth limit remain rejections. |
 | HC929 | Index sized by the input entry count | `state::deserialize::snapshot_map_tests::snapshot_index_is_sized_by_its_schema_not_the_input_entry_count` | The index is bounded by its schema; over-schema objects are malformed, never a local refusal. |
 | HC930 | World decoder skips its order check | `state::deserialize::snapshot_map_tests::admitted_world_decoder_rejects_reordered_missing_and_unknown_fields_itself` | `parse_world` itself rejects reordered or missing admitted fields; the index refuses unknown names. |
+| HC931 | Substitute a foreign pool during slash observation growth | `state::public_lane_slash_observability_staging_tests::slash_observations_admit_original_growth_before_infallible_ordered_append` | Refusal preserves both the original block and the staged prefix. The admitted retry merges in order without allocation. |
+| HC932 | Accept a valid share without matching the authenticated sender to its seat | `sumeragi::epoch_beacon::producer::tests::every_partial_requires_the_exact_sender_in_the_original_epoch` | Every other sender is rejected before admission. A retry from the original seat counts once. |
 | HC940 | Replace a physical committee pairing allocator refusal with an admission error | `sumeragi::crypto::funded::tests::physical_pairing_refusal_keeps_original_cause_and_source` | The refused backing keeps its allocator cause and exact layout as a local deferral with no release wait; committee and source survive. |
 | HC941 | Classify a forgery pairing allocator refusal as a bad signature | `smartcontracts::isi::sccp::forgery::tests::local_refusal_and_stop_never_become_protocol_verdicts_or_leak_budget` | Limit, capacity and physical refusals stay local; none is a protocol verdict and the same evidence then verifies. |
 | HC942 | Classify a native certificate pairing allocator refusal as invalid data | `smartcontracts::isi::sccp::read::native::tests::native_certificate_crypto_refusal_keeps_exact_original_pool_and_source` | Capacity keeps exact pool numbers; a physical refusal keeps its cause with no capacity wait; the request retries unchanged. |
@@ -4599,6 +5212,7 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC953 | Reuse a stale configuration after a same-epoch parameter activation | `sumeragi::certified_chain::tests::prefix_tests::admitted_prefix_rebuilds_funded_configuration_for_same_epoch_parameter_change` | The funded walk accepts the activation block exactly as the unfunded walk does. |
 | HC954 | Erase the physical admitted-frame allocator cause | `sumeragi::certified_chain::admitted_slot_allocator_refusal_keeps_original_physical_cause` | A physical failure stays typed and local, with no capacity wait. |
 | HC955 | Accept completed metadata from a foreign pool | `sumeragi::certified_chain::artifacts::tests::admitted_prefix_rejects_foreign_completed_metadata_before_frame_allocation` | Foreign completed owners are refused before any slot allocation. |
+| HC956 | Keep obsolete evidence reads until after parent capture | `sumeragi::evidence::admission::tests::due_penalty_retires_obsolete_admission_before_funding_parent_snapshot` | A due penalty can reuse the obsolete generation’s charge even when the preparation pool starts full. |
 | HC957 | Drop the new funded authority on a later scratch refusal | `sumeragi::certified_chain::tests::prefix_tests::admitted_parameter_change_retains_pending_authority_across_later_scratch_refusal` | The pending authority stays in original custody. |
 | HC958 | Prefix authority from an equal-limit substitute pool | `sumeragi::certified_chain::funded_authority::prefix::tests::exact_prefix_authority_retains_material_config_and_pairing_through_last_reader` | The authority is charged to the captured pool. |
 | HC959 | RS16 scratch from an equal-limit substitute pool | `sumeragi::certified_chain::funded_availability::tests::funded_availability_keeps_canonical_relations_admission_order_and_original_release` | The RS16 scratch is charged to the captured pool. |
@@ -4620,14 +5234,16 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC493 | Restart every descending Global parent read at the captured native tip | `sumeragi::runtime_availability::tests::descending_global_authority_rechecks_original_sources_with_linear_frame_work` | Actual original native frame reads remain linear across the unchanged restart window. The fixed opaque identity cursor never caches schedules or QC verdicts; source corruption, full tip changes and original-pool refusal still recheck or refuse under their original owners. |
 | HC494 | Read startup metadata upwards and duplicate the original tip read | `sumeragi::driver::startup_history_tests::startup_history_reads_descending_once_and_returns_original_ascending_window` | The original source is read once per required header in descending order, while `Init` retains its exact ascending header window and original tip. No deadline or demotion-window limit changes. |
 | HC972 | SCCP release and refund callers omit the local-deferral guard before writing a pending-credit reason | `smartcontracts::isi::sccp::settle::tests::inbound_local_capacity_refusal_never_records_a_pending_credit_reason`, `smartcontracts::isi::sccp::settle::tests::refund_local_capacity_refusal_preserves_pending_reason_and_registration` | Each original input graph fits, then the later precheck refuses on its original pool. Both callers retain the original pending reason, balances, liability and events. The causal assertions inspect the live transaction status before any apply or rollback, so a publication guard cannot hide an incorrect hold write. |
-| HC973 | SCCP preflight account backing retains real charges from an equal-limit substitute pool | `smartcontracts::isi::sccp::escrow::preflight::tests::bounded_inputs_keep_exact_original_charges_until_drop_and_unwind` | Escrow and recipient account backings belong to the exact captured original pool while their values are live. Quantity and cumulative-input charges remain live, and exact reservations return only after drop or unwind. The mutation keeps real physical backing and charges but changes their pool identity; the named ownership assertion must detect it. |
+| HC973 | SCCP preflight receives an equal-limit foreign pool for the amount and cumulative quantity digits | `smartcontracts::isi::sccp::escrow::preflight::tests::bounded_inputs_keep_exact_original_charges_until_drop_and_unwind` | Each credit and its cumulative prefix retain their exact original pool charges until drop or unwind. Asset identifiers hold the fixed account commitment inline. The mutation consumes the original reservation slices but funds the actual digits from a different pool. The named ownership assertion must detect that substitution. |
 | HC974 | Native policy decoder controls use an equal-limit foreign pool instead of their executing transaction's original pool | `state::asset_uid::sccp_decode_tests::sccp_policy_controls_wait_only_for_original_pool_and_retry_after_release` | A valid UID policy frame must refuse before constructing either control while the original pool is exhausted. A foreign release cannot wake the retained wait; only the original release permits a fresh successful attempt. Malformed headers still reject before admission. Both controls refund after success or physical construction failure. |
-| HC975 | Transaction-owned UID binding account graph uses an equal-limit foreign pool | `state::asset_uid::binding_custody::tests::sccp_binding_graph_capacity_preserves_original_refusal_before_uid_escape` | Both original counter controls fit, but the actual compact account key does not. The real member read must return no UID/policy, retain the exact leaf-size capacity refusal and original release observation, defer its transaction, preserve State, and succeed on a fresh retry after release. A foreign-pool graph must trip this named assertion rather than fail only control admission. |
-| HC976 | Native local validation refusal retires its original UID binding preparation bank | `sumeragi::executor::uid_binding_retry_tests::native_worker_binding_leaf_refusal_keeps_original_bank_and_reuses_controls_after_rollback` | The actual signed worker reaches a binding key capacity refusal after raw State-row capture, retains the same bank through World rollback, and reuses the original decoder controls after external release. The named owner assertion must fail before downstream retry. This closes binding-owned retirement; HC983 covers whole-execution rollback credits. |
+| HC975 | Transaction-owned UID binding decode uses an equal-limit foreign pool | `state::asset_uid::binding_custody::tests::sccp_binding_graph_capacity_preserves_original_refusal_before_uid_escape` | The binding's account is a 50-byte ID that retains no allocation, so the two counter controls, requested together, are the binding's only charge, and the pool lacks one byte of them. The real binding read must return no UID, retain the exact control-sum capacity refusal and original release observation, defer its transaction, preserve State, and succeed on a fresh retry after release. A foreign-pool decode must trip this named assertion. |
+| HC976 | Native local validation refusal retires its original UID binding preparation bank | `sumeragi::executor::uid_binding_retry_tests::native_worker_binding_control_refusal_keeps_original_bank_after_rollback` | The actual signed worker reaches a binding decoder-control capacity refusal after raw State-row capture (the binding's 50-byte account retains no allocation), retains the same bank through World rollback, and decodes the originally captured row after external release. The named owner assertion must fail before downstream retry. This closes binding-owned retirement; HC983 covers whole-execution rollback credits. |
 | HC977 | Binding completion notifies original-pool callbacks while its physical bank mutex is held | `state::asset_uid::binding_custody::retry::tests::native_binding_finish_notifies_original_pool_only_after_bank_unlock` | The same locked decoding body completes and retires its controls; an actual registered callback must observe the bank unlocked. The control runs without an enclosing World refund scope so only this mutex's own deferral can satisfy its exact assertion. |
+| HC978 | Accept a restored target lifecycle that disagrees with its transition | `state::validator_committee::tests::restore::committee_restore_rejects_invented_target_service_even_after_retirement` | Pending and cancelled sessions never activate. An activated session retains the certified first height even after retirement. |
+| HC979 | Sign a relabeled readiness challenge | `beacon::seat_readiness::tests::prepared_beacon_seat_readiness_requires_actual_share_and_exact_context` | The provider checks the signed DKG attempt and generation before looking up the requested share. |
 | HC980 | World control admission: allocate the refund scope before the complete field demand | `state::world_acquisition::admission_tests::world_control_capacity_refusal_stays_pending_until_original_external_release` | The exact original Capacity observation stays Pending after refusal and foreign releases; only an actual external release on the original pool permits retry. No refundable prefix is admitted before the complete bounded demand. |
-| HC982 | SCCP release input admission: allocate an escrow prefix before complete demand | `smartcontracts::isi::sccp::escrow::preflight::tests::complete_release_inputs_refuse_without_refunding_an_admitted_prefix` | The exact original Capacity observation stays Pending after refusal and foreign releases; only an actual external release on the original pool permits retry. No refundable prefix is admitted before the complete bounded demand. |
-| HC983 | A refused native attempt returns its own credits to the State pool before its refusal reaches the scheduler | `sumeragi::executor::uid_binding_retry_tests::native_worker_binding_rollback_cannot_repeatedly_dispatch_without_external_release` | An external owner holds the pool for the whole test. The actual worker refusal moves into the actual scheduler retry gate, which may dispatch the same job only after a ready original observation and only for a refusal geometry it has not seen. Each native attempt runs in one block-start credit scope: the worker thread's refunds to the State pool, its World rollback included, stay with the attempt and pay for its later reservations, and a refusal that waits on that pool keeps them with the job for its next attempt. Refunds made on other threads, such as deferred reclamation, are not covered. |
+| HC982 | SCCP release input admission allocates the first amount before complete demand | `smartcontracts::isi::sccp::escrow::preflight::tests::complete_release_inputs_refuse_without_refunding_an_admitted_prefix` | The exact original Capacity observation stays Pending after refusal and foreign releases; only an actual external release on the original pool permits retry. No refundable prefix is admitted before the complete bounded demand. |
+| HC983 | A refused native attempt returns its own credits to the State pool before its refusal reaches the scheduler | `sumeragi::executor::uid_binding_retry_tests::native_worker_binding_rollback_cannot_repeatedly_dispatch_without_external_release` | An external owner holds the pool for the whole test. The actual worker refusal moves into the actual scheduler retry gate, which may dispatch the same job only after a ready original observation and only for a refusal geometry it has not seen. Reservations made in the native attempt retain their original refund control through partitioning, rollback and deferred deallocation on other threads. The job retains that control even at zero balance while it waits on the pool. Only that job may spend those credits on retry. Independent reservations keep their own owner. |
 | HC984 | An archive prefix resume trusts a retained point without rechecking its frame | `query::archive_finality::tests::archive_prefix_refuses_a_changed_retained_frame_before_trusting_it` | Commit capture resumes from a prefix the native verifier finished in this process instead of walking from signed genesis under its State view. Each resume rechecks the retained frame's header hash and certificate-inclusive wire identity, the exact hash journal through that height, and the signed genesis identity. Every later height still passes the native verifier. A frame below the point that changes in place is found by a fresh walk: at process start, at retention, and by the periodic archive audit, which verifies one bounded slice per qualification. Consensus never consults these points. |
 | HC395 | Original joiner publishes before physically joining every original worker | `sumeragi::driver::retirement::tests::original_joiner_physically_joins_workers_before_running_exact_publication` | original publication must wait for every successful physical worker join. Exact original identity, funded custody, physical cleanup and named native cause remain mandatory. |
 | HC414 | Native driver omits its required original publication admission | `sumeragi::driver::tests::threaded::retirement_tests::native_driver_binds_original_publication_before_its_first_append` | native driver readiness must bind its exact funded joining owner before the first append. Exact original identity, funded custody, physical cleanup and named native cause remain mandatory. |
@@ -4685,7 +5301,9 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC449 | Native socket qualification passes every selected row during its armed deprivation window | `sumeragi::node::tests::dataspace_roots::selective_rs16_tests::native_socket_selective_signed_rows_preserve_partial_delivery_and_original_paid_recovery` | Harness causality control: four real BLS validators finalize paid work while a nonvoting native socket node receives metadata and only d−1 data rows per stripe from all sources. Disabling actual row withholding must fail the exact no-Apply assertion; ordinary repair restores the same paid input and signed table after release. This in-process control does not qualify daemon-process closure. |
 | HC987 | Dispatch a queued acquisition after the worker completes custody for its source | `completed_custody_retires_only_already_queued_acquires_for_its_full_source` | The original completion reaches Core once. A queued retry for its full source retires, another height configuration for the same hash survives, and a subsequent want can acquire again. |
 | HC988 | Dispatch another acquisition while Core awaits acceptable local custody | `pending_custody_coalesces_acquire_only_for_a_wanted_body_in_the_original_pool` | Pending custody suppresses duplicate work only for the exact wanted source and allocation pool. A different full configuration or pool keeps the acquisition live. |
+| HC989 | FI assertion installs its replicated decode ceiling as a caller scope outside the observer | `smartcontracts::isi::asset_fi_context::bounds_tests::fi_assertion_ceiling_refusal_is_a_verdict_and_a_caller_scope_still_defers` | The FI ceiling is replicated State: a frame one byte above it is the same completed rejection on every node, never a deferral that every node repeats. The same decoder completes within the ceiling, and a live node-local scope below the FI scope still defers until it is gone. |
 | HC427 | Destroy a secondary worker panic payload before all physical joins | `sumeragi::driver::retirement::tests::original_worker_panics_keep_secondary_payloads_until_every_physical_join_finishes` | Every original Persist/Exec/Serve/Loop handle joins before any secondary panic payload is destroyed. The unchanged first panic remains authoritative; finite destructor-panic replacements release their funded resources without escaping existing-unwind cleanup, and failed workers never authorize publication or retirement completion. |
+| HC440 | Read-only lane inspection substitutes an identical copy of frame one | `read_only_first_frame_requires_the_locked_file_even_for_identical_bytes` | The reader must match the opened file to its original shared lock before admitting bytes. Refusal releases the lock and retains no charge. |
 | HC418 | Read-only lane source discards post-open NotFound | `read_only_post_open_not_found_retains_original_source` | A genuine signed frame is opened and decoded before its original authority returns actual native NotFound. Retry must retain its original funded source and schedule rather than reopen identical bytes from a replacement inode. Original disk identity is restored and all temporary custody refunded before the assertion. |
 | HC416 | Lane startup splits transfer from cancellation ownership | `cancelled_ready_transfer_keeps_original_joiner_until_every_worker_finishes` | The actual original joiner observes Ready, then the coordinator cancels and transfers that same four-worker owner. The original joiner must accept and physically join every handle; cancellation cannot close its receiver after ownership transfer. The real held executor and joiner are released before the exact causal assertion. |
 | HC404 | Lane startup: synchronously wait on original preparation in lifecycle admission | `native_lane_startup_sync_does_not_block_other_lane_transaction_delivery` | The real original recovery SyncFile stays blocked while an explicitly requested lifecycle turn is acknowledged and the independent lane commits; original I/O release and physical cleanup precede the assertion. |
@@ -4698,6 +5316,12 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC411 | Lane startup: discard original completed native refusal source in a diagnostic string | `custom_custody_other_stays_terminal_with_its_original_source` | The exact completed custom native source remains downcastable and owned through terminal polling and final cancellation. |
 | HC412 | Lane installation: classify deterministic record encoding failure as generic Other | `installation_encoding_refusal_preserves_original_record_error` | SafetyRecord encoding keeps original RecordError under InvalidData, with no invented errno or generic physical retry classification. |
 | HC413 | Lane startup: certify retirement from a missing or failed original joiner | `cancelled_failed_joiner_cannot_report_startup_retirement_success` | A missing, panicked or Ready-owning original joiner cannot certify successful startup retirement; actual owner cleanup still occurs before assertions. |
+| HC860 | Lane retirement may ignore retained evidence custody | `retirement_keeps_custody_and_interior_merge_dependencies_after_they_leave_the_tip` | The floor predecessor still needs certified evidence ancestry. |
+| HC861 | Lane retirement may ignore an interior global merge | `retirement_keeps_custody_and_interior_merge_dependencies_after_they_leave_the_tip` | A later empty tip cannot release an earlier retained merge. |
+| HC862 | Lane retirement may skip independent reader exclusion | `interrupted_frame_reclamation_waits_for_readers_and_rejects_misplaced_frames` | The original historical inspection excludes physical deletion through its last retry. |
+| HC875 | Reclaim lane frames from a nonempty State without authenticating a snapshot on this boot | `authenticated_restart_replays_the_original_suffix_after_reclaiming_merged_lane_history` | Each release requires its own complete keyed restore and unchanged governed floor. |
+| HC898 | Store a history boundary during startup without an authenticated claim | `publication_ignores_an_injected_world_only_boundary` | A nonempty World cannot disable restart from signed genesis. |
+| HC899 | Treat the published prefix of a cold replay as a snapshot | `absent_body_is_missing_history_above_the_reproduced_prefix` | A fresh snapshot claim must authenticate before a copied store can report a snapshot start. |
 | HC403 | Read-only lane source retains initial absence as committed corruption | `read_only_missing_frame_preserves_not_found_and_reopens_after_publication` | An initially absent read-only frame returns NotFound without retained restoration custody, then authenticates the actual newly published signed frame. Exclusive committed recovery retains its fail-closed missing-frame semantics. |
 | HC402 | Read-only lane frame final authority destruction under its read mutex | `completed_read_only_frame_destroys_final_authority_after_read_unlock`, `missing_read_only_frame_destroys_final_authority_after_read_unlock`, `reselected_read_only_frame_destroys_each_final_authority_after_read_unlock` | Actual signed-frame consumption, absent-file refusal and reselection destroy original historical authority outside the read mutex. Reentrant reads retain the original in-flight selection; capacity retry preserves its exact schedule and partial frame. |
 | HC415 | Lane registry retirement: run final original authority destruction under the map guard | `explicit_ready_retirement_destroys_original_authority_after_registry_unlock`, `applied_ready_retirement_destroys_original_authority_after_registry_unlock`, `explicit_opening_retirement_destroys_original_authority_after_registry_unlock`, `applied_opening_retirement_destroys_original_authority_after_registry_unlock` | Both explicit and applied retirement move original Ready and refused Opening owners outside the registry guard before destruction. The final independently supplied schedule destructor observes the actual lock and reenters release; signed frames and original allocation accounting remain unchanged. |
@@ -4714,6 +5338,32 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC267 | Decision delivery skips the original Begin/Decision namespace join after instruction admission | `native_amx_decision_delivery_final_namespace_refusal_preserves_original_instruction` | Genuine paid execution and native replay produce the original Decision. Replacing its archive namespace immediately after funded instruction admission must refuse delivery while retaining that exact instruction; restoring the original namespace permits delivery with unchanged proof pointers and complete refund. |
 | HC257 | Omit CT1 in full State execution | `sumeragi::executor::clock_tests::prepare_withheld_while_block_time_ahead` | A genuine future block returns local Failed before effects and without a negative cache entry. Advancing the injected clock to the exact committed allowance boundary permits the same original execution. |
 | HC258 | Drop `Execute.certified` in the production driver | `sumeragi::driver::tests::sched::certified_execution_flag_reaches_the_application_without_inference` | False and true reach the application unchanged on every request, including repeated original execution. `certified_execution_skips_clock_guards` additionally exercises the actual worker request, identical result, certificate authentication and cold replay. |
+| HC886 | Restart an ineligible lane scan at the FIFO front | `lane_scan_survives_a_saturated_prefix_and_competing_global_reads` | A bounded scan advances independently of the global proposer and retries the same suffix after a local allocation refusal. |
+| HC887 | Select replacement work by lane ID alone | `stale_lane_worker_cannot_select_or_lend_recreated_lane_work` | A retiring worker cannot select or use the admission lease of a new incarnation at the same ID. |
+| HC888 | Wait for another route's future input | `lane_clock_ignores_future_inputs_routed_elsewhere` | Only future work for the current lane can arm its local clock retry. |
+| HC873 | End an old lane scan with EMPTY despite later admissions | `lane_scan_retries_new_admissions_after_a_view_change` | A replacement build retries after reaching the old bound and carries the newly admitted input without another wakeup. |
+| HC877 | Sign a fresh lane proposal after withdrawing its original Queue input | `lane_first_signature_rechecks_original_admission_after_signed_row_authoring` | The author retains the funded selection across a refusal and rejects a byte-identical readmission before signing. |
+| HC878 | Keep a completed lane builder until the next leader turn | `builds_executes_commits_and_deduplicates` | A failed apply keeps the original admission. Successful apply releases the local builder and the outstanding signer remains charged until its final drop. |
+| HC883 | Repeat the full certified lane backlog on every fresh replacement view | `fresh_replacement_bounds_certified_backlog_and_reuses_its_original_prefix` | The initial proposal authenticates both committed frames. A later fresh build reads a shorter contiguous prefix under the same applied parent. Retrying that request retains its original charged output. |
+| HC884 | Drop the first historical certificate request after lane retirement | `first_missing_height_requires_an_authenticated_historical_status` | A current Global voter that missed the entire public incarnation can obtain its first committed certificate via Status. Historical delivery remains bound to the original schedule, merged interval and signed rows. |
+| HC891 | Start evidence retention while a settlement still holds the lane | `settlement_hold_defers_custody_clocks_until_actual_removal` | Global removal starts both custody clocks and preserves the final frontier. |
+| HC892 | Reject authenticated retirement after a settlement hold | `selection_rejects_gaps_private_records_and_post_retirement_merges` | Historical readers require actual removal at or after the scheduled height. |
+| HC893 | Reclaim an incarnation released in the undo generation | `bundle_release_at_the_undo_boundary_still_pins_the_original_incarnation` | The certified predecessor of the undo block must already exclude the original incarnation. |
+| HC894 | Allow merges after the scheduled height of a held lane | `held_lane_cannot_extend_its_frontier_after_retirement` | Local proposal and incoming expansion close the same merge window before accessing storage. |
+| HC895 | Discard a historical read on a concurrent Global append | `concurrent_append_retries_the_original_carrier_but_stable_absence_fails` | A cache miss during growth retains the exact reader. Stable absence fails and a retry must authenticate the original tip. |
+| HC896 | Leave a stale gossip position after retirement | `queue::pending_order::tests::gossip_fifo_retains_one_position_per_live_admission` | Each resident owns at most one position in the gossip FIFO. Removal releases it immediately, even before the first send. |
+| HC997 | Reuse a retired position for a concurrent resend | `gossip_retry_cannot_replace_another_position_in_the_same_poll` | One poll consumes only its sampled admission identities. A retry remains available for a subsequent poll. |
+| HC1016 | Dispatch against a superseded State publication | `gossip_dispatch_rechecks_original_publication_before_each_target` | Each transport handoff requires the original stable publication covering route, visibility and target selection. |
+| HC1017 | Transfer a prepared frame to a later admission of the same hash | `gossip_dispatch_and_delayed_retry_cannot_adopt_same_hash_readmission` | Dispatch checks the original Queue incarnation. Delayed retries schedule only that admission. |
+| HC1023 | Schedule a new admission behind due resends | `queue_admission_joins_the_fresh_gossip_list` | A new admission joins the fresh gossip list. It returns only as a due resend once offered. |
+| HC1024 | Hold a forwarded admission in the slot the next tick releases | `forwarded_admission_waits_a_full_resend_horizon` | An admission forwarded between ticks waits `transaction_gossip_resend_ticks` full periods before its first resend. |
+| HC1025 | Leave fresh admissions for the next gossip tick | `queue_admission_wakes_the_gossiper` | Every admission wakes the gossiper. Fresh admissions are forwarded before the next tick. |
+| HC1026 | Forward fresh admissions through relay back-pressure | `forward_pass_holds_fresh_admissions_under_relay_backpressure` | A relay drop pauses forward passes as it pauses ticks. Held admissions stay in the fresh list for the tick after the cooldown. |
+| HC1027 | Let every admission postpone an armed forward deadline | `a_stream_of_admissions_cannot_postpone_an_armed_forward` | The first fresh admission arms one deadline 5 ms ahead. Later admissions keep it. A full wire batch leaves at once. |
+| HC1028 | Offer due resends in a forward pass | `forward_pass_leaves_due_resends_to_the_tick` | Forward passes sample only the fresh list. Resends remain paced by the periodic tick. |
+| HC1042 | Give fresh admissions first use of every periodic tick | `gossiper::tests::full_fresh_batches_cannot_starve_due_resends` | Periodic ticks alternate which FIFO gets first use of the bounded routing window. Even a one-entry batch advances both queues over two ticks when both heads are eligible. |
+| HC1043 | Give consecutive full forwards priority over waiting messages | `gossiper::worker::tests::full_forward_batches_and_queued_messages_both_advance` | After outbound work, one waiting message gets a turn when the inbound slot is free. A retained refusal keeps that slot until its retry completes. |
+| HC1044 | Give consecutive waiting messages priority over a ready forward | `gossiper::worker::tests::full_forward_batches_and_queued_messages_both_advance` | After an inbound attempt, a due tick or ready forward precedes the next message. Shutdown retains priority throughout. |
 | HC259 | Global and routing-lane selection includes future signed inputs | `proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time`; `lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advance` | A valid queued input one millisecond ahead of the injected proposer clock remains resident and unselected; advancing to its exact time selects its unchanged identity, and rewinding withholds it again. |
 | HC260 | Publish an original canonical payload before its proposer clock boundary | `proposer_clock_retains_final_input_and_canonical_output_until_due`; `proposer_clock_retains_certified_lane_floor_and_completed_original` | Genuine signed Queue inputs and certified lane ranges wait through canonical assembly and completed output reuse. Advancing the injected clock releases the same original backing; rewinding withholds it again. `clock_ahead_payload_retries_without_another_queue_notification` separately checks the actual scheduler's timed retry with no new input. |
 | HC264 | Routing lane builder collapses a clock wait into an empty answer | `sumeragi::lanes::executor::tests::future_only_lane_work_retries_without_an_empty_answer_or_new_traffic` | Future-only work yields a local retry and no empty callback. Advancing the injected clock lets the unchanged queue source produce the same signed transaction without another admission event. |
@@ -4737,11 +5387,12 @@ restart and full release qualification remain separate required controls.
 |---|---|---|---|
 | DM45 | Native model penalty-action clone copies an admitted graph instead of retaining its exact immutable owner | `consensus::penalty_actions::prepared::tests::penalty_action_owner_preserves_sole_wire_schema_json_and_original_shared_graph` | Exact action sequence wire/JSON/schema identity, peer/controller/Quantity custody, pointer sharing through effects clones, and final destruction/refund remain unchanged. Ordinary transport is untrusted. Parent-QC/evidence graphs, whole effects field decoding and Core producer prepayment remain open. |
 | DM46 | Native model penalty-action preparation ignores changed complete original source bytes | `consensus::penalty_actions::prepared::tests::penalty_action_source_binds_full_original_frame_pool_and_layout` | The entire original funded input, including bytes outside the selected action field, its physical identity, exact pool and advertised layout are pinned. No equal-value replacement or partial-field hash grants original source authority. |
-| DM47 | Native model penalty-action retry discards already funded partial leaf storage | `consensus::penalty_actions::prepared::tests::penalty_action_original_partial_refusal_retains_exact_prefix_pool_and_retry` | A fixed finite original pool and real retained blocker allow the completed marker and first peer key before the original controller backing refuses. Repeated refusal preserves exact Capacity fields and release cut, arrays, key pointer and input; dropping the blocker resumes the same graph and eventual destruction refunds exactly. |
+| DM47 | Native model penalty-action retry discards already funded partial leaf storage | `consensus::penalty_actions::prepared::tests::penalty_action_original_partial_refusal_retains_exact_prefix_pool_and_retry` | A fixed finite original pool and real retained blocker allow the completed marker, the first peer key and the validator's 50-byte ID before the amount's original backing refuses. Repeated refusal preserves exact Capacity fields and release cut, arrays, key pointer and input; dropping the blocker resumes the same graph and eventual destruction refunds exactly. |
 | DM48 | Payload field 5 bypasses original native action custody | `block::prepared_signatures::tests::penalty_action_tests::field5_penalty_actions_keep_canonical_wire_and_original_shared_graph` | The real canonical SignedBlock field-5 walk retains the immutable action graph in the original finite pool; clones and source-checked reads share that exact owner. Parent-QC, evidence and Core production remain separate obligations. |
 | DM49 | Payload field 5 discards retained partial action preparation on retry | `block::prepared_signatures::tests::penalty_action_tests::field5_penalty_refusal_retains_original_prefix_pool_and_exact_retry` | An actual fixed-pool blocker permits the marker and first slash key before the account backing refuses. Repeating the outer decoder keeps the exact partial prefix and Capacity release cut; releasing the blocker retries unchanged input/pool and refunds exactly. |
 | DM50 | Admitted parent-QC clone recopies untrusted bytes | `consensus::parent_service::prepared::tests::parent_service_owner_keeps_vec_wire_json_and_exact_admitted_clone` | Admitted parent-QC bytes and control retain their original pool through clones; the Vec<u8> payload, JSON and schema metadata remain identical. Opaque bytes grant no semantic QC or native receipt authority. The original native-body nested input graph and enclosing evidence funding remain separate obligations. |
 | DM51 | Prepared parent-QC ignores complete source identity | `consensus::parent_service::prepared::tests::parent_service_source_and_capacity_retry_preserve_original_full_frame_pool_and_layout` | A real fixed-pool Capacity refusal retries unchanged input and pool. A changed prefix outside the selected field, another allocation/pool or changed layout is refused; completed bytes and refund remain exact. |
+| DM59 | Buffer the entire frozen preparation while deriving its transition identity | `nexus::committee::tests::transition_id_streams_the_exact_bare_preparation_without_output_scratch` | The hash covers the original domain and bare V1 Norito payload under every ambient layout. Allocator requests match validation and direct serialization for 4, 7, 10 and 31 seats. Nested serializer scratch remains a separate obligation. |
 | DM54 | Prepared block counter refusal drops original controls and charges | `block::prepared_signatures::tests::prepared_block_counter_physical_refusals_keep_original_charges_prefix_source_and_retry` | Both original charges are reserved before the persistent owner is returned. Real first/second counter allocator refusals retain the completed prefix; equal-wire allocation, foreign pool, range and full-input changes refuse before construction. Retry completes using original credit under a fixed full pool. Ordinary nested graph allocation remains open. |
 | DM53 | Producer parent-QC copy accepts another equal-wire parent control | `consensus::parent_service::prepared::tests::producer_copy_binds_actual_parent_control_pool_and_unchanged_vec_wire` | The existing paid parent control is retained without cloning its nested graph; the destination shares the canonical byte/control construction kernel. Equal bytes cannot replace that physical parent or pool. A real fixed-pool Capacity retries unchanged, immutable output keeps the Vec wire, and final-owner drop refunds the copy. The input certificate leaf is not relabelled as admitted. |
 | DM52 | Outer field-5 retry replaces completed parent-QC custody | `block::prepared_signatures::tests::parent_service_tests::field5_parent_service_survives_later_action_refusal_with_exact_original_cut_and_retry` | A later empty-action control genuinely refuses after parent-QC completion. Repeating the outer decoder retains the same parent byte pointer and exact Capacity release cut; releasing only the blocker completes from the unchanged source. |
@@ -4766,10 +5417,15 @@ restart and full release qualification remain separate required controls.
 | DM18 | Reconstruct a temporary owning generation in public committee readiness | `nexus::committee::tests::public_readiness_borrows_original_roster_with_only_canonical_transcript_work` | The public readiness context keeps exact original peer/PoP backing, canonical authority identity and signing digest. Real allocator routes equal independently measured mandatory beacon/transition transcript work; extra roster requests fail the named assertion. The mutant restores only the temporary generation at the original identity expression. This local relation does not fund complete authority or crypto graphs. |
 | DM19 | Reconstruct a temporary owning generation in public Activate validation | `nexus::committee::tests::public_activation_borrows_original_generation_beyond_existing_readiness_work` | The actual complete Activate relation keeps original outcome coordinates, full readiness and transcript/crypto work. Its measured requests equal the genuine no-outcome validation plus the additional canonical transition transcript. Only the last short-circuited generation relation is restored by the mutant; earlier readiness, beacon, authorization and error ordering remain exact. This is local allocation custody, not paid rotation qualification. |
 | DM20 | Multisig contract recognition: turn original scoped JSON refusal into nonmatch | `smart_contract::multisig_call::tests::canonical_recognition_preserves_original_scoped_refusal_and_same_envelope_retry` | The genuine canonical instruction pair retains the original JSON observer error unchanged. Refusal is distinct from malformed or nonmatching policy; the same original context retries the unchanged envelope after the narrower allowance retires. Exact scoped identity, canonical wire, instruction pointer and pool/refund assertions precede successful recognition. The mutation omits only the scoped error arm; it grants no new scope, signer, fee or finality authority. |
-| DM21 | Erase canonical address original resource fields and scope | `account::address::tests::canonical_address_json_preserves_original_refusal_fields_scope_and_retry`, `account::address::tests::account_address_value_and_map_key_json_decoders_are_borrowed_and_measured`, `account::address::tests::address_resource_conversions_preserve_fields_and_anonymous_bounds_without_minting_scope` | The sole decoder cause owner preserves exact unscoped quota/allocation fields and the original scoped identity; anonymous arithmetic limits remain distinct. Genuine value/key/document readers retry the same input and original finite context and preserve cumulative debit and pool refund. |
-| DM22 | Replace canonical account original Address error with a fieldless bound | `account::json_tests::canonical_account_json_preserves_original_refusal_fields_scope_and_retry`, `account::json_tests::account_id_json_roundtrips_large_multisig_as_canonical_i105`, `account::json_tests::account_id_value_and_map_key_json_decoders_are_borrowed_and_measured`, `account::json_tests::canonical_account_public_parser_preserves_original_address_cause_and_diagnostics` | The sole canonical I105 parser preserves the actual Address cause through AccountId and JSON. Stable diagnostic codes, malformed input, prefix/checksum precedence and canonical re-encoding remain unchanged; the mutation retains the code while omitting only the cause. |
-| DM23 | Continue numeric I105 candidates after original resource refusal | `account::address::tests::numeric_i105_resource_refusal_stops_at_original_candidate_without_later_allocations` | The public parser stops at its first genuine admitted-controller refusal. Original physical allocator requests equal the exact first-candidate canonical cut, including legitimate numeric sentinel formatting and all pre-refusal buffers. The test-owned mutation omits only the terminal guards, restoring later candidate work; exact scope, cumulative debit, unchanged source, same-context retry and pool refund remain mandatory. |
-| DM24 | Retry expected-prefix payload diagnostics after original resource refusal | `account::address::tests::expected_i105_prefix_diagnostics_do_not_retry_original_resource_refusal` | The same real numeric public parser with and without an expected prefix performs identical work when its original controller admission refuses. The mutation omits only the diagnostic terminal guard and restores the extra payload decode; numeric candidate terminal guards, typed cause identity, checksum/malformed/foreign-prefix behavior and original-context retry remain intact. |
+| DM55 | Account key admission erases the key decoder's original resource fields and scope | `account::curve::tests::admit_public_key_keeps_the_key_decoders_original_resource_cause` | Key admission (`CurveId::admit_public_key`, the account layer's one key decode since an `AccountId` carries no key) returns the key decoder's own resource cause: the same `DecodeResourceError` fields, scoped exactly when the decoder's refusal is. The mutation collapses the cause into the fieldless `DecodeResourceLimit` at `AccountAddressError::from_decode_error`. |
+| DM56 | Account literal JSON reservation replaces the original scoped refusal with a fieldless bound | `account::json_tests::canonical_account_json_preserves_original_refusal_fields_scope_and_retry` | The raw-length reservation charged before the I105 parser runs (`reserve_account_literal_json_decode`, shared by `AccountId` and `AccountAddress` JSON) returns the original scoped refusal with its exact `TotalAllocationExceeded` fields to the enclosing attempt, and the same context retries the unchanged literal. The ID parser itself charges no decode allocation. |
+| DM57 | Numeric I105 readings convert the remaining readings after one meets the resource bound | `account::commitment::tests::numeric_sentinels_meet_the_resource_bound_before_any_conversion` | Every reading of a numeric-sentinel literal meets the payload bound before any reading is converted; a reading over the bound ends the parse with `DecodeResourceLimit` and no conversion. The mutation omits only that terminal check, restoring conversion of the readings that fit. |
+| DM58 | Numeric I105 readings record an allocator refusal as an undecodable reading and convert the rest | `account::commitment::tests::numeric_conversion_refusal_ends_the_parse_before_a_later_reading` | An allocation failure ends the parse immediately with its requested layout. No other reading can replace it. A fresh retry of the identical literal succeeds. |
+| DM60 | Replace an I105 scratch allocation failure with the intrinsic symbol bound | `account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry` | The address error retains the requested allocation size and the common public resource code. An overlong payload has only the deterministic bound. |
+| DM63 | Activate a homogeneous committee from another voting suite | `sumeragi::epoch::tests::activation_preserves_the_genesis_voting_suite` |
+| DM64 | Freeze a valid target using another voting suite | `sumeragi::epoch::tests::frozen_preparation_preserves_the_genesis_voting_suite` |
+| DM65 | Apply a voting order outside its scheduled election | `sumeragi::epoch::tests::voting_upgrade_is_bound_to_the_network_and_a_single_election` |
+| DM66 | Activate without a prior certified preparation | `sumeragi_finality::preparation::tests::activation_and_cancellation_settle_the_exact_frozen_election` |
 | DM25 | persisted AccountId storage keys: erase original typed refusal at canonical delegation | `json_key_codec::tests::account_storage_keys_preserve_original_refusal_fields_scope_and_retry` | The actual canonical AccountId key owner admits the original literal and preserves carried resource fields and exact scoped identity through real mv Storage restoration. The test retries the unchanged source with the same original finite context and verifies cumulative debit and context-pool refund. The mutation stringifies only a genuine typed refusal after the current canonical decode; valid/malformed parsing and writer bytes remain unchanged. |
 | DM26 | persisted role assignment keys: erase original account refusal at canonical delegation | `role::native_assignment_tests::role_assignment_storage_keys_preserve_original_account_refusal_and_retry` | The account component of the actual `account|role` storage key uses canonical AccountId JSON admission while role grammar errors remain terminal. Direct keys and real committed role Storage restoration preserve original fields/scope, retry and refund. The mutation omits only the returned account refusal cause; it restores no retired text parser or alternate decoder. |
 | DM27 | Kaigi participant metadata: erase original typed refusal at canonical map delegation | `kaigi::tests::kaigi_participant_metadata_preserves_original_account_refusal_and_canonical_map` | The actual KaigiRecord participant map uses canonical BTreeMap node/key admission and duplicate rejection while retaining its deterministic lexical serializer. Every below-demand quota through the genuine helper/full DTO preserves original fields/scope, same-input retry and context refund; exact writer/binary parity and malformed/duplicate keys remain mandatory. The mutation stringifies only a genuine typed refusal returned by this canonical delegation; it creates no raw Value/manual decoder. |
@@ -4778,8 +5434,9 @@ restart and full release qualification remain separate required controls.
 | DM30 | instruction JSON: stringify original nested binary refusal | `isi::instruction_decode_refusal_tests::instruction_json_retains_original_scoped_refusal_and_retry` | Canonical base64 JSON preserves the real nested instruction decoder refusal, its original fields and scope, and same-context retry. The genuine multisig proposal metadata reader exercises this production boundary. |
 | DM31 | instruction base64: omit cumulative scratch admission | `isi::instruction_decode_refusal_tests::instruction_base64_scratch_is_admitted_before_decode_and_retries_original_input` | The actual base64 scratch capacity is cumulatively admitted before allocation and decoding. Below-capacity admission refuses with exact fields; the same source retries. This does not claim physical original-pool ownership of the decoded graph. |
 | DM32 | structured asset instructions: erase original canonical account refusal | `isi::instruction_decode_refusal_tests::structured_asset_instructions_preserve_original_account_refusal_and_retry` | All four structured asset-transfer instructions borrow the account literal and delegate to canonical AccountId JSON admission. Genuine scoped shortages retain their fields and original observer through the public InstructionBox reader; the same input/context retries and malformed or padded account literals remain terminal. |
-| DM33 | Allocate a diagnostic String instead of retaining the original intrinsic native AMX multisig cause | `sumeragi_amx::native::leg_decode::tests::invalid_native_multisig_threshold_replay_preserves_original_cause_without_diagnostic_allocations`, `sumeragi_amx::native::leg_decode::tests::invalid_native_multisig_member_replay_preserves_original_cause_without_diagnostic_allocations` | The sole canonical policy/member validators retain their Copy cause by value, including original dynamic version, curve, count and threshold fields. Replay of the already materialized invalid owner preserves the exact original pool, controls, keys, member/charge ledger and spans without a diagnostic or replacement allocation; ordinary canonical diagnostic parity remains exact. The test-only omission restores only the old String conversion. Core maps this intrinsic cause to the existing terminal diagnostic without inferring local retry provenance. Ordinary codec diagnostics, the final Core diagnostic and complete graph funding remain separate open boundaries. |
 | DM34 | Reconstruct an owning canonical epoch snapshot for optional validation reuse | `sumeragi_finality::epoch_graph::validation_tests::epoch_scope_retains_exact_context_without_a_hidden_heap_graph` | The actual cache retains all original scalar and ordered key/PoP values inline under the native maximum of 31. Mandatory context validation is measured independently; the named physical-allocation assertion runs with adequate original capacity before optional insertion assertions. A separate full-pool phase checks fresh insertion/hits, unchanged cumulative debit and final refund. Exact fields, last-member/order/overflow refusal, source independence and default-stack layout remain required; complete authority/configuration/source graph funding is still separate. Every declared control must fail at its own exact assertion; worker controls retain their original child and join panic ownership. |
+| DM62 | Accept a prior-epoch certificate without its handoff boundary | `sumeragi_amx_tracker_hands_off_epoch_by_epoch` | Replaying an early block or a conflicting successor fails and leaves the installed tracker unchanged. |
+| DM61 | Refuse a full table before considering the certified height | `sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success`, `sumeragi_amx_full_held_table_reclaims_only_expired_decisions` | An authenticated proof can reclaim obsolete rows without unrelated traffic. Host refusal changes nothing and an open Yes survives. |
 | DM35 | Discard an evicted authenticated global context while an unresolved AMX Yes still needs it | `sumeragi_amx_delayed_decisions_survive_three_rotations_and_restart` | A delayed genuine Commit or Abort remains verifiable after three authenticated committee rotations and canonical participant State serialization/restart. Handoffs never release escrow, the successful decision creates exactly one effect, and replay cannot create another. Missing required historical authority fails restored-State validation. |
 | DM36 | Omit the shared CT4 clock-drift bound | `parameter::system::tests::clock_drift_bound_accepts_exact_limit_and_rejects_excess_without_overflow` | Zero and 60 000 ms are admitted; 60 001 ms and `u64::MAX` are rejected by the single model validator used by structured genesis, executed genesis and committed parameter changes. No local clock enters deterministic parameter validity. |
 | DM37 | Omit the committed due-work margin and checked arithmetic | `parameter::system::tests::due_work_policy_checks_combined_margin_and_overflow_without_local_clock` | Admit the exact `2 × drift + 4 × cadence` lag boundary; refuse one below, zero cadence and multiplication/addition overflow. The same committed policy is checked before signing genesis, after executing genesis and on parameter changes. |
@@ -4791,27 +5448,39 @@ restart and full release qualification remain separate required controls.
 | DM43 | Saturate the compute price percentage numerator to u64 before division | `compute::tests::price_delta_wide_numerator_rejects_extreme_reduction` | Reducing u64::MAX to one produces 9999 bps, not one bps, and violates a 1500 bps bound independently for cycles and egress. Widen before multiplication; the exact numerator fits u128. |
 | DM44 | Prepared replay resets a taken FASTPQ tape destination | `fastpq::execution_effect::admitted::tests::completed_tape_take_rejects_prepared_replay_without_reminting_custody` | A complete original graph moves once from its admitted pending slot. Incomplete finish preserves the same address, bytes, backing and physical refusal; successful finish retires only transient spans. Public prepared replay must refuse the terminal destination before admitting another graph. Core retains original canonical tape order with zero completion allocations. |
 
-SDK public-read and Deploy managed-bootstrap rules use separate owning `--sdk` and
-`--deploy` unit-test families (`SUMERAGI_SDK_MUTATION`/`sumeragi_sdk_mutation` and
-`SUMERAGI_DEPLOY_MUTATION`/`sumeragi_deploy_mutation`). Their `mutation-testing`
-features are rejected in every non-test library; neither forwards a selector to SDK,
-Core or another dependency. Both use the test profile, the original 1200/900/3600-second
+The `--sdk` gate runs SDK1 in `iroha` for public reads. The `--payment` gate runs
+SDK2 in `iroha_payment` for durable dispatch. Each crate accepts only its own
+`SUMERAGI_SDK_MUTATION`/`sumeragi_sdk_mutation` ID. Deploy managed-bootstrap rules
+use `--deploy` with `SUMERAGI_DEPLOY_MUTATION`/`sumeragi_deploy_mutation`.
+Each crate rejects `mutation-testing` in a non-test library and keeps its
+selector local. All three use the test profile, the original 1200/900/3600-second
 per-step deadlines, a positive baseline, exact discovery/terminal accounting and strict
-named-test kills. The baseline retains both new SDK controls and all six Deploy source
-controls, including advanced-checkpoint/reopen and real private signing/staging positives.
+named-test kills. The baselines retain every registered SDK, payment and Deploy control,
+including advanced-checkpoint/reopen and real private signing/staging positives.
 The public transport tests establish bounded request/media policy;
 Deploy source tests use actual executed canonical G1/H2. These rules do not establish
 whole-network bootstrap, complete nested verifier allocation or durable validator relay.
 
 | Mutation | Fault | Named deterministic test | Rule exercised |
 |---|---|---|---|
-| SDK1 | Accept missing or foreign response media for a canonical public source read | `public_norito_reads_refuse_missing_foreign_media_and_elapsed_requests` | Fixed credential-free Norito reads refuse foreign/missing media while retaining URL, deadline, status and byte-limit precedence. Media selection grants no source authority. |
-| DEP1 | Reconstruct missing published G1/H2 custody over HTTP | `managed_amx_sources_refuse_partial_removed_and_substituted_custody_without_http_repair` | A visible private generation reopens only its original complete pair; removal/partial/substituted custody is terminal and never triggers replacement reads or signing. |
-| DEP2 | Accept identical bytes from a substituted file inode | `managed_amx_sources_bind_original_file_identity_and_exact_capsule_inventory` | The original retained descriptors, private directory and exact three-file capsule remain binding before and after every source read. Content equality cannot substitute for original physical custody. |
+| SDK1 | Accept missing or foreign response media for a canonical public source read | `public_norito_reads_refuse_missing_foreign_media_and_elapsed_requests`, `public_norito_reads_select_only_fixed_media_and_retain_original_public_policies` | Fixed credential-free Norito reads refuse foreign/missing media while retaining URL, deadline, status and byte-limit precedence. Media selection grants no source authority. |
+| SDK2 | Count a refused preflight as a retransmission | `preflight_refusal_preserves_earlier_ambiguous_dispatch` | An earlier uncertain dispatch keeps its exact identity and ordinal until the next authorized send. |
+| DEP1 | Reconstruct missing published G1/H2 custody over HTTP | `managed_amx_sources_refuse_partial_removed_and_substituted_custody_without_http_repair`, `managed_amx_sources_keep_original_g1_h2_across_advanced_checkpoint_and_reopen`, `managed_amx_sources_refuse_incomplete_staging_without_refetch_or_new_deadline` | A visible private generation reopens only its original complete pair; removal/partial/substituted custody is terminal and never triggers replacement reads or signing. |
+| DEP2 | Accept identical bytes from a substituted file inode | `managed_amx_sources_bind_original_file_identity_and_exact_capsule_inventory`, `managed_amx_sources_feed_real_private_staging_and_exact_retained_generation` | The original retained descriptors, private directory and exact three-file capsule remain binding before and after every source read. Content equality cannot substitute for original physical custody. |
 | DEP3 | Admit retained sources after authentication crosses the original acquisition deadline | `managed_amx_sources_recheck_deadline_after_retained_authentication_without_refetch` | Reopen rechecks the exact selected parent's original acquisition deadline after authentication, without HTTP repair or replacement. |
 | DEP4 | Publish a fresh pair after acquisition crosses its original deadline | `managed_amx_sources_refuse_wrong_parent_height_and_expired_reads_before_publication` | Genuine source acquisition/authentication must finish under the selected network identity and original deadline before atomic publication; a late refusal cannot leave a newly admitted capsule. |
-| DEP5 | Omit original local snapshot comparison when reopening G1/H2 | `managed_amx_sources_reopen_refuses_identical_g1_h2_replacement_without_http_repair` | A complete capsule records its native directory identity and source file snapshots (host kind, volume/object, extent, change/modified timestamps and custody metadata) before create-only publication. Reopen compares the actual originals with that unchanged private record without HTTP repair or a fresh deadline. These local values stay out of signed genesis; they are consistency evidence under native filesystem/clock and private-directory trust, not cryptographic authority, non-reusable identifiers, or defense against same-owner rewriting of all anchors. |
+| DEP5 | Omit original local snapshot comparison when reopening G1/H2 | `managed_amx_sources_reopen_refuses_identical_g1_h2_replacement_without_http_repair`, `managed_amx_sources_reopen_preserves_original_native_pair_and_directory_without_new_reads` | A complete capsule records its native directory identity and source file snapshots (host kind, volume/object, extent, change/modified timestamps and custody metadata) before create-only publication. Reopen compares the actual originals with that unchanged private record without HTTP repair or a fresh deadline. These local values stay out of signed genesis; they are consistency evidence under native filesystem/clock and private-directory trust, not cryptographic authority, non-reusable identifiers, or defense against same-owner rewriting of all anchors. |
 | DEP6 | Accept a substituted original child or administrative signer | `original_amx_administrator_child_fees_time_and_checkpoint_survive_reopen_and_refuse_substitution` | The explicit administrative action binds the retained child, selected parent, public signer, original fees/UTC interval and authenticated pre-dispatch checkpoint before signing. Recovery uses the same transaction and certified carrier; neither SNS ownership nor a later permission grant replaces the original operation. Native CanSetParameters admission remains mandatory. |
+| DAMX101 | Overwrite the earliest unresolved relay cursor on a later refusal | `amx_relay::tests::earliest_unresolved_handoff_survives_later_custody_refusal` | A later custody refusal must preserve the earlier outstanding handoff. |
+| DAMX102 | Skip earlier cold handoff verification with a later reservation | `amx_relay::ledger::handoff_recovery_tests::cold_later_reservation_allows_read_only_reauthentication_of_prior_handoff` | Recovery authenticates the earlier accepted handoff without consuming a new slot or disturbing the later reservation. |
+| DAMX103 | Limit a restored pending sweep to the refused fresh frontier | `amx_relay::admission::tests::restart_reaches_pending_original_beyond_refused_fresh_frontier` | An existing reservation beyond the first refused fresh carrier must still receive service. |
+| DAMX105 | Leave a known pending boundary until another history scan despite time remaining in this visit | `amx_relay::handoff_ack_tests::delayed_boundary_acknowledgements_use_the_original_visit_before_ordinary_work` | At most one extra read-only observation of the same identity uses the remaining cadence and original proof budget. No additional scan turn, signature or dispatch is authorized. |
+| DAMX104 | Keep a retired expiry's local scan after authenticated absence | `amx_relay::expiry::tests::retired_expiry_cannot_pin_the_only_slot_after_restart` | The earliest pending expiry must regain service after the previous reservation retires. |
+| DAMX106 | Keep authority blocked until the local signed carrier finishes | `amx_relay::ledger::handoff_recovery_tests::independent_handoff_advances_authority_without_retiring_absent_local_carrier` | Independent verified success lets ordinary deliveries proceed while the absent local carrier remains in custody. |
+| DAMX107 | Wait forever for an overreported destination height | `amx_relay::ledger::handoff_recovery_tests::corrected_handoff_tip_resumes_at_verified_idle_prefix` | A corrected tip at the inspected prefix permits the normal workflow checks without lowering the durable checkpoint or approving delivery. |
+| DAMX108 | Spend every proof read on new destination heights | `amx_relay::ledger::handoff_recovery_tests::one_read_growing_handoff_recovers_exact_rejected_carrier_across_restart` | One proof per visit advances both the exact signed carrier and the finite handoff scan across restart. |
+| DAMX109 | Leave an ambiguous Settle behind the remaining source sweep after a failed lookup | `amx_relay::handoff_ack_tests::reopened_settlement_uses_unspent_visit_only_for_unchanged_ambiguous_dispatch` | A reopened unchanged identity can use the remainder of its cadence for one lookup. A fresh exact miss permits only the original bytes. |
+| DAMX110 | Exhaust the dispatch bound on verified queue refusals | `amx_relay::ledger::retry_tests::validated_backpressure_preserves_signed_custody_and_prior_ambiguity_on_restart` | Repeated definite non-admission preserves one signed identity. It never clears a previous possible admission. |
 | DEP7 | Reconstruct completed authenticated genesis metadata during retained signed-profile validation | `sora_network::private_root::tests::private_root_preparation_executes_signed_genesis_and_retains_owner_on_reopen` | Every private caller lends the Copy scalar from canonical authentication of the same original block. Profile/output/network/account/material validation preserves its existing order and original error mapping. The genuine independently signed private-root control executes and reopens the retained generation, then validates that exact original profile under zero additional decoder quota. No cached result, replacement source or new authority graph substitutes for the original signed block. |
 
 Torii canonical-outcome custody uses its own `--torii` unit-test family
@@ -4830,6 +5499,8 @@ expiry and pending hints do not manufacture a committed outcome.
 | TOR3 | Retire original finite-finality query credit before the unpolled HTTP stop control | `finality_interval::tests::failed_and_timed_out_workers_keep_original_credit_until_unpolled_stop_control_retires` | Both actual missing-height refusal and original expired-deadline 408 retain the exact original query-memory owner while the physical worker and its CPU/TLS admission have already retired. A test-owned completion wake observes the actual JoinHandle without repolling the HTTP future; the charged stop flag remains live before result observation, and all credit/control storage refunds after it. The mutant omits only the same-owner stop-guard field and clone. No replacement pool, second reservation or deadline extension is used; native baseline and causal kill remain required. |
 | TOR4 | Discard the original push replay carrier attempt on a late allocation refusal | `push::tests::push_replay_late_capacity_retains_original_frame_and_waits_for_external_release`, `push::tests::push_replay_verification_slot_capacity_preserves_original_wait_and_resumes` | Push replay retains its current native frame, shared shell, prefix and verification result slots under the original pool while the same target waits. Controls separately refuse the shell, prefix, committed frame and result destinations. The exact Capacity release remains pending while unrelated capacity is held; releasing that blocker permits the same target to finish without moving its cursor early, and retiring the attempt refunds its retained storage. The mutant drops only the retained attempt on Deferred and preserves the original refusal, reproducing the self-release wake. Deeper nested decoder custody and whole-node qualification remain separate requirements. |
 | TOR5 | Treat ordinary genesis-only Push bootstrap as fatal before its certified successor exists | `push::tests::push_worker_genesis_bootstrap_waits_for_authenticated_successor_and_shutdown`, `push::tests::push_worker_genesis_bootstrap_rejects_corrupt_history_and_nonzero_cursor` | An applied genesis-only chain with an origin cursor waits for real State publication of H2 and remains responsive to shutdown. The wait grants no execution authority, dispatches no queued notification and publishes no cursor. Fresh and restored State then pass the unchanged native history verification before effects; corrupt history and nonzero or malformed bootstrap cursors remain rejected. The mutant skips only this bootstrap wait and restores the old native read before H2, causing the critical worker to exit. This component control does not qualify whole-node restart. |
+| TOR6 | Discard a partially authenticated Push prefix at the end of a replay step | `push::tests::push_replay_restarts_beyond_page_and_cumulative_byte_limits` | After restart, authenticate the saved cursor from signed genesis in steps of at most two Kura-bounded frames. Yield without advancing the cursor. Only the immediate successor under the same State and hash binding may inherit an authenticated prefix. Request pagination remains independent. The delivery queue persists before the cursor. Provider delivery can repeat after a crash and grants no ledger authority. |
+| TOR7 | Discard the charged carrier while draining a full Push queue | `push::tests::paid_recovery::paid_push_keeps_the_original_across_queue_drain_and_cursor_loss` | With no spare credit after drain, the original paid block must still publish its job before the cursor. |
 
 Norito canonical decode-origin and JSON resource rules use the owning `--norito` libtest family
 (`SUMERAGI_NORITO_MUTATION`, `sumeragi_norito_mutation`). Its empty test-only
@@ -4855,6 +5526,7 @@ cfg, replacement pool, counter reset or reconstructed error supplies provenance.
 | NC13 | Native JSON std::collections::HashMap<K, V>: omit original sequence admission | `json_from_value_fast::resource_budget::hash_map_conversion_enforces_sequence_total_and_storage_budgets` | Only this std::collections::HashMap<K, V> native admission is omitted. Its shared original control independently requires per-sequence, cumulative-element and exact/short storage budgets before child work. Other collection sites remain active. |
 | NC14 | Decoded JSON fields: omit original UTF-8 byte admission | `json_parse_string_allocations::field_budget::owned_strings_check_decoded_field_before_allocation`, `json_parse_string_allocations::field_budget::parser_reference_fields_refuse_before_escape_scratch`, `json_parse_string_allocations::field_budget::tape_reference_fields_refuse_before_escape_scratch`, `json_parse_string_allocations::field_budget::native_string_copies_and_hex_fields_use_decoded_utf8_length`, `json_parse_string_allocations::field_budget::borrowed_and_buffered_keys_preserve_field_admission_and_colon_progress`, `json_parse_string_allocations::field_budget::key_hash_fields_preserve_hash_last_key_and_tape_cursor`, `json_parse_string_allocations::field_budget::direct_numeric_map_keys_cannot_bypass_field_limit`, `json_parse_string_allocations::field_budget::field_refusal_preserves_scope_identity_retry_and_cumulative_charge` | Decoded UTF-8 field bytes remain admitted before owned or escape scratch allocation. Owned, borrowed, tape and key readers retain their original cursor/hash/error priority and scope provenance. |
 | NC15 | Replace iterative JSON ownership cleanup with ordinary recursive drop | `json_cleanup_stack_tests::array_comb_cleanup_survives_default_stack_child`, `json_cleanup_stack_tests::object_comb_cleanup_survives_default_stack_child` | Each owning parent launches only its exact control in the same libtest on the default stack. A complete one-test child pass is required in baseline. Only its post-construction exact stack-overflow diagnostic becomes a named parent assertion; unrelated child failure, incomplete accounting, timeout or fatal parent abort cannot qualify. Original comb fixtures and allocation controls remain unchanged. |
+| NC16 | Nested decode returns an input-derived limit without its own retired observer | `core::decode_attempt::tests::nested_input_limit_is_never_adopted_by_a_coincident_caller_ceiling` | A nested decoder's own limit keeps a retired scope, so neither a live caller ceiling equal to it nor a later observer adopts it. Under an enclosing observer it stays a protocol refusal; a narrower live caller scope keeps its plain or enclosing classification; allocator and other errors pass through. |
 
 The original native-conversion and string-allocation integration sources are also
 registered as `cfg(test)` JSON modules in the owning library. Their integration
@@ -4863,16 +5535,18 @@ allocator, forwarding all allocation operations to `System`. It is absent from
 shipping libraries. Cleanup stack-abort controls remain separate: an aborted or
 unfinished executable is a gate error, never a named mutation kill.
 
-The receive-credit constructor owns the P2P `--p2p` gate
+The receive-credit constructor and signed hello share the P2P `--p2p` gate
 (`SUMERAGI_P2P_MUTATION`, `sumeragi_p2p_mutation`). Its empty test-only
 `mutation-testing` feature is refused in non-test libraries and dependencies.
 Baseline and mutant use the test profile and the existing 1200/900/3600-second
-step deadlines. Both named failures must report the exact original source-custody
-assertion; an incidental panic cannot kill the rule.
+step deadlines. NET1 requires both original source-custody assertions. HC840 requires
+a matching hello to succeed and a different policy to reach the explicit unexpected-success
+panic. An incidental panic cannot kill either rule.
 
 | Mutation | Fault | Named deterministic test | Rule exercised |
 |---|---|---|---|
 | NET1 | Destructure the original transport before constructor admission, returning source credit before rejected I/O closes | `peer::receive_credit::stream::constructor_tests::constructor_peer_mismatch_closes_io_before_source_reuse`, `peer::receive_credit::stream::constructor_tests::constructor_writer_refusal_closes_io_before_source_reuse` | The original source remains unavailable for rebinding until both I/O halves close on peer mismatch and writer-budget refusal. The ordinary `constructor_success_transfers_original_io_and_source_until_drop` control retains successful ownership transfer through stream destruction. |
+| HC840 | Admit a signed hello with a different execution-policy digest | `peer::tests::signed_peer_policy_mismatch_stops_before_ready` | With network, instance, native fingerprint and other capabilities fixed, a matching policy reaches Ready and a different nonzero policy fails with the exact expected and received digests. |
 
 The consensus signing-suite integration additionally owns this Core mutation:
 
@@ -4947,6 +5621,7 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC288 | A quarantined revision retires before reconciliation completes | `quarantined_retirement_requires_the_single_completed_reconciliation_window` | Retirement waits for the single completed reconciliation window |
 | HC289 | Reconciliation claims spend backing reserved for refunds | `reconciliation_reserves_refunds_and_later_claims_exhaust_only_priced_backing` | Priced claims preserve pending refund backing |
 | HC290 | A refused reconciled credit advances settled face | `reconciliation_pending_credit_retry_recomputes_rounding_without_spending_face` | Refusal spends no face and retry recomputes rounding against current backing |
+| HC1060 | Reconciliation keeps a source cut that the governed replacement client contradicts | `freeze_and_reinitialization_restart_grace_without_extending_the_source_cut` | A contradicting replacement supplies its own finalized head as the cut and restarts grace; a client that agrees keeps the original cut |
 | HC292 | Generation pruning drops a pending penalty's generation | `pruning_keeps_pending_exact_generation_until_penalty_is_applied` | Exact pending attribution retains its original generation |
 | HC293 | Anchor pruning erases the retained boundary | `pruning_anchor_boundary_uses_minimum_retained_start_and_is_strict` | Only chunks strictly below the minimum retained start may be pruned |
 | HC295 | Reserve seats replace originals early | `sccp_pause_seats_replace_only_unaccepted_in_primary_then_backup_order_at_deadline` | No replacement before the exact acceptance deadline; eligible reserves remain disjoint |
@@ -4992,11 +5667,66 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC808 | Anonymous tables restore accepts a due index the attempts and boards do not give | `governance::parliament_anonymous::world_tests::restore_accepts_exactly_the_tables_the_reducer_produces` | The due index lists exactly the nonterminal attempts with their boards; any other index refuses the cut, so listing reads at most `K` attempts |
 | HC809 | Keepalive exemption at execution ignores the block's own governance pass | `smartcontracts::isi::sccp::fees::tests::a_keepalive_is_exempt_exactly_when_parliament_or_sccp_makes_it_due` | A keepalive that the block's applied Parliament work alone makes due is fee-exempt (K3), as admission predicted |
 | HC810 | Parliament's next-governance-progress time omits the height-progress ticket | `governance::parliament_anonymous::world_pass::tests::the_next_due_time_is_the_earliest_time_parliament_work_falls_due` | While a generation awaits a slot ahead, the keeper wakes at the parent's time plus the committed cadence |
+| HC1018 | Spend the global ballot scan on a saturated ordinary prefix | `queue::pending_order::tests::global_partitions_advance_independently_through_a_saturated_prefix` | The fresh global proposer samples both partitions inside one bounded window. Ordinary churn cannot hide verified ballots or reset their scan. |
+| HC1019 | Restart an exhausted partition while the other still has pages | `queue::pending_order::tests::mixed_retries_stop_after_both_partitions_finish_a_sweep` | A finished partition continues to sample its oldest rows and later admissions. Offset page boundaries cannot keep waking the global proposer once both scans finish. |
+| HC1021 | Reserve slots before a bounded scan retires expired ballots | `reservation_defers_a_lane_singleton_without_early_global_rescue` | The same lane scan can admit the newly fitting singleton. |
+| HC1022 | Require a new endorsement after eligibility returns | `sccp_pause_panel_latches_restored_quorums_without_another_signature` | The final Global overlay retains a restored quorum for the next block-start recheck. |
 | HC812 | Anonymous ballot budget charges no verification reservation for a ballot input | `governance::parliament_anonymous::ballot_input::tests::a_charge_that_does_not_fit_takes_nothing` | A block carries at most `B_work` ballot inputs of the `gov.parliament_ballot` value its parent commits, whatever their bytes; block validation and the proposer's offer count with this one charge |
 | HC813 | Anonymous ballot queue lets a second ballot claim a pending `(scope, nullifier)` | `queue::anonymous_ballots::tests::an_identity_has_one_verified_pending_holder_until_its_carrier_leaves` | A verified pending ballot is the one resident holder of its identity until its carrier leaves the queue, so rerandomized copies are dropped before verification and only one is offered to a proposer |
 | HC814 | Anonymous ballot route gives a ballot a lane on a global root whose selection does not install the family | `sumeragi::lanes::routing::tests::an_anonymous_ballot_routes_to_lane_zero_only_where_the_global_root_installs_the_family` | A ballot routes to lane zero only on a global root whose committed selection installs the anonymous family; every other root, and every native lane, gives it no route |
 | HC815 | Network output owner executes a ballot in a block whose governance pass ran no Parliament item | `state::output_capacity::producer::tests::network::ballots::a_ballot_needs_a_block_whose_governance_pass_ran_parliaments_items` | Only a block whose pass ran Parliament's items has boards to decide a ballot against; any other block that carries one is invalid and records nothing |
+| HC1000 | Election counts foreign-suite candidates toward committee sizing | `sumeragi::epoch_election::tests::election_ranks_only_the_incumbent_suite_before_committee_sizing` |
+| HC1001 | Global staking admission ignores the incumbent voting suite | `smartcontracts::isi::staking::tests::global_candidate_follows_the_authenticated_incumbent_signing_suite` |
+| HC1002 | Accept a mixed validator suite in a partial DKG | `beacon::tests::dkg_refuses_mixed_identity_suites_before_the_roster_is_complete` |
+| HC1013 | Size a full ML-DSA beacon rotation as a BLS transcript | `state::threshold_key_lifecycle_certificate_tests::lifecycle_transcript_allowance_follows_the_authorizing_suite` |
+| HC1014 | Replace a live voting order with a second parameter write | `smartcontracts::isi::staking::tests::voting_upgrade_admits_bonded_candidates_without_changing_current_voters` |
+| HC1015 | Extend the voting upgrade allowance to a different beacon session | `state::threshold_key_lifecycle_certificate_tests::oversized_upgrade_requires_the_exact_frozen_session` |
 | HC816 | Kura accepts a visible marker after publication error without confirming durability | `kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement` | A matching marker requires successful file and directory sync and a matching reread before acknowledgement. A repeated sync failure leaves publication indeterminate. |
+| HC889 | Redraw unavailable seats immediately after a cancelled preparation | `sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats` | With credentials, a missing seat proof requires fresh consent bound to the certified cancellation. Without credentials, defer nonincumbent targets for one draw. The incumbent quorum and all-seat activation checks are unchanged. |
+| HC842 | Publish a challenge without a subsequent response block | `state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block` | The same certified DKG and target owner can publish at B−2. At B−1 a first publication is rejected and leaves progress untouched. |
+| HC845 | Restore an obsolete readiness suspension after a later draw | `state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat` | A later frozen seat proves the earlier suspension no longer applies. Restoring the old cancellation would reuse its renewal challenge. |
+| HC890 | Shared ingress always polls control first | `sumeragi::net::tests::saturated_instance_cannot_starve_disjoint_manifests_and_rows` | A refusing instance's continuous controls leave bounded service for a disjoint instance's waiting manifests and rows. Each FIFO preserves original bytes, order and destination through drain. |
+| HC841 | Lend a completed Global proposal after its Queue admission retires | `cached_proposal_admission_rechecks_original_queue_input_before_publication`, `mixed_proposal_admission_rechecks_original_queue_input_after_encoding` | Removal and same-hash readmission between encoding and handoff revoke the original output. A fresh admission owns its own encoding. Certified lane work remains available. |
+| HC869 | Fresh proposal signing accepts equal bytes from a retired Queue admission | `sumeragi::proposal_admission::tests::fresh_payment_receipt_cannot_sign_an_earlier_identical_payload` | The new receipt refuses the previous allocation even in the same pool. Recovery verifies the authenticated body independently of the address it held before restart. |
+| HC876 | Sign the original global proposal after its selected input has been withdrawn | `sumeragi::proposal_admission::tests::fresh_payment_receipt_cannot_sign_an_earlier_identical_payload` | The old receipt refuses even its own original request after same-hash readmission. Certified re-proposal and authenticated recovery remain independent of live Queue membership. |
+| HC843 | Restricted gossip accepts the valid prefix of a mixed frame | `gossiper::tests::gossip_accepts_restricted_route_match` | A restricted frame requires the same complete lane and data space route for every original transaction and advertised plan before the receiver considers an entry. |
+| HC844 | Every shared relay drop restarts all gossip cooldowns | `gossiper::tests::sustained_relay_drops_cannot_extend_another_routes_gossip_cooldown` | A pending cooldown expires on schedule even under continuous drops, giving pending routes an ordinary capped sampling turn. |
+| HC874 | Discard restricted gossip when a local resource limit interrupts the root authority read | `gossiper::worker::tests::restricted_gossip_preserves_original_on_authority_refusal_and_rechecks_membership` | The worker retains the same frame, transport credit and decoder refusal through retry. Only a current member can admit the original frame. |
+| HC817 | Merge builder reserves a fresh lane frame's inputs but not its executed bytes | `sumeragi::lanes::merge::tests::executed_wire_budget::bulky_lane_frames_merge_across_global_blocks_within_the_executed_wire_limit` | Certified lane frames that together exceed the executed-wire limit merge one global block at a time: each frame takes its inputs or its executed bytes in input slots (`specs/sumeragi_lanes.md` §4.2), so every global block executes within `max_executed_wire_bytes` and the chain does not halt. |
+| HC818 | Merge expansion bounds merged work by input count instead of input slots | `sumeragi::lanes::merge::tests::executed_wire_budget::expansion_refuses_merged_bytes_beyond_the_block_input_slots` | A proposal whose own transactions and fresh merged frames take more input slots than the block has is invalid; one fitting frame expands and the leader proposes only it. |
+| HC819 | Native lane selection bounds a frame by inputs and lane bytes but not its merged slot cost | `sumeragi::lanes::merge::tests::executed_wire_budget::native_lane_queue_bounds_a_frame_by_its_merged_slot_cost` | A lane selects no more queued work than one global block merges at the next height, so an honest certified frame always fits an otherwise empty global block. |
+| HC820 | A fresh lane frame too large for any global block stalls its lane instead of merging without effect | `sumeragi::lanes::merge::tests::executed_wire_budget::a_fresh_frame_too_large_for_any_global_block_is_merged_without_effect` | A fresh certified frame whose slot cost exceeds the whole block is merged without effect, like a stale frame: the merged frontier moves past it and the next frame executes. |
+| HC824 | Body store keeps a failed original pending after its height is retired | `sumeragi::bodies::tests::abandoned_pruned_original_does_not_block_a_later_height`; `sumeragi::driver::persist::tests::pruned_failed_body_does_not_wedge_the_persistence_queue` | A failed publication whose height the applied height has retired is never retried; the next body of a later height replaces it and releases its prepared bytes instead of failing with `WouldBlock` forever |
+| HC821 | Driver hands a body to the core without body-store admission | `sumeragi::driver::tests::kernel::full_store_refuses_body_before_core`; `sumeragi::driver::tests::conformance::body_store_full_replica_rejoins` | A body the store has no room for is refused before the core takes custody of it: no write the store cannot take ever reaches the ordered persistence queue, so records, timeouts and commits are never held behind it, and the replica follows the next `CommitQC`s |
+| HC822 | Body admission gives certificate-named bodies no reserve beyond the fresh share | `sumeragi::driver::custody::tests::certified_body_admitted_when_fresh_share_full` | Fresh bodies use the capacity less six maximum records; a body named by a held `PrepareQC` or `CommitQC` may use the whole capacity |
+| HC1004 | Discard the verified single-key ceiling | `attach_preserves_startup_barriers_and_failed_reservations` | Superseded files remain pinned despite a newer durable lock. |
+| HC1005 | Reset queued record sequences when attaching restored files | `attach_preserves_startup_barriers_and_failed_reservations` | Recovery loses the decision waiting for its durable completion. |
+| HC1006 | Omit the durable Prepare acknowledgement | `f40_signed_prefix_recovers_with_quorum_under_pressure` | The lost vote quorum cannot be recovered after the blackout. |
+| HC1007 | Omit the replay request on body refusal | `f40_signed_prefix_recovers_with_quorum_under_pressure` | No holder starts the delayed certificate exchange after healing. |
+| HC1008 | Omit same-instance installations missing from configuration | `omitted_installations_restore_only_same_instance_retired_keys` | A prior key must still reach restart as retired. Omission cannot manufacture a single-key signing history. |
+| HC1009 | Drop the startup inventory before recovering the signed Prepare | `startup_retains_only_the_verified_prepare_with_its_stored_body` | Only the confirmed R4 vote with its original stored body can restart replay. |
+| HC1010 | Omit the restart directory sync after a visible replacement | `restart_retries_directory_sync_before_returning_visible_record` | Failed final sync must still prevent admission until the file entry is durable. |
+| HC1003 | Tiny fresh proposals consume the certified entry reserve | `sumeragi::driver::custody::tests::fresh_entries_leave_certified_slots_across_restart` | The byte reserve alone does not leave room in the bounded entry map. |
+| HC823 | Body admission refuses the next applied body once the capacity is full | `sumeragi::driver::custody::tests::next_applied_body_admitted_beyond_the_capacity`; `sumeragi::driver::tests::kernel::next_applied_body_admitted_beyond_full_store` | The committed body of the next height to apply may use the one record kept beyond the capacity, so a full store never stops apply (and apply prunes) |
+| HC825 | Lock-superseded release judges a body by its first signed view instead of the maximum | `sumeragi::driver::custody::tests::release_keeps_bodies_signed_above_the_lock` | A body signed below a later lock and again at or above it (a re-proposal) is kept: only the maximum view at which this node signed it is compared with the durable lock |
+| HC826 | Lock-superseded release is queued with its record instead of after it is durable | `sumeragi::driver::tests::kernel::release_follows_its_lock_record` | A release is queued only when the record carrying its lock is durable; a record superseded before it was written decides nothing, so a crash never leaves this node a signer above its durable lock without the body |
+| HC827 | Autoscale opens elastic lanes beyond the global execution ceiling | `sumeragi::lanes::step::tests::scale_out_stops_at_the_global_execution_ceiling` | Scale-out never makes lane 0 and the open elastic lanes target more transactions per second than the global chain's input slots per block cadence (`specs/sumeragi_lanes.md` §6.2); the ceiling never blocks scale-in. |
+| HC1020 | Lane reconcile keeps an incarnation whose id the successor policy lists under another role | `sumeragi::lanes::merge::tests::opening_retirement::signed_reclassification_cannot_turn_a_fixed_committee_into_a_default_shard` | A signed policy that moves a fixed lane id into the elastic range, or the reverse, closes the original incarnation at the applying height `h`. The successor routes nothing to it from `h + 1`, and the original committee and staking custody never serve the new role. |
+| HC1011 | Lane load sample counts lanes admitted at the carrier's own height instead of its routing anchor | `sumeragi::lanes::step::sample_owner_tests::sample_finalizer_borrowed_lane_selection_preserves_boundaries_and_saturation` | A sample counts lane 0 and the parent policy's elastic lanes that admit anchor `h − 1`, the routing block `h` used, including a lane whose closing height is `h`. |
+| HC1012 | Live lane admission ignores a closing height committed after the worker started | `sumeragi::lanes::executor::native_decode_tests::live_and_recovered_lane_admission_agree_at_committed_closing_anchor` | A worker started before closure reads the applied record of its own incarnation and rejects a body anchored at `c`, exactly as a restarted worker does. A retired or foreign incarnation gives no verdict. |
+| HC1037 | Reuse a cached lane result without rechecking the original applied anchor | `sumeragi::lanes::executor::native_decode_tests::cached_lane_verdict_requires_its_original_anchor_before_execution_or_preparation` | A cache hit requires the same applied hash and live incarnation. A refusal retains the original charged admission. |
+| HC1038 | Create lanes beyond the authenticated restore limit during retirement | `sumeragi::lanes::step::tests::pending_retirement_consumes_a_record_until_the_last_hold_releases` | Closing and held incarnations occupy record slots until removal. Fixed and elastic creation share the remaining slots. |
+| HC1039 | Let fresh certified work occupy the direct FIFO's entire share | `sumeragi::lanes::merge::tests::lane_sweep::saturated_lane_prefix_keeps_ready_global_inputs_in_the_same_block` | Ready direct work can share a full block with a continuously backlogged lane. |
+| HC1040 | Reuse the demand from a completed empty offer | `sumeragi::executor::payload_owner::tests::empty_offer_resamples_direct_demand_in_the_same_view` | A fresh offer in the same view samples newly admitted work and retains its original storage interest. |
+| HC1045 | Reserve a proposal while a Queue mutation prevents checking the original lease | `sumeragi::lanes::executor::queue_lease_tests::busy_queue_defers_lane_reservation_and_reuses_the_paid_selection` | A busy Queue defers reservation and the cleared fence permits reuse of the original paid selection. |
+| HC1065 | Certify fresh work beyond the original incarnation's merge window | `sumeragi::lanes::merge::tests::lane_sweep::recovered_lane_waits_for_its_own_merge_before_certifying_more_work` | The recovered builder waits across views and selects the original queued input when Global advances its frontier. |
+| HC1066 | Suppress readiness when the live lane's proposal window grows | `sumeragi::driver::tests::threaded::retirement_tests::shorter_merge_rotation_wakes_the_original_waiting_lane` | A sibling leaving rotation reopens capacity for queued work with no new arrival or timer tick. |
+| HC1067 | Use a Queue view from a different height than the lane's sampled merge frontier | `sumeragi::lanes::executor::queue_lease_tests::global_advance_between_frontier_and_queue_retries_the_original_admission` | A Global advance before selection forces a new frontier check. The original admission remains queued and charged until the matching selection. |
+| HC1068 | Defer the author's instance check until after signing | `sumeragi::driver::payload_worker_tests::foreign_author_instance_is_rejected_before_any_signature` | A foreign request must cause zero signer calls even when the final custody check would also reject it. |
+| HC828 | Skip notification to readers of a released body file | `sumeragi::bodies::tests::release_cancels_only_readers_of_the_original_file_after_republication`, `sumeragi::driver::payload_worker_tests::lock_superseded_release_preserves_pending_serve_and_fetch` | Only the interrupted read of the removed file reports absence, even after republication. Sibling and fresh reads remain valid. Serve and Fetch check committed storage before responding or requesting the body from peers. |
+| HC829 | Delay notification until directory sync succeeds | `sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_original_before_retry` | A refusal after the first unlink cancels only the original read. The next body remains readable until retry, and republication remains readable afterwards. |
+| HC838 | SR46 omits the durable refusal before publishing the halt | `sumeragi::driver::tests::kernel::contradiction_refuses_restart_until_quarantine` | A verified uncovered vote closes the shared gate and bars startup with the same key until quarantine or key replacement, even when persistence holds the halt report. |
+| HC839 | Treat a global installation as freshness for an already active lane missing from the log | `sumeragi::lanes::registry::startup_isolation_tests::missing_installation_for_an_active_lane_is_record_loss` | With a matching global record, generated key and store id, a missing installation and file for an already active incarnation still yield R2. |
 | HC985 | Native execution omits the deterministic parent/input time-floor check before CT1/CT5 | `deterministic_time_floor_rejects_before_local_clock_refusal`: a genuinely authored proposal below its parent cadence floor returns `Invalid` under a clock that would otherwise defer it; retry and certified execution preserve that verdict without State effects | Original native rejection before local clock refusal |
 
 These consumer and source-binding controls do not qualify missing Parliament
@@ -5012,6 +5742,10 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
 
 ### 13.5 Driver conformance and soak (the runtime, not only the reducer)
 
+- The DEBUG audit event `sumeragi persistence attempt` reports local
+  `elapsed_us` for a body or safety record write, including its hash or
+  encoding, and distinguishes `ok` from `retry`. It excludes queueing and
+  barrier release. Only the durable record event supplies signing evidence.
 - The production driver in `iroha_core` is generic over `Net`, `RecordStore`, `BodyStore`,
   `BlockStore`, `Clock` and `Executor` traits, so the **same driver code** runs in the simulator with
   fake backends (F9, F13, F14, F27, F29, F32 at minimum).
@@ -5076,8 +5810,9 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
    lane cores per node, with exact instance identities, committees and O9 isolation.
 4. AMX 2PC (§11): the global chain's side (Begin, relay, decision by the deadline, trackers with
    handoffs), native participant escrow and complete archived write sets run in each root's
-   executor. Production bootstrap assembly, complete outbound proof custody, durable validator
-   relaying and whole-network qualification remain (Appendix E, E58).
+   executor. The [supervised relay](native_amx_relay.md) delivers signed carriers on
+   explicitly funded routes. Complete outbound proof custody and whole-network qualification
+   of bootstrap, relay recovery and monetary settlement remain open (Appendix E, E58).
 5. Taira reset: fresh genesis with the new parameters and an operator runbook: key generation
    on the node, the installation log, store id and initial records (§7.4 record provenance), the
    per-instance "never signed" assertion for imported keys at genesis, backups that exclude record
@@ -5110,9 +5845,99 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
    the applied certified boundary (§10); qualify the resulting boundary latency on real networks.
 2. **Crashed-leader cost and durable availability.** `payload_retry_interval` is 5 s and never
    creates a block. Queue-independent view-0 grace still costs 7.2 s at the defaults before
-   replacing a crashed leader. Durable bodies are retained through their height's apply;
-   reclaiming earlier under prolonged uncommitted view churn needs a reviewed availability
-   proof, because a withheld PrepareQC can later require an older body.
+   replacing a crashed leader. Durable bodies are released at apply, or earlier when a durable
+   lock supersedes every view at which this node signed them (§7.4). The stale-certificate
+   exclusion rule below is proposed, not adopted. It would bound the signing
+   obligations at one height during repeated uncertified views. With today's rule,
+   `f+1` full honest stores can still stall if no matching replay quorum survives. For
+   example at n=4, A and B alone can repeatedly Prepare while C receives only timeouts
+   and D stays silent. Even intact copies of A and B's votes cannot form a quorum.
+   In F40, by contrast, three intact original signatures let §7.4 recover an actual QC.
+   A verified TC at view `e` excludes every CommitQC at views `v ≤ e` unless its high
+   PrepareQC is at some `u ≥ v` for the exact same block **and** result (§7.5 Lemma 3
+   and agreement, `BodyRetention.priorCommitRequiresSameHigh`). An empty high excludes all
+   such commits. Neither conclusion excludes a hidden PrepareQC or a later re-proposal.
+
+   For example at n=4, a faulty collector D can retain the view-0 PrepareQC signed by
+   A, B and D while A, B and C all time out without learning it. Even after that empty-high
+   TC, D can sign a view-1 timeout naming the old PrepareQC. Two honest view-1 timeouts
+   with no high and D's timeout form a valid TC that requires the original block at view 2.
+   D can withhold its body. If all honest holders deleted their copies, the existing
+   rules admit the delayed lock and all later honest timeouts can carry it indefinitely.
+   Filtering only bare QCs leaves this nested path through a TC, a proposal justification,
+   Status or a restored safety record. A local filter also fails to inform other members
+   which evidence overrules that high. The current driver therefore never releases a signed
+   body on a TC alone. A successor rule must make exclusion evidence durable, retrievable
+   and authoritative across every such path, including restart of a member with unknown
+   signing views. F40 and the delayed-certificate controls must both progress before adoption.
+
+   `delayed_prepare_below_quorum_survives_empty_timeouts_and_nested_revelation`
+   exercises this distinction in Core. Two distinct visible shares stay below quorum
+   through at least 32 empty-high timeout certificates, even when a third member
+   forwards the second share. The collector then discloses the original exact
+   PrepareQC inside a later TC. Its high authorizes certified execution of the
+   original body. Only new-view votes from the three honest members certify
+   and commit the re-proposal. The hidden QC itself cannot supply a later vote.
+
+   `Sumeragi.RetentionLowerBound` checks these four-member signing histories.
+   For each of `k` earlier bodies, a separate history with the same honest signing
+   prefix can disclose its PrepareQC in the next TC. Without an independent
+   recovery source, a common inventory of whole bodies covering every such high
+   needs all `k` distinct bodies. In the silent history, with tracked signatures
+   and intact stores, §7.4 leaves A and B holding all `k` each. At 4,090 entries
+   per holder no exact quorum has space for a fresh distinct proposal. Native
+   reachability and general progress remain open. From `formal/lean` run
+   `lake build Sumeragi.RetentionLowerBound` and
+   `lake env lean --run tools/SumeragiRetentionLowerBound.lean`.
+
+   **Proposed quorum evidence.** `Sumeragi.Exclusion` checks a stronger rule
+   in Lean only. For one instance, epoch, committee and height, a separate
+   domain would attest that no CommitQC exists through view `e`. Honest voters
+   would require a verified TC at `e` with no high, or one whose high at `u` is
+   covered by an earlier such statement at `z` with `u ≤ z < e`, signed by an
+   exact quorum. Strict descent rules out self-justification. The old lock
+   and signed timeout reports remain intact. A proposal still requires the
+   immediate preceding TC. Overriding its high requires a quorum statement
+   covering that certified view and no later than the preceding TC. A node
+   would retain the greatest verified
+   statement, persist it before any release and keep every body still named by
+   the driver. Unknown signing history cannot supply a finite upper bound.
+
+   The model proves exclusion of delayed commits, agreement, a historical durable write
+   and protection against release at the modeled decision for one honest signer
+   in each live quorum for a commit or the highest nonexcluded PrepareQC, and
+   reclamation of a covered, unpinned finite prefix. In
+   `Sumeragi.ExclusionTrace`, for arbitrarily many unsuccessful views, two honest
+   members sign Prepare votes and a faulty member discloses a hidden PrepareQC
+   through timeout evidence. With exact exclusion quorums the two holders keep
+   one pinned body and all three honest validators certify the next value in
+   the constructed history. Without issuance, a silent faulty member permits
+   a history with no QC and all those bodies retained. It assumes intact custody,
+   source-bound authentication, checked locks and tracked reservations.
+
+   `Sumeragi.ExclusionFormation` characterizes issuance at one view under a
+   fixed valid history. An exact timeout quorum must have no high or a high
+   covered by an earlier statement. Existing and willing issuers must also
+   supply an exact quorum for that same view. For example, with four validators,
+   signatures from A and B in one view and B and C in the next leave both
+   statements incomplete. If all the ballots remain available and A also
+   issues in the second view, the second statement can form. This does not
+   guarantee dissemination or agreement on a view during leader changes.
+
+   `Sumeragi.ExclusionRecovery` handles a report quorum with a checked
+   maximum attachment and no existing statement covering its view. Either
+   retained matching ballots from an exact quorum suffice for issuance, or
+   the reported high remains uncovered. In the latter case take any live
+   quorum and one set of durable decisions. The greater of that high and
+   the checked locks of its honest responders has an honest signer in the
+   quorum who had custody and cannot release that body at this decision.
+   Hidden QCs may be higher. The result assumes authenticated cuts and
+   tracked signatures. It does not guarantee intact storage, delivery,
+   simultaneous observations or convergence while locks advance.
+
+   A governed protocol decision, canonical encodings, bounded dispatch,
+   evidence recovery across all adoption paths, and a native progress proof
+   are still required. No node accepts such statements or deletes on that basis.
 3. **Predictable schedule.** Leaders and proxy tails are a round-robin over a per-committee
    permutation, so they are known ahead of time. This removes seed grinding and gives slot
    fairness (§2.1), but lets an attacker aim a DoS at upcoming leaders; the cost of that is bounded by
@@ -5133,6 +5958,17 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
    holder-forwarding strategy or larger-committee parity tuning. The recommended `d = 4, p = 2`
    describes erasure geometry; it alone is not a validator-fault bandwidth guarantee.
 8. **Epoch length** of AMX-participating instances (handoff cadence for light clients, §11.7).
+9. **Idle leaders within the first `f` views.** A header naming at most `f` skipped leaders is
+   demotion evidence (§2.1), so work that first arrives within the first `f` views of an idle
+   height still demotes those views' honest leaders, and whoever times that work chooses them
+   (at `n = 4` with the defaults, work arriving about 7.2–10.2 s into an idle height demotes `L(h, 0)`). Committed data
+   cannot separate this from a crash of the same leaders under load. Separating them needs a
+   signed load statement: each timeout would sign `load = the first view since whose check
+   point the signer continuously held includable work` (a §3.3 preimage change, TC entries
+   grouped by `(hq, load)`), and a fresh header would record only the views at or after the
+   `(f + 1)`-th smallest `load` of its justifying TC, nothing when fewer than `f + 1` entries
+   carry one. Every TC holds at least `f + 1` honest entries, so faulty signers can neither
+   exempt a loaded view nor implicate an idle one. Adopt?
 
 ## 16. Keyed State commitment (application layer)
 
@@ -5217,6 +6053,14 @@ storage installed in the root's selection at that height (`live_runtime_upgrades
 every field compiled into the binary. Installing, retiring or re-typing storage changes the roots
 from the height of its certified transition on; storage that no selection has installed leaves
 every root unchanged, and earlier roots keep the schema they were computed under.
+
+State admits the native directory, descriptor text, installed storage IDs and shared
+owner from its execution pool before construction. A block can reuse its predecessor's
+directory and publish the sealed execution's directory only for the same native profile,
+ordered storage IDs and pool. Readers retain that charge until the last handle drops.
+Cold verification rebuilds the directory from the restored selection in its own pool.
+The digest streams the canonical bytes above. The release catalog's lookup cache grants
+no execution credit.
 
 ### 16.2 Key and value encodings
 
@@ -5336,7 +6180,63 @@ once per block, after `world_commit::PreparedWorldCommit::prepare_overlay_mutati
   them changes transaction validity.
 - **P6. Local independence.** Cache size, serving retention, worker count, acceleration and
   available memory change no root and no verdict. A node that cannot serve or build a witness
-  defers; it does not reject.
+  defers; it does not reject. At restart, a refusal of the node's pool or allocator to hold the
+  cold image, while authenticating a restored snapshot or in the terminal audit, is
+  `NodeError::Deferred`, never `NodeError::Replay`. The isolated FASTPQ replay retries such a
+  refusal when another owner's release can clear it.
+
+**Interruption points.** The table lists each seam in processing block `h`, the durable image a
+crash at that seam leaves, and how a Strict restart recovers from it. A World-only root restarts by
+replaying from signed genesis. A keyed root restores an older snapshot, which the parent root of
+its certified successor authenticates, and replays every durable block above it. A snapshot at the
+Kura tip has no certified successor, so it is refused (`SuccessorRequired`). Each row is tested
+under both profiles: the restart must reproduce every certified result and reach the uninterrupted
+original's complete State, the root plus the full snapshot encoding. The payment's entrypoint must
+be a member exactly when block `h` is durable (`sumeragi/node/replay/check/crash_tests.rs`).
+
+| Seam | Durable image | Restart |
+| --- | --- | --- |
+| Executed, not certified | The image of `h−1`; no file changes | State at `h−1`; the payment is not a member. When the original certified block arrives, the payment completes under its original entrypoint with the original result. |
+| Certified, not appended | As above | As above |
+| Appended, not published | The image of `h−1` plus block `h` | Replays `h`; the payment is a member |
+| Publication refused after preparation (`PublicationRecoveryRequired`) | As above | The halted node restarts and replays `h` |
+| Published | As above | Replays `h`. A keyed restart uses the older snapshot, not one taken at `h`. |
+
+A root that takes the keyed profile through a scheduled change set executes the cutover block on
+its LtHash parent root and publishes the first keyed root. The snapshot at that height is
+therefore the oldest a restart may accept, once the certified successor carries that root as its
+parent. A snapshot below the cutover stays on the World-only path and requires replay from signed
+genesis (`the_first_snapshot_of_a_governed_cutover_restores_only_under_its_successor` in
+`state/keyed_state/recovery.rs`).
+
+The last block of an epoch can apply a post-quantum beacon election, which also reads the block
+before it. A snapshot one height below that block cannot supply it, so it can never apply the
+election. The rolling writer skips that height. A checkpoint that the committed policy retains
+there is still written, but startup refuses it (`ElectionPredecessorRequired`) and continues with
+an older generation, or replays from signed genesis in Strict mode when there is none
+(`a_restart_continues_past_a_snapshot_that_cannot_apply_the_next_election` in
+`sumeragi/pq_beacon/tests/rotation/snapshot.rs`).
+
+Publication can also write two durable records before visibility: a learned runtime history
+boundary and lane geometry. The matrix fixtures write neither. Their reload and crash recovery
+are tested in `kura/runtime_boundary/tests.rs` and `kura/lane_geometry_tests`. Kura learns a
+boundary from committed State only on a keyed root. A boundary forbids replaying the blocks at or
+below it, and replay from signed genesis is a World-only root's only restart
+(`sumeragi/node/replay/check/boundary_tests.rs`).
+
+The four-validator test
+`four_seat_keyed_restart_rejoins_and_extends_the_certified_state` uses the native
+drivers over in-memory transport. It restores a stopped seat on a Strict copy of its
+own store, requires its vote with only three validators online, and lets the fourth
+catch up while the chain is idle. After all four stop, each restarts from its own
+older snapshot. The next transfer must extend the same certified history and credit
+the recipient on every seat.
+
+On restart, only a snapshot claim authenticated during that startup can advance
+the durable history boundary from restored State. An isolated replay may report
+a snapshot start only after authenticating that claim strictly below the copied
+tip. Reusing the published prefix of an earlier replay supplies no such claim,
+even if the earlier check stopped before reaching the tip.
 
 ### 16.6 Result layout and non-circular binding
 
@@ -5606,11 +6506,11 @@ references and `// SPEC:` markers resolve against (checked by `crates/iroha_sume
 | E49 | Driver bounds and failure handling (§12.2, §12.3, §12.5) | The `iroha_core` driver bounds every queue the core's peers or a failing device can grow. Serving: the node's own `FetchPayload`s go first (one per body), then peers round-robin with at most one pending `ServeBlocks` and one `ServePayload` each (a newer one replaces it) within a per-peer token bucket of response bytes; the rest is dropped (O6). The O2 barrier holds at most 1 024 effects and 32 MiB of block payload, dropping the oldest `Send`, `Broadcast`, `ServeBlocks` or `ServePayload` beyond (the core rebroadcasts; `CommitBlock`, evidence and `Halt` are never dropped; a newer `FetchPayload` of a body replaces a held one); a record still queued is superseded by a newer one of the same key, and what waited for it waits for the newer; queued bodies of applied heights are dropped. Released effects leave in batches of 64 with a due `Tick` in between (O5). A prepared commit runs alone on the executor (nothing between its prepare and its commit, also while a step backs off), and a retryable refusal re-prepares the same original owner without a second append. Consuming publication failure or prepare/commit unwind halts for recovery; ordinary idempotent write failures and missing reads remain retryable; a thread that stops anyway, or an unreachable worker, stops the instance and is reported. Frames are decoded within the transport limit (O10). | `driver::{serve::ServeSched, barrier::Barrier, persist::PersistQueue, exec::ExecSched, Kernel, Driver}` |
 | E51 | Application `R` (node integration, §4.1) | Current candidate: §4.1.1 `R = SHA-256(RESULT_TAG ‖ F ‖ H(RESULT_BODY_TAG ‖ body))`, preimage `F ‖ body`; complete producer/replay/reader qualification remains open (WP-C2). The body is `ExecutionResultCommitment` with `ExecutionResultCommitment{height, execution, schedule, beacon, native_lanes}`. `execution` (`ExecutionCommitment`) binds: (1) the **complete World state**: `parent_world_state_root`, the World the block executed on (every canonical World entry after the parent block's publication, including the parent's apply-time deterministic writes; for genesis the empty World, so genesis absorbs everything the World holds, including state seeded before it executes), and `world_state_root`, the World after the execution; (2) the **event root** `event_commitment`: the Merkle root (`iroha_crypto::MerkleTree`, leaves the hashes of the canonical Norito events) and count of the events the execution emitted, in emission order, `None` without events (pipeline status notifications are delivery, not results); (3) the witnessed pre- and post-state roots and the ordinary-write root (sparse Merkle roots over the execution witness; the ordinary-write root carries the per-key write proofs of §11 records and KAGEMUSHA receipts) and the KAGEMUSHA top-up root and count; (4) the length and hash of the result-bearing block wire (every transaction result and output) and the network-input and typed-output Merkle commitments. `schedule` retains the complete current epoch context and the lag-2 successor schedule with every ordered key and verified BLS proof of possession, `beacon` the finalized pulse the execution consumed and `native_lanes` the complete lane-context proof against the ordinary-write root. The canonical preimage is stored as `CommitCertificate.result_preimage` in the block's Kura frame. **World state root.** The root of an incremental homomorphic multiset hash (LtHash16). Each canonical World entry, a table row `(k, v)` or the value `v` of a cell `f` that the exhaustive World authority registry declares canonical (derived indexes and local buffers excluded; the trigger owner's authoritative stores included), expands to `e = BLAKE3-XOF(derive_key("iroha 2026-09-30 world-state lthash16 element v1"), P_f ‖ presence ‖ H(k) ‖ H(v))` read as 1 024 little-endian `u16` lanes, where `P_f` binds the field identity and kind and `H` is the bare-Norito value hash or the registry's declared semantic projection. The accumulator is the lane-wise sum of all elements modulo 2^16 with the entry count modulo 2^64 (order independent; removal is the exact inverse of addition), and the root is `H("iroha:world-state:root:v1\0" ‖ S ‖ entries ‖ lanes)` (little-endian count and lanes) with `S` the digest of the registry's canonical field identities, kinds and key/value schemas. A block subtracts `e(before)` and adds `e(after)` for every entry of every canonical World storage and cell that its overlay touched, read from the overlay's own undo journal, so the per-block cost is proportional to the change set and never to the World; every pass must visit exactly the registry's canonical fields (the registry destructures `WorldData` without `..`). The accumulator is the derived World cell `state_accumulator`: the node stores it after the block's last deterministic World write at publication, and it is the next block's parent root, so the apply-time writes of block `h` enter `R_{h+1}`. The LtHash profile uses a 2 KiB accumulator and has no per-key witnesses. The §11 and §12.7 write readers retain their ordinary-write root. Replay re-executes every certified block and so recomputes and checks both World roots and the event root; after replay, startup also requires the accumulator to equal a cold capture of the rebuilt World. Each sparse Merkle tree is built once per block. **Governed keyed profile (§16).** A root selects the storage-adoption kernel before adopting the keyed commitment in the existing result slots (`live_runtime_upgrades.md` §5.1). The predecessor root at activation uses the predecessor profile. The accumulator is retired when the checkpoint startup floor and obligations permit. *Keyed State roots.* `execution` binds the complete keyed State: `parent_keyed_state_root`, the State the block executed on (every canonical State and World entry after the parent block's publication, including the parent's deterministic apply-time writes; for genesis the empty State), and `keyed_state_root`, the State after the execution. Both have the type `KeyedStateRoot` (a Norito payload of exactly 32 raw bytes without a `Hash` marker, §16.6) and are roots of the one State-owned keyed commitment of §16 over the canonical tables and cells of the exhaustive authority registry, in ascending identity order, with keys and values in their registered bare Norito V1 or semantic encodings. The profile selects the ordered binary radix tree with raw BLAKE3-256 digests. Inclusion, absence and complete-range witnesses verify against either root from the witness bytes alone. A block updates the commitment from its complete change set, read from the overlay's own undo journal; the State publication owner advances it once, after the block's last deterministic write, and that root is the next block's parent root. Replay recomputes and checks both roots at every certified block and requires the incremental root to equal a cold build. Exactly one complete-State commitment scheme exists and no per-table State root is independently authoritative; the witnessed roots of (3) keep their roles, `schedule`, `beacon` and the epoch context identity keep their roles as consensus bindings (§16.8), application accumulators keep their application-statement proofs, a protocol fingerprint remains only as a comparison value recomputed from committed canonical entries (§16.5 P1), and node-local binding commitments remain only under §16.5 P1. The result, header and certificate order is unchanged: a header binds only its parent's `R`, `R` binds the State before and after execution, and no State cut depends on the certificate that authenticates it (§16.6). | `iroha_core::sumeragi::commitment::{execution_result, WorldStateTransition}`, `iroha_core::state::world_projection::WorldStateAccumulator` |
 | E52 | Application schedule (node integration, §10.1, §9.4) | World retains the authenticated current native epoch and bounded three-slot schedule. Parameters retain lag two; membership beyond a boundary is Pending until original certified boundary application atomically installs its exact next epoch. Genesis uses its signed context. Parameter validation consumes the exported `FRAME_OVERHEAD`, including bounded epoch witnesses and control bytes, against the protocol transport bound. | `iroha_core::sumeragi::schedule` |
-| E54 | Production driver backends (§7.4, §12.2, §12.3 O2, O8, O10) | `iroha_core::sumeragi`: `crypto` — `H = iroha_crypto::Hash`; BLS-normal signatures (48-byte keys, 96-byte signatures); a committee key's proof of possession is verified once when the height schedule admits it and every aggregate naming a key not admitted fails (fail closed); a TC verifies with one multi-pairing over its `hq` groups (`iroha_crypto::bls_normal_verify_preaggregated_multi_message`); the signer is the node's key pair (BLS signatures are unique, so deterministic). `records` — one file per `(I, K)` under `records_dir/<I hex>/<H(K) hex>.record` and the store id beside them, each replaced by temp file, fsync, rename and directory fsync; the installation log is an append-only file of length-prefixed Norito entries outside `records_dir`, fsynced per entry; a torn or corrupt tail ends the log (cut before the next append), which the store-id check then sees as a mismatch (safe), and an unreadable store-id file counts as missing (the same safe mismatch). The global instance and every lane share one record store and install under one lock (`RecordStore::installation`): lane runners started together once interleaved their writes of the one `store_id` temp file, leaving a torn id that failed the next start. The operator's assertion is a one-shot boot flag, never a configuration key. `bodies` — `<root>/bodies/<I hex>/<h>/<bh hex>`, written like records, never replaced, verified against `(h, bh)` when read, pruned through the applied height, and bounded by a byte cap that fails a write like a full disk (retried; never an eviction). `net` — `NetworkMessage::Sumeragi` carries the exact frame and `I`; one classifier (`traffic_class_of_frame`) serves the raw and the decoded P2P paths; Control → `ConsensusSafety` (the reserved safety FIFO), Proposal → `ConsensusPayload`, Bulk → `BlockSync`; one `post_recoverable` per recipient; payload streams retain the exact returned post and admission ticket under backpressure until admission succeeds; the driver owns its three FIFOs on `SubscriberRoute::Sumeragi`; relayed frames (origin ≠ authenticated connection) are not accepted, so ingress stays keyed by authenticated peers. | `sumeragi::{crypto, records, bodies, net}` |
+| E54 | Production driver backends (§7.4, §12.2, §12.3 O2, O8, O10) | `iroha_core::sumeragi`: `crypto` — `H = iroha_crypto::Hash`; BLS-normal signatures (48-byte keys, 96-byte signatures); a committee key's proof of possession is verified once when the height schedule admits it and every aggregate naming a key not admitted fails (fail closed); a TC verifies with one multi-pairing over its `hq` groups (`iroha_crypto::bls_normal_verify_preaggregated_multi_message`); the signer is the node's key pair (BLS signatures are unique, so deterministic). `records` — one file per `(I, K)` under `records_dir/<I hex>/<H(K) hex>.record` and the store id beside them, each replaced by temp file, fsync, rename and directory fsync; the installation log is an append-only file of length-prefixed Norito entries outside `records_dir`, fsynced per entry; a torn or corrupt tail ends the log (cut before the next append), which the store-id check then sees as a mismatch (safe), and an unreadable store-id file counts as missing (the same safe mismatch). The global instance and every lane share one record store and install under one lock (`RecordStore::installation`): lane runners started together once interleaved their writes of the one `store_id` temp file, leaving a torn id that failed the next start. The operator's assertion is a one-shot boot flag, never a configuration key. `bodies` — `<root>/bodies/<I hex>/<h>/<bh hex>`, written like records, never replaced, verified against `(h, bh)` when read, pruned through the applied height, eligible for earlier release under the durable-record rules in §7.4, and sized by the kernel's admission ledger (`driver::custody`). Admission precedes custody. The store also enforces the shared byte limit against foreign writes. `net` — `NetworkMessage::Sumeragi` carries the exact frame and `I`; one classifier (`traffic_class_of_frame`) serves the raw and the decoded P2P paths; Control → `ConsensusSafety` (the reserved safety FIFO), Proposal → `ConsensusPayload`, Bulk → `BlockSync`; one `post_recoverable` per recipient; payload streams retain the exact returned post and admission ticket under backpressure until admission succeeds; the driver owns its three FIFOs on `SubscriberRoute::Sumeragi`; relayed frames (origin ≠ authenticated connection) are not accepted, so ingress stays keyed by authenticated peers. | `sumeragi::{crypto, records, bodies, net}` |
 | E55 | Driver builds (§6.10 rule 1, §12.1 `PayloadReady`); found by the node's n = 4 in-process test with `payload_retry_interval` = 600 s | Two lost wakeups at a view-0 leader. (a) A transaction arriving while `BuildPayload{req}` runs (the builder may have read the queue before it) is remembered, and an `EMPTY` answer to `req` is followed by `PayloadReady{req}` at once. (b) A builder that first waits for the parent's apply can answer after `t_propose + build_timeout`: the core has then used `EMPTY` and waits for the heartbeat, and ignores the late answer (its `req` is no longer in `build`). The driver sends `PayloadReady{req}` after every non-empty answer too; in `Requested{req}` the answer is proposed first and the readiness is ignored, in `IdleWait{req}` it requests again at once. Without either, a transaction waited up to `payload_retry_interval`. The core is unchanged. | `driver::exec::ExecSched::{transactions_available, done}` |
 | E56 | Node cutover (§12.1, §12.3, §7.4; node integration) | `irohad` starts only Sumeragi. Startup order: Kura; then the newest signed local snapshot generation whose height `H ≥ 2` lies below the Kura tip, or else a new empty State, with the node's runtime configuration installed. A restored native tip is authenticated by the certified prefix from the signed genesis. A nonempty snapshot is eligible only under the governed keyed State profile: node preparation rebuilds the complete selected State schema and requires the `parent_world_state_root` slot (the keyed parent root under §16.6) certified by block `H+1` before replay or serving reads; a snapshot at the Kura tip (the one written at shutdown) has no certified successor yet, so the writer retains the newest generation below each published height and startup restores that one. Generations are selected from their bounded signed manifests and tried newest first: a local resource refusal or an identity conflict stops startup, any other unusable generation falls through to the next and finally to an empty State. A local snapshot signature and an LtHash World root cannot authenticate State-level fields (transaction membership, commit topologies, canonical runtime; G1-D2); nonempty World-only snapshots are refused and startup reconstructs State from signed genesis and certified history. A keyed snapshot retains a claim until its complete-State root is checked; restoration rebuilds only `P_H`, so row proofs for `X_H` remain unavailable until genuine successor execution. `node::prepare` applies (fresh chain) or re-executes (restart) the signed genesis, or resumes a restored State at `H`, replays every Kura block above it against its certificate and requires the selected State commitment to equal a cold capture of the rebuilt State (World under LtHash; the complete selected schema under the keyed profile), before the queue, the handshake and the network are built from the rebuilt state; then `Prepared::start_on_network` installs the records of the node's key, subscribes the driver's three FIFOs and spawns the driver over `P2pNet`. The handshake binds `proto = PROTOCOL_VERSION` and `consensus_fingerprint = I`. The operator's assertion is the one-shot CLI flag `--sumeragi-assert-fresh-key` (test-network peers pass it only on their original launch, with both the configured records directory and installation log absent; a restart never reasserts it after history loss. `kagami localnet` currently selects it when the peer's records directory is absent). The v2 relay is replaced by one subscriber per semantic class for gossip, streaming and time only. Signed local snapshot export and budget maintenance start only after original replay and successful driver startup. The gate is revoked on halt, worker failure or unwind; normal shutdown retains readiness for the final write. A local signature authenticates export bytes and never substitutes for full-World execution provenance. Emergency Fast starts no driver. The configured SoraFS provider-ingest and reputation finalized archives are bound to the native executor (`sumeragi::executor::FinalizedArchives`), which captures each committed height from the exact committed State before apply completes; a failed capture keeps the commit pending. | `iroha_core::sumeragi::node::{prepare, Prepared, NetworkedNode, NodeHandle}`, `irohad::{network_relay, supervise_sumeragi, sumeragi_node_config}` |
 | E57 | Certified-chain reader (§12.7; node integration) | `iroha_core::sumeragi::certified_chain` replaces the v2 finality sidecar for application readers. `committed_block` derives a per-height receipt from the Kura frame's header and result preimage only (certified block id `H("iroha/sumeragi/certified-block/v1" ‖ block_hash ‖ R)`, which signer floors pin as `context_id`); `CertifiedChain` adds the local `CommitQC` check under the committee authenticated by `R_{height−2}` (exact BLS quorum verification) and iteratively authenticates the complete historical prefix with a lag-2 authority ring; rotated-away committees remain independently verifiable and missing authority fails closed. The role-11 Check instruction uses only the committed read (certificates are per node); signer finality, native Check histories and provider-admission readers use the certified read. | `iroha_core::sumeragi::certified_chain` |
-| E58 | AMX on the global chain (§11; node application) | (a) A record is a World write of the block that creates it under the reserved execution-witness key `0xD9 ‖ kind ‖ x` (one key per kind and transaction on an instance), proven by the sparse-Merkle path in `R`'s ordinary-write root; E51's layout is unchanged, and building a path needs the block's complete write set (the mandatory lane-state write included). (b) `G` admits a `Begin` only if every participant is registered and `b < d ≤ b + 7 200`, so escrow is bounded in global heights; it keeps at most 4 096 pending transactions and 256 registered dataspaces. Relayed proofs of unknown or decided transactions are ignored without touching the state. The deadline step runs after the block's transactions, so a `Yes` relayed in block `d + 1` is recorded but cannot commit; all deadline records must be accepted before pending entries are pruned, and any local record refusal preserves the original pending source and typed cause for retry; a transaction leaves the state in the first block above `d`, and since `x` binds `d` it can never begin again. (c) A participant rejects a `Prepare` once it has verified a `G` block above `d`, and on that condition drops its prepared entries except an unsettled `Yes` escrow (which only its decision proof closes); it drops held decisions 7 200 heights after their decision height. No valid `Prepare` of a dropped transaction can follow, and its decision proof is then only held. (d) The tracker checks a certificate with `Verifier::verify_qc` under the tracked epoch's proof-of-possession-verified BLS keys, as the portable finality proofs do; its epoch window also requires the header's epoch to contain the height, so a committee never certifies a height of a later epoch. (e) `RegisterAmxDataspaceV1` is accepted in genesis or from an authority holding `CanSetParameters`, anchored at a canonical `ValidatorEpochContextV1` within the result-preimage bounds. (f) A native participant is installed exactly once by its signed private genesis, binding its signed parent network and complete global chain label to the canonical signed global genesis plus its genuine H2 carrier. The sole native prefix verifier reconstructs authority, validates Global root ownership and the exact instance, and authenticates genesis `R` from H2's exact quorum. The participant's original State pool retains both full canonical source frames, complete current/previous authority and every exact monetary escrow. Allocation admission of a decoded snapshot grants no execution capability; original genesis/journal replay remains required. (g) The native transfer host accepts a positive same-dataspace ordinary non-retail numeric leg owned by the signed transaction authority. Enrolled-wallet legs and registered retail monetary assets record `Prepared No` before any principal, maintenance or payment effect; local decoder/allocation refusal is an unfinished attempt and never `No`. Supporting retail AMX requires the original signed customer assessment and exact frozen fee/payment obligations in the funded escrow; a permissionless settlement relayer cannot supply them. A `Yes` uses dedicated non-signing custody and only an authenticated global Commit or Abort closes it. Each daemon supervises its independently signed root State and mandatory native context archive. Managed bootstrap retains the original authenticated G1/H2 source. Explicit administrative parent registration preserves its original signer, fees, deadline and signed wire; only independently verified original Global execution supplies a terminal success or rejection. Remaining S6 work (`TODO(S6)` in `iroha_core::sumeragi::amx`): current-source managed lifecycle qualification, complete outbound proof custody, durable validator relaying of pending proofs (§11 item 4), authenticated complete-State restoration and whole-network native monetary qualification. Each root executor persists complete write sets in its mandatory native context archive; `iroha_core::sumeragi::amx::amx_record_proof` authenticates a historical carrier and its full write root before constructing record proofs. Portable proof graphs and tree scratch retain their original finite pool; the same authenticated carrier/archive job can detach from its State view without rebuilding acquired fields. Complete historical-prefix, decoder and outbound transport custody remain open. | `iroha_data_model::sumeragi_amx`, `iroha_data_model::isi::sumeragi_amx`, `iroha_core::sumeragi::amx` |
+| E58 | AMX on the global chain (§11; node application) | (a) A record is a World write of the block that creates it under the reserved execution-witness key `0xD9 ‖ kind ‖ x` (one key per kind and transaction on an instance), proven by the sparse-Merkle path in `R`'s ordinary-write root; E51's layout is unchanged, and building a path needs the block's complete write set (the mandatory lane-state write included). (b) `G` admits a `Begin` only if every participant is registered, `b < d ≤ b + 7 200`, and the signed expiry follows Begin by at most 7 201 original genesis cadences. It keeps at most 4 096 pending transactions and 256 registered dataspaces. Relayed proofs of unknown or decided transactions are ignored without touching the state. The deadline step runs after the block's transactions, so a `Yes` relayed in block `d + 1` is recorded but cannot commit; all deadline records must be accepted before pending entries are pruned, and any local record refusal preserves the original pending source and typed cause for retry; a transaction leaves the state in the first block above `d` or at or after the signed expiry. Both bounds belong to `x`, so the transaction cannot begin again. (c) A participant rejects a `Prepare` once it has verified a `G` block above `d`, and on that condition drops its prepared entries except an unsettled `Yes` escrow (which only its decision proof closes); it drops held decisions 7 200 heights after their decision height. No valid `Prepare` of a dropped transaction can follow, and its decision proof is then only held. (d) The tracker checks a certificate with `Verifier::verify_qc` under the tracked epoch's proof-of-possession-verified BLS keys, as the portable finality proofs do; its epoch window also requires the header's epoch to contain the height, so a committee never certifies a height of a later epoch. (e) `RegisterAmxDataspaceV1` is accepted in genesis or from an authority holding `CanSetParameters`, anchored at a canonical `ValidatorEpochContextV1` within the result-preimage bounds. (f) A native participant is installed exactly once by its signed private genesis, binding its signed parent network and complete global chain label to the canonical signed global genesis plus its genuine H2 carrier. The sole native prefix verifier reconstructs authority, validates Global root ownership and the exact instance, and authenticates genesis `R` from H2's exact quorum. The participant's original State pool retains both full canonical source frames, complete current/previous authority and every exact monetary escrow. Allocation admission of a decoded snapshot grants no execution capability; original genesis/journal replay remains required. (g) The native transfer host accepts a positive numeric leg within the bank's data space only with a current direct owner-issued `CanPrepareAmx` grant to the signed carrier authority for the exact transaction and debit. The transaction commits to the complete `AmxTransferLegV1`, including the required `retail_assessment` field. The governed payment asset requires the owner's current exact quote even for a zero fee. Other assets require an absent quote. Missing, stale, mismatched or unaffordable quotes yield `Prepared No` before any principal, maintenance or payment effect. Local decoder or allocation refusal preserves the original attempt for retry. The original payer and beneficiary determine identity-wide DAY admission. Funding debits DAY usage once and locks principal plus quoted fee in dedicated non-signing custody. A pending Yes reserves the original monthly allowance position, earning history and both possible credits. Only authenticated global Commit delivers principal and collects the frozen fee for its original earning month. Authenticated Abort refunds the total and consumes no monthly payment. Neither outcome debits DAY usage again. Each daemon supervises its independently signed root State and mandatory native context archive. Managed bootstrap retains the original authenticated G1/H2 source. Explicit administrative parent registration preserves its original signer, fees, deadline and signed wire; only independently verified original Global execution supplies a terminal success or rejection. Remaining S6 work (`TODO(S6)` in `iroha_core::sumeragi::amx`): current-source managed lifecycle qualification, complete outbound proof custody, durable validator relaying of pending proofs (§11 item 4), authenticated complete-State restoration and whole-network native monetary qualification. Each root executor persists complete write sets in its mandatory native context archive; `iroha_core::sumeragi::amx::amx_record_proof` authenticates a historical carrier and its full write root before constructing record proofs. Portable proof graphs and tree scratch retain their original finite pool; the same authenticated carrier/archive job can detach from its State view without rebuilding acquired fields. Complete historical-prefix, decoder and outbound transport custody remain open. | `iroha_data_model::sumeragi_amx`, `iroha_data_model::isi::sumeragi_amx`, `iroha_core::sumeragi::amx` |
 
 ### E.3 Simulator and verification
 
@@ -5620,7 +6520,7 @@ references and `// SPEC:` markers resolve against (checked by `crates/iroha_sume
 | E32 | F4, F34 slow executors | A slow executor delays only its Prepare (a Commit needs no execution), so P2's "one gap per `n` heights" is not claimed for it; F4 and F34's pending-execution variant check progress, not P2. | `sim::scenarios::f34` |
 | E33 | O3 in-flight reuse | The fake driver reuses a cached post-state whose commitment equals the certified result and otherwise re-executes at once; reusing an execution still in flight is a performance property checked only by the §13.5 production-driver conformance (`iroha_core` driver tests `commit_during_execution_executes_once`, `commit_answers_a_queued_execution`). | `sim::world::apply_block` |
 | E34 | O-LIVE accounting | The precondition "`≥ q` honest, running members able to sign" (an unanchored member counts as faulty until it anchors, an abstaining one at its heights) is evaluated every 50 virtual ms; O-LIVE windows restart when it holds again. | `sim::oracle::check_live` |
-| E35 | §13.4 meta-check | Every registered MS/ML, MA, ME, MR and MX mutation has a current-source `cfg(sumeragi_mutation = "<ID>")` switch. `build.rs` enables it only with the `mutation-testing` crate feature; production builds cannot be mutated. `scripts/sumeragi_mutation_gate.py` runs the unmutated baseline, each mutation's named deterministic tests and its listed randomized scenarios at 200 seeds. `--strict` requires a named test to kill every mutation; a scenario-only kill does not satisfy §13.4. Every named filter must execute, and a kill requires a normally completed test harness reporting an actual failed test; missing or ignored tests, process crashes and timeouts are gate errors. `.github/workflows/nightly_sumeragi.yml` runs the strict gate and, separately, every simulator fault scenario at 10 000 seeds, retaining the gate report and logs. `pytests/scripts/test_sumeragi_mutation_gate.py` checks that registered switches and named tests still exist, and verifies owner selection, strict result classification and the Core test-build guard. A separate nightly Core job uses `--core --strict --fast` for HC rules; Core selectors cannot enable protocol mutations. The gate records the complete nonignored workspace manifest and branch before any work and after every owned child closes naturally. Unchanged dirty candidates and detached CI checkouts are permitted; cheap work-item boundary checks reject branch changes, conflicts and unfinished Git operations. Any source observation failure invalidates the campaign even if all native mutations were killed. These are persistent-drift observations, not an immutable source seal or proof of Cargo input consumption. Full manifest hashing occurs twice per campaign and does not replenish native step deadlines. These implemented controls define the qualification requirement; only completed reports for the current candidate establish its result. | `build.rs`, `scripts/sumeragi_mutation_gate.py`, `.github/workflows/nightly_sumeragi.yml` |
+| E35 | §13.4 meta-check | Every registered MS, ML, ME, MR and MX mutation has a current-source `cfg(sumeragi_mutation = "<ID>")` switch. `build.rs` enables it only with the `mutation-testing` crate feature; production builds cannot be mutated. `scripts/sumeragi_mutation_gate.py` runs the unmutated baseline, each mutation's named deterministic tests and its listed randomized scenarios at 200 seeds. `--strict` requires a named test to kill every mutation; a scenario-only kill does not satisfy §13.4. Every named filter must execute, and a kill requires a normally completed test harness reporting an actual failed test; missing or ignored tests, process crashes and timeouts are gate errors. `.github/workflows/nightly_sumeragi.yml` runs the strict gate and, separately, every simulator fault scenario at 10 000 seeds, retaining the gate report and logs. `pytests/scripts/test_sumeragi_mutation_gate.py` checks that registered switches and named tests still exist, and verifies owner selection, strict result classification and the Core test-build guard. A separate nightly Core job uses `--core --core-profile test --jobs 1 --strict --fast` for HC rules; Core selectors cannot enable protocol mutations. The gate records the complete nonignored workspace manifest and branch before any work and after every owned child closes naturally. Unchanged dirty candidates and detached CI checkouts are permitted; cheap work-item boundary checks reject branch changes, conflicts and unfinished Git operations. Any source observation failure invalidates the campaign even if all native mutations were killed. These are persistent-drift observations, not an immutable source seal or proof of Cargo input consumption. Full manifest hashing occurs twice per campaign and does not replenish native step deadlines. These implemented controls define the qualification requirement; only completed reports for the current candidate establish its result. | `build.rs`, `scripts/sumeragi_mutation_gate.py`, `.github/workflows/nightly_sumeragi.yml` |
 | E42 | Executor and adversary models of E41 | The fake executor optionally aborts a discarded running job and answers `Cancelled` at once (`Profile::abort_discarded`; O4 allows either), and non-empty payloads may carry extra latency that the builder's `exec_budget` estimate does not foresee (`Profile::exec_nonempty`), both used by F15 variant 5 (F15 seeds now cycle over six variants). `Strategy::LateLeader` delivers view-0 proposals, or their bodies, as late as the view still commits, timed from the attacker's `t_enter` (a simulator-only observation, `Core::round_entered_at`) and the lowest honest start level (F36). | `sim::driver::Executor::discard`, `sim::scenarios::{f15, f36}`, `sim::byz::Strategy::LateLeader` |
 | E39 | specification traceability and quorum consistency | `tests/spec.rs` checks that every `§` reference, Appendix E citation and `// SPEC:` marker in the crate resolves in this file, and that the specification's quorum examples match the implementation. Protocol behavior remains covered by deterministic simulator scenarios and the §13.4 mutation gate. | `tests/spec.rs` |
 | E46 | Host seam (§13.5) | The world drives each replica through `sim::host::Host` (ingress lanes, core, O2 barrier); `FakeHost` is the former in-world fake driver, moved behind the trait without behavioural change (the `Io` write device lost its barrier to `sim::driver::Barrier`). A scenario chooses its host with `Scenario::host`; `sim::tests::host_seam_runs_a_wrapped_host` runs a delegating wrapper through F9 and F13 (crash churn) and checks identical results. | `sim::host`, `sim::world::World::process` |
@@ -5628,8 +6528,9 @@ references and `// SPEC:` markers resolve against (checked by `crates/iroha_sume
 | E50 | Driver queues and apply sequencing in the simulator (§13.5) | O-MEM also bounds the queues of a host that owns its scheduling (`Host::backlog`, `sim::host::BacklogBound`: 4 096 held effects and 64 MiB of their payload, one queued record per key, queued bodies only at unapplied heights and within the §8.4 per-height payload, 128 executor operations other than `Execute`s, two serving requests per peer plus eight). The world keeps the post-state a `Prepare` made ready (`sim::driver::Executor::prepared`) as a single live overlay: any other executor operation drops it and a `Commit` without it fails the run, so a driver that interleaves work between prepare and commit is caught. The `iroha_core` conformance adds a replica whose writes all fail for 20 s. | `sim::host::{Backlog, BacklogBound}`, `sim::oracle::observe_core`, `sim::world::perform_op` |
 | E59 | Toy AMX application (F31, O-AMX, §11) | Instance 0 is `G`, every other instance a dataspace. The application runs inside each block's execution over the parent's application state (memoised by `(instance, R)`), and an AMX world certifies `R = H(TAG ‖ R_base ‖ H(records))` with `R_base` the plain simulator result, so a record proof is the header, the `CommitQC` and `(R_base, records)`; worlds without the application keep `R = R_base`. The last block of each epoch (a committee-schedule entry) records the next epoch's context, which is the handoff proof; trackers are anchored at each instance's genesis context. Inputs are workload-format transactions naming an entry of an input registry (proofs are not serialized). Relayers run on chosen machines, resubmit every second until the effect is committed at their own replica of the target, lose their jobs when down or crashed and rebuild them from the committed chain, and delay each prepare relay by up to 4 s and each settlement relay by up to 6 s (per transaction, from its id: `G` sometimes decides before a participant prepares, which then holds the decision, and a participant sometimes verifies `G` blocks above `d` while its `Yes` escrow still waits for the decision); a forging relayer also submits every vote and decision with the record flipped. O-AMX runs every 100 virtual ms over the reference chains and once at the end. | `sim::amx`, `sim::scenarios::f31` |
 | E61 | Host frames (§13.5, §12.8) | A host that owns its scheduling sends opaque frames (`sim::host::Op::Frame` with a `HostFrame`, received through `Host::receive_frame`); the world carries them like messages of their class (NIC bandwidth, delay, loss, duplication, partitions) without reading them, and the network adversary does not rewrite them. The production kernel's availability frames travel so in the §13.5 conformance runs; the fake driver sends none. | `sim::host::{Op, HostFrame}`, `sim::world` |
-| E62 | F35 sparse local work (§8.1, §13.3) | The 100-seed sweep failed F35 seeds 6, 31, 78 and 87 (all `n = 22`): the progress check kept from the heartbeat era (8 heights in 120 s) and O-TXP's sanity check (half of the transactions older than 20 s committed) are not implied once leaders propose only nonempty work (§6.10). With the `f + 1` holders placed at random, up to `2f` workless leaders precede the first holder in a height's rotation and each failed view's timer grows ×1.5 up to `T_max` (§9.1): at `n = 22` one height may take 310 s (seed 6: views 0–7 of height 1, 129 s, had no holder leader; the other seeds lost views the same way, and no view `≥ 1` led by a holder failed). F35 checks the leader-turn bound (`Perf::LeaderTurns`) instead, from §6.10, §8.2 L1, L2, L4 and §9.1: with `v*(h)` the first view `≥ 1` whose leader (ground-truth topology) is a running holder, no honest replica passes `v*(h)` at an uncommitted height, and each commits `h` within `Σ_{v ≤ v*(h)} (P(v) + T(min(level_cap, s + v)) + σ + Δ)` of entering it (+3 % for drift), `s` the highest start level reported at `h`. A holder has work in any view `≥ 1`: the next transaction reaches it within the workload interval (`≤ 9 s`) of the parent's build, before view 1 ends (`P(0) + T(0) + P(1) + T(1) ≥ 10.4 s`, asserted by the scenario). O-TXP then requires each transaction in a block of the second height first committed after its submission (that block is built after the submission by a holder from its whole queue) instead of the 20-s check. The run lasts until heights 1 and 2 are due by the bound (no demotions yet, §2.1; start levels 0 and at most 1), at least 120 s, and requires both. `sim::tests::leader_turns_flags_holders_without_work` shows that the bound catches holders whose builders never return work. | `sim::scenarios::f35`, `sim::oracle::check_turns` |
+| E62 | F35 sparse local work (§8.1, §13.3) | The 100-seed sweep failed F35 seeds 6, 31, 78 and 87 (all `n = 22`): the progress check kept from the heartbeat era (8 heights in 120 s) and O-TXP's sanity check (half of the transactions older than 20 s committed) are not implied once leaders propose only nonempty work (§6.10). With the `f + 1` holders placed at random, up to `2f` workless leaders precede the first holder in a height's rotation and each failed view's timer grows ×1.5 up to `T_max` (§9.1): at `n = 22` one height may take 310 s (seed 6: views 0–7 of height 1, 129 s, had no holder leader; the other seeds lost views the same way, and no view `≥ 1` led by a holder failed). F35 checks the leader-turn bound (`Perf::LeaderTurns`) instead, from §6.10, §8.2 L1, L2, L4 and §9.1: with `v*(h)` the first view `≥ 1` whose leader (ground-truth topology) is a running holder, no honest replica passes `v*(h)` at an uncommitted height, and each commits `h` within `Σ_{v ≤ v*(h)} (P(v) + T(min(level_cap, s + v)) + σ + Δ)` of entering it (+3 % for drift), `s` the highest start level reported at `h`. A holder has work in any view `≥ 1`: the next transaction reaches it within the workload interval (`≤ 9 s`) of the parent's build, before view 1 ends (`P(0) + T(0) + P(1) + T(1) ≥ 10.4 s`, asserted by the scenario). O-TXP then requires each transaction in a block of the second height first committed after its submission (that block is built after the submission by a holder from its whole queue) instead of the 20-s check. The run lasts until heights 1 and 2 are due by the bound (no demotions yet, §2.1; start levels 0 and at most 1), at least 120 s, and requires both. A height whose first holder turn is beyond view `f` names more than `f` workless leaders and demotes nobody (§2.1); one within the first `f` views demotes its workless leaders. `sim::tests::leader_turns_flags_holders_without_work` shows that the bound catches holders whose builders never return work. | `sim::scenarios::f35`, `sim::oracle::check_turns` |
 | E63 | F4 slow executors (§9.1, E32) | The 1000-seed sweep failed F4 seeds 163, 455, 675 and 799 (all `n = 22`, 6–7 heights in 40 s against 8): the fake builder prices a payload at its own machine's execution cost, so F4's slow executor (`exec_base` 1.5 s, above `exec_budget` = 750 ms at `n = 22` and 500 ms at `n ≤ 7`) fitted no transaction and, since leaders propose only nonempty work (§6.10), led like a silent member besides F4's silent ones (seed 163: views 0 and 1 of height 6, 12.9 s, led by its two slow executors). `exec_budget` is a calibrated estimate (§9.1) and E32 models F4's slow members as delaying only their Prepare, so their builders no longer price that slowness into payloads (`exec_per_kib: 0`, as for F15's and F34's slow executors). | `sim::scenarios::f04` |
+| E65 | Own history (§12.5 SR46, §7.4 rules 5–6, §1.3); external review, rollback fence | A node restored from an image (records, installation log and block store together) passes R1-R6: its records match its block store and rule 3 sees the log it was written with. SR46 adds the only check the node can make without external state: a verified signature of its signing key that its record does not cover proves the rollback (or the key signing elsewhere). It runs before §6.1 rules 2-4 so that the uncovered certificate is never used, verifies at most one uncovered own claim per message admitted by the driver (before the handler’s rate and request checks) and is limited to the signing key at heights `h` and `h + 1`, where R2 and R6 guarantee that no honest pre-loss signature exists. It is opportunistic and does not shrink the fault model: the node stays one of the `f` faults, and the remedy is §7.4 rule 5 or a key rotation. The native driver records the contradiction before publishing the halt and refuses that active key on restart (§7.4 rule 6). TODO(U4): distinguish the public halt reason across telemetry and SDKs. | `machine::history`, `machine::intake::on_message` |
 
 ### Native control-witness qualification boundary
 
@@ -5647,7 +6548,7 @@ limit of every admissible chain, and at the node's admitted bounds (at most 31 v
 bounded by the requested `sync_max_bytes` instead (§6.9 rule 4). Transports decode these frames
 within their class caps; `FRAME_OVERHEAD` is a configuration allowance, never a per-frame charge.
 Control-class frames (votes, certificates, timeouts, status, requests and application control)
-are at most 19,303 canonical bytes at the generic core bounds (a status with full certificates);
+are at most 434,322 canonical bytes at the generic core bounds (a status with full certificates);
 a node refuses to start with a control topic cap below the complete P2P frame of the longest.
 In-memory sync and held-effect bounds count the full inline capacity even for an empty witness.
 

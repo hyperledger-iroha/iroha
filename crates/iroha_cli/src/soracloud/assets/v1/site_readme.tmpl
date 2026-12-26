@@ -26,14 +26,12 @@ iroha app sorafs toolkit pack ./dist \
 
 ## Register and bind on SoraDNS
 
-Use the pack report to recover the chunk digest and then register the pin
-alongside the public alias binding.
+Register the packed manifest with the public alias binding. The command reads the
+chunk digest from the manifest.
 
 ```bash
-export CHUNK_DIGEST=$(jq -r '.chunk_digest_sha3_256' ../sorafs/site_pack_report.json)
-iroha app sorafs pin register \
+iroha --config "$HOME/private/client.toml" --fee-payer authority app sorafs pin register \
   --manifest ../sorafs/site_manifest.to \
-  --chunk-digest "$CHUNK_DIGEST" \
   --alias-namespace soradns \
   --alias-name __SORACLOUD_DNS_HOST__ \
   --alias-proof ../sorafs/__SORACLOUD_SERVICE_NAME___alias_proof.bin

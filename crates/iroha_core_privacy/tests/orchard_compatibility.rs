@@ -32,13 +32,14 @@ use sha2::{Digest as _, Sha256};
 
 #[test]
 fn orchard_compatibility_v1_catalog_row_preserves_profile_identity() {
-    let catalog = compiled_privacy_profile_catalog_v1().expect("historical v1 catalog");
+    let catalog = compiled_privacy_profile_catalog_v1().expect("compiled v1 catalog");
     assert_eq!(catalog.version, 1);
     assert_eq!(catalog.protocols.len(), 12);
-    // Captured before the Ironwood extension from the deployed-equivalent source.
+    // The catalog includes the Orchard and IPS1 verifier and manifest
+    // digests, which both bind their reserve account's commitment schema.
     assert_eq!(
         hex::encode(Sha256::digest(norito::encode_canonical(&catalog).unwrap())),
-        "796ee6ea8e9e4810f10e4b38259f09861bd3b3da094cd2c2eb959ad259aee0bd"
+        "a51f41e7628625e0abf3acf1fa5da6f55e9e76b496c02e31381988cae449f35b"
     );
     let row = catalog.protocols[8];
     assert_eq!(
@@ -51,7 +52,7 @@ fn orchard_compatibility_v1_catalog_row_preserves_profile_identity() {
     assert_eq!(
         profile,
         compiled_privacy_profile_v1(PrivacyRuntimeProtocolIdV1::OrchardHalo2ActionsV1)
-            .expect("historical Orchard profile")
+            .expect("compiled Orchard profile")
             .snapshot(),
     );
     assert_eq!(
@@ -63,17 +64,16 @@ fn orchard_compatibility_v1_catalog_row_preserves_profile_identity() {
             hex::encode(profile.engine_manifest_digest.as_bytes()),
         ],
         [
-            // Deployed baseline evidence supplied by Claude on 2026-10-31: Taira
-            // a660d601 (local tree cade8d5a) matches 89b71821 privacy sources and
-            // Cargo.lock by blob OID: Orchard 0.16.0 / Halo2 0.4.1. Earlier goldens
-            // predated those dependency upgrades; these values freeze deployed identities.
+            // The account migration leaves the parameters and statement
+            // unchanged. The verifier and manifest bind the new bootstrap.
             "d53bdf99bb4a112d018efccfd949579d1bd917b5fef086b918594033b29eee43",
             "2c2d3d4f1901a1067a5653b1e3770c9e99b05dd1ebbdddb1e69cc321174ff02a",
-            "0c1d3ba20ea6ae8f3c49474342d3db39d9bc13edb7f1d849be220ae1312d6688",
+            "ffbd6495ec0241b1a442334a2638d79ad3150789713988bd76747d06f88a9809",
             "2141dd88d579b2460cfb0f79f230bfb2f71663364d8700c8e7e6b3e8f57c5a2a",
-            "9f981ac374079e1411925f2795cc10c76b71b27dc52536fa56a1a5634754ac91",
+            "5c12a884e7c02e6441576b0d08e6560d3b8524f491237eddf8854a12302a4ae1",
         ],
-        "existing Orchard profile identities must remain byte-for-byte unchanged",
+        "the compiled Orchard profile identities must equal the pinned values; re-pin one only \
+         for a deliberate change and state its reason above",
     );
     assert_eq!(
         profile.proof_system_id,
@@ -86,10 +86,10 @@ fn orchard_compatibility_v1_catalog_row_preserves_profile_identity() {
             max_action_count: 2
         }),
     );
-    let bytes = norito::encode_canonical(&row).expect("historical capability row");
+    let bytes = norito::encode_canonical(&row).expect("compiled capability row");
     assert_eq!(
         norito::decode_canonical::<PrivacyCompiledProfileCatalogRowV1>(&bytes)
-            .expect("restore historical capability row"),
+            .expect("restore compiled capability row"),
         row,
     );
 }

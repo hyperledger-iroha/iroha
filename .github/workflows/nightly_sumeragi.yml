@@ -2,7 +2,7 @@ name: Nightly Sumeragi Qualification
 
 # Sumeragi qualification (specs/sumeragi.md §13, specs/sumeragi_goals.md S1): every fault
 # scenario of the deterministic simulator at 10 000 seeds, and the §13.4 mutation gate with every
-# mutation killed by its named test.
+# mutation killed by its named test. The paid AMX suite also runs on three real roots.
 
 on:
   schedule:
@@ -42,10 +42,79 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-on-failure: "true"
+      - name: Discover the release simulator and signer tests
+        run: cargo test --locked -p iroha_sumeragi --release --features sim --lib -- --list --format terse > sumeragi-inventory.txt
       - name: Run every fault scenario at 10 000 seeds
+        shell: bash
         env:
           SUMERAGI_SIM_SEEDS: "10000"
-        run: "env -u SUMERAGI_SIM_SEED -u SUMERAGI_SIM_SEED_BASE cargo test --locked -p iroha_sumeragi --release --features sim --lib -- sim::"
+          CARGO_TERM_COLOR: never
+        run: "env -u SUMERAGI_SIM_SEED -u SUMERAGI_SIM_SEED_BASE -u RUST_TEST_NOCAPTURE cargo test --locked -p iroha_sumeragi --release --features sim --lib -- sim:: --show-output 2>&1 | tee sumeragi-simulator.log"
+      - name: Reconcile scenario and seed counts
+        if: ${{ !cancelled() }}
+        run: python3 scripts/sumeragi_simulator_receipt.py sumeragi-simulator.log --inventory sumeragi-inventory.txt
+      - name: Check durable signing and signed RS16 refusal
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          env -u RUST_TEST_NOCAPTURE cargo test --locked -p iroha_sumeragi --release --features sim --lib -- \
+            machine::tests::signing:: availability::artifact::tests::det_signing_refusal_ --show-output \
+            | tee sumeragi-signing.log
+          python3 scripts/sumeragi_simulator_receipt.py sumeragi-signing.log --inventory sumeragi-inventory.txt --signing
+      - name: Check the full idle interval
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          env -u RUST_TEST_NOCAPTURE cargo test --locked -p iroha_sumeragi --release --features sim --lib -- \
+            --ignored --exact sim::tests::f22_idle_chain_100k_intervals --show-output \
+            | tee sumeragi-idle.log
+          python3 scripts/sumeragi_simulator_receipt.py sumeragi-idle.log --inventory sumeragi-inventory.txt --idle
+      - name: Retain the simulator transcript
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sumeragi-simulator-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            sumeragi-inventory.txt
+            sumeragi-simulator.log
+            sumeragi-signing.log
+            sumeragi-idle.log
+          if-no-files-found: error
+          retention-days: 14
+
+  native_amx_network:
+    needs: ci_image
+    name: Paid AMX across three roots, recovery and committee rotation
+    runs-on: [self-hosted, Linux, iroha2]
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 480
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+      - name: Run all AMX cases including the disposable crash probes
+        shell: bash
+        env:
+          VERGEN_GIT_SHA: ${{ github.sha }}
+        run: |
+          set -o pipefail
+          python3 scripts/native_amx_network.py | tee native-amx.log
+      - name: Retain AMX test verdicts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-amx-${{ github.run_id }}-${{ github.run_attempt }}
+          path: native-amx.log
+          if-no-files-found: error
+          retention-days: 14
 
   mutation_gate:
     needs: ci_image
@@ -199,6 +268,37 @@ jobs:
           path: |
             target/sumeragi-sdk-mutants/report.json
             target/sumeragi-sdk-mutants/logs
+          if-no-files-found: warn
+          retention-days: 14
+
+  payment_mutation_gate:
+    needs: ci_image
+    name: Payment workflow mutations (§13.4)
+    runs-on: [self-hosted, Linux, iroha2]
+    container:
+      image: ${{ needs.ci_image.outputs.image }}
+    timeout-minutes: 480
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+      - name: Kill every registered payment workflow rule with its named test
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: python3 scripts/sumeragi_mutation_gate.py --payment --jobs 1 --strict
+      - name: Upload the payment workflow gate report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sumeragi-payment-mutation-gate-${{ github.run_id }}
+          path: |
+            target/sumeragi-payment-mutants/report.json
+            target/sumeragi-payment-mutants/logs
           if-no-files-found: warn
           retention-days: 14
 

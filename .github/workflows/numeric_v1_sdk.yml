@@ -19,9 +19,19 @@ permissions:
 jobs:
   rust-fixture-source:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Reserve capacity for the Core build
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          python3 -I -S ci/provision_hosted_build_swap.py
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -38,40 +48,77 @@ jobs:
           cargo test --locked -p ivm --lib
           exact_json_getters_accept_only_canonical_strings_through_core_host
       - name: Verify exact JSON getters through the production ledger host
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: >-
           cargo test --locked -p iroha_core --lib
           exact_json_getters_accept_only_canonical_strings_through_ledger_host
 
   javascript:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: javascript/iroha_js
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: numeric-v1-sdk-js
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: javascript/iroha_js/package-lock.json
       - run: npm ci --ignore-scripts
+      - name: Prime locked Cargo dependencies for the offline native build
+        working-directory: ${{ github.workspace }}
+        run: cargo fetch --locked
+      - name: Build the native binding that validates account addresses
+        run: >-
+          env -u CARGO_PROFILE_DEV_DEBUG -u CARGO_BUILD_WARNINGS
+          CARGO_BUILD_JOBS=1
+          CARGO_INCREMENTAL=0
+          CARGO_NET_OFFLINE=true
+          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target"
+          IROHA_JS_CARGO_LOCKFILE_PATH="${GITHUB_WORKSPACE}/Cargo.lock"
+          IROHA_JS_CARGO_PATH="$(rustup which --toolchain 1.99.1 cargo)"
+          RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
+          RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
+          npm run build:native
       - name: Build the published distribution
         run: npm run build:dist
       - name: Verify pure source numeric paths
         run: node --test test/numericV1.test.js
-      - name: Verify the complete canonical transaction fixture corpus
-        run: node --test test/transactionFixturesParity.test.js
+      - name: Verify the shared contract boundary and complete canonical fixture corpus
+        # One file for each call: Node exits 0 when only some of several files exist.
+        run: |
+          node --test test/kotodamaArgumentRecordFixture.test.js
+          node --test test/transactionFixturesParity.test.js
       - name: Verify pure browser numeric paths
         run: >-
-          node --test
-          --test-name-pattern="encodeQuantityNoritoValue enforces the nominal Quantity boundary|root entrypoints expose every declared typed Norito value encoder"
-          test/norito.test.js
+          node scripts/run-named-tests.mjs test/norito.test.js --
+          "encodeQuantityNoritoValue enforces the nominal Quantity boundary"
+          "root entrypoints expose every declared typed Norito value encoder"
+      - name: Verify quantity builder boundaries
+        run: >-
+          node scripts/run-named-tests.mjs test/instructionBuilders.test.js --
+          "smart-contract manifest type declarations reject retired numeric names"
+          "CastPlainBallot native Norito adapter preserves strict fractional Quantity"
+          "retired generic confidential instructions stay absent from builders and codec discriminants"
+      - name: Verify packaged quantity boundaries
+        run: >-
+          node scripts/run-named-tests.mjs test/package_dist.test.js --
+          "package dist quantity builders reject numbers and noncanonical strings"
       - name: Verify exact dynamic-access manifest policies
         run: >-
-          node --test
-          --test-name-pattern="dynamic-access|dynamic access|compiler manifest boundary rejects unknown"
-          test/kotodamaCompiler.test.js
+          node scripts/run-named-tests.mjs
+          test/kotodamaCompiler.test.js test/toriiClient.test.js --
+          "dynamic-access" "dynamic access" "compiler manifest boundary rejects unknown"
 
   javascript-native:
     runs-on: ubuntu-latest
@@ -81,16 +128,20 @@ jobs:
         working-directory: javascript/iroha_js
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Install host-qualified Rust for the authenticated native build
-        shell: bash
-        run: |
-          env -i \
-            HOME="${HOME}" \
-            RUSTUP_DIST_SERVER="https://static.rust-lang.org" \
-            "${HOME}/.cargo/bin/rustup" toolchain install \
-              "1.99.1-x86_64-unknown-linux-gnu" \
-              --profile minimal \
-              --no-self-update
+      - name: Install the host-qualified Rust toolchain
+        working-directory: ${{ github.workspace }}
+        run: >-
+          env -i
+          HOME="${HOME}"
+          RUSTUP_DIST_SERVER="https://static.rust-lang.org"
+          "${HOME}/.cargo/bin/rustup" toolchain install
+          "1.99.1-x86_64-unknown-linux-gnu"
+          --profile minimal
+          --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: numeric-v1-sdk-js-native
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22
@@ -115,39 +166,19 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           CARGO_NET_OFFLINE: "false"
-        run: >-
-          env
-          CARGO_HOME="${RUNNER_TEMP}/iroha-numeric-v1-native-cargo-home"
-          RUSTC="${IROHA_PRIVACY_AUTHENTICATED_RUSTC_PATH}"
-          "${IROHA_PRIVACY_REAL_CARGO}" fetch --locked
+        run: cargo fetch --locked
       - name: Build and publish the authenticated V3 native binding
         run: >-
           env
           PATH="${IROHA_PRIVACY_REAL_CARGO%/cargo}:${PATH}"
-          CARGO_HOME="${RUNNER_TEMP}/iroha-numeric-v1-native-cargo-home"
-          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target"
           IROHA_JS_CARGO_PATH="${IROHA_PRIVACY_REAL_CARGO}"
           RUSTC="${IROHA_PRIVACY_AUTHENTICATED_RUSTC_PATH}"
           RUSTDOC="${IROHA_PRIVACY_AUTHENTICATED_RUSTDOC_PATH}"
           npm run build:native
-      - name: Build the published distribution
-        run: npm run build:dist
-      - name: Verify numeric builders, compiler bridge and shared contract boundary
-        run: >-
-          node --test
-          test/instructionBuilders.test.js
-          test/kotodamaCompiler.native.test.js
-          test/kotodamaArgumentRecordFixture.test.js
-      - name: Verify packaged quantity boundaries
-        run: >-
-          node --test
-          --test-name-pattern="package dist quantity builders reject numbers and noncanonical strings"
-          test/package_dist.test.js
-      - name: Verify Torii dynamic-access manifest policies
-        run: >-
-          node --test
-          --test-name-pattern="dynamic-access|dynamic access"
-          test/toriiClient.test.js
+      - name: Verify native numeric builders and compiler bridge
+        run: |
+          node --test test/instructionBuilders.test.js
+          node --test test/kotodamaCompiler.native.test.js
       - name: Verify final Cargo lock isolation
         if: always()
         working-directory: ${{ github.workspace }}
@@ -161,14 +192,26 @@ jobs:
         working-directory: kotlin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # The Kotlin, Java and .NET jobs build the same bridge into the workspace
+      # target directory, which is the one this action stores.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: numeric-v1-sdk-bridge
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
         with:
           distribution: temurin
           java-version: "21"
           cache: gradle
-      - uses: ./.github/actions/build-sdk-test-bridge
       - run: chmod +x ./gradlew
+      - name: Build the native bridge that validates account addresses
+        working-directory: ${{ github.workspace }}
+        run: >-
+          cargo build --locked -p connect_norito_bridge --lib
+          --no-default-features --features privacy-production-enabled
       - name: Verify Kotlin Numeric V1, quantity builders, and manifest policies
+        env:
+          IROHA_NATIVE_LIBRARY_PATH: ${{ github.workspace }}/target/debug
         run: >-
           ./gradlew :core-jvm:test
           --tests org.hyperledger.iroha.sdk.client.ContractManifestTest
@@ -188,15 +231,24 @@ jobs:
         working-directory: java/iroha_android
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: numeric-v1-sdk-bridge
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
         with:
           distribution: temurin
           java-version: "21"
           cache: gradle
-      - uses: ./.github/actions/build-sdk-test-bridge
       - run: chmod +x ./gradlew
+      - name: Build the native bridge that validates account addresses
+        working-directory: ${{ github.workspace }}
+        run: >-
+          cargo build --locked -p connect_norito_bridge --lib
+          --no-default-features --features privacy-production-enabled
       - name: Verify Java Numeric V1, quantity builders, and manifest policies
         env:
+          IROHA_NATIVE_LIBRARY_PATH: ${{ github.workspace }}/target/debug
           ANDROID_HARNESS_MAINS: org.hyperledger.iroha.android.client.HttpClientTransportTests,org.hyperledger.iroha.android.client.SubscriptionToriiClientTests,org.hyperledger.iroha.android.nexus.UaidJsonParserTests,org.hyperledger.iroha.android.tx.TransactionFixtureManifestTests,org.hyperledger.iroha.android.tx.TransactionPayloadFixtureTests
         run: >-
           ./gradlew :core:test
@@ -206,29 +258,71 @@ jobs:
           --console=plain
 
   swift:
+    # This workflow does not own an authenticated ABI-34 Apple artifact handoff.
+    # The release orchestrator must materialize NoritoBridge.xcframework outside
+    # the checkout, set MOBILE_SDK_APPLE_ARTIFACT_DIR to that canonical directory,
+    # and supply the source/tool identity required by check_mobile_sdk_artifacts.sh.
+    # Missing input fails closed; never use or rebuild dist/NoritoBridge.xcframework.
     runs-on: macos-15
-    timeout-minutes: 360
+    timeout-minutes: 30
+    env:
+      MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT: "1"
+    defaults:
+      run:
+        working-directory: IrohaSwift
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install the pinned macOS host Rust toolchain
+      - name: Bind the canonical mobile Python
+        shell: bash
         run: |
-          rust_toolchain=1.99.1-aarch64-apple-darwin
-          rustup toolchain install "$rust_toolchain" --profile minimal --no-self-update
-      - name: Build the host ABI-33 bridge and run the Swift Debug suite
-        run: python3.12 scripts/test_swift_local.py --jobs 2
-      - name: Retain failed Swift component test logs
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: swift-numeric-v1-component-logs
-          path: |
-            target/qualification/swift-local-*/*.log
-            target/qualification/swift-local-*/capture/cargo.stderr.log
-          if-no-files-found: ignore
-          retention-days: 7
+          mobile_python="$(python3 -I -S -B -c 'import pathlib,sys; print(pathlib.Path(sys.executable).resolve(strict=True))')"
+          [[ "$("$mobile_python" -I -S -B -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" == "3.12" ]]
+          echo "MOBILE_SDK_PYTHON_BINARY=$mobile_python" >> "$GITHUB_ENV"
+      - name: Materialize the authenticated external Apple Cargo lock
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          umask 077
+          source ci/privacy_sdk_cargo_lockfile.sh
+          lock_dir="$RUNNER_TEMP/iroha-mobile-apple-lock"
+          mkdir -m 0700 "$lock_dir"
+          lock_dir="$("$MOBILE_SDK_PYTHON_BINARY" -I -S -B -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$lock_dir")"
+          release_lock="$lock_dir/Cargo.lock"
+          workspace_lock_state="present:$(privacy_sdk_file_seal "$GITHUB_WORKSPACE/Cargo.lock" "$MOBILE_SDK_PYTHON_BINARY")"
+          privacy_sdk_materialize_canonical_cargo_lock \
+            "$GITHUB_WORKSPACE" "$release_lock" "$workspace_lock_state" \
+            "$MOBILE_SDK_PYTHON_BINARY"
+          release_lock="$(IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$release_lock" \
+            privacy_sdk_resolve_cargo_lockfile "$GITHUB_WORKSPACE" "$MOBILE_SDK_PYTHON_BINARY")"
+          echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
+      - name: Authenticate the externally provisioned exact-ABI Swift bridge
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [[ -z "${MOBILE_SDK_APPLE_ARTIFACT_DIR:-}" ]]; then
+            echo "an authenticated external ABI-34 Apple artifact handoff is required" >&2
+            exit 1
+          fi
+          if [[ "$MOBILE_SDK_APPLE_ARTIFACT_DIR" != /* ]]; then
+            echo "the ABI-34 Apple artifact directory must be absolute" >&2
+            exit 1
+          fi
+          case "$MOBILE_SDK_APPLE_ARTIFACT_DIR" in
+            "$GITHUB_WORKSPACE"|"$GITHUB_WORKSPACE"/*)
+              echo "the ABI-34 Apple artifact directory must remain outside the checkout" >&2
+              exit 1
+              ;;
+          esac
+          scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
+      - name: Verify Swift Numeric V1, quantity builders, and manifest policies
+        run: |
+          swift test --filter NumericV1Tests
+          swift test --filter TransactionEncoderValidationTests
+          swift test --filter ToriiQuantityReadbackTests
+          swift test --filter testContractManifestDynamicAccessHints
+          swift test --filter ToriiClientTests/testContractCallBoundaryConsumesSharedRustArgumentRecordFixture
 
   python:
     runs-on: ubuntu-latest
@@ -243,24 +337,20 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: python/iroha_python/requirements-ci.lock
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: numeric-v1-sdk-python
       - name: Install hash-locked Python test dependencies
-        run: |
-          venv="$RUNNER_TEMP/iroha-numeric-python"
-          python -m venv "$venv"
-          "$venv/bin/python" -m pip install \
-            --require-hashes --only-binary=:all: -r requirements-ci.lock
-          echo "VIRTUAL_ENV=$venv" >> "$GITHUB_ENV"
-          echo "$venv/bin" >> "$GITHUB_PATH"
-      - name: Build the current checkout's native Python extension
-        working-directory: python/iroha_native
+        run: >-
+          python -m pip install
+          --require-hashes
+          --only-binary=:all:
+          -r requirements-ci.lock
+      - name: Build the native Python extension
+        working-directory: ${{ github.workspace }}
         env:
           IROHA_PYTHON_SKIP_RUNTIME_LINK: "1"
-        run: >-
-          "$VIRTUAL_ENV/bin/maturin" develop --locked
+        run: |
+          cargo build --locked -p iroha_python_rs --lib --target-dir "$RUNNER_TEMP/norito"
+          install -m 755 "$RUNNER_TEMP/norito/debug/libiroha_python_rs.so" \
+            python/iroha_native/src/iroha_native/_crypto.abi3.so
       - name: Verify Python Numeric V1 fixture and manifest policy parity
         env:
           PYTHONPATH: src:../norito_py/src:..
@@ -280,11 +370,21 @@ jobs:
         working-directory: csharp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: numeric-v1-sdk-bridge
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           dotnet-version: 10.0.403
-      - uses: ./.github/actions/build-sdk-test-bridge
+      - name: Build the native bridge that validates account addresses
+        working-directory: ${{ github.workspace }}
+        run: >-
+          cargo build --locked -p connect_norito_bridge --lib
+          --no-default-features --features privacy-production-enabled
       - name: Verify .NET Numeric V1, quantity builders, and manifest policies
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/debug
         run: >-
           dotnet test --project tests/Hyperledger.Iroha.Sdk.Tests/Hyperledger.Iroha.Sdk.Tests.csproj
           --configuration Release

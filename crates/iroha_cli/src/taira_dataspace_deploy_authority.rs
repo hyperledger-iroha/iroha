@@ -898,25 +898,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn authority_custody_rejects_extra_symlink_hardlink_and_changed_originals() {
-        let root = super::super::tests::private_tempdir();
-        let bundle = Journal::open(&root.path().join("bundle"), true).unwrap();
+    fn custody_fixture(root: &Path) -> (Journal, Inventory) {
+        let bundle = Journal::open(&root.join("bundle"), true).unwrap();
         let inventory = inventory();
         bundle.install("plan.json", b"{}").unwrap();
         bundle
             .install("authority.json", &json::to_vec(&inventory).unwrap())
             .unwrap();
         revalidate_directory(&bundle, &inventory).unwrap();
-        bundle.install("unrelated.json", b"{}").unwrap();
-        assert!(revalidate_directory(&bundle, &inventory).is_err());
-        fs::remove_file(bundle.path.join("unrelated.json")).unwrap();
+        (bundle, inventory)
+    }
+
+    #[test]
+    fn authority_custody_rejects_symlinked_original() {
+        let root = super::super::tests::private_tempdir();
+        let (bundle, inventory) = custody_fixture(root.path());
         let original = bundle.path.join("plan.json");
         let retained = root.path().join("retained.json");
         fs::rename(&original, &retained).unwrap();
         symlink(&retained, &original).unwrap();
         assert!(revalidate_directory(&bundle, &inventory).is_err());
         fs::remove_file(&original).unwrap();
+    }
+
+    #[test]
+    fn authority_custody_rejects_extra_names_hardlinks_and_changed_originals() {
+        let root = super::super::tests::private_tempdir();
+        let (bundle, inventory) = custody_fixture(root.path());
+        bundle.install("unrelated.json", b"{}").unwrap();
+        assert!(revalidate_directory(&bundle, &inventory).is_err());
+        fs::remove_file(bundle.path.join("unrelated.json")).unwrap();
+        let original = bundle.path.join("plan.json");
+        let retained = root.path().join("retained.json");
+        fs::rename(&original, &retained).unwrap();
         fs::hard_link(&retained, &original).unwrap();
         assert!(revalidate_directory(&bundle, &inventory).is_err());
         fs::remove_file(&original).unwrap();

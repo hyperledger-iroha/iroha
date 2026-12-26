@@ -630,6 +630,39 @@ pub fn transfer_log(emitter: [u8; 20], log: &TransferToTairaLogV1) -> EthereumLo
     }
 }
 
+/// A handoff checkpoint and immediately following committee rotation for one EVM emitter.
+#[must_use]
+pub fn rotation_logs(
+    emitter: [u8; 20],
+    installed: &iroha_data_model::sccp::deployment::SccpCommitteePinV1,
+    checkpoint_id: [u8; 32],
+) -> Vec<EthereumLogV1> {
+    use crate::v1::{
+        destination_abi::{TOPIC_CHECKPOINTED, TOPIC_COMMITTEE_ROTATED},
+        hashes::word_u64,
+    };
+    vec![
+        EthereumLogV1 {
+            address: emitter,
+            topics: vec![
+                TOPIC_CHECKPOINTED,
+                word_u64(installed.start_height.saturating_sub(1)),
+            ],
+            data: checkpoint_id.to_vec(),
+        },
+        EthereumLogV1 {
+            address: emitter,
+            topics: vec![TOPIC_COMMITTEE_ROTATED, word_u64(installed.generation)],
+            data: [
+                installed.committee_root,
+                word_u64(installed.until_ms),
+                word_u64(installed.start_height),
+            ]
+            .concat(),
+        },
+    ]
+}
+
 /// `SccpVoided` log of `emitter`.
 #[must_use]
 pub fn voided_log(emitter: [u8; 20], message_id: [u8; 32], nonce: u64) -> EthereumLogV1 {

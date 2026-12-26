@@ -108,7 +108,7 @@ pub fn fi(
 }
 
 /// Read exact FI enrollment without losing the transaction's local decode refusal.
-pub(super) fn fi_with_owner(
+pub(crate) fn fi_with_owner(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
     account: &AccountId,

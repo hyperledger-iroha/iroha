@@ -144,7 +144,12 @@ object IdentifierReceiptCanonicalEncoder {
     @JvmStatic
     internal fun encodePhoneCarrier(carrier: PhoneRetailCanonicalityAttestationV1): ByteArray {
         val out = NoritoEncoder(NoritoCodec.DEFAULT_FLAGS)
-        val p = carrier.payload
+        encodeSizedField(out, PassthroughBytesAdapter, encodePhonePayload(carrier.payload))
+        encodeSizedField(out, SIGNATURE_ADAPTER, decodeHex(carrier.signature, "phone.signature"))
+        return out.toByteArray()
+    }
+
+    internal fun encodePhonePayload(p: PhoneRetailCanonicalityPayloadV1): ByteArray {
         val payload = NoritoEncoder(NoritoCodec.DEFAULT_FLAGS)
         encodeSizedField(payload, PassthroughBytesAdapter, p.networkId.bytes())
         encodeSizedField(payload, PassthroughBytesAdapter, encodePolicyId(p.policyId))
@@ -154,9 +159,7 @@ object IdentifierReceiptCanonicalEncoder {
         encodeSizedField(payload, PassthroughBytesAdapter, TransferWirePayloadEncoder.encodeAccountIdPayload(p.accountId))
         encodeSizedField(payload, U64_ADAPTER, p.issuedAtMs)
         encodeSizedField(payload, U64_ADAPTER, p.expiresAtMs)
-        encodeSizedField(out, PassthroughBytesAdapter, payload.toByteArray())
-        encodeSizedField(out, SIGNATURE_ADAPTER, decodeHex(carrier.signature, "phone.signature"))
-        return out.toByteArray()
+        return payload.toByteArray()
     }
 
     @JvmStatic

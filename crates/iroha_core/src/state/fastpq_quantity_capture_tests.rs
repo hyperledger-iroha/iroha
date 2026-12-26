@@ -437,7 +437,9 @@ fn actual_signed_interleaving_keeps_scoped_lifecycle_and_complete_order_without_
         )
         .unwrap();
     block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let before = REUSED_EFFECT_FRAMES.get();
     block.execute_ordinary_output_plan(&source, None).unwrap();
+    assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 4);
     assert_eq!(
         block.world.assets.get(&alice).unwrap().as_ref(),
         &Quantity::from(11_u32)
@@ -492,6 +494,66 @@ fn actual_signed_interleaving_keeps_scoped_lifecycle_and_complete_order_without_
         candidate.require_complete(),
         Err(QuantityCaptureIssue::IncompleteCoverage)
     );
+}
+
+#[test]
+fn singleton_and_atomic_transfers_keep_distinct_before_and_after_balances() {
+    use iroha_data_model::isi::transfer::{TransferAssetBatch, TransferAssetBatchEntry};
+
+    let (state, alice, bob) = fixture();
+    let entry = |amount: u32| {
+        TransferAssetBatchEntry::with_leg_id(
+            format!("leg-{amount}"),
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+            alice.definition().clone(),
+            amount,
+        )
+    };
+    let (source, call) = source(
+        &state,
+        vec![
+            Transfer::asset_quantity(alice.clone(), 1_u32, BOB_ID.clone()).into(),
+            TransferAssetBatch::new(vec![entry(2), entry(3)]).into(),
+            Transfer::asset_quantity(alice.clone(), 1_u32, BOB_ID.clone()).into(),
+        ],
+    );
+    let (mut block, _recording) = state
+        .block_with_recorded_pristine_carrier_stage(
+            &source,
+            |_| Ok::<(), String>(()),
+            |error| error,
+        )
+        .unwrap();
+    block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let before = SINGLETON_TRANSFER_RESOLUTIONS.get();
+    let frames_before = REUSED_EFFECT_FRAMES.get();
+    block.execute_ordinary_output_plan(&source, None).unwrap();
+    assert_eq!(SINGLETON_TRANSFER_RESOLUTIONS.get() - before, 2);
+    assert_eq!(REUSED_EFFECT_FRAMES.get() - frames_before, 2);
+    let archive = &block.fastpq_quantity_candidate;
+    assert_eq!(archive.issue, None);
+    assert_exact_applied_measurement(archive);
+    let effects = &archive.entries[&call].effects;
+    assert_eq!(effects.len(), 4);
+    let mut paid = 0_u32;
+    for (effect, amount) in effects.iter().zip([1_u32, 2, 3, 1]) {
+        let FastpqExecutionEffectKindV1::Transfer(leg) = &effect.kind else {
+            panic!("expected a transfer");
+        };
+        assert_eq!(leg.source.account, *alice.account());
+        assert_eq!(leg.destination.account, *bob.account());
+        assert_eq!(leg.source.asset, leg.destination.asset);
+        assert_eq!(leg.source.asset.definition, *alice.definition());
+        assert_eq!(leg.source.scope, *alice.scope());
+        assert_eq!(leg.destination.scope, *bob.scope());
+        assert_eq!(leg.amount, Quantity::from(amount));
+        assert_eq!(leg.source_before, Quantity::from(10 - paid));
+        assert_eq!(leg.destination_before, Quantity::from(paid));
+        paid += amount;
+        assert_eq!(leg.source_after, Quantity::from(10 - paid));
+        assert_eq!(leg.destination_after, Quantity::from(paid));
+    }
 }
 
 #[test]
@@ -641,10 +703,41 @@ fn exact_capture_rejects_wrong_prestate_and_checks_actual_poststate_and_incarnat
         .increase_asset_total_amount(alice.definition(), &Quantity::from(2_u32))
         .unwrap();
     assert!(transaction.quantity_post_state_matches(&expected));
+    // Proving this plan's live lifecycle must not mask a malformed tape or
+    // another definition. Optional failure leaves the mandatory verdict intact.
+    let check = |transaction: &StateTransaction<'_, '_>, change| {
+        let effects = [FastpqExecutionEffectV1 {
+            ordinal: 0,
+            authority_digest: Hash::new([]),
+            authorization_context: Hash::new([]),
+            kind: FastpqExecutionEffectKindV1::Mint(change),
+        }];
+        let mut order = QuantityLifecycleOrder::prepare(
+            &effects,
+            transaction.pipeline_ivm_prepared_cache.execution_budget(),
+        )
+        .unwrap();
+        transaction.quantity_post_checks(&expected, Some((&effects, &mut order)))
+    };
+    assert_eq!(check(&transaction, change.clone()), (true, true));
+    assert_eq!(
+        transaction.quantity_post_checks(&expected, None),
+        (true, false)
+    );
+    let mut malformed = change.clone();
+    malformed.amount = Quantity::from(3_u32);
+    assert_eq!(check(&transaction, malformed), (true, false));
+    let mut other = change.clone();
+    other.balance.asset.definition = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("quantity-capture", "universal").unwrap(),
+        "other".parse().unwrap(),
+    );
+    assert_eq!(check(&transaction, other), (true, false));
     transaction
         .world
         .axt_asset_incarnations
         .remove(alice.definition().clone());
+    assert_eq!(check(&transaction, change), (false, false));
     assert!(!transaction.quantity_post_state_matches(&expected));
     assert_eq!(
         transaction.quantity_balance_identity(&alice),
@@ -681,6 +774,110 @@ fn assert_exact_applied_measurement(archive: &QuantityCandidateArchive) {
         archive.entries.len()
     );
     assert_eq!(archive.usage, expected);
+}
+
+#[test]
+fn quantity_tape_context_sizes_match_both_routes_and_execution_kinds() {
+    use iroha_data_model::fastpq::{
+        FastpqSourceExecutionKindV1, FastpqSourceLaneV1, FastpqSourceRouteV1,
+    };
+    use iroha_model_base::topology::LaneId;
+    with_signed_quantity_block(|block, _, _, call| {
+        let tape = &block.fastpq_quantity_candidate.entries[&call];
+        for height in [1, u64::MAX] {
+            let hash = Hash::new(height.to_le_bytes());
+            for route in [
+                FastpqSourceRouteV1::Unrouted,
+                FastpqSourceRouteV1::Lane(FastpqSourceLaneV1 {
+                    lane_id: LaneId::new(if height == 1 { 0 } else { u32::MAX }),
+                    lane_incarnation: hash,
+                }),
+            ] {
+                for kind in [
+                    FastpqSourceExecutionKindV1::ExecutionCall,
+                    FastpqSourceExecutionKindV1::ProtocolPurpose,
+                ] {
+                    let mut context = tape.context;
+                    context.source.height = height;
+                    context.entry.entry_hash = hash;
+                    context.entry.route = route;
+                    context.entry.execution_kind = kind;
+                    context.entry.dataspace_id = DataSpaceId::new(height);
+                    let mut wire = FastpqExecutionEffectsV1 {
+                        context,
+                        effects: Vec::new(),
+                    };
+                    assert_eq!(
+                        QuantityTapeLength::new(context, None).unwrap().bytes(),
+                        Some(norito::encode_canonical(&wire).unwrap().len())
+                    );
+                    let mut measured = QuantityTapeLength::new(context, None).unwrap();
+                    for effect in &tape.effects {
+                        measured = measured
+                            .append(norito::encode_canonical(effect).unwrap().len())
+                            .unwrap();
+                    }
+                    wire.effects.clone_from(&tape.effects);
+                    assert_eq!(
+                        measured.bytes(),
+                        Some(norito::encode_canonical(&wire).unwrap().len())
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn quantity_tape_lengths_reuse_only_unmetered_prefixes_across_varint_boundaries() {
+    with_signed_quantity_block(|block, _, _, call| {
+        let entry = &block.fastpq_quantity_candidate.entries[&call];
+        let mut wire = FastpqExecutionEffectsV1 {
+            context: entry.context,
+            effects: Vec::new(),
+        };
+        // Canonical counts are independent of the enclosing layout.
+        let _ambient = norito::core::DecodeFlagsGuard::enter(0);
+        let mut previous = None;
+        for end in [1_u32, 2, 3, 32, 64, 128, 129] {
+            let mut size = QuantityTapeLength::new(wire.context, previous).unwrap();
+            for ordinal in u32::try_from(wire.effects.len()).unwrap()..end {
+                let mut effect = entry.effects[0].clone();
+                effect.ordinal = ordinal;
+                let framed = norito::encode_canonical(&effect).unwrap().len();
+                size = size.append(framed).unwrap();
+                wire.effects.push(effect);
+            }
+            let expected = norito::encode_canonical(&wire).unwrap().len();
+            assert_eq!(size.bytes(), Some(expected));
+            previous = Some(u64::try_from(expected).unwrap());
+        }
+        assert!(previous.unwrap() > 16_384);
+        assert!(QuantityTapeLength::new(wire.context, Some(0)).is_none());
+        assert!(
+            QuantityTapeLength::new(wire.context, None)
+                .unwrap()
+                .append(0)
+                .is_none()
+        );
+        assert!(QuantityTapeLength::span(usize::MAX).is_none());
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            assert!(QuantityTapeLength::new(wire.context, previous).is_none());
+        });
+        let limits = norito::core::EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        };
+        norito::core::with_bounded_encode_work(limits, || {
+            assert!(QuantityTapeLength::new(wire.context, previous).is_none());
+            Ok(())
+        })
+        .unwrap();
+        let _depth = norito::core::EncodeValueDepthGuard::enter().unwrap();
+        assert!(QuantityTapeLength::new(wire.context, previous).is_none());
+    });
 }
 
 #[test]
@@ -797,9 +994,17 @@ fn body_and_real_pipeline_fee_replace_one_complete_entry_counter() {
         Mint::asset_quantity(2_u32, alice.clone()).into(),
         Transfer::asset_quantity(alice.clone(), 1_u32, BOB_ID.clone()).into(),
     ];
-    let gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
+    let instruction_gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
         .expect("gas quote must complete for this fixture");
-    assert!(gas > 0 && gas < 1_000_000_000);
+    // The first signed input also records Alice's account controller.
+    assert!(state.view().world().account_controller(&ALICE_ID).is_none());
+    let gas = instruction_gas
+        + crate::gas::account_controller_record_gas(
+            &iroha_data_model::account::AccountController::single(
+                ALICE_KEYPAIR.public_key().clone(),
+            ),
+        );
+    assert!(instruction_gas > 0 && gas < 1_000_000_000);
     let fee = Quantity::from(gas);
     let (source, call) = source_with_fee(
         &state,
@@ -1355,12 +1560,13 @@ fn genuine_signed_quantity_effect_capture_bytes() -> Vec<u8> {
     let [seal] = census.entries() else {
         panic!("one complete executed entry")
     };
-    assert_eq!(seal.context, entry.context);
-    assert_eq!(seal.effect_count, 4);
+    assert_eq!(seal.commitment.context(), &entry.context);
+    assert_eq!(seal.commitment.count(), 4);
+    let effects_digest = seal.commitment.digest().unwrap();
     let inputs = census.statement_context(0).unwrap();
     assert_eq!(inputs, original_inputs);
     assert_eq!(
-        seal.effects_digest,
+        effects_digest,
         iroha_data_model::fastpq::execution_effects_digest_v1(entry.wire()).unwrap()
     );
     // The genuine transfer projection retains both occurrences. It must not
@@ -1391,7 +1597,7 @@ fn genuine_signed_quantity_effect_capture_bytes() -> Vec<u8> {
     assert_eq!(leaf.source, entry.context.source);
     assert_eq!(leaf.entry_hash, call);
     assert_eq!(leaf.effect_count, 4);
-    assert_eq!(leaf.effects_digest, <[u8; 32]>::from(seal.effects_digest));
+    assert_eq!(leaf.effects_digest, <[u8; 32]>::from(effects_digest));
     assert_eq!(leaf.slot, inputs.slot);
     assert_eq!(leaf.perm_root, inputs.perm_root);
     assert_eq!(leaf.tx_set_hash, inputs.tx_set_hash);
@@ -1564,6 +1770,61 @@ fn original_signed_owner_typed_writes_and_state_application_match_mv_lineage() {
             block.fastpq_quantity_candidate.require_complete(),
             Err(QuantityCaptureIssue::IncompleteCoverage)
         );
+    });
+}
+
+#[test]
+fn singleton_frame_uses_the_validated_view_and_only_its_exact_ordinal_at_an_unmetered_root() {
+    with_signed_quantity_block(|block, alice, _, call| {
+        let mut transaction = block.transaction();
+        let original = prepare_owned_test_mint(&mut transaction, alice, call);
+        let archive = original.archive.unwrap();
+        let expected = archive.accounting.measurement;
+        let effect = &archive.tape.effects[1];
+        let before = REUSED_EFFECT_FRAMES.get();
+        // Cloning this iterator would let later consumers see a different result.
+        let resolutions = std::cell::Cell::new(0);
+        let kinds = std::iter::once(()).map(|()| {
+            assert_eq!(resolutions.replace(1), 0);
+            Ok(QuantityKindInput::from(&effect.kind))
+        });
+        let prepared = transaction
+            .prepare_quantity_candidate_inputs(&ALICE_ID, call, effect.authorization_context, kinds)
+            .unwrap();
+        assert_eq!(resolutions.get(), 1);
+        let actual = prepared.archive.unwrap();
+        assert_eq!(actual.tape.wire(), archive.tape.wire());
+        assert_eq!(actual.accounting.measurement, expected);
+        assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 1);
+
+        // An unusable measurement must be ignored even if its length is wrong.
+        let replay = |ordinal| {
+            let actual = transaction
+                .prepare_quantity_archive_inputs(
+                    archive.tape.context,
+                    effect.authority_digest,
+                    effect.authorization_context,
+                    Some(MeasuredQuantityFrame { ordinal, bytes: 1 }),
+                    std::iter::once(Ok(QuantityKindInput::from(&effect.kind))),
+                )
+                .unwrap();
+            assert_eq!(actual.accounting.measurement, expected);
+        };
+        replay(effect.ordinal - 1);
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            replay(effect.ordinal);
+        });
+        {
+            let _depth = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            replay(effect.ordinal);
+        }
+        assert_eq!(REUSED_EFFECT_FRAMES.get() - before, 1);
+        drop(transaction);
+        assert_eq!(
+            block.fastpq_quantity_candidate.entries[&call].effects.len(),
+            1
+        );
+        assert_exact_applied_measurement(&block.fastpq_quantity_candidate);
     });
 }
 
@@ -2522,7 +2783,7 @@ fn genuine_wide_decimal_supply_and_transfer_retain_original_values_without_narro
     );
 }
 
-fn with_sealed_quantity_source_census(
+pub(super) fn with_sealed_quantity_source_census(
     action: impl FnOnce(&mut StateBlock<'_>, &SignedBlock, &AssetId, &AssetId),
 ) {
     with_quantity_source_census_before_seal(
@@ -2612,6 +2873,72 @@ fn with_quantity_source_census_before_seal<T>(
 }
 
 #[test]
+fn parallel_quantity_seals_match_serial_order_credit_and_first_refusal() {
+    use super::source_census::{QuantitySourceEntrySeal, TAPE_MEASUREMENTS, seal_entries};
+    with_signed_quantity_block(|block, _, _, call| {
+        let archive = &block.fastpq_quantity_candidate;
+        let context = archive.entries[&call].context;
+        // Mix an actual transfer tape with distinct implicit zero-effect entries.
+        // Cross both the dispatch boundary and several nonaligned worker chunks.
+        let mut inputs: Vec<_> = (0_u32..515)
+            .map(|i| FastpqSourceExecutionEntryV1 {
+                entry_hash: Hash::new(i.to_le_bytes()),
+                ..context.entry
+            })
+            .collect();
+        inputs[129] = context.entry;
+        let budget = iroha_allocation::AllocationBudget::new(
+            inputs.len() * size_of::<QuantitySourceEntrySeal>(),
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let run = |inputs: &[FastpqSourceExecutionEntryV1], pool| {
+            let mut out = ChargedBuffer::new(inputs.len(), &budget).unwrap();
+            let totals = seal_entries(archive, context.source, inputs, &mut out, pool);
+            (totals, out.as_slice().to_vec())
+        };
+        for n in [0, 1, 255, 256, 257, inputs.len()] {
+            let serial = run(&inputs[..n], None);
+            assert!(serial.0.is_ok());
+            assert_eq!(serial.1.len(), n);
+            // A fresh pool cannot run on this caller. Only the first seal
+            // should be measured here when the parallel replay succeeds.
+            let before = TAPE_MEASUREMENTS.get();
+            assert_eq!(run(&inputs[..n], Some(&pool)), serial);
+            assert_eq!(
+                TAPE_MEASUREMENTS.get() - before,
+                if n >= 256 { 1 } else { n }
+            );
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+        inputs.swap(0, 129);
+        assert_eq!(run(&inputs, Some(&pool)), run(&inputs, None));
+        inputs.swap(0, 129);
+        let before = TAPE_MEASUREMENTS.get();
+        {
+            let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+            assert!(run(&inputs, Some(&pool)).0.is_ok());
+        }
+        assert_eq!(TAPE_MEASUREMENTS.get() - before, inputs.len());
+        let before = TAPE_MEASUREMENTS.get();
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+            assert!(run(&inputs, Some(&pool)).0.is_ok());
+        });
+        assert_eq!(TAPE_MEASUREMENTS.get() - before, inputs.len());
+        inputs[93] = context.entry;
+        inputs[93].dataspace_id = DataSpaceId::new(93);
+        inputs[405] = inputs[93];
+        let serial = run(&inputs, None);
+        assert_eq!(serial.0, Err(QuantityCaptureIssue::InvalidFacts));
+        assert_eq!(serial.1.len(), 93);
+        assert_eq!(run(&inputs, Some(&pool)), serial);
+        assert_eq!(budget.reserved_bytes(), 0);
+    });
+}
+
+#[test]
 fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_with_native_bytes() {
     with_sealed_quantity_source_census(|block, source, alice, bob| {
         let super::source_census::QuantitySourceCensusState::Sealed(census) =
@@ -2621,10 +2948,12 @@ fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_w
         };
         assert_eq!(census.entries().len(), 3);
         for (index, row) in census.entries().iter().enumerate() {
-            assert_eq!(row.context.source.network_id, block.network_id);
-            assert_eq!(row.context.source.height, source.header().height().get());
+            let context = *row.commitment.context();
+            let effects_digest = row.commitment.digest().unwrap();
+            assert_eq!(context.source.network_id, block.network_id);
+            assert_eq!(context.source.height, source.header().height().get());
             assert_eq!(
-                row.context.entry.entry_hash,
+                context.entry.entry_hash,
                 Hash::from(
                     source
                         .network_entrypoint_at(index)
@@ -2633,37 +2962,41 @@ fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_w
                 )
             );
             let empty = FastpqExecutionEffectsV1 {
-                context: row.context,
+                context,
                 effects: Vec::new(),
             };
             let wire = block
                 .fastpq_quantity_candidate
                 .entries
-                .get(&row.context.entry.entry_hash)
+                .get(&context.entry.entry_hash)
                 .map_or(&empty, QuantityArchivedEntry::wire);
+            assert_eq!(
+                iroha_data_model::fastpq::FastpqExecutionEffectCommitmentV1::try_from(wire)
+                    .unwrap(),
+                row.commitment
+            );
             let native = norito::encode_canonical(wire).unwrap();
             assert_ne!(
-                row.effects_digest,
+                effects_digest,
                 Hash::new_from_chunks(&[b"fastpq:execution-effects:v1:source|", &native]),
                 "the retired whole-frame digest is not an alias for the ordered commitment"
             );
+            let journal = &block.fastpq_quantity_candidate.commitments;
+            let (original, present) = journal.original(context).unwrap();
+            assert_eq!(present, journal.get(&context.entry.entry_hash).is_some());
             assert_eq!(
-                row.effects_digest,
-                block
-                    .fastpq_quantity_candidate
-                    .commitments
-                    .original(row.context)
-                    .unwrap()
-                    .digest()
-                    .unwrap()
+                row.verify_journal(&block.fastpq_quantity_candidate)
+                    .unwrap(),
+                present
             );
+            assert_eq!(effects_digest, original.digest().unwrap());
             assert_eq!(
-                row.effects_digest,
+                effects_digest,
                 iroha_data_model::fastpq::execution_effects_digest_v1(wire).unwrap()
             );
-            assert_ne!(row.effects_digest, Hash::new(&native));
+            assert_ne!(effects_digest, Hash::new(&native));
             assert_eq!(row.frame_bytes, u64::try_from(native.len()).unwrap());
-            assert_eq!(row.effect_count, u32::from(index == 0));
+            assert_eq!(row.commitment.count(), u32::from(index == 0));
         }
         assert_eq!(
             block.world.assets.get(alice).unwrap().as_ref(),
@@ -2677,6 +3010,36 @@ fn original_quantity_census_retains_ordered_success_empty_and_rejected_sources_w
         assert_eq!(
             block.fastpq_quantity_candidate.require_complete(),
             Err(QuantityCaptureIssue::IncompleteCoverage)
+        );
+    });
+}
+
+#[test]
+fn original_quantity_census_rejects_a_changed_chain_with_the_same_context_and_count() {
+    use iroha_data_model::fastpq::{FastpqExecutionEffectCommitmentV1, FastpqExecutionEffectRefV1};
+    with_sealed_quantity_source_census(|block, _, _, _| {
+        let archive = &block.fastpq_quantity_candidate;
+        let QuantitySourceCensusState::Sealed(census) = &archive.source_census else {
+            panic!("original census retained");
+        };
+        let mut row = census.entries()[0];
+        row.verify_journal(archive).unwrap();
+        let context = *row.commitment.context();
+        let wire = archive.entries[&context.entry.entry_hash].wire();
+        let [effect] = wire.effects.as_slice() else {
+            panic!("one executed transfer")
+        };
+        let mut altered = FastpqExecutionEffectRefV1::from(effect);
+        altered.authorization_context = effect.authority_digest;
+        assert_ne!(altered.authorization_context, effect.authorization_context);
+        let mut replacement = FastpqExecutionEffectCommitmentV1::new(context);
+        replacement.append(altered).unwrap();
+        assert_eq!(row.commitment.context(), replacement.context());
+        assert_eq!(row.commitment.count(), replacement.count());
+        row.commitment = replacement;
+        assert_eq!(
+            row.verify_journal(archive),
+            Err(QuantityCaptureIssue::InvalidFacts)
         );
     });
 }
@@ -2748,6 +3111,11 @@ fn original_quantity_census_reserves_exact_fixed_backing_and_returns_credit_on_r
 {
     use super::source_census::{QuantitySourceCensus, QuantitySourceEntrySeal};
     with_sealed_quantity_source_census(|block, _, _, _| {
+        // Keep the exact allocation for context, ordinal count, byte count and hash.
+        assert_eq!(
+            std::alloc::Layout::new::<QuantitySourceEntrySeal>(),
+            std::alloc::Layout::new::<(FastpqExecutionEffectContextV1, u32, u64, Hash)>(),
+        );
         let entry_bytes = std::alloc::Layout::array::<QuantitySourceEntrySeal>(3)
             .unwrap()
             .size();
@@ -3137,15 +3505,16 @@ fn signed_account_removal_captures_original_supply_first_burn_and_exact_source_c
         };
         assert_eq!(census.entries().len(), 1);
         let row = &census.entries()[0];
-        assert_eq!(row.context.entry.entry_hash, call);
-        assert_eq!(row.effect_count, 1);
+        let effects_digest = row.commitment.digest().unwrap();
+        assert_eq!(row.commitment.context().entry.entry_hash, call);
+        assert_eq!(row.commitment.count(), 1);
         let wire = block.fastpq_quantity_candidate.entries[&call].wire();
         let bytes = norito::encode_canonical(wire).unwrap();
         assert_eq!(
-            row.effects_digest,
+            effects_digest,
             iroha_data_model::fastpq::execution_effects_digest_v1(wire).unwrap()
         );
-        assert_ne!(row.effects_digest, Hash::new(&bytes));
+        assert_ne!(effects_digest, Hash::new(&bytes));
         assert_eq!(row.frame_bytes, u64::try_from(bytes.len()).unwrap());
         // Domain/definition lifecycle and other owner coverage are still incomplete.
         assert_eq!(
@@ -3553,15 +3922,14 @@ fn signed_definition_and_domain_retirement_capture_exact_original_enumeration_an
         };
         let wire = block.fastpq_quantity_candidate.entries[&call].wire();
         let bytes = norito::encode_canonical(wire).unwrap();
+        let commitment = census.entries()[0].commitment;
+        let effects_digest = commitment.digest().unwrap();
+        assert_eq!(commitment.count() as usize, wire.effects.len());
         assert_eq!(
-            census.entries()[0].effect_count as usize,
-            wire.effects.len()
-        );
-        assert_eq!(
-            census.entries()[0].effects_digest,
+            effects_digest,
             iroha_data_model::fastpq::execution_effects_digest_v1(wire).unwrap()
         );
-        assert_ne!(census.entries()[0].effects_digest, Hash::new(bytes));
+        assert_ne!(effects_digest, Hash::new(bytes));
         assert_eq!(
             block.fastpq_quantity_candidate.require_complete(),
             Err(QuantityCaptureIssue::IncompleteCoverage)
@@ -4882,11 +5250,12 @@ fn mandatory_journal_uses_native_typed_effects_independently_of_optional_archive
             );
             transaction.apply();
             block.observe_quantity_block_journals();
-            let journal = block
+            let (journal, present) = block
                 .fastpq_quantity_candidate
                 .commitments
                 .original(original.context)
                 .unwrap();
+            assert!(present);
             assert_eq!(journal.count(), 2);
             assert_eq!(journal.digest().unwrap(), expected);
             assert_eq!(

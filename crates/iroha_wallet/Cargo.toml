@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 iroha = { workspace = true }
+iroha_core_privacy = { workspace = true, default-features = false }
 iroha_fs = { workspace = true }
 iroha_operation_journal = { workspace = true }
 iroha_crypto = { workspace = true, default-features = false, features = ["json", "rand"] }
@@ -34,6 +35,7 @@ url = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+iroha_allocation = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 iroha_test_samples = { workspace = true }

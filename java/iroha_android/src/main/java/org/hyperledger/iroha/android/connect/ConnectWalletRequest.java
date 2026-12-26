@@ -200,6 +200,7 @@ public final class ConnectWalletRequest {
   public byte[] buildApprovePreimage(
       final byte[] walletCiphertext,
       final String accountId,
+      final byte[] accountPublicKey,
       final byte[] permissionsHash,
       final byte[] proofHash)
       throws ConnectProtocolException {
@@ -212,6 +213,7 @@ public final class ConnectWalletRequest {
         appPublicKey,
         walletCiphertext,
         accountId,
+        accountPublicKey,
         permissionsHash,
         proofHash,
         ConnectCrypto.relayAuthHash(sessionId, relayToken));

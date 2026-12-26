@@ -107,7 +107,7 @@ export function createToriiGovernanceNormalizers({
     const hasExpectedLength = expectedBytes === null
       ? literal.length % 2 === 0
       : literal.length === expectedBytes * 2;
-    if (!hasExpectedLength || !/^[0-9a-f]+$/u.test(literal)) {
+    if (!hasExpectedLength || !/^[0-9a-f]+$/.test(literal)) {
       const size = expectedBytes === null
         ? "a non-empty even-length"
         : `exactly ${expectedBytes}-byte`;
@@ -370,7 +370,7 @@ export function createToriiGovernanceNormalizers({
         target.hash_hex,
         `${targetContext}.hash_hex`,
       );
-      if (hashHex.length < 32 || !/^[0-9a-fA-F]+$/u.test(hashHex)) {
+      if (hashHex.length < 32 || !/^[0-9a-fA-F]+$/.test(hashHex)) {
         throw createValidationError(
           ValidationErrorCode.INVALID_STRING,
           `${targetContext}.hash_hex must contain at least 16 bytes of hexadecimal`,
@@ -793,7 +793,7 @@ export function createToriiGovernanceNormalizers({
   }
 
   function normalizeGovernancePlainBallotPayload(input) {
-    const context = "governanceSubmitPlainBallot payload";
+    const context = "draftGovernancePlainBallot payload";
     const record = ensureRecord(input, context);
     rejectGovernancePrivateKeyFieldsDeep(record, context);
     assertSupportedOptionKeys(record, GOVERNANCE_PLAIN_BALLOT_REQUEST_KEYS, context);
@@ -801,32 +801,32 @@ export function createToriiGovernanceNormalizers({
     const payload = {
       authority: ToriiClient._normalizeAccountId(
         record.authority,
-        "governanceSubmitPlainBallot.authority",
+        "draftGovernancePlainBallot.authority",
       ),
       network_id: normalizeNetworkId(
         record.networkId,
-        "governanceSubmitPlainBallot.networkId",
+        "draftGovernancePlainBallot.networkId",
       ),
       referendum_id: requireGovernanceSelectorString(
         record.referendumId,
-        "governanceSubmitPlainBallot.referendumId",
+        "draftGovernancePlainBallot.referendumId",
       ),
       owner: ToriiClient._normalizeAccountId(
         record.owner,
-        "governanceSubmitPlainBallot.owner",
+        "draftGovernancePlainBallot.owner",
       ),
       amount: normalizeQuantityInput(
         record.amount,
-        "governanceSubmitPlainBallot.amount",
+        "draftGovernancePlainBallot.amount",
       ),
       duration_blocks: normalizeUint64DecimalString(
         record.durationBlocks,
-        "governanceSubmitPlainBallot.durationBlocks",
+        "draftGovernancePlainBallot.durationBlocks",
         { allowZero: true },
       ),
       direction: normalizeGovernanceBallotDirection(
         direction,
-        "governanceSubmitPlainBallot.direction",
+        "draftGovernancePlainBallot.direction",
       ),
     };
     return payload;
@@ -856,93 +856,93 @@ export function createToriiGovernanceNormalizers({
   }
 
   function normalizeGovernanceZkBallotV1Payload(input) {
-    const context = "governanceSubmitZkBallotV1 payload";
+    const context = "draftGovernanceZkBallotV1 payload";
     const record = ensureRecord(input, context);
     rejectGovernancePrivateKeyFieldsDeep(record, context);
     assertSupportedOptionKeys(record, GOVERNANCE_ZK_BALLOT_V1_REQUEST_KEYS, context);
     const payload = {
       authority: ToriiClient._normalizeAccountId(
         record.authority,
-        "governanceSubmitZkBallotV1.authority",
+        "draftGovernanceZkBallotV1.authority",
       ),
       network_id: normalizeNetworkId(
         record.networkId,
-        "governanceSubmitZkBallotV1.networkId",
+        "draftGovernanceZkBallotV1.networkId",
       ),
       election_id: requireGovernanceSelectorString(
         record.electionId,
-        "governanceSubmitZkBallotV1.electionId",
+        "draftGovernanceZkBallotV1.electionId",
       ),
       backend: requireExactTokenString(
         record.backend,
-        "governanceSubmitZkBallotV1.backend",
+        "draftGovernanceZkBallotV1.backend",
       ),
       envelope_b64: normalizeRequiredBase64Payload(
         record.envelope,
-        "governanceSubmitZkBallotV1.envelope",
+        "draftGovernanceZkBallotV1.envelope",
       ),
     };
-    ensureGovernanceLockHintsComplete(record, "governanceSubmitZkBallotV1");
+    ensureGovernanceLockHintsComplete(record, "draftGovernanceZkBallotV1");
     const rootHint = record.rootHint;
     if (rootHint !== undefined && rootHint !== null) {
       payload.root_hint = normalizeHex32String(
         rootHint,
-        "governanceSubmitZkBallotV1.rootHint",
+        "draftGovernanceZkBallotV1.rootHint",
         { allowScheme: true, scheme: "blake2b32", exactString: true },
       );
     }
     if (record.owner !== undefined && record.owner !== null) {
       payload.owner = requireNonEmptyString(
         record.owner,
-        "governanceSubmitZkBallotV1.owner",
+        "draftGovernanceZkBallotV1.owner",
       );
     }
     if (record.amount !== undefined && record.amount !== null) {
       payload.amount = normalizeQuantityInput(
         record.amount,
-        "governanceSubmitZkBallotV1.amount",
+        "draftGovernanceZkBallotV1.amount",
       );
     }
     const durationBlocks = record.durationBlocks;
     if (durationBlocks !== undefined && durationBlocks !== null) {
       payload.duration_blocks = normalizeGovernanceUint64Integer(
         durationBlocks,
-        "governanceSubmitZkBallotV1.durationBlocks",
+        "draftGovernanceZkBallotV1.durationBlocks",
       );
     }
     if (record.direction !== undefined && record.direction !== null) {
       payload.direction = normalizeGovernanceBallotDirection(
         record.direction,
-        "governanceSubmitZkBallotV1.direction",
+        "draftGovernanceZkBallotV1.direction",
       );
     }
     const nullifier = record.nullifier;
     if (nullifier !== undefined && nullifier !== null) {
       payload.nullifier = normalizeHex32String(
         nullifier,
-        "governanceSubmitZkBallotV1.nullifier",
+        "draftGovernanceZkBallotV1.nullifier",
         { allowScheme: true, scheme: "blake2b32", exactString: true },
       );
     }
     if (payload.owner !== undefined && payload.owner !== null) {
       payload.owner = ensureCanonicalAccountId(
         payload.owner,
-        "governanceSubmitZkBallotV1.owner",
+        "draftGovernanceZkBallotV1.owner",
       );
     }
     return payload;
   }
 
   function normalizeGovernanceZkBallotProofPayload(input) {
-    const context = "governanceSubmitZkBallotProofV1 payload";
+    const context = "draftGovernanceZkBallotProofV1 payload";
     const record = ensureRecord(input, context);
     rejectGovernancePrivateKeyFieldsDeep(record, context);
     assertSupportedOptionKeys(record, GOVERNANCE_ZK_BALLOT_PROOF_REQUEST_KEYS, context);
     const ballot = ensureRecord(
       record.ballot,
-      "governanceSubmitZkBallotProofV1.ballot",
+      "draftGovernanceZkBallotProofV1.ballot",
     );
-    const ballotContext = "governanceSubmitZkBallotProofV1.ballot";
+    const ballotContext = "draftGovernanceZkBallotProofV1.ballot";
     rejectGovernancePrivateKeyFieldsDeep(ballot, ballotContext);
     assertSupportedOptionKeys(ballot, GOVERNANCE_BALLOT_PROOF_KEYS, ballotContext);
     ensureGovernanceLockHintsComplete(ballot, ballotContext);
@@ -1013,15 +1013,15 @@ export function createToriiGovernanceNormalizers({
     const payload = {
       authority: ToriiClient._normalizeAccountId(
         record.authority,
-        "governanceSubmitZkBallotProofV1.authority",
+        "draftGovernanceZkBallotProofV1.authority",
       ),
       network_id: normalizeNetworkId(
         record.networkId,
-        "governanceSubmitZkBallotProofV1.networkId",
+        "draftGovernanceZkBallotProofV1.networkId",
       ),
       election_id: requireGovernanceSelectorString(
         record.electionId,
-        "governanceSubmitZkBallotProofV1.electionId",
+        "draftGovernanceZkBallotProofV1.electionId",
       ),
       ballot: normalizedBallot,
     };

@@ -1793,9 +1793,12 @@ impl ServerTestNativeSigner {
                 let signature =
                     Signature::try_new(wrong.private_key(), b"invalid-native-transaction-preimage")
                         .map_err(|_| ())?;
+                // The witness stays the binding's key, so the invalid signature
+                // reaches verification.
                 TransactionBuilder::from_payload(payload)
                     .map_err(|_| ())?
-                    .build_with_signature(signature)
+                    .try_build_with_signature(signature, self.keypair().public_key())
+                    .map_err(|_| ())?
             }
         };
         if matches!(self.mode, ServerTestNativeSignerMode::DriftAfterSign) {
@@ -1994,9 +1997,12 @@ impl test_moderation_runtime::ModerationSignedTransactionSignerV1
                     b"invalid-moderation-transaction-preimage",
                 )
                 .map_err(|_| test_moderation_runtime::ModerationSigningFailureV1::Refused)?;
+                // The witness stays the signer's key, so the invalid signature
+                // reaches verification.
                 TransactionBuilder::from_payload(payload)
                     .map_err(|_| test_moderation_runtime::ModerationSigningFailureV1::Refused)?
-                    .build_with_signature(signature)
+                    .try_build_with_signature(signature, Self::keypair().public_key())
+                    .map_err(|_| test_moderation_runtime::ModerationSigningFailureV1::Refused)?
             }
             ServerTestModerationTransactionSignerMode::SubstitutedPayload => {
                 let substituted = TransactionBuilder::new(

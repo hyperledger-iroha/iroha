@@ -14,13 +14,13 @@ from pathlib import Path
 import types
 
 CIRCUIT = "scripts/parliament_ballot_oracle_log_circuit.py"
-ACCOUNTING = "docs/validation/parliament_ballot_resource_bindings_20261118/ideal_sampler_accounting/report.json"
-RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261118/oracle_log_circuit/receipt.json"
+ACCOUNTING = "docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope/ideal_sampler_accounting/report.json"
+RECEIPT = "docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope/oracle_log_circuit/receipt.json"
 PINS = {
-    CIRCUIT: "73b59dcf8d3cd53df629608322deebafae60cc040b5742a5b2b630708c708d82",
-    ACCOUNTING: "1822617ab4f5b10f60abbec6a862a05658bb349b690811b235e39b6cf82a71e0",
-    RECEIPT: "ade837e8265c57e9bf0cfb67c91209a2b75319ea6b1c4edc7dbf28689be0fdd4",
-    "docs/validation/parliament_ballot_resource_bindings_20261118/oracle_log_circuit/report.json": "27ba265647795ccaf3f02cbc88d7c44324d10415eba43115532387517b49f624",
+    CIRCUIT: "d2db0c20c94f54256f69ae483ffce861de9c98a2692f750ff59fa665fd3c2fe6",
+    ACCOUNTING: "727290cdb519e7c7de9bebbffba5ad9435f802955c0c96ff17d92a9ba2bf2b7f",
+    RECEIPT: "6be795c0cf3581091203b9841a060b03e21f49763ce37c34431b935948122ea9",
+    "docs/validation/parliament_ballot_resource_bindings_20261222/codec-scope/oracle_log_circuit/report.json": "72ee6e6edf9f6189b644c6f70c325852b24114c7455b41ef20abb97790cbf442",
     "specs/parliament_ballot_b6_oracle_log_circuit.md": "de33b603bfc281238b348f082a2316a645f1d236894e7837ee95078ddbc1d673",
 }
 PREFIX = b"PARL/FAEST/v1"
@@ -50,7 +50,7 @@ def sources(root: Path) -> tuple[dict[str, str], dict]:
         raise ValueError("frozen inputs changed; do not repin automatically")
     receipt = json.loads(blobs[RECEIPT])
     prior = receipt["source_sha256_at_freeze"]
-    if (len(prior) != 65 or prior != receipt["source_sha256_before"]
+    if (len(prior) != 66 or prior != receipt["source_sha256_before"]
             or prior != receipt["source_sha256_after"]):
         raise ValueError("inconsistent prior source custody")
     merged = dict(prior)

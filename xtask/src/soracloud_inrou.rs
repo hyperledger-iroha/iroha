@@ -1,119 +1,42 @@
-use std::{env, error::Error, path::Path, process::Command};
-pub enum CommandMode {
-    Portable,
+//! Start the one Inrou guest qualification that every entry point shares.
+
+use std::{error::Error, process::Command};
+
+/// Qualify real guests on this host with the caller's exact arguments.
+///
+/// The harness takes the place of this process. A signal then reaches its teardown, and its exit
+/// status is the status of this command. This returns only if the harness did not start.
+pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    #[cfg(unix)]
+    let error = std::os::unix::process::CommandExt::exec(&mut qualification_command(arguments));
+    #[cfg(not(unix))]
+    let error = format!("{:?} needs a Linux host", qualification_command(arguments));
+    Err(error.into())
 }
-pub fn run(mode: CommandMode) -> Result<(), Box<dyn Error>> {
-    match mode {
-        CommandMode::Portable => run_portable_local(),
-    }
+
+fn qualification_command(arguments: &[String]) -> Command {
+    let mut command = Command::new("python3");
+    command
+        .arg(crate::workspace_root().join("scripts/inrou_guest_qualification.py"))
+        .args(arguments);
+    command
 }
-fn run_portable_local() -> Result<(), Box<dyn Error>> {
-    require_portable_guest_asset_env()?;
-    run_cargo_smoke_command(
-        &[
-            "test",
-            "--locked",
-            "-p",
-            "irohad",
-            "--bin",
-            "iroha3d",
-            "build_inrou_user_data_projects_isolated_portable_block_mounts",
-            "--",
-            "--nocapture",
-        ],
-        &[],
-    )?;
-    if !cfg!(windows) {
-        run_cargo_smoke_command(
-            &[
-                "test",
-                "--locked",
-                "-p",
-                "irohad",
-                "--bin",
-                "iroha3d",
-                "ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy",
-                "--",
-                "--nocapture",
-            ],
-            &[],
-        )?;
-        run_cargo_smoke_command(
-            &[
-                "test",
-                "--locked",
-                "-p",
-                "irohad",
-                "--bin",
-                "iroha3d",
-                "ensure_inrou_portable_lease_disks_create_reusable_raw_images",
-                "--",
-                "--nocapture",
-            ],
-            &[],
-        )?;
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn qualification_forwards_every_argument_to_the_shared_harness() {
+        let arguments = ["--guest-assets-dir", "a b", "--evidence", "e.json"].map(str::to_owned);
+        let command = qualification_command(&arguments);
+        assert_eq!(command.get_program(), "python3");
+        let mut args = command.get_args();
+        let script = crate::workspace_root().join("scripts/inrou_guest_qualification.py");
+        assert!(script.is_file());
+        assert_eq!(args.next(), Some(script.as_os_str()));
+        assert!(args.eq(arguments.iter().map(OsStr::new)));
     }
-    run_cargo_smoke_command(
-        &[
-            "test",
-            "--locked",
-            "-p",
-            "irohad",
-            "--bin",
-            "iroha3d",
-            "inrou_portable_smoke_boots_debian_guest_and_serves_healthcheck",
-            "--",
-            "--ignored",
-            "--nocapture",
-        ],
-        &[],
-    )?;
-    Ok(())
-}
-fn require_portable_guest_asset_env() -> Result<(), Box<dyn Error>> {
-    for name in [
-        "IROHA_INROU_PORTABLE_KERNEL_IMAGE",
-        "IROHA_INROU_PORTABLE_ROOTFS_IMAGE",
-    ] {
-        let value = env::var(name).map_err(|_| portable_guest_asset_hint(name))?;
-        if !Path::new(&value).is_file() {
-            return Err(format!(
-                "{name} must point to an existing file, got {value}. {}",
-                portable_guest_asset_prepare_hint()
-            )
-            .into());
-        }
-    }
-    if let Ok(value) = env::var("IROHA_INROU_PORTABLE_INITRD_IMAGE")
-        && !value.trim().is_empty()
-        && !Path::new(&value).is_file()
-    {
-        return Err(format!(
-            "IROHA_INROU_PORTABLE_INITRD_IMAGE must point to an existing file, got {value}. {}",
-            portable_guest_asset_prepare_hint()
-        )
-        .into());
-    }
-    Ok(())
-}
-fn portable_guest_asset_hint(name: &str) -> String {
-    format!(
-        "{name} must point to an existing file. {}",
-        portable_guest_asset_prepare_hint()
-    )
-}
-fn portable_guest_asset_prepare_hint() -> &'static str {
-    "Prepare Debian genericcloud guest assets with `eval \"$(python3 scripts/ci/prepare_inrou_portable_guest_assets.py --print-env)\"`."
-}
-fn run_cargo_smoke_command(args: &[&str], env: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
-    let mut command = Command::new("cargo");
-    command.args(args).current_dir(crate::workspace_root());
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let status = command.status()?;
-    if status.success() {
-        return Ok(());
-    }
-    Err(format!("cargo {} failed with status {status}", args.join(" ")).into())
 }

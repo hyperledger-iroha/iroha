@@ -13,16 +13,22 @@
 //! once, and the next request starts at the next endpoint
 //! ([`RpcError::discredits_endpoint`]).
 //!
-//! Every attempt has one wall-clock deadline for connecting, sending and
-//! reading the whole body: [`HttpConfig::request_timeout`] from its start, or
-//! the caller's [`PollBudget`] deadline when that comes first. A body that
+//! Every buffered attempt has one wall-clock deadline for connecting, sending
+//! and reading the whole body: [`HttpConfig::request_timeout`] from its start,
+//! or the caller's [`PollBudget`] deadline when that comes first. A body that
 //! trickles in is cut off at the deadline, not merely between reads.
 //!
-//! Bodies are bounded by their route's byte cap (see [`crate::limits`]),
-//! clipped to [`HttpConfig::max_response_bytes`]. JSON bodies are parsed with
-//! `norito::json` inside the attempt, under value, depth and allocation limits
-//! derived from that cap, so the typed decoders of the clients run inside the
-//! attempt too and their verdicts drive failover and rotation.
+//! Buffered bodies use the byte and JSON allocation caps in [`crate::limits`].
+//! EVM receipts and raw transactions stream through decoders that retain a
+//! bounded part of the body, so their size is limited by time only: an attempt
+//! may run past the request timeout while the body keeps arriving at
+//! [`STREAM_MIN_BYTES_PER_SECOND`], up to [`STREAM_TIMEOUT_FACTOR`] timeouts
+//! or the poll budget. A stalled or trickling body still ends near the request
+//! timeout. The clock is read between reads, and a silence ends after one
+//! request timeout, so an attempt can outlast its deadline by at most that. An
+//! explicit [`HttpConfig::max_response_bytes`]
+//! limits the bytes read on both paths. Typed decoding runs inside the attempt
+//! so its verdict drives failover and rotation.
 //!
 //! The client follows no redirects (a redirect could carry an endpoint's secret
 //! headers to another host), ignores proxy environment variables (runtime
@@ -42,6 +48,7 @@
 use std::{
     error::Error as StdError,
     fmt, io,
+    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -69,10 +76,18 @@ use crate::{
     },
 };
 
-/// Default ceiling on one response body (64 MiB). Each route has a smaller
-/// cap of its own ([`crate::limits`]); the ceiling also bounds incremental receipt
-/// decoding and routes without a smaller cap, such as `eth_getBlockReceipts`.
+/// Default ceiling of a buffered response whose route has no smaller cap
+/// ([`crate::limits`]). Streamed answers are not buffered and have none.
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Average rate a streamed body must sustain to outlive
+/// [`HttpConfig::request_timeout`]. It is far below any usable endpoint and
+/// still delivers the largest receipt of a protocol-valid transaction (about
+/// 25 MiB of JSON under the EIP-7825 gas cap) within
+/// [`STREAM_TIMEOUT_FACTOR`] default timeouts.
+pub const STREAM_MIN_BYTES_PER_SECOND: u64 = 128 * 1024;
+/// Longest streamed attempt, in request timeouts. This is what ends an
+/// endpoint that keeps sending when the caller holds no poll budget.
+pub const STREAM_TIMEOUT_FACTOR: u32 = 30;
 /// Most calls accepted in one JSON-RPC batch.
 pub const MAX_JSON_RPC_BATCH: usize = 100;
 /// JSON-RPC error codes that rate-limited endpoints answer with HTTP 200:
@@ -98,7 +113,7 @@ const ERROR_MESSAGE_LIMIT: usize = 256;
 const ERROR_BODY_LIMIT: usize = 16 * 1024;
 /// Bytes read from a body at a time; the attempt deadline is checked between
 /// reads.
-const READ_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Longest transport error description kept in an error.
 const TRANSPORT_DETAIL_LIMIT: usize = 512;
 /// `User-Agent` of every request.
@@ -107,28 +122,37 @@ const USER_AGENT: &str = concat!("iroha-sccp-rpc/", env!("CARGO_PKG_VERSION"));
 /// Transport limits of one [`HttpTransport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpConfig {
-    /// Total wall-clock time of one request attempt (connecting, sending and
-    /// reading the whole body) before failing over to the next endpoint.
+    /// Total wall-clock time of one buffered request attempt (connecting,
+    /// sending and reading the whole body) before failing over to the next
+    /// endpoint, and the longest silence of a streamed one.
     pub request_timeout: Duration,
-    /// Ceiling on every response body; each route's own cap is clipped to it
-    /// ([`crate::limits`]). Larger bodies are refused unread or cut off.
-    pub max_response_bytes: usize,
+    /// Explicit ceiling on all response bodies, including streamed ones.
+    /// Without an override, buffered reads use [`DEFAULT_MAX_RESPONSE_BYTES`]
+    /// and streamed answers are limited by time and retained data.
+    pub max_response_bytes: Option<usize>,
 }
 
 impl HttpConfig {
-    /// Limits for the in-node keeper: its `request_timeout` and the default
-    /// response ceiling.
+    /// Use the in-node keeper's request timeout and default buffer budget.
     pub fn from_keeper_config(keeper: &SccpLightClientKeeper) -> Self {
         Self {
             request_timeout: keeper.request_timeout,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_response_bytes: None,
         }
     }
 
-    /// The same limits with another response bound.
+    /// Byte ceiling of buffered reads.
+    #[must_use]
+    pub fn buffer_limit(self) -> usize {
+        self.max_response_bytes
+            .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES)
+    }
+
+    /// Set an explicit ceiling for wire bytes, buffered or streamed, with or
+    /// without a declared body length.
     #[must_use]
     pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
-        self.max_response_bytes = max_response_bytes;
+        self.max_response_bytes = Some(max_response_bytes);
         self
     }
 }
@@ -139,7 +163,7 @@ impl Default for HttpConfig {
             request_timeout: Duration::from_millis(
                 defaults::sccp::light_client_keeper::REQUEST_TIMEOUT_MS,
             ),
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_response_bytes: None,
         }
     }
 }
@@ -180,8 +204,8 @@ pub enum RpcError {
         /// Sanitized message from the error body, when one was found.
         message: Option<String>,
     },
-    /// The body exceeds its route's byte cap (at most
-    /// [`HttpConfig::max_response_bytes`]); this fails over.
+    /// The body exceeds its route's byte cap or an explicit response ceiling.
+    /// This fails over.
     ResponseTooLarge {
         /// Endpoint origin.
         endpoint: String,
@@ -221,6 +245,18 @@ pub enum RpcError {
     InvalidResponse {
         /// What is wrong, without echoing large values.
         detail: String,
+    },
+    /// Answers that were accepted one by one do not add up to what their
+    /// block commits to, so no single attempt can be blamed. The transport has
+    /// not moved on by itself: a caller that builds again rotates first.
+    Inconsistent {
+        /// What does not add up.
+        detail: String,
+    },
+    /// A discovery continuation no longer identifies the same block, receipt or filter.
+    DestinationChanged {
+        /// Restart discovery at the beginning of this block.
+        block: u64,
     },
     /// A JSON-RPC error object.
     JsonRpc {
@@ -356,6 +392,13 @@ impl fmt::Display for RpcError {
                 content_type.as_deref().unwrap_or("no content type")
             ),
             Self::InvalidResponse { detail } => write!(formatter, "invalid RPC response: {detail}"),
+            Self::Inconsistent { detail } => {
+                write!(formatter, "inconsistent RPC answers: {detail}")
+            }
+            Self::DestinationChanged { block } => write!(
+                formatter,
+                "destination receipt cursor changed at block {block}. Restart discovery at that block"
+            ),
             Self::JsonRpc {
                 endpoint,
                 code,
@@ -443,7 +486,7 @@ pub struct HttpResponse {
     /// Response body, at most `cap` bytes.
     pub body: Vec<u8>,
     /// The byte cap the body was read under: its route's cap clipped to
-    /// [`HttpConfig::max_response_bytes`]. [`Self::json`] derives its decode
+    /// [`HttpConfig::buffer_limit`]. [`Self::json`] derives its decode
     /// limits from it.
     pub cap: usize,
 }
@@ -502,6 +545,8 @@ struct RequestSpec<'a> {
     body: Option<(&'static str, &'a [u8])>,
     /// The route's byte cap; `None` for the transport ceiling.
     cap: Option<usize>,
+    /// Failover rounds; `None` for the transport's policy.
+    rounds: Option<NonZeroU32>,
 }
 
 /// Blocking HTTP client bound to one endpoint list with failover.
@@ -548,14 +593,15 @@ impl HttpTransport {
                 "the request timeout must be nonzero".to_owned(),
             ));
         }
-        if config.max_response_bytes == 0 {
+        if config.max_response_bytes == Some(0) {
             return Err(RpcError::InvalidRequest(
                 "the response bound must be nonzero".to_owned(),
             ));
         }
-        // Each request also carries the remaining time of its attempt
-        // deadline, which bounds the whole exchange, body included.
-        let client = Client::builder()
+        // The blocking client applies its timeout to the response head and to
+        // every body read, so it bounds each silence of an endpoint.
+        // [`Self::send_open`] narrows it to what is left of the attempt.
+        let client = reqwest::blocking::ClientBuilder::new()
             .tls_backend_rustls()
             .timeout(config.request_timeout)
             .connect_timeout(config.request_timeout)
@@ -637,11 +683,9 @@ impl HttpTransport {
     }
 
     /// Moves the next request to the endpoint after the one that answered
-    /// last, for callers whose verification (`iroha_sccp`, or admission on
-    /// Taira) rejected that endpoint's data. The keeper's original finite admission
-    /// and the wallet/CLI's bounded `builders::build_verified` retry use typed source
-    /// rejections. A local refusal, changed state/profile or generic commit rejection
-    /// does not establish that another endpoint should be selected.
+    /// last, for callers whose verification rejected that endpoint's answer. A
+    /// build reads from several endpoints and cannot name the one to blame, so
+    /// it goes through the selections of [`crate::SourceSelection`] instead.
     pub fn rotate_preferred(&self) {
         self.endpoints.rotate_preferred();
     }
@@ -659,6 +703,7 @@ impl HttpTransport {
                 accept,
                 body: None,
                 cap: http_response_cap(path),
+                rounds: None,
             },
             Ok,
         )
@@ -683,6 +728,7 @@ impl HttpTransport {
                 accept,
                 body: Some((content_type, body)),
                 cap: http_response_cap(path),
+                rounds: None,
             },
             Ok,
         )
@@ -716,6 +762,7 @@ impl HttpTransport {
             accept: MEDIA_TYPE_JSON,
             body: None,
             cap: http_response_cap(path),
+            rounds: None,
         };
         self.execute_then(&spec, |response| decode(response.json()?))
     }
@@ -760,61 +807,116 @@ impl HttpTransport {
         )
     }
 
-    /// Decode an EVM receipt or raw transaction under the whole-response ceiling.
-    /// The streaming decoder owns its finite scratch/output bounds. Route-wide Value
-    /// limits do not apply because no JSON tree is materialized.
-    pub(crate) fn evm_stream<T>(
+    /// One JSON-RPC call whose answer `decode` reads as it arrives. The
+    /// decoder owns the bound on what it retains. `None` rounds use the
+    /// failover policy.
+    pub(crate) fn stream<T>(
         &self,
         method: &str,
-        hash: &[u8; 32],
-        decode: impl Fn(&mut dyn io::Read, u64, &str, usize) -> Result<T, RpcError>,
+        params: Vec<Value>,
+        rounds: Option<NonZeroU32>,
+        decode: impl Fn(&mut dyn io::Read, u64, &str) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let body = encode_json(&json_rpc_request(
-            id,
-            method,
-            vec![Value::from(crate::evm::format_data(hash))],
-        ))?;
-        let spec = json_rpc_spec(&body, None);
-        run_with_failover(
-            &self.endpoints,
-            &self.policy,
-            self.sleeper.as_ref(),
-            self.budget.deadline(),
-            |endpoint| {
-                let cap = self.config.max_response_bytes;
-                let (response, _, _, deadline) = self.send_open(endpoint, &spec)?;
-                if response
+        let body = encode_json(&json_rpc_request(id, method, params))?;
+        self.stream_body(&body, rounds, |input, endpoint| decode(input, id, endpoint))
+    }
+
+    /// One JSON-RPC batch read as it arrives, asking each endpoint once. The
+    /// decoder identifies answers by their content, so response ids are not
+    /// matched here.
+    pub(crate) fn stream_batch<T>(
+        &self,
+        calls: Vec<JsonRpcCall>,
+        decode: impl Fn(&mut dyn io::Read, &str) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        let count = u64::try_from(calls.len()).unwrap_or(u64::MAX);
+        let first_id = self.next_id.fetch_add(count, Ordering::Relaxed);
+        let requests = calls
+            .into_iter()
+            .zip(first_id..)
+            .map(|(call, id)| json_rpc_request(id, &call.method, call.params))
+            .collect();
+        let body = encode_json(&Value::Array(requests))?;
+        self.stream_body(&body, Some(NonZeroU32::MIN), decode)
+    }
+
+    fn stream_body<T>(
+        &self,
+        body: &[u8],
+        rounds: Option<NonZeroU32>,
+        decode: impl Fn(&mut dyn io::Read, &str) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        let spec = RequestSpec {
+            rounds,
+            ..json_rpc_spec(body, None)
+        };
+        let limit = self.config.max_response_bytes;
+        self.fail_over(&spec, |endpoint| {
+            let origin = endpoint.origin();
+            let clock = StreamClock::start(self.config.request_timeout, self.budget.deadline());
+            let (response, _, content_type) =
+                self.send_open(endpoint, &spec, clock.started, clock.end)?;
+            let too_large = |limit| RpcError::ResponseTooLarge {
+                endpoint: origin.to_owned(),
+                limit,
+            };
+            if let Some(limit) = limit
+                && response
                     .content_length()
-                    .is_some_and(|length| length > cap as u64)
-                {
-                    return Err(RpcError::ResponseTooLarge {
-                        endpoint: endpoint.origin().to_owned(),
-                        limit: cap,
-                    });
+                    .is_some_and(|length| length > limit as u64)
+            {
+                return Err(too_large(limit));
+            }
+            let mut input = StreamRead {
+                response,
+                limit,
+                received: 0,
+                clock,
+                refusal: None,
+            };
+            let mut result = decode(&mut input, origin);
+            if let Err(RpcError::NotJson {
+                content_type: media,
+                ..
+            }) = &mut result
+            {
+                *media = content_type.as_deref().map(media_type_of);
+            }
+            // The decoder only sees a failed read. Report why it failed.
+            match input.refusal {
+                Some(BodyReadFailure::TooLarge) => {
+                    return Err(too_large(limit.unwrap_or(usize::MAX)));
                 }
-                let mut input = ReceiptRead {
-                    response,
-                    remaining: cap,
-                    deadline,
-                    refusal: None,
-                };
-                let result = decode(&mut input, id, endpoint.origin(), cap);
-                if let Some(refusal) = input.refusal {
-                    return Err(match refusal {
-                        BodyReadFailure::TooLarge => RpcError::ResponseTooLarge {
-                            endpoint: endpoint.origin().to_owned(),
-                            limit: cap,
-                        },
-                        BodyReadFailure::Deadline => RpcError::Timeout {
-                            endpoint: endpoint.origin().to_owned(),
-                        },
-                        BodyReadFailure::Io(error) => read_error(endpoint.origin(), error),
-                    });
-                }
-                result
-            },
-        )
+                Some(BodyReadFailure::Io(error)) => return Err(read_error(origin, error)),
+                Some(BodyReadFailure::Deadline) => {}
+                None if input.clock.allows(input.received) => return result,
+                None => {}
+            }
+            Err(RpcError::Timeout {
+                endpoint: origin.to_owned(),
+            })
+        })
+    }
+
+    /// Repeat `read` at the next endpoint while the answer is missing or
+    /// discredits the endpoint that gave it, at most once per endpoint. Reads
+    /// that belong to a larger build use this so that one bad answer does not
+    /// discard the completed part.
+    pub(crate) fn ask_each<T>(
+        &self,
+        mut read: impl FnMut() -> Result<Option<T>, RpcError>,
+    ) -> Result<Option<T>, RpcError> {
+        let mut left = self.endpoints.len();
+        loop {
+            left = left.saturating_sub(1);
+            match read() {
+                Ok(None) if left > 0 => self.rotate_preferred(),
+                // Failover already made the next endpoint the preferred one.
+                Err(error) if left > 0 && error.discredits_endpoint() => {}
+                answer => return answer,
+            }
+        }
     }
 
     /// One JSON-RPC 2.0 batch of 1..=[`MAX_JSON_RPC_BATCH`] calls; returns one
@@ -833,19 +935,18 @@ impl HttpTransport {
         &self,
         calls: Vec<JsonRpcCall>,
     ) -> Result<Vec<Result<Value, RpcError>>, RpcError> {
-        self.json_rpc_batch_then(calls, Ok)
+        self.json_rpc_batch_then(calls, None, Ok)
     }
 
     /// [`Self::json_rpc_batch`] whose per-call results are passed to `decode`
     /// inside the attempt (see [`Self::get_json_then`]); the answer is bounded
     /// by the sum of the calls' caps
-    /// ([`crate::limits::json_rpc_batch_response_cap`]).
-    ///
-    /// # Errors
-    /// As [`Self::json_rpc_batch`], and the errors of `decode`.
-    pub fn json_rpc_batch_then<T>(
+    /// ([`crate::limits::json_rpc_batch_response_cap`]). `None` rounds use the
+    /// failover policy.
+    pub(crate) fn json_rpc_batch_then<T>(
         &self,
         calls: Vec<JsonRpcCall>,
+        rounds: Option<NonZeroU32>,
         decode: impl Fn(Vec<Result<Value, RpcError>>) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         if calls.is_empty() || calls.len() > MAX_JSON_RPC_BATCH {
@@ -864,7 +965,11 @@ impl HttpTransport {
             .map(|(call, id)| json_rpc_request(id, &call.method, call.params))
             .collect();
         let body = encode_json(&Value::Array(requests))?;
-        self.execute_then(&json_rpc_spec(&body, cap), |response| {
+        let spec = RequestSpec {
+            rounds,
+            ..json_rpc_spec(&body, cap)
+        };
+        self.execute_then(&spec, |response| {
             let results =
                 decode_json_rpc_batch(response.json()?, first_id, count, &response.endpoint)?;
             decode(fail_over_unserved_batch(results)?)
@@ -878,15 +983,27 @@ impl HttpTransport {
         spec: &RequestSpec<'_>,
         decode: impl Fn(HttpResponse) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
-        let cap = spec.cap.map_or(self.config.max_response_bytes, |cap| {
-            cap.min(self.config.max_response_bytes)
-        });
+        let ceiling = self.config.buffer_limit();
+        let cap = spec.cap.map_or(ceiling, |cap| cap.min(ceiling));
+        self.fail_over(spec, |endpoint| {
+            decode(self.send_once(endpoint, spec, cap)?)
+        })
+    }
+
+    fn fail_over<T>(
+        &self,
+        spec: &RequestSpec<'_>,
+        attempt: impl FnMut(&Endpoint) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
         run_with_failover(
             &self.endpoints,
-            &self.policy,
+            &FailoverPolicy {
+                rounds: spec.rounds.unwrap_or(self.policy.rounds),
+                ..self.policy
+            },
             self.sleeper.as_ref(),
             self.budget.deadline(),
-            |endpoint| decode(self.send_once(endpoint, spec, cap)?),
+            attempt,
         )
     }
 
@@ -898,7 +1015,10 @@ impl HttpTransport {
         spec: &RequestSpec<'_>,
         cap: usize,
     ) -> Result<HttpResponse, RpcError> {
-        let (response, status, content_type, deadline) = self.send_open(endpoint, spec)?;
+        let started = Instant::now();
+        let deadline =
+            attempt_deadline(started, self.config.request_timeout, self.budget.deadline());
+        let (response, status, content_type) = self.send_open(endpoint, spec, started, deadline)?;
         let origin = endpoint.origin();
         let body = read_body(response, cap, origin, deadline)?;
         Ok(HttpResponse {
@@ -909,15 +1029,16 @@ impl HttpTransport {
             cap,
         })
     }
+
+    /// Send `spec` and return its successful response with the body unread.
     fn send_open(
         &self,
         endpoint: &Endpoint,
         spec: &RequestSpec<'_>,
-    ) -> Result<(Response, u16, Option<String>, Instant), RpcError> {
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<(Response, u16, Option<String>), RpcError> {
         let origin = endpoint.origin();
-        let started = Instant::now();
-        let deadline =
-            attempt_deadline(started, self.config.request_timeout, self.budget.deadline());
         let timeout = || RpcError::Timeout {
             endpoint: origin.to_owned(),
         };
@@ -929,8 +1050,13 @@ impl HttpTransport {
         let mut request = self
             .client
             .request(spec.method.clone(), url)
-            .timeout(left)
             .header(ACCEPT, spec.accept);
+        // A request's own timeout ends the whole exchange, body included. A
+        // streamed attempt that has more time than one request timeout keeps
+        // the client's bound on every silence instead, and its clock ends it.
+        if left <= self.config.request_timeout {
+            request = request.timeout(left);
+        }
         if let Some((content_type, body)) = spec.body {
             request = request
                 .header(CONTENT_TYPE, content_type)
@@ -952,7 +1078,11 @@ impl HttpTransport {
         let headers = response.headers().clone();
         let content_type = header_text(&headers, CONTENT_TYPE.as_str());
         if !(200..300).contains(&status) {
-            let body = read_error_body(response, deadline);
+            // An error body earns no time, also where a streamed answer could.
+            let body = read_error_body(
+                response,
+                deadline.min(started + self.config.request_timeout),
+            );
             return Err(RpcError::Status {
                 endpoint: origin.to_owned(),
                 status,
@@ -960,44 +1090,83 @@ impl HttpTransport {
                 message: body.and_then(|body| error_message(content_type.as_deref(), &body)),
             });
         }
-        Ok((response, status, content_type, deadline))
+        Ok((response, status, content_type))
     }
 }
 
-struct ReceiptRead {
-    response: Response,
-    remaining: usize,
-    deadline: Instant,
+/// Time allowance of one streamed attempt: the request timeout plus the time
+/// its bytes earned at [`STREAM_MIN_BYTES_PER_SECOND`], up to a fixed end.
+#[derive(Debug, Clone, Copy)]
+struct StreamClock {
+    started: Instant,
+    timeout: Duration,
+    end: Instant,
+}
+
+impl StreamClock {
+    fn start(timeout: Duration, budget: Option<Instant>) -> Self {
+        let started = Instant::now();
+        let longest = timeout.saturating_mul(STREAM_TIMEOUT_FACTOR);
+        Self {
+            started,
+            timeout,
+            end: attempt_deadline(started, longest, budget),
+        }
+    }
+
+    /// When the attempt ends unless more than `received` bytes arrive.
+    fn deadline(&self, received: u64) -> Instant {
+        let earned =
+            Duration::from_millis(received.saturating_mul(1_000) / STREAM_MIN_BYTES_PER_SECOND);
+        attempt_deadline(
+            self.started,
+            self.timeout.saturating_add(earned),
+            Some(self.end),
+        )
+    }
+
+    fn allows(&self, received: u64) -> bool {
+        Instant::now() < self.deadline(received)
+    }
+}
+
+/// A response body read under its [`StreamClock`] and optional wire limit. It
+/// keeps the reason of a refusal for the attempt, because a decoder reports
+/// every failed read alike.
+struct StreamRead<R> {
+    response: R,
+    limit: Option<usize>,
+    received: u64,
+    clock: StreamClock,
     refusal: Option<BodyReadFailure>,
 }
-impl io::Read for ReceiptRead {
+
+impl<R> StreamRead<R> {
+    fn refuse(&mut self, reason: BodyReadFailure) -> io::Error {
+        self.refusal = Some(reason);
+        io::Error::other("streamed response refused")
+    }
+}
+
+impl<R: io::Read> io::Read for StreamRead<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
-        if Instant::now() >= self.deadline {
-            self.refusal = Some(BodyReadFailure::Deadline);
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "receipt response deadline",
-            ));
-        }
-        let maximum = buffer.len().min(self.remaining.saturating_add(1));
-        match self.response.read(&mut buffer[..maximum]) {
-            Ok(count) if count <= self.remaining => {
-                self.remaining -= count;
-                Ok(count)
+        loop {
+            if !self.clock.allows(self.received) {
+                return Err(self.refuse(BodyReadFailure::Deadline));
             }
-            Ok(_) => {
-                self.refusal = Some(BodyReadFailure::TooLarge);
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "receipt response byte limit",
-                ))
-            }
-            Err(error) => {
-                self.refusal = Some(BodyReadFailure::Io(error));
-                Err(io::Error::other("receipt response read failed"))
+            match self.response.read(buffer) {
+                Ok(count) => {
+                    self.received = self.received.saturating_add(count as u64);
+                    if self.limit.is_some_and(|limit| self.received > limit as u64) {
+                        return Err(self.refuse(BodyReadFailure::TooLarge));
+                    }
+                    return Ok(count);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(self.refuse(BodyReadFailure::Io(error))),
             }
         }
     }
@@ -1012,6 +1181,7 @@ fn json_rpc_spec(body: &[u8], cap: Option<usize>) -> RequestSpec<'_> {
         accept: MEDIA_TYPE_JSON,
         body: Some((MEDIA_TYPE_JSON, body)),
         cap,
+        rounds: None,
     }
 }
 
@@ -1724,6 +1894,115 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_earns_time_by_delivering_bytes_up_to_its_end() {
+        let second = Duration::from_secs(1);
+        let started = Instant::now();
+        let clock = |budget| StreamClock {
+            started,
+            timeout: second,
+            end: attempt_deadline(started, second * STREAM_TIMEOUT_FACTOR, budget),
+        };
+        let free = clock(None);
+        assert_eq!(free.deadline(0), started + second);
+        assert_eq!(
+            free.deadline(2 * STREAM_MIN_BYTES_PER_SECOND),
+            started + 3 * second
+        );
+        assert_eq!(
+            free.deadline(u64::MAX),
+            started + STREAM_TIMEOUT_FACTOR * second
+        );
+        // A poll budget cuts both the first timeout and any extension.
+        let tight = clock(Some(started + second / 2));
+        assert_eq!(tight.deadline(0), started + second / 2);
+        assert_eq!(tight.deadline(u64::MAX), started + second / 2);
+        assert!(StreamClock::start(second, None).allows(0));
+        assert!(!StreamClock::start(second, Some(Instant::now())).allows(u64::MAX));
+    }
+
+    #[test]
+    fn stream_reads_record_why_they_refused() {
+        /// Interrupted once, then one byte per read, then an error.
+        struct Flaky(usize);
+        impl io::Read for Flaky {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2..=4 => {
+                        buffer[0] = b'x';
+                        Ok(1)
+                    }
+                    _ => Err(io::Error::other("reset")),
+                }
+            }
+        }
+        let read = |limit, clock| {
+            let mut input = StreamRead {
+                response: Flaky(0),
+                limit,
+                received: 0,
+                clock,
+                refusal: None,
+            };
+            let mut body = Vec::new();
+            let result = io::Read::read_to_end(&mut input, &mut body);
+            assert!(result.is_err());
+            (body, input.refusal)
+        };
+        let open = StreamClock::start(Duration::from_secs(60), None);
+        let (body, refusal) = read(None, open);
+        assert_eq!(body, b"xxx");
+        assert!(matches!(refusal, Some(BodyReadFailure::Io(_))));
+        let (body, refusal) = read(Some(2), open);
+        assert_eq!(body, b"xx");
+        assert!(matches!(refusal, Some(BodyReadFailure::TooLarge)));
+        let spent = StreamClock::start(Duration::from_secs(60), Some(Instant::now()));
+        let (body, refusal) = read(None, spent);
+        assert!(body.is_empty());
+        assert!(matches!(refusal, Some(BodyReadFailure::Deadline)));
+    }
+
+    #[test]
+    fn a_missing_or_malformed_answer_is_asked_of_each_endpoint_once() {
+        let transport = crate::builders::test_support::two_endpoint_transport();
+        let malformed = || Err::<Option<u8>, _>(invalid_response("bad"));
+        let timeout = || {
+            Err(RpcError::Timeout {
+                endpoint: "e".to_owned(),
+            })
+        };
+        let ask = |answers: Vec<Result<Option<u8>, RpcError>>| {
+            let mut answers = answers.into_iter();
+            let mut asked = 0;
+            let answer = transport.ask_each(|| {
+                asked += 1;
+                answers.next().expect("no more endpoints are asked")
+            });
+            (asked, answer)
+        };
+        assert!(matches!(ask(vec![Ok(Some(1))]), (1, Ok(Some(1)))));
+        assert!(matches!(
+            ask(vec![malformed(), Ok(Some(2))]),
+            (2, Ok(Some(2)))
+        ));
+        assert!(matches!(ask(vec![Ok(None), Ok(None)]), (2, Ok(None))));
+        assert!(matches!(
+            ask(vec![Ok(None), malformed()]),
+            (2, Err(RpcError::InvalidResponse { .. }))
+        ));
+        // Failover already tried every endpoint of these.
+        assert!(matches!(
+            ask(vec![timeout()]),
+            (1, Err(RpcError::Timeout { .. }))
+        ));
+        // Only a missing answer moves the preferred endpoint here.
+        let start = transport.endpoints().preferred();
+        let _ = ask(vec![Ok(None), Ok(Some(3))]);
+        assert_ne!(transport.endpoints().preferred(), start);
+    }
+
+    #[test]
     fn unserved_batch_calls_fail_the_batch_over() {
         let error_code = |code: i64| RpcError::JsonRpc {
             endpoint: "e".to_owned(),
@@ -2051,8 +2330,13 @@ mod tests {
         };
         let config = HttpConfig::from_keeper_config(&keeper);
         assert_eq!(config.request_timeout, Duration::from_millis(1_500));
-        assert_eq!(config.max_response_bytes, DEFAULT_MAX_RESPONSE_BYTES);
-        assert_eq!(config.with_max_response_bytes(7).max_response_bytes, 7);
+        assert_eq!(config.max_response_bytes, None);
+        assert_eq!(config.buffer_limit(), DEFAULT_MAX_RESPONSE_BYTES);
+        assert_eq!(config.with_max_response_bytes(7).buffer_limit(), 7);
+        assert_eq!(
+            config.with_max_response_bytes(7).max_response_bytes,
+            Some(7)
+        );
         assert_eq!(
             HttpConfig::default().request_timeout,
             Duration::from_secs(10)

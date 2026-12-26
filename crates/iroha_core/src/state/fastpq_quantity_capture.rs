@@ -13,10 +13,13 @@ use super::fastpq_quantity_archive::{
 };
 use super::fastpq_quantity_write_plan::{QuantityWriteKey, QuantityWritePlan};
 mod commitment_journal;
+pub(super) mod ordered;
 pub use commitment_journal::{AdmittedQuantityArchive, CapturedExecWitness, CapturedQuantityEntry};
 mod source_census;
 use super::*;
-use commitment_journal::{CoverageGap, PreparedQuantityJournal, QuantityCommitmentJournal};
+use commitment_journal::{
+    CoverageGap, MeasuredQuantityFrame, PreparedQuantityJournal, QuantityCommitmentJournal,
+};
 use iroha_allocation::ChargedBuffer;
 use iroha_data_model::fastpq::{
     FastpqExecutionAssetV1, FastpqExecutionEffectContextV1, FastpqExecutionEffectKindV1,
@@ -132,6 +135,87 @@ struct QuantityEntryMeasurement {
     full: QuantityCandidateUsage,
 }
 
+/// Size the two-field compact tape from its measured context and standalone
+/// effect frames. The generic sequence count is a fixed u64 in this layout.
+/// No additional length or credit is retained in the archive.
+struct QuantityTapeLength {
+    fixed: usize,
+    sequence: usize,
+}
+
+impl QuantityTapeLength {
+    fn span(bytes: usize) -> Option<usize> {
+        bytes.checked_add(norito::core::len_prefix_len_with_flags(
+            bytes,
+            norito::core::header_flags::COMPACT_LEN,
+        ))
+    }
+
+    fn new(context: FastpqExecutionEffectContextV1, previous: Option<u64>) -> Option<Self> {
+        use iroha_data_model::fastpq::FastpqSourceRouteV1;
+        use norito::core::{default_encode_flags, header_flags, unmetered_encode_root};
+        use std::sync::OnceLock;
+        if !unmetered_encode_root() || default_encode_flags() != header_flags::COMPACT_LEN {
+            return None;
+        }
+        // In the canonical compact layout the context consists of fixed-width
+        // hashes and integers, a unit execution tag, and the route. The route
+        // alone selects whether the fixed lane ID and incarnation are present.
+        // Retain just these two sizes, measured by the canonical codec. A
+        // nested or metered caller above always measures its own entire tape.
+        static UNROUTED: OnceLock<usize> = OnceLock::new();
+        static LANE: OnceLock<usize> = OnceLock::new();
+        let size = match context.entry.route {
+            FastpqSourceRouteV1::Unrouted => &UNROUTED,
+            FastpqSourceRouteV1::Lane(_) => &LANE,
+        };
+        let count = size_of::<u64>();
+        let fixed = if let Some(&fixed) = size.get() {
+            fixed
+        } else {
+            let empty = FastpqExecutionEffectsV1 {
+                context,
+                effects: Vec::new(),
+            };
+            let measured = norito::canonical_frame_len(&empty)
+                .ok()?
+                .checked_sub(Self::span(count)?)?;
+            *size.get_or_init(|| measured)
+        };
+        let sequence = if let Some(bytes) = previous {
+            // The previous tape has the same exact context and owns its
+            // measurement. Invert n + varint_len(n), a strictly increasing
+            // function. A span can straddle a varint boundary, so verify the
+            // candidate with the codec. A miss uses ordinary serialization.
+            let span = usize::try_from(bytes).ok()?.checked_sub(fixed)?;
+            (1..=norito::core::varint_len_prefix_len(span)).find_map(|width| {
+                let n = span.checked_sub(width)?;
+                (n >= count && Self::span(n)? == span).then_some(n)
+            })?
+        } else {
+            count
+        };
+        Some(Self { fixed, sequence })
+    }
+
+    fn append(mut self, frame: usize) -> Option<Self> {
+        use iroha_data_model::fastpq::FastpqExecutionEffectV1;
+        use norito::core::{Header, WireLayout, payload_padding_for_layout};
+        let payload =
+            frame
+                .checked_sub(Header::SIZE)?
+                .checked_sub(payload_padding_for_layout::<FastpqExecutionEffectV1>(
+                    WireLayout::Compact,
+                ))?;
+        self.sequence = self.sequence.checked_add(Self::span(payload)?)?;
+        Some(self)
+    }
+
+    fn bytes(self) -> Option<usize> {
+        self.fixed.checked_add(Self::span(self.sequence)?)
+    }
+}
+
 /// One immutable full tape and its exact logical accounting share original custody.
 #[derive(Debug)]
 struct QuantityArchivedEntry {
@@ -153,6 +237,8 @@ impl QuantityArchivedEntry {
 /// Whole candidate facts, never an authenticated source manifest.
 #[derive(Default)]
 pub struct QuantityCandidateArchive {
+    /// Disposable lookahead for the network stage only. Never merged or sealed.
+    window: Option<ordered::Window>,
     entries: QuantityArchiveMap<QuantityArchivedEntry>,
     /// Mandatory fixed source commitments, independent of optional archive capacity.
     commitments: QuantityCommitmentJournal,
@@ -254,6 +340,7 @@ impl QuantityCandidateArchive {
                 return None;
             }
             let mut increment = QuantityCandidateUsage::default();
+            let mut required = self.entries.len();
             for (hash, entry) in pending.entries.iter() {
                 let measured = entry.measurement;
                 let applied = self.entries.get(hash);
@@ -268,23 +355,20 @@ impl QuantityCandidateArchive {
                     return None;
                 }
                 increment = increment.checked_add(measured.full.checked_sub(measured.baseline)?)?;
+                required = required.checked_add(usize::from(applied.is_none()))?;
             }
             if increment != pending.usage {
                 return None;
             }
-            self.usage.checked_add(increment)
+            Some((self.usage.checked_add(increment)?, required))
         })();
-        let Some(usage) = reconciled else {
+        let Some((usage, required)) = reconciled else {
             self.poison(QuantityCaptureIssue::InvalidFacts);
             return;
         };
         if !pending.entries.is_empty() {
             let backing = pending.parent_backing.take();
-            if self
-                .entries
-                .merged_len(&pending.entries)
-                .is_none_or(|required| required > self.entries.capacity_after(backing.as_ref()))
-            {
+            if required > self.entries.capacity_after(backing.as_ref()) {
                 self.poison(QuantityCaptureIssue::InvalidFacts);
                 return;
             }
@@ -568,14 +652,18 @@ impl WorldTransaction<'_, '_> {
     /// Assign after all paired inputs passed their original checks under this same
     /// exclusive World transaction; no fallible business step follows the first write.
     pub(crate) fn assign_prechecked_quantity_balance(&mut self, id: &AssetId, value: Quantity) {
-        if self.assets.get(id).is_none() {
-            self.emit_asset_event(AssetEvent::Created(Asset::new(
-                id.clone(),
-                Quantity::zero(),
-            )));
-            self.track_asset_holder(id);
-        }
-        let value = AssetValue::new(value);
+        let Err(value) = self.assets.replace_present_balance(
+            id,
+            AssetValue::new(value),
+            self.quantity_mutation_observation.plan.as_mut(),
+        ) else {
+            return;
+        };
+        self.emit_asset_event(AssetEvent::Created(Asset::new(
+            id.clone(),
+            Quantity::zero(),
+        )));
+        self.track_asset_holder(id);
         if let Some(plan) = self.quantity_mutation_observation.plan.as_mut() {
             self.assets.write_balance(id.clone(), Some(value), plan);
         } else {
@@ -621,6 +709,12 @@ impl WorldTransaction<'_, '_> {
             self.assets.remove(id.clone())
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SINGLETON_TRANSFER_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REUSED_EFFECT_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl StateTransaction<'_, '_> {
@@ -692,7 +786,9 @@ impl StateTransaction<'_, '_> {
                         .is_some_and(|definition| definition.total_quantity().is_zero())
                     && self.quantity_retirement_indexes_empty(id)
             }
-            QuantityKindInput::Transfer(value) => live(value.source) && live(value.destination),
+            // Arithmetic validation above also binds the two definition IDs
+            // and incarnations. Both legs name the same immutable lookup.
+            QuantityKindInput::Transfer(value) => live(value.source),
             QuantityKindInput::Mint(value) | QuantityKindInput::Burn(value) => live(value.balance),
         }
     }
@@ -716,17 +812,44 @@ impl StateTransaction<'_, '_> {
                 .is_none()
     }
 
-    /// Check the retained chronology through its original prepared order. No
-    /// suffix search or capture-time uncharged map is introduced on any path.
-    fn quantity_tape_matches_final_lifecycles(
+    /// Check mandatory writes and optional tape against one immutable World.
+    /// The mandatory result must remain independent of optional tape failure.
+    fn quantity_post_checks(
         &self,
-        effects: &[iroha_data_model::fastpq::FastpqExecutionEffectV1],
-        order: &mut QuantityLifecycleOrder,
-    ) -> bool {
-        order.matches(
+        plan: &QuantityWritePlan<QuantityWriteKey, Quantity>,
+        archive: Option<(
+            &[iroha_data_model::fastpq::FastpqExecutionEffectV1],
+            &mut QuantityLifecycleOrder,
+        )>,
+    ) -> (bool, bool) {
+        if !self.quantity_post_state_matches(plan) {
+            return (false, false);
+        }
+        let Some((effects, order)) = archive else {
+            return (true, false);
+        };
+        // The just-checked port proves presence for its exact live lifecycle.
+        // A retirement proves absence instead and cannot serve as a live hit.
+        let live = plan
+            .lifecycles()
+            .first()
+            .filter(|(id, token)| !plan.retires(id, *token));
+        let valid = order.matches(
             effects,
             |kind, retired| {
-                if retired {
+                let balance = match kind {
+                    QuantityKindInput::Transfer(value) => Some(value.source),
+                    QuantityKindInput::Mint(value) | QuantityKindInput::Burn(value) => {
+                        Some(value.balance)
+                    }
+                    QuantityKindInput::Retire(..) => None,
+                };
+                let already_live = live.zip(balance).is_some_and(|((id, token), balance)| {
+                    id == balance.definition && *token == balance.incarnation
+                });
+                if retired || already_live {
+                    // Arithmetic still binds both transfer legs, including the
+                    // destination definition, incarnation and self-transfer chain.
                     Self::quantity_kind_arithmetic_matches(kind)
                 } else {
                     self.quantity_kind_matches_live_lifecycle(kind)
@@ -746,7 +869,8 @@ impl StateTransaction<'_, '_> {
                         .is_none()
                     && self.quantity_retirement_indexes_empty(&asset.definition)
             },
-        )
+        );
+        (true, valid)
     }
 
     #[cfg(test)]
@@ -803,10 +927,12 @@ impl StateTransaction<'_, '_> {
         &self,
         plan: &QuantityWritePlan<QuantityWriteKey, Quantity>,
     ) -> bool {
-        if !plan.lifecycles().iter().all(|(id, incarnation)| {
-            let retired = plan.ordered_projections().any(|(key, _, _)|
-                matches!(key, QuantityWriteKey::Retire(asset) if &asset.definition == id && &asset.incarnation == incarnation));
-            if retired {
+        // Both ports of a movement normally name one immutable lifecycle.
+        // Keep their individual write checks below, sharing only identical
+        // post-state lookups within this borrow.
+        if !plan.lifecycles().chunk_by(|a, b| a == b).all(|group| {
+            let (id, incarnation) = &group[0];
+            if plan.retires(id, *incarnation) {
                 self.world.asset_definitions.get(id).is_none()
                     && self.world.axt_asset_incarnations.get(id).is_none()
                     && self.quantity_retirement_indexes_empty(id)
@@ -921,15 +1047,30 @@ impl StateTransaction<'_, '_> {
         authority: &AccountId,
         entry_hash: Hash,
         authorization_context: Hash,
-        kinds: Inputs,
+        mut kinds: Inputs,
     ) -> Result<PreparedQuantityCapture, QuantityCaptureIssue>
     where
         Inputs:
             Clone + ExactSizeIterator<Item = Result<QuantityKindInput<'a>, QuantityCaptureIssue>>,
     {
+        use rayon::iter::Either;
+
         if self.world.assets.has_raw_write() || self.world.asset_definitions.has_raw_write() {
             return Err(QuantityCaptureIssue::UnownedMutation);
         }
+        // A generic iterator's Clone need not reproduce the same values.
+        // Freeze the singleton once, after the raw-write guard, so validation,
+        // commitment, write permits and the funded tape copy all use exactly
+        // the same borrowed quantities, scopes and operation tag.
+        let kinds = if kinds.len() == 1 {
+            let kind = kinds.next().ok_or(QuantityCaptureIssue::InvalidFacts)??;
+            if kinds.next().is_some() {
+                return Err(QuantityCaptureIssue::InvalidFacts);
+            }
+            Either::Left(std::iter::once(Ok(kind)))
+        } else {
+            Either::Right(kinds)
+        };
         for kind in kinds.clone() {
             if !self.quantity_kind_matches_live_lifecycle(kind?) {
                 return Err(QuantityCaptureIssue::InvalidFacts);
@@ -950,17 +1091,17 @@ impl StateTransaction<'_, '_> {
                 dataspace_id: captured.dataspace_id(),
             },
         };
-        let authority_digest = crate::fastpq::authority_digest(authority);
-        let journal = match PreparedQuantityJournal::prepare(
+        let authority_digest = self.prepared_transfer_digests.authority_digest(authority);
+        let (journal, frame) = match PreparedQuantityJournal::prepare(
             self,
             context,
             authority_digest,
             authorization_context,
             kinds.clone(),
         ) {
-            Ok(journal) => Ok(journal),
+            Ok((journal, frame)) => (Ok(journal), frame),
             Err(commitment_journal::PrepareError::Unsupported(issue)) => return Err(issue),
-            Err(commitment_journal::PrepareError::Deferred(refusal)) => Err(refusal),
+            Err(commitment_journal::PrepareError::Deferred(refusal)) => (Err(refusal), None),
         };
         // Do not allocate an optional proof tape after the mandatory owner refused.
         let archive = if journal.is_ok() {
@@ -968,6 +1109,7 @@ impl StateTransaction<'_, '_> {
                 context,
                 authority_digest,
                 authorization_context,
+                if kinds.is_left() { frame } else { None },
                 kinds,
             )
         } else {
@@ -983,6 +1125,7 @@ impl StateTransaction<'_, '_> {
         context: FastpqExecutionEffectContextV1,
         authority_digest: Hash,
         authorization_context: Hash,
+        frame: Option<MeasuredQuantityFrame>,
         kinds: Inputs,
     ) -> Result<PreparedQuantityArchive, QuantityCaptureIssue>
     where
@@ -995,14 +1138,13 @@ impl StateTransaction<'_, '_> {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
         let entry_hash = context.entry.entry_hash;
-        let block = self
-            .block_fastpq_quantity_candidate
+        let parent = &*self.block_fastpq_quantity_candidate;
+        let pending_archive = &self.pending_fastpq_quantity_candidate;
+        let insert = parent
             .entries
-            .get(&entry_hash);
-        let pending = self
-            .pending_fastpq_quantity_candidate
-            .entries
-            .get(&entry_hash);
+            .prepare_insert(&pending_archive.entries, &entry_hash);
+        let block = insert.baseline;
+        let pending = insert.current;
         if block
             .into_iter()
             .chain(pending)
@@ -1040,9 +1182,28 @@ impl StateTransaction<'_, '_> {
         // The prefix is copied from the immutable tape that owns this measurement.
         // Standalone frame lengths add exactly, irrespective of the outer tape layout.
         let mut frames = old_full.input_bytes;
-        for effect in &tape.effects[ordinal..] {
-            let frame_len = norito::canonical_frame_len(effect)
-                .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
+        let mut length = QuantityTapeLength::new(
+            context,
+            previous.map(|entry| entry.measurement.full.statement_bytes),
+        );
+        let added = &tape.effects[ordinal..];
+        for effect in added {
+            // Only a complete compact root measurement of this singleton can
+            // replace the standalone count. The independent census still
+            // re-encodes and commits every effect from the owned tape.
+            let frame_len = if let Some(measured) = &frame
+                && length.is_some()
+                && added.len() == 1
+                && effect.ordinal == measured.ordinal
+            {
+                #[cfg(test)]
+                REUSED_EFFECT_FRAMES.set(REUSED_EFFECT_FRAMES.get() + 1);
+                measured.bytes
+            } else {
+                norito::canonical_frame_len(effect)
+                    .map_err(|_| QuantityCaptureIssue::InvalidFacts)?
+            };
+            length = length.and_then(|size| size.append(frame_len));
             frames = frames
                 .checked_add(u64::try_from(frame_len).map_err(|_| QuantityCaptureIssue::Capacity)?)
                 .ok_or(QuantityCaptureIssue::Capacity)?;
@@ -1050,15 +1211,16 @@ impl StateTransaction<'_, '_> {
                 return Err(QuantityCaptureIssue::Capacity);
             }
         }
-        let bytes = norito::canonical_frame_len(tape.wire())
-            .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
+        let bytes = match length.and_then(QuantityTapeLength::bytes) {
+            Some(bytes) => bytes,
+            None => norito::canonical_frame_len(tape.wire())
+                .map_err(|_| QuantityCaptureIssue::InvalidFacts)?,
+        };
         if u64::try_from(bytes).map_err(|_| QuantityCaptureIssue::Capacity)?
             > limit.max_statement_bytes
         {
             return Err(QuantityCaptureIssue::Capacity);
         }
-        let parent = &*self.block_fastpq_quantity_candidate;
-        let pending_archive = &self.pending_fastpq_quantity_candidate;
         if pending_archive
             .base_usage
             .is_some_and(|base| base != parent.usage)
@@ -1099,15 +1261,11 @@ impl StateTransaction<'_, '_> {
                 .checked_sub(parent.usage)
                 .ok_or(QuantityCaptureIssue::InvalidFacts)?,
         };
-        let pending_capacity = pending_archive
-            .entries
-            .len()
-            .checked_add(usize::from(pending.is_none()))
+        let pending_capacity = insert
+            .pending_capacity
             .ok_or(QuantityCaptureIssue::Capacity)?;
-        let parent_capacity = parent
-            .entries
-            .merged_len(&pending_archive.entries)
-            .and_then(|size| size.checked_add(usize::from(block.is_none() && pending.is_none())))
+        let parent_capacity = insert
+            .parent_capacity
             .ok_or(QuantityCaptureIssue::Capacity)?;
         let budget = self.pipeline_ivm_prepared_cache.execution_budget();
         let pending_backing = pending_archive
@@ -1145,7 +1303,7 @@ impl StateTransaction<'_, '_> {
                 "local execution attempt did not complete".into(),
             ));
         }
-        let (mut journal, prepared) = match prepared {
+        let (mut journal, mut prepared) = match prepared {
             Ok(PreparedQuantityCapture {
                 journal: Err(refusal),
                 ..
@@ -1193,9 +1351,19 @@ impl StateTransaction<'_, '_> {
             .and_then(|journal| journal.write_plan.take());
         let result = apply(self);
         let completed_plan = self.world.quantity_mutation_observation.plan.take();
-        let post_state_matches = completed_plan
-            .as_ref()
-            .is_some_and(|plan| self.quantity_post_state_matches(plan));
+        let (post_state_matches, tape_matches) =
+            completed_plan.as_ref().map_or((false, false), |plan| {
+                let archive = prepared
+                    .as_mut()
+                    .filter(|_| result.is_ok())
+                    .map(|prepared| {
+                        (
+                            prepared.tape.effects.as_slice(),
+                            &mut prepared.lifecycle_order,
+                        )
+                    });
+                self.quantity_post_checks(plan, archive)
+            });
         self.world.quantity_mutation_observation.plan = previous_plan;
         self.world.quantity_mutation_observation.owned = previous_owned;
         let applied_ports = completed_plan
@@ -1234,7 +1402,7 @@ impl StateTransaction<'_, '_> {
                 .invalidate();
         }
         if result.is_ok()
-            && let Some(mut prepared) = prepared
+            && let Some(prepared) = prepared
         {
             let hash = prepared.tape.context.entry.entry_hash;
             let current_full = self
@@ -1254,12 +1422,7 @@ impl StateTransaction<'_, '_> {
                 self.quantity_candidate_issue(QuantityCaptureIssue::InterruptedScope);
                 return result;
             }
-            if !post_state_matches
-                || !self.quantity_tape_matches_final_lifecycles(
-                    &prepared.tape.effects,
-                    &mut prepared.lifecycle_order,
-                )
-            {
+            if !tape_matches {
                 self.quantity_candidate_issue(QuantityCaptureIssue::InvalidFacts);
                 return result;
             }
@@ -1293,6 +1456,8 @@ impl StateTransaction<'_, '_> {
         apply: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let prepared = {
+            // Singleton resolution and freezing happen after the raw-write
+            // guard. The borrowed view expires before the business callback.
             let kinds = legs.iter().map(|(source, destination, delta)| {
                 if source.definition() != destination.definition()
                     || source.definition() != &delta.asset_definition
@@ -1301,15 +1466,28 @@ impl StateTransaction<'_, '_> {
                 {
                     return Err(QuantityCaptureIssue::InvalidFacts);
                 }
-                Ok(QuantityKindInput::Transfer(QuantityTransferInput {
-                    source: self.quantity_balance_input(source)?,
-                    destination: self.quantity_balance_input(destination)?,
+                // Resolve the shared definition once in this exclusive view.
+                // Account and balance scope are independent for each leg.
+                let source = self.quantity_balance_input(source)?;
+                let kind = QuantityKindInput::Transfer(QuantityTransferInput {
+                    source,
+                    destination: QuantityBalanceInput {
+                        definition: destination.definition(),
+                        incarnation: source.incarnation,
+                        account: destination.account(),
+                        scope: *destination.scope(),
+                    },
                     amount: &delta.amount,
                     source_before: &delta.from_balance_before,
                     source_after: &delta.from_balance_after,
                     destination_before: &delta.to_balance_before,
                     destination_after: &delta.to_balance_after,
-                }))
+                });
+                #[cfg(test)]
+                if legs.len() == 1 {
+                    SINGLETON_TRANSFER_RESOLUTIONS.set(SINGLETON_TRANSFER_RESOLUTIONS.get() + 1);
+                }
+                Ok(kind)
             });
             self.prepare_quantity_candidate_inputs(
                 authority,

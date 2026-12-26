@@ -172,7 +172,7 @@ fn ordinary_attachment_reuse_still_rejects_a_later_signature_on_the_same_proposa
     block
         .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
         .unwrap();
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
 
     let mut changed = source.clone();
     changed.sign(iroha_test_samples::BOB_KEYPAIR.private_key(), 5);
@@ -183,17 +183,81 @@ fn ordinary_attachment_reuse_still_rejects_a_later_signature_on_the_same_proposa
     );
     assert!(
         block
-            .verify_execution_output_seal(&changed)
+            .verified_execution_output(&changed)
+            .map(drop)
             .unwrap_err()
             .contains("attachment changed")
     );
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
+}
+
+fn commitment_context() -> (
+    iroha_data_model::block::consensus::ExecWitness,
+    crate::sumeragi::commitment::WorldStateTransition,
+) {
+    use crate::sumeragi::commitment::WorldStateTransition;
+    let witness = iroha_data_model::block::consensus::ExecWitness {
+        reads: Vec::new(),
+        writes: Vec::new(),
+        fastpq_transcripts: Vec::new(),
+        fastpq_batches: Vec::new(),
+    };
+    let transition = WorldStateTransition {
+        parent_world_state_root: Hash::new(b"parent").into(),
+        world_state_root: Hash::new(b"post").into(),
+        event_commitment: None,
+    };
+    (witness, transition)
+}
+
+#[test]
+fn standalone_execution_commitment_preserves_metered_input_work() {
+    use crate::execution_output_test_support::{
+        structural_network_outputs, structural_output_limits,
+    };
+    use crate::sumeragi::commitment::execution_commitment;
+
+    let state = state(16_384);
+    let (witness, transition) = commitment_context();
+    for count in [0_u32, 1, 3, 4] {
+        let mut source = sealed_input_block(&state, count);
+        let inputs: Vec<_> = source.network_input_hashes().collect();
+        let outputs =
+            structural_network_outputs(&source, &inputs, vec![Ok(Vec::new()); inputs.len()]);
+        source
+            .set_execution_outputs(
+                outputs,
+                0,
+                std::collections::BTreeMap::new(),
+                Vec::new(),
+                iroha_data_model::nexus::AxtPolicySnapshot::default(),
+                std::collections::BTreeSet::new(),
+                &structural_output_limits(),
+            )
+            .unwrap();
+        let read = || {
+            execution_commitment(&witness, &source, &transition)
+                .unwrap()
+                .transaction_input_commitment
+        };
+        let rebuilt = source.network_input_merkle_tree().commitment();
+        assert_eq!(read(), rebuilt);
+        // Empty witnesses do no codec work. These three traversals account
+        // for every byte and operation charged before the optimization.
+        let original = measured_encode_work(|| {
+            source.validate_output_merkle_cache().unwrap();
+            source.canonical_wire_identity().unwrap();
+            source.network_input_merkle_commitment()
+        });
+        assert_eq!(original.0, rebuilt);
+        assert_eq!(measured_encode_work(read), original);
+    }
 }
 
 #[test]
 fn sealed_commitment_reuses_only_the_exact_uncertified_unmetered_attachment() {
     use crate::sumeragi::commitment::{
-        CommitmentError, WorldStateTransition, execution_commitment, sealed_execution_commitment,
+        CommitmentError, execution_commitment, sealed_execution_commitment,
     };
     use norito::core::{
         EncodeWorkBudget, EncodeWorkLimits, with_cumulative_encode_work,
@@ -211,18 +275,11 @@ fn sealed_commitment_reuses_only_the_exact_uncertified_unmetered_attachment() {
         verified.reusable_wire_identity(),
         Some(source.canonical_wire_identity().unwrap())
     );
-    let witness = iroha_data_model::block::consensus::ExecWitness {
-        reads: Vec::new(),
-        writes: Vec::new(),
-        fastpq_transcripts: Vec::new(),
-        fastpq_batches: Vec::new(),
-    };
-    let transition = WorldStateTransition {
-        parent_world_state_root: Hash::new(b"parent").into(),
-        world_state_root: Hash::new(b"post").into(),
-        event_commitment: None,
-    };
+    let (witness, transition) = commitment_context();
     let expected = execution_commitment(&witness, &source, &transition).unwrap();
+    let rebuilt = source.network_input_merkle_tree().commitment();
+    assert!(rebuilt.is_some());
+    assert_eq!(expected.transaction_input_commitment, rebuilt);
     assert_eq!(
         sealed_execution_commitment(&witness, &verified, &transition).unwrap(),
         expected
@@ -292,6 +349,7 @@ fn sealed_commitment_reuses_only_the_exact_uncertified_unmetered_attachment() {
 
 #[test]
 fn a_stale_proposal_commitment_cannot_supply_a_verified_output() {
+    use crate::sumeragi::commitment::{CommitmentError, execution_commitment};
     use norito::codec::{DecodeAll, Encode};
 
     let (state, mut source) = seal_fixture();
@@ -300,6 +358,32 @@ fn a_stale_proposal_commitment_cannot_supply_a_verified_output() {
         .execute_and_seal_ordinary_outputs(&mut source, None, metadata)
         .unwrap();
     let mut fields = AlteredProposal::decode_all(&mut source.encode().as_slice()).unwrap();
+    let original = std::mem::replace(
+        &mut fields.payload.external_entrypoints[0],
+        input(
+            &state,
+            vec![InstructionBox::from(Log::new(
+                Level::INFO,
+                "changed".into(),
+            ))],
+            FeePaymentIntent::authority(vec![], None),
+            false,
+        ),
+    );
+    let stale = SignedBlock::decode_all(&mut fields.encode().as_slice()).unwrap();
+    assert_eq!(stale.header(), source.header());
+    assert_ne!(
+        stale.network_input_merkle_commitment(),
+        source.network_input_merkle_commitment()
+    );
+    assert!(block.verified_execution_output(&stale).is_err());
+    let (witness, transition) = commitment_context();
+    assert!(matches!(
+        execution_commitment(&witness, &stale, &transition),
+        Err(CommitmentError::InvalidOutputs(_))
+    ));
+
+    fields.payload.external_entrypoints[0] = original;
     fields.payload.execution_context = Some(
         iroha_data_model::block::BlockExecutionContextBundle::new(Vec::new()),
     );
@@ -351,7 +435,7 @@ fn actual_three_phase_seal_keeps_proposal_and_exact_wire_and_blocks_publication(
             .len(),
         3
     );
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     let original_x = block.verified_execution_output(&source).unwrap().header();
     assert_eq!(original_x.network_id(), *block.network_id().as_bytes());
     assert_eq!(original_x.height(), source.header().height().get());
@@ -475,7 +559,12 @@ fn combined_driver_owns_actual_phases_and_finalizer_once() {
         .unwrap();
     assert_eq!(calls, 1);
     assert_eq!(source.execution_outputs().len(), 3);
-    block.verify_execution_output_seal(&source).unwrap();
+    let expected = iroha_data_model::nexus::axt_ordered_transaction_set_digest_v1(
+        source.external_entrypoints_slice(),
+    )
+    .unwrap();
+    assert_eq!(block.fastpq_tx_set_hash, Some(expected.into()));
+    block.verified_execution_output(&source).unwrap();
     let fragments = block.committed_fragment_count();
     assert!(
         block
@@ -565,7 +654,7 @@ fn changed_signature_invalidates_exact_attachment_without_changing_proposal() {
         ))
         .unwrap();
     assert_eq!(source.hash(), proposal);
-    assert!(block.verify_execution_output_seal(&source).is_err());
+    assert!(block.verified_execution_output(&source).is_err());
     assert!(block.verified_execution_output(&source).is_err());
 }
 
@@ -595,7 +684,7 @@ fn state_transaction_cannot_acquire_after_output_seal() {
                 .is_none()
         );
         assert_eq!(block.committed_fragment_count(), fragments);
-        block.verify_execution_output_seal(&source).unwrap();
+        block.verified_execution_output(&source).unwrap();
         assert!(matches!(
             block.commit().unwrap_err(),
             TransactionsBlockError::ExecutionOutputCapacity
@@ -619,7 +708,7 @@ fn actual_seal_binds_finalizer_world_values_and_refuses_late_durable_changes() {
             metadata(state, source, routes)
         })
         .unwrap();
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     let wire = source.encode_wire().unwrap();
     let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         block
@@ -630,7 +719,7 @@ fn actual_seal_binds_finalizer_world_values_and_refuses_late_durable_changes() {
     assert!(refusal.is_err());
     assert_eq!(block.world.smart_contract_state.get(&key), Some(&vec![1]));
     assert_eq!(source.encode_wire().unwrap(), wire);
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     assert!(matches!(
         block.commit().unwrap_err(),
         TransactionsBlockError::ExecutionOutputCapacity
@@ -653,7 +742,7 @@ fn seal_retains_preseal_noop_and_rollback_values_and_refuses_postseal_touches() 
     }
     assert_eq!(block.world.net_state_delta().unwrap(), original);
     block.seal_execution_outputs(&mut source, metadata).unwrap();
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
     for noop in [true, false] {
         let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if noop {
@@ -670,7 +759,7 @@ fn seal_retains_preseal_noop_and_rollback_values_and_refuses_postseal_touches() 
             }
         }));
         assert!(refusal.is_err());
-        block.verify_execution_output_seal(&source).unwrap();
+        block.verified_execution_output(&source).unwrap();
     }
     assert!(matches!(
         block.commit().unwrap_err(),
@@ -733,13 +822,13 @@ fn sealed_original_output_refuses_direct_mutation_before_and_after_witness_captu
         assert_eq!(block.world.net_state_delta().unwrap(), delta);
         assert_eq!(source.encode_wire().unwrap(), wire);
         assert_eq!(block.committed_fragment_count(), fragments);
-        block.verify_execution_output_seal(&source).unwrap();
+        block.verified_execution_output(&source).unwrap();
         if capture {
             let witness = block
                 .take_exec_witness()
                 .expect("original captured witness remains");
             block
-                .verify_sumeragi_execution_witness(&source, &witness)
+                .verify_captured_execution_witness(&source, &witness)
                 .unwrap();
         }
         assert!(matches!(
@@ -832,7 +921,7 @@ fn the_seal_commits_governance_start_rows_ahead_of_every_execution_row() {
     }
     // The seal consumed the partition, and the sealed wire holds under the carrier limits.
     assert!(block.governance_start_rows().is_none());
-    block.verify_execution_output_seal(&source).unwrap();
+    block.verified_execution_output(&source).unwrap();
 }
 
 #[test]
@@ -913,23 +1002,19 @@ fn witness_verification_skips_complete_validation_only_for_the_seal_bound_graph(
     run(&mut block, &source);
     block.seal_execution_outputs(&mut source, metadata).unwrap();
     block.capture_exec_witness().unwrap();
-    let witness = block
+    let mut witness = block
         .take_exec_witness()
         .expect("original captured witness remains");
     let identity = source.executed_block_wire_identity().unwrap();
 
-    // The unmetered seal-bound original skips the repeated complete validation, for the
-    // retained owner and for a borrowed witness alike.
+    // The unmetered seal-bound original skips the repeated complete validation.
     let (fast, complete) =
         validations(|| block.verify_captured_execution_witness(&source, &witness));
-    assert_eq!((fast.unwrap(), complete), (identity, 0));
-    let (fast, complete) =
-        validations(|| block.verify_sumeragi_execution_witness(&source, &witness));
     assert_eq!((fast.unwrap(), complete), (identity, 0));
     // A decode-limit scope or bounded encode work keeps the original order and verdict.
     let (original, complete) = validations(|| {
         norito::with_decode_limits_scope(limits(), || {
-            block.verify_sumeragi_execution_witness(&source, &witness)
+            block.verify_captured_execution_witness(&source, &witness)
         })
     });
     assert_eq!((original.unwrap(), complete), (identity, 1));
@@ -944,7 +1029,7 @@ fn witness_verification_skips_complete_validation_only_for_the_seal_bound_graph(
                 max_operations: usize::MAX,
                 max_depth: 256,
             },
-            || Ok(block.verify_sumeragi_execution_witness(&source, &witness)),
+            || Ok(block.verify_captured_execution_witness(&source, &witness)),
         )
     });
     assert_eq!(complete, 1);
@@ -957,11 +1042,11 @@ fn witness_verification_skips_complete_validation_only_for_the_seal_bound_graph(
     // Under a decode-limit scope the copy keeps the original order and verdict.
     let copy = source.clone();
     let (copied, complete) =
-        validations(|| block.verify_sumeragi_execution_witness(&copy, &witness));
+        validations(|| block.verify_captured_execution_witness(&copy, &witness));
     assert_eq!((copied.unwrap(), complete), (identity, 0));
     let (copied, complete) = validations(|| {
         norito::with_decode_limits_scope(limits(), || {
-            block.verify_sumeragi_execution_witness(&copy, &witness)
+            block.verify_captured_execution_witness(&copy, &witness)
         })
     });
     assert_eq!((copied.unwrap(), complete), (identity, 1));
@@ -969,24 +1054,29 @@ fn witness_verification_skips_complete_validation_only_for_the_seal_bound_graph(
     let mut changed = source.clone();
     changed.sign(iroha_test_samples::BOB_KEYPAIR.private_key(), 5);
     let (refused, complete) =
-        validations(|| block.verify_sumeragi_execution_witness(&changed, &witness));
+        validations(|| block.verify_captured_execution_witness(&changed, &witness));
     let refused = refused.unwrap_err();
     assert_eq!(complete, 1);
     assert!(refused.contains("attachment changed"));
     let metered = norito::with_decode_limits_scope(limits(), || {
-        block.verify_sumeragi_execution_witness(&changed, &witness)
+        block.verify_captured_execution_witness(&changed, &witness)
     });
     assert_eq!(metered.unwrap_err(), refused);
-    // A different witness on the seal-bound graph keeps the original witness refusal.
+    // A different witness on the seal-bound graph keeps the original witness refusal. The
+    // retained owner offers the reconstructed bytes and hashes them afresh.
     let other = iroha_data_model::block::consensus::ExecWitness::default();
     assert_ne!(witness.wire(), &other);
+    witness.offer_reconstructed_tamper_for_test(|offered| {
+        *offered = iroha_data_model::block::consensus::ExecWitness::default();
+    });
+    assert_eq!(witness.wire(), &other);
     let (refused, complete) =
-        validations(|| block.verify_sumeragi_execution_witness(&source, &other));
+        validations(|| block.verify_captured_execution_witness(&source, &witness));
     let refused = refused.unwrap_err();
     assert_eq!(complete, 0);
     assert!(refused.contains("differs from the actual captured witness"));
     let metered = norito::with_decode_limits_scope(limits(), || {
-        block.verify_sumeragi_execution_witness(&source, &other)
+        block.verify_captured_execution_witness(&source, &witness)
     });
     assert_eq!(metered.unwrap_err(), refused);
 }

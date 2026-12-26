@@ -434,9 +434,9 @@ hash.
 
 ### 3.6 Submission, admission and block validity
 
-No signerless transaction path exists today: every transaction has a
-single-key authority (`crates/iroha_core/src/tx/authority_admission.rs`). An
-anonymous ballot uses a dedicated entrypoint.
+Ordinary transactions still require an authenticated authority
+(`crates/iroha_core/src/tx/authority_admission.rs`). An anonymous ballot uses
+the dedicated `TransactionEntrypoint::AnonymousBallot` entrypoint.
 
 **Entrypoint.** It is signerless and fee-exempt, authorized only by its proof.
 It carries exactly one ballot in a header-framed Norito envelope bound to the
@@ -1441,8 +1441,10 @@ body together. Unseated candidates are released (section 10).
 **Redraw budget.** The first generation of a sequence-zero attempt is the
 baseline. Every later generation, capacity evidence included, consumes one
 unit: retries, the Confirmation generation and every generation of a successor
-attempt, which starts from its predecessor's count. There is no ballot retry,
-so no ballot consumes a unit.
+attempt, which starts from its predecessor's count. A successor freezes the
+lower of its predecessor's ceiling and the currently committed ceiling.
+It needs at least one redraw left under that limit. A later policy increase
+cannot replenish this proposal's budget. No ballot consumes a redraw unit.
 
 **Restore.** A restored attempt is one these rules produce. In particular its
 generations take strictly increasing slots derived from their request heights;
@@ -1462,15 +1464,30 @@ block time lies on one chain (one time per height, never earlier at a later
 height); at most one occurrence of each
 key is live; a terminal attempt has no live occurrence; an exhausted active
 attempt is exactly one whose `RejectExhausted` awaits; and its redraw count
-stays within the frozen ceiling.
+stays within the frozen ceiling. At each restored cut a nonzero attempt
+sequence also needs the exact preceding attempt under the same proposal and
+purpose. That attempt must already have ended before its successor began,
+and the successor inherits its final redraw count without increasing the
+ceiling. An initial request cannot precede the end of qualification. Capacity
+evidence must agree with its block's time. Rejection ends the attempt at
+its exact pass position. No later item or registration in the rejection
+block can belong to that attempt. Each invitation close occupies its own
+position and the first exhausted close rejects immediately. A failed draw
+can still end several elections at once. The first Confirmation request
+must have at least three disjoint candidates. A smaller electorate can produce
+evidence on a later retry. A local failure to encode the Confirmation snapshot
+defers the operation. Only a verified capacity
+shortfall can conclude the attempt on capacity grounds.
 
 ## 9. Sortition waits belong to governance
 
-Parliament pulse demand has left consensus.
-`iroha_core::sumeragi::epoch_beacon::required` is the NPoS pre-boundary rule
-only. No Parliament state can require, veto or invalidate a pulse or a block.
-Daemon startup reads no Parliament TLE custody; its global-beacon custody check
-stays. The TLE signer slot is deleted with the TLE.
+For a root that owns global control,
+`iroha_core::sumeragi::epoch_beacon::required` follows the signed NPoS
+beacon policy. With final epoch height B, the threshold policy requests a
+pulse at B−1. `PqV1` requests the freeze at B−2 and the opening at B−1.
+Neither PQ control supplies a threshold pulse to Parliament. No Parliament
+state can require, veto or invalidate a pulse or a block. Daemon startup
+checks global beacon custody independently of Parliament.
 
 There are two separate paths:
 
@@ -1564,9 +1581,8 @@ admission cap. The latency bound waits for qualification.
   is still in the future. Requests coalesce, so at most one advancing ticket
   exists per height. The SCCP progress invariant ([sccp.md](sccp.md) section
   4.7.3) permits this strictly decreasing, admission-bounded potential beside
-  consume or terminalize. `sccp.md` still describes the latency function as a
-  configured total with a single sortition-retry generation; changing that is
-  SCCP-owned work.
+  consume or terminalize. The service bound covers every permitted retry
+  and redraw (SCCP §4.14.5).
 - **At the target.** Only the exact authenticated native pulse permits
   drawing. A missing pulse produces no continuing keepalive loop. Parliament
   creates no consensus beacon obligation. No late-produced pulse, substitute
@@ -1641,14 +1657,15 @@ attempts and their sortition chains. The ballot requires that:
   no re-pause cooldown.
 
 The draw cadence, seat acceptance, reserve, panel size and quorum belong to
-`sccp.md` section 4.14.7. A draw cadence other than once per epoch needs owner
-confirmation, because this document's owner-committed 2026-10-04 version
-recorded once per epoch.
+`sccp.md` section 4.14.7. Its section 13 fixes the default term at seven days.
+G0 reads the exact authenticated pre-boundary pulse and parent electorate.
+The first such boundary at or after expiry can replace a panel. Current
+eligibility is rechecked at both certification and enactment.
 
 **What the ballot provides to SCCP:**
 
-- the 32-byte `GovernanceCertificateId::derive_v1` and the certificate's
-  `effect_preimage_hash`;
+- the 32-byte certificate ID from `checked_anonymous_governance_certificate_id_v1`
+  and the certificate's `effect_preimage_hash`;
 - deterministic, rollback-isolated block-start enactment, calling
   `sccp::governance::enact(certificate_id, effect_hash, s0, proposal)`. Here
   `s0` is the `GovernanceAnchorV1` of the approving Policy Jury ballot;
@@ -1694,6 +1711,36 @@ returns a bound. While it returns `None` the lower bound is deferred, not
 zero. Binding SCCP activation requires a finite qualified bound and a hold at
 least that long. Longer outages are covered by renewing the fast pause before
 it lapses, which has no cooldown.
+
+**Release and service checks.** Core builds the release catalog only if the
+production pin, separately pinned Ed25519 owner key and release files are all
+absent or together verify. The signature covers the 64-byte record digest.
+The verifier checks the canonical Norito frame, profile, security tuple,
+parameter envelope and exact SHA3-512 digests of the schemas, implementation
+manifest, evidence manifest and security statement. Independent review must
+establish that the supplied manifests describe the reviewed implementation.
+
+The optional signed service statement uses `PARL/SCCP/SERVICE/v1` framing
+in `schedule/latency.rs`. It commits to the service evidence digest, worst
+useful-block, registration and pass delays, the committed clock, pulse and
+block limits, both encoded policies and the computed bound. Each admission
+checks the active NPoS schedule and recomputes the bound with checked
+arithmetic. The service evidence must cover an honest keeper, every exact
+pulse, changes in eligibility needed for retries, bounded inclusion under
+saturation and progress of every ready pass item under competing work.
+Merely choosing numbers for those assumptions establishes no guarantee.
+
+After genesis a prepared parameter change on a root with qualified SCCP
+service must preserve the signed inputs and hold coverage. An explicit
+default has the same effect as an absent defaulted policy. NPoS changes
+outside the pulse cadence remain subject to the election rules. A different
+service statement needs separate owner qualification.
+
+A production attempt occupies a casting slot only for a proposal kind
+with an enactment handler. Restoring either World cut requires that
+pending production attempts can still reach their selected result owner.
+Stored receipts must obey live G3 admission together at their original
+block height, including its timestamp and strictly increasing positions.
 
 The standing panel does not make binding ballots ready for mainnet.
 
@@ -1842,10 +1889,10 @@ Keep beacon machinery still required for consensus or sortition.
    not a prerequisite to executing the real protocol in development. The
    available local path is `scripts/test_parliament_ballot_local.sh`: genuine
    registration and vote proofs, canonical admission, execution decisions,
-   corpus closure and independent replay on an in-memory board. Core/Torii
-   integration remains missing in this checkout; changing an availability
-   constant cannot supply it. This authorization does not create a
-   qualification record or request deployment to a live network.
+   corpus closure and independent replay on an in-memory board. The separate
+   four-validator test in section 12.3 exercises Core and Torii under an
+   original signed genesis grant and a governed activation. Neither path
+   creates a qualification record or authorizes deployment to a live network.
 
    Conditions 2, 3 and 5 remain unmet. Under the authorization above, steps 3
    and 4 are being built with the launch gate closed.
@@ -1962,6 +2009,42 @@ as release additions and activated by a governed change set:
   names the owner authorization digest the release compiles, decides runtime
   upgrades only, and is not a qualification: it leaves
   `PARLIAMENT_BALLOT_QUALIFICATION_V1` unset and SCCP's gate closed.
+- **One testing-only activation (owner decision of 2026-12-18).** A fresh
+  Global testing network may schedule just this family. Its original signed
+  genesis must directly set both `parliament_candidate_testing_v1` and
+  `parliament_candidate_activation_v1`. The latter's exact canonical payload
+  is `{"module":"iroha.governance.parliament.anonymous.v1","version":1}`.
+  The direct native genesis frame records the grant in a protected runtime
+  receipt bound to the genesis-derived network. The genesis seal checks that
+  receipt and the testing policy against the original signed instructions.
+  Later writes to the opaque custom slot cannot grant, replace or withdraw
+  that authority. A testing policy alone grants no scheduling authority.
+  The testing rule is unavailable on Taira or with production qualification.
+  It requires the founded selection, no prior schedule and no earlier receipt.
+  - The sole instruction of an ordinary signed transaction is
+    `iroha.runtime.parliament_candidate_activation.schedule.v1`. It stays
+    outside the frozen baseline bindings. All four scheduled validators in
+    order sign the domain-separated canonical Norito plan containing the
+    chain, genesis-derived network, complete change set, notice, ordered keys
+    and expiry in committed milliseconds. Core authenticates the Global
+    root, excludes child administrator state and recomputes the exact
+    release addition against the committed selection. A local codec
+    refusal defers the transaction, preserving the grant for retry.
+    Core checks the committed notice, provenance,
+    projection and support window before recording the schedule and certificate
+    together. A committed schedule consumes the grant even if activation lapses.
+  - The signatures replace only the initial approval of this testing addition.
+    Validators must independently attest support. The ordinary block-start
+    pass applies the supported change after notice. The receipt grants no
+    proposal permission, production purpose, enactment, SCCP authority or
+    qualification. Subsequent candidate voting keeps its public choices and
+    ordinary proof, clock, deadline and evidence rules.
+- **First installation.** After release support and before publishing any
+  definition, block start checks the same slot, wire and cadence bounds as
+  snapshot restore, including the default policy when no ballot parameter
+  exists. This covers limit changes during notice. Insufficient capacity
+  lapses the change. Local decoder refusal defers the block without consuming
+  the scheduled row.
 - **Inactive means absent.** Until a change set activates the family, its
   instructions resolve as inactive, its tables stay empty and out of snapshots,
   no block-start item exists, and a block that carries an anonymous-ballot
@@ -2046,8 +2129,13 @@ activatable only after the fourth.
   stored under its own scope and whose body instance, roster root and
   registration mapping must be the ones its attempt and the stored credentials
   give. Each credential must name the sole instruction of an input executed
-  between its election's draw and its close, at or below the cut's height. A
-  credential or board that belongs to no attempt, or any row of a selection
+  between its election's draw and its close, at or below the cut's height.
+  Across the whole cut, each such (height, Network input index) pair must be
+  distinct and the index must fit the `u32` output lookup. History replay
+  authenticates the signed original and its successful outcome. The restored
+  due index must match the tables and contain at most 16 nonterminal attempts,
+  the V1 ceiling across admission policies. A credential or board that belongs
+  to no attempt, or any row of a selection
   that does not install the family, is refused. Restore checks the current cut
   and its predecessor; a seal or board the node cannot rebuild defers the
   restore instead of refusing the tables.
@@ -2060,8 +2148,9 @@ activatable only after the fourth.
 **Slice 3: the positioned pass.** Implemented and dispatched: the pass runs
 once at the start of every block of the global chain, and Parliament's items
 run on a root whose selection installs the family and on no other. Its outputs
-are committed as the leading rows of the block result. The real-peer test is
-still open (last bullet).
+are committed as the leading rows of the block result. The four-validator
+candidate exercise in slice 4 checks the seal, opening, successor clock and
+closure against certified execution.
 
 - **Cursor.** One cursor per block holds the remaining budget and the next
   position for G1 to G3. It is bound to the block's header and to the World
@@ -2205,8 +2294,8 @@ still open (last bullet).
     creation. A production purpose also requires the selected G3 result owner.
     The identifier is the family's own derivation. A retry needs its exact
     predecessor, terminal and not enacted (`Rejected`, `Superseded` or
-    `ExecutionFailed`), inherits the redraw units it used, and keeps its
-    purpose while that authority still holds.
+    `ExecutionFailed`), inherits spent redraws and the tighter ceiling described
+    in §8.1, and keeps its purpose while that authority still holds.
   - The pipeline is the proposal kind's baseline bodies followed by the
     conditional Confirmation Jury, with the kind's risk tier. The policy is
     frozen from the committed `gov.parliament_lifecycle` and
@@ -2256,14 +2345,10 @@ still open (last bullet).
   - The keeper staggers it by `rank · 1 000 ms`, like other governance work.
     With no such time it waits for a pulse or a transaction; an unavailable
     Parliament observation is never a deadline.
-- **Open.**
-  - A real-peer test of the pass (seal, opening, successor-block clock and
-    closure with identical committed rows on every peer and across a restart):
-    it belongs with the slice 4 corridor below.
-  - The public attempt read includes the reducer's schedule. Selective ballot
-    execution evidence is described under slice 5.
-  - Real-peer qualification of G3 runtime-upgrade enactment under the activated
-    Taira bootstrap plan (section 12.3).
+- **Evidence.** The public attempt read includes the reducer's schedule.
+  Selective ballot execution evidence is described under slice 5.
+- **Open.** Real-peer qualification of G3 runtime-upgrade enactment under the
+  activated Taira bootstrap plan (section 12.3) remains separate.
 
 **Slice 4: signerless execution.** Implemented in Core. Its component tests
 run genuine fixture ballots through the ballot input owner on World rows,
@@ -2274,8 +2359,8 @@ block (`state/output_network_ballot_tests.rs`: accepted, `DuplicateNullifier`,
 invalidating the block, and a local deferral). That carrier is a component
 fixture: the governance pass is run on it directly, because fixture proofs
 and stamps bind the fixture's network id and a block-start pass needs an
-authenticated native schedule. No real-peer run exists (see "Open"). No
-network has activated the family, and binding production use stays disabled
+authenticated native schedule. The separate disposable network below activates
+the candidate on its own signed schedule. Binding production use stays disabled
 (section 12.2). The rules have mutation controls HC812 to HC815
 (`specs/sumeragi.md` section 13.4).
 
@@ -2317,9 +2402,10 @@ network has activated the family, and binding production use stays disabled
   parent commits or its default. Every ballot input is charged one whole
   reservation and its copied bytes (the canonical envelope and the canonical
   authenticated context of its scope), whatever execution then records.
-  Block validation checks the budget against the parent State before
-  execution; the proposer is offered ballots under the same budget against
-  the same parent.
+  Block validation and the proposer use the same parent State budget.
+  A malformed committed policy fails validation. A local Norito refusal
+  while reading that policy or an envelope preserves the original decoder
+  refusal and defers the block. A block without ballots skips this read.
 - **One carrier per block.** A block carries a byte-identical carrier at most
   once: every Network input owns one FASTPQ source invocation under its
   execution call, and an honest queue holds a carrier once. Distinct carriers
@@ -2339,6 +2425,21 @@ network has activated the family, and binding production use stays disabled
   closed. Queue residence ends by the queue's own time to live, as for a
   sealed commitment; a ballot carries no creation time and never moves the
   clock.
+- **Proof scheduling.** All ingress sources share the verifier slots. An
+  identical in-flight envelope receives retryable backpressure without
+  spending another token. While busy, the partition remembers the strongest
+  retry by descending stamp work, then ascending payload and envelope
+  digests. For at most one second it can defer one weaker offer at the
+  next free slot. No caller waits with a State view or a lane admission
+  fence. This preference has no effect on proposer order or execution.
+  Each idle slot can retain one proof result. The FIFO cache also respects
+  the configured pending count and retained-byte ceiling, using the queue
+  retention estimate for the frame plus the encoded verification context.
+  Only successful proofs and definitive proof rejections are reusable.
+  The digest indexes a byte-for-byte comparison of the frame and equality
+  of the entire authenticated context. Every submission repeats all seven
+  prechecks and admission samples the clock again before claiming the
+  nullifier. Block execution always verifies the proof independently.
 - **Lanes.** A lane's stateless admission refuses a batch that carries a
   ballot, and a merged ballot fails the route check and is dropped like any
   other inadmissible merged input.
@@ -2347,13 +2448,57 @@ network has activated the family, and binding production use stays disabled
   seal, the anchors, the recorded closure and exactly the inputs the blocks
   carried, every stamp and proof verifies again and the rebuilt corpus,
   counts and closure record are the ones World recorded.
+- **Four-validator exercise.** The disposable fixture provisions a native
+  beacon before the first eight-block epoch boundary. It exercises separate
+  original-genesis consent, scheduling, support, activation, a stored proposal,
+  mined ballots, refusals, restart and independent replay. The candidate-only
+  control keeps the baseline epoch and omits the activation grant.
+  The positive fixture signs ten minutes for invitations, five minutes for
+  public findings and thirty minutes for casting. Restart consumes ordinary
+  casting time. The test requires the exact open board on all four peers
+  before resubmission and fails if a catch-up block already closed it.
+  `governed_activation::four_validators_activate_the_anonymous_ballot_candidate_and_replay`
+  in the `core_api` integration target checks the original signed proposal on
+  all four validators and requires two exact committed registration refusals
+  with unchanged attempt State. It accepts three credentials and six public
+  findings. The fixture shuffles the voters after checking the seal. Two freshly
+  stamped votes reach the corpus. A third submission relays the first saved
+  envelope after restart and leaves the corpus unchanged. The public tally
+  is one Aye and one Nay, below the absolute turnout floor of three. The
+  verifier checks the certified interval before and after a second restart.
+  A refusal before inclusion contributes no rejected ballot to that interval.
+  `scripts/check_parliament_ballot_activation.py` compares both libtest
+  listings with the current Unix `core_api` module tree, including nested
+  tests and their ignored flags. It runs every case serially and checks
+  the source and executable hashes again at the end. A matching test list
+  alone cannot establish the origin of a prebuilt executable.
+  The independent reader's offline `--governed CHANGE_SET_HEX DAEMON_SHA256 OPEN_BOARD.nrt`
+  option verifies both original grants, the signed schedule, separate support
+  and the signed proposal through the same certified seal. The archived
+  `sealed-board.nrt` must equal the canonical open board with the successor
+  clock, before any casts. The reader derives that record by removing only
+  the closure and entries from the board it verifies. The runner checks
+  the `--json` receipt against the original network, seal, replayed interval
+  and committed duplicate count. It requires one public proof per certified
+  height, the sealed and closed boards and the receipt. It rejects unexpected
+  files, links and repeated fields. Negative controls cover missing heights,
+  substituting the closed board for the open one, and incorrect chain, network,
+  change, daemon and seal position. Flipping the last byte of a copy of the
+  seal proof must produce a canonical Norito checksum failure at that height.
+  An unrelated read or resource failure fails this control.
+  The test requires the matching native executables and a private disposable
+  directory. Run it explicitly with `--ignored --exact` and require real sockets.
+- **Retained generation capacity.** Core reserves the complete 16 MiB attempt
+  budget before creation and each registration. The V1 prices in
+  `parliament_anonymous/capacity.rs` include the actual framed proposal, all
+  frozen roles, seats, findings, responses, seals, closures and the certificate.
+  A generation retains its candidate and invitation charges even after failure.
+  Each ordinary request needs room for a maximum electorate and a separate
+  maximum Confirmation. Confirmation spends its own reservation. If another
+  full draw would not fit after failure, the positioned pass takes the existing
+  exhaustion path. Restore checks every prefix and the actual canonical frame.
+  The individual 8 MiB snapshot and 65,536 citizen limits still apply.
 - **Open.**
-  - The real-peer corridor: four validators taking a ballot through Torii,
-    gossip, proposal, validation, execution and commit, with identical corpus
-    rows on every peer and across a restart. It needs a genesis that
-    activates the family with candidate testing, enrolled citizens, the
-    exact-slot pulse of the sortition draw and genuine registration and vote
-    proofs with mined stamps.
   - Node-local bounds (section 3.10): the partition's own budget is
     configured in `[queue.anonymous_ballots]` (resident ballots and their
     retained bytes, verifier concurrency, verification rate and burst over
@@ -2364,19 +2509,22 @@ network has activated the family, and binding production use stays disabled
     queue telemetry never count one, and the gossip backlog keeps a slot for
     every possible resident of either. The defaults are unqualified working
     values.
-    Priority by stamp work and the exact-payload verification cache are not
-    implemented. Ballot ingress is isolated (slice 5 below).
-  - Capacity rule (section 3.6): the reserved ballot slots and wire bytes are
-    not subtracted from the block's ordinary input-count and wire limits, and
-    an update of `gov.parliament_ballot` is not validated against
-    outstanding capacity commitments.
-  - Evidence reader (section 3.9): reading the interval's inputs, results and
-    seal from finalized blocks against external finality evidence.
+    Load qualification includes contention, cache eviction and replay across
+    nodes. Ballot ingress is isolated (slice 5 below).
+  - Capacity rule (section 3.6). Admission, parameter publication and
+    restore check outstanding slots and frozen window commitments at the
+    actual cadence, including effective input, output and scheduled wire
+    limits. The global proposer scans a bounded ballot page independently
+    of ordinary input and charges the full reserved wire cost per packed
+    ballot. Fresh lane frames and the optional merge prefix reserve space
+    for locally queued verified demand up to the committed limit.
+    Already-certified indivisible work retains priority.
+    Saturated inclusion under that work still requires qualification.
   - A root whose family a change set retires while ballots are pending: the
     route follows the parent's selection, the pass the block's.
 
-**Slice 5: clients.** Partly implemented. Production enactment is not
-implemented and stays disabled.
+**Slice 5: clients.** The public transport and account-authenticated
+drafts are separate. A candidate certificate cannot authorize enactment.
 
 - **Submission.** `POST /v1/gov/anonymous-ballots`
   (`governance.anonymous_ballot.submit`) takes one canonical envelope frame
@@ -2404,11 +2552,13 @@ implemented and stays disabled.
   bodies and the committed schedule. Both are ordinary public reads of whole
   records; neither takes a credential, an assignment or a nullifier as a
   selector.
-- **Clients.** The Rust SDK submits a ballot with none of the client's
-  configured headers (`Client::submit_anonymous_ballot`) and reads both
-  records (`Client::anonymous_ballot_board`,
-  `Client::anonymous_parliament_attempt`); the CLI exposes them as `iroha
-  gov anonymous-ballot submit|board|attempt`. `submit` transports an
+- **Clients.** The Rust SDK uses a fresh HTTP transport and omits all configured
+  client headers when it submits a ballot (`Client::submit_anonymous_ballot`) or reads either
+  record (`Client::anonymous_ballot_board`,
+  `Client::anonymous_parliament_attempt`). An injected backend must provide
+  `HttpTransport::isolated_ballot_transport` with the same trust and routing
+  policy. The CLI exposes the routes as `iroha gov anonymous-ballot
+  submit|board|attempt`. `submit` transports an
   envelope a wallet produced. Kotlin's `AnonymousBallotToriiClientV1` and
   the dedicated `AnonymousBallotClientV1` in Swift, JavaScript
   (`@iroha/iroha-js/anonymous-ballot`) and Python
@@ -2420,8 +2570,24 @@ implemented and stays disabled.
   credential owner's independently authenticated seal and displays the
   disclosure and proposal digest. It atomically records the choice in the
   credential directory and confirms the bytes read back before starting the
-  native proof and stamp job. Cancellation discards the job result. A retry
-  recovers the same choice. A `202` reports peer handling.
+  native proof and stamp job. Cancellation discards the job result. The wallet
+  rechecks a known closing time before saving and sending the envelope. A retry
+  recovers the same choice. A `202` reports peer handling. The operator driver
+  uses `--resume` to persist a confirmed envelope before sending it. Until the
+  nullifier and choice appear in the whole board, it can relay exactly those
+  bytes after checking the seal, durable intent, proof and stamp again. The
+  driver casts the outstanding seats of a round in a random order, because the
+  corpus keeps the cast order and the seat order is public. The
+  driver records each send opportunity under the seat lock and rotates from
+  the original peer through repeated `--ballot-peer` arguments. Attempts are
+  spaced by a quarter of the casting window, clamped to one through sixty
+  seconds. In resume mode a transport failure or HTTP 429 or 503 on the
+  public wallet request returns exit code 75. The driver records no new
+  acknowledgement and checks the board again before the next relay.
+  Cancellation, seal or intent mismatches and invalid proofs stop the driver.
+  The Rust public reads and submissions require an HTTPS endpoint
+  or loopback HTTP, without URL credentials, query or fragment. Direct
+  connections still expose network metadata.
 - **Selective execution evidence.** Given an independently verified compact
   certificate and authenticated ballot state at the chosen input, the
   ballot crate's `verify_selective_ballot_v1` authenticates the two Merkle
@@ -2430,10 +2596,16 @@ implemented and stays disabled.
   and closure verification require the full interval.
 - **Full-interval execution evidence.** The Rust example
   `parliament_ballot_verify` reads the complete executed proof for every height
-  from its configured genesis through closure over the existing public SDK
-  finality route. The reader verifies each original certificate, the seal's
-  canonical credential list, the opening, the next-height casting clock, and the
-  closure at their certified positions. It locates every ballot by physical input
+  from the pinned genesis through closure. The public SDK finality route
+  and offline archive reader share the same verifier. Online capture writes
+  only create-once canonical proofs keyed by height. Offline replay takes the
+  chain label and network identity separately and requires each exact height
+  under the SDK response bound. A partial archive cannot establish a verdict.
+  The reader verifies each original certificate, the seal's
+  canonical credential list and derived body identity, Reflection schedule,
+  opening, next-height casting clock and closure at their certified positions.
+  It checks each lifecycle receipt against the corresponding board digest
+  and matches the full corpus entries. It locates every ballot by physical input
   index and compares its complete recorded result before independent proof and
   corpus replay. The result reports the outcome relative to the authenticated
   board. Other scope contexts and voter eligibility require independent evidence.
@@ -2449,7 +2621,11 @@ implemented and stays disabled.
   accept the strict JSON form of the corresponding V1 instruction. Each
   returns its registered `wire_id` and canonical framed `payload_hex` for
   local signing. The credential route takes a public registration proof.
-  Casting remains a separate account-free operation.
+  The Rust SDK compares the returned wire and complete frame with the
+  locally encoded instruction. Runtime upgrades require the original signed
+  `CreateAnonymousRuntimeUpgradeAttemptV1` so the node freezes the notice
+  and proposal time. A generic attempt draft rejects them. Casting remains
+  a separate account-free operation.
 - **Service test.** The signed-origin public vectors in
   `fixtures/governance/anonymous_ballot_http_v1/` carry the candidate
   reducer's opening board, stored attempt, registrations and a genuine
@@ -2457,11 +2633,47 @@ implemented and stays disabled.
   them. Torii's `anonymous_ballot_http_reads_open_records_and_admits_the_genuine_envelope`
   reads both complete records and submits that envelope twice to the socket,
   requiring the same empty 202 and one queue resident.
+  When signed genesis changes, use the payload digest reported by Core's
+  `torii_opening_fixture_matches_the_candidate_reducer_and_pinned_stamp` with
+  the `mine_fixture_stamp` example at 28 bits. Record the resulting offset in
+  `stamp-offset.txt`, run the ignored `regenerate_torii_opening_fixture` test,
+  then repeat the parity and HTTP tests. Rebuild CLI and SDK tests that embed
+  these public records at compile time.
+- **Native client wallets.** Kotlin (including Java consumers), Swift,
+  Node.js and Python call `iroha_parliament_ballot::wallet::local`. Each
+  seat has one private directory. Before creating an enrollment or a
+  credential, the native owner checks the authenticated body, network and
+  assignment derived from the election and account. Successful registration
+  returns the public instruction and its exact trusted Norito frame to the
+  identified draft client. Credential bytes, intent and proving tapes stay
+  in native custody.
+
+  The voter reviews the proposal, scope and five disclosures locally. The
+  host returns the complete acknowledged text with an explicit choice.
+  The wallet compares the latest whole board with the independently
+  authenticated seal, including any previously observed opening, successor
+  clock, corpus prefix or closure. It confirms the durable choice before
+  proving and retains the exact envelope before returning it to the separate
+  signerless client. A known deadline is checked before storage and again
+  after durable readback. If the window closes during storage, the wallet
+  keeps the confirmed envelope and returns no bytes. A saved submission must
+  still match the choice, proof and stamp. A missing intent alongside a
+  saved envelope is a refusal.
+  Cancellation can win while finish waits. It suppresses publication and
+  preserves any prior enrollment and choice. In-flight proving can finish
+  before cleanup. Dropping the last unfinished owner cancels and joins the
+  worker. Direct network metadata remains exposed.
+
+  The public `body.nrt` and `wallet.json` inputs in
+  `fixtures/governance/anonymous_ballot_http_v1/` use the board’s body and
+  the typed test suite’s sample account. The offline
+  `scripts/tests/parliament_sdk_board.rs` driver takes only public frames.
+  It replaces one seat with a verified fresh registration, seals a synthetic
+  three-seat jury and checks stamp, proof, admission, execution and duplicate
+  rejection. Its synthetic board establishes no eligibility or chain finality.
 - **Open.**
-  - Native credential generation, registration and ballot-preparation bindings
-    for Kotlin, Swift, JavaScript and Python.
-  - Swift, JavaScript and Python transports for the two whole-record reads
-    and signerless submission.
+  - Verify native wallet release parity across the designated consumers and
+    qualify the validator and physical phones.
   - A real-peer run through G3 and activation of the runtime change that
     Parliament schedules (slice 3, "Attempt creation").
   - A qualified anonymity transport (section 6).
@@ -2546,9 +2758,10 @@ These are obligations for the implementation, not tests this document passed.
 | Prover exhausts the counter range `0` through `0x000fffff` (forced in test) | Typed `GrindingExhausted` outcome, no proof bytes and no wrap; the wallet retries with an entirely fresh tape on the unchanged statement |
 | Same explicit tape and statement on the portable and accelerated builds (test only) | Identical proof bytes or identical exhaustion outcome |
 
-**Formal model.** The unavailable-pulse branch is removed and the
-governance-local exact-pulse wait is modelled (section 12.2 step 1). Replace
-the timed-release phases with:
+**Formal model.** The [anonymous TLA+ model](../formal/sora_parliament/README.md)
+checks five finite projections, including the governance-local exact-pulse
+wait (section 12.2 step 1). The frozen baseline retains its own model under
+section 12.3. The anonymous jury uses the following phases.
 
 - credential sealing (`S >= 3`);
 - casting open;
@@ -2558,8 +2771,9 @@ the timed-release phases with:
 
 Preserve immutable quorum, the sortition retry generation, public findings,
 disjoint Confirmation, atomic capacity failure and the enactment and rollback
-rules. Cryptographic verification is a modelling assumption. The lifecycle
-model is not an anonymity proof.
+rules. Cryptographic verification is a modelling assumption. The finite
+checks omit interleavings between projections. Anonymity, implementation
+refinement and service latency require separate evidence.
 
 **Consensus changes.** Changes to Sumeragi safety or liveness need named
 deterministic simulator regressions and mutations under

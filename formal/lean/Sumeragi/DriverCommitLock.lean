@@ -81,6 +81,8 @@ inductive Trace {C : Committee} (h : History C) (p : Projection) (stored : Entry
       Trace h p stored old origin a q {s with writes := push s.writes (.body height value)}
   | prune {q s} (past : Trace h p stored old origin a q s) (height : Nat) (room : s.writes.last+1 < 2^64) :
       Trace h p stored old origin a q {s with writes := push s.writes (.prune height)}
+  | release {q s} (past : Trace h p stored old origin a q s) (height value : Nat) (room : s.writes.last+1 < 2^64) :
+      Trace h p stored old origin a q {s with writes := push s.writes (.release height value)}
   | offer {q s} (past : Trace h p stored old origin a q s) (other : DriverBarrier.Action) :
       Trace h p stored old origin a q (routeHeld s other).1
   | poll {q s} (past : Trace h p stored old origin a q s) (now : Time) :
@@ -110,6 +112,7 @@ private theorem sources {C : Committee} {h : History C} {p stored old origin a q
   | otherKey _ k other v room ih => exact ⟨.record ih.1 k v (fun eq => (other eq).elim) room,ih.2⟩
   | body _ height value room ih => exact ⟨.body ih.1 height value room,ih.2⟩
   | prune _ height room ih => exact ⟨.prune ih.1 height room,ih.2⟩
+  | release _ height value room ih => exact ⟨.release ih.1 height value room,ih.2⟩
   | offer _ a ih => exact ⟨.offer ih.1 a,ih.2⟩
   | poll _ now ih => exact ⟨.poll ih.1 now,ih.2⟩
   | ok _ seq write ih => exact ⟨.ok ih.1 seq write,ih.2⟩

@@ -27,14 +27,14 @@ fn private_role_removal_scope_accepts_only_canonical_boxed_deletion() {
     let boxed: InstructionBox = UnregisterBox::Role(removal).into();
     // The default instruction registry excludes direct grouped variants. A custom
     // registry cannot give that retired representation a reviewed scope owner.
-    let error = ensure_instruction_scope(&concrete, &mut tx).unwrap_err();
+    let error = ensure_instruction_scope(&concrete, &ALICE_ID, &mut tx).unwrap_err();
     assert!(
         matches!(error, ValidationFail::NotPermitted(ref cause)
         if cause == "instruction has no reviewed private-root scope owner"),
         "{error}"
     );
     assert!(
-        ensure_instruction_scope(&boxed, &mut tx).is_ok(),
+        ensure_instruction_scope(&boxed, &ALICE_ID, &mut tx).is_ok(),
         "canonical role deletion must reach ordinary current management authorization"
     );
     let error = Executor::Initial
@@ -56,9 +56,9 @@ fn private_role_removal_scope_accepts_only_canonical_boxed_deletion() {
         Unregister::account(ALICE_ID.clone()).into(),
     ];
     for instruction in denied {
-        assert!(ensure_instruction_scope(&instruction, &mut tx).is_err());
+        assert!(ensure_instruction_scope(&instruction, &ALICE_ID, &mut tx).is_err());
         assert!(!tx.is_execution_deferred());
     }
     tx.current_dataspace_id = Some(DataSpaceId::new(ds.as_u64() + 1));
-    assert!(ensure_instruction_scope(&boxed, &mut tx).is_err());
+    assert!(ensure_instruction_scope(&boxed, &ALICE_ID, &mut tx).is_err());
 }

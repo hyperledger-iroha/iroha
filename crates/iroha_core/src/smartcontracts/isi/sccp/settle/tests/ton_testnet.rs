@@ -1,11 +1,12 @@
-//! TON testnet burn proof, release and readback through the SCCP instruction and receipt paths.
+//! TON testnet burn proof, release and readback through the SCCP instruction and receipt paths,
+//! on the XOR route and on the KUSD route of the same chain.
 
 use super::*;
 use crate::smartcontracts::isi::sccp::{
     commitment, inbound, light_clients,
     read::native::{SccpNativeReadControl, message_metadata},
     reference_fixture_support,
-    test_support::funded_xor_state_with_network,
+    test_support::{funded_xor_state_with_network, mint_route_asset, route_balance},
 };
 use iroha_data_model::{
     block::BlockHeader,
@@ -19,7 +20,7 @@ use iroha_data_model::{
 use iroha_sccp::{
     api::{SccpMessageStatusV1, SccpOutboundStateV1, SccpRecordedStateV1},
     test_support::ton::{SyntheticTonChainV1, SyntheticTonEventV1},
-    v1::{hashes::transfer_leaf, ton_cell::locked_code_refs},
+    v1::{hashes::transfer_leaf, network::domain, ton_cell::locked_code_refs},
 };
 
 /// Bind revision `revision` of `network` to a TON minter at `master_account` with the locked
@@ -61,17 +62,42 @@ fn field_bytes(row: &norito::json::Value, name: &str) -> Vec<u8> {
     hex::decode(row[name].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
 }
 
-fn fixture_state(fixture: &norito::json::Value, units: u128) -> State {
+/// A state on the fixture's Taira network whose holder owns 1 XOR, for the staking policy only.
+fn fixture_state(fixture: &norito::json::Value) -> State {
     let genesis_hash = field_bytes(fixture, "taira_network_id").try_into().unwrap();
     let network = iroha_data_model::NetworkId::from_genesis_hash(
         iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed(genesis_hash)),
     );
-    funded_xor_state_with_network(&holder(), units, Some(network))
+    let state = funded_xor_state_with_network(&holder(), ONE_XOR, Some(network));
+    crate::smartcontracts::isi::sccp::test_support::initialize_route_escrows(&state);
+    state
+}
+
+/// The balance of `account` in the asset the *other* TON testnet route carries.
+fn other_balance(
+    world: &(impl WorldReadOnly + ?Sized),
+    network: SccpNetworkV1,
+    account: &AccountId,
+) -> u128 {
+    let other = if network == SccpNetworkV1::TonTestnetKusd {
+        SccpNetworkV1::TonTestnet
+    } else {
+        SccpNetworkV1::TonTestnetKusd
+    };
+    route_balance(world, other, account)
 }
 
 #[test]
 fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
-    let network = SccpNetworkV1::TonTestnet;
+    burn_proof_releases_once(SccpNetworkV1::TonTestnet);
+}
+
+#[test]
+fn ton_testnet_kusd_burn_proof_releases_kusd_exactly_once() {
+    burn_proof_releases_once(SccpNetworkV1::TonTestnetKusd);
+}
+
+fn burn_proof_releases_once(network: SccpNetworkV1) {
     let fixture = fixture("native_transfer_event_v1.json");
     let row = fixture["transfers"]
         .as_array()
@@ -89,7 +115,7 @@ fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
 
     let t0 = 1_790_000_000;
     let chain = SyntheticTonChainV1::testnet([0x54; 32]);
-    let state = fixture_state(&fixture, amount);
+    let state = fixture_state(&fixture);
     let mut block = state.block(BlockHeader::new(
         std::num::NonZeroU64::new(5).unwrap(),
         None,
@@ -103,16 +129,17 @@ fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
         network,
         revision,
         SccpRouteActivationV1::Bidirectional,
-        amount,
+        10 * amount, // The immediate release allowance is a tenth of the cap.
     );
     bind_ton_minter(&mut setup, network, revision, minter, 0);
+    mint_route_asset(&mut setup, network, &holder(), amount);
     fund(&mut setup, network, revision, amount);
     light_clients::initialize(
         &mut setup,
         &SccpInitializeLightClientActionV1 {
-            network,
+            network: network.source_chain(),
             expected: SccpLcInitExpectationV1::Absent,
-            params: SccpLightClientParamsV1::defaults_for(network).unwrap(),
+            params: SccpLightClientParamsV1::defaults_for(network.source_chain()).unwrap(),
             bootstrap: chain.bootstrap(100, 0, t0, t0 + 65_536),
         },
         [1; 32],
@@ -121,8 +148,8 @@ fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
     let id = payload.message_id(setup.network_id().as_bytes()).unwrap();
     assert_eq!(id.as_slice(), field_bytes(row, "message_id"));
     let escrow = escrow_of(&setup, network);
-    assert_eq!(xor_balance(&*setup.world, &recipient), 0);
-    assert_eq!(xor_balance(&*setup.world, &escrow), amount);
+    assert_eq!(route_balance(&*setup.world, network, &recipient), 0);
+    assert_eq!(route_balance(&*setup.world, network, &escrow), amount);
     setup.apply();
 
     let event = SyntheticTonEventV1::Transfer {
@@ -145,9 +172,20 @@ fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
     };
     let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"ton-testnet-burn"));
     submit.clone().execute(&holder(), &mut tx).unwrap();
-    assert_eq!(xor_balance(&*tx.world, &recipient), amount);
+    assert_eq!(
+        crate::smartcontracts::isi::sccp::risk::get(&*tx.world, (network, revision))
+            .latest_verified_height,
+        150,
+        "masterchain registration fixes the proof height even for a shard burn"
+    );
+    assert_eq!(route_balance(&*tx.world, network, &recipient), amount);
+    assert_eq!(other_balance(&*tx.world, network, &recipient), 0);
     assert_eq!(liability(&tx, network, revision), 0);
-    assert_eq!(xor_balance(&*tx.world, &escrow), 0);
+    assert_eq!(route_balance(&*tx.world, network, &escrow), 0);
+    assert!(
+        store::light_clients::get(&*tx.world, &SccpNetworkV1::TonTestnetKusd).is_none(),
+        "a route that shares a chain has no light client of its own"
+    );
     assert_escrow_invariant(&*tx.world, "verified TON testnet burn");
     tx.apply();
 
@@ -161,7 +199,7 @@ fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
             .contains("already proven")
     );
     assert_eq!(sccp_events(&retry), prior_events);
-    assert_eq!(xor_balance(&*retry.world, &recipient), amount);
+    assert_eq!(route_balance(&*retry.world, network, &recipient), amount);
     assert_eq!(liability(&retry, network, revision), 0);
     let budget = iroha_allocation::AllocationBudget::new(256_000);
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -194,7 +232,15 @@ fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
 
 #[test]
 fn ton_testnet_outbound_record_commits_the_minter_leaf_and_reads_back_as_recorded() {
-    let network = SccpNetworkV1::TonTestnet;
+    outbound_record_locks_and_commits(SccpNetworkV1::TonTestnet, "taira_ton_testnet_xor");
+}
+
+#[test]
+fn ton_testnet_kusd_outbound_record_locks_kusd_and_commits_the_minter_leaf() {
+    outbound_record_locks_and_commits(SccpNetworkV1::TonTestnetKusd, "taira_ton_testnet_kusd");
+}
+
+fn outbound_record_locks_and_commits(network: SccpNetworkV1, route_id: &str) {
     // The account id at which the TON contract fixtures place the minter (0:35…35).
     let minter = [0x35; 32];
     let fixture = fixture("payload_v1.json");
@@ -202,11 +248,13 @@ fn ton_testnet_outbound_record_commits_the_minter_leaf_and_reads_back_as_recorde
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["label"].as_str() == Some("sora-taira->ton-testnet"))
+        .find(|row| {
+            row["label"].as_str() == Some(&*format!("sora-taira->{}", network.profile_key()))
+        })
         .unwrap();
     let expected_bytes = field_bytes(row, "payload");
     let expected = SccpTransferPayloadV1::decode(&expected_bytes).unwrap();
-    let state = fixture_state(&fixture, expected.amount);
+    let state = fixture_state(&fixture);
     let height = 1010; // Signed by the four-member Acton fixture committee.
     // blockX in the Acton fixture certifies T0 minus one minute.
     let timestamp = 1_800_000_000_000 - 60_000;
@@ -228,6 +276,31 @@ fn ton_testnet_outbound_record_commits_the_minter_leaf_and_reads_back_as_recorde
     let mut parameters = store::parameters::get(&*stx.world).unwrap();
     parameters.outbound_ttl_ms = expected.deadline_ms.checked_sub(timestamp).unwrap();
     store::parameters::set(&mut stx, Some(parameters));
+    mint_route_asset(&mut stx, network, &holder(), expected.amount);
+    let (held, untouched) = (
+        route_balance(&*stx.world, network, &holder()),
+        other_balance(&*stx.world, network, &holder()),
+    );
+    // This vector transfers the maximum 96-bit amount. Back the full cap even at this
+    // boundary and use a separate, fresh TON testnet client for the destination.
+    crate::smartcontracts::isi::sccp::test_support::install_exposure_with_bond(
+        &mut stx,
+        ETH,
+        expected.amount,
+        10_000,
+    );
+    let t0 = u32::try_from(timestamp / 1_000).unwrap() - 2_000;
+    light_clients::initialize(
+        &mut stx,
+        &SccpInitializeLightClientActionV1 {
+            network: network.source_chain(),
+            expected: SccpLcInitExpectationV1::Absent,
+            params: SccpLightClientParamsV1::defaults_for(network.source_chain()).unwrap(),
+            bootstrap: SyntheticTonChainV1::testnet([0x54; 32]).bootstrap(100, 0, t0, t0 + 65_536),
+        },
+        [1; 32],
+    )
+    .unwrap();
     bind_ton_minter(
         &mut stx,
         network,
@@ -262,9 +335,17 @@ fn ton_testnet_outbound_record_commits_the_minter_leaf_and_reads_back_as_recorde
     .expect("record");
     let revision = store::routes::get(&*stx.world, &network).unwrap().revisions[&1].clone();
     assert_eq!(revision.liability, expected.amount);
-    assert_eq!(xor_balance(&*stx.world, &holder()), 0);
     assert_eq!(
-        xor_balance(&*stx.world, &escrow_of(&stx, network)),
+        route_balance(&*stx.world, network, &holder()),
+        held - expected.amount
+    );
+    assert_eq!(
+        other_balance(&*stx.world, network, &holder()),
+        untouched,
+        "a transfer on one route leaves the other route's asset alone"
+    );
+    assert_eq!(
+        route_balance(&*stx.world, network, &escrow_of(&stx, network)),
         expected.amount
     );
     assert_escrow_invariant(&*stx.world, "TON testnet outbound");
@@ -280,8 +361,11 @@ fn ton_testnet_outbound_record_commits_the_minter_leaf_and_reads_back_as_recorde
     // The leaf commits the message to this minter, as the minter's own proof check recomputes it.
     assert_eq!(message.leaf, transfer_leaf(&id, &minter));
     let payload = SccpTransferPayloadV1::decode(&message.payload).unwrap();
-    assert_eq!((payload.source_domain, payload.dest_domain), (0, 6));
-    assert_eq!(payload.route_id, "taira_ton_testnet_xor");
+    assert_eq!(
+        (payload.source_domain, payload.dest_domain),
+        (0, domain(network))
+    );
+    assert_eq!(payload.route_id, route_id);
     assert_eq!(payload.recipient.bytes, recipient);
     assert_eq!(message.payload, expected_bytes);
     assert_eq!(id.as_slice(), field_bytes(row, "message_id"));

@@ -3,6 +3,7 @@
 #![allow(unsafe_op_in_unsafe_fn)] // PyO3 generates historical wrappers that require this on edition 2024
 mod acceleration_bn254;
 mod acceleration_poseidon;
+mod anonymous_ballot_wallet;
 use acceleration_bn254::{bn254_add_many, bn254_mul_many, bn254_sub_many};
 mod committed_transaction_verification;
 mod confidential_wallet;
@@ -10,9 +11,12 @@ mod connect_key_bindings;
 mod contract_arguments;
 #[cfg(test)]
 mod crypto_admission_tests;
+mod identifier;
 mod identity_codec_v1;
 mod ironwood_inspection;
 mod ironwood_payment;
+mod kaigi_proof;
+mod orchard_state_rows;
 mod privacy_capability_manifest;
 pub mod privacy_native_actions;
 pub mod privacy_wallet_bundle;
@@ -104,6 +108,7 @@ use iroha_data_model::{
         ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, FeeSponsorProgram, FeeSponsorProgramId,
         FeeSponsorProgramRevision, LANE_PRIVACY_MAX_MERKLE_DEPTH_V1, LaneLifecycleParameterV1,
         LaneLifecyclePlan, LaneLifecycleStatusV1, LanePrivacyProof,
+        PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1,
     },
     nft::NftId,
     parameter::Parameter,
@@ -175,7 +180,7 @@ use iroha_primitives::{
 use iroha_schema::Ident;
 use iroha_service_model::{
     sorafs,
-    soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy},
+    soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy, WriteModeHint},
 };
 use iroha_torii_shared::{
     connect::{
@@ -187,11 +192,15 @@ use iroha_torii_shared::{
     private_settlement_api::{
         PrivateSettlementAuditApprovalRequestV1, PrivateSettlementAuditApprovalResponseV1,
         PrivateSettlementAuditorCapsuleRequestV1, PrivateSettlementAuditorCapsuleResponseV1,
-        PrivateSettlementCommitteeProofResponseV1,
+        PrivateSettlementCommitteeProofResponseV1, PrivateSettlementRetainedCapsuleRequestV1,
+        PrivateSettlementRetainedCapsuleResponseV1, PrivateSettlementRetainedProofRequestV1,
+        PrivateSettlementRetainedProofResponseV1,
         validate_private_settlement_audit_approval_response_v1,
         validate_private_settlement_auditor_capsule_response_v1,
         validate_private_settlement_auditor_identity_v1,
         validate_private_settlement_committee_proof_response_v1,
+        validate_private_settlement_retained_capsule_response_v1,
+        validate_private_settlement_retained_proof_response_v1,
     },
 };
 use iroha_version::codec::{DecodeVersioned, EncodeVersioned};
@@ -805,16 +814,35 @@ fn parse_asset_id(value: &str) -> PyResult<AssetId> {
     };
     Ok(AssetId::with_scope(definition, account, scope))
 }
-fn require_single_signatory<'a>(account: &'a AccountId, context: &str) -> PyResult<&'a PublicKey> {
-    account.try_signatory().ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "{context} requires a single-key account controller"
-        ))
+/// The algorithm of a single-key `account`, read from its curve rather than
+/// from a key in the ID (`specs/account_id_commitment.md` section 6.2).
+fn require_single_key_algorithm(
+    account: &AccountId,
+    context: &str,
+    key_context: &str,
+) -> PyResult<Algorithm> {
+    account.single_key_algorithm().map_err(|error| match error {
+        iroha_data_model::account::AccountAlgorithmError::NotSingleKey => PyValueError::new_err(
+            format!("{context} requires a single-key account controller"),
+        ),
+        iroha_data_model::account::AccountAlgorithmError::UnassignedCurve(_) => {
+            PyValueError::new_err(format!("{key_context} is malformed: {error}"))
+        }
     })
 }
+/// The key bytes of a transaction's single-key authority, read from the
+/// witness it carries once steps W1 to W4 bind it to the authority
+/// (`specs/account_id_commitment.md` sections 5.2 and 5.3), and `None` for a
+/// multisig authority or a witness that does not bind.
+fn single_authority_key_bytes(transaction: &SignedTransaction) -> Option<&[u8]> {
+    match transaction.bound_authority_witness().ok()?.view() {
+        iroha_data_model::account::AuthorityWitnessRef::Single { key, .. } => Some(key),
+        iroha_data_model::account::AuthorityWitnessRef::Multisig(_) => None,
+    }
+}
 fn ensure_ed25519_account(account: &AccountId) -> PyResult<()> {
-    let signatory = require_single_signatory(account, "account")?;
-    let (algorithm, _) = public_key_to_bytes(signatory, "account signatory public key")?;
+    let algorithm =
+        require_single_key_algorithm(account, "account", "account signatory public key")?;
     algorithm_guard(algorithm)
 }
 fn ensure_allowed_kwargs<'py>(
@@ -1441,6 +1469,102 @@ fn parse_wallet_signature(fields: &Bound<'_, PyDict>) -> PyResult<WalletSignatur
         checked_signature_from_bytes_for_algorithm(&sig_bytes, algorithm, "approve.signature")?,
     ))
 }
+#[cfg(test)]
+mod connect_approve_dict_tests {
+    use super::*;
+
+    fn approve_control<'py>(
+        py: Python<'py>,
+        account_id: &str,
+        account_public_key: Option<&PublicKey>,
+        signer: &KeyPair,
+    ) -> Bound<'py, PyDict> {
+        let algorithm = signer.public_key().algorithm();
+        let signature = iroha_crypto::Signature::new(signer.private_key(), b"approve");
+        let fields = PyDict::new(py);
+        fields
+            .set_item("wallet_ciphertext", PyBytes::new(py, &[0x11; 1088]))
+            .unwrap();
+        fields.set_item("account_id", account_id).unwrap();
+        if let Some(key) = account_public_key {
+            let frame = norito::encode_canonical(key).unwrap();
+            fields
+                .set_item("account_public_key", PyBytes::new(py, &frame))
+                .unwrap();
+        }
+        fields
+            .set_item("signature", PyBytes::new(py, signature.payload()))
+            .unwrap();
+        fields
+            .set_item("algorithm", algorithm.as_static_str())
+            .unwrap();
+        let control = PyDict::new(py);
+        control.set_item("control_type", "Approve").unwrap();
+        control.set_item("fields", fields).unwrap();
+        control
+    }
+
+    #[test]
+    fn approve_dict_carries_the_bound_account_key_both_ways() {
+        Python::initialize();
+        Python::attach(|py| {
+            let owner = KeyPair::try_from_seed(vec![0x64; 32], Algorithm::Ed25519).unwrap();
+            let other = KeyPair::try_from_seed(vec![0x73; 32], Algorithm::Ed25519).unwrap();
+            let secp = KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Secp256k1).unwrap();
+            let account = AccountId::new(owner.public_key().clone())
+                .canonical_i105()
+                .unwrap();
+
+            let control = approve_control(py, &account, Some(owner.public_key()), &owner);
+            let parsed = parse_connect_control(&control).expect("bound key is admitted");
+            let ConnectControlV1::Approve {
+                account_public_key, ..
+            } = &parsed
+            else {
+                panic!("an Approve control");
+            };
+            assert_eq!(account_public_key, owner.public_key());
+
+            let mapping = encode_frame_kind(py, &FrameKind::Control(parsed.clone())).unwrap();
+            let mapping = mapping.bind(py);
+            let fields = mapping.get_item("fields").unwrap().unwrap();
+            let fields = fields.cast::<PyDict>().unwrap();
+            let carried: Vec<u8> = fields
+                .get_item("account_public_key")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(
+                carried,
+                norito::encode_canonical(owner.public_key()).unwrap()
+            );
+            let reparsed = parse_connect_control(mapping).expect("the decoded dict re-encodes");
+            let ConnectControlV1::Approve {
+                account_public_key, ..
+            } = &reparsed
+            else {
+                panic!("an Approve control");
+            };
+            assert_eq!(account_public_key, owner.public_key());
+
+            let missing = approve_control(py, &account, None, &owner);
+            let error = parse_connect_control(&missing).unwrap_err().to_string();
+            assert!(
+                error.contains("approve.account_public_key is required"),
+                "{error}"
+            );
+
+            let foreign = approve_control(py, &account, Some(other.public_key()), &owner);
+            let error = parse_connect_control(&foreign).unwrap_err().to_string();
+            assert!(error.contains("does not control"), "{error}");
+
+            let mismatch = approve_control(py, &account, Some(owner.public_key()), &secp);
+            let error = parse_connect_control(&mismatch).unwrap_err().to_string();
+            assert!(error.contains("not the account key's algorithm"), "{error}");
+        });
+    }
+}
 fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV1> {
     let control_type = dict_require(fields, "control_type", || {
         PyValueError::new_err("connect frame control requires `control_type`")
@@ -1489,6 +1613,17 @@ fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV
                 PyValueError::new_err("approve.account_id is required")
             })?
             .extract::<String>()?;
+            // The wallet's account key travels right after `account_id` as one
+            // canonical Norito `PublicKey` frame (`specs/account_id_commitment.md`
+            // section 6.4). As in the bridge encoder, no Approve leaves here
+            // whose key does not control `account_id`.
+            let account_public_key = dict_require(payload, "account_public_key", || {
+                PyValueError::new_err("approve.account_public_key is required")
+            })?
+            .extract::<Vec<u8>>()?;
+            let account = parse_exact_i105_account_id(&account_id, "approve.account_id")?;
+            let account_public_key =
+                connect_key_bindings::bound_connect_account_key(&account, &account_public_key)?;
             let permissions = {
                 let value = payload.get_item("permissions")?;
                 parse_permissions(value, "permissions")?
@@ -1498,9 +1633,15 @@ fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV
                 parse_sign_in_proof(value)?
             };
             let sig_wallet = parse_wallet_signature(payload)?;
+            if sig_wallet.algorithm != account_public_key.algorithm() {
+                return Err(PyValueError::new_err(
+                    "approve.algorithm is not the account key's algorithm",
+                ));
+            }
             Ok(ConnectControlV1::Approve {
                 wallet_ct,
                 account_id,
+                account_public_key,
                 permissions,
                 proof,
                 sig_wallet,
@@ -1896,6 +2037,7 @@ fn encode_frame_kind(py: Python<'_>, kind: &FrameKind) -> PyResult<Py<PyDict>> {
                 ConnectControlV1::Approve {
                     wallet_ct,
                     account_id,
+                    account_public_key,
                     permissions,
                     proof,
                     sig_wallet,
@@ -1904,6 +2046,13 @@ fn encode_frame_kind(py: Python<'_>, kind: &FrameKind) -> PyResult<Py<PyDict>> {
                     let fields = PyDict::new(py);
                     fields.set_item("wallet_ciphertext", PyBytes::new(py, wallet_ct))?;
                     fields.set_item("account_id", account_id)?;
+                    let account_public_key =
+                        norito::encode_canonical(account_public_key).map_err(|error| {
+                            PyRuntimeError::new_err(format!(
+                                "canonical Connect approval key encoding: {error}"
+                            ))
+                        })?;
+                    fields.set_item("account_public_key", PyBytes::new(py, &account_public_key))?;
                     fields.set_item("permissions", encode_permissions_dict(py, permissions))?;
                     fields.set_item("proof", encode_proof_dict(py, proof))?;
                     fields.set_item(
@@ -2771,6 +2920,14 @@ const MAX_GATEWAY_PROVIDER_NAME_BYTES: usize = 128;
 const MAX_GATEWAY_URL_BYTES: usize = 2_048;
 const MAX_GATEWAY_TOKEN_BASE64_BYTES: usize = 90 * 1_024;
 const MAX_GATEWAY_TOKEN_BYTES: usize = 64 * 1_024;
+fn canonical_gateway_manifest_cid(value: &str) -> PyResult<String> {
+    sorafs_car::gateway::validate_gateway_manifest_cid_hex(value).map_err(|_| {
+        PyValueError::new_err(
+            "manifest_cid_hex must be a canonical 36-byte CIDv1 dag-cbor/BLAKE3-256 lowercase hex string",
+        )
+    })?;
+    Ok(value.to_owned())
+}
 fn canonical_gateway_hex32(value: &str, field: &str) -> PyResult<String> {
     if value.len() != 64
         || !value
@@ -2927,6 +3084,10 @@ struct PyGatewayFetchOptions {
     retry_budget: Option<usize>,
     transport_policy: Option<String>,
     anonymity_policy: Option<String>,
+    #[pyo3(default)]
+    write_mode: Option<String>,
+    #[pyo3(default)]
+    policy_override: Option<HashMap<String, String>>,
     local_proxy: Option<PyLocalProxyOptions>,
 }
 #[derive(Clone, Default, FromPyObject)]
@@ -3603,6 +3764,39 @@ fn sorafs_gateway_fetch_py(
     providers: Vec<PyGatewayProviderSpec>,
     options: Option<PyGatewayFetchOptions>,
 ) -> PyResult<Py<PyDict>> {
+    let options = options.unwrap_or_default();
+    let mut orchestrator_config = OrchestratorConfig::default();
+    if let Some(raw) = &options.transport_policy {
+        orchestrator_config.transport_policy = parse_gateway_transport_policy_v1(raw)?;
+    }
+    if let Some(raw) = &options.write_mode {
+        orchestrator_config.write_mode = WriteModeHint::parse(raw).ok_or_else(|| {
+            PyValueError::new_err("write_mode must be 'read-only' or 'upload-pq-only'")
+        })?;
+    }
+    if let Some(overrides) = &options.policy_override {
+        if overrides
+            .keys()
+            .any(|key| !matches!(key.as_str(), "transport_policy" | "anonymity_policy"))
+        {
+            return Err(PyValueError::new_err(
+                "unsupported field in policy_override",
+            ));
+        }
+        orchestrator_config.policy_override.transport_policy = overrides
+            .get("transport_policy")
+            .map(|raw| parse_gateway_transport_policy_v1(raw))
+            .transpose()?;
+        orchestrator_config.policy_override.anonymity_policy = overrides
+            .get("anonymity_policy")
+            .map(|raw| parse_gateway_anonymity_policy_v1(raw))
+            .transpose()?;
+    }
+    if orchestrator_config.requires_established_route() {
+        return Err(PyValueError::new_err(
+            "soranet-strict requires an established SoraNet route",
+        ));
+    }
     if providers.is_empty() {
         return Err(PyValueError::new_err(
             "providers list must contain at least one entry",
@@ -3614,7 +3808,6 @@ fn sorafs_gateway_fetch_py(
             "manifest_id_hex must be a 32-byte hex string",
         ));
     }
-    let options = options.unwrap_or_default();
     let scoreboard_telemetry_label = options
         .scoreboard_telemetry_label
         .as_ref()
@@ -3679,24 +3872,17 @@ fn sorafs_gateway_fetch_py(
             size: content_length,
         }],
     };
-    let manifest_envelope_b64 = options
-        .manifest_envelope_b64
-        .as_ref()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+    let manifest_envelope_b64 = options.manifest_envelope_b64;
+    if let Some(encoded) = &manifest_envelope_b64 {
+        sorafs_car::gateway::decode_manifest_approval_base64(encoded)
+            .map_err(|reason| PyValueError::new_err(format!("manifest_envelope_b64: {reason}")))?;
+    }
     let manifest_envelope_present = manifest_envelope_b64.is_some();
     let manifest_cid_hex = options
         .manifest_cid_hex
-        .as_ref()
-        .map(|cid| cid.trim().to_ascii_lowercase());
-    if let Some(cid) = &manifest_cid_hex
-        && (cid.len() != 64 || !cid.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err(PyValueError::new_err(
-            "manifest_cid_hex must be a 32-byte hex string",
-        ));
-    }
+        .as_deref()
+        .map(canonical_gateway_manifest_cid)
+        .transpose()?;
     let expected_cache_version = options
         .expected_cache_version
         .as_ref()
@@ -3733,7 +3919,6 @@ fn sorafs_gateway_fetch_py(
             "sorafs_gateway_fetch requires at least two unique gateway providers",
         ));
     }
-    let mut orchestrator_config = OrchestratorConfig::default();
     if let Some(region) = telemetry_region.as_ref() {
         orchestrator_config = orchestrator_config.with_telemetry_region(region.clone());
     }
@@ -3749,9 +3934,6 @@ fn sorafs_gateway_fetch_py(
                 .global_parallel_limit
                 .map_or(limit, |existing| existing.min(limit)),
         );
-    }
-    if let Some(raw) = options.transport_policy.as_ref() {
-        orchestrator_config.transport_policy = parse_gateway_transport_policy_v1(raw)?;
     }
     if let Some(raw) = options.rollout_phase.as_ref() {
         orchestrator_config =
@@ -3834,19 +4016,11 @@ fn sorafs_gateway_fetch_py(
                     "local_proxy.kaigi_bridge.spool_dir must not be empty when provided",
                 ));
             }
-            let room_policy = if let Some(policy) = kaigi_cfg.room_policy.as_ref() {
-                let normalized = policy.trim().to_ascii_lowercase();
-                match normalized.as_str() {
-                    "public" | "authenticated" => Some(normalized),
-                    _ => {
-                        return Err(PyValueError::new_err(
-                            "local_proxy.kaigi_bridge.room_policy must be 'public' or 'authenticated'",
-                        ));
-                    }
-                }
-            } else {
-                None
-            };
+            if kaigi_cfg.room_policy.as_deref() != Some("public") {
+                return Err(PyValueError::new_err(
+                    "local_proxy.kaigi_bridge.room_policy must be 'public' for file delivery",
+                ));
+            }
             proxy_cfg.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
                 spool_dir: trimmed.to_string(),
                 extension: kaigi_cfg
@@ -3854,20 +4028,13 @@ fn sorafs_gateway_fetch_py(
                     .as_ref()
                     .map(|ext| ext.trim().to_string())
                     .filter(|ext| !ext.is_empty()),
-                room_policy,
+                room_policy: Some("public".into()),
             });
         }
         if matches!(proxy_cfg.proxy_mode, ProxyMode::Bridge) && proxy_cfg.norito_bridge.is_none() {
             proxy_cfg.norito_bridge = Some(ProxyNoritoBridgeConfig {
                 spool_dir: DEFAULT_LOCAL_PROXY_BRIDGE_SPOOL_DIR.to_string(),
                 extension: Some("norito".to_string()),
-            });
-        }
-        if matches!(proxy_cfg.proxy_mode, ProxyMode::Bridge) && proxy_cfg.kaigi_bridge.is_none() {
-            proxy_cfg.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
-                spool_dir: DEFAULT_LOCAL_PROXY_BRIDGE_SPOOL_DIR.to_string(),
-                extension: Some("norito".to_string()),
-                room_policy: Some("public".to_string()),
             });
         }
         orchestrator_config.local_proxy = Some(proxy_cfg);
@@ -4678,6 +4845,67 @@ fn sorafs_validate_governance_dag_head_chain_json_py(
     );
     sorafs_validation_outcome_json(&outcome)
 }
+
+#[cfg(test)]
+mod private_settlement_approval_known_answer_py_tests {
+    use super::*;
+
+    /// The frozen Rust-generated approval vector, passed through this exact
+    /// Python entry point as the Python client passes it.
+    #[test]
+    fn frozen_approval_vector_verifies_and_altered_and_retired_requests_fail() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../../fixtures/norito_rpc/atomic_private_settlement_audit_approval_kat_v1.json",
+        );
+        let vector: json::Value =
+            json::from_str(&std::fs::read_to_string(path).expect("known-answer fixture"))
+                .expect("known-answer JSON");
+        let text = |key: &str| {
+            vector[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} is a string"))
+                .to_owned()
+        };
+        let bytes = |key: &str| hex::decode(text(key)).expect("fixture hex");
+        let response = text("response_json");
+        let network = bytes("network_id_hex");
+        let payload = bytes("requested_payload_digest_hex");
+        let key = text("auditor_signing_key");
+        let verify_with = |request: &str, response: &str| {
+            private_settlement_verify_audit_approval_response_v1_py(
+                response.as_bytes(),
+                request.as_bytes(),
+                &network,
+                &payload,
+                &key,
+            )
+        };
+        let verify = |request: &str| verify_with(request, &response);
+        assert!(verify(&text("request_json")).is_ok());
+        assert!(verify(&text("altered_request_json")).is_err());
+        assert!(verify(&text("retired_bare_hash_request_json")).is_err());
+        // Each negative with its own acknowledgement, genuinely attested over
+        // its approval: only the approval signature is invalid. The typed
+        // reason is asserted on the same bytes in `iroha_torii_shared`.
+        for (request, own_response) in [
+            ("altered_request_json", "altered_response_json"),
+            (
+                "retired_bare_hash_request_json",
+                "retired_bare_hash_response_json",
+            ),
+        ] {
+            assert!(
+                verify_with(&text(request), &text(own_response)).is_err(),
+                "{request}"
+            );
+        }
+        assert_eq!(
+            private_settlement_audit_approval_signature_domain_v1_py(),
+            bytes("signature_domain_hex").as_slice()
+        );
+    }
+}
+
 #[cfg(test)]
 mod sorafs_reference_validation_py_tests {
     use super::*;
@@ -5180,6 +5408,100 @@ mod tests {
             Python::initialize();
         });
     }
+    fn one_member_multisig(key: &PublicKey) -> AccountId {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let member = MultisigMember::new(key.clone(), 1).expect("valid multisig member");
+        AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("valid policy"))
+    }
+    #[test]
+    fn single_key_algorithm_is_read_without_extracting_a_key() {
+        ensure_python();
+        let ed25519 = KeyPair::try_from_seed(vec![0xB1; 32], Algorithm::Ed25519)
+            .expect("derive Ed25519 fixture key");
+        let secp256k1 = KeyPair::try_from_seed(vec![0xB2; 32], Algorithm::Secp256k1)
+            .expect("derive secp256k1 fixture key");
+        let single = AccountId::new(ed25519.public_key().clone());
+        assert_eq!(
+            require_single_key_algorithm(&single, "account", "account key").expect("single key"),
+            Algorithm::Ed25519
+        );
+        ensure_ed25519_account(&single).expect("Ed25519 account");
+        let foreign_curve = AccountId::new(secp256k1.public_key().clone());
+        assert_eq!(
+            require_single_key_algorithm(&foreign_curve, "account", "account key")
+                .expect("single key"),
+            Algorithm::Secp256k1
+        );
+        let multisig = one_member_multisig(ed25519.public_key());
+        Python::attach(|_py| {
+            let error = require_single_key_algorithm(&multisig, "query authority", "key")
+                .expect_err("multisig has no single-key algorithm");
+            assert!(
+                error
+                    .to_string()
+                    .contains("query authority requires a single-key account controller")
+            );
+            let error = ensure_ed25519_account(&multisig).expect_err("multisig is refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("account requires a single-key account controller")
+            );
+            let error = ensure_ed25519_account(&foreign_curve).expect_err("secp256k1 is refused");
+            assert!(error.to_string().contains(ERR_EXPECTED_ED25519));
+        });
+    }
+    #[test]
+    fn single_authority_key_bytes_reads_the_transaction_witness() {
+        ensure_python();
+        let keypair = KeyPair::try_from_seed(vec![0xB3; 32], Algorithm::Ed25519)
+            .expect("derive Ed25519 fixture key");
+        let authority = AccountId::new(keypair.public_key().clone());
+        let fee_payment = parse_fee_payment_intent_json(authority_fee_payment_json())
+            .expect("authority fee payment parses");
+        let signed =
+            ModelTransactionBuilder::new(python_test_network_id().inner, authority, fee_payment)
+                .try_sign(keypair.private_key())
+                .expect("Ed25519 transaction signs");
+        let (_, expected) = keypair.public_key().to_bytes();
+        assert_eq!(single_authority_key_bytes(&signed), Some(expected));
+        // A witness that does not bind the authority yields no key (W4).
+        let other = KeyPair::try_from_seed(vec![0xB4; 32], Algorithm::Ed25519)
+            .expect("derive second Ed25519 fixture key");
+        let repointed = signed.with_authority(AccountId::new(other.public_key().clone()));
+        assert_eq!(single_authority_key_bytes(&repointed), None);
+    }
+    #[test]
+    fn query_signer_must_hold_the_authority_key() {
+        ensure_python();
+        let request = || {
+            QueryRequest::Start(QueryWithParams {
+                query: (),
+                query_payload: norito::codec::Encode::encode(&FindTransactions),
+                item: QueryItemKind::CommittedTransaction,
+                predicate_bytes: norito::codec::Encode::encode(
+                    &CompoundPredicate::<CommittedTransaction>::PASS,
+                ),
+                selector_bytes: norito::codec::Encode::encode(
+                    &SelectorTuple::<CommittedTransaction>::default(),
+                ),
+                params: QueryParams::default(),
+            })
+        };
+        let authority = canonical_i105_from_seed(0xB4);
+        let network = python_test_network_id();
+        sign_query_request(&authority, &[0xB4; 32], network.as_inner(), request())
+            .expect("the authority's own key signs its query");
+        Python::attach(|_py| {
+            let error = sign_query_request(&authority, &[0xB5; 32], network.as_inner(), request())
+                .expect_err("a foreign key cannot sign for the authority");
+            assert!(
+                error
+                    .to_string()
+                    .contains("query private key does not match the authority account")
+            );
+        });
+    }
     #[test]
     fn confidential_registration_uses_exact_key_profile() {
         ensure_python();
@@ -5645,8 +5967,8 @@ mod tests {
     include!("tests/python_transaction_account_context_tests.rs");
     include!("tests/python_ensure_alias_tests.rs");
     #[test]
-    fn native_sdk_bridge_abi_version_is_exactly_thirty_three() {
-        assert_eq!(connect_norito_bridge_abi_version_py(), 33);
+    fn native_sdk_bridge_abi_version_matches_account_codec() {
+        assert_eq!(connect_norito_bridge_abi_version_py(), 34);
     }
     #[test]
     fn attachments_json_decodes_versioned_signed_transaction() {
@@ -7037,6 +7359,124 @@ mod tests {
                 Some("AE")
             );
             assert_eq!(remove_box.key.to_string(), "grade");
+        });
+    }
+    #[test]
+    fn sorafs_gateway_fetch_py_validates_canonical_manifest_root_cid() {
+        ensure_python();
+        let cid = hex::encode(sorafs_manifest::canonical_manifest_root_cid([0xab; 32]));
+        let plan = CarBuildPlan::single_file_with_profile(&[0x41; 128], ChunkProfile::DEFAULT)
+            .expect("plan");
+        let plan_json =
+            sorafs_car::fetch_plan::chunk_fetch_plan_to_string(&plan).expect("serialise plan");
+        Python::attach(|py| {
+            assert_eq!(canonical_gateway_manifest_cid(&cid).unwrap(), cid);
+            let invalid = [
+                "aa".repeat(32),
+                String::new(),
+                cid.to_ascii_uppercase(),
+                format!(" {cid}"),
+                format!("{cid} "),
+                format!("0x{cid}"),
+                format!("00711f20{}", "ab".repeat(32)),
+                format!("01551f20{}", "ab".repeat(32)),
+                format!("01711220{}", "ab".repeat(32)),
+                format!("01711f1f{}", "ab".repeat(32)),
+                format!("01711f20{}", "00".repeat(32)),
+                format!("{cid}00"),
+                format!("8100711f20{}", "ab".repeat(32)),
+            ];
+            let bad_headers = ["", " ", " YQ==", "YQ== ", "Y Q==", "YQ", "YR=="];
+            for (root, header, expected_error) in invalid
+                .into_iter()
+                .map(|root| {
+                    (
+                        root,
+                        None,
+                        "manifest_cid_hex must be a canonical 36-byte CIDv1",
+                    )
+                })
+                .chain(bad_headers.map(|value| (cid.clone(), Some(value), "manifest_envelope_b64")))
+                .chain(
+                    [None, Some("YQ==")].map(|header| {
+                        (cid.clone(), header, "at least two unique gateway providers")
+                    }),
+                )
+            {
+                let providers = vec![PyGatewayProviderSpec {
+                    name: "alpha".into(),
+                    provider_id_hex: "55".repeat(32),
+                    gateway_public_key_hex: "11".repeat(32),
+                    base_url: "https://gateway.test".into(),
+                    stream_token_b64: "dG9rZW4=".into(),
+                    privacy_events_url: None,
+                }];
+                let options = PyGatewayFetchOptions {
+                    manifest_cid_hex: Some(root),
+                    manifest_envelope_b64: header.map(str::to_owned),
+                    ..PyGatewayFetchOptions::default()
+                };
+                let result = sorafs_gateway_fetch_py(
+                    py,
+                    &"aa".repeat(32),
+                    "sorafs.sf1@1.0.0",
+                    &plan_json,
+                    providers,
+                    Some(options),
+                );
+                let error = result.expect_err("boundary refusal must precede network I/O");
+                assert!(error.to_string().contains(expected_error), "{error}");
+            }
+        });
+    }
+    #[test]
+    fn sorafs_gateway_fetch_py_refuses_strict_transport_before_provider_setup() {
+        ensure_python();
+        Python::attach(|py| {
+            let fixture: norito::json::Value = norito::json::from_str(include_str!(
+                "../../../../fixtures/sdk/sorafs_transport_admission_v1.json"
+            ))
+            .expect("shared transport admission fixture");
+            let refusal = fixture["refusal"].as_str().expect("refusal text");
+            let fetch = |policy: Option<&str>, requested: Option<&str>, mode: Option<&str>| {
+                let options = PyGatewayFetchOptions {
+                    transport_policy: policy.map(str::to_owned),
+                    policy_override: requested.map(|requested| {
+                        HashMap::from([("transport_policy".into(), requested.into())])
+                    }),
+                    write_mode: mode.map(str::to_owned),
+                    ..PyGatewayFetchOptions::default()
+                };
+                sorafs_gateway_fetch_py(py, "", "", "", vec![], Some(options))
+                    .expect_err("an empty provider list must fail")
+                    .to_string()
+            };
+            for case in fixture["cases"].as_array().expect("cases") {
+                let field = |name: &str| case.get(name).and_then(norito::json::Value::as_str);
+                let error = fetch(
+                    field("transport_policy"),
+                    field("transport_policy_override"),
+                    field("write_mode"),
+                );
+                assert_eq!(
+                    error.contains(refusal),
+                    !case["admitted"].as_bool().expect("admitted"),
+                    "{case:?}: {error}"
+                );
+            }
+            for label in fixture["invalid_transport_policies"]
+                .as_array()
+                .expect("labels")
+            {
+                let label = label.as_str().expect("label");
+                let error = fetch(Some(label), None, None);
+                assert!(error.contains("transport"), "{label:?}: {error}");
+            }
+            for label in fixture["invalid_write_modes"].as_array().expect("labels") {
+                let label = label.as_str().expect("label");
+                let error = fetch(None, None, Some(label));
+                assert!(error.contains("write"), "{label:?}: {error}");
+            }
         });
     }
     #[test]
@@ -9348,12 +9788,6 @@ impl PyAccountId {
     fn value(&self) -> String {
         self.inner.to_string()
     }
-    #[getter]
-    fn public_key_hex(&self) -> PyResult<String> {
-        let signatory = require_single_signatory(&self.inner, "AccountId")?;
-        let (_, bytes) = public_key_to_bytes(signatory, "account signatory public key")?;
-        Ok(hex::encode(bytes))
-    }
     fn __str__(&self) -> String {
         self.value()
     }
@@ -9487,6 +9921,44 @@ impl Instruction {
 }
 #[pymethods]
 impl Instruction {
+    /// Build the canonical Global Orchard pool bootstrap from exact public selections.
+    #[classmethod]
+    #[pyo3(signature = (*, pool_id_hex, asset, reserve_account, chain_discriminant))]
+    fn bootstrap_privacy_orchard_pool(
+        _cls: &Bound<'_, PyType>,
+        pool_id_hex: &str,
+        asset: &str,
+        reserve_account: &str,
+        #[pyo3(from_py_with = exact_chain_discriminant)] chain_discriminant: u16,
+    ) -> PyResult<Self> {
+        privacy_wallet_worker::orchard_pool_instruction(
+            pool_id_hex,
+            asset,
+            reserve_account,
+            chain_discriminant,
+        )
+        .map(Self::new)
+        .map_err(|_| PyValueError::new_err("invalid Orchard pool, asset or reserve account"))
+    }
+    /// Construct one admitted public setup shape from canonical public parameters.
+    #[classmethod]
+    #[pyo3(signature = (*, protocol, setup_step, public_params_json, chain_discriminant))]
+    fn privacy_public_setup_v1(
+        _cls: &Bound<'_, PyType>,
+        protocol: &str,
+        setup_step: &str,
+        public_params_json: &str,
+        #[pyo3(from_py_with = exact_chain_discriminant)] chain_discriminant: u16,
+    ) -> PyResult<Self> {
+        privacy_wallet_worker::public_setup_from_json(
+            protocol,
+            setup_step,
+            public_params_json,
+            chain_discriminant,
+        )
+        .map(Self::new)
+        .map_err(|_| PyValueError::new_err("invalid privacy public setup selection"))
+    }
     #[classmethod]
     #[pyo3(signature = (payload, *, chain_discriminant))]
     fn from_json(
@@ -10557,6 +11029,91 @@ impl Instruction {
     fn expire_asset_lock(_cls: &Bound<'_, PyType>, escrow_id: &str) -> PyResult<Self> {
         let instruction = ExpireAssetLock::new(parse_escrow_id(escrow_id, "escrow_id")?);
         Ok(Instruction::new(instruction.into()))
+    }
+    /// Register one exact, inactive, signed RAM-LFE program policy.
+    #[classmethod]
+    #[pyo3(signature = (policy_json, *, chain_discriminant))]
+    fn register_ram_lfe_program_policy(
+        _cls: &Bound<'_, PyType>,
+        policy_json: &str,
+        #[pyo3(from_py_with = exact_chain_discriminant)] chain_discriminant: u16,
+    ) -> PyResult<Self> {
+        identifier::program_policy(policy_json, chain_discriminant)
+    }
+    #[classmethod]
+    fn activate_ram_lfe_program_policy(
+        _cls: &Bound<'_, PyType>,
+        program_id: &str,
+    ) -> PyResult<Self> {
+        use iroha_data_model::isi::{Instruction as _, ram_lfe::ActivateRamLfeProgramPolicy};
+        let instruction = ActivateRamLfeProgramPolicy {
+            program_id: identifier::literal(program_id)?,
+        };
+        Ok(Self::new(Box::new(instruction).into_instruction_box()))
+    }
+    #[classmethod]
+    fn deactivate_ram_lfe_program_policy(
+        _cls: &Bound<'_, PyType>,
+        program_id: &str,
+    ) -> PyResult<Self> {
+        use iroha_data_model::isi::{Instruction as _, ram_lfe::DeactivateRamLfeProgramPolicy};
+        let instruction = DeactivateRamLfeProgramPolicy {
+            program_id: identifier::literal(program_id)?,
+        };
+        Ok(Self::new(Box::new(instruction).into_instruction_box()))
+    }
+    /// Register an inactive identifier policy under its exact owner.
+    #[staticmethod]
+    #[pyo3(signature = (policy_id, owner, normalization, program_id, *, chain_discriminant, phone_retail_attestor_public_key=None, note=None))]
+    fn register_identifier_policy(
+        policy_id: &str,
+        owner: &str,
+        normalization: &str,
+        program_id: &str,
+        #[pyo3(from_py_with = exact_chain_discriminant)] chain_discriminant: u16,
+        phone_retail_attestor_public_key: Option<&str>,
+        note: Option<&str>,
+    ) -> PyResult<Self> {
+        identifier::policy(
+            policy_id,
+            owner,
+            normalization,
+            program_id,
+            phone_retail_attestor_public_key,
+            note,
+            chain_discriminant,
+        )
+    }
+    #[classmethod]
+    fn activate_identifier_policy(_cls: &Bound<'_, PyType>, policy_id: &str) -> PyResult<Self> {
+        let instruction = iroha_data_model::isi::identifier::ActivateIdentifierPolicy {
+            policy_id: identifier::literal(policy_id)?,
+        };
+        Ok(Self::new(instruction.into()))
+    }
+    /// Bind the public Torii receipt to its selected network and beneficiary.
+    #[classmethod]
+    #[pyo3(signature = (account, receipt_json, *, network_id, chain_discriminant))]
+    fn claim_identifier(
+        _cls: &Bound<'_, PyType>,
+        account: &str,
+        receipt_json: &str,
+        network_id: &PyNetworkId,
+        #[pyo3(from_py_with = exact_chain_discriminant)] chain_discriminant: u16,
+    ) -> PyResult<Self> {
+        identifier::claim(account, receipt_json, network_id, chain_discriminant)
+    }
+    #[classmethod]
+    fn revoke_identifier(
+        _cls: &Bound<'_, PyType>,
+        policy_id: &str,
+        opaque_id: &str,
+    ) -> PyResult<Self> {
+        let instruction = iroha_data_model::isi::identifier::RevokeIdentifier {
+            policy_id: identifier::literal(policy_id)?,
+            opaque_id: identifier::literal(opaque_id)?,
+        };
+        Ok(Self::new(instruction.into()))
     }
     #[classmethod]
     #[pyo3(signature = (destination, name, *, payload=None))]
@@ -11831,11 +12388,21 @@ impl TransactionBuilder {
         self.clear_transaction_state();
         Ok(envelope)
     }
-    /// Finalize the transaction using a wallet-provided external signature.
-    fn build_with_signature(&mut self, signature: &[u8]) -> PyResult<SignedTransactionEnvelope> {
-        let signatory =
-            require_single_signatory(&self.authority, "external transaction signature")?;
-        let (algorithm, _) = public_key_to_bytes(signatory, "account signatory public key")?;
+    /// Finalize the transaction using a wallet-provided external signature
+    /// made with `public_key`, the payload bytes of the authority's own key.
+    /// The key must control the authority (`AccountId::new(key) ==
+    /// authority`); the transaction carries it as its witness
+    /// (`specs/account_id_commitment.md` sections 5.2 and 6.7).
+    fn build_with_signature(
+        &mut self,
+        signature: &[u8],
+        public_key: &[u8],
+    ) -> PyResult<SignedTransactionEnvelope> {
+        let algorithm = require_single_key_algorithm(
+            &self.authority,
+            "external transaction signature",
+            "account signatory public key",
+        )?;
         self.validate_executable()?;
         if signature.len() != algorithm.signature_payload_len() {
             return Err(PyValueError::new_err(format!(
@@ -11844,13 +12411,20 @@ impl TransactionBuilder {
                 signature.len()
             )));
         }
-        let signed = self.to_model_builder().build_with_signature(
-            checked_signature_from_bytes_for_algorithm(
-                signature,
-                algorithm,
-                "transaction signature",
-            )?,
-        );
+        let signature = checked_signature_from_bytes_for_algorithm(
+            signature,
+            algorithm,
+            "transaction signature",
+        )?;
+        let public_key = parse_public_key_for_algorithm(algorithm, public_key)?;
+        let signed = self
+            .to_model_builder()
+            .try_build_with_signature(signature, &public_key)
+            .map_err(|err| {
+                PyValueError::new_err(format!(
+                    "public_key does not control the transaction authority: {err}"
+                ))
+            })?;
         signed.verify_signature().map_err(|err| {
             PyValueError::new_err(format!("signature verification failed: {err}"))
         })?;
@@ -12047,8 +12621,11 @@ impl SignedTransactionEnvelope {
             ));
         }
         let decoded = decode_canonical_signed_transaction_v1(&signed_transaction_versioned)?;
-        let signatory = require_single_signatory(decoded.authority(), "transaction authority")?;
-        let (algorithm, _) = public_key_to_bytes(signatory, "authority public key")?;
+        let algorithm = require_single_key_algorithm(
+            decoded.authority(),
+            "transaction authority",
+            "authority public key",
+        )?;
         let expected_signature_len = algorithm.signature_payload_len();
         if signature.len() != expected_signature_len {
             return Err(PyValueError::new_err(format!(
@@ -12285,11 +12862,20 @@ fn sign_query_request(
     let key_pair = KeyPair::from_private_key(private).map_err(|error| {
         PyValueError::new_err(format!("failed to reconstruct key pair: {error}"))
     })?;
-    let authority_signatory = require_single_signatory(&authority, "query authority")?;
-    if key_pair.public_key() != authority_signatory {
-        return Err(PyValueError::new_err(
-            "query private key does not match the authority account",
-        ));
+    // The key must be the authority's single key (`AccountId::new(key) ==
+    // authority`, `specs/account_id_commitment.md` section 6.2).
+    match authority.bind_signer_key(key_pair.public_key()) {
+        Ok(_) => {}
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
+            return Err(PyValueError::new_err(
+                "query authority requires a single-key account controller",
+            ));
+        }
+        Err(_) => {
+            return Err(PyValueError::new_err(
+                "query private key does not match the authority account",
+            ));
+        }
     }
     let creation_time_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -12851,13 +13437,8 @@ fn project_authenticated_committed_transaction(
         .transpose()?
         .unwrap_or(json::Value::Null);
     let signer_public_key_hex = external_transaction
-        .and_then(|transaction| transaction.authority().controller().single_signatory())
-        .map(|public_key| {
-            let (_, bytes) =
-                public_key_to_bytes(public_key, "verified transaction signer public key")?;
-            Ok::<_, PyErr>(hex_encode(bytes))
-        })
-        .transpose()?;
+        .and_then(single_authority_key_bytes)
+        .map(hex_encode);
     let (result_ok, rejection_code, rejection_message, contract_rejection, ivm_fault) =
         match committed.result().as_ref() {
             Ok(_) => (true, None, None, None, None),
@@ -13344,8 +13925,9 @@ fn signed_transaction_envelope_from_model_v1(
     })?;
     let signature: Signature = signed.signature().payload().clone();
     let hash: HashOf<SignedTransaction> = signed.hash();
-    let signatory = require_single_signatory(signed.authority(), "transaction authority")?;
-    let (_, public_key_bytes) = public_key_to_bytes(signatory, "authority public key")?;
+    let public_key_bytes = single_authority_key_bytes(signed).ok_or_else(|| {
+        PyValueError::new_err("transaction authority requires a single-key account controller")
+    })?;
     let network_id = signed.network_id().copied().ok_or_else(|| {
         PyValueError::new_err(
             "genesis-domain transactions cannot be represented as client envelopes",
@@ -13446,6 +14028,10 @@ struct PythonAccountOnboardingPlanReceiptV1 {
     body: PythonAccountOnboardingPlanBodyV1,
     plan_hash: Hash,
     signature: Signature,
+    /// Onboarding authority's key, outside the signed bytes; bound to the
+    /// pinned authority before the signature (`specs/account_id_commitment.md`
+    /// section 6.2).
+    authority_public_key: PublicKey,
 }
 
 fn verify_python_account_onboarding_receipt_v1(
@@ -13610,9 +14196,13 @@ fn verify_python_account_onboarding_receipt_v1(
         }
     }
     let canonical_hash = body.canonical_hash();
-    let signatory = expected_authority.try_signatory().ok_or_else(|| {
-        PyValueError::new_err("account onboarding authority must have one signatory")
-    })?;
+    // Section 6.2 order: `body.authority` equals the pin (checked above), the
+    // carried key binds the pinned authority, then the signature.
+    let Ok(signatory) = expected_authority.bind_signer_key(&receipt.authority_public_key) else {
+        return Err(PyValueError::new_err(
+            "account onboarding receipt authority key does not bind its authority",
+        ));
+    };
     if receipt.plan_hash != canonical_hash
         || receipt
             .signature
@@ -15623,6 +16213,7 @@ fn privacy_validate_compiled_profile_catalog_v1_py(archive: &[u8]) -> i32 {
 }
 
 const PRIVATE_SETTLEMENT_RESPONSE_JSON_MAX_BYTES_V1: usize = 32 * 1024 * 1024;
+const PRIVATE_SETTLEMENT_RETAINED_REQUEST_JSON_MAX_BYTES_V1: usize = 12 * 1024 * 1024;
 const PRIVATE_SETTLEMENT_APPROVAL_REQUEST_JSON_MAX_BYTES_V1: usize = 1024 * 1024;
 const PRIVATE_SETTLEMENT_AUDITOR_KEY_MAX_BYTES_V1: usize = 1024;
 
@@ -15685,6 +16276,108 @@ fn private_settlement_verify_committee_proof_response_v1_py(
         .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))
 }
 
+fn retained_leg_hash(bytes: &[u8]) -> PyResult<Hash> {
+    bytes
+        .try_into()
+        .ok()
+        .and_then(Hash::from_marked_bytes)
+        .ok_or_else(|| PyValueError::new_err("atomic private settlement identifier is invalid"))
+}
+
+#[pyfunction]
+#[pyo3(name = "private_settlement_verify_retained_proof_response_v1")]
+fn private_settlement_verify_retained_proof_response_v1_py(
+    response_json: &[u8],
+    request_json: &[u8],
+    expected_network_id: &[u8],
+    requested_payload_digest: &[u8],
+) -> PyResult<()> {
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(retained_leg_hash(
+        expected_network_id,
+    )?));
+    let digest = retained_leg_hash(requested_payload_digest)?;
+    let invalid = |_| PyValueError::new_err("atomic private settlement response is invalid");
+    let request: PrivateSettlementRetainedProofRequestV1 =
+        json::from_slice(private_settlement_response_bytes_v1(
+            request_json,
+            PRIVATE_SETTLEMENT_RETAINED_REQUEST_JSON_MAX_BYTES_V1,
+        )?)
+        .map_err(invalid)?;
+    let response: PrivateSettlementRetainedProofResponseV1 =
+        json::from_slice(private_settlement_response_bytes_v1(
+            response_json,
+            PRIVATE_SETTLEMENT_RESPONSE_JSON_MAX_BYTES_V1,
+        )?)
+        .map_err(invalid)?;
+    validate_private_settlement_retained_proof_response_v1(&network, digest, &request, &response)
+        .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))
+}
+
+#[pyfunction]
+#[pyo3(name = "private_settlement_verify_retained_capsule_response_v1")]
+fn private_settlement_verify_retained_capsule_response_v1_py(
+    response_json: &[u8],
+    request_json: &[u8],
+    expected_network_id: &[u8],
+    requested_payload_digest: &[u8],
+) -> PyResult<()> {
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(retained_leg_hash(
+        expected_network_id,
+    )?));
+    let digest = retained_leg_hash(requested_payload_digest)?;
+    let invalid = |_| PyValueError::new_err("atomic private settlement response is invalid");
+    let request: PrivateSettlementRetainedCapsuleRequestV1 =
+        json::from_slice(private_settlement_response_bytes_v1(
+            request_json,
+            PRIVATE_SETTLEMENT_RETAINED_REQUEST_JSON_MAX_BYTES_V1,
+        )?)
+        .map_err(invalid)?;
+    let response: PrivateSettlementRetainedCapsuleResponseV1 =
+        json::from_slice(private_settlement_response_bytes_v1(
+            response_json,
+            PRIVATE_SETTLEMENT_RESPONSE_JSON_MAX_BYTES_V1,
+        )?)
+        .map_err(invalid)?;
+    validate_private_settlement_retained_capsule_response_v1(&network, digest, &request, &response)
+        .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))
+}
+
+#[cfg(test)]
+#[test]
+fn retained_leg_python_verifiers_bind_both_signed_requests() {
+    type Verify = fn(&[u8], &[u8], &[u8], &[u8]) -> PyResult<()>;
+    let vectors: json::Value = json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../fixtures/norito_rpc/atomic_private_settlement_sdk_v1.json"
+    )))
+    .unwrap();
+    let vectors = &vectors["retained_vectors"];
+    let network = hex::decode(vectors["network_hex"].as_str().unwrap()).unwrap();
+    let payload = hex::decode(vectors["payload_hex"].as_str().unwrap()).unwrap();
+    let cases: [(&str, &str, Verify); 2] = [
+        (
+            "proof_request",
+            "proof_response",
+            private_settlement_verify_retained_proof_response_v1_py,
+        ),
+        (
+            "capsule_request",
+            "capsule_response",
+            private_settlement_verify_retained_capsule_response_v1_py,
+        ),
+    ];
+    for (request, response, verify) in cases {
+        let body = json::to_vec(&vectors[request]).unwrap();
+        let received = json::to_vec(&vectors[response]).unwrap();
+        assert!(verify(&received, &body, &network, &payload).is_ok());
+        assert!(verify(&received, b"{}", &network, &payload).is_err());
+        assert!(verify(&received, &body, &payload, &network).is_err());
+        let mut unmarked = payload.clone();
+        unmarked[31] &= !1;
+        assert!(verify(&received, &body, &network, &unmarked).is_err());
+    }
+}
+
 #[pyfunction]
 #[pyo3(name = "private_settlement_verify_auditor_capsule_response_with_request_v1")]
 fn private_settlement_verify_auditor_capsule_response_with_request_v1_py(
@@ -15720,6 +16413,17 @@ fn private_settlement_verify_auditor_capsule_response_with_request_v1_py(
         .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))
 }
 
+/// Report the purpose domain this module's approval verifier requires.
+///
+/// A module built before approvals carried this domain verified a bare body
+/// hash and lacks this export; the Python client compares the returned bytes
+/// with its own constant and refuses the module otherwise.
+#[pyfunction]
+#[pyo3(name = "private_settlement_audit_approval_signature_domain_v1")]
+fn private_settlement_audit_approval_signature_domain_v1_py() -> &'static [u8] {
+    PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1
+}
+
 #[pyfunction]
 #[pyo3(name = "private_settlement_verify_audit_approval_response_v1")]
 fn private_settlement_verify_audit_approval_response_v1_py(
@@ -15744,11 +16448,7 @@ fn private_settlement_verify_audit_approval_response_v1_py(
         .map_err(|_| PyValueError::new_err("atomic private settlement response is invalid"))?;
     if request.approval.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
         || request.approval.body.network_id != expected_network
-        || request
-            .approval
-            .signature
-            .verify(&auditor_key, &request.approval.body)
-            .is_err()
+        || request.approval.verify_signature(&auditor_key).is_err()
     {
         return Err(PyValueError::new_err(
             "atomic private settlement response is invalid",
@@ -15804,10 +16504,19 @@ fn canonical_genesis_header_hash_v1_py(
 }
 #[pymodule]
 fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
+    anonymous_ballot_wallet::register(module)?;
     ironwood_inspection::register(module)?;
     module.add_class::<state_rows::PyStateProofSchema>()?;
     module.add_function(wrap_pyfunction!(
         state_rows::verify_state_rows_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        orchard_state_rows::orchard_bootstrap_rows_request_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        orchard_state_rows::verify_orchard_bootstrap_rows_v1_py,
         module
     )?)?;
     module.add_class::<ironwood_payment::state_rows::PyIronwoodStateSchema>()?;
@@ -15845,6 +16554,7 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     public_finality_checkpoint::register(module)?;
     transaction_details::register(module)?;
     confidential_wallet::register(module)?;
+    kaigi_proof::register(module)?;
     identity_codec_v1::register(module)?;
     transaction_codec::register(module)?;
     module.add(
@@ -16157,11 +16867,23 @@ fn _crypto(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(
+        private_settlement_verify_retained_proof_response_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        private_settlement_verify_retained_capsule_response_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
         private_settlement_verify_auditor_capsule_response_with_request_v1_py,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(
         private_settlement_verify_audit_approval_response_v1_py,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        private_settlement_audit_approval_signature_domain_v1_py,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(cuda_available_py, module)?)?;

@@ -48,8 +48,19 @@ structure State where
 structure Crypto where
   algorithm : PeerId → Option Nat
   blsNormal : Nat
+  mlDsa : Nat
   verify : PeerId → Pop → Bool
   validatorKey : PeerId → KeyId
+
+/-- A PQ validator needs no pairing pipeline. The PoP oracle dispatches by key suite. -/
+def Crypto.batchOk (c : Crypto) (p : PeerId) (cap : Nat) : Bool :=
+  c.algorithm p != some c.blsNormal || decide (0 < cap)
+
+def Crypto.validatorSuite (c : Crypto) (p : PeerId) : Bool :=
+  c.algorithm p == some c.blsNormal || c.algorithm p == some c.mlDsa
+
+def Crypto.allowed (c : Crypto) (p : PeerId) (s : State) : Bool :=
+  (c.algorithm p).any s.allowedAlgorithms.contains
 
 structure Registration where
   peer : PeerId
@@ -105,14 +116,14 @@ def freshKeyChecks (c : Crypto) (k : Key) (s : State) : Prog State Unit := do
   require (earliest s ≤ k.activation || (s.height == 1 && k.activation == s.height)) .policy
   require (k.expiry.all (k.activation < ·)) .policy
   -- This helper is called with a fresh validator record, hence replaces = none,
-  -- an already decoded BLS-normal algorithm, a present PoP, and active/pending status.
-  require (s.allowedAlgorithms.contains c.blsNormal) .policy
+  -- an already decoded validator algorithm, a present PoP, and active/pending status.
+  require (c.allowed k.peer s) .policy
   require (k.pop.any (c.verify k.peer)) .verification
 
 def Fresh (c : Crypto) (k : Key) (s : State) : Prop :=
   (ids s k.peer).all (· == k.id) = true ∧ (s.keys k.id).all (·.peer == k.peer) = true ∧
   s.height ≤ k.activation ∧ (earliest s ≤ k.activation ∨ (s.height = 1 ∧ k.activation = s.height)) ∧
-  k.expiry.all (k.activation < ·) = true ∧ c.blsNormal ∈ s.allowedAlgorithms ∧
+  k.expiry.all (k.activation < ·) = true ∧ c.allowed k.peer s = true ∧
   k.pop.any (c.verify k.peer) = true
 
 theorem fresh_ok (c : Crypto) (k : Key) (s : State) (w w' : World State) {u : Unit} :
@@ -129,8 +140,8 @@ def register (c : Crypto) (a : AccountId) (r : Registration) : Prog State Unit :
   admit a
   let w ← view
   let s := w.fam
-  require (0 < s.batchCap) .policy
-  require (c.algorithm r.peer == some c.blsNormal) .policy
+  require (c.batchOk r.peer s.batchCap) .policy
+  require (c.validatorSuite r.peer) .policy
   require (c.verify r.peer r.pop) .verification
   let k := record c r s
   require (s.height ≤ k.activation) .policy
@@ -145,7 +156,7 @@ def register (c : Crypto) (a : AccountId) (r : Registration) : Prog State Unit :
 def RegisterGuards (c : Crypto) (a : AccountId) (r : Registration) (w : World State) : Prop :=
   let s := w.fam
   let k := record c r s
-  Admitted a w ∧ 0 < s.batchCap ∧ c.algorithm r.peer = some c.blsNormal ∧
+  Admitted a w ∧ c.batchOk r.peer s.batchCap = true ∧ c.validatorSuite r.peer = true ∧
   c.verify r.peer r.pop = true ∧ s.height ≤ k.activation ∧
   (k.activation = expected s ∨ (s.height = 1 ∧ k.activation = s.height)) ∧
   (if r.peer ∈ s.peers then s.height = 1 ∧ exactDuplicate k s = true else Fresh c k s)
@@ -174,41 +185,39 @@ def bound (p : PeerId) (height : UInt64) (row : ValidatorRow) : Bool :=
 def disable (height : UInt64) (k : Key) : Key :=
   if k.status = .disabled then k else {k with status := .disabled, expiry := k.expiry.or (some height)}
 
-def removeAfter (c : Crypto) (p : PeerId) (s : State) : State :=
-  let existing := ids s p
-  let candidate := c.validatorKey p
-  let synthetic : Key := ⟨candidate, p, none, s.height, some s.height, none, .disabled⟩
-  let keys := fun j => if existing.isEmpty && j == candidate then some synthetic else s.keys j
-  let sorted := (if existing.isEmpty then [candidate] else existing).mergeSort |>.eraseDups
+def removeAfter (p : PeerId) (s : State) : State :=
+  let sorted := (ids s p).mergeSort.eraseDups
   {s with peers := s.peers.erase p
           byPk := fun q => if q = p then some sorted else s.byPk q
-          keys := fun j => if j ∈ sorted then (keys j).map (disable s.height) else keys j }
+          keys := fun j => if j ∈ sorted then (s.keys j).map (disable s.height) else s.keys j }
 
-def unregister (c : Crypto) (a : AccountId) (p : PeerId) : Prog State Unit := do
+def unregister (a : AccountId) (p : PeerId) : Prog State Unit := do
   admit a
   let w ← view
   require (!w.fam.roster.contains p) .policy
   require (w.fam.peers.contains p) .notFound
   require (!w.fam.validators.any (bound p w.fam.height)) .policy
-  setFam (removeAfter c p w.fam)
+  -- An invariant refusal: `reachable_indexed` shows that no registered peer meets it.
+  require (!(ids w.fam p).isEmpty) .policy
+  setFam (removeAfter p w.fam)
 
-theorem unregister_ok (c : Crypto) (a : AccountId) (p : PeerId) (w w' : World State) :
-    (unregister c a p).run w = .ok ((), w') ↔ Admitted a w ∧ p ∉ w.fam.roster ∧
+theorem unregister_ok (a : AccountId) (p : PeerId) (w w' : World State) :
+    (unregister a p).run w = .ok ((), w') ↔ Admitted a w ∧ p ∉ w.fam.roster ∧
       p ∈ w.fam.peers ∧ w.fam.validators.any (bound p w.fam.height) = false ∧
-      w' = { w with fam := removeAfter c p w.fam } := by
+      ids w.fam p ≠ [] ∧ w' = { w with fam := removeAfter p w.fam } := by
   isi_ok [unregister, admit_ok, List.contains_iff_mem]
   all_goals simp
 
-theorem unregister_within (c : Crypto) (a : AccountId) (p : PeerId) :
-    (unregister c a p).Within Effects.tables := by unfold unregister; effects [admit_within]
+theorem unregister_within (a : AccountId) (p : PeerId) :
+    (unregister a p).Within Effects.tables := by unfold unregister; effects [admit_within]
 
-theorem unregister_authority {c a p w w'} (h : (unregister c a p).run w = .ok ((), w')) :
+theorem unregister_authority {a p w w'} (h : (unregister a p).run w = .ok ((), w')) :
     Admitted a w := ((unregister_ok ..).1 h).1
 
 /-- Peer registration and removal at fixed block context. -/
 inductive Step : World State → World State → Prop where
   | add {c a r w w'} : (register c a r).run w = .ok ((), w') → Step w w'
-  | remove {c a p w w'} : (unregister c a p).run w = .ok ((), w') → Step w w'
+  | remove {a p w w'} : (unregister a p).run w = .ok ((), w') → Step w w'
 
 inductive Reachable (start : World State) : World State → Prop where
   | refl : Reachable start start
@@ -226,7 +235,7 @@ theorem step_preserves_roster {w w' : World State} (h : Step w w') (p : PeerId)
     · exact ⟨hr, hp⟩
     · exact ⟨hr, List.mem_append_left _ hp⟩
   | remove h =>
-    obtain ⟨_, hn, _, _, rfl⟩ := (unregister_ok ..).1 h
+    obtain ⟨_, hn, _, _, _, rfl⟩ := (unregister_ok ..).1 h
     refine ⟨hr, List.mem_erase_of_ne ?_ |>.2 hp⟩
     intro e
     exact hn (e ▸ hr)
@@ -242,9 +251,51 @@ theorem register_roster {c a r w w'} (h : (register c a r).run w = .ok ((),w'))
     (p : PeerId) (hr : p ∈ w.fam.roster) (hp : p ∈ w.fam.peers) : p ∈ w'.fam.peers :=
   (step_preserves_roster (.add h) p hr hp).2
 
-theorem unregister_roster {c a removed w w'} (h : (unregister c a removed).run w = .ok ((),w'))
+theorem unregister_roster {a removed w w'} (h : (unregister a removed).run w = .ok ((),w'))
     (p : PeerId) (hr : p ∈ w.fam.roster) (hp : p ∈ w.fam.peers) : p ∈ w'.fam.peers :=
   (step_preserves_roster (.remove h) p hr hp).2
+
+/-- Every registered peer has an indexed key record. -/
+def Indexed (s : State) : Prop := ∀ p ∈ s.peers, ids s p ≠ []
+
+/-- Registration indexes the key with the peer and removal keeps the index row. -/
+theorem step_preserves_indexed {w w' : World State} (h : Step w w') (hi : Indexed w.fam) :
+    Indexed w'.fam := by
+  intro p hp
+  cases h with
+  | @add c _ r _ _ h =>
+    obtain ⟨_, rfl⟩ := (register_ok ..).1 h
+    unfold registerAfter at hp ⊢
+    split at hp
+    · next hr => simpa [hr] using hi p hp
+    · next hr =>
+      simp only [hr, if_false, upsert, ids] at hp ⊢
+      split
+      · simp
+      · next hc =>
+        rcases List.mem_append.1 hp with hp | hp
+        · exact hi p hp
+        · intro e
+          exact hc (by simp_all)
+  | @remove _ removed _ _ h =>
+    obtain ⟨_, _, _, _, hn, rfl⟩ := (unregister_ok ..).1 h
+    by_cases e : p = removed
+    · subst e
+      obtain ⟨k, hk⟩ := List.exists_mem_of_ne_nil _ hn
+      have : k ∈ (ids w.fam p).mergeSort.eraseDups :=
+        List.mem_eraseDups.2 (List.mem_mergeSort.2 hk)
+      simpa [removeAfter, ids] using List.ne_nil_of_mem this
+    · have := hi p (List.mem_of_mem_erase hp)
+      simpa [removeAfter, ids, e] using this
+
+theorem reachable_indexed {start w : World State} (h : Reachable start w)
+    (hi : Indexed start.fam) : Indexed w.fam := by
+  induction h with
+  | refl => exact hi
+  | next _ step ih => exact step_preserves_indexed step ih
+
+theorem unregister_indexed {a p w w'} (h : (unregister a p).run w = .ok ((),w'))
+    (hi : Indexed w.fam) : Indexed w'.fam := step_preserves_indexed (.remove h) hi
 
 isi "iroha.register" / "Peer" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/mod.rs::impl Execute for RegisterBox",
@@ -274,8 +325,6 @@ isi "iroha.unregister" / "Peer" where
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Unregister<Peer>",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn consensus_key_ids_for_public_key(",
     "crates/iroha_core/src/state.rs::pub(crate) fn public_lane_validator_record_matches_key(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn derive_validator_key_id(",
-    "crates/iroha_core/src/state.rs::fn derive_peer_consensus_key_id(",
     "crates/iroha_core/src/executor.rs::pub(crate) fn is_initial_genesis_context(",
     "crates/iroha_core/src/executor.rs::fn authority_has_permission(",
     "crates/iroha_core/src/executor.rs::fn authority_has_direct_permission(",
@@ -285,6 +334,6 @@ isi "iroha.unregister" / "Peer" where
   characterization := [unregister_ok]
   effects := [unregister_within]
   authority := [unregister_authority]
-  invariant := [unregister_roster]
+  invariant := [unregister_roster, unregister_indexed]
 
 end Iroha.Isi.Registry.Peer

@@ -102,7 +102,7 @@ class PublicContractSchemaTests(unittest.TestCase):
         self.assertFalse(validator.is_valid(response | {'output_ciphertext': 'ABCD'}))
         for opening in [None, {}, dict(payload=payload, signature='aa' * 64)]:
             self.assertFalse(validator.is_valid(response | {'output_opening': opening}))
-        source = (ROOT / 'crates/iroha_torii/src/routing.rs').read_text()
+        source = (ROOT / 'crates/iroha_torii_shared/src/ram_lfe.rs').read_text()
         body = re.search(r'pub struct RamLfeExecuteResponseDto \{(.*?)\n\}', source, re.S).group(1)
         self.assertEqual(set(re.findall(r'pub (\w+):', body)),
                          set(self.schemas['RamLfeExecuteResponse']['properties']))
@@ -166,7 +166,7 @@ class PublicContractSchemaTests(unittest.TestCase):
         operation = self.spec['paths']['/v1/contracts/call']['post']
         self.assertEqual(operation['responses']['200']['content']['application/json']['schema']['$ref'], '#/components/schemas/ContractCallResponse')
         self.assertEqual(operation['x-iroha-route-auth']['authentication'], 'canonical_account_signature')
-        self.assertEqual(set(operation['security'][0]), {'IrohaCanonicalAccount', 'IrohaCanonicalNonce', 'IrohaCanonicalSignature', 'IrohaCanonicalTimestampMs'})
+        self.assertEqual(set(operation['security'][0]), {'IrohaCanonicalAccount', 'IrohaCanonicalNonce', 'IrohaCanonicalPublicKey', 'IrohaCanonicalSignature', 'IrohaCanonicalTimestampMs'})
         for phrase in ['Ordinary admission', 'one actual resolved route', 'never re-quoted',
                        'durable single-route queue admission', 'Applied finality',
                        'multi-route work is rejected before any durable pending promise']:

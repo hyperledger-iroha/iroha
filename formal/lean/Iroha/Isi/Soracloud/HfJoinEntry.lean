@@ -66,23 +66,27 @@ theorem safe {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) (hg : Good w
       exact Nat.eq_zero_of_not_pos fun hpos => hna (hok.active.2 hpos)
 
 /-- What a join costs: nothing for an active member; otherwise a fee that equals the sum of the
-refunds its members receive; or, without an open window, the full base fee to the fee sink. -/
+refunds its members receive, all of which the settlement asset admits; or, without an open window,
+the full base fee to the fee sink. -/
 theorem pays {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) (hg : Good w.fam.hf) :
     ∃ s : State, (∃ p m, Rebound a x p m { w with fam := s } w') ∨
-      (∃ p old fee l, joinPlan s x p = some (fee, l) ∧ (l.map (·.2)).sum = fee ∧
+      (∃ p old sp fee l, w.ledger.spec x.asset = some sp ∧ joinPlan s x p sp = some (fee, l) ∧
+        (l.map (·.2)).sum = fee ∧ (∀ y ∈ l, sp.admits y.2 = true) ∧
         BoughtIn a x p old { w with fam := s } w') ∨
       (∃ old, Opened a x old { w with fam := s } w') := by
   obtain ⟨_, _, _, _, _, _, q, hq, hb⟩ := (ok ..).1 h
   obtain ⟨hv, _, _⟩ := settled_view _ hg hq
   have buy : ∀ {p old}, q.2.filter (openNow · q.1.env.nowMs) = some p →
-      BoughtIn a x p old { w with fam := q.1 } w' → ∃ p old fee l, joinPlan q.1 x p = some (fee, l) ∧
-        (l.map (·.2)).sum = fee ∧ BoughtIn a x p old { w with fam := q.1 } w' := by
+      BoughtIn a x p old { w with fam := q.1 } w' → ∃ p old sp fee l,
+        w.ledger.spec x.asset = some sp ∧ joinPlan q.1 x p sp = some (fee, l) ∧
+        (l.map (·.2)).sum = fee ∧ (∀ y ∈ l, sp.admits y.2 = true) ∧
+        BoughtIn a x p old { w with fam := q.1 } w' := by
     intro p old ho hbuy
     obtain ⟨hpo, hopen⟩ := Option.filter_eq_some_iff.1 ho
     simp only [openNow, Bool.and_eq_true, beq_iff_eq] at hopen
-    obtain ⟨⟨fee, l⟩, hplan, _⟩ := hbuy.2
+    obtain ⟨sp, hsp, ⟨fee, l⟩, hplan, _⟩ := hbuy.2
     have hc := ((hv.good.pools _ _ (hv.row.trans hpo)).active).1 hopen.1
-    exact ⟨p, old, fee, l, hplan, (plan_exact hplan hc).1, hbuy⟩
+    exact ⟨p, old, sp, fee, l, hsp, hplan, (plan_exact hplan hc).1, (plan_admitted hplan).2, hbuy⟩
   refine ⟨q.1, ?_⟩
   unfold Branch at hb
   split at hb
@@ -94,29 +98,9 @@ theorem pays {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) (hg : Good w
     exact Or.inr (Or.inl (buy ho hb))
   · exact Or.inr (Or.inr ⟨_, hb⟩)
 
-/-- FINDING. A member row must satisfy `refunded ≤ paid`, but nothing bounds how often the same
-member is refunded: once a member's refunds reach its payments, every join that owes it a positive
-refund is refused, so no further account can enter the open window. -/
-theorem refund_cap_counterexample {a d} {m : Member} {r : Nat} {rest : List (Member × Nat)}
-    {w w' : W} (hfull : m.refunded = m.paid) (hr : 0 < r) :
-    ¬ Refunded a d ((m, r) :: rest) w w' := by
-  rintro ⟨v, _, t, ht, hval, _⟩
-  have := (checkedAdd_eq_some.1 ht).2
-  simp only [Member.valid, refundedRow, Bool.and_eq_true, decide_eq_true_eq] at hval
-  have := hval.1.2
-  omega
-
-/-- FINDING. The join fee is rounded at nine or more decimals whatever the asset's numeric
-specification, and a refund of finer precision than the specification is refused by the ledger. -/
-theorem coarse_asset_counterexample {l : Ledger} {src dst : AssetKey} {q : Nat} {sp : NumericSpec}
-    (hd : src.definition = dst.definition) (hs : l.spec src.definition = some sp)
-    (hq : sp.admits q = false) : l.move src dst q = .error .spec := by
-  unfold Ledger.move
-  rw [if_neg (by simp [hd]), hs]
-  simp [hq]
-
 isi "soracloud::JoinSoracloudHfSharedLease" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::JoinSoracloudHfSharedLease {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn hf_shared_lease_fee_scale(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn prorated_window_fee(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn divide_quantity_by_member_count(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn distribute_hf_join_refunds(",

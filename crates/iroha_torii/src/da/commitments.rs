@@ -64,7 +64,12 @@ pub async fn handler_prove_commitment(
             message: error.to_string(),
         })?;
     let nexus = app.state.nexus_snapshot();
-    let proof = build_active_proof_from_state(&request, &nexus, app.state.as_ref())?;
+    let proof = build_active_proof_from_state(
+        &request,
+        &nexus,
+        app.state.as_ref(),
+        app.endpoint_execution.budget(),
+    )?;
     proof.map_or_else(
         || Ok(JsonBody(None)),
         |(proof, policies)| {
@@ -80,7 +85,8 @@ pub async fn handler_verify_commitment(
     State(app): State<SharedAppState>,
     NoritoJson(proof): NoritoJson<DaCommitmentProof>,
 ) -> Result<JsonBody<DaCommitmentVerifyResponse>, Error> {
-    let response = verify_against_kura_block(&proof, app.state.as_ref())?;
+    let response =
+        verify_against_kura_block(&proof, app.state.as_ref(), app.endpoint_execution.budget())?;
     Ok(JsonBody(response))
 }
 /// HTTP handler for `/v1/da/proof-policies`.
@@ -251,6 +257,7 @@ fn build_active_proof_from_state(
     request: &DaCommitmentProofRequest,
     nexus: &Nexus,
     state: &iroha_core::state::State,
+    budget: &iroha_core::state::AllocationBudget,
 ) -> Result<Option<(DaCommitmentProof, DaProofPolicyBundle)>, Error> {
     let policy_context = ActiveLaneProofPolicyContext::new(nexus);
     let target = {
@@ -272,7 +279,7 @@ fn build_active_proof_from_state(
         return Ok(None);
     };
     let Some(block) = state
-        .block_by_height(block_height)
+        .block_by_height_in(block_height, budget)
         .map_err(crate::canonical_history::canonical_attempt_error)?
     else {
         return Ok(None);
@@ -291,6 +298,7 @@ fn build_active_proof_from_state(
 fn verify_against_kura_block(
     proof: &DaCommitmentProof,
     state: &iroha_core::state::State,
+    budget: &iroha_core::state::AllocationBudget,
 ) -> Result<DaCommitmentVerifyResponse, Error> {
     let Ok(block_height) = usize::try_from(proof.location.block_height) else {
         return Ok(DaCommitmentVerifyResponse {
@@ -308,7 +316,7 @@ fn verify_against_kura_block(
         });
     };
     let Some(block) = state
-        .block_by_height(nonzero_height)
+        .block_by_height_in(nonzero_height, budget)
         .map_err(crate::canonical_history::canonical_attempt_error)?
     else {
         return Ok(DaCommitmentVerifyResponse {
@@ -1203,7 +1211,8 @@ mod tests {
         app.kura
             .forget_cached_block_for_testing(NonZeroUsize::new(1).unwrap())
             .unwrap();
-        let pool = app.state.ivm_execution_budget();
+        let state_pool = app.state.ivm_execution_budget();
+        let pool = app.endpoint_execution.budget();
         let held = pool
             .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
             .unwrap();
@@ -1220,7 +1229,11 @@ mod tests {
                 axum::http::StatusCode::TOO_MANY_REQUESTS
             );
         }
+        assert!(state_pool.try_reserve_bytes(1).is_ok());
         drop(held);
+        let _state_occupied = state_pool
+            .try_reserve_bytes(state_pool.limit_bytes() - state_pool.reserved_bytes())
+            .unwrap();
         let JsonBody(retried) = handler_prove_commitment(State(app.clone()), NoritoJson(request))
             .await
             .unwrap();

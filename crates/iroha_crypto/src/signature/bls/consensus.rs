@@ -16,7 +16,7 @@
 //!   never verifies here and a consensus signature never verifies there. The only other
 //!   user of the same tag is the Ethereum sync-committee verifier
 //!   ([`crate::ETHEREUM_BLS_POP_DST`]): a separate verify-only API over Ethereum keys that
-//!   shares only hash-to-curve with this module and produces no signature.
+//!   shares the hash-to-curve tag and pairing product and produces no signature.
 //! - A [`ConsensusDigest`] can be built only from an allowlisted preimage, so the signer
 //!   refuses every other message. Kind `0x06` (`att_preimage`) is not allowlisted.
 //!
@@ -30,7 +30,7 @@
 //! bounded stack storage; [`ConsensusAggregateScratch`] is the same relation on a
 //! context whose exact backing the caller admits first (the consensus counterpart of
 //! [`crate::BlsNormalAggregateScratch`]), and its verification allocates nothing.
-//! A linked context that does not fit the stack bound would make every free aggregate
+//! A linked context that does not fit the stack bound would make every free verification
 //! function reject valid input, so node startup refuses such a build through
 //! [`check_pairing_geometry`]; the free functions still fail closed before entering C.
 //!
@@ -43,7 +43,6 @@
 
 use core::borrow::Borrow;
 
-use blst::{Pairing, blst_fp12, blst_p2_affine};
 use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective};
 use group::{Curve as _, Group as _, prime::PrimeCurveAffine as _};
 use sha2::{Digest as _, Sha256};
@@ -62,85 +61,11 @@ pub const PUBLIC_KEY_LEN: usize = 48;
 /// Length of a compressed consensus signature or aggregate signature (G2).
 pub const SIGNATURE_LEN: usize = 96;
 
-/// `TAG_SIG` of `specs/sumeragi.md` §3.1.
-const TAG_SIG: &[u8] = b"sumeragi/sig";
-/// Statement tag of the RS16 availability manifest and rows (`specs/sumeragi.md` §12.8).
-const TAG_AVAILABILITY_SIGN: &[u8] = b"sumeragi/availability/sign";
-/// `TAG_SIG ‖ kind ‖ I ‖ be64(epoch) ‖ epoch_context`.
-const SIG_PREFIX_LEN: usize = TAG_SIG.len() + 1 + 32 + 8 + 32;
-/// Offset of the `enc(hq)` discriminant in a timeout preimage.
-const TIMEOUT_HQ_OFFSET: usize = SIG_PREFIX_LEN + 8 + 8;
-
-/// One row of the consensus allowlist (`specs/sumeragi.md` §1 item 6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ConsensusContext {
-    /// `prop_preimage`: `TAG_SIG ‖ 0x01`, 165 bytes.
-    Proposal,
-    /// `vote_preimage(0x02, …)`: `TAG_SIG ‖ 0x02`, 165 bytes.
-    Prepare,
-    /// `vote_preimage(0x03, …)`: `TAG_SIG ‖ 0x03`, 165 bytes (frozen, `specs/sumeragi.md` §3.3.1).
-    Commit,
-    /// `tmo_preimage(…, None)`: `TAG_SIG ‖ 0x04`, 102 bytes with byte 101 = `0x00`.
-    TimeoutWithoutHighQc,
-    /// `tmo_preimage(…, Some(hq))`: `TAG_SIG ‖ 0x04`, 110 bytes with byte 101 = `0x01`.
-    TimeoutWithHighQc,
-    /// `echo_preimage`: `TAG_SIG ‖ 0x05`, 101 bytes.
-    Echo,
-    /// RS16 `statement(0)`: `"sumeragi/availability/sign" ‖ 0x00`, 179 bytes.
-    AvailabilityManifest,
-    /// RS16 `statement(1) ‖ be32(i) ‖ be32(len) ‖ row_hash`: `… ‖ 0x01`, 219 bytes.
-    AvailabilityRow,
-}
-
-impl ConsensusContext {
-    /// Every allowlist row, in table order.
-    pub const ALL: [Self; 8] = [
-        Self::Proposal,
-        Self::Prepare,
-        Self::Commit,
-        Self::TimeoutWithoutHighQc,
-        Self::TimeoutWithHighQc,
-        Self::Echo,
-        Self::AvailabilityManifest,
-        Self::AvailabilityRow,
-    ];
-
-    /// The row that `preimage` matches exactly, or `None` if it is not allowlisted.
-    #[must_use]
-    pub fn of_preimage(preimage: &[u8]) -> Option<Self> {
-        if let Some(rest) = preimage.strip_prefix(TAG_SIG) {
-            let context = match (rest.first().copied()?, preimage.len()) {
-                (0x01, 165) => Self::Proposal,
-                (0x02, 165) => Self::Prepare,
-                (0x03, 165) => Self::Commit,
-                (0x04, 102) if preimage[TIMEOUT_HQ_OFFSET] == 0x00 => Self::TimeoutWithoutHighQc,
-                (0x04, 110) if preimage[TIMEOUT_HQ_OFFSET] == 0x01 => Self::TimeoutWithHighQc,
-                (0x05, 101) => Self::Echo,
-                _ => return None,
-            };
-            return Some(context);
-        }
-        let rest = preimage.strip_prefix(TAG_AVAILABILITY_SIGN)?;
-        match (rest.first().copied()?, preimage.len()) {
-            (0x00, 179) => Some(Self::AvailabilityManifest),
-            (0x01, 219) => Some(Self::AvailabilityRow),
-            _ => None,
-        }
-    }
-
-    /// The exact preimage length of this row.
-    #[must_use]
-    pub const fn preimage_len(self) -> usize {
-        match self {
-            Self::Proposal | Self::Prepare | Self::Commit => 165,
-            Self::TimeoutWithoutHighQc => 102,
-            Self::TimeoutWithHighQc => 110,
-            Self::Echo => 101,
-            Self::AvailabilityManifest => 179,
-            Self::AvailabilityRow => 219,
-        }
-    }
-}
+pub use crate::consensus_signatures::ConsensusContext;
+#[cfg(test)]
+use crate::consensus_signatures::{
+    SIG_PREFIX_LEN, TAG_AVAILABILITY_SIGN, TAG_SIG, TIMEOUT_HQ_OFFSET,
+};
 
 /// `m = SHA-256(P)` of an allowlisted consensus preimage `P`.
 ///
@@ -223,7 +148,7 @@ pub fn verify(
 /// Verify one consensus signature over a canonical, nonidentity G1 public key.
 ///
 /// No proof of possession is needed for a single key. The checked digest admits only
-/// a consensus context; the synchronous one-term pairing uses bounded stack storage
+/// a consensus context. The paired Miller loop uses bounded stack storage
 /// and allocates no heap backing or cache. A malformed key or signature returns false.
 #[must_use]
 pub fn verify_public_key(
@@ -237,11 +162,6 @@ pub fn verify_public_key(
     verify_single_relation(&key, digest, signature)
 }
 
-// The canonical parsers check both groups before the one-term C relation.
-#[allow(
-    unsafe_code,
-    reason = "synchronous blst call borrows canonical fixed subgroup points and retains no pointers or heap backing"
-)]
 fn verify_single_relation(
     public_key: &G1Affine,
     digest: &ConsensusDigest,
@@ -250,22 +170,7 @@ fn verify_single_relation(
     let Some(signature) = parse_signature(signature) else {
         return false;
     };
-    // SAFETY: fixed canonical subgroup points and every borrowed byte slice live for this
-    // synchronous call. The zero-length augmentation has no bytes; blst neither mutates
-    // nor retains any input. Its one-term pairing backing has fixed stack capacity.
-    unsafe {
-        blst::blst_core_verify_pk_in_g1(
-            public_key.as_ref(),
-            signature.as_ref(),
-            true,
-            digest.as_bytes().as_ptr(),
-            digest.as_bytes().len(),
-            DST_SIG.as_ptr(),
-            DST_SIG.len(),
-            core::ptr::null(),
-            0,
-        ) == blst::BLST_ERROR::BLST_SUCCESS
-    }
+    StackPairing::verify_normal(DST_SIG, public_key, &message_point(digest), &signature)
 }
 
 /// `FastAggregateVerify` over PoP-admitted keys.
@@ -564,17 +469,13 @@ impl ConsensusRelation<'_> {
             }
             let apk = apk.to_affine();
             let message = message_point(&digest);
-            self.pairing.raw_aggregate(message.as_ref(), apk.as_ref());
+            self.pairing.add_message(&apk, &message);
             any = true;
         }
         if !any {
             return false;
         }
-        self.pairing.commit();
-        let mut signature_pairing = blst_fp12::default();
-        let signature: &blst_p2_affine = signature.as_ref();
-        Pairing::aggregated(&mut signature_pairing, signature);
-        self.pairing.finalverify(Some(&signature_pairing))
+        self.pairing.verify_normal(&signature)
     }
 }
 

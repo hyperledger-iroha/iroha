@@ -4,7 +4,7 @@
 //! Minimal, versioned Norito types for a WalletConnect‑style pairing and message exchange between a
 //! dApp and a wallet over Torii WebSockets and the Iroha P2P network. This module defines data
 //! only; transport/handlers live in server/client crates.
-use iroha_crypto::{Algorithm, Signature};
+use iroha_crypto::{Algorithm, PublicKey, Signature};
 use iroha_data_model::NetworkId;
 use norito::{
     codec::{Decode, Encode},
@@ -67,6 +67,12 @@ fn encode_field<T: Encode>(value: &T) -> Result<Vec<u8>, Error> {
     ensure_connect_layout(flags)?;
     Ok(payload)
 }
+/// The Approve control body's `account_public_key` field bytes: the key in
+/// Connect's zero-flag layout.
+#[cfg(test)]
+pub(crate) fn approve_key_field_for_tests(key: &PublicKey) -> Vec<u8> {
+    encode_field(key).expect("encode key field")
+}
 #[allow(clippy::too_many_lines)]
 fn encode_connect_control_payload(control: &ConnectControlV1) -> Result<Vec<u8>, Error> {
     let (tag, body) = match control {
@@ -96,6 +102,7 @@ fn encode_connect_control_payload(control: &ConnectControlV1) -> Result<Vec<u8>,
         ConnectControlV1::Approve {
             wallet_ct,
             account_id,
+            account_public_key,
             permissions,
             proof,
             sig_wallet,
@@ -109,6 +116,9 @@ fn encode_connect_control_payload(control: &ConnectControlV1) -> Result<Vec<u8>,
             let account_id = encode_field(account_id)?;
             body.extend(&(account_id.len() as u64).to_le_bytes());
             body.extend(account_id);
+            let account_public_key = encode_field(account_public_key)?;
+            body.extend(&(account_public_key.len() as u64).to_le_bytes());
+            body.extend(account_public_key);
             let permissions = encode_field(permissions)?;
             body.extend(&(permissions.len() as u64).to_le_bytes());
             body.extend(permissions);
@@ -565,6 +575,13 @@ fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usi
             let account_id_len = read_len(body, &mut offset)?;
             let account_id =
                 decode_field_with_len::<String>(body, &mut offset, account_id_len, "account_id")?;
+            let account_public_key_len = read_len(body, &mut offset)?;
+            let account_public_key = decode_field_with_len::<PublicKey>(
+                body,
+                &mut offset,
+                account_public_key_len,
+                "account_public_key",
+            )?;
             let permissions_len = read_len(body, &mut offset)?;
             let permissions = decode_field_with_len::<Option<PermissionsV1>>(
                 body,
@@ -589,6 +606,7 @@ fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usi
             ConnectControlV1::Approve {
                 wallet_ct,
                 account_id,
+                account_public_key,
                 permissions,
                 proof,
                 sig_wallet,
@@ -806,6 +824,12 @@ pub enum ConnectControlV1 {
         wallet_ct: [u8; soranet_pq::MlKemSuite::MlKem768.ciphertext_len()],
         /// Wallet account identifier (canonical I105 string).
         account_id: String,
+        /// The single-key account's public key. `AccountId::new` of it must be
+        /// `account_id`, and its algorithm must be `sig_wallet`'s
+        /// (`specs/account_id_commitment.md` section 6.4). The approval
+        /// preimage carries its canonical Norito frame, never these field
+        /// bytes.
+        account_public_key: PublicKey,
         /// Accepted (possibly narrowed) permissions/namespaces.
         permissions: Option<PermissionsV1>,
         /// Optional sign‑in proof fields (SIWE‑like) bound into the signature.
@@ -1112,10 +1136,11 @@ mod tests {
                 .parse()
                 .expect("public key parses");
         let _ = domain;
-        let account_id = AccountId::new(public_key).to_string();
+        let account_id = AccountId::new(public_key.clone()).to_string();
         ConnectControlV1::Approve {
             wallet_ct: [0x42; 1088],
             account_id,
+            account_public_key: public_key,
             permissions: None,
             proof: Some(SignInProofV1 {
                 domain: "example.org".into(),
@@ -1266,6 +1291,99 @@ mod tests {
         let mut buf = encode_connect_envelope_framed(&env).expect("encode");
         buf[Header::SIZE - 1] = norito::core::header_flags::COMPACT_LEN;
         assert!(decode_connect_envelope_framed(&buf).is_err());
+    }
+    /// The Approve body, split into its length-prefixed fields.
+    fn approve_body_fields(control: &ConnectControlV1) -> Vec<Vec<u8>> {
+        let payload = encode_connect_control_payload(control).expect("encode control");
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 1);
+        let body = &payload[12..];
+        let mut fields = Vec::new();
+        let mut offset = 0;
+        while offset < body.len() {
+            let len = usize::try_from(u64::from_le_bytes(
+                body[offset..offset + 8].try_into().unwrap(),
+            ))
+            .unwrap();
+            fields.push(body[offset + 8..offset + 8 + len].to_vec());
+            offset += 8 + len;
+        }
+        fields
+    }
+    /// Rebuilds an Approve control payload from its fields.
+    fn approve_payload_from_fields(fields: &[Vec<u8>]) -> Vec<u8> {
+        let mut body: Vec<u8> = Vec::new();
+        for field in fields {
+            body.extend(&(field.len() as u64).to_le_bytes());
+            body.extend(field);
+        }
+        let mut payload = 1u32.to_le_bytes().to_vec();
+        payload.extend(&(body.len() as u64).to_le_bytes());
+        payload.extend(body);
+        payload
+    }
+    #[test]
+    fn approve_carries_the_account_public_key_after_the_account_id() {
+        let ctrl = sample_approve_control();
+        let ConnectControlV1::Approve {
+            account_id,
+            account_public_key,
+            ..
+        } = &ctrl
+        else {
+            unreachable!("sample is Approve")
+        };
+        let fields = approve_body_fields(&ctrl);
+        // wallet_ct, account_id, account_public_key, permissions, proof, sig_wallet.
+        assert_eq!(fields.len(), 6);
+        assert_eq!(fields[1], encode_field(account_id).expect("account field"));
+        assert_eq!(
+            fields[2],
+            encode_field(account_public_key).expect("key field")
+        );
+        // An Ed25519 key in Connect's zero-flag layout: the 8-byte element
+        // count, then 33 elements (algorithm tag and 32 key bytes), each
+        // behind its own 8-byte length (section 2.3).
+        assert_eq!(fields[2].len(), 305);
+        assert_eq!(fields[2].len(), 8 + 33 * (8 + 1));
+        let (decoded, used) = decode_connect_control_payload(&approve_payload_from_fields(&fields))
+            .expect("decode control");
+        assert_eq!(
+            used,
+            12 + fields.iter().map(|field| 8 + field.len()).sum::<usize>()
+        );
+        assert_eq!(decoded, ctrl);
+    }
+    #[test]
+    fn approve_with_a_key_that_is_not_canonical_does_not_decode() {
+        let fields = approve_body_fields(&sample_approve_control());
+        let key_field = &fields[2];
+        let elements =
+            |field: &[u8]| -> Vec<u8> { field[8..].chunks(9).map(|element| element[8]).collect() };
+        let element_field = |elements: &[u8]| -> Vec<u8> {
+            let mut field = (elements.len() as u64).to_le_bytes().to_vec();
+            for byte in elements {
+                field.extend(1u64.to_le_bytes());
+                field.push(*byte);
+            }
+            field
+        };
+        let key = elements(key_field);
+        assert_eq!(element_field(&key), *key_field, "the layout is understood");
+        let refused = |key_bytes: &[u8]| {
+            let mut tampered = fields.clone();
+            tampered[2] = element_field(key_bytes);
+            decode_connect_control_payload(&approve_payload_from_fields(&tampered))
+                .expect_err("a non-canonical key never decodes")
+        };
+        // One Ed25519 key byte short, and one too many.
+        refused(&key[..key.len() - 1]);
+        let mut long = key.clone();
+        long.push(0);
+        refused(&long);
+        // An algorithm tag that names no algorithm.
+        let mut unknown = key.clone();
+        unknown[0] = 0xff;
+        refused(&unknown);
     }
     #[test]
     fn approve_frame_roundtrip_bare() {

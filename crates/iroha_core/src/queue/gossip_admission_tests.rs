@@ -87,7 +87,14 @@ fn gossip_admission_routes_once_in_one_view_and_retains_the_original_frame() {
         fixture.queue.routing_plan_hint(&hash),
         Some(single_default_plan())
     );
-    assert_eq!(fixture.queue.tx_gossip.pop(), Some(hash));
+    assert_eq!(
+        fixture
+            .queue
+            .gossip_batch(1, &fixture.state.view())
+            .first()
+            .map(|entry| entry.hash),
+        Some(hash)
+    );
 }
 
 #[test]
@@ -122,7 +129,14 @@ fn gossip_admission_refuses_an_advertised_plan_that_differs_from_the_local_plan(
     );
     assert_eq!(fixture.view_calls.load(Ordering::Relaxed), 1);
     assert!(!fixture.queue.contains_entrypoint_hash(hash));
-    assert_eq!(fixture.queue.tx_gossip.pop(), None);
+    assert_eq!(
+        fixture
+            .queue
+            .gossip_batch(1, &fixture.state.view())
+            .first()
+            .map(|entry| entry.hash),
+        None
+    );
 }
 
 #[test]
@@ -216,7 +230,11 @@ fn fenced_push_rederives_a_view_plan_from_a_replaced_router() {
             plan: single_default_plan(),
             view_router: Some(replaced),
         }),
-        &mut retired,
+        AdmissionResources {
+            gossip_frame: None,
+            retired: &mut retired,
+            reads: &mut AdmissionReads::default(),
+        },
         SubmissionOrigin::Remote,
         TeuBacklogPublication::AfterAdmission,
     );
@@ -301,13 +319,14 @@ fn synced_routing_view_realigns_a_stale_routing_projection() {
             .queue
             .nexus_routing_matches(&fixture.state.nexus_snapshot())
     );
-    let mut retired_state = QueuePrivacyRetirements::default();
-    let mut retired_view = QueuePrivacyRetirements::default();
-    let view = fixture
+    let mut retired = QueuePrivacyRetirements::default();
+    fixture
         .queue
-        .synced_routing_view(&fixture.state, &mut retired_state, &mut retired_view)
+        .with_synced_routing_view(&fixture.state, &mut retired, |view| {
+            assert!(fixture.queue.nexus_routing_matches(view.nexus()));
+            Ok(())
+        })
         .expect("routing aligns with the committed view");
-    assert!(fixture.queue.nexus_routing_matches(view.nexus()));
 }
 
 #[cfg(feature = "telemetry")]

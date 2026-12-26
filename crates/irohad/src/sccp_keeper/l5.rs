@@ -8,6 +8,10 @@ use mv::storage::StorageReadOnly as _;
 
 /// Maximum route revisions and pending generations observed per poll.
 const PAGE: usize = 64;
+/// How long a healthy source chain may take to finalize a block, with margin: Ethereum needs
+/// two to three epochs of 384 s. Until then no advance can pass a deadline, and every poll
+/// would fail for want of one.
+const SOURCE_FINALITY_MS: u64 = 20 * 60 * 1_000;
 
 /// Local fairness cursors; these observations never authorize consensus effects.
 #[derive(Debug, Default, Clone, Copy)]
@@ -18,12 +22,14 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
-    /// Read one original parent without cloning its route or generation history.
+    /// Whether a pending generation's deadline has passed at `now_ms`, but not on the finalized
+    /// source chain. Reads one original parent without cloning its route or generation history.
     pub(super) fn lagging(
         &mut self,
         world: &impl WorldReadOnly,
         network: SccpNetworkV1,
         source_time_ms: u64,
+        now_ms: u64,
     ) -> bool {
         let Some(route) = store::routes::get(world, &network) else {
             *self = Self::default();
@@ -66,6 +72,7 @@ impl Cursor {
                     )
                 }),
             source_time_ms,
+            now_ms,
         )
     }
 
@@ -88,14 +95,17 @@ impl Cursor {
         &mut self,
         rows: impl Iterator<Item = (u64, Option<u64>)>,
         source_time_ms: u64,
+        now_ms: u64,
     ) -> bool {
+        let finalized_by = now_ms.saturating_sub(SOURCE_FINALITY_MS);
         let mut count = 0;
         let mut lagging = false;
         for (generation, deadline) in rows.take(PAGE) {
             count += 1;
             self.generation_after = generation;
             // L5 requires a checkpoint strictly after the deadline, including equality here.
-            lagging |= deadline.is_some_and(|deadline| source_time_ms <= deadline);
+            lagging |=
+                deadline.is_some_and(|deadline| (source_time_ms..finalized_by).contains(&deadline));
         }
         if count < PAGE {
             self.generation_after = 0;
@@ -123,15 +133,28 @@ mod tests {
         cursor.observe_revisions((cursor.revision_after + 1..=130).map(|id| (id, id == 100)));
         assert_eq!(cursor.active_revision, Some(100));
         let later = |start| (start..=130).map(|id| (id, Some(if id == 100 { 500 } else { 1 })));
-        assert!(!cursor.observe_generations(later(1), 500));
+        let now = 501 + SOURCE_FINALITY_MS;
+        assert!(!cursor.observe_generations(later(1), 500, now));
         assert_eq!(cursor.generation_after, 64);
-        assert!(cursor.observe_generations(later(cursor.generation_after + 1), 500));
+        assert!(cursor.observe_generations(later(cursor.generation_after + 1), 500, now));
         assert_eq!(cursor.generation_after, 128);
-        assert!(!cursor.observe_generations(later(cursor.generation_after + 1), 500));
+        assert!(!cursor.observe_generations(later(cursor.generation_after + 1), 500, now));
         assert_eq!(cursor.generation_after, 0);
-        assert!(!cursor.observe_generations([(1, Some(500))].into_iter(), 501));
-        assert!(cursor.observe_generations([(1, Some(500))].into_iter(), 500));
-        assert!(!cursor.observe_generations([(1, None)].into_iter(), 0));
+        for (deadline, source, now, lagging) in [
+            (Some(500), 501, now, false),
+            (Some(500), 500, now, true),
+            // No finalized block can be later than a deadline that is still ahead, or that
+            // passed only just now.
+            (Some(500), 500, now - 1, false),
+            (Some(500), 0, 400, false),
+            (None, 0, now, false),
+        ] {
+            assert_eq!(
+                cursor.observe_generations([(1, deadline)].into_iter(), source, now),
+                lagging,
+                "{deadline:?} {source} {now}"
+            );
+        }
         cursor.observe_revisions(std::iter::empty());
         assert_eq!(cursor.revision_after, 0);
     }

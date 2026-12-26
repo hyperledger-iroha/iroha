@@ -3,8 +3,9 @@
 //! Applying an overlay consumes its original effect owners. Emission graphs retain their
 //! allocation custody through the transaction journal and cannot be cloned for replay.
 #[cfg(any(test, feature = "iroha-core-tests"))]
-use crate::smartcontracts::ivm::cache::{
-    ExecutableProgramSummary, GenericProgramSummary, IvmCache,
+use crate::smartcontracts::ivm::{
+    cache::{ExecutableProgramSummary, GenericProgramSummary, IvmCache},
+    host::QueryStateSource,
 };
 use crate::{
     executor::{
@@ -19,7 +20,7 @@ use crate::{
         },
         ivm::{
             cache::ProgramSummary,
-            host::{AmxBudgetViolation, QueryStateSource, QueuedEffectPayload},
+            host::{AmxBudgetViolation, QueuedEffectPayload},
         },
     },
     state::{StateReadOnly, StateTransaction, WorldReadOnly},
@@ -328,7 +329,7 @@ fn parse_contract_call_execution_context_from_source(
     let entrypoint = metadata
         .get("contract_entrypoint")
         .map(|raw| {
-            raw.try_into_any_norito::<String>().map_err(|err| {
+            overlay_metadata_field::<String>(raw, |err| {
                 OverlayBuildError::ContractCall(format!(
                     "invalid contract_entrypoint metadata: {err}"
                 ))
@@ -364,7 +365,7 @@ fn parse_contract_call_execution_context_from_source(
         argument_schema.as_ref(),
         payload.as_ref(),
     )
-    .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+    .map_err(contract_registry_attempt_error)?;
     let argument_record = match (argument_schema.as_ref(), canonical_record) {
         (None, None) => None,
         (Some(schema), Some(record)) => {
@@ -478,7 +479,7 @@ fn authorize_and_prepare_raw_contract_dispatch<R: StateReadOnly>(
     OverlayBuildError,
 > {
     let selector = crate::executor::requested_contract_entrypoint(&tx.metadata)
-        .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+        .map_err(contract_registry_attempt_error)?
         .ok_or_else(|| {
             OverlayBuildError::ContractCall(
                 "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -490,7 +491,7 @@ fn authorize_and_prepare_raw_contract_dispatch<R: StateReadOnly>(
         summary.code_hash,
         &tx.metadata,
     )
-    .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+    .map_err(contract_registry_attempt_error)?;
     let authorization = crate::executor::authorize_prepared_raw_contract_selector(
         state_ro.world(),
         &tx.authority,
@@ -559,14 +560,13 @@ fn map_artifact_admission_error(error: ivm::ContractArtifactError) -> OverlayBui
 /// Map a summary failure of a program prepared through the interface profile.
 ///
 /// The test-and-reference overlay builders summarize through the policy-less cache methods, which
-/// prepare under the interface profile, so its engine owns the projection.
+/// prepare under the interface profile.
 #[cfg(any(test, feature = "iroha-core-tests"))]
 fn map_program_summary_error(error: ivm::VMError) -> OverlayBuildError {
     if error.execution_deferral().is_some() {
         return OverlayBuildError::IvmLoad(error);
     }
     OverlayBuildError::HeaderPolicy(crate::smartcontracts::ivm::projection::admission_error(
-        crate::smartcontracts::ivm::profile::ResolvedIvmProfile::interface_default().engine(),
         error,
     ))
 }
@@ -684,7 +684,7 @@ fn default_pipeline_config() -> iroha_config::parameters::actual::Pipeline {
         overlay_max_bytes: defaults::pipeline::OVERLAY_MAX_BYTES,
         overlay_chunk_instructions: defaults::pipeline::OVERLAY_CHUNK_INSTRUCTIONS,
         gas: actual::Gas {
-            tech_account_id: defaults::pipeline::GAS_TECH_ACCOUNT_ID.to_string(),
+            tech_account_id: defaults::pipeline::gas_tech_account(),
             accepted_assets: Vec::new(),
             units_per_gas: Vec::new(),
         },
@@ -712,30 +712,44 @@ pub(crate) fn resolve_streaming_metadata<R: StateReadOnly>(
         Some(handle) => handle,
         None => return metadata,
     };
-    let mut candidate_keys: Vec<iroha_crypto::PublicKey> = Vec::new();
-    if let Some(single) = authority.controller().single_signatory() {
-        candidate_keys.push(single.clone());
-    } else if let Some(policy) = authority.controller().multisig_policy() {
-        candidate_keys.extend(
-            policy
-                .members()
-                .iter()
-                .map(|member| member.public_key().clone()),
-        );
-    }
-    if candidate_keys.is_empty() {
-        return metadata;
-    }
-    let peers = state_ro.world().peers();
-    for key in candidate_keys {
-        if let Some(peer) = peers.iter().find(|peer| peer.public_key() == &key).cloned() {
-            metadata.transport = handle
-                .transport_capabilities(&peer)
-                .map(|resolution| TransportCapabilityResolutionSnapshot::from(&resolution));
-            metadata.negotiated = handle.negotiated_capabilities(&peer);
-            if metadata.transport.is_some() || metadata.negotiated.is_some() {
-                break;
-            }
+    let world = state_ro.world();
+    let peers = world.peers();
+    // A single-key authority's peer binds it as `AccountId::new(peer key) == authority`, with no
+    // record read. A multisig authority's members come from the controller lookup, in member
+    // order. A protocol authority, or a multisig one without a record, has no candidate
+    // (`specs/account_id_commitment.md` section 7.1).
+    let candidate_peers: Vec<_> = match authority.class() {
+        iroha_data_model::account::AccountClass::SingleKey => peers
+            .iter()
+            .find(|peer| authority.bind_signer_key(peer.public_key()).is_ok())
+            .cloned()
+            .into_iter()
+            .collect(),
+        iroha_data_model::account::AccountClass::Multisig => world
+            .account_controller(authority)
+            .and_then(iroha_data_model::account::AccountController::multisig_policy)
+            .map(|policy| {
+                policy
+                    .members()
+                    .iter()
+                    .filter_map(|member| {
+                        peers
+                            .iter()
+                            .find(|peer| peer.public_key() == member.public_key())
+                            .cloned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        iroha_data_model::account::AccountClass::Protocol => Vec::new(),
+    };
+    for peer in candidate_peers {
+        metadata.transport = handle
+            .transport_capabilities(&peer)
+            .map(|resolution| TransportCapabilityResolutionSnapshot::from(&resolution));
+        metadata.negotiated = handle.negotiated_capabilities(&peer);
+        if metadata.transport.is_some() || metadata.negotiated.is_some() {
+            break;
         }
     }
     metadata
@@ -764,19 +778,6 @@ fn require_ivm_gas_limit(
 #[cfg(any(test, feature = "iroha-core-tests"))]
 fn capped_gas_limit(limit: u64, cap: Option<u64>) -> u64 {
     cap.map_or(limit, |cap| limit.min(cap))
-}
-/// Reject a proved replay whose metered gas exceeds the transaction gas limit.
-pub(crate) fn require_ivm_proved_gas_within_limit(
-    tx: &SignedTransaction,
-    gas_used: u64,
-) -> Result<(), OverlayBuildError> {
-    let gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
-    if gas_used > gas_limit {
-        return Err(OverlayBuildError::GasLimit(format!(
-            "proved IVM replay used {gas_used} gas above transaction limit {gas_limit}"
-        )));
-    }
-    Ok(())
 }
 #[cfg(test)]
 const TEST_GAS_LIMIT: u64 = 50_000_000;
@@ -809,19 +810,29 @@ fn compute_program_hashes(
         .get_or_insert(code_hash, computed);
     (code_hash, abi_hash)
 }
-/// Apply mutable node policy to an already admitted IVM artifact, under the rules of the engine
-/// that admitted it (`crate::smartcontracts::ivm::validate_cycle_ceiling_for`).
+/// Enforce the committed ZK trace ceiling on an already admitted artifact.
 ///
 /// Opcode and syscall validity belongs to artifact preparation. ABI V1 does not
 /// feature-gate either surface, so this metadata-only check deliberately cannot
 /// rewalk the program body on warm dispatch.
-pub(crate) fn enforce_pre_execution_policy_for(
-    engine: ivm::IvmEngine,
+pub(crate) fn enforce_pre_execution_policy(
     ivm_max_cycles_upper_bound: NonZeroU64,
     meta: &ivm::ProgramMetadata,
 ) -> Result<(), OverlayBuildError> {
-    crate::smartcontracts::ivm::validate_cycle_ceiling_for(engine, meta, ivm_max_cycles_upper_bound)
+    crate::smartcontracts::ivm::validate_zk_trace_bound(meta, ivm_max_cycles_upper_bound)
         .map_err(OverlayBuildError::HeaderPolicy)
+}
+/// Map only completed metadata errors into the overlay's policy diagnostics.
+fn overlay_metadata_field<T: norito::json::JsonDeserializeOwned>(
+    value: &iroha_primitives::json::Json,
+    invalid: impl FnOnce(norito::Error) -> OverlayBuildError,
+) -> Result<T, OverlayBuildError> {
+    crate::execution_attempt::metadata_field(value, invalid).map_err(|error| match error {
+        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+            OverlayBuildError::IvmRun(original.into_vm_error())
+        }
+        crate::execution_attempt::ExecutionAttemptError::Rejected(completed) => completed,
+    })
 }
 fn contract_registry_attempt_error(
     error: crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
@@ -847,21 +858,18 @@ pub(crate) fn validate_contract_binding<R: StateReadOnly>(
         code_hash,
         &tx.metadata,
     )
-    .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+    .map_err(contract_registry_attempt_error)?;
     let mut contract_address = runtime_identity.map(|identity| identity.contract_address);
     if contract_address.is_none() {
         contract_address = tx
             .metadata
             .get(&Name::from_str("gov_contract_address").expect("static name"))
             .map(|value| {
-                value
-                    .clone()
-                    .try_into_any_norito::<String>()
-                    .map_err(|error| {
-                        OverlayBuildError::ContractCall(format!(
-                            "invalid gov_contract_address metadata: {error}"
-                        ))
-                    })
+                overlay_metadata_field::<String>(value, |error| {
+                    OverlayBuildError::ContractCall(format!(
+                        "invalid gov_contract_address metadata: {error}"
+                    ))
+                })
             })
             .transpose()?
             .map(|raw| {
@@ -965,9 +973,9 @@ fn metadata_contract_manifest(
     metadata
         .get(&Name::from_str(MANIFEST_METADATA_KEY).expect("static manifest metadata key"))
         .map(|json| {
-            json.clone()
-                .try_into_any_norito::<ContractManifest>()
-                .map_err(|_| OverlayBuildError::HeaderPolicy(IvmAdmissionError::ManifestMalformed))
+            overlay_metadata_field::<ContractManifest>(json, |_| {
+                OverlayBuildError::HeaderPolicy(IvmAdmissionError::ManifestMalformed)
+            })
         })
         .transpose()
 }
@@ -1122,7 +1130,7 @@ fn append_verified_contract_metadata_registration_without_state(
     }
     let code_hash = verified.code_hash;
     let address = crate::executor::requested_contract_address(tx.metadata())
-        .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+        .map_err(contract_registry_attempt_error)?
         .ok_or_else(|| {
             OverlayBuildError::ContractCall(
                 "state-free artifact registration requires an explicit contract address".into(),
@@ -1277,7 +1285,6 @@ enum TxOverlaySource {
     #[cfg(any(test, feature = "iroha-core-tests"))]
     ContractCall,
     Ivm,
-    IvmProved,
 }
 impl TxOverlaySource {
     /// Whether this overlay was produced by a live contract/IVM execution at the block height.
@@ -1286,7 +1293,7 @@ impl TxOverlaySource {
             #[cfg(any(test, feature = "iroha-core-tests"))]
             Self::ContractCall => true,
             Self::Ivm => true,
-            Self::Instructions | Self::IvmProved => false,
+            Self::Instructions => false,
         }
     }
 }
@@ -1297,7 +1304,7 @@ pub struct TxOverlay {
     entrypoint_authorization: Option<ContractEntrypointAuthorizationSnapshot>,
     lifecycle_completion: Option<OverlayLifecycleCompletion>,
     ivm_gas_used: Option<u64>,
-    completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+    completed_axt: Vec<crate::smartcontracts::ivm::host::CompletedAxt>,
     durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
     durable_state_authorizations:
         BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,
@@ -1574,40 +1581,6 @@ impl TxOverlay {
             byte_size: OnceLock::new(),
         }
     }
-    #[cfg(test)]
-    fn from_ivm_proved_instructions(
-        instrs: Vec<InstructionBox>,
-        _authority: &AccountId,
-        contract_runtime_context: &crate::executor::ContractRuntimeExecutionContext,
-        entrypoint_authorization: ContractEntrypointAuthorizationSnapshot,
-    ) -> Self {
-        let execution_contexts: Vec<_> = instrs
-            .iter()
-            .map(|_| OverlayInstructionExecutionContext {
-                authority: contract_runtime_context.contract_subject.clone(),
-                contract_runtime_context: Some(contract_runtime_context.clone()),
-                entrypoint_authorization: Some(entrypoint_authorization.clone()),
-            })
-            .collect();
-        Self {
-            effects: instrs
-                .into_iter()
-                .zip(execution_contexts)
-                .map(|(instruction, context)| OverlayEffect {
-                    payload: QueuedEffectPayload::Instruction(instruction),
-                    execution_context: Some(context),
-                })
-                .collect(),
-            entrypoint_authorization: Some(entrypoint_authorization),
-            lifecycle_completion: None,
-            ivm_gas_used: None,
-            completed_axt: Vec::new(),
-            durable_state_overlay: BTreeMap::new(),
-            durable_state_authorizations: BTreeMap::new(),
-            source: TxOverlaySource::IvmProved,
-            byte_size: OnceLock::new(),
-        }
-    }
     /// Create an overlay from IVM-produced artifacts including durable state writes.
     pub fn from_ivm_execution(
         instrs: Vec<InstructionBox>,
@@ -1639,7 +1612,7 @@ impl TxOverlay {
         instructions: Vec<InstructionBox>,
         execution_contexts: Vec<OverlayInstructionExecutionContext>,
         ivm_gas_used: u64,
-        completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+        completed_axt: Vec<crate::smartcontracts::ivm::host::CompletedAxt>,
         durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
         durable_state_authorizations: BTreeMap<
             StatePath,
@@ -1665,7 +1638,6 @@ impl TxOverlay {
             completed_axt,
             durable_state_overlay,
             durable_state_authorizations,
-            TxOverlaySource::ContractCall,
         )
     }
     #[cfg(test)]
@@ -1701,13 +1673,12 @@ impl TxOverlay {
     fn from_queued_execution(
         queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
         ivm_gas_used: u64,
-        completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+        completed_axt: Vec<crate::smartcontracts::ivm::host::CompletedAxt>,
         durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
         durable_state_authorizations: BTreeMap<
             StatePath,
             Option<ContractEntrypointAuthorizationSnapshot>,
         >,
-        source: TxOverlaySource,
     ) -> Self {
         let effects = queued
             .into_iter()
@@ -1728,29 +1699,9 @@ impl TxOverlay {
             completed_axt,
             durable_state_overlay,
             durable_state_authorizations,
-            source,
+            source: TxOverlaySource::ContractCall,
             byte_size: OnceLock::new(),
         }
-    }
-    #[cfg(any(test, feature = "iroha-core-tests"))]
-    fn from_ivm_proved_execution(
-        queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
-        ivm_gas_used: u64,
-        completed_axt: Vec<ivm_abi::axt::HostAxtState>,
-        durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
-        durable_state_authorizations: BTreeMap<
-            StatePath,
-            Option<ContractEntrypointAuthorizationSnapshot>,
-        >,
-    ) -> Self {
-        Self::from_queued_execution(
-            queued,
-            ivm_gas_used,
-            completed_axt,
-            durable_state_overlay,
-            durable_state_authorizations,
-            TxOverlaySource::IvmProved,
-        )
     }
     /// Is this overlay empty?
     pub fn is_empty(&self) -> bool {
@@ -1898,10 +1849,7 @@ impl TxOverlay {
         .map_err(|error| error.map_rejection(ValidationFail::NotPermitted))?;
         for (path, authorization) in &self.durable_state_authorizations {
             crate::smartcontracts::ivm::host::validate_reserve_durable_state_path(path)?;
-            if (self.source == TxOverlaySource::IvmProved
-                || Self::durable_path_requires_authorization(path))
-                && authorization.is_none()
-            {
+            if Self::durable_path_requires_authorization(path) && authorization.is_none() {
                 return Err(ValidationFail::NotPermitted(format!(
                     "scoped durable state path `{path}` is missing its contract authorization snapshot"
                 )).into());
@@ -1947,13 +1895,11 @@ impl TxOverlay {
                 .source
                 .is_live_execution()
                 .then_some(state_tx.block_height());
-            if self.source == TxOverlaySource::IvmProved {
-                crate::validation_fee::enforce_ivm_proved_completed_axt_admission(
-                    self.completed_axt.len(),
-                    state_tx,
-                )?;
-            }
             let has_contract_effect = self.lifecycle_completion.is_some()
+                || self
+                    .completed_axt
+                    .iter()
+                    .any(|record| record.authorization.is_some())
                 || self.effects.iter().any(|effect| {
                     matches!(effect.payload, QueuedEffectPayload::Emission(_))
                         || effect.execution_context.as_ref().is_some_and(|context| {
@@ -1999,6 +1945,11 @@ impl TxOverlay {
                     .iter()
                     .filter_map(|effect| effect.execution_context.as_ref())
                     .filter_map(|context| context.entrypoint_authorization.as_ref())
+                    .chain(
+                        self.completed_axt
+                            .iter()
+                            .filter_map(|record| record.authorization.as_deref()),
+                    )
                     .chain(
                         self.durable_state_authorizations
                             .values()
@@ -2187,6 +2138,8 @@ impl TxOverlay {
             crate::smartcontracts::ivm::host::HostExecutionArtifacts::record_completed_axt_states(
                 state_tx,
                 std::mem::take(&mut self.completed_axt),
+                self.entrypoint_authorization.as_ref(),
+                authority,
             )?;
             for (path, value) in &self.durable_state_overlay {
                 if let Some(authorization) = self
@@ -2262,7 +2215,7 @@ fn tx_overlay_from_host_queued<R: StateReadOnly>(
     state_ro: &R,
     queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
     ivm_gas_used: u64,
-    completed_axt: Vec<ivm_abi::axt::HostAxtState>,
+    completed_axt: Vec<crate::smartcontracts::ivm::host::CompletedAxt>,
     durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
     durable_state_authorizations: BTreeMap<
         StatePath,
@@ -2273,30 +2226,6 @@ fn tx_overlay_from_host_queued<R: StateReadOnly>(
     TxOverlay::from_queued_execution(
         queued,
         ivm_gas_used,
-        completed_axt,
-        durable_state_overlay,
-        durable_state_authorizations,
-        TxOverlaySource::ContractCall,
-    )
-}
-#[cfg(any(test, feature = "iroha-core-tests"))]
-fn tx_overlay_from_ivm_proved_replay<R: StateReadOnly>(
-    state_ro: &R,
-    replay: IvmProvedReplay,
-) -> TxOverlay {
-    let IvmProvedReplay {
-        queued: replay_queued,
-        completed_axt,
-        durable_state_overlay,
-        durable_state_authorizations,
-        #[cfg(test)]
-            access_log: _,
-        gas_used,
-    } = replay;
-    let queued = prune_redundant_queued_effects(state_ro, replay_queued);
-    TxOverlay::from_ivm_proved_execution(
-        queued,
-        gas_used,
         completed_axt,
         durable_state_overlay,
         durable_state_authorizations,
@@ -2343,28 +2272,14 @@ where
 {
     validate_generic_program_context(state_ro, tx, summary)?;
     let meta = summary.metadata.clone();
-    validate_header_policy_for(summary.profile().engine(), &meta)
-        .map_err(OverlayBuildError::HeaderPolicy)?;
+    validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
     let wants_zk = meta.mode & ivm::ivm_mode::ZK != 0;
     if wants_zk && !zk_enabled {
         return Err(OverlayBuildError::HeaderPolicy(
             IvmAdmissionError::UnsupportedFeatureBits(ivm::ivm_mode::ZK),
         ));
     }
-    // A baseline program runs under its header cycle budget (fuel, then the ceiling); C10 has
-    // none.
-    let governed_cycles = crate::smartcontracts::ivm::execution_cycle_budget_for(
-        summary.profile().engine(),
-        &meta,
-        state_ro.pipeline().ivm_max_cycles_upper_bound,
-        state_ro.world().parameters().smart_contract().fuel(),
-    )
-    .map_err(OverlayBuildError::HeaderPolicy)?;
-    enforce_pre_execution_policy_for(
-        summary.profile().engine(),
-        state_ro.pipeline().ivm_max_cycles_upper_bound,
-        &meta,
-    )?;
+    enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
     let tx_gas_limit = capped_gas_limit(require_ivm_gas_limit(tx.fee_payment_intent())?, gas_cap);
     let amx_analysis = cached_generic_amx_analysis(ivm_cache, summary)?;
     #[cfg(test)]
@@ -2407,9 +2322,6 @@ where
         host = host.with_access_logging();
     }
     begin_overlay_access_log(&mut host, capture_access_log)?;
-    if let Some(cycles) = governed_cycles {
-        vm.set_max_cycles(cycles.get());
-    }
     vm.set_gas_limit(tx_gas_limit);
     vm.set_zk_trace_enabled(false);
     run_vm_with_host(&mut vm, &mut host)?;
@@ -2521,19 +2433,14 @@ where
                 .map_err(map_program_summary_error)?;
             let gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
             let meta = summary.metadata.clone();
-            validate_header_policy_for(summary.profile().engine(), &meta)
-                .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
             let wants_zk = meta.mode & ivm::ivm_mode::ZK != 0;
             if wants_zk && !(state_ro.zk().pipa_r.enabled || state_ro.zk().stark.enabled) {
                 return Err(OverlayBuildError::HeaderPolicy(
                     IvmAdmissionError::UnsupportedFeatureBits(ivm::ivm_mode::ZK),
                 ));
             }
-            enforce_pre_execution_policy_for(
-                summary.profile().engine(),
-                state_ro.pipeline().ivm_max_cycles_upper_bound,
-                &meta,
-            )?;
+            enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
             crate::smartcontracts::ivm::validate_manifest_hash_fields(
                 manifest.hashes(),
                 summary.code_hash,
@@ -2683,8 +2590,7 @@ where
             };
             let gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
             let meta = summary.metadata.clone();
-            validate_header_policy_for(summary.profile().engine(), &meta)
-                .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
             // ABI gating is handled in validate_header_policy (v1-only release).
             let wants_zk = meta.mode & ivm::ivm_mode::ZK != 0;
             if wants_zk && !(state_ro.zk().pipa_r.enabled || state_ro.zk().stark.enabled) {
@@ -2692,15 +2598,11 @@ where
                     IvmAdmissionError::UnsupportedFeatureBits(ivm::ivm_mode::ZK),
                 ));
             }
-            enforce_pre_execution_policy_for(
-                summary.profile().engine(),
-                state_ro.pipeline().ivm_max_cycles_upper_bound,
-                &meta,
-            )?;
+            enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
             validate_contract_binding(state_ro, tx.payload(), &summary)?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, bytecode.as_ref())?;
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -2712,7 +2614,7 @@ where
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+            .map_err(contract_registry_attempt_error)?;
             code::ensure_contract_execution_allowed(
                 state_ro.world(),
                 &identity.contract_address,
@@ -2850,24 +2752,19 @@ where
             let summary = ivm_cache
                 .summarize_program_in_world(state_ro.world(), proved.bytecode.as_ref())
                 .map_err(map_program_summary_error)?;
-            let gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
+            require_ivm_gas_limit(tx.fee_payment_intent())?;
             let meta = summary.metadata.clone();
-            validate_header_policy_for(summary.profile().engine(), &meta)
-                .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
             let wants_zk = meta.mode & ivm::ivm_mode::ZK != 0;
             if !wants_zk {
                 return Err(OverlayBuildError::ZkProof(
                     "Executable::IvmProved requires IVM ZK mode bit (mode & ZK != 0)".to_owned(),
                 ));
             }
-            enforce_pre_execution_policy_for(
-                summary.profile().engine(),
-                state_ro.pipeline().ivm_max_cycles_upper_bound,
-                &meta,
-            )?;
+            enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
             validate_contract_binding(state_ro, tx.payload(), &summary)?;
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing proved raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -2879,30 +2776,19 @@ where
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
-            let entrypoint_authorization =
-                crate::executor::authorize_prepared_raw_contract_selector(
-                    state_ro.world(),
-                    tx.authority(),
-                    summary.prepared_contract(),
-                    &selector,
-                    &identity,
-                )
-                .map_err(contract_registry_attempt_error)?;
+            .map_err(contract_registry_attempt_error)?;
+            crate::executor::authorize_prepared_raw_contract_selector(
+                state_ro.world(),
+                tx.authority(),
+                summary.prepared_contract(),
+                &selector,
+                &identity,
+            )
+            .map_err(contract_registry_attempt_error)?;
             // Proved executions do not support the implicit manifest registration append;
             // if a manifest is attached and missing from WSV, reject deterministically.
             enforce_manifest_is_pre_registered(state_ro, tx.payload(), summary.code_hash)?;
-            let replay = verify_ivm_proved_execution(
-                state_ro,
-                tx,
-                proved,
-                &summary,
-                &mut IvmProvedReplayWork::default(),
-            )?;
-            require_ivm_proved_gas_within_limit(tx, replay.gas_used)?;
-            let _ = gas_limit; // still required for admission (fees), even when skipping VM.
-            Ok(tx_overlay_from_ivm_proved_replay(state_ro, replay)
-                .with_entrypoint_authorization(Some(entrypoint_authorization)))
+            Err(ivm_proved_execution_unavailable())
         }
     }
 }
@@ -2937,8 +2823,7 @@ pub fn build_overlay_for_transaction_with_accounts(
                     .and_then(|header| header.parse_sections())
                     .map_err(|_| OverlayBuildError::IvmHeaderParse)?;
             let meta = parsed.metadata;
-            validate_header_policy_for(profile.engine(), &meta)
-                .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
             let wants_zk = meta.mode & ivm::ivm_mode::ZK != 0;
             if wants_zk {
                 return Err(OverlayBuildError::HeaderPolicy(
@@ -2946,11 +2831,7 @@ pub fn build_overlay_for_transaction_with_accounts(
                 ));
             }
             let pipeline = default_pipeline_config();
-            enforce_pre_execution_policy_for(
-                profile.engine(),
-                pipeline.ivm_max_cycles_upper_bound,
-                &meta,
-            )?;
+            enforce_pre_execution_policy(pipeline.ivm_max_cycles_upper_bound, &meta)?;
             let tx_gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
             reject_raw_contract_without_state(bytecode.as_ref())?;
             crate::smartcontracts::ivm::validate_generic_execution_metadata(tx.metadata())
@@ -3086,19 +2967,14 @@ where
                 )
                 .map_err(map_program_summary_error)?;
             let meta = summary.metadata.clone();
-            validate_header_policy_for(summary.profile().engine(), &meta)
-                .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
             let wants_zk = meta.mode & ivm::ivm_mode::ZK != 0;
             if wants_zk && !zk_enabled {
                 return Err(OverlayBuildError::HeaderPolicy(
                     IvmAdmissionError::UnsupportedFeatureBits(ivm::ivm_mode::ZK),
                 ));
             }
-            enforce_pre_execution_policy_for(
-                summary.profile().engine(),
-                state_ro.pipeline().ivm_max_cycles_upper_bound,
-                &meta,
-            )?;
+            enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
             crate::smartcontracts::ivm::validate_manifest_hash_fields(
                 manifest.hashes(),
                 summary.code_hash,
@@ -3281,26 +3157,21 @@ where
                 }
             };
             let meta = summary.metadata.clone();
-            validate_header_policy_for(summary.profile().engine(), &meta)
-                .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
             let wants_zk = meta.mode & ivm::ivm_mode::ZK != 0;
             if wants_zk && !zk_enabled {
                 return Err(OverlayBuildError::HeaderPolicy(
                     IvmAdmissionError::UnsupportedFeatureBits(ivm::ivm_mode::ZK),
                 ));
             }
-            enforce_pre_execution_policy_for(
-                summary.profile().engine(),
-                state_ro.pipeline().ivm_max_cycles_upper_bound,
-                &meta,
-            )?;
+            enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
             validate_contract_binding(state_ro, tx.payload(), &summary)?;
             let tx_gas_limit = require_ivm_gas_limit(tx.fee_payment_intent())?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, bytecode.as_ref())?;
             let access_fence = VmAccessFence::from_program_analysis(&amx_analysis);
             let force_live_rebuild = VmAccessFence::requires_live_rebuild(&amx_analysis);
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -3312,7 +3183,7 @@ where
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+            .map_err(contract_registry_attempt_error)?;
             code::ensure_contract_execution_allowed(
                 state_ro.world(),
                 &identity.contract_address,
@@ -3466,16 +3337,11 @@ where
                 .summarize_program_in_world(state_ro.world(), proved.bytecode.as_ref())
                 .map_err(map_program_summary_error)?;
             let meta = summary.metadata.clone();
-            validate_header_policy_for(summary.profile().engine(), &meta)
-                .map_err(OverlayBuildError::HeaderPolicy)?;
-            enforce_pre_execution_policy_for(
-                summary.profile().engine(),
-                state_ro.pipeline().ivm_max_cycles_upper_bound,
-                &meta,
-            )?;
+            validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
+            enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
             validate_contract_binding(state_ro, tx.payload(), &summary)?;
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing proved raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -3487,37 +3353,18 @@ where
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
-            let entrypoint_authorization =
-                crate::executor::authorize_prepared_raw_contract_selector(
-                    state_ro.world(),
-                    tx.authority(),
-                    summary.prepared_contract(),
-                    &selector,
-                    &identity,
-                )
-                .map_err(contract_registry_attempt_error)?;
-            let amx_analysis = cached_amx_analysis(ivm_cache, &summary, proved.bytecode.as_ref())?;
-            let access_fence = VmAccessFence::from_program_analysis(&amx_analysis);
-            let force_live_rebuild = VmAccessFence::requires_live_rebuild(&amx_analysis);
-            enforce_manifest_is_pre_registered(state_ro, tx.payload(), summary.code_hash)?;
-            let replay = verify_ivm_proved_execution(
-                state_ro,
-                tx,
-                proved,
-                &summary,
-                &mut IvmProvedReplayWork::default(),
-            )?;
-            require_ivm_proved_gas_within_limit(tx, replay.gas_used)?;
-            let access_log = replay.access_log.clone();
-            Ok(PreparedTxOverlay::new(
-                tx_overlay_from_ivm_proved_replay(state_ro, replay)
-                    .with_entrypoint_authorization(Some(entrypoint_authorization)),
-                access_log,
-                access_fence,
-                force_live_rebuild,
+            .map_err(contract_registry_attempt_error)?;
+            crate::executor::authorize_prepared_raw_contract_selector(
+                state_ro.world(),
+                tx.authority(),
+                summary.prepared_contract(),
+                &selector,
+                &identity,
             )
-            .with_prepared_contract(summary.prepared_contract()))
+            .map_err(contract_registry_attempt_error)?;
+            cached_amx_analysis(ivm_cache, &summary, proved.bytecode.as_ref())?;
+            enforce_manifest_is_pre_registered(state_ro, tx.payload(), summary.code_hash)?;
+            Err(ivm_proved_execution_unavailable())
         }
     }
 }
@@ -3598,18 +3445,13 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                 )
                 .map_err(map_program_summary_error)?;
             let meta = summary.metadata.clone();
-            validate_header_policy_for(summary.profile().engine(), &meta)
-                .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
             if meta.mode & ivm::ivm_mode::ZK != 0 {
                 return Err(OverlayBuildError::HeaderPolicy(
                     IvmAdmissionError::UnsupportedFeatureBits(ivm::ivm_mode::ZK),
                 ));
             }
-            enforce_pre_execution_policy_for(
-                summary.profile().engine(),
-                state_ro.pipeline().ivm_max_cycles_upper_bound,
-                &meta,
-            )?;
+            enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
             let tx_gas_limit = capped_gas_limit(
                 require_ivm_gas_limit(tx.fee_payment_intent())?,
                 NonZeroU64::new(max_gas_cap).map(NonZeroU64::get),
@@ -3762,18 +3604,13 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                 }
             };
             let meta = summary.metadata.clone();
-            validate_header_policy_for(summary.profile().engine(), &meta)
-                .map_err(OverlayBuildError::HeaderPolicy)?;
+            validate_header_policy(&meta).map_err(OverlayBuildError::HeaderPolicy)?;
             if meta.mode & ivm::ivm_mode::ZK != 0 {
                 return Err(OverlayBuildError::HeaderPolicy(
                     IvmAdmissionError::UnsupportedFeatureBits(ivm::ivm_mode::ZK),
                 ));
             }
-            enforce_pre_execution_policy_for(
-                summary.profile().engine(),
-                state_ro.pipeline().ivm_max_cycles_upper_bound,
-                &meta,
-            )?;
+            enforce_pre_execution_policy(state_ro.pipeline().ivm_max_cycles_upper_bound, &meta)?;
             validate_contract_binding(state_ro, tx.payload(), &summary)?;
             let tx_gas_limit = capped_gas_limit(
                 require_ivm_gas_limit(tx.fee_payment_intent())?,
@@ -3781,7 +3618,7 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
             );
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, bytecode.as_ref())?;
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -3793,7 +3630,7 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+            .map_err(contract_registry_attempt_error)?;
             code::ensure_contract_execution_allowed(
                 state_ro.world(),
                 &identity.contract_address,
@@ -4161,14 +3998,13 @@ mod tests_overlay_manifest {
     }
 
     fn analysis_with_syscalls(numbers: &[u32]) -> ivm::analysis::ProgramAnalysis {
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut program = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
+        }
+        .encode();
         for number in numbers {
-            program.extend_from_slice(
-                &crate::ivm_test_support::baseline_syscall(*number).to_le_bytes(),
-            );
+            program.extend_from_slice(&ivm::encoding::wide::encode_scall(*number).to_le_bytes());
         }
         ivm::analysis::analyze_program_for_profile(
             &program,
@@ -4223,14 +4059,13 @@ mod tests_overlay_manifest {
             ivm::syscalls::SYSCALL_AXT_BEGIN,
             ivm::syscalls::SYSCALL_AXT_COMMIT,
         ];
-        let mut bytes = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut bytes = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
+        }
+        .encode();
         for number in numbers {
-            bytes.extend_from_slice(
-                &crate::ivm_test_support::baseline_syscall(number).to_le_bytes(),
-            );
+            bytes.extend_from_slice(&ivm::encoding::wide::encode_scall(number).to_le_bytes());
         }
         let profile = crate::ivm_test_support::declared_profile(&bytes);
         let analysis = ivm::analysis::analyze_program_for_profile(&bytes, profile).unwrap();
@@ -4287,43 +4122,9 @@ mod tests_overlay_manifest {
             .may_change_with_live_state()
         );
         assert!(
-            OverlayBuildError::IvmProvedReplay("state-dependent replay".to_owned())
-                .may_change_with_live_state()
-        );
-        assert!(
             !OverlayBuildError::ZkProof("cryptographic failure".to_owned())
                 .may_change_with_live_state()
         );
-    }
-    #[test]
-    fn proved_replay_gas_must_fit_the_transaction_limit() {
-        use iroha_data_model::prelude::{AccountId, Log, TransactionBuilder};
-        let kp = iroha_crypto::KeyPair::try_random().expect("proved replay gas fixture key");
-        let authority = AccountId::new(kp.public_key().clone());
-        let signed = |fee| {
-            TransactionBuilder::new(
-                overlay_test_network_id(b"proved-replay-gas-limit"),
-                authority.clone(),
-                fee,
-            )
-            .with_instructions([Log::new(iroha_logger::Level::INFO, "gas".to_owned())])
-            .sign(kp.private_key())
-        };
-        let bounded = signed(test_fee_payment());
-        require_ivm_proved_gas_within_limit(&bounded, TEST_GAS_LIMIT)
-            .expect("replay gas equal to the limit fits");
-        assert!(matches!(
-            require_ivm_proved_gas_within_limit(&bounded, TEST_GAS_LIMIT + 1),
-            Err(OverlayBuildError::GasLimit(message)) if message.contains("above transaction limit")
-        ));
-        let unbounded = signed(iroha_data_model::transaction::FeePaymentIntent::authority(
-            Vec::new(),
-            None,
-        ));
-        assert!(matches!(
-            require_ivm_proved_gas_within_limit(&unbounded, 1),
-            Err(OverlayBuildError::GasLimit(message)) if message.contains("missing gas limit")
-        ));
     }
     #[test]
     fn durable_state_read_snapshot_detects_value_and_descendant_changes() {
@@ -4629,7 +4430,7 @@ mod tests_overlay_manifest {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            max_cycles: 1_000,
+            max_cycles: 0,
             abi_version: 1,
         };
         let interface = ivm::EmbeddedContractInterfaceV1 {
@@ -4664,9 +4465,9 @@ mod tests_overlay_manifest {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = crate::ivm_test_support::baseline_header(metadata.clone());
+        let mut artifact = metadata.clone().encode();
         artifact.extend_from_slice(&interface.encode_section());
-        artifact.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+        artifact.extend_from_slice(&crate::ivm_test_support::unit_return());
         let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
             .expect("valid hajimari artifact");
         let code_hash = verified.code_hash;
@@ -4767,10 +4568,9 @@ mod tests_overlay_manifest {
         );
     }
     fn minimal_contract_artifact_bytes(abi_version: u8, permission: Option<&str>) -> Vec<u8> {
-        // The interface profile's baseline header declares its cycle limit (the anchor's 4).
         minimal_contract_artifact_bytes_with_header(
             ivm::ProgramMetadata {
-                max_cycles: 4,
+                max_cycles: 0,
                 abi_version,
                 ..ivm::ProgramMetadata::default()
             },
@@ -4818,9 +4618,9 @@ mod tests_overlay_manifest {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = crate::ivm_test_support::baseline_header(meta);
+        let mut artifact = meta.encode();
         artifact.extend_from_slice(&interface.encode_section());
-        artifact.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+        artifact.extend_from_slice(&crate::ivm_test_support::unit_return());
         artifact
     }
     fn minimal_contract_artifact_with_permission(
@@ -4837,7 +4637,6 @@ mod tests_overlay_manifest {
     }
     #[test]
     fn warm_pre_execution_policy_does_not_rewalk_opcodes() {
-        // The live ceiling bounds the cycle limit of every baseline artifact (the anchor's rule).
         let artifact = minimal_contract_artifact_bytes(1, Some("CanInvoke"));
         let code_hash = ivm::contract_code_hash(&artifact);
         let mut cache = IvmCache::with_capacity(2);
@@ -4851,48 +4650,30 @@ mod tests_overlay_manifest {
         let summary = cache
             .summarize_program_with_hash(code_hash, &[])
             .expect("warm summary lookup without artifact bytes");
-        assert!(
-            enforce_pre_execution_policy_for(
-                summary.profile().engine(),
-                nonzero!(1_u64),
-                &summary.metadata
-            )
-            .is_err(),
-            "a warm summary still rejects an insufficient live cycle ceiling"
-        );
-        enforce_pre_execution_policy_for(
-            summary.profile().engine(),
-            nonzero!(4_u64),
-            &summary.metadata,
-        )
-        .expect("prepared metadata remains within the live cycle ceiling");
-        assert!(matches!(
-            enforce_pre_execution_policy_for(summary.profile().engine(), nonzero!(3_u64), &summary.metadata),
-            Err(OverlayBuildError::HeaderPolicy(
-                IvmAdmissionError::MaxCyclesExceedsUpperBound(info)
-            )) if info.max_cycles == 4 && info.upper_bound == 3
-        ));
+        enforce_pre_execution_policy(nonzero!(1_u64), &summary.metadata)
+            .expect("ordinary programs use caller-supplied gas even at the lowest trace ceiling");
         let warm_stats = cache.stats();
         assert_eq!(warm_stats.metadata_hits, cold_stats.metadata_hits + 1);
         assert_eq!(warm_stats.artifact_hashes, cold_stats.artifact_hashes);
         assert_eq!(warm_stats.preparations, cold_stats.preparations);
     }
     fn minimal_generic_program() -> Vec<u8> {
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut program = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
-        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        }
+        .encode();
+        program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
         program
     }
     fn minimal_generic_program_with_syscall(syscall: u32) -> Vec<u8> {
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut program = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
-        program
-            .extend_from_slice(&crate::ivm_test_support::baseline_syscall(syscall).to_le_bytes());
-        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        }
+        .encode();
+        program.extend_from_slice(&ivm::encoding::wide::encode_scall(syscall).to_le_bytes());
+        program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
         program
     }
     fn state_free_generic_transaction(
@@ -6022,75 +5803,7 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
             let root = overlay.entrypoint_authorization.as_ref().unwrap();
             root.validate(view.world())
                 .expect("fixture retains actual live contract authority");
-            validate_ivm_proved_durable_authorizations(
-                view.world(),
-                &overlay.durable_state_overlay,
-                &overlay.durable_state_authorizations,
-                root,
-            )
-            .expect("the original scoped contract path retains its exact authority");
-            // The activation receipts carry authority, so a proved artifact can never name them,
-            // with or without a valid snapshot of another contract's invocation.
-            for receipt in [
-                "runtime/taira_time_ironwood/certificate",
-                "runtime/taira_keyed_state/kernel_adoption/certificate",
-                "runtime/taira_keyed_state/profile_cutover/certificate",
-                "runtime/taira_read_scope/certificate",
-                "runtime/taira_parliament_bootstrap/certificate",
-                "sorafs/repair/certificate",
-            ] {
-                let receipt: StatePath = receipt.parse().unwrap();
-                for (replacement, authorization) in [
-                    (Some(vec![8]), None),
-                    (None, None),
-                    (Some(vec![8]), Some(root.clone())),
-                    (None, Some(root.clone())),
-                ] {
-                    let error = validate_ivm_proved_durable_authorizations(
-                        view.world(),
-                        &BTreeMap::from([(receipt.clone(), replacement)]),
-                        &BTreeMap::from([(receipt.clone(), authorization)]),
-                        root,
-                    )
-                    .unwrap_err();
-                    assert!(matches!(
-                        error,
-                        crate::execution_attempt::ExecutionAttemptError::Rejected(
-                            ValidationFail::NotPermitted(_)
-                        )
-                    ));
-                }
-            }
-            let native: StatePath = "sorafs_reserve_state_v1".parse().unwrap();
-            for replacement in [Some(vec![8]), None] {
-                let error = validate_ivm_proved_durable_authorizations(
-                    view.world(),
-                    &BTreeMap::from([(native.clone(), replacement)]),
-                    &BTreeMap::from([(native.clone(), Some(root.clone()))]),
-                    root,
-                )
-                .unwrap_err();
-                assert!(matches!(error,
-                    crate::execution_attempt::ExecutionAttemptError::Rejected(
-                        ValidationFail::NotPermitted(reason)
-                    ) if reason.contains("native reserve state")
-                ));
-            }
         }
-        let proved_overlay = TxOverlay::from_ivm_proved_instructions(
-            overlay.instructions().cloned().collect(),
-            &authority,
-            &(crate::executor::ContractRuntimeExecutionContext {
-                contract_subject: contract_address.subject_id(),
-                contract_address: contract_address.clone(),
-                contract_alias: Some(contract_alias.clone()),
-                entrypoint: "main".to_owned(),
-            }),
-            overlay
-                .entrypoint_authorization
-                .clone()
-                .expect("protected overlay authorization"),
-        );
         let mut context_only_overlay = overlay.instruction_fixture();
         context_only_overlay.entrypoint_authorization = None;
         let mut missing_durable_authorization = overlay.instruction_fixture();
@@ -6151,71 +5864,6 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
         );
         drop(revoked_transaction);
         drop(revoked_block);
-        let mut revoked_proved_block = execution_block(&unauthorized_state);
-        let mut revoked_proved_transaction = revoked_proved_block.transaction();
-        proved_overlay
-            .instruction_fixture()
-            .apply(&mut revoked_proved_transaction, &authority)
-            .expect_err("a revoked permission must invalidate a proved replay overlay");
-        assert!(
-            revoked_proved_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none(),
-            "proved replay authorization must run before any queued instruction"
-        );
-        drop(revoked_proved_transaction);
-        drop(revoked_proved_block);
-        let mut deactivated_proved_block = execution_block(&authorized_state);
-        let mut deactivated_proved_transaction = deactivated_proved_block.transaction();
-        deactivated_proved_transaction
-            .world
-            .contract_instances
-            .remove(contract_address.clone());
-        deactivated_proved_transaction
-            .world
-            .contract_subject_bindings
-            .get_mut(&contract_address)
-            .expect("retained deactivated lifecycle")
-            .lifecycle
-            .active_code_hash = None;
-        proved_overlay
-            .instruction_fixture()
-            .apply(&mut deactivated_proved_transaction, &authority)
-            .expect_err("a deactivated contract must invalidate a proved replay overlay");
-        assert!(
-            deactivated_proved_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_none(),
-            "proved replay binding validation must run before any queued instruction"
-        );
-        drop(deactivated_proved_transaction);
-        drop(deactivated_proved_block);
-        let mut authorized_proved_block = execution_block(&authorized_state);
-        let mut authorized_proved_transaction = authorized_proved_block.transaction();
-        proved_overlay
-            .instruction_fixture()
-            .apply(&mut authorized_proved_transaction, &authority)
-            .expect("live permission and binding must allow the proved replay overlay");
-        assert!(
-            authorized_proved_transaction
-                .world
-                .account(&authority)
-                .expect("authority account")
-                .metadata()
-                .get(&queued_key)
-                .is_some(),
-            "granted proved replay authorization must allow queued instructions"
-        );
-        drop(authorized_proved_transaction);
-        drop(authorized_proved_block);
         let mut revoked_effect_block = execution_block(&authorized_state);
         let mut revoked_effect_transaction = revoked_effect_block.transaction();
         assert!(
@@ -6230,7 +5878,7 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
                     },
                 ))
         );
-        let error = proved_overlay
+        let error = overlay
             .instruction_fixture()
             .apply(&mut revoked_effect_transaction, &authority)
             .expect_err("live entrypoint permission cannot replace a revoked effect permission");
@@ -7165,6 +6813,32 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
     }
 
     #[test]
+    fn overlay_metadata_read_preserves_the_original_local_cause() {
+        let mut metadata = Metadata::default();
+        let key = Name::from_str(MANIFEST_METADATA_KEY).unwrap();
+        let (_, manifest) = minimal_contract_artifact(1);
+        metadata.insert(
+            key.clone(),
+            iroha_primitives::json::Json::new(manifest.clone()),
+        );
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal =
+            norito::with_decode_limits_scope(budget, || metadata_contract_manifest(&metadata));
+        let original = refusal.unwrap_err().into_execution_deferral().unwrap();
+        assert!(original.decode_refusal().is_some());
+        assert_eq!(
+            metadata_contract_manifest(&metadata).unwrap(),
+            Some(manifest)
+        );
+        metadata.insert(key, iroha_primitives::json::Json::new(false));
+        assert!(matches!(
+            metadata_contract_manifest(&metadata),
+            Err(OverlayBuildError::HeaderPolicy(
+                IvmAdmissionError::ManifestMalformed
+            ))
+        ));
+    }
+    #[test]
     fn overlay_appends_manifest_only_when_missing() {
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
         // Build state with a domain/account and optionally pre-seeded manifest
@@ -7293,59 +6967,8 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
         );
     }
 }
-/// Header admission rules of `engine`, applied to metadata that engine parsed.
-///
-/// The engine is the one of the program's resolved profile. Each engine owns its rules and
-/// their rejection order.
-pub(crate) fn validate_header_policy_for(
-    engine: ivm::IvmEngine,
-    meta: &ivm::ProgramMetadata,
-) -> Result<(), IvmAdmissionError> {
-    match engine {
-        ivm::IvmEngine::C10 => validate_c10_header_policy(meta),
-        ivm::IvmEngine::Baseline => validate_baseline_header_policy(meta),
-    }
-}
-/// Header policy of the frozen baseline engine: the anchor Core's `validate_header_policy`, on the
-/// restored original enum.
-///
-/// The baseline header parser already refused a vector length above the ABI maximum, so the
-/// policy's vector-length rule cannot fire on parsed metadata. A baseline header without a
-/// `max_cycles` is refused whatever its mode.
-fn validate_baseline_header_policy(meta: &ivm::ProgramMetadata) -> Result<(), IvmAdmissionError> {
-    ivm_abi::baseline::validate_header_policy(meta, 0)
-}
-#[cfg(test)]
-mod baseline_header_policy_tests {
-    use super::*;
-
-    #[test]
-    fn baseline_header_policy_keeps_the_anchor_rules() {
-        let engine = ivm::IvmEngine::Baseline;
-        let mut meta = ivm::ProgramMetadata::default();
-        // The baseline requires a cycle bound for every program, not only ZK ones.
-        assert_eq!(
-            validate_header_policy_for(engine, &meta),
-            Err(IvmAdmissionError::MissingMaxCycles)
-        );
-        meta.max_cycles = 7;
-        assert_eq!(validate_header_policy_for(engine, &meta), Ok(()));
-        // The C10 engine refuses the same bound without the ZK bit (by its text: the restored
-        // baseline enum has no tag for it).
-        assert!(matches!(
-            validate_header_policy_for(ivm::IvmEngine::C10, &meta),
-            Err(IvmAdmissionError::BytecodeDecodingFailed(_))
-        ));
-        meta.mode = ivm_abi::baseline::mode::VECTOR;
-        assert_eq!(validate_header_policy_for(engine, &meta), Ok(()));
-        meta.mode = 0x80;
-        assert_eq!(
-            validate_header_policy_for(engine, &meta),
-            Err(IvmAdmissionError::UnsupportedFeatureBits(0x80))
-        );
-    }
-}
-fn validate_c10_header_policy(meta: &ivm::ProgramMetadata) -> Result<(), IvmAdmissionError> {
+/// Enforce the sole execution header format before dispatch.
+pub(crate) fn validate_header_policy(meta: &ivm::ProgramMetadata) -> Result<(), IvmAdmissionError> {
     // Version: every first-release execution profile uses the sole 1.1 header.
     if meta.version_major != 1 || meta.version_minor != 1 {
         return Err(IvmAdmissionError::UnsupportedVersion(
@@ -7368,9 +6991,6 @@ fn validate_c10_header_policy(meta: &ivm::ProgramMetadata) -> Result<(), IvmAdmi
     }
     // `max_cycles` is the ZK trace bound: non-zero exactly when the ZK bit is set. Gas, supplied
     // by the caller, is the only execution budget.
-    // The baseline wire enum has no `MaxCyclesWithoutZk`; the rejection is carried by the VM's
-    // own text, as the C10 admission projection does.
-    // TODO: phase 5 projects it onto C10's own admission family.
     match (meta.mode & ivm::ivm_mode::ZK != 0, meta.max_cycles) {
         (true, 0) => Err(IvmAdmissionError::MissingMaxCycles),
         (false, max_cycles) if max_cycles != 0 => Err(IvmAdmissionError::BytecodeDecodingFailed(
@@ -7398,8 +7018,11 @@ mod tests {
     fn build_wonderland_account(authority: &AccountId) -> iroha_data_model::account::Account {
         iroha_data_model::account::Account::new(authority.clone()).build(authority)
     }
+    /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+    /// not the default ML-DSA, which would refuse every account these fixtures register.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("overlay fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+            .expect("overlay fixture key generation should succeed")
     }
     #[test]
     fn zk_lane_trace_collection_requires_trace_and_zk_mode() {
@@ -7417,60 +7040,6 @@ mod tests {
         assert!(vm.zk_trace_enabled());
     }
     include!("overlay_admission_policy_tests.rs");
-    #[test]
-    fn ivm_proved_axt_only_replay_is_not_dropped() {
-        use iroha_data_model::block::BlockHeader;
-        use iroha_primitives::nonzero;
-        let (descriptor, binding) = ivm_abi::axt::AxtDescriptor::builder()
-            .dataspace(iroha_model_base::topology::DataSpaceId::UNIVERSAL)
-            .build_with_binding()
-            .expect("AXT descriptor");
-        let mut completed = ivm_abi::axt::HostAxtState::new(descriptor, binding);
-        completed
-            .record_proof(
-                iroha_model_base::topology::DataSpaceId::UNIVERSAL,
-                Some(ivm_abi::axt::ProofBlob {
-                    payload: vec![1],
-                    expiry_slot: None,
-                }),
-                None,
-            )
-            .expect("record AXT proof");
-        completed.validate_commit().expect("completed AXT fixture");
-        let state = crate::state::State::new_for_testing(
-            test_support::with_global_root(crate::state::World::default()),
-            crate::kura::Kura::blank_kura_for_testing(),
-            crate::query::store::LiveQueryStore::start_test(),
-        );
-        let overlay = tx_overlay_from_ivm_proved_replay(
-            &state.view(),
-            IvmProvedReplay {
-                queued: Vec::new(),
-                completed_axt: vec![completed],
-                durable_state_overlay: BTreeMap::new(),
-                durable_state_authorizations: BTreeMap::new(),
-                access_log: None,
-                gas_used: 1,
-            },
-        );
-        assert!(
-            !overlay.is_empty(),
-            "AXT-only proved replay must not collapse into an empty overlay"
-        );
-        assert!(overlay.has_durable_state_changes());
-        let authority = AccountId::new(checked_keypair().public_key().clone());
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut state_tx = block.transaction();
-        overlay
-            .apply(&mut state_tx, &authority)
-            .expect("AXT-only proved replay applies without active fee policy");
-        state_tx.apply();
-        let envelopes = block.axt_envelopes();
-        assert_eq!(envelopes.len(), 1, "verified AXT envelope must persist");
-        assert_eq!(envelopes[0].binding.as_bytes(), &binding);
-        assert_eq!(envelopes[0].commit_height, 1);
-    }
     #[test]
     fn overlay_byte_size_cache_matches_norito_instruction_sum() {
         let instructions: Vec<InstructionBox> = vec![
@@ -7551,154 +7120,6 @@ mod tests {
             OverlayBuildError::ZkProof(message)
                 if message == "IvmProved requires the complete native STARK execution relation"
         ));
-    }
-    #[test]
-    fn ivm_proved_replay_rejects_nested_or_mismatched_authorization_context() {
-        let (authority, _) = gen_account_in("wonderland");
-        let (other_authority, _) = gen_account_in("wonderland");
-        let root_address = ContractAddress::derive(
-            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-                .parse()
-                .expect("canonical test network id"),
-            &authority,
-            1,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive root contract address");
-        let child_address = ContractAddress::derive(
-            &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-                .parse()
-                .expect("canonical test network id"),
-            &authority,
-            2,
-            DataSpaceId::UNIVERSAL,
-        )
-        .expect("derive child contract address");
-        let root_authorization = ContractEntrypointAuthorizationSnapshot::new(
-            authority.clone(),
-            "run".to_owned(),
-            iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Permission(
-                "RootPermission".parse().unwrap(),
-            ),
-            &code::BoundContractIdentity {
-                lifecycle_revision: 1,
-                contract_address: root_address.clone(),
-                contract_alias: None,
-                contract_alias_binding: None,
-                code_hash: Hash::new(b"proved-root-code"),
-            },
-        );
-        let root_context = crate::executor::ContractRuntimeExecutionContext {
-            contract_address: root_address.clone(),
-            contract_subject: root_address.subject_id(),
-            contract_alias: None,
-            entrypoint: "run".to_owned(),
-        };
-        let instruction: InstructionBox = iroha_data_model::isi::Log::new(
-            iroha_logger::Level::INFO,
-            "proved authorization invariant".to_owned(),
-        )
-        .into();
-        let queued = |
-            effect_authority: AccountId,
-            contract_runtime_context: Option<crate::executor::ContractRuntimeExecutionContext>,
-            entrypoint_authorization: Option<ContractEntrypointAuthorizationSnapshot>,
-        | crate::smartcontracts::ivm::host::QueuedEffect {
-            payload: crate::smartcontracts::ivm::host::QueuedEffectPayload::Instruction(instruction.clone()),
-            authority: effect_authority,
-            contract_runtime_context,
-            entrypoint_authorization,
-        };
-        let exact = queued(
-            root_context.contract_subject.clone(),
-            Some(root_context.clone()),
-            Some(root_authorization.clone()),
-        );
-        validate_ivm_proved_queued_authorization(
-            &[exact],
-            &authority,
-            &root_context,
-            &root_authorization,
-        )
-        .expect("exact top-level proved authorization must be retained");
-        let child_authorization = ContractEntrypointAuthorizationSnapshot::new(
-            root_address.subject_id(),
-            "write".to_owned(),
-            iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Permission(
-                "ChildPermission".parse().unwrap(),
-            ),
-            &code::BoundContractIdentity {
-                lifecycle_revision: 1,
-                contract_address: child_address.clone(),
-                contract_alias: None,
-                contract_alias_binding: None,
-                code_hash: Hash::new(b"proved-child-code"),
-            },
-        )
-        .with_parent(Some(root_authorization.clone()));
-        let child_context = crate::executor::ContractRuntimeExecutionContext {
-            contract_subject: child_address.subject_id(),
-            contract_address: child_address,
-            contract_alias: None,
-            entrypoint: "write".to_owned(),
-        };
-        let adversarial = [
-            (
-                "nested authorization",
-                queued(
-                    root_address.subject_id(),
-                    Some(child_context),
-                    Some(child_authorization),
-                ),
-            ),
-            (
-                "changed effect authority",
-                queued(
-                    other_authority,
-                    Some(root_context.clone()),
-                    Some(root_authorization.clone()),
-                ),
-            ),
-            (
-                "missing runtime context",
-                queued(
-                    root_context.contract_subject.clone(),
-                    None,
-                    Some(root_authorization.clone()),
-                ),
-            ),
-            (
-                "missing authorization snapshot",
-                queued(
-                    root_context.contract_subject.clone(),
-                    Some(root_context.clone()),
-                    None,
-                ),
-            ),
-        ];
-        for (label, queued) in adversarial {
-            let error = validate_ivm_proved_queued_authorization(
-                &[queued],
-                &authority,
-                &root_context,
-                &root_authorization,
-            )
-            .expect_err(label);
-            assert!(
-                matches!(
-                    &error,
-                    OverlayBuildError::ZkProof(message)
-                        if message.contains("only exact top-level authorization")
-                            && message.contains("nested or mismatched contexts are forbidden")
-                ),
-                "unexpected {label} error: {error:?}"
-            );
-        }
-        let nested_root = root_authorization
-            .clone()
-            .with_parent(Some(root_authorization.clone()));
-        validate_ivm_proved_queued_authorization(&[], &authority, &root_context, &nested_root)
-            .expect_err("proved replay root authorization must itself be top-level");
     }
     #[test]
     fn proved_contract_permission_denies_before_argument_decode_or_proof_validation() {
@@ -7796,13 +7217,13 @@ seiyaku ProtectedProved { permission CanWriteProved;
     }
     fn sample_program() -> (Vec<u8>, usize, ivm::ProgramMetadata) {
         let meta = ivm::ProgramMetadata {
-            max_cycles: 4,
+            max_cycles: 0,
             version_minor: 1,
             ..ivm::ProgramMetadata::default()
         };
-        let mut program = crate::ivm_test_support::baseline_header(meta.clone());
+        let mut program = meta.encode();
         program.extend_from_slice(&sample_contract_interface(0).encode_section());
-        program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+        program.extend_from_slice(&crate::ivm_test_support::unit_return());
         let parsed =
             crate::ivm_test_support::parse_declared(&program).expect("parse sample program");
         (program, parsed.header_len, parsed.metadata)
@@ -7814,11 +7235,11 @@ seiyaku ProtectedProved { permission CanWriteProved;
             mode: ivm::ivm_mode::ZK,
             ..ivm::ProgramMetadata::default()
         };
-        let mut program = crate::ivm_test_support::baseline_header(meta.clone());
+        let mut program = meta.encode();
         program.extend_from_slice(
             &sample_contract_interface(ivm::CONTRACT_FEATURE_BIT_ZK).encode_section(),
         );
-        program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+        program.extend_from_slice(&crate::ivm_test_support::unit_return());
         let parsed =
             crate::ivm_test_support::parse_declared(&program).expect("parse sample program");
         (program, parsed.header_len, parsed.metadata)
@@ -7926,7 +7347,7 @@ seiyaku ProtectedProved { permission CanWriteProved;
     }
     fn program_with_literals(code: &[u8], literals: &[Vec<u8>]) -> Vec<u8> {
         let meta = ivm::ProgramMetadata {
-            max_cycles: 1_000,
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
         };
         let descriptor_bytes = literals
@@ -7941,7 +7362,7 @@ seiyaku ProtectedProved { permission CanWriteProved;
             .try_fold(0_usize, |len, literal| len.checked_add(literal.len()))
             .expect("literal data length fits");
         let post_pad = (4 - ((16 + descriptor_bytes + data_len) % 4)) % 4;
-        let mut program = crate::ivm_test_support::baseline_header(meta);
+        let mut program = meta.encode();
         program.extend_from_slice(b"LTLB");
         program.extend_from_slice(
             &u32::try_from(literals.len())
@@ -8353,8 +7774,8 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
         use iroha_model_base::topology::DataSpaceId;
         use ivm::{pointer_abi::PointerType, syscalls as ivm_sys};
         use ivm_abi::axt;
-        use ivm_abi::baseline::encoding;
-        use ivm_abi::baseline::instruction;
+        use ivm_abi::encoding;
+        use ivm_abi::instruction;
         use std::sync::Arc;
         let dsid = DataSpaceId::new(7);
         let descriptor = axt::AxtDescriptor {
@@ -8374,7 +7795,7 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
                 10,
                 u16::try_from(index).expect("literal index fits in u16"),
             ));
-            emit(crate::ivm_test_support::baseline_syscall(
+            emit(ivm::encoding::wide::encode_scall(
                 ivm_sys::SYSCALL_INPUT_PUBLISH_TLV,
             ));
             emit(encoding::wide::encode_rr(
@@ -8390,7 +7811,7 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
             20,
             0,
         ));
-        emit(crate::ivm_test_support::baseline_syscall(
+        emit(ivm::encoding::wide::encode_scall(
             ivm_sys::SYSCALL_AXT_BEGIN,
         ));
         emit(encoding::wide::encode_rr(
@@ -8405,7 +7826,7 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
             0,
             0,
         ));
-        emit(crate::ivm_test_support::baseline_syscall(
+        emit(ivm::encoding::wide::encode_scall(
             ivm_sys::SYSCALL_AXT_TOUCH,
         ));
         emit(encoding::wide::encode_rr(
@@ -8414,7 +7835,7 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
             21,
             0,
         ));
-        emit(crate::ivm_test_support::baseline_syscall(
+        emit(ivm::encoding::wide::encode_scall(
             ivm_sys::SYSCALL_VERIFY_DS_PROOF,
         ));
         emit(encoding::wide::encode_halt());
@@ -8659,7 +8080,7 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
         ));
     }
     #[test]
-    fn pre_execution_policy_allows_scallx_opcode() {
+    fn pre_execution_policy_allows_scall_opcode() {
         use iroha_data_model::prelude::{AccountId, TransactionBuilder};
         let kp = checked_keypair();
         let authority = AccountId::new(kp.public_key().clone());
@@ -8671,15 +8092,14 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
         let world = crate::state::World::with([domain], [account], []);
         let state = test_support::state_after_genesis_with_chain(world, ChainId::from("chain"));
         let meta = ivm::ProgramMetadata {
-            max_cycles: 1_000,
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
         };
-        let mut program = crate::ivm_test_support::baseline_header(meta);
+        let mut program = meta.encode();
         program.extend_from_slice(
-            &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_DEBUG_PRINT)
-                .to_le_bytes(),
+            &ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_DEBUG_PRINT).to_le_bytes(),
         );
-        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
         let metadata = iroha_model_base::metadata::Metadata::default();
         let tx = TransactionBuilder::new(state.network_id, authority, test_fee_payment())
             .with_metadata(metadata)
@@ -8688,7 +8108,7 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
             ))
             .sign(kp.private_key());
         let res = build_overlay_for_transaction(&tx, &*execution_block(&state));
-        assert!(res.is_ok(), "SCALLX is part of the first-release ABI");
+        assert!(res.is_ok(), "SCALL is part of the first-release ABI");
     }
     #[test]
     fn pre_execution_policy_ignores_literal_table() {
@@ -8709,7 +8129,7 @@ seiyaku AliasBoundArguments { permission CanInvokeOverlayFixture;
             &norito_blob(&vec![0x62_u8]),
         );
         let program = program_with_literals(
-            &ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes(),
+            &ivm_abi::encoding::wide::encode_halt().to_le_bytes(),
             &[literal],
         );
         let metadata = iroha_model_base::metadata::Metadata::default();
@@ -9027,9 +8447,6 @@ pub enum OverlayBuildError {
     QuarantineOverflow,
     /// ZK proof-related rejection (missing/invalid/unsupported).
     ZkProof(String),
-    /// A cryptographically valid IVM proof no longer matches deterministic
-    /// replay against the current state view.
-    IvmProvedReplay(String),
     /// Local execution ownership failed; this is not a transaction rejection.
     ExecutionOwner(String),
 }
@@ -9054,13 +8471,12 @@ impl OverlayBuildError {
     #[cfg(test)]
     /// Return whether rebuilding against a later serial state may change the result. Structural,
     /// policy, gas, cryptographic-proof, and quarantine failures are invariant and must remain
-    /// rejected without another execution attempt. A proved replay mismatch is state-dependent
-    /// because an earlier transaction in the block can change the replayed trace.
+    /// rejected without another execution attempt.
     #[must_use]
     pub(crate) const fn may_change_with_live_state(&self) -> bool {
         matches!(
             self,
-            Self::ContractCall(_) | Self::IvmRun(_) | Self::AxtReject(_) | Self::IvmProvedReplay(_)
+            Self::ContractCall(_) | Self::IvmRun(_) | Self::AxtReject(_)
         )
     }
 }
@@ -9085,7 +8501,7 @@ impl core::fmt::Display for OverlayBuildError {
             OverlayBuildError::AxtReject(ctx) => write!(f, "axt_reject: {ctx}"),
             OverlayBuildError::AmxBudgetViolation(v) => write!(f, "{}", amx_timeout_message(v)),
             OverlayBuildError::QuarantineOverflow => write!(f, "quarantine overflow"),
-            OverlayBuildError::ZkProof(msg) | OverlayBuildError::IvmProvedReplay(msg) => {
+            OverlayBuildError::ZkProof(msg) => {
                 write!(f, "zk_proof: {msg}")
             }
         }
@@ -9118,249 +8534,17 @@ pub(crate) fn enforce_manifest_is_pre_registered<R: StateReadOnly>(
             .to_owned(),
     ))
 }
-#[cfg(test)]
-fn sha256_to_hash(bytes: &[u8]) -> Hash {
-    let digest = Sha256::digest(bytes);
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&digest);
-    Hash::prehashed(arr)
-}
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    norito::derive::NoritoSerialize,
-    norito::derive::NoritoDeserialize,
-    norito::NoritoSchema,
-)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmTraceBundleV1")]
-#[cfg(test)]
-struct IvmTraceBundleV1 {
-    register_trace: Vec<IvmRegisterStateV1>,
-    memory_log: Vec<IvmMemEventV1>,
-    register_log: Vec<IvmRegEventV1>,
-    step_log: Vec<IvmStepEntryV1>,
-}
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmRegisterStateV1")]
-#[derive(
-    Debug, Clone, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
-)]
-#[cfg(test)]
-struct IvmRegisterStateV1 {
-    pc: u64,
-    gpr: Vec<u64>,
-    tags: Vec<u8>,
-}
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmMemEventV1")]
-#[derive(
-    Debug, Clone, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
-)]
-#[cfg(test)]
-enum IvmMemEventV1 {
-    Load {
-        addr: u64,
-        value: u128,
-        size: u8,
-        path: Vec<[u8; 32]>,
-        root: [u8; 32],
-    },
-    Store {
-        addr: u64,
-        value: u128,
-        size: u8,
-        path: Vec<[u8; 32]>,
-        root: [u8; 32],
-    },
-}
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmRegEventV1")]
-#[derive(
-    Debug, Clone, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
-)]
-#[cfg(test)]
-enum IvmRegEventV1 {
-    Read {
-        index: u16,
-        value: u64,
-        tag: bool,
-        path: [[u8; 32]; ivm::REGISTER_MERKLE_PATH_DEPTH],
-        root: [u8; 32],
-    },
-    Write {
-        index: u16,
-        value: u64,
-        tag: bool,
-        path: [[u8; 32]; ivm::REGISTER_MERKLE_PATH_DEPTH],
-        root: [u8; 32],
-    },
-}
-#[derive(norito::NoritoSchema)]
-#[norito_schema(name = "iroha_core::pipeline::overlay::IvmStepEntryV1")]
-#[derive(
-    Debug, Clone, PartialEq, Eq, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,
-)]
-#[cfg(test)]
-struct IvmStepEntryV1 {
-    pc: u64,
-    reg_root: [u8; 32],
-    mem_root: [u8; 32],
-}
-#[cfg(test)]
-fn expected_ivm_trace_hash(trace_bundle: &IvmTraceBundleV1) -> Result<Hash, OverlayBuildError> {
-    let trace_bytes = norito::encode_canonical(trace_bundle)
-        .map_err(|_| OverlayBuildError::ZkProof("failed to encode IVM trace bundle".to_owned()))?;
-    Ok(sha256_to_hash(&trace_bytes))
-}
-#[cfg(test)]
-fn validate_ivm_proved_queued_authorization(
-    queued: &[crate::smartcontracts::ivm::host::QueuedEffect],
-    authority: &AccountId,
-    runtime_context: &crate::executor::ContractRuntimeExecutionContext,
-    authorization: &ContractEntrypointAuthorizationSnapshot,
-) -> Result<(), OverlayBuildError> {
-    let invalid = !authorization.is_root()
-        || authorization.authority != *authority
-        || queued.iter().any(|queued| {
-            queued.authority != runtime_context.contract_subject
-                || queued.entrypoint_authorization.as_ref() != Some(authorization)
-                || queued
-                    .contract_runtime_context
-                    .as_ref()
-                    .is_none_or(|context| {
-                        context.contract_subject != runtime_context.contract_subject
-                            || context.contract_address != runtime_context.contract_address
-                            || context.contract_alias != runtime_context.contract_alias
-                            || context.entrypoint != runtime_context.entrypoint
-                    })
-        });
-    if invalid {
-        return Err(OverlayBuildError::ZkProof(
-            "Executable::IvmProved ABI V1 can preserve only exact top-level authorization for queued host writes; nested or mismatched contexts are forbidden"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-pub(crate) fn validate_ivm_proved_durable_authorizations(
-    world: &impl WorldReadOnly,
-    durable_state_overlay: &BTreeMap<StatePath, Option<Vec<u8>>>,
-    durable_state_authorizations: &BTreeMap<
-        StatePath,
-        Option<ContractEntrypointAuthorizationSnapshot>,
-    >,
-    root_authorization: &ContractEntrypointAuthorizationSnapshot,
-) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
-    if durable_state_overlay.len() != durable_state_authorizations.len()
-        || !durable_state_overlay
-            .keys()
-            .eq(durable_state_authorizations.keys())
-    {
-        return Err(ValidationFail::InternalError(
-            "Executable::IvmProved replay produced structurally inconsistent durable-state authorization metadata"
-                .to_owned(),
-        ).into());
-    }
-    for (path, authorization) in durable_state_authorizations {
-        crate::smartcontracts::ivm::host::validate_reserve_durable_state_path(path)?;
-        let authorization = authorization.as_ref().ok_or_else(|| {
-            ValidationFail::NotPermitted(format!(
-                "Executable::IvmProved durable state path `{path}` is missing its contract authorization snapshot"
-            ))
-        })?;
-        if !authorization.descends_from(root_authorization) {
-            return Err(ValidationFail::NotPermitted(format!(
-                "Executable::IvmProved durable state path `{path}` does not retain the root invocation chain"
-            )).into());
-        }
-        if !authorization.owns_durable_state_path(path) {
-            return Err(ValidationFail::NotPermitted(format!(
-                "Executable::IvmProved durable state path `{path}` does not belong to its contract authorization snapshot"
-            )).into());
-        }
-        authorization.validate(world)?;
-    }
-    Ok(())
-}
-#[derive(Debug)]
-pub(crate) struct IvmProvedReplay {
-    pub(crate) queued: Vec<crate::smartcontracts::ivm::host::QueuedEffect>,
-    pub(crate) completed_axt: Vec<ivm_abi::axt::HostAxtState>,
-    pub(crate) durable_state_overlay: BTreeMap<StatePath, Option<Vec<u8>>>,
-    pub(crate) durable_state_authorizations:
-        BTreeMap<StatePath, Option<ContractEntrypointAuthorizationSnapshot>>,
-    #[cfg(test)]
-    pub(crate) access_log: Option<ivm::host::AccessLog>,
-    pub(crate) gas_used: u64,
-}
-
-/// Sole observation of actual replay work, retained even when verification fails.
-/// Claimed overlay/proof counters never populate this record.
-#[derive(Default)]
-pub(crate) struct IvmProvedReplayWork {
-    started: bool,
-    gas_used: Option<u64>,
-}
-
-impl IvmProvedReplayWork {
-    /// Actual run gas; absent when validation refused before VM execution began.
-    pub(crate) fn gas_used(&self) -> Result<Option<u64>, &'static str> {
-        if self.started && self.gas_used.is_none() {
-            return Err("replay execution did not close its work record");
-        }
-        Ok(self.gas_used)
-    }
-}
-pub(crate) fn verify_ivm_proved_execution<R>(
-    _state_ro: &R,
-    _tx: &SignedTransaction,
-    _proved: &iroha_data_model::transaction::IvmProved,
-    _summary: &ProgramSummary,
-    _work: &mut IvmProvedReplayWork,
-) -> Result<IvmProvedReplay, OverlayBuildError>
-where
-    R: StateReadOnly + QueryStateSource,
-{
-    // TODO: Admit IvmProved only after the complete native STARK relation,
-    // State-owned finalized anchor, and local private prover are connected.
-    // The retired Halo2 and STARK binding circuits prove only public values;
-    // replay cannot turn either into an execution proof.
-    Err(OverlayBuildError::ZkProof(
+/// The fixed refusal of `Executable::IvmProved`.
+///
+/// No IVM execution relation, verifier or replay path is registered, so no profile of this
+/// release can execute the carrier: queue admission refuses it, and a block that carries one
+/// commits this refusal after the binding checks, without VM work.
+// TODO(M.2): replaced by the canonical proved-invocation instruction; no executable-level
+// verifier will be added.
+pub(crate) fn ivm_proved_execution_unavailable() -> OverlayBuildError {
+    OverlayBuildError::ZkProof(
         "IvmProved requires the complete native STARK execution relation".to_owned(),
-    ))
-}
-
-#[cfg(test)]
-mod trace_frame_identity_tests {
-    use super::*;
-
-    #[test]
-    fn ivm_trace_frame_owner_binds_trace_hash_and_rejects_substitution() {
-        let mut trace = IvmTraceBundleV1 {
-            register_trace: vec![IvmRegisterStateV1 {
-                pc: 4,
-                gpr: vec![0, 7],
-                tags: vec![0, 0],
-            }],
-            memory_log: Vec::new(),
-            register_log: Vec::new(),
-            step_log: Vec::new(),
-        };
-        crate::private_settlement::global_state::tests::assert_private_settlement_frame_v1(
-            &trace,
-            "iroha_core::pipeline::overlay::IvmTraceBundleV1",
-        );
-        let frame = norito::encode_canonical(&trace).expect("trace frame");
-        let digest = expected_ivm_trace_hash(&trace).expect("production trace commitment");
-        assert_eq!(digest, sha256_to_hash(&frame));
-        trace.register_trace[0].gpr[1] += 1;
-        assert_ne!(
-            expected_ivm_trace_hash(&trace).expect("changed trace commitment"),
-            digest
-        );
-    }
+    )
 }
 
 #[cfg(test)]

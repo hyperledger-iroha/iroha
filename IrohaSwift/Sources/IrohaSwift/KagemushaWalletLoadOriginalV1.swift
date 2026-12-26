@@ -85,7 +85,8 @@ struct KagemushaWalletLoadOriginalInputV1: Sendable {
   let finality: Data
   init(selection: ToriiKagemushaWalletLoadSelectionV1, payer: String, receipt: Data, finality: Data) throws {
     guard !payer.isEmpty, payer.utf8.count <= 1024,
-      !receipt.isEmpty, receipt.count <= 512, !finality.isEmpty, finality.count <= 256 * 1024
+      !receipt.isEmpty, receipt.count <= 512, !finality.isEmpty,
+      finality.count <= ToriiKagemushaWalletLoadSelectionV1.finalityMaximumBytes
     else { throw KagemushaWalletErrorV1.invalidInput }
     self.schemeID = Data(selection.schemeID)
     self.walletID = Data(selection.walletID)

@@ -13,13 +13,16 @@ import java.util.List;
 import java.util.Map;
 import org.hyperledger.iroha.android.client.JsonEncoder;
 import org.hyperledger.iroha.android.client.JsonParser;
+import org.hyperledger.iroha.android.address.AccountAddress;
 import org.hyperledger.iroha.android.address.AssetDefinitionIdEncoder;
+import org.hyperledger.iroha.android.testing.TestEd25519Keys;
+import org.hyperledger.iroha.sdk.address.PublicKeyCodecKt;
 import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.model.JsonValue;
 import org.hyperledger.iroha.android.model.TransactionPayload;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.android.numeric.NumericV1;
 import org.junit.Test;
 
@@ -74,6 +77,8 @@ public final class PreparedTransactionSignatureFixtureTests {
                 "aa".repeat(32),
                 PreparedTransactionOutcomeV1.PENDING));
     assertEquals(networkId, prepared.receipt().body().networkId());
+    // The receipt carries the onboarding authority's key, the vector's signer key.
+    assertEquals(string(preparedVector, "signer_public_key"), prepared.receipt().authorityPublicKey());
     assertVectorTranscript(
         preparedVector,
         PreparedTransactionSignatureV1.onboardingPrepared(prepared),
@@ -277,6 +282,7 @@ public final class PreparedTransactionSignatureFixtureTests {
     final AccountFaucetPolicyV1 policy =
         new AccountFaucetPolicyV1(
             string(vector, "signer_account_id"),
+            string(vector, "signer_public_key"),
             FAUCET_ASSET_DEFINITION_ID,
             NumericV1.QuantityValue.parseCanonical(FAUCET_AMOUNT));
     final SignedTransaction transaction = AccountFaucetPreparedVerifier.requireValidPrepared(
@@ -286,7 +292,8 @@ public final class PreparedTransactionSignatureFixtureTests {
         expectedFeePayment,
         policy,
         networkId);
-    final TransactionPayload payload = SignedTransactionEncoder.decodeCanonicalPayload(transaction);
+    final TransactionPayload payload =
+        NoritoJavaCodecAdapter.decodeCanonicalTransactionPayload(transaction.encodedPayload());
     assertEquals(4, payload.metadata().size());
     assertEquals(JsonValue.number(1L), payload.metadata().get("taira_faucet_claim_marker_version"));
     assertFaucetMetadataRejectsSubstitution(payload.metadata(), prepared);
@@ -320,16 +327,22 @@ public final class PreparedTransactionSignatureFixtureTests {
                 policy,
                 networkId));
     final AccountFaucetPolicyV1[] substitutedPolicies = {
+      // Another self-consistent authority and key (seed 0x61 is the Rust faucet signer): the
+      // substitution is the authority.
       new AccountFaucetPolicyV1(
-          prepared.accountId(),
+          AccountAddress.fromAccount(TestEd25519Keys.publicKey(0x71), "ed25519")
+              .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT),
+          PublicKeyCodecKt.encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x71)),
           FAUCET_ASSET_DEFINITION_ID,
           NumericV1.QuantityValue.parseCanonical(FAUCET_AMOUNT)),
       new AccountFaucetPolicyV1(
           policy.faucetAuthority(),
+          policy.faucetAuthorityPublicKey(),
           otherAssetDefinition(),
           NumericV1.QuantityValue.parseCanonical(FAUCET_AMOUNT)),
       new AccountFaucetPolicyV1(
           policy.faucetAuthority(),
+          policy.faucetAuthorityPublicKey(),
           FAUCET_ASSET_DEFINITION_ID,
           NumericV1.QuantityValue.parseCanonical("6"))
     };
@@ -433,6 +446,7 @@ public final class PreparedTransactionSignatureFixtureTests {
     assertTrue(
         AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
             string(vector, "signer_account_id"),
+            string(vector, "signer_public_key"),
             PreparedTransactionSignatureV1.digest(transcript),
             responseSignature));
   }

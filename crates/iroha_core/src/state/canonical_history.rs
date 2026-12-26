@@ -5,7 +5,10 @@ mod read_budget;
 pub use read_budget::CanonicalHistoryReadBudget;
 
 use iroha_allocation::AllocationBudget;
-use iroha_data_model::block::SharedSignedBlock;
+use iroha_data_model::{
+    block::{ReservedSharedSignedBlock, SharedSignedBlock},
+    sumeragi_finality::MeasuredBlockWire,
+};
 use std::num::NonZeroUsize;
 
 use iroha_crypto::HashOf;
@@ -132,6 +135,7 @@ pub struct CanonicalHistorySource<'a> {
     block_hashes: &'a dyn super::BlockHashRead,
     tip: Option<super::NativeExecutionTip>,
     budget: AllocationBudget,
+    parent_service: bool,
 }
 
 /// Where a descending walk starts: the original tip or a verified checkpoint.
@@ -235,7 +239,11 @@ impl<'a> CanonicalHistorySource<'a> {
     }
 
     /// Bind physical source allocations to an already admitted off-chain request.
-    pub(crate) fn with_frame_pool(mut self, budget: &AllocationBudget) -> Self {
+    ///
+    /// A warm body retains its original backing. The captured height, hashes
+    /// and native tip stay fixed when binding a cold read to this pool.
+    #[must_use]
+    pub fn with_frame_pool(mut self, budget: &AllocationBudget) -> Self {
         self.budget = budget.clone();
         self
     }
@@ -257,7 +265,15 @@ impl<'a> CanonicalHistorySource<'a> {
             block_hashes,
             tip,
             budget,
+            parent_service: false,
         }
+    }
+
+    /// Only the native parent-service walk may lend a matching, already
+    /// funded graph. Off-chain requests retain their own decode and custody.
+    pub(crate) fn for_parent_service(mut self) -> Self {
+        self.parent_service = true;
+        self
     }
 
     /// Return the committed height captured by this immutable source.
@@ -345,7 +361,11 @@ impl<'a> CanonicalHistorySource<'a> {
         mut before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
     ) -> Result<iroha_data_model::block::SharedSignedBlock, ExecutionAttemptError<QueryExecutionFail>>
     {
-        self.block_with_original_admission(height, None, &mut before_read)
+        self.block_with_original_admission(height, None, &mut before_read, |shell, bytes| {
+            let block = iroha_data_model::block::decode_framed_signed_block(bytes)?;
+            Ok(shell.initialize(block).into())
+        })
+        .map(MeasuredBlockWire::into_block)
     }
 
     /// One shared canonical loader, optionally retaining the consumer's actual
@@ -355,8 +375,11 @@ impl<'a> CanonicalHistorySource<'a> {
         height: NonZeroUsize,
         original: Option<&mut crate::kura::NativeFrameRead<'_>>,
         mut before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
-    ) -> Result<iroha_data_model::block::SharedSignedBlock, ExecutionAttemptError<QueryExecutionFail>>
-    {
+        decode: impl FnOnce(
+            ReservedSharedSignedBlock,
+            &[u8],
+        ) -> Result<MeasuredBlockWire, norito::core::DecodeAttemptError>,
+    ) -> Result<MeasuredBlockWire, ExecutionAttemptError<QueryExecutionFail>> {
         let expected = self
             .expected_hash(height)
             .map_err(QueryExecutionFail::CanonicalHistory)?;
@@ -395,7 +418,7 @@ impl<'a> CanonicalHistorySource<'a> {
             .ok_or_else(missing)?;
         // Keep the two archive borrows independent; selecting a mutable handle
         // must not equate the descriptor's lifetime with this captured State view.
-        let mut read = |source: &mut crate::kura::NativeFrameRead<'_>| {
+        let read = |source: &mut crate::kura::NativeFrameRead<'_>| {
             let wire_len = source.wire_len();
             before_read(1, wire_len)?;
             let shell = SharedSignedBlock::reserve(&self.budget)
@@ -404,13 +427,16 @@ impl<'a> CanonicalHistorySource<'a> {
                 .read_original(wire_len, &self.budget)
                 .map_err(storage_error)?
                 .ok_or_else(missing)?;
-            let block = iroha_data_model::block::decode_framed_signed_block(&bytes)
-                .map_err(canonical_source_error)?;
-            authenticate_canonical_block(height, expected, Some(shell.initialize(block))).map_err(
+            // The parent reader may release this prepaid shell in favor of
+            // an identical paid graph. Retire the source before admission of
+            // any receipt verification slot.
+            let frame = decode(shell, &bytes).map_err(canonical_source_error)?;
+            authenticate_canonical_block(height, expected, Some(frame.block().clone())).map_err(
                 |error| {
                     ExecutionAttemptError::Rejected(QueryExecutionFail::CanonicalHistory(error))
                 },
-            )
+            )?;
+            Ok(frame)
         };
         match original {
             Some(original) if original.same_original_slot(&source) => read(original),
@@ -804,8 +830,23 @@ impl<'a> CanonicalHistorySource<'a> {
                 } else {
                     None
                 };
-                let block =
-                    self.block_with_original_admission(index, original, &mut before_read)?;
+                let block = self.block_with_original_admission(
+                    index,
+                    original,
+                    &mut before_read,
+                    |shell, wire| {
+                        if self.parent_service {
+                            self.kura.parent_frames.decode(
+                                shell,
+                                wire,
+                                &self.budget,
+                                self.kura.resident_parent(index),
+                            )
+                        } else {
+                            MeasuredBlockWire::decode(shell, wire)
+                        }
+                    },
+                )?;
                 let receipt = crate::sumeragi::certified_chain::AdmittedCommittedBlock::read(
                     block,
                     source_height,

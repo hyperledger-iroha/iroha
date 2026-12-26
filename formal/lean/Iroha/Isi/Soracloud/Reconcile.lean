@@ -11,11 +11,35 @@ namespace Iroha.Isi.Soracloud
 /-- `SoraInrouHostCapabilityRecordV1::validate`. -/
 def Host.valid (h : Host) : Bool :=
   h.fmtOk && h.isas.length == 1 && decide (0 < h.advertisedAt) &&
-  decide (h.advertisedAt < h.heartbeatExpires) && h.capacity == 1 && decide (260 ≤ h.maxCpu) &&
+  decide (h.advertisedAt ≤ h.heartbeatExpires) &&
+  decide (h.heartbeatExpires ≤ h.advertisedAt + maxAdvertMs) && h.capacity == 1 &&
+  decide (260 ≤ h.maxCpu) &&
   decide (402653184 ≤ h.maxMemory) && decide (4096 ≤ h.maxStorage)
 
 /-- `can_host_replicas_at`. -/
-def Host.canHost (h : Host) (now : Nat) : Bool := h.valid && decide (now < h.heartbeatExpires)
+def Host.canHost (h : Host) (now : Nat) : Bool := h.valid && h.activeAt now
+
+theorem Host.withdraw_ended (h : Host) (now : Nat) : h.withdraw.canHost now = false := by
+  simp [Host.canHost, Host.activeAt, Host.withdrawn, Host.withdraw]
+
+theorem Host.valid_bound {h : Host} (hv : h.valid = true) :
+    h.heartbeatExpires ≤ h.advertisedAt + maxAdvertMs := by
+  simp only [Host.valid, Bool.and_eq_true, decide_eq_true_eq] at hv
+  exact hv.1.1.1.1.2
+
+/-- When a watermark lapses, every advert that it refused has expired as well. -/
+theorem Host.lapsed_covers {x y : Host} {now : Nat} (hy : y.lapsed now = true)
+    (hx : x.valid = true) (hle : x.advertisedAt ≤ y.advertisedAt) : x.activeAt now = false := by
+  have hb := Host.valid_bound hx
+  simp only [Host.lapsed, decide_eq_true_eq] at hy
+  simp only [Host.activeAt, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  exact Or.inr (by omega)
+
+theorem Host.active_unlapsed {h : Host} {now : Nat} (hv : h.valid = true)
+    (ha : h.activeAt now = true) : h.lapsed now = false := by
+  cases hl : h.lapsed now with
+  | false => rfl
+  | true => rw [Host.lapsed_covers hl hv (Nat.le_refl _)] at ha; cases ha
 
 structure Usage where
   replicas : Nat := 0
@@ -60,7 +84,13 @@ def Host.supports (h : Host) (b : Bundle) (u : Usage) (now : Nat) : Option (Opti
 
 def Bundle.allows (b : Bundle) (a : AccountId) (peer : Nat) : Bool := b.targets.contains (a, peer)
 
-/-- Host adverts that survive the stale sweep. -/
+/-- The stored adverts after the sweep. An ended advert stays as the watermark that refuses delayed
+adverts until every one of them has expired. A host without its peer binding must advertise again. -/
+def State.sweptHosts (s : State) : List Host :=
+  (s.inrou.hosts.filter fun h => !h.lapsed s.env.nowMs).map fun h =>
+    if s.env.peerBound h.validator h.peer = true then h else h.withdraw
+
+/-- The swept adverts that may host replicas. -/
 def State.liveHosts (s : State) : List Host :=
   s.inrou.hosts.filter fun h => h.canHost s.env.nowMs && s.env.peerBound h.validator h.peer
 
@@ -77,23 +107,25 @@ structure Ctx where
   dep : Deployment
   bundle : Bundle
   lease : Lease
+  serving : Bool
   prev : List Placement
 
-/-- One deployment's context: `some none` when it is not an actively leased Inrou service. -/
+/-- Every unexpired Inrou lease retains its original host reservations.
+Only a serving lease can make those slots available or select new ones. -/
 def State.context (s : State) (d : Deployment) : Option (Option Ctx) :=
-  match d.leaseActive s.env.height with
-  | none => none
-  | some false => some none
-  | some true =>
-    match d.lease with
+  match d.lease with
+  | none => some none
+  | some l =>
+    if l.expires ≤ s.env.height then some none else
+    match d.leaseActive s.env.height with
     | none => none
-    | some l =>
+    | some serving =>
       if d.active.isSome then none else
       match s.svc.revisions d.service d.version with
       | none => none
       | some b =>
         if b.runtime ≠ .inrou ∨ b.plane ≠ .http then some none
-        else some (some ⟨d, b, l, match s.inrou.placements (d.service, d.version) with
+        else some (some ⟨d, b, l, serving, match s.inrou.placements (d.service, d.version) with
           | some r => r.placements
           | none => []⟩)
 
@@ -110,12 +142,16 @@ def Ctx.retained (c : Ctx) : List Placement :=
 def reserveAll (cs : List Ctx) (m : UsageMap) : Option UsageMap :=
   cs.foldlM (fun m c => c.retained.foldlM (fun m p => reserveOne m p.validator c.bundle) m) m
 
+/-- Iterate the manifest's bounded, distinct targets and look up each live advert.
+The host table is keyed by validator and the signed peer must match. -/
+def State.targetHosts (s : State) (b : Bundle) : List Host :=
+  b.targets.filterMap fun target =>
+    (s.liveHosts.find? (·.validator == target.1)).filter (·.peer == target.2)
+
 /-- `eligible_validator_count`. -/
 def State.eligibleCount (s : State) (b : Bundle) : Option Nat :=
-  s.liveHosts.foldlM (fun n h =>
-    if b.allows h.validator h.peer && s.env.peerBound h.validator h.peer then
-      (h.supports b {} s.env.nowMs).map fun r => if r.isSome then n + 1 else n
-    else some n) 0
+  (s.targetHosts b).foldlM (fun n h =>
+    (h.supports b {} s.env.nowMs).map fun r => if r.isSome then n + 1 else n) 0
 
 structure Cand where
   host : Host
@@ -130,10 +166,8 @@ def Cand.better (a b : Cand) : Bool :=
 /-- The preferred candidate host for one slot, or none. -/
 def State.best (s : State) (c : Ctx) (slot : Nat) (m : UsageMap) (used : List AccountId) :
     Option (Option Cand) :=
-  s.liveHosts.foldlM (fun acc h =>
+  (s.targetHosts c.bundle).foldlM (fun acc h =>
     if used.contains h.validator then some acc
-    else if !c.bundle.allows h.validator h.peer then some acc
-    else if !s.env.peerBound h.validator h.peer then some acc
     else (h.supports c.bundle (m h.validator) s.env.nowMs).map fun r =>
       match r with
       | none => acc
@@ -167,14 +201,14 @@ def State.selectSlot (s : State) (c : Ctx) (slot : Nat) (st : Slots) : Option Sl
 def Ctx.previous (c : Ctx) (slot : Nat) : Option Placement :=
   (c.prev.find? (·.slot == slot)).filter (·.leaseStarted == c.lease.started)
 
-/-- Keep the exact host of a retained slot, otherwise select one. -/
+/-- Retain the exact host. Inactive leases cannot acquire a new slot. -/
 def State.fillSlot (s : State) (c : Ctx) (reserved : UsageMap) (st : Slots) (slot : Nat) :
     Option Slots :=
   match c.previous slot with
   | some p =>
-    let p' := { p with available := s.exactEligible c.bundle p (reserved p.validator) }
+    let p' := { p with available := c.serving && s.exactEligible c.bundle p (reserved p.validator) }
     some ⟨st.usage, st.used ++ [p.validator], st.placed ++ [p']⟩
-  | none => s.selectSlot c slot st
+  | none => if c.serving then s.selectSlot c slot st else some st
 
 /-- `SoraInrouServicePlacementRecordV1::validate` (numeric and uniqueness part). -/
 def PlacementRecord.valid (r : PlacementRecord) : Bool :=
@@ -185,14 +219,31 @@ def PlacementRecord.valid (r : PlacementRecord) : Bool :=
     decide (0 < p.leaseStarted)) &&
   decide (r.placements.map (·.validator)).Nodup && decide (r.placements.map (·.peer)).Nodup
 
+/-- `record_inrou_service_placement` keeps the previous timestamp when only time changed.
+The diagnostic string is a function of the counts and placements. -/
+def State.reconciliationTime (s : State) (r : PlacementRecord) : Nat :=
+  match s.inrou.placements (r.service, r.version) with
+  | some prev =>
+    if prev = { r with reconciledAt := prev.reconciledAt } then prev.reconciledAt else r.reconciledAt
+  | none => r.reconciledAt
+
+theorem unchanged_placement_time {s : State} {r prev : PlacementRecord}
+    (h : s.inrou.placements (r.service, r.version) = some prev)
+    (he : prev = { r with reconciledAt := prev.reconciledAt }) :
+    s.reconciliationTime r = prev.reconciledAt := by
+  unfold State.reconciliationTime
+  rw [h]
+  exact if_pos he
+
 /-- One service: fill slots `1..=replicas` and build the record. -/
 def State.placeService (s : State) (reserved : UsageMap) (m : UsageMap) (c : Ctx) :
     Option (UsageMap × PlacementRecord) := do
-  let eligible ← s.eligibleCount c.bundle
+  let eligible ← (if c.serving then s.eligibleCount c.bundle else some 0)
   let st ← (List.range' 1 c.bundle.replicas).foldlM (s.fillSlot c reserved) ⟨m, [], []⟩
-  return (st.usage, { service := c.dep.service, version := c.dep.version
-                      desired := c.bundle.replicas, eligible := eligible, placements := st.placed
-                      reconciledAt := max s.env.nowMs 1 })
+  let r : PlacementRecord :=
+    { service := c.dep.service, version := c.dep.version, desired := c.bundle.replicas
+      eligible := eligible, placements := st.placed, reconciledAt := max s.env.nowMs 1 }
+  return (st.usage, { r with reconciledAt := s.reconciliationTime r })
 
 def State.placeAll (s : State) (reserved : UsageMap) : List Ctx → UsageMap →
     Option (List PlacementRecord)
@@ -220,7 +271,7 @@ def State.reconcile (s : State) : Option State := do
   let reserved ← reserveAll cs (fun _ => {})
   let rs ← s.placeAll reserved cs reserved
   if rs.all (·.valid) then
-    some { s with inrou := { hosts := s.liveHosts, placements := lookupRecord rs
+    some { s with inrou := { hosts := s.sweptHosts, placements := lookupRecord rs
                              runtime := keepRuntime rs s.inrou.runtime } }
   else none
 

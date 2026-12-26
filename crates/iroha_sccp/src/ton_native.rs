@@ -1051,13 +1051,22 @@ fn ton_parse_pruned_branch(cell: &TonBocCell) -> Option<TonPrunedBranch> {
     })
 }
 
-/// Parse a bounded `BoC` header and cell table, or `None` when it is malformed.
-/// Parse a bounded TON bag of cells, rejecting malformed headers, cells and references.
+/// Parse a bounded single-root TON bag of cells, rejecting malformed headers, cells and references.
 pub fn parse_ton_boc(bytes: &[u8]) -> Option<TonBoc> {
     parse_ton_boc_with(bytes, &Memory::detached())
 }
 
 fn parse_ton_boc_with(bytes: &[u8], memory: &Memory<'_>) -> Option<TonBoc> {
+    parse_ton_boc_with_root_slots(bytes, memory, &mut [0; 1])
+}
+
+// Only discovery reads liteserver pages with multiple roots. The caller's fixed
+// scratch space bounds the root list before allocating any part of the graph.
+fn parse_ton_boc_with_root_slots(
+    bytes: &[u8],
+    memory: &Memory<'_>,
+    root_slots: &mut [usize],
+) -> Option<TonBoc> {
     if bytes.len() < 6 || bytes.len() > TON_MAX_BOC_BYTES || bytes.get(..4)? != TON_BOC_MAGIC {
         return None;
     }
@@ -1083,13 +1092,19 @@ fn parse_ton_boc_with(bytes: &[u8], memory: &Memory<'_>) -> Option<TonBoc> {
     let roots_count = ton_read_sized_uint(bytes, &mut cursor, size_bytes)?;
     let absent_count = ton_read_sized_uint(bytes, &mut cursor, size_bytes)?;
     let total_cells_size = ton_read_sized_uint(bytes, &mut cursor, offset_bytes)?;
-    if cells_count == 0 || cells_count > TON_MAX_BOC_CELLS || roots_count != 1 || absent_count != 0
+    if cells_count > TON_MAX_BOC_CELLS
+        || !(1..=cells_count).contains(&roots_count)
+        || absent_count != 0
     {
         return None;
     }
-    let root = ton_read_sized_uint(bytes, &mut cursor, size_bytes)?;
-    if root >= cells_count {
-        return None;
+    let roots = root_slots.get_mut(..roots_count)?;
+    for index in 0..roots_count {
+        let root = ton_read_sized_uint(bytes, &mut cursor, size_bytes)?;
+        if root >= cells_count || roots[..index].contains(&root) {
+            return None;
+        }
+        roots[index] = root;
     }
     // Every cell needs two descriptor bytes. Bind both the count and optional index
     // to physical input before allocating from either advertised count.
@@ -1105,7 +1120,7 @@ fn parse_ton_boc_with(bytes: &[u8], memory: &Memory<'_>) -> Option<TonBoc> {
     if cells_count > total_cells_size / 2 || expected_bytes != bytes.len() {
         return None;
     }
-    let roots = memory.copy(&[root])?;
+    let roots = memory.copy(roots)?;
     let index_offsets = if has_index {
         let mut offsets = memory.buffer(cells_count)?;
         let mut previous = 0_usize;
@@ -1476,7 +1491,9 @@ pub fn ton_sccp_transfer_payload_v1(
     let message = ton_transaction_out_message(&boc, transaction, message_index)?;
     match ton_parse_sccp_ext_out(&boc, message, &minter)? {
         TonSccpEventV1::TransferToTaira { payload, .. } => Some(payload),
-        TonSccpEventV1::Finalized { .. } | TonSccpEventV1::Voided { .. } => None,
+        TonSccpEventV1::Finalized { .. }
+        | TonSccpEventV1::Rotation { .. }
+        | TonSccpEventV1::Voided { .. } => None,
     }
 }
 
@@ -2707,9 +2724,26 @@ fn ton_hashmap_aug_e_root(
 
 #[derive(Clone, Copy, Debug)]
 struct TonParsedTransaction {
+    now: u32,
     out_message_count: u16,
     auxiliary_index: usize,
     description_index: usize,
+}
+
+// An account walk also visits transactions with no outputs, or with an
+// inactive account. Neither can supply a settlement event. Malformed rows
+// must still stop the walk before it advances its cursor.
+struct TonAccountTransaction {
+    previous_hash: H256,
+    previous_lt: u64,
+    active: bool,
+    transaction: TonParsedTransaction,
+}
+
+impl TonAccountTransaction {
+    fn for_event(self) -> Option<TonParsedTransaction> {
+        (self.active && self.transaction.out_message_count != 0).then_some(self.transaction)
+    }
 }
 
 fn ton_parse_transaction(
@@ -2718,6 +2752,15 @@ fn ton_parse_transaction(
     expected_account: H256,
     expected_lt: u64,
 ) -> Option<TonParsedTransaction> {
+    ton_account_transaction(boc, transaction_index, expected_account, expected_lt)?.for_event()
+}
+
+fn ton_account_transaction(
+    boc: &TonBoc,
+    transaction_index: usize,
+    expected_account: H256,
+    expected_lt: u64,
+) -> Option<TonAccountTransaction> {
     let index = ton_virtual_root_index(boc, transaction_index)?;
     let cell = boc.cells.get(index)?;
     (ton_cell_type(cell)? == TonCellType::Ordinary).then_some(())?;
@@ -2731,21 +2774,18 @@ fn ton_parse_transaction(
     if logical_time != expected_lt || logical_time == 0 {
         return None;
     }
-    reader.read_h256()?; // previous transaction hash
+    let previous_hash = reader.read_h256()?;
     let previous_logical_time = reader.read_u64(64)?;
     if previous_logical_time >= logical_time {
         return None;
     }
-    reader.read_u64(32)?; // now
+    let now = u32::try_from(reader.read_u64(32)?).ok()?;
     let out_message_count = u16::try_from(reader.read_u64(15)?).ok()?;
-    if out_message_count == 0 || out_message_count > 512 {
+    if out_message_count > 512 {
         return None;
     }
     let original_status = u8::try_from(reader.read_u64(2)?).ok()?;
     let end_status = u8::try_from(reader.read_u64(2)?).ok()?;
-    if original_status != 2 || end_status != 2 {
-        return None;
-    }
     let auxiliary_index = reader.read_ref()?;
     ton_skip_currency_collection(&mut reader)?;
     let state_update = reader.read_ref()?;
@@ -2764,10 +2804,16 @@ fn ton_parse_transaction(
     if !update_reader.exhausted() || !nonzero(&old_account_hash) || !nonzero(&new_account_hash) {
         return None;
     }
-    Some(TonParsedTransaction {
-        out_message_count,
-        auxiliary_index,
-        description_index,
+    Some(TonAccountTransaction {
+        previous_hash,
+        previous_lt: previous_logical_time,
+        active: original_status == 2 && end_status == 2,
+        transaction: TonParsedTransaction {
+            now,
+            out_message_count,
+            auxiliary_index,
+            description_index,
+        },
     })
 }
 
@@ -3015,6 +3061,8 @@ const TON_MC_STATE_EXTRA_CONSTRUCTOR: u16 = 0xcc26;
 const TON_SCCP_TRANSFER_TO_TAIRA_OP: u32 = 0x5343_5454;
 const TON_SCCP_FINALIZED_OP: u32 = 0x5343_464e;
 const TON_SCCP_VOIDED_OP: u32 = 0x5343_564f;
+const TON_SCCP_ROTATED_OP: u32 = 0x5343_5252;
+const TON_SCCP_CHECKPOINTED_OP: u32 = 0x5343_4b4e;
 const TON_SNAKE_CHUNK_BYTES: usize = 127;
 const TON_MAX_SNAKE_BYTES: usize = 4 * 1024;
 
@@ -3091,6 +3139,21 @@ pub struct TonShardHeaderV1 {
 /// An SCCP external-out message of the minter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TonSccpEventV1<P = Vec<u8>> {
+    /// `sccp_committee_rotated` following its minter's installing `sccp_checkpointed`.
+    Rotation {
+        /// Installed successor generation.
+        generation: u64,
+        /// Installed committee root.
+        committee_root: H256,
+        /// Destination trust deadline.
+        until_ms: u64,
+        /// Height immediately after the handoff.
+        start_height: u64,
+        /// Recorded handoff header identifier.
+        checkpoint_id: H256,
+        /// The transaction's authenticated `now` in milliseconds.
+        source_time_ms: u64,
+    },
     /// `SccpFinalizedEvent`, whose amount is bound by the original payload preimage.
     Finalized {
         /// Finalized message identity.
@@ -3125,6 +3188,21 @@ pub enum TonSccpEventV1<P = Vec<u8>> {
 impl TonSccpEventV1<Buffer<u8>> {
     fn into_detached(self) -> Option<TonSccpEventV1> {
         Some(match self {
+            Self::Rotation {
+                generation,
+                committee_root,
+                until_ms,
+                start_height,
+                checkpoint_id,
+                source_time_ms,
+            } => TonSccpEventV1::Rotation {
+                generation,
+                committee_root,
+                until_ms,
+                start_height,
+                checkpoint_id,
+                source_time_ms,
+            },
             Self::Finalized { message_id, nonce } => {
                 TonSccpEventV1::Finalized { message_id, nonce }
             }
@@ -3615,6 +3693,46 @@ fn ton_parse_sccp_event_body_with(
     body.exhausted().then_some(event)
 }
 
+/// Read the adjacent external-out pair from a single proven transaction. Every
+/// installation, including a cached handoff, must carry its own minter's checkpoint.
+fn ton_parse_sccp_rotation(
+    boc: &TonBoc,
+    transaction: TonParsedTransaction,
+    message_index: u16,
+    minter: &H256,
+    mut rotation: TonBitReader<'_>,
+) -> Option<TonSccpEventV1<Buffer<u8>>> {
+    let generation = rotation.read_u64(64)?;
+    let committee_root = rotation.read_h256()?;
+    let until_ms = rotation.read_u64(64)?;
+    let start_height = rotation.read_u64(64)?;
+    if !rotation.exhausted() || generation < 2 || !nonzero(&committee_root) || until_ms == 0 {
+        return None;
+    }
+    let previous = ton_transaction_out_message(boc, transaction, message_index.checked_sub(1)?)?;
+    let mut checkpoint = ton_sccp_ext_out_body(boc, previous, minter)?;
+    if checkpoint.read_u64(32)? != u64::from(TON_SCCP_CHECKPOINTED_OP) {
+        return None;
+    }
+    let height = checkpoint.read_u64(64)?;
+    let checkpoint_id = checkpoint.read_h256()?;
+    if !checkpoint.exhausted()
+        || height == 0
+        || height.checked_add(1)? != start_height
+        || !nonzero(&checkpoint_id)
+    {
+        return None;
+    }
+    Some(TonSccpEventV1::Rotation {
+        generation,
+        committee_root,
+        until_ms,
+        start_height,
+        checkpoint_id,
+        source_time_ms: u64::from(transaction.now) * 1_000,
+    })
+}
+
 /// The transaction reference of `account` at `lt` in a block's `account_blocks`, possibly a
 /// pruned branch: its (merkle-opened) cell index.
 fn ton_transaction_ref_in_block(
@@ -3723,8 +3841,15 @@ pub fn ton_open_sccp_event_with(
     }
     let message = ton_transaction_out_message(&tx_boc, transaction, message_index)
         .ok_or(TonNativeSourceError::InvalidOutboundMessage)?;
-    ton_parse_sccp_ext_out_with(&tx_boc, message, &minter, memory)
-        .ok_or(TonNativeSourceError::InvalidOutboundMessage)
+    let invalid_message = TonNativeSourceError::InvalidOutboundMessage;
+    let body = ton_sccp_ext_out_body(&tx_boc, message, &minter).ok_or(invalid_message)?;
+    let mut selected = body.clone();
+    if selected.read_u64(32) == Some(u64::from(TON_SCCP_ROTATED_OP)) {
+        ton_parse_sccp_rotation(&tx_boc, transaction, message_index, &minter, selected)
+    } else {
+        ton_parse_sccp_event_body_with(&tx_boc, body, memory)
+    }
+    .ok_or(invalid_message)
 }
 
 #[cfg(test)]
@@ -5231,6 +5356,30 @@ mod tests {
             0x00,
         ];
         assert_eq!(parse_ton_boc(&excessive_cells), None);
+    }
+
+    #[test]
+    fn discovery_root_slots_bound_the_list_before_charging_the_caller() {
+        // An indexed two-root graph. The roots are in reverse physical order.
+        let wire = [
+            0xb5, 0xee, 0x9c, 0x72, 0x81, 1, 2, 2, 0, 5, 1, 0, 2, 5, 0, 0, 0, 2, 9,
+        ];
+        let graph = parse_ton_boc_with_root_slots(&wire, &Memory::detached(), &mut [0; 2]).unwrap();
+        assert_eq!(graph.roots.as_slice(), &[1, 0]);
+        assert!(parse_ton_boc(&wire).is_none());
+        assert!(ton_boc_single_root_hash_v1(&wire).is_none());
+
+        let budget = iroha_allocation::AllocationBudget::new(0);
+        let memory = Memory::admitted(&budget);
+        assert!(parse_ton_boc_with(&wire, &memory).is_none());
+        for (position, value) in [(7, 0), (7, 3), (10, 2), (11, 1)] {
+            let mut invalid = wire;
+            invalid[position] = value;
+            assert!(parse_ton_boc_with_root_slots(&invalid, &memory, &mut [0; 2]).is_none());
+        }
+        assert!(memory.take_refusal().is_none());
+        assert!(parse_ton_boc_with_root_slots(&wire, &memory, &mut [0; 2]).is_none());
+        assert!(memory.take_refusal().is_some());
     }
 
     #[test]

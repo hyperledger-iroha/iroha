@@ -7,7 +7,7 @@ use ivm::{
     IvmProfileId,
     pointer_abi::{PointerType, encode_tlv},
 };
-use ivm_abi::baseline::{
+use ivm_abi::{
     encoding::wide,
     instruction::wide::{arithmetic, control, memory},
 };
@@ -18,15 +18,15 @@ fn image(template: &[u8], addr: &ContractAddress) -> Result<Vec<u8>> {
     let entry = encode_tlv(PointerType::Blob, b"run")?;
     let mut out = makoto_contract_fixture::with_literals(template, &[&address, &entry])?;
     for op in [
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS),
+        wide::encode_scall(ivm::syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS),
         wide::encode_ri(arithmetic::ADDI, 5, 10, 0),
         wide::encode_literal(memory::LDLIT, 11, 0),
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_TLV_EQ),
+        wide::encode_scall(ivm::syscalls::SYSCALL_TLV_EQ),
         wide::encode_rr(arithmetic::SEQ, 7, 10, 0),
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_SYSVAR_ENTRYPOINT),
+        wide::encode_scall(ivm::syscalls::SYSCALL_SYSVAR_ENTRYPOINT),
         wide::encode_ri(arithmetic::ADDI, 6, 10, 0),
         wide::encode_literal(memory::LDLIT, 11, 1),
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_TLV_EQ),
+        wide::encode_scall(ivm::syscalls::SYSCALL_TLV_EQ),
         wide::encode_rr(arithmetic::SEQ, 8, 10, 0),
         wide::encode_rr(arithmetic::OR, 7, 7, 8),
         wide::encode_store(memory::STORE64, 12, 7, 0),
@@ -36,7 +36,7 @@ fn image(template: &[u8], addr: &ContractAddress) -> Result<Vec<u8>> {
     ] {
         out.extend(op.to_le_bytes());
     }
-    ivm::verify_contract_artifact_for_profile(&out, IvmProfileId::BASELINE_ABI_V1)?;
+    ivm::verify_contract_artifact_for_profile(&out, IvmProfileId::C10_ABI_V1)?;
     Ok(out)
 }
 fn main() -> Result<()> {
@@ -127,10 +127,9 @@ mod tests {
             .unwrap();
         let i = image(&t, &a).unwrap();
         assert!(i.windows(60).any(|w| w == a.as_str().as_bytes()));
-        assert!(
-            i.windows(4).any(|w| w
-                == wide::encode_syscallx(ivm::syscalls::SYSCALL_SYSVAR_ENTRYPOINT).to_le_bytes())
-        );
+        assert!(i.windows(4).any(
+            |w| w == wide::encode_scall(ivm::syscalls::SYSCALL_SYSVAR_ENTRYPOINT).to_le_bytes()
+        ));
         assert!(image(b"", &a).is_err());
     }
 }

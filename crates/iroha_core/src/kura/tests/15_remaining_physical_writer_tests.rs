@@ -23,6 +23,13 @@ fn physical_debug_dump_counts_each_actual_append_including_identical_lines() {
     let once = metadata_physical_assert_actual(&kura);
     let line = fs::read(&path).unwrap();
     assert!(!line.is_empty());
+    #[cfg(windows)]
+    assert_eq!(
+        iroha_fs::read_private(&path, line.len())
+            .unwrap()
+            .as_slice(),
+        line.as_slice()
+    );
     assert_eq!(
         once[ResourceFamily::StorageBytes as usize].storage_bytes
             - before[ResourceFamily::StorageBytes as usize].storage_bytes,

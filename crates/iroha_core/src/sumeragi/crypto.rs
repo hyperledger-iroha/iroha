@@ -1,14 +1,6 @@
-//! Production cryptography of the Sumeragi driver (`specs/sumeragi.md` §1, §3.4, §12.1): the
-//! chain hash `H` is [`iroha_crypto::Hash`] (32 bytes, least significant bit set, DECISIONS #4),
-//! signatures are BLS-normal (48-byte G1 keys, 96-byte G2 signatures), and the node signs with its
-//! key pair through the allowlisted SHA-256/DST_SIG consensus suite. Generic signatures
-//! cannot authenticate consensus messages.
-//!
-//! Aggregate verification is rogue-key safe only for keys whose proof of possession (`PoP`)
-//! verified. [`BlsCrypto`] therefore verifies a committee key's `PoP` once, when the height
-//! schedule admits the key ([`BlsCrypto::admit`], [`BlsCrypto::admit_committee`]), keeps the
-//! parsed key, and refuses every aggregate that names a key it has not admitted (fail closed).
-//! Individual signatures need no `PoP` and verify under any well-formed BLS-normal key.
+//! Native Sumeragi cryptography for uniform ML-DSA-65 or BLS-normal committees.
+//! Committee keys and proofs are admitted before aggregate verification. Detached
+//! ML-DSA votes retain committee order and never enter the BLS pairing relation.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -20,7 +12,7 @@ use iroha_crypto::{
 };
 use iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1;
 use iroha_sumeragi::{
-    crypto::{AggregationError, Crypto, Signer, SigningError},
+    crypto::{AggregationError, AvailabilityWorkers, Crypto, Signer, SigningError, mldsa},
     types::{AggregateSignature, Hash32, PublicKey, Signature},
 };
 use parking_lot::{Mutex, RwLock};
@@ -54,6 +46,9 @@ pub(super) fn query_committee_allocation_bytes(
 ) -> Result<usize, QueryCommitteeError> {
     query_committee_layout_bytes(
         members.len(),
+        !members.first().is_some_and(|member| {
+            member.validator.public_key().try_algorithm() == Ok(Algorithm::MlDsa)
+        }),
         members.iter().map(|member| {
             let key = member.validator.public_key();
             (
@@ -64,39 +59,39 @@ pub(super) fn query_committee_allocation_bytes(
     )
 }
 
-/// The same constructor's backing for the largest valid native BLS-normal roster.
-/// This retained-layout bound neither validates keys nor grants authority to the
-/// constructor's original admission callback.
+/// High water across uniform native committees. Only BLS readers need pairing scratch.
 pub(super) fn maximum_query_committee_allocation_bytes() -> Option<usize> {
     let count = iroha_data_model::sumeragi::epoch::MAX_VALIDATORS;
-    query_committee_layout_bytes(
-        count,
-        std::iter::repeat_n(
-            (
-                consensus::PUBLIC_KEY_LEN,
-                consensus::PUBLIC_KEY_LEN.checked_add(std::mem::size_of::<u8>())?,
-            ),
+    let demand = |width: usize, pairing| {
+        query_committee_layout_bytes(
             count,
-        ),
+            pairing,
+            std::iter::repeat_n((width, width + 1), count),
+        )
+        .ok()
+    };
+    Some(
+        demand(iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES, false)?
+            .max(demand(consensus::PUBLIC_KEY_LEN, true)?),
     )
-    .ok()
 }
 
 fn query_committee_layout_bytes(
     count: usize,
+    pairing: bool,
     keys: impl Iterator<Item = (usize, usize)>,
 ) -> Result<usize, QueryCommitteeError> {
     let overflow = || query_committee_allocation_failure(usize::MAX);
-    let map =
-        norito::core::owned_btree_allocation_bytes::<PublicKey, Arc<BlsNormalPopVerifiedKey>>(
-            count,
-        )
+    let map = norito::core::owned_btree_allocation_bytes::<PublicKey, Arc<AdmittedKey>>(count)
         .map_err(|_| overflow())?;
-    let credential = norito::core::owned_arc_allocation_bytes::<BlsNormalPopVerifiedKey>()
-        .map_err(|_| overflow())?;
-    let mut bytes = map
-        .checked_add(ConsensusAggregateScratch::<()>::backing_bytes())
-        .ok_or_else(overflow)?;
+    let credential =
+        norito::core::owned_arc_allocation_bytes::<AdmittedKey>().map_err(|_| overflow())?;
+    let mut bytes = if pairing {
+        map.checked_add(ConsensusAggregateScratch::<()>::backing_bytes())
+            .ok_or_else(overflow)?
+    } else {
+        map
+    };
     for (payload_bytes, retained_bytes) in keys {
         bytes = bytes
             .checked_add(payload_bytes)
@@ -127,18 +122,18 @@ fn query_committee_key_error(
 /// Why a key cannot be used as a Sumeragi consensus key.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyError {
-    /// Consensus keys are BLS-normal.
-    #[error("consensus keys must be BLS-normal, not {0}")]
+    /// Consensus keys must be from a supported suite.
+    #[error("unsupported consensus key algorithm {0}")]
     NotBlsNormal(Algorithm),
-    /// The bytes are not a valid BLS-normal public key.
-    #[error("malformed BLS-normal public key: {0}")]
+    /// The bytes are not a valid consensus public key.
+    #[error("malformed consensus public key: {0}")]
     Malformed(String),
     /// The proof of possession does not verify for the key.
     #[error("the proof of possession does not verify: {0}")]
     BadPop(String),
 }
 
-/// The core's key (raw 48-byte compressed G1 point) of a BLS-normal Iroha key.
+/// The raw, canonical public key of a supported validator.
 ///
 /// # Errors
 /// [`KeyError::NotBlsNormal`] for another algorithm, [`KeyError::Malformed`] for a key whose
@@ -147,23 +142,79 @@ pub fn core_key(key: &IrohaPublicKey) -> Result<PublicKey, KeyError> {
     let (algorithm, payload) = key
         .try_to_bytes()
         .map_err(|e| KeyError::Malformed(e.to_string()))?;
-    if algorithm != Algorithm::BlsNormal {
+    if !matches!(algorithm, Algorithm::BlsNormal | Algorithm::MlDsa) {
         return Err(KeyError::NotBlsNormal(algorithm));
+    }
+    let expected = match algorithm {
+        Algorithm::MlDsa => iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES,
+        _ => consensus::PUBLIC_KEY_LEN,
+    };
+    if payload.len() != expected {
+        return Err(KeyError::Malformed("invalid consensus key length".into()));
     }
     PublicKey::new(payload.to_vec()).map_err(|e| KeyError::Malformed(e.to_string()))
 }
 
-/// The Iroha BLS-normal key of a core key (validated: canonical, in the subgroup, not the
-/// identity).
+/// Native keys belong to one of two disjoint validated key widths.
+pub(super) fn validator_algorithm(key: &PublicKey) -> Algorithm {
+    if key.is_mldsa() {
+        Algorithm::MlDsa
+    } else {
+        Algorithm::BlsNormal
+    }
+}
+
+/// Recover the canonical key. The two suites have disjoint key widths.
 ///
 /// # Errors
 /// [`KeyError::Malformed`] for bytes that are not such a key (e.g. from a peer).
 pub fn iroha_key(key: &PublicKey) -> Result<IrohaPublicKey, KeyError> {
-    IrohaPublicKey::from_bytes(Algorithm::BlsNormal, key.as_bytes())
+    IrohaPublicKey::from_bytes(validator_algorithm(key), key.as_bytes())
         .map_err(|e| KeyError::Malformed(e.to_string()))
 }
 
-/// The production [`Crypto`]: `H = iroha_crypto::Hash` and BLS-normal signatures, with the
+#[derive(Debug)]
+enum AdmittedKey {
+    Bls(BlsNormalPopVerifiedKey),
+    MlDsa(IrohaPublicKey),
+}
+impl AdmittedKey {
+    // The query owner admits a diagnostic separately on rejection. Keep this
+    // shared gate allocation-free on bad input, including an invalid proof.
+    fn check(key: IrohaPublicKey, proof: &[u8]) -> Option<Self> {
+        match key.borrowed_parts().ok()?.0 {
+            Algorithm::MlDsa => {
+                iroha_crypto::consensus_pop_verify(&key, proof).ok()?;
+                Some(Self::MlDsa(key))
+            }
+            Algorithm::BlsNormal => BlsNormalPopVerifiedKey::from_owned_uncached(key, proof)
+                .ok()
+                .map(Self::Bls),
+            _ => None,
+        }
+    }
+
+    fn verify(key: IrohaPublicKey, proof: &[u8]) -> Result<Self, KeyError> {
+        Self::check(key, proof)
+            .ok_or_else(|| KeyError::BadPop("invalid proof of possession".into()))
+    }
+
+    fn bls(&self) -> Option<&BlsNormalPopVerifiedKey> {
+        if let Self::Bls(key) = self {
+            Some(key)
+        } else {
+            None
+        }
+    }
+    fn matches_pop(&self, pop: &[u8]) -> bool {
+        match self {
+            Self::Bls(key) => key.proof_of_possession_matches(pop),
+            Self::MlDsa(key) => iroha_crypto::consensus_pop_verify(key, pop).is_ok(),
+        }
+    }
+}
+
+/// The production [`Crypto`] with [`iroha_crypto::Hash`] and the
 /// `PoP`-verified keys admitted by the height schedule. Shared by every thread and instance of
 /// the node (`Send + Sync`). Admission retains credentials only in this explicit owner,
 /// never in the process-wide `PoP` or positive-signature caches. The admitted set holds
@@ -171,8 +222,9 @@ pub fn iroha_key(key: &PublicKey) -> Result<IrohaPublicKey, KeyError> {
 /// hundred bytes each); a key stays admitted, since certificates of old heights still name it.
 #[derive(Debug, Default)]
 pub struct BlsCrypto {
-    admitted: RwLock<BTreeMap<PublicKey, Arc<BlsNormalPopVerifiedKey>>>,
+    admitted: RwLock<BTreeMap<PublicKey, Arc<AdmittedKey>>>,
     aggregate_scratch: Option<Mutex<ConsensusAggregateScratch>>,
+    availability_pool: Option<Arc<rayon::ThreadPool>>,
 }
 
 impl BlsCrypto {
@@ -181,12 +233,25 @@ impl BlsCrypto {
         Self::default()
     }
 
+    /// Use the node's existing State pool for independent RS16 row checks. The pool
+    /// owns no crypto or State handle and no separate threads are created here.
+    pub(crate) fn with_availability_pool(pool: Option<Arc<rayon::ThreadPool>>) -> Self {
+        Self {
+            availability_pool: pool,
+            ..Self::default()
+        }
+    }
+
     /// Construct a request-owned committee after admitting its exact backing.
     pub(crate) fn for_query_committee(
         members: &[ValidatorCommitteeMemberV1],
         admit: &mut dyn FnMut(usize) -> Result<(), ExecutionDeferred>,
     ) -> Result<Self, QueryCommitteeError> {
-        if members.is_empty() || members.len() > iroha_sumeragi::types::MAX_COMMITTEE_SIZE {
+        if members.is_empty()
+            || members.len() > iroha_sumeragi::types::MAX_COMMITTEE_SIZE
+            || (members.len() > iroha_sumeragi::types::MAX_ML_DSA_SIGNATURES
+                && members[0].validator.public_key().try_algorithm() == Ok(Algorithm::MlDsa))
+        {
             return Err(query_committee_key_error(
                 0,
                 "committee size is outside the native bound",
@@ -197,6 +262,7 @@ impl BlsCrypto {
         let demand = query_committee_allocation_bytes(members)?;
         admit(demand)?;
         let mut admitted = BTreeMap::new();
+        let mut suite = None;
         for (index, member) in members.iter().enumerate() {
             let key = member.validator.public_key();
             let (algorithm, payload) = match key.borrowed_parts() {
@@ -210,11 +276,24 @@ impl BlsCrypto {
                     )?);
                 }
             };
-            if algorithm != Algorithm::BlsNormal {
+            if !matches!(algorithm, Algorithm::BlsNormal | Algorithm::MlDsa) {
                 return Err(QueryCommitteeError::Member {
                     index,
                     error: KeyError::NotBlsNormal(algorithm),
                 });
+            }
+            if suite
+                .replace(algorithm)
+                .is_some_and(|previous| previous != algorithm)
+                || (algorithm == Algorithm::MlDsa
+                    && payload.len() != iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
+            {
+                return Err(query_committee_key_error(
+                    index,
+                    "mixed or malformed committee suite",
+                    false,
+                    admit,
+                )?);
             }
             let mut raw = Vec::new();
             raw.try_reserve_exact(payload.len())
@@ -231,12 +310,9 @@ impl BlsCrypto {
                     )?);
                 }
             };
-            let verified = match BlsNormalPopVerifiedKey::from_owned_uncached(
-                key.clone(),
-                &member.proof_of_possession,
-            ) {
-                Ok(verified) => verified,
-                Err((_original, _error)) => {
+            let verified = match AdmittedKey::check(key.clone(), &member.proof_of_possession) {
+                Some(key) => key,
+                None => {
                     return Err(query_committee_key_error(
                         index,
                         "invalid proof of possession",
@@ -247,11 +323,20 @@ impl BlsCrypto {
             };
             admitted.insert(core, Arc::new(verified));
         }
-        let scratch = ConsensusAggregateScratch::new(|_| Ok::<_, core::convert::Infallible>(()))
-            .map_err(|error| QueryCommitteeError::Resource(scratch_construction_error(error)))?;
+        let scratch = if suite == Some(Algorithm::BlsNormal) {
+            Some(Mutex::new(
+                ConsensusAggregateScratch::new(|_| Ok::<_, core::convert::Infallible>(()))
+                    .map_err(|error| {
+                        QueryCommitteeError::Resource(scratch_construction_error(error))
+                    })?,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             admitted: RwLock::new(admitted),
-            aggregate_scratch: Some(Mutex::new(scratch)),
+            aggregate_scratch: scratch,
+            availability_pool: None,
         })
     }
 
@@ -260,7 +345,7 @@ impl BlsCrypto {
     /// Without a request-owned scratch, [`Crypto::verify_aggregate`] and
     /// [`Crypto::verify_aggregate_multi`] use the shared bounded stack pairing context.
     /// An unsupported linked context would reject every valid QC and TC there as a bad
-    /// signature, so node startup calls this before preparing any state.
+    /// signature. Pairing-based nodes check this before preparing state.
     ///
     /// # Errors
     /// The linked context size and the supported stack bound.
@@ -275,7 +360,7 @@ impl BlsCrypto {
     /// original credential. A changed proof is verified again before publication.
     ///
     /// # Errors
-    /// A key that is not BLS-normal, or a `PoP` that does not verify; nothing is admitted.
+    /// Unsupported key or invalid proof of possession. No new admission on failure.
     pub fn admit(&self, key: &IrohaPublicKey, pop: &[u8]) -> Result<PublicKey, KeyError> {
         let core = core_key(key)?;
         if self
@@ -286,8 +371,7 @@ impl BlsCrypto {
         {
             return Ok(core);
         }
-        let verified = BlsNormalPopVerifiedKey::from_owned_uncached(key.clone(), pop)
-            .map_err(|(_, error)| KeyError::BadPop(error.into_error().to_string()))?;
+        let verified = AdmittedKey::verify(key.clone(), pop)?;
         let mut admitted = self.admitted.write();
         if !admitted
             .get(&core)
@@ -307,8 +391,26 @@ impl BlsCrypto {
         members: impl IntoIterator<Item = (&'a IrohaPublicKey, &'a [u8])>,
     ) -> Result<Vec<PublicKey>, (usize, KeyError)> {
         let mut verified = Vec::new();
+        let mut pq = None;
         for (position, (key, pop)) in members.into_iter().enumerate() {
             let core = core_key(key).map_err(|e| (position, e))?;
+            if core.is_mldsa() && position >= iroha_sumeragi::types::MAX_ML_DSA_SIGNATURES {
+                return Err((
+                    position,
+                    KeyError::Malformed(
+                        "ML-DSA committee exceeds the signature bundle bound".into(),
+                    ),
+                ));
+            }
+            if pq
+                .replace(core.is_mldsa())
+                .is_some_and(|p| p != core.is_mldsa())
+            {
+                return Err((
+                    position,
+                    KeyError::Malformed("mixed committee algorithms".into()),
+                ));
+            }
             let existing = {
                 let admitted = self.admitted.read();
                 admitted
@@ -319,11 +421,7 @@ impl BlsCrypto {
             let key = if let Some(existing) = existing {
                 existing
             } else {
-                Arc::new(
-                    BlsNormalPopVerifiedKey::from_owned_uncached(key.clone(), pop).map_err(
-                        |(_, error)| (position, KeyError::BadPop(error.into_error().to_string())),
-                    )?,
-                )
+                Arc::new(AdmittedKey::verify(key.clone(), pop).map_err(|error| (position, error))?)
             };
             verified.push((core, key, pop));
         }
@@ -342,8 +440,8 @@ impl BlsCrypto {
             .collect())
     }
 
-    fn matches_admission(key: &BlsNormalPopVerifiedKey, pop: &[u8]) -> bool {
-        key.proof_of_possession_matches(pop) || cfg!(all(test, sumeragi_core_mutation = "HC126"))
+    fn matches_admission(key: &AdmittedKey, pop: &[u8]) -> bool {
+        key.matches_pop(pop) || cfg!(all(test, sumeragi_core_mutation = "HC126"))
     }
 
     /// Whether `key` was admitted.
@@ -359,15 +457,32 @@ impl BlsCrypto {
 
 // Both native crypto owners use the same allocation-free individual relation and
 // existing signature-formation kernel. The funded read path never forms signatures.
-fn verify_individual(pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+fn verify_individual(
+    pk: &PublicKey,
+    msg: &[u8],
+    sig: &Signature,
+    admitted: Option<&BlsNormalPopVerifiedKey>,
+) -> bool {
+    if pk.is_mldsa() {
+        return mldsa::verify(pk, msg, sig);
+    }
+    let Some(signature) = sig.bls() else {
+        return false;
+    };
     let Some(digest) = ConsensusDigest::from_preimage(msg) else {
         return false;
     };
     let Ok(key) = <&[u8; 48]>::try_from(pk.as_bytes()) else {
         return false;
     };
-    // Single-key verification keeps its original allocation-free relation.
-    consensus::verify_public_key(key, &digest, &sig.0)
+    // Borrow only a point validated for these exact bytes. Both paths run the
+    // same individual signature relation. Unlike aggregates, a single signature
+    // may belong to an unadmitted key and still requires ordinary key validation.
+    if let Some(verified) = admitted.filter(|verified| verified.payload() == key) {
+        consensus::verify(verified, &digest, signature)
+    } else {
+        consensus::verify_public_key(key, &digest, signature)
+    }
 }
 
 // The physical allocator cause stays original; neither refusal becomes a key verdict.
@@ -389,12 +504,48 @@ fn scratch_construction_error(
 fn aggregate_signatures(sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
     // Both owners preserve the local refusal without constructing a sentinel signature
     // or allocating a second input graph.
-    consensus::aggregate(sigs.iter().map(|sig| &sig.0))
-        .map(AggregateSignature)
-        .map_err(|_| AggregationError::Refused)
+    if sigs.iter().any(|sig| sig.bls().is_none()) {
+        return mldsa::aggregate(sigs);
+    }
+    consensus::aggregate(
+        sigs.iter()
+            .map(|sig| sig.bls().expect("all BLS signatures")),
+    )
+    .map(AggregateSignature)
+    .map_err(|_| AggregationError::Refused)
+}
+
+// A verifier can borrow only its configured workers. In particular a caller
+// inside a Rayon job must not yield a job that can hold execution resources.
+fn can_fan_out(pool: Option<&rayon::ThreadPool>) -> bool {
+    pool.is_some_and(|pool| pool.current_num_threads() > 1)
+        && rayon::current_thread_index().is_none()
+}
+
+fn visit_rows(pool: Option<&rayon::ThreadPool>, count: usize, visit: &(dyn Fn(usize) + Sync)) {
+    use rayon::prelude::*;
+    if let Some(pool) = pool.filter(|pool| can_fan_out(Some(pool))) {
+        pool.install(|| (0..count).into_par_iter().for_each(visit));
+    } else {
+        (0..count).for_each(visit);
+    }
+}
+
+impl AvailabilityWorkers for BlsCrypto {
+    fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
+        visit_rows(self.availability_pool.as_deref(), count, visit);
+    }
 }
 
 impl Crypto for BlsCrypto {
+    fn availability_workers(&self) -> Option<&dyn AvailabilityWorkers> {
+        if can_fan_out(self.availability_pool.as_deref()) {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
         Hash32(Hash::new_from_chunks(chunks).into())
     }
@@ -404,13 +555,7 @@ impl Crypto for BlsCrypto {
         // subgroup); reuse it instead of decompressing and re-checking the same
         // 48 bytes for every vote. Unadmitted keys keep the parsing relation.
         let admitted = self.admitted.read().get(pk).map(Arc::clone);
-        admitted.map_or_else(
-            || verify_individual(pk, msg, sig),
-            |key| {
-                ConsensusDigest::from_preimage(msg)
-                    .is_some_and(|digest| consensus::verify(&key, &digest, &sig.0))
-            },
-        )
+        verify_individual(pk, msg, sig, admitted.as_deref().and_then(AdmittedKey::bls))
     }
 
     fn aggregate(&self, sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
@@ -418,11 +563,16 @@ impl Crypto for BlsCrypto {
     }
 
     fn verify_aggregate(&self, pks: &[&PublicKey], msg: &[u8], agg: &AggregateSignature) -> bool {
+        let Some(raw) = agg.bls() else {
+            let admitted = self.admitted.read();
+            return pks.iter().all(|key| admitted.contains_key(*key))
+                && mldsa::verify_aggregate(pks, msg, agg);
+        };
         let Some(digest) = ConsensusDigest::from_preimage(msg) else {
             return false;
         };
         let admitted = self.admitted.read();
-        let lookup = |key: &PublicKey| admitted.get(key).map(AsRef::as_ref);
+        let lookup = |key: &PublicKey| admitted.get(key).and_then(|key| key.bls());
         let Some(input) = AggregateInput::prepare(pks, digest, lookup) else {
             return false;
         };
@@ -431,7 +581,7 @@ impl Crypto for BlsCrypto {
                 consensus::verify_fast_aggregate_iter(
                     input.keys.iter().filter_map(|key| lookup(key)),
                     &input.digest,
-                    &agg.0,
+                    raw,
                 )
             },
             |scratch| input.verify(&mut scratch.lock(), lookup, agg),
@@ -444,7 +594,14 @@ impl Crypto for BlsCrypto {
         agg: &AggregateSignature,
     ) -> bool {
         let admitted = self.admitted.read();
-        let lookup = |key: &PublicKey| admitted.get(key).map(AsRef::as_ref);
+        let Some(raw) = agg.bls() else {
+            return groups
+                .iter()
+                .flat_map(|(keys, _)| keys)
+                .all(|key| admitted.contains_key(*key))
+                && mldsa::verify_aggregate_multi(groups, agg);
+        };
+        let lookup = |key: &PublicKey| admitted.get(key).and_then(|key| key.bls());
         let Some(input) = AggregateGroups::prepare(groups, lookup) else {
             return false;
         };
@@ -455,7 +612,7 @@ impl Crypto for BlsCrypto {
                         ConsensusDigest::from_preimage(message)
                             .map(|digest| (keys.iter().filter_map(move |key| lookup(key)), digest))
                     }),
-                    &agg.0,
+                    raw,
                 )
             },
             |scratch| input.verify(&mut scratch.lock(), lookup, agg),
@@ -487,10 +644,13 @@ impl<'a> AggregateInput<'a> {
         lookup: impl Fn(&PublicKey) -> Option<&'credential BlsNormalPopVerifiedKey> + Copy,
         aggregate: &AggregateSignature,
     ) -> bool {
+        let Some(raw) = aggregate.bls() else {
+            return false;
+        };
         scratch.verify_fast_aggregate(
             self.keys.iter().filter_map(|key| lookup(key)),
             &self.digest,
-            &aggregate.0,
+            raw,
         )
     }
 }
@@ -517,19 +677,21 @@ impl<'a> AggregateGroups<'a> {
         lookup: impl Fn(&PublicKey) -> Option<&'credential BlsNormalPopVerifiedKey> + Copy,
         aggregate: &AggregateSignature,
     ) -> bool {
+        let Some(raw) = aggregate.bls() else {
+            return false;
+        };
         scratch.verify_aggregate_multi(
             self.groups.iter().filter_map(|(keys, message)| {
                 // The same immutable original key owner remains borrowed here.
                 ConsensusDigest::from_preimage(message)
                     .map(|digest| (keys.iter().filter_map(move |key| lookup(key)), digest))
             }),
-            &aggregate.0,
+            raw,
         )
     }
 }
 
-/// The node's consensus [`Signer`] over its BLS-normal key pair: local, non-blocking and
-/// deterministic (BLS signatures are unique for a key and message), as §12.1 requires.
+/// Deterministic signing with the local validator key, including restart replay (§12.1).
 pub struct KeyPairSigner {
     public: PublicKey,
     private: PrivateKey,
@@ -539,7 +701,7 @@ impl KeyPairSigner {
     /// A signer for `key_pair`.
     ///
     /// # Errors
-    /// The key pair is not BLS-normal.
+    /// Unsupported or malformed validator key.
     pub fn new(key_pair: &KeyPair) -> Result<Self, KeyError> {
         Ok(Self {
             public: core_key(key_pair.public_key())?,
@@ -562,6 +724,11 @@ impl Signer for KeyPairSigner {
     }
 
     fn sign(&self, preimage: &[u8]) -> Result<Signature, SigningError> {
+        if self.public.is_mldsa() {
+            let signature = iroha_crypto::consensus_sign_mldsa(&self.private, preimage)
+                .map_err(|_| SigningError::Refused)?;
+            return Signature::from_mldsa(signature.payload()).ok_or(SigningError::InvalidInput);
+        }
         // Refusal is a local fault; it must never become a signature or enter a vote pool.
         #[cfg(all(test, sumeragi_core_mutation = "SC4"))]
         let signed = iroha_crypto::Signature::try_new(&self.private, preimage)
@@ -574,7 +741,6 @@ impl Signer for KeyPairSigner {
 
 #[cfg(test)]
 mod tests {
-    use iroha_crypto::bls_normal_pop_prove;
     use iroha_sumeragi::{
         crypto::{form_qc, form_tc},
         message::{Qc, TimeoutVote, Vote, VoteKind},
@@ -582,6 +748,8 @@ mod tests {
     };
 
     use super::*;
+
+    mod paired;
 
     const I: Hash32 = Hash32([0x42; 32]);
     const EPOCH: EpochId = EpochId {
@@ -606,7 +774,7 @@ mod tests {
     }
 
     fn pop(key_pair: &KeyPair) -> Vec<u8> {
-        bls_normal_pop_prove(key_pair.private_key()).unwrap()
+        iroha_crypto::consensus_pop_prove(key_pair.private_key()).unwrap()
     }
 
     pub(super) fn query_members(pairs: &[KeyPair]) -> Vec<ValidatorCommitteeMemberV1> {
@@ -818,13 +986,17 @@ mod tests {
         let digest = ConsensusDigest::from_preimage(&preimage).unwrap();
         let signature = signer.sign(&preimage).unwrap();
         assert_eq!(
-            signature.0,
+            *signature.bls().unwrap(),
             consensus::sign(pair.private_key(), &digest).unwrap()
         );
         let generic = iroha_crypto::Signature::try_new(pair.private_key(), &preimage).unwrap();
         let generic = Signature(generic.payload().try_into().unwrap());
         assert!(!crypto.verify(&key, &preimage, &generic));
-        assert!(!crypto.verify_aggregate(&[&key], &preimage, &AggregateSignature(generic.0)));
+        assert!(!crypto.verify_aggregate(
+            &[&key],
+            &preimage,
+            &AggregateSignature(*generic.bls().unwrap())
+        ));
         assert!(
             iroha_crypto::Signature::from_bytes(&signature.0)
                 .verify(pair.public_key(), &preimage)
@@ -839,15 +1011,27 @@ mod tests {
         ] {
             assert_eq!(signer.sign(invalid), Err(SigningError::Refused));
             assert!(!crypto.verify(&key, invalid, &signature));
-            assert!(!crypto.verify_aggregate(&[&key], invalid, &AggregateSignature(signature.0)));
+            assert!(!crypto.verify_aggregate(
+                &[&key],
+                invalid,
+                &AggregateSignature(*signature.bls().unwrap())
+            ));
             let groups = [
                 (vec![&key], preimage.clone()),
                 (vec![&key], invalid.to_vec()),
             ];
-            assert!(!crypto.verify_aggregate_multi(&groups, &AggregateSignature(signature.0)));
+            assert!(
+                !crypto.verify_aggregate_multi(
+                    &groups,
+                    &AggregateSignature(*signature.bls().unwrap())
+                )
+            );
         }
         let repeated = [(vec![&key], preimage.clone()), (vec![&key], preimage)];
-        assert!(!crypto.verify_aggregate_multi(&repeated, &AggregateSignature(signature.0)));
+        assert!(
+            !crypto
+                .verify_aggregate_multi(&repeated, &AggregateSignature(*signature.bls().unwrap()))
+        );
     }
 
     /// `H` is `iroha_crypto::Hash`: Blake2b-256 with the least significant bit set.
@@ -1044,7 +1228,7 @@ mod tests {
         let proof = pop(&pair);
         let core = crypto.admit(pair.public_key(), &proof).unwrap();
         let original = Arc::clone(crypto.admitted.read().get(&core).unwrap());
-        let payload = original.payload().as_ptr();
+        let payload = original.bls().expect("BLS fixture").payload().as_ptr();
         for _ in 0..3 {
             assert_eq!(crypto.admit(pair.public_key(), &proof).unwrap(), core);
             let current = Arc::clone(crypto.admitted.read().get(&core).unwrap());
@@ -1052,7 +1236,10 @@ mod tests {
                 Arc::ptr_eq(&original, &current),
                 "exact proof keeps the original credential owner"
             );
-            assert_eq!(current.payload().as_ptr(), payload);
+            assert_eq!(
+                current.bls().expect("BLS fixture").payload().as_ptr(),
+                payload
+            );
         }
         let foreign = key_pair(0x72);
         let foreign_proof = pop(&foreign);
@@ -1378,17 +1565,21 @@ mod tests {
         let digest = ConsensusDigest::from_preimage(&preimage).unwrap();
         let signature = signer.sign(&preimage).unwrap();
         assert_eq!(
-            signature.0,
+            *signature.bls().unwrap(),
             consensus::sign(pair.private_key(), &digest).unwrap()
         );
         assert!(crypto.verify(&key, &preimage, &signature));
         let generic = iroha_crypto::Signature::try_new(pair.private_key(), &preimage).unwrap();
         let retired = Signature(generic.payload().try_into().unwrap());
         assert!(!crypto.verify(&key, &preimage, &retired));
-        assert!(!crypto.verify_aggregate(&[&key], &preimage, &AggregateSignature(retired.0)));
+        assert!(!crypto.verify_aggregate(
+            &[&key],
+            &preimage,
+            &AggregateSignature(*retired.bls().unwrap())
+        ));
         assert!(!crypto.verify_aggregate_multi(
             &[(vec![&key], preimage.clone())],
-            &AggregateSignature(retired.0)
+            &AggregateSignature(*retired.bls().unwrap())
         ));
         assert!(
             iroha_crypto::Signature::from_bytes(&signature.0)
@@ -1405,10 +1596,14 @@ mod tests {
         ] {
             assert_eq!(signer.sign(invalid), Err(SigningError::Refused));
             assert!(!crypto.verify(&key, invalid, &signature));
-            assert!(!crypto.verify_aggregate(&[&key], invalid, &AggregateSignature(signature.0)));
+            assert!(!crypto.verify_aggregate(
+                &[&key],
+                invalid,
+                &AggregateSignature(*signature.bls().unwrap())
+            ));
             assert!(!crypto.verify_aggregate_multi(
                 &[(vec![&key], invalid.to_vec())],
-                &AggregateSignature(signature.0)
+                &AggregateSignature(*signature.bls().unwrap())
             ));
         }
     }
@@ -1454,7 +1649,7 @@ mod tests {
                 .map(|(signer, expected)| {
                     let signature = signer.sign(&preimage).unwrap();
                     assert_eq!(
-                        signature.0.as_slice(),
+                        signature.as_bytes(),
                         bytes(expected),
                         "context {}",
                         row["context"].as_str().unwrap()
@@ -1464,7 +1659,7 @@ mod tests {
                 })
                 .collect();
             let aggregate = crypto.aggregate(&signatures).unwrap();
-            assert_eq!(aggregate.0.as_slice(), bytes(&row["aggregate"]));
+            assert_eq!(aggregate.as_bytes(), bytes(&row["aggregate"]));
             assert!(crypto.verify_aggregate(&keys, &preimage, &aggregate));
             assert!(crypto.verify_aggregate_multi(&[(keys.clone(), preimage)], &aggregate));
         }
@@ -1486,7 +1681,7 @@ mod tests {
         assert!(!crypto.verify_aggregate(
             &[key.public_key()],
             &message,
-            &AggregateSignature(old.0)
+            &AggregateSignature(*old.bls().unwrap())
         ));
         assert!(crypto.verify(key.public_key(), &message, &native));
         let public = iroha_key(key.public_key()).unwrap();
@@ -1504,11 +1699,11 @@ mod tests {
             assert!(!crypto.verify_aggregate(
                 &[key.public_key()],
                 invalid,
-                &AggregateSignature(native.0)
+                &AggregateSignature(*native.bls().unwrap())
             ));
             assert!(!crypto.verify_aggregate_multi(
                 &[(vec![key.public_key()], invalid.to_vec())],
-                &AggregateSignature(native.0)
+                &AggregateSignature(*native.bls().unwrap())
             ));
         }
         // An invalid group may not disappear while a valid group is still accepted.
@@ -1517,7 +1712,7 @@ mod tests {
                 (vec![key.public_key()], message),
                 (vec![key.public_key()], b"invalid".to_vec())
             ],
-            &AggregateSignature(native.0),
+            &AggregateSignature(*native.bls().unwrap()),
         ));
     }
 
@@ -1572,7 +1767,7 @@ mod tests {
             &I.0,
             &fixed.encode(),
             x.as_bytes(),
-            &output.agg_sig.0,
+            output.agg_sig.bls().unwrap(),
             &keys,
         )
         .unwrap();

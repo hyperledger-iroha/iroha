@@ -21,14 +21,18 @@ fn start_intent_path(admitted: &HostAdmission) -> Result<PathBuf> {
         .join(manager_intent_name("start")?))
 }
 
-fn require_no_start_intent(path: &Path) -> Result<()> {
-    require_path_absent(path, "first-boot manager intent")?;
+fn staging_path(path: &Path) -> Result<PathBuf> {
     let name = path
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| eyre!("first-boot manager intent has no filename"))?;
+    Ok(path.with_file_name(format!(".{name}.next")))
+}
+
+fn require_no_start_intent(path: &Path) -> Result<()> {
+    require_path_absent(path, "first-boot manager intent")?;
     require_path_absent(
-        &path.with_file_name(format!(".{name}.next")),
+        &staging_path(path)?,
         "unpublished first-boot manager intent",
     )
 }
@@ -53,6 +57,33 @@ pub(super) fn arm_fresh_state(state: &Path, admitted: &HostAdmission) -> Result<
 fn require_armable_state(state: &Path, start_intent: &Path) -> Result<()> {
     require_no_start_intent(start_intent)?;
     require_no_runtime_history(state)
+}
+
+/// Rollback follows manager reconciliation and a verified stop. Either token
+/// slot or Start intent proves the layout had already finished, even if the
+/// launcher consumed the token and exited before writing any runtime history.
+/// Leave those states untouched for the caller's full quarantine validation.
+pub(super) fn finish_interrupted_layout(
+    state: &Path,
+    admitted: &HostAdmission,
+    finish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let start = start_intent_path(admitted)?;
+    for slot in [
+        staging_path(&start)?,
+        start,
+        state.join(TOKEN),
+        state.join(TOKEN_STAGING),
+    ] {
+        match fs::symlink_metadata(&slot) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).wrap_err("inspect first-boot rollback evidence"),
+            Ok(metadata) if metadata.is_file() => return Ok(()),
+            Ok(_) => return Err(eyre!("first-boot rollback evidence must be a direct file")),
+        }
+    }
+    require_no_runtime_history(state)?;
+    finish()
 }
 
 pub(super) fn verify_token(state: &Path) -> Result<()> {
@@ -187,6 +218,102 @@ fn require_initial_process_at(receipts: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rollback_fixture(root: &Path) -> (HostAdmission, PathBuf, PathBuf) {
+        let mut admitted = super::super::tests::progress_admission();
+        let HostTarget::Validator(validator) = &mut admitted.target else {
+            panic!("expected validator fixture")
+        };
+        let state = root.join("state");
+        fs::create_dir(&state).unwrap();
+        validator.state_root = state.to_str().unwrap().to_owned();
+        validator.reset_guard = root.join("guard").to_str().unwrap().to_owned();
+        let start = start_intent_path(&admitted).unwrap();
+        fs::create_dir_all(start.parent().unwrap()).unwrap();
+        (admitted, state, start)
+    }
+
+    #[test]
+    fn rollback_after_start_leaves_consumed_token_and_native_history_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let (admitted, state, start) = rollback_fixture(directory.path());
+        fs::write(state.join(".public-reset-generated-v1.json"), b"marker").unwrap();
+        for name in RESET_GENERATED_ENTRIES {
+            fs::create_dir(state.join(name)).unwrap();
+        }
+        fs::write(&start, b"reconciled manager intent").unwrap();
+        // Start consumed its token but may have died before persisting any history.
+        finish_interrupted_layout(&state, &admitted, || panic!("must not repair after Start"))
+            .unwrap();
+        require_consumed_token(&state).unwrap();
+        for name in RUNTIME_ENTRIES {
+            let path = state.join(name);
+            if name == "sumeragi-installation.log" {
+                fs::write(&path, b"runtime history").unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            } else {
+                fs::create_dir(&path).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        assert!(require_reconcilable_fresh_state_entries(&state).is_err());
+        finish_interrupted_layout(&state, &admitted, || {
+            panic!("must not repair populated state")
+        })
+        .unwrap();
+        let mut actual = fs::read_dir(&state)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        validate_runtime_entries_for_owner(&state, &mut actual, state.metadata().unwrap().uid())
+            .unwrap();
+        let expected = std::iter::once(OsString::from(".public-reset-generated-v1.json"))
+            .chain(RESET_GENERATED_ENTRIES.map(OsString::from))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected);
+        require_consumed_token(&state).unwrap();
+        assert_eq!(
+            fs::read(state.join("sumeragi-installation.log")).unwrap(),
+            b"runtime history"
+        );
+        fs::remove_file(start).unwrap();
+        let _ = finish_interrupted_layout(&state, &admitted, || panic!("unbound history"))
+            .expect_err("orphan runtime history cannot authorize layout reconstruction");
+    }
+
+    #[test]
+    fn rollback_finishes_only_interrupted_markers_before_token_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let (admitted, state, start) = rollback_fixture(directory.path());
+        let partial = state.join("..public-reset-generated-v1.json.next");
+        fs::write(&partial, b"partial marker").unwrap();
+        let published = state.join(".public-reset-generated-v1.json");
+        finish_interrupted_layout(&state, &admitted, || {
+            require_reconcilable_fresh_state_entries(&state)?;
+            fs::rename(&partial, &published)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(published.exists());
+        require_consumed_token(&state).unwrap();
+        for slot in [
+            state.join(TOKEN),
+            state.join(TOKEN_STAGING),
+            staging_path(&start).unwrap(),
+        ] {
+            fs::write(&slot, b"").unwrap();
+            fs::set_permissions(&slot, fs::Permissions::from_mode(0o600)).unwrap();
+            let inode = slot.metadata().unwrap().ino();
+            finish_interrupted_layout(&state, &admitted, || panic!("layout already published"))
+                .unwrap();
+            assert_eq!(slot.metadata().unwrap().ino(), inode);
+            fs::remove_file(slot).unwrap();
+        }
+        symlink(directory.path().join("missing"), &start).unwrap();
+        let _ = finish_interrupted_layout(&state, &admitted, || panic!("unsafe start slot"))
+            .expect_err("a dangling intent cannot be treated as an interrupted layout");
+        require_consumed_token(&state).unwrap();
+    }
 
     #[test]
     fn first_boot_never_rearms_after_a_prepared_or_partial_start() {

@@ -17,8 +17,6 @@ import {
   buildRegisterAssetDefinitionAndMintTransaction,
   buildMintAssetTransaction,
   buildTransferAssetTransaction,
-  buildPacs008Message,
-  buildPacs009Message,
   field,
 } from "../src/index.js";
 import {
@@ -30,8 +28,13 @@ import {
   AuthenticatedIntegrationToriiClient as ToriiClient,
   INTEGRATION_OPERATOR_SIGNING_CONTEXT,
 } from "./integrationToriiQueryAuth.js";
-import { normalizeIntegrationString, parseBooleanEnv } from "./integrationToriiEnv.js";
+import {
+  normalizeIntegrationString,
+  parseBooleanEnv,
+  prepareIsoPayments,
+} from "./integrationToriiEnv.js";
 import { buildIntegrationGovernancePlainBallotPayload } from "./toriiClientGovernanceTests.js";
+import { parseSumeragiStatusPayload } from "../src/sumeragiTyped.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BASE_URL = process.env.IROHA_TORII_INTEGRATION_URL ?? "";
@@ -49,12 +52,6 @@ const ISO_ALIAS_INDEX_RAW =
   process.env.IROHA_TORII_INTEGRATION_ISO_ALIAS_INDEX ?? "";
 const ISO_ALIAS_INDEX =
   ISO_ALIAS_INDEX_RAW.trim().length === 0 ? null : ISO_ALIAS_INDEX_RAW.trim();
-const ISO_PACS008_OVERRIDES = parseJsonEnv(
-  process.env.IROHA_TORII_INTEGRATION_ISO_PACS008 ?? null,
-);
-const ISO_PACS009_OVERRIDES = parseJsonEnv(
-  process.env.IROHA_TORII_INTEGRATION_ISO_PACS009 ?? null,
-);
 const ISO_POLL_INTERVAL_MS = parsePositiveIntegerEnv(
   process.env.IROHA_TORII_INTEGRATION_ISO_POLL_MS,
   2_000,
@@ -121,9 +118,10 @@ const NETWORK_ID = NetworkId.parse(
   process.env.IROHA_TORII_INTEGRATION_NETWORK_ID ??
     "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
 );
+const isoPayment = ISO_ENABLED ? prepareIsoPayments(process.env, NETWORK_ID) : null;
 const AUTHORITY_ACCOUNT_ID =
   process.env.IROHA_TORII_INTEGRATION_ACCOUNT_ID ??
-  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+  "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const PRIVATE_KEY_HEX =
   process.env.IROHA_TORII_INTEGRATION_PRIVATE_KEY_HEX ??
   "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53";
@@ -171,9 +169,8 @@ test(
     assert.notEqual(metricsText.length, 0);
 
     const sumeragiStatus = await OPERATOR_CLIENT.getSumeragiStatusTyped();
-    assert.equal(sumeragiStatus.protocol_version, 4);
-    assert.ok(sumeragiStatus.leader < sumeragiStatus.height_context.validator_count);
-    assert.ok(Array.isArray(sumeragiStatus.committed_lane_blocks));
+    assert.equal(sumeragiStatus.protocol_version, 1);
+    assert.match(sumeragiStatus.instance, /^[0-9a-f]{64}$/);
 
     const connectStatus = await OPERATOR_CLIENT.getConnectStatus();
     assert.ok(connectStatus === null || typeof connectStatus === "object");
@@ -649,7 +646,6 @@ test(
     // The change-set snapshot is an operator route.
     const runtimeUpgrades = await OPERATOR_CLIENT.listRuntimeUpgrades();
     assertHexString(runtimeUpgrades.selectionIdHex, "runtime selectionIdHex");
-    assertHexString(runtimeUpgrades.committeeDigestHex, "runtime committeeDigestHex");
     assert.ok(
       runtimeUpgrades.committee.length > 0,
       "runtime upgrades snapshot must name the attesting committee",
@@ -3228,67 +3224,23 @@ test(
 );
 
 test(
-  "governance protected namespaces apply round-trips snapshot (optional)",
+  "governance protected namespaces draft leaves the committed policy unchanged",
   {
     timeout: 60_000,
   },
-  async (t) => {
-    if (!MUTATION_ENABLED) {
-      t.diagnostic("set IROHA_TORII_INTEGRATION_MUTATE=1 to enable governance mutation coverage");
-      return;
-    }
+  async () => {
     const client = new ToriiClient(BASE_URL, {
       authToken: AUTH_TOKEN,
       apiToken: API_TOKEN,
     });
-
-    let baseline;
-    try {
-      baseline = await client.getProtectedNamespaces();
-    } catch (error) {
-      t.diagnostic(
-        `protected namespaces endpoint unavailable: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return;
-    }
-    if (!baseline.found) {
-      t.diagnostic(
-        "protected namespaces configuration not found on the target node; skipping apply coverage",
-      );
-      return;
-    }
-    if (baseline.namespaces.length === 0) {
-      t.diagnostic("protected namespaces list is empty; skipping apply coverage");
-      return;
-    }
-
-    let applyResponse;
-    try {
-      applyResponse = await client.setProtectedNamespaces(baseline.namespaces);
-    } catch (error) {
-      t.diagnostic(
-        `failed to reapply protected namespaces: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return;
-    }
-
-    assert.ok(applyResponse.ok, "protected namespaces apply should indicate success");
-    assertNonNegativeInteger(
-      applyResponse.applied,
-      "protected namespaces apply response should include numeric applied count",
-    );
-
-    const confirmation = await client.getProtectedNamespaces();
-    assert.ok(confirmation.found, "protected namespaces should remain available after apply");
-    assert.deepEqual(
-      confirmation.namespaces,
-      baseline.namespaces,
-      "protected namespaces apply should preserve the namespace snapshot",
-    );
+    const before = await client.getProtectedNamespaces();
+    const namespaces = [...before.namespaces, "sdk-draft-probe"];
+    const draft = await OPERATOR_CLIENT.draftProtectedNamespaces(namespaces);
+    assert.equal(draft.submitted, false);
+    assert.equal(draft.namespace_count, namespaces.length);
+    assert.equal(draft.tx_instructions.length, 1);
+    assert.equal(draft.signable_transaction_b64, null);
+    assert.deepEqual(await client.getProtectedNamespaces(), before);
   },
 );
 
@@ -3339,7 +3291,7 @@ test(
 
     let response;
     try {
-      response = await client.governanceSubmitPlainBallot(ballotPayload, {
+      response = await client.draftGovernancePlainBallot(ballotPayload, {
         canonicalAuth: {
           accountId: ballotPayload.authority,
           privateKey: decodePrivateKeyHex(PRIVATE_KEY_HEX),
@@ -3396,32 +3348,24 @@ test(
   async (t) => {
     if (!ISO_ENABLED) {
       t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 (and optionally IROHA_TORII_INTEGRATION_ISO_PACS008) to exercise ISO coverage",
+        "set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 and IROHA_TORII_INTEGRATION_ISO_PACS008 with a submit payment to exercise ISO coverage",
       );
       return;
     }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const fields = buildIsoPacs008Fields(ISO_PACS008_OVERRIDES);
-    const xmlPayload = buildPacs008Message(fields);
+    const { xml: xmlPayload } = isoPayment("PACS008.submit");
     try {
-      const submission = await client.submitIsoPacs008(xmlPayload);
+      const submission = await OPERATOR_CLIENT.submitIsoPacs008(xmlPayload);
       assert.ok(
         submission?.message_id,
         "ISO submission should return a message_id for follow-up status queries",
       );
-      const status = await client.getIsoMessageStatus(submission.message_id);
+      const status = await OPERATOR_CLIENT.getIsoMessageStatus(submission.message_id);
       assert.ok(
         status === null || typeof status === "object",
         "ISO status response should be structured when available",
       );
     } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message.includes("ISO bridge runtime is disabled on the target node")
-      ) {
+      if (isIsoBridgeDisabledError(error)) {
         t.diagnostic("ISO bridge runtime disabled on target node; skipping ISO submission test");
         return;
       }
@@ -3438,32 +3382,24 @@ test(
   async (t) => {
     if (!ISO_ENABLED) {
       t.diagnostic(
-        "set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 (and optionally IROHA_TORII_INTEGRATION_ISO_PACS009) to exercise ISO coverage",
+        "set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 and IROHA_TORII_INTEGRATION_ISO_PACS009 with a submit payment to exercise ISO coverage",
       );
       return;
     }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const fields = buildIsoPacs009Fields(ISO_PACS009_OVERRIDES);
-    const xmlPayload = buildPacs009Message(fields);
+    const { xml: xmlPayload } = isoPayment("PACS009.submit");
     try {
-      const submission = await client.submitIsoPacs009(xmlPayload);
+      const submission = await OPERATOR_CLIENT.submitIsoPacs009(xmlPayload);
       assert.ok(
         submission?.message_id,
         "ISO submission should return a message_id for follow-up status queries",
       );
-      const status = await client.getIsoMessageStatus(submission.message_id);
+      const status = await OPERATOR_CLIENT.getIsoMessageStatus(submission.message_id);
       assert.ok(
         status === null || typeof status === "object",
         "ISO status response should be structured when available",
       );
     } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message.includes("ISO bridge runtime is disabled on the target node")
-      ) {
+      if (isIsoBridgeDisabledError(error)) {
         t.diagnostic("ISO bridge runtime disabled on target node; skipping ISO submission test");
         return;
       }
@@ -3482,15 +3418,10 @@ test(
       t.diagnostic("set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 to exercise ISO status polling");
       return;
     }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const fields = buildIsoPacs008Fields(ISO_PACS008_OVERRIDES);
-    const xmlPayload = buildPacs008Message(fields);
+    const { xml: xmlPayload } = isoPayment("PACS008.poll");
     let submission;
     try {
-      submission = await client.submitIsoPacs008(xmlPayload);
+      submission = await OPERATOR_CLIENT.submitIsoPacs008(xmlPayload);
     } catch (error) {
       if (isIsoBridgeDisabledError(error)) {
         t.diagnostic(`ISO bridge runtime disabled on target node: ${error.message}`);
@@ -3511,7 +3442,7 @@ test(
       return;
     }
     try {
-      const status = await client.waitForIsoMessageStatus(messageId, {
+      const status = await OPERATOR_CLIENT.waitForIsoMessageStatus(messageId, {
         pollIntervalMs: ISO_POLL_INTERVAL_MS,
         maxAttempts: ISO_MAX_ATTEMPTS,
         resolveOnAcceptedWithoutTransaction: true,
@@ -3541,37 +3472,29 @@ test(
 );
 
 test(
-  "ISO bridge wait helper surfaces timeout for unknown message ids (optional)",
+  "ISO bridge wait helper returns HTTP 403 for unknown message ids (optional)",
   {
     timeout: 120_000,
   },
   async (t) => {
     if (!ISO_ENABLED) {
-      t.diagnostic("set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 to exercise ISO timeout coverage");
+      t.diagnostic("set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 to exercise unknown ISO message ids");
       return;
     }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const missingMessageId = randomIdentifier("iso-timeout-id-");
+    const missingMessageId = randomIdentifier("iso-unknown-id-");
     try {
-      await client.waitForIsoMessageStatus(missingMessageId, {
-        pollIntervalMs: Math.max(ISO_POLL_INTERVAL_MS, 500),
-        maxAttempts: 2,
-        resolveOnAcceptedWithoutTransaction: true,
-      });
-      t.fail(`expected waitForIsoMessageStatus to time out for ${missingMessageId}`);
+      await OPERATOR_CLIENT.waitForIsoMessageStatus(missingMessageId, { maxAttempts: 1 });
     } catch (error) {
       if (isIsoBridgeDisabledError(error)) {
         t.diagnostic(`ISO bridge disabled while polling status: ${error.message}`);
         return;
       }
-      assert.ok(
-        error instanceof IsoMessageTimeoutError,
-        `expected IsoMessageTimeoutError when polling missing id (received ${error?.message ?? error})`,
-      );
+      assert.ok(error instanceof ToriiHttpError);
+      assert.equal(error.status, 403);
+      assert.match(error.message, /unknown ISO 20022 message identifier/u);
+      return;
     }
+    assert.fail(`expected HTTP 403 for ${missingMessageId}`);
   },
 );
 
@@ -3585,14 +3508,9 @@ test(
       t.diagnostic("set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 to exercise ISO wait helpers");
       return;
     }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const fields = buildIsoPacs008Fields(ISO_PACS008_OVERRIDES);
-    const xmlPayload = buildPacs008Message(fields);
+    const { xml: xmlPayload } = isoPayment("PACS008.wait");
     try {
-      const status = await client.submitIsoPacs008AndWait(xmlPayload, {
+      const status = await OPERATOR_CLIENT.submitIsoPacs008AndWait(xmlPayload, {
         wait: {
           pollIntervalMs: ISO_POLL_INTERVAL_MS,
           maxAttempts: ISO_MAX_ATTEMPTS,
@@ -3633,13 +3551,9 @@ test(
       t.diagnostic("set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 to exercise ISO submitIsoMessage coverage");
       return;
     }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const fields = buildIsoPacs008Fields(ISO_PACS008_OVERRIDES);
+    const { fields } = isoPayment("PACS008.structured");
     try {
-      const status = await client.submitIsoMessage(fields, {
+      const status = await OPERATOR_CLIENT.submitIsoMessage(fields, {
         kind: "pacs.008",
         wait: {
           pollIntervalMs: ISO_POLL_INTERVAL_MS,
@@ -3681,13 +3595,9 @@ test(
       t.diagnostic("set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 to exercise ISO submitIsoMessage coverage");
       return;
     }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const fields = buildIsoPacs009Fields(ISO_PACS009_OVERRIDES);
+    const { fields } = isoPayment("PACS009.structured");
     try {
-      const status = await client.submitIsoMessage(fields, {
+      const status = await OPERATOR_CLIENT.submitIsoMessage(fields, {
         kind: "pacs.009",
         wait: {
           pollIntervalMs: ISO_POLL_INTERVAL_MS,
@@ -3730,35 +3640,26 @@ test(
       t.diagnostic("set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 to exercise ISO submitIsoMessage coverage");
       return;
     }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const fields = buildIsoPacs009Fields({
-      ...ISO_PACS009_OVERRIDES,
-      messageId: undefined,
-      businessMessageId: undefined,
-      messageDefinitionId: undefined,
-    });
-    const instructionId = fields.instructionId;
-    const xml = buildPacs009Message(fields);
-    assert.match(
-      xml,
-      new RegExp(`<MsgId>${instructionId}</MsgId>`),
+    const { fields, xml } = isoPayment("PACS009.defaultHeaders");
+    const appHeader = xml.match(/<AppHdr\b[^>]*>(.*?)<\/AppHdr>/su)?.[1];
+    assert.ok(appHeader, "pacs.009 should include its business application header");
+    const instructionId = xml.match(/<InstrId>([^<]+)<\/InstrId>/u)?.[1];
+    assert.ok(instructionId, "pacs.009 should include its instruction id");
+    assert.ok(
+      xml.includes(`<MsgId>${instructionId}</MsgId>`),
       "MsgId should use instruction id when omitted",
     );
-    assert.match(
-      xml,
-      new RegExp(`<BizMsgIdr>${instructionId}</BizMsgIdr>`),
+    assert.ok(
+      appHeader.includes(`<BizMsgIdr>${instructionId}</BizMsgIdr>`),
       "BizMsgIdr should use instruction id when omitted",
     );
     assert.match(
-      xml,
-      /<MsgDefIdr>pacs\.009\.001\.10<\/MsgDefIdr>/,
-      "MsgDefIdr should default to pacs.009.001.10",
+      appHeader,
+      /<MsgDefIdr>pacs\.009\.001\.08<\/MsgDefIdr>/u,
+      "MsgDefIdr should default to pacs.009.001.08",
     );
     try {
-      const status = await client.submitIsoMessage(fields, {
+      const status = await OPERATOR_CLIENT.submitIsoMessage(fields, {
         kind: "pacs.009",
         wait: {
           pollIntervalMs: ISO_POLL_INTERVAL_MS,
@@ -3797,14 +3698,9 @@ test(
       t.diagnostic("set IROHA_TORII_INTEGRATION_ISO_ENABLED=1 to exercise ISO wait helpers");
       return;
     }
-    const client = new ToriiClient(BASE_URL, {
-      authToken: AUTH_TOKEN,
-      apiToken: API_TOKEN,
-    });
-    const fields = buildIsoPacs009Fields(ISO_PACS009_OVERRIDES);
-    const xmlPayload = buildPacs009Message(fields);
+    const { xml: xmlPayload } = isoPayment("PACS009.wait");
     try {
-      const status = await client.submitIsoPacs009AndWait(xmlPayload, {
+      const status = await OPERATOR_CLIENT.submitIsoPacs009AndWait(xmlPayload, {
         wait: {
           pollIntervalMs: ISO_POLL_INTERVAL_MS,
           maxAttempts: ISO_MAX_ATTEMPTS,
@@ -4090,34 +3986,9 @@ function assertSumeragiStatusEvent(event) {
     event?.data && typeof event.data === "object",
     "sumeragi status event must expose a JSON payload",
   );
-  const snapshot = event.data;
-  assert.equal(snapshot.protocol_version, 4, "sumeragi status event must use wire revision 4");
-  assert.ok(
-    snapshot.height_context && typeof snapshot.height_context === "object",
-    "sumeragi status event must include height_context",
-  );
-  assert.ok(
-    Array.isArray(snapshot.lane_settlement_commitments),
-    "sumeragi status event must include lane_settlement_commitments array",
-  );
-  assert.ok(
-    Array.isArray(snapshot.lane_relay_envelopes),
-    "sumeragi status event must include lane_relay_envelopes array",
-  );
-  assert.ok(
-    Array.isArray(snapshot.lane_payload_ownerships),
-    "sumeragi status event must include lane_payload_ownerships array",
-  );
-  assert.ok(
-    Array.isArray(snapshot.committed_lane_blocks),
-    "sumeragi status event must include committed_lane_blocks array",
-  );
-  assert.ok(
-    Array.isArray(snapshot.lane_block_sessions),
-    "sumeragi status event must include lane_block_sessions array",
-  );
-  assert.equal(typeof snapshot.local_peer_removed, "boolean");
-  assert.ok(snapshot.operator && typeof snapshot.operator === "object");
+  // The stream repeats the `/v1/sumeragi/status` payload; the parser admits exactly its native fields.
+  const snapshot = parseSumeragiStatusPayload(event.data);
+  assert.equal(snapshot.protocol_version, 1, "sumeragi status event must use protocol version 1");
 }
 
 function assertUaidPortfolioSnapshot(snapshot, expectedUaid) {
@@ -4490,65 +4361,6 @@ function coerceNonNegativeInteger(value) {
   return null;
 }
 
-function buildIsoPacs008Fields(overrides) {
-  const now = new Date();
-  const settlementDate = new Date(now.getTime() + 24 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
-  const base = {
-    messageId: randomIsoId("msg"),
-    creationDateTime: now.toISOString(),
-    instructionId: randomIsoId("instr"),
-    endToEndId: randomIsoId("e2e"),
-    transactionId: randomIsoId("tx"),
-    settlementDate,
-    amount: { currency: "USD", value: "5.00" },
-    instigatingAgent: { bic: "DEUTDEFF", lei: "529900ODI3047E2LIV03" },
-    instructedAgent: { bic: "COBADEFF" },
-    debtorAccount: { iban: "DE89370400440532013000" },
-    creditorAccount: { otherId: "34mSYnDgbaJM58rbLoif4Tkp7G4LTcGTWkBnWUGuYYFogLyNhhuq386y2zQoSXk5oi1iY4YYx" },
-    purposeCode: "SECU",
-    supplementaryData: {
-      suite: "js-integration",
-    },
-  };
-  const fields = deepMerge(base, overrides);
-  fields.nexusSettlement = {
-    ...fields.nexusSettlement,
-    networkId: NetworkId.parse(fields.nexusSettlement?.networkId),
-  };
-  return fields;
-}
-
-function buildIsoPacs009Fields(overrides) {
-  const now = new Date();
-  const settlementDate = new Date(now.getTime() + 48 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
-  const base = {
-    messageId: randomIsoId("msg009"),
-    businessMessageId: randomIsoId("biz009"),
-    messageDefinitionId: "pacs.009.001.10",
-    creationDateTime: now.toISOString(),
-    instructionId: randomIsoId("instr009"),
-    transactionId: randomIsoId("tx009"),
-    settlementDate,
-    amount: { currency: "USD", value: "10.00" },
-    instigatingAgent: { bic: "DEUTDEFF", lei: "529900ODI3047E2LIV03" },
-    instructedAgent: { bic: "COBADEFF" },
-    purposeCode: "TRAD",
-    supplementaryData: {
-      suite: "js-integration",
-    },
-  };
-  const fields = deepMerge(base, overrides);
-  fields.nexusSettlement = {
-    ...fields.nexusSettlement,
-    networkId: NetworkId.parse(fields.nexusSettlement?.networkId),
-  };
-  return fields;
-}
-
 function deepMerge(target, source) {
   const result = Array.isArray(target) ? [...target] : { ...target };
   if (!source || typeof source !== "object") {
@@ -4566,12 +4378,6 @@ function deepMerge(target, source) {
     }
   }
   return result;
-}
-
-function randomIsoId(prefix) {
-  return `${prefix}-${Date.now().toString(36)}-${Math.random()
-    .toString(36)
-    .slice(2, 10)}`;
 }
 
 function parseJsonEnv(rawValue) {
@@ -4621,15 +4427,8 @@ function parseUnsignedIntegerEnv(rawValue, { allowZero = false } = {}) {
 }
 
 function isIsoBridgeDisabledError(error) {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const message = error.message ?? "";
-  return (
-    message.includes("ISO bridge runtime is disabled") ||
-    message.includes("ISO bridge is disabled") ||
-    message.includes("ISO bridge runtime disabled")
-  );
+  return error instanceof ToriiHttpError && error.status === 403 &&
+    error.message.includes("iso20022 bridge disabled");
 }
 
 function isAttachmentEndpointUnavailable(error) {
@@ -4705,6 +4504,7 @@ function assertKaigiRelaySummary(summary, label = "kaigi relay summary") {
   assert.ok(isNonEmptyString(summary.relay_id), `${label}.relay_id must be a string`);
   assert.ok(isNonEmptyString(summary.domain), `${label}.domain must be a string`);
   assertNonNegativeInteger(summary.bandwidth_class, `${label}.bandwidth_class`);
+  assert.ok(BigInt(summary.lease_expires_at_ms) >= 3_600_000n, `${label}.lease_expires_at_ms predates the earliest lease`);
   assert.ok(
     isNonEmptyString(summary.hpke_fingerprint_hex),
     `${label}.hpke_fingerprint_hex must be a string`,

@@ -22,20 +22,17 @@ fn checked_router_proposer_fixture() -> iroha_data_model::account::AccountId {
     )
 }
 #[test]
-fn gov_router_proposer_fixture_uses_checked_ed25519_key_generation() {
+fn gov_router_proposer_fixture_uses_checked_default_key_generation() {
+    // The proposer only names a seeded governance record and signs nothing, so it keeps the
+    // default algorithm.
     let proposer = checked_router_proposer_fixture();
     let algorithm = proposer
-        .expect_single_signatory()
-        .try_algorithm()
-        .expect("fixture governance router proposer public key has a valid algorithm");
-    assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
+        .single_key_algorithm()
+        .expect("fixture governance router proposer is a single-key account");
+    assert_eq!(algorithm, iroha_crypto::Algorithm::default());
 }
 #[tokio::test]
 async fn gov_proposal_get_router_mapping() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!("Skipping: gov proposal-get router test gated. Set IROHA_RUN_IGNORED=1 to run.");
-        return;
-    }
     // Minimal in-memory state and a single proposal record
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();

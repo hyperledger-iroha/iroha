@@ -1,5 +1,10 @@
 # Optimized Transaction Pipeline with IVM‑First Execution, AOT_SIMD Acceleration, and Parallelism
 
+Status: design proposal. The production executor runs a block's Network sources serially
+in canonical order (`iroha_core::state::output_network`); the conflict-aware scheduler
+below is not part of the execution path, and lanes add no execution parallelism
+(`sumeragi_lanes.md` §0, §4.3).
+
 This document proposes a revised, high‑throughput transaction pipeline that
 makes IVM the primary execution path, integrates built‑in ISIs cleanly, and
 parallelizes validation and execution across all CPU cores while preserving
@@ -66,7 +71,7 @@ Harmonization constraints
 
 Implementation status (current node)
 - Access‑set derivation: static for built‑ins; IVM dynamic prepass honored when enabled; manifests can carry advisory hints.
-- Deterministic scheduler: per‑wave stable order with conflict‑free layers; parallel apply path guarded by `pipeline.parallel_apply` (feature complete, parity‑tested).
+- Deterministic scheduler: not in production. The conflict-graph and layer helpers in `iroha_core::block` are test-only, and `pipeline.parallel_apply` has no production reader; blocks execute serially.
 - Recovery sidecars: Core persists admission sets and a stable DAG fingerprint per block; startup scan recomputes and logs mismatches.
 - Warning events: a `PipelineEvent::Warning` is emitted on DAG fingerprint mismatches (non‑forking); Torii streams warning events and exposes a recovery sidecar endpoint.
 - Overlay bounds/chunking: enforced via `overlay_max_*` and `overlay_chunk_instructions` of the committed `pipeline_validity_policy_v1` parameter (not node configuration); negative tests cover bounds.
@@ -238,7 +243,7 @@ ISO 20022 integration
 - ACWC usage: only emit `ACWC` when an accepted instruction requires a deterministic change set (e.g., value-date shift, remittance truncation); use `PDNG` for holds/conditional processing and keep `RJCT` for terminal failures.
 - Status payload: Torii responses include the derived pacs.002 code plus `hold_reason_code`, `change_reason_codes`, and `rejection_reason_code` so operators can map transitions to SMPG/CBPR+ reason catalogues without inspecting raw bridge state.
 - Fees/charges: support `ChargeBearer` (CRED/DEBT/SHAR/SLEV) when posting fees; JDGs attest regulatory/sanctions screening without PII leaks.
-- IVM helpers: use `crates/ivm/docs/iso20022.md` opcodes/helpers for parsing/serialization under deterministic budgets.
+- Use the [host-side ISO 20022 library](../crates/ivm/docs/iso20022.md) for bounded parsing and serialization. IVM ABI V1 has no ISO 20022 opcodes.
 
 ISO Envelope (Norito schema; illustrative)
 ```
@@ -625,11 +630,8 @@ Vectorization, AOT_SIMD, and Acceleration
   bit‑exact results across backends.
 
 SIMD op exposure
-- SIMD vectorization is an implementation detail. The baseline engine that ABI
-  V1 selects has vector opcodes scaled by a declared logical vector length and
-  no-op parallel markers; the C10 instruction set has no vector opcodes, vector
-  registers, logical vector length or parallel markers, so its SIMD lives in
-  host‑side helpers (Merkle hashing, syscall primitives, proof tooling).
+- IVM exposes no vector opcodes, logical vector length or parallel markers.
+  Host helpers can use SIMD for Merkle hashing, syscall primitives and proof tooling.
   Hardware SIMD width MUST NOT change a result or a gas charge.
 - Each contract executes sequentially; scheduling and parallelism are driven
   by the block‑level scheduler only.

@@ -45,3 +45,9 @@ export {
   verifyBlockMerkleProof,
   verifyBlockProofs,
 } from "../norito.js";
+export {
+  buildRegisterPublicLaneValidatorInstruction,
+  buildBondPublicLaneStakeInstruction,
+  buildFinalizePublicLaneUnbondInstruction,
+  buildClaimPublicLaneRewardsInstruction,
+} from "../stakingInstructions.js";

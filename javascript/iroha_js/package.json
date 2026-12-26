@@ -112,7 +112,7 @@
       "types": "./crypto.d.ts"
     },
     "./connect-browser": {
-      "import": "./dist/connect.browser.js",
+      "import": "./dist/public/connect.browser.js",
       "types": "./connect.browser.d.ts"
     },
     "./nexus-app": {
@@ -144,6 +144,11 @@
       "types": "./game.d.ts",
       "browser": "./dist/game.js",
       "import": "./dist/game.js"
+    },
+    "./stock-settlement": {
+      "types": "./stock-settlement.d.ts",
+      "browser": "./dist/stockSettlement.js",
+      "import": "./dist/stockSettlement.js"
     },
     "./petal": {
       "browser": "./dist/petal.js",
@@ -245,6 +250,9 @@
       "game": [
         "./game.d.ts"
       ],
+      "stock-settlement": [
+        "./stock-settlement.d.ts"
+      ],
       "petal": [
         "./petal.d.ts"
       ],
@@ -265,6 +273,7 @@
     "test": "npm run build:native && node ./scripts/run-test-profile.mjs unit",
     "test:local": "python3.12 -E -s -B ../../scripts/test_js_local.py",
     "test:dist": "npm run build:dist && node ./scripts/run-test-profile.mjs unit",
+    "test:payment-native": "node ./scripts/run-test-profile.mjs payment-native",
     "test:native-provenance": "node ./scripts/run-test-profile.mjs native-provenance",
     "test:sorafs-native": "node ./scripts/run-test-profile.mjs sorafs-native",
     "test:heavy": "node ./scripts/run-test-profile.mjs heavy",
@@ -342,6 +351,7 @@
     "race.d.ts",
     "classed-race.d.ts",
     "game.d.ts",
+    "stock-settlement.d.ts",
     "game-proof-worker.d.ts",
     "game-resources.d.ts",
     "nft.d.ts",

@@ -307,9 +307,63 @@ fn qc_preflight_accounts_once_at_ordinary_decoder_element_and_allocation_boundar
     assert_eq!(expected.signers.as_bytes().len(), 1);
     let wire = norito::encode_canonical(&expected).unwrap();
     let pool = AllocationBudget::new(1 << 20);
+    // The inline BLS signature is a byte sequence on the wire. Both
+    // sequences count towards the decoder's logical allocation budget,
+    // and the signer bitmap also needs separately allocated backing.
+    assert_eq!(
+        expected.agg_sig.as_bytes().len(),
+        iroha_sumeragi::types::SIGNATURE_LEN
+    );
+    let elements = expected.signers.as_bytes().len() + expected.agg_sig.as_bytes().len();
+    let allocated = elements + expected.signers.as_bytes().len();
+    for (short, refusal) in [
+        (
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, elements - 1, usize::MAX, 128),
+            ncore::DecodeResourceError::TotalElementsExceeded {
+                attempted: u64::try_from(elements).unwrap(),
+                limit: u64::try_from(elements - 1).unwrap(),
+            },
+        ),
+        (
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, allocated - 1, 128),
+            ncore::DecodeResourceError::TotalAllocationExceeded {
+                attempted: u64::try_from(allocated).unwrap(),
+                limit: u64::try_from(allocated - 1).unwrap(),
+            },
+        ),
+    ] {
+        for destination in 0..3 {
+            let failure = norito::with_decode_limits_scope(short, || {
+                if destination == 0 {
+                    return ncore::classify_decode_attempt(|| {
+                        norito::decode_canonical::<Qc>(&wire)
+                    })
+                    .unwrap_err();
+                }
+                let error = if destination == 1 {
+                    qc(&wire, &pool).map(drop)
+                } else {
+                    decoded_qc(&wire).map(drop)
+                }
+                .unwrap_err();
+                let CertificateReadError::Canonical(original) = error else {
+                    panic!("expected an inherited decoder refusal: {error:?}");
+                };
+                original
+            });
+            assert_eq!(
+                failure.kind(),
+                ncore::DecodeAttemptErrorKind::EnclosingLimit
+            );
+            assert_eq!(failure.local_refusal().unwrap().resource_error(), refusal);
+            drop(failure);
+            assert_eq!(pool.reserved_bytes(), 0);
+        }
+    }
     for limits in [
-        norito::DecodeLimits::new(usize::MAX, usize::MAX, 1, usize::MAX, 128),
-        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 2, 128),
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, elements, usize::MAX, 128),
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, allocated, 128),
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, elements, allocated, 128),
     ] {
         assert_eq!(
             norito::with_decode_limits_scope(limits, || norito::decode_canonical::<Qc>(&wire))
@@ -966,5 +1020,35 @@ fn intrinsic_quorum_kind_rejection_never_allocates_an_owned_enum_diagnostic() {
             ));
             assert_eq!(pool.reserved_bytes(), 0);
         }
+    }
+}
+
+#[test]
+fn metadata_round_trips_bounded_detached_certificates_and_funds_their_last_owner() {
+    use crate::sumeragi::durable_qc_codec;
+    use iroha_sumeragi::types::{MAX_ML_DSA_SIGNATURES, ML_DSA_SIGNATURE_LEN};
+    let (_, mut expected) = values();
+    for count in [3, MAX_ML_DSA_SIGNATURES] {
+        let width = count * ML_DSA_SIGNATURE_LEN;
+        expected.agg_sig = AggregateSignature::from_mldsa(&vec![0x5a; width]).unwrap();
+        let frame = norito::encode_canonical(&expected).unwrap();
+        assert_eq!(
+            durable_qc_codec::parse_frame(&frame).unwrap().finish(),
+            expected
+        );
+        assert_eq!(decoded_qc(&frame).unwrap(), expected);
+        let budget = AllocationBudget::new(1 << 20);
+        let retained = qc(&frame, &budget).unwrap();
+        assert_eq!(*retained, expected);
+        assert_eq!(retained.allocation_bytes(), budget.reserved_bytes());
+        let last_bundle = retained.agg_sig.clone();
+        drop(retained);
+        assert_eq!(
+            budget.reserved_bytes(),
+            width + ChargedShared::<ChargedBuffer<u8>>::allocation_layout().size()
+        );
+        assert_eq!(last_bundle, expected.agg_sig);
+        drop(last_bundle);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }

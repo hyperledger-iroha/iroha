@@ -36,7 +36,8 @@ def chargeUsage (f : State) (a : UsageArgs) : State :=
 def usageBody (ctx : Ctx) (who : AccountId) (a : UsageArgs) : Body := fun f l r =>
   if sharesFresh f.lineage l who r.host = some true ∧ r.ended = false ∧
       r.duration + a.duration ≤ u64Max ∧ r.gas + a.gas ≤ u64Max ∧ r.segments + 1 ≤ u32Max ∧
-      usagePrivacy ctx f r a = true then
+      usagePrivacy ctx f r a = true ∧ r.duration + a.duration ≤ ctx.now - r.createdAt ∧
+      r.gas + a.gas = ((r.duration + a.duration) * r.rate + 59999) / 60000 then
     some ⟨some (usedRecord r a), false, fun f => if r.isPrivate then chargeUsage f a else f⟩
   else none
 
@@ -74,7 +75,7 @@ theorem recordUsage_authority {ctx : Ctx} {who : AccountId} {a : UsageArgs} {w w
     · rcases h.result with ⟨h0, _⟩ | ⟨r', h0, _, rfl⟩
       · cases h0
       · cases h0; simp [withRecord, usedRecord]
-    · have hv := hc.2.2.2.2.2
+    · have hv := hc.2.2.2.2.2.1
       unfold usagePrivacy at hv
       rw [if_pos hp] at hv
       split at hv
@@ -84,19 +85,37 @@ theorem recordUsage_authority {ctx : Ctx} {who : AccountId} {a : UsageArgs} {w w
       · cases hv
   · cases ha
 
+/-- A host cannot report future time. Rounding is applied to the elapsed
+duration, independent of the segment split. -/
+theorem usage_price {ctx : Ctx} {who : AccountId} {a : UsageArgs} {w w' : World State}
+    (h : (recordUsage ctx who a).run w = .ok ((), w')) :
+    ∃ r, stored ctx w.fam a.id = some r ∧ r.duration + a.duration ≤ ctx.now - r.createdAt ∧
+      r.gas + a.gas = ((r.duration + a.duration) * r.rate + 59999) / 60000 := by
+  obtain ⟨_, r, _, _, h⟩ := recordUsage_ok.1 h
+  have hv := h.action
+  unfold usageBody at hv
+  split at hv
+  · rename_i hp
+    exact ⟨r, h.record, hp.2.2.2.2.2.2⟩
+  · cases hv
+
 isi "iroha.instruction.v1::kaigi::RecordKaigiUsage" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for RecordKaigiUsage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn checked_usage_totals",
+    "crates/iroha_data_model/src/kaigi.rs::pub fn cumulative_usage_gas",
+    "crates/iroha_data_model/src/kaigi.rs::pub fn kaigi_cumulative_gas_v1",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_usage_commitment"]
   model := recordUsage
   characterization := [recordUsage_ok]
   effects := [recordUsage_within]
   authority := [recordUsage_authority]
+  invariant := [usage_price]
 
 /-! ## Relay manifest -/
 
 def manifestBody (ctx : Ctx) (who : AccountId) (m : Option Manifest) : Body := fun f l r =>
   if sharesFresh f.lineage l who r.host = some true ∧ r.ended = false ∧
-      m.all (fun x => x.valid ctx.pure_ && manifestLive ctx f l x) = true then
+      m.all (fun x => x.valid ctx.pure_ && manifestLive ctx f l x && decide (x.expiry ≤ callExpiry r)) = true then
     some ⟨if r.manifest = m then none else some { r with manifest := m }, false, id⟩
   else none
 
@@ -118,7 +137,8 @@ theorem setManifest_authority {ctx : Ctx} {who : AccountId} {id : CallId} {m : O
     {w w' : World State} (h : (setManifest ctx who id m).run w = .ok ((), w')) :
     ∃ r, stored ctx w.fam id = some r ∧ r.ended = false ∧
       sharesFresh w.fam.lineage w.ledger who r.host = some true ∧
-      ∀ x, m = some x → x.valid ctx.pure_ = true ∧ manifestLive ctx w.fam w.ledger x = true := by
+      ∀ x, m = some x → (x.valid ctx.pure_ = true ∧ manifestLive ctx w.fam w.ledger x = true) ∧
+        x.expiry ≤ callExpiry r := by
   obtain ⟨r, s, e, h⟩ := setManifest_ok.1 h
   have ha := h.action
   unfold manifestBody at ha
@@ -138,6 +158,7 @@ theorem setManifest_expiry {ctx : Ctx} {f : State} {l : Ledger} {m : Manifest}
 isi "iroha.instruction.v1::kaigi::SetKaigiRelayManifest" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for SetKaigiRelayManifest",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_route_relays_registered",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_relay_manifest"]
   model := setManifest
   characterization := [setManifest_ok]

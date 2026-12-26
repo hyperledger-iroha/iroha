@@ -191,8 +191,8 @@ fn issuer_operator_config_changes_only_signer_and_preserves_manager_peers() {
             .unwrap()
     );
     assert_eq!(
-        config.account.try_signatory(),
-        Some(config.key_pair.public_key())
+        config.account.bind_signer_key(config.key_pair.public_key()),
+        Ok(config.key_pair.public_key())
     );
     assert_ne!(config.account, original.account);
     assert_ne!(config.key_pair, original.key_pair);
@@ -221,11 +221,11 @@ fn issuer_operator_config_changes_only_signer_and_preserves_manager_peers() {
     )
     .unwrap();
     assert_eq!(
-        Some(attester.public_key()),
+        Ok(attester.public_key()),
         authority
             .provider_role(StreamTokenAuthorityRole::CustodyAttester)
             .unwrap()
-            .try_signatory()
+            .bind_signer_key(attester.public_key())
     );
     assert_ne!(attester.public_key(), config.key_pair.public_key());
 }
@@ -296,11 +296,31 @@ fn issuer_operator_refuses_replaced_operation_lock_before_credential_use() {
     let (_temporary, authority) = fixture();
     let manager = authority.config.clone();
     let peers = peer_identities(&authority);
-    // Native private publication replaces the lock's inode while the original remains held.
+    // On Unix the original lock remains held across replacement of the named file.
+    #[cfg(unix)]
     authority
         .directory
         .write_atomic("operation.lock", b"", PublishMode::Replace)
         .unwrap();
+    // Windows pins the named lock against replacement. Verify that protection first,
+    // then retain a different live lock to exercise the same identity mismatch.
+    #[cfg(windows)]
+    let (authority, _original_lock) = {
+        let error = authority
+            .directory
+            .write_atomic("operation.lock", b"", PublishMode::Replace)
+            .unwrap_err();
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+        authority.validate_operation_custody().unwrap();
+        let mut authority = authority;
+        let other =
+            iroha_fs::PrivateDirectory::open_or_create(_temporary.path().join("other-lock-owner"))
+                .unwrap();
+        let lock = other.create_lock("operation.lock").unwrap();
+        lock.try_lock().unwrap();
+        let original = std::mem::replace(&mut authority.lock, lock);
+        (authority, original)
+    };
     assert_profile_refusal(&authority);
     assert_eq!(authority.config.account, manager.account);
     assert_eq!(authority.config.key_pair, manager.key_pair);

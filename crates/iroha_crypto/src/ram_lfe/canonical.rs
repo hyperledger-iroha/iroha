@@ -1,10 +1,9 @@
 //! Canonical V1 function identity, policy and commitment owners.
 //!
-//! Every commitment is one fixed domain followed by one canonical Norito frame
-//! of a named V1 record. Public records use the marked Iroha Blake2b [`Hash`].
-//! The commitments whose preimage is private use BLAKE3 derive-key with a
-//! clearing hash state and stay raw 32-byte values, so they cannot be confused
-//! with a marked Iroha hash.
+//! Each canonical commitment binds a prefix-free role and a canonical Norito
+//! frame under SHA3-384. The full 48-byte output retains the generic 128-bit
+//! quantum collision-search target. Private frames stream into a clearing
+//! hash state without a second copy of the preimage.
 //!
 //! The function identity depends on the hidden tape, the program key, the class,
 //! the exact plaintext semantics and the lifetime query limit. It contains no
@@ -12,14 +11,14 @@
 //! one of them.
 
 use super::{
-    Hash, HiddenRamFheProgram, RAM_LFE_PROGRAM_ASSOCIATED_DATA_MAX_BYTES, RamLfeError,
+    HiddenRamFheProgram, RAM_LFE_PROGRAM_ASSOCIATED_DATA_MAX_BYTES, RamLfeError,
     class::{RamLfeClassV1, ram_lfe_v1_plaintext_semantics_hash},
     clearing::ClearingArray,
-    policy_secret,
 };
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
-use std::fmt;
+use sha3::{Digest, Sha3_384};
+use std::{fmt, io};
 use zeroize::{Zeroize as _, Zeroizing};
 
 const FUNCTION_IDENTITY_DOMAIN: &[u8] = b"iroha.ram_lfe.v1.function_identity";
@@ -41,7 +40,7 @@ const MEMORY_BLINDING_CONTEXT: &str = "iroha.ram_lfe.v1.memory_blinding";
 const INITIALIZED_MEMORY_CONTEXT: &str = "iroha.ram_lfe.v1.initialized_memory";
 const ORDERED_OUTPUT_CONTEXT: &str = "iroha.ram_lfe.v1.ordered_output";
 
-/// Blake2b domains owned by this crate for the canonical V1 contract.
+/// SHA3-384 domains owned by this crate for the canonical V1 contract.
 ///
 /// No domain is a prefix of another, so `domain || frame` is unambiguous.
 pub const RAM_LFE_V1_PUBLIC_DOMAINS: [&[u8]; 13] = [
@@ -60,7 +59,7 @@ pub const RAM_LFE_V1_PUBLIC_DOMAINS: [&[u8]; 13] = [
     EXECUTION_CONTEXT_DOMAIN,
 ];
 
-/// BLAKE3 derive-key contexts for the secret-bearing V1 preimages.
+/// Secret-bearing V1 domains for the SHA3-384 commitments and the initializer XOF.
 pub const RAM_LFE_V1_PRIVATE_CONTEXTS: [&str; 6] = [
     FUNCTION_CONTEXT,
     INITIALIZER_KEY_CONTEXT,
@@ -76,9 +75,13 @@ pub const RAM_LFE_V1_PRIVATE_CONTEXTS: [&str; 6] = [
 /// `2^512 < 257^64 < 2^513`.
 pub const RAM_LFE_V1_OUTPUT_LEAKAGE_BITS: u32 = 513;
 
-/// Domain-separated Iroha Blake2b digest of public bytes.
-pub(super) fn public_digest(domain: &[u8], bytes: &[u8]) -> Hash {
-    Hash::new_from_chunks(&[domain, bytes])
+/// Domain-separated SHA3-384 digest of public bytes.
+pub(super) fn public_digest(domain: &[u8], bytes: &[u8]) -> [u8; 48] {
+    Sha3_384::new()
+        .chain_update(domain)
+        .chain_update(bytes)
+        .finalize()
+        .into()
 }
 
 fn encoding_error(error: &norito::core::Error) -> RamLfeError {
@@ -89,35 +92,77 @@ fn encoding_error(error: &norito::core::Error) -> RamLfeError {
 fn public_commitment<T: norito::NoritoSerialize>(
     domain: &[u8],
     value: &T,
-) -> Result<Hash, RamLfeError> {
+) -> Result<[u8; 48], RamLfeError> {
     let frame = norito::encode_canonical(value).map_err(|error| encoding_error(&error))?;
     Ok(public_digest(domain, &frame))
 }
 
-/// BLAKE3 derive-key commitment of one canonical Norito frame of a private record.
+// A writer borrows each chunk from the encoder. The sha3 zeroize feature
+// clears the sponge on drop, including failed writes and unwinding.
+struct CommitmentWriter(Sha3_384);
+
+impl io::Write for CommitmentWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Digest::update(&mut self.0, bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn private_commitment_into<T: norito::NoritoSerialize>(
+    context: &'static str,
+    value: &T,
+    output: &mut [u8; 48],
+) -> Result<(), RamLfeError> {
+    fn require_clearing_state<T: zeroize::ZeroizeOnDrop>() {}
+    require_clearing_state::<Sha3_384>();
+    let mut writer = CommitmentWriter(Sha3_384::new().chain_update(context.as_bytes()));
+    norito::core::write_canonical_to_writer(value, &mut writer)
+        .map_err(|error| encoding_error(&error))?;
+    writer.0.finalize_into(output.into());
+    Ok(())
+}
+
 fn private_commitment<T: norito::NoritoSerialize>(
     context: &'static str,
     value: &T,
-) -> Result<[u8; 32], RamLfeError> {
-    policy_secret::commit_canonical(context, value).map_err(|error| encoding_error(&error))
+) -> Result<[u8; 48], RamLfeError> {
+    let mut digest = [0_u8; 48];
+    private_commitment_into(context, value, &mut digest)?;
+    Ok(digest)
 }
+
+#[cfg(test)]
+macro_rules! commitment_field_names {
+    ($($field:ident: $ty:ty,)+) => {
+        &[$(stringify!($field)),+]
+    };
+}
+#[cfg(test)]
+pub(super) use commitment_field_names;
 
 /// Define one commitment frame and record its field order.
 ///
 /// The declared field order is the protocol. Tests compare the recorded order
 /// with the field rows of `specs/ram_lfe_execution_proof.md`.
+// Preserve field tokens through the derive. Forwarding a matched `ty`
+// fragment wraps it in a group, hiding fixed byte arrays from Norito's
+// raw-byte classifier. Parse field types only for the test metadata.
 macro_rules! commitment_frame {
     (
         $(#[$meta:meta])*
         struct $name:ident<$lifetime:lifetime> as $schema:tt {
-            $($field:ident: $type:ty,)+
+            $($fields:tt)+
         }
     ) => {
         $(#[$meta])*
         #[derive(Encode, norito::NoritoSchema)]
         #[norito_schema(name = $schema, frame = $schema)]
         pub(super) struct $name<$lifetime> {
-            $(pub(super) $field: $type,)+
+            $($fields)+
         }
 
         #[cfg(test)]
@@ -125,20 +170,20 @@ macro_rules! commitment_frame {
             /// Full schema and frame name.
             pub(super) const FRAME: &'static str = $schema;
             /// Field names in canonical frame order.
-            pub(super) const FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
+            pub(super) const FIELDS: &'static [&'static str] = $crate::ram_lfe::canonical::commitment_field_names!($($fields)+);
         }
     };
     (
         $(#[$meta:meta])*
         struct $name:ident as $schema:tt {
-            $($field:ident: $type:ty,)+
+            $($fields:tt)+
         }
     ) => {
         $(#[$meta])*
         #[derive(Encode, norito::NoritoSchema)]
         #[norito_schema(name = $schema, frame = $schema)]
         pub(super) struct $name {
-            $(pub(super) $field: $type,)+
+            $($fields)+
         }
 
         #[cfg(test)]
@@ -146,7 +191,7 @@ macro_rules! commitment_frame {
             /// Full schema and frame name.
             pub(super) const FRAME: &'static str = $schema;
             /// Field names in canonical frame order.
-            pub(super) const FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
+            pub(super) const FIELDS: &'static [&'static str] = $crate::ram_lfe::canonical::commitment_field_names!($($fields)+);
         }
     };
 }
@@ -157,18 +202,18 @@ commitment_frame! {
     // frame-sized copy is made. The outer domain separates every role.
     struct OpaqueBytesInputV1 as "iroha_crypto::ram_lfe::RamLfeOpaqueBytesInputV1" {
         length: u64,
-        digest: Hash,
+        digest: [u8; 48],
     }
 }
 
-fn opaque_commitment(domain: &[u8], bytes: &[u8]) -> Result<Hash, RamLfeError> {
+fn opaque_commitment(domain: &[u8], bytes: &[u8]) -> Result<[u8; 48], RamLfeError> {
     public_commitment(
         domain,
         &OpaqueBytesInputV1 {
             length: u64::try_from(bytes.len()).map_err(|_| {
                 RamLfeError::InvalidCanonicalValue("committed byte length does not fit into u64")
             })?,
-            digest: Hash::new(bytes),
+            digest: Sha3_384::digest(bytes).into(),
         },
     )
 }
@@ -177,7 +222,7 @@ fn nonempty_opaque_commitment(
     domain: &[u8],
     bytes: &[u8],
     empty: &'static str,
-) -> Result<Hash, RamLfeError> {
+) -> Result<[u8; 48], RamLfeError> {
     if bytes.is_empty() {
         return Err(RamLfeError::InvalidCanonicalValue(empty));
     }
@@ -201,12 +246,12 @@ macro_rules! public_commitment_type {
             norito::NoritoSchema,
         )]
         #[norito_schema(name = $schema)]
-        pub struct $name(Hash);
+        pub struct $name([u8; 48]);
 
         impl $name {
-            /// Borrow the marked Iroha Blake2b digest.
+            /// Borrow the complete SHA3-384 digest.
             #[must_use]
-            pub const fn as_hash(&self) -> &Hash {
+            pub const fn as_hash(&self) -> &[u8; 48] {
                 &self.0
             }
         }
@@ -249,12 +294,12 @@ macro_rules! private_commitment_type {
             norito::NoritoSchema,
         )]
         #[norito_schema(name = $schema)]
-        pub struct $name([u8; 32]);
+        pub struct $name([u8; 48]);
 
         impl $name {
-            /// Borrow the raw BLAKE3 commitment. It carries no Iroha hash marker.
+            /// Borrow the complete SHA3-384 commitment.
             #[must_use]
-            pub const fn as_bytes(&self) -> &[u8; 32] {
+            pub const fn as_bytes(&self) -> &[u8; 48] {
                 &self.0
             }
         }
@@ -499,7 +544,7 @@ impl RamLfeAssociatedDataHashV1 {
 // preimage is created.
 commitment_frame! {
     struct FunctionCommitmentInputV1<'a> as "iroha_crypto::ram_lfe::RamLfeFunctionCommitmentInputV1" {
-        plaintext_semantics: Hash,
+        plaintext_semantics: [u8; 48],
         class: RamLfeClassV1,
         program_key: &'a [u8],
         instruction_count: u16,
@@ -512,7 +557,7 @@ commitment_frame! {
     // every function identity, so reusing one program key for two functions
     // is not visible in it.
     struct InitializerKeyInputV1<'a> as "iroha_crypto::ram_lfe::RamLfeInitializerKeyInputV1" {
-        plaintext_semantics: Hash,
+        plaintext_semantics: [u8; 48],
         class: RamLfeClassV1,
         function_commitment: &'a [u8],
         program_key: &'a [u8],
@@ -521,17 +566,17 @@ commitment_frame! {
 
 commitment_frame! {
     struct MemoryBlindingInputV1<'a> as "iroha_crypto::ram_lfe::RamLfeMemoryBlindingInputV1" {
-        function_identity: Hash,
-        associated_data_hash: Hash,
-        execution_context: Hash,
+        function_identity: [u8; 48],
+        associated_data_hash: [u8; 48],
+        execution_context: [u8; 48],
         program_key: &'a [u8],
     }
 }
 
 commitment_frame! {
     struct InitializedMemoryInputV1<'a> as "iroha_crypto::ram_lfe::RamLfeInitializedMemoryInputV1" {
-        function_identity: Hash,
-        associated_data_hash: Hash,
+        function_identity: [u8; 48],
+        associated_data_hash: [u8; 48],
         blinding: &'a [u8],
         lanes: &'a [u8],
     }
@@ -574,8 +619,8 @@ impl RamLfeInitializedMemoryCommitmentV1 {
         execution: RamLfeExecutionContextIdV1,
         memory: &super::reference::RamLfeInitialMemoryV1,
     ) -> Result<Self, RamLfeError> {
-        let mut blinding = ClearingArray::<u8, 32>::zeroed();
-        policy_secret::commit_canonical_into(
+        let mut blinding = ClearingArray::<u8, 48>::zeroed();
+        private_commitment_into(
             MEMORY_BLINDING_CONTEXT,
             &MemoryBlindingInputV1 {
                 function_identity: function.0,
@@ -584,8 +629,7 @@ impl RamLfeInitializedMemoryCommitmentV1 {
                 program_key: key.expose(),
             },
             &mut blinding,
-        )
-        .map_err(|error| encoding_error(&error))?;
+        )?;
         let lanes = scalar_bytes(memory.lanes());
         private_commitment(
             INITIALIZED_MEMORY_CONTEXT,
@@ -771,7 +815,7 @@ pub struct RamLfeFunctionIdentityV1 {
     /// Declared program class.
     pub class: RamLfeClassV1,
     /// Digest of the exact plaintext-semantics descriptor.
-    pub plaintext_semantics: Hash,
+    pub plaintext_semantics: [u8; 48],
     /// Blinded commitment to the complete hidden tape.
     pub function: RamLfeFunctionCommitmentV1,
     /// Commitment to the program key that seeds the state lanes.

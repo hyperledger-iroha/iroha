@@ -3,7 +3,7 @@ package org.hyperledger.iroha.sdk.connect
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Arrays
-import org.hyperledger.iroha.sdk.crypto.Blake2b
+import org.hyperledger.iroha.sdk.crypto.Blake3
 import org.hyperledger.iroha.sdk.norito.CRC64
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
@@ -12,8 +12,9 @@ import org.hyperledger.iroha.sdk.norito.NoritoEncoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.SchemaHash
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
+import org.hyperledger.iroha.sdk.norito.WireLayout
 
-/** Single Connect queue journal entry encoded as `ConnectJournalRecordV1`. */
+/** Fixed-width `ConnectJournalRecordV1` with a BLAKE3 digest of the exact ciphertext. */
 class ConnectJournalRecord @Throws(ConnectJournalException::class) constructor(
     @JvmField val direction: ConnectDirection,
     @JvmField val sequence: Long,
@@ -37,12 +38,12 @@ class ConnectJournalRecord @Throws(ConnectJournalException::class) constructor(
     fun payloadHash(): ByteArray = _payloadHash.clone()
     fun ciphertext(): ByteArray = _ciphertext.clone()
 
-    fun encodedLength(): Int = NoritoHeader.HEADER_LENGTH + PAYLOAD_FIXED_LENGTH + _ciphertext.size
+    fun encodedLength(): Int = ENCODED_OVERHEAD + _ciphertext.size
 
     @Throws(ConnectJournalException::class)
     fun encode(): ByteArray {
         try {
-            return NoritoCodec.encode(this, SCHEMA_NAME, ADAPTER)
+            return NoritoCodec.encode(this, SCHEMA_NAME, ADAPTER, WireLayout.FIXED)
         } catch (ex: RuntimeException) {
             throw ConnectJournalException("failed to encode journal record", ex)
         }
@@ -97,6 +98,7 @@ class ConnectJournalRecord @Throws(ConnectJournalException::class) constructor(
         internal const val SCHEMA_NAME = "ConnectJournalRecordV1"
         private val SCHEMA_HASH = SchemaHash.hash16(SCHEMA_NAME)
         private const val PAYLOAD_FIXED_LENGTH = 1 + 8 + 8 + 8 + 4 + 32
+        internal const val ENCODED_OVERHEAD = NoritoHeader.HEADER_LENGTH + PAYLOAD_FIXED_LENGTH
         private val ADAPTER: TypeAdapter<ConnectJournalRecord> = RecordAdapter()
 
         @JvmStatic
@@ -118,7 +120,7 @@ class ConnectJournalRecord @Throws(ConnectJournalException::class) constructor(
             }
             val major = header.get().toInt() and 0xFF
             val minor = header.get().toInt() and 0xFF
-            if (major != NoritoHeader.MAJOR_VERSION || minor != NoritoHeader.MINOR_VERSION) {
+            if (major != NoritoHeader.MAJOR_VERSION || minor != WireLayout.FIXED.minor) {
                 throw ConnectJournalException("unsupported Norito version: $major.$minor")
             }
             val schemaHash = ByteArray(16)
@@ -135,7 +137,10 @@ class ConnectJournalRecord @Throws(ConnectJournalException::class) constructor(
                 throw ConnectJournalException("payload too large for journal entry")
             }
             val checksum = header.getLong()
-            header.get() // flags
+            val flags = header.get().toInt() and 0xFF
+            if (flags != WireLayout.FIXED.headerFlags) {
+                throw ConnectJournalException("unsupported journal record layout flags")
+            }
             val intPayloadLength = payloadLength.toInt()
             val paddingLength = detectPaddingLength(data, offset, intPayloadLength, checksum)
             val recordLength = NoritoHeader.HEADER_LENGTH + paddingLength + intPayloadLength
@@ -152,8 +157,7 @@ class ConnectJournalRecord @Throws(ConnectJournalException::class) constructor(
         }
 
         @JvmStatic
-        fun computePayloadHash(ciphertext: ByteArray): ByteArray =
-            Blake2b.digest(ciphertext, 32)
+        fun computePayloadHash(ciphertext: ByteArray): ByteArray = Blake3.hash(ciphertext)
 
         @Throws(ConnectJournalException::class)
         private fun normalizeHash(hash: ByteArray?): ByteArray {

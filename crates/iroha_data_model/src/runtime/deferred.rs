@@ -32,6 +32,7 @@ pub const SERVICE_CLOSURE: &[u8] =
 )]
 #[norito_schema(name = "iroha_data_model::runtime::deferred::DeferredConsentKeyV1")]
 #[norito(tag = "kind", content = "content")]
+#[allow(variant_size_differences)] // An account ID is its 50 bytes inline (`specs/account_id_commitment.md` section 2); boxing it would allocate per value.
 pub enum DeferredConsentKeyV1 {
     /// A trigger ID; registration replaces its record only after the prior incarnation ends.
     Trigger(TriggerId),

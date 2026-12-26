@@ -2,7 +2,7 @@
 //!
 //! The launcher resolves the configured relative namespace beneath the
 //! daemon's Kura root, opens exactly one single-writer archive, reconciles the
-//! recovered State tip against Kura with a zero-gap barrier, and then applies
+//! recovered State tip against Kura with a zero-gap activation barrier, and then applies
 //! the configured live-lag ceiling. The query adapter shares that same
 //! [`Arc`] and never sources rows from current process-local State. A fresh
 //! State view supplies only the publication fence that prevents a pre-WSV
@@ -154,6 +154,8 @@ impl std::error::Error for ProviderIngestFinalizedArchiveStartupErrorV1 {
 pub(crate) enum ProviderIngestFinalizedArchiveStartupModeV1 {
     /// Fresh height-zero State/Kura with a completely empty archive namespace.
     BootstrapAwaitingGenesisCapture,
+    /// The exact durable prefix remains protected until supervised catch-up completes.
+    Recovering,
     /// Ordinary startup reconciled and qualified with an exact zero-gap tip.
     Qualified {
         /// Exact startup reconciliation against committed State and Kura.
@@ -212,13 +214,14 @@ impl PreparedProviderIngestFinalizedArchiveV1 {
     }
     /// Start the one supervised worker that keeps this archive below its capacity bounds.
     ///
-    /// Reaching a bound stops this node committing, so the worker runs whether or not an
-    /// authority is configured: without one it can only warn in time for an operator to act.
+    /// The worker retries missing certified captures even without a retention authority.
+    /// Only an approved retention checkpoint permits compaction.
     /// It reads what active jobs and reader scans still need from `node` and this archive's
     /// readers, so call this once both exist.
     pub(crate) fn start_retention_worker(
         &self,
         node: sorafs_node::NodeHandle,
+        replay_seed: iroha_core::sumeragi::node::NativeReplaySeed,
         shutdown_signal: iroha_futures::supervisor::ShutdownSignal,
     ) -> iroha_futures::supervisor::Child {
         let pin_archive = Arc::clone(&self.archive);
@@ -253,7 +256,8 @@ impl PreparedProviderIngestFinalizedArchiveV1 {
                     ],
                 ),
                 Arc::clone(&self.query.anchor_leases),
-            ),
+            )
+            .with_replay_seed(replay_seed),
             shutdown_signal,
         )
     }
@@ -320,7 +324,7 @@ struct AuthenticatedArchiveStartupBoundaryV1<'state> {
 /// it never claims historical coverage below that floor. Height-zero startup
 /// accepts only a completely empty namespace and defers qualification until
 /// genesis capture. Current consensus replay must finish before this boundary;
-/// a crash may leave only one committed successor missing from an existing archive.
+/// a suspended archive resumes from its authenticated tip before serving assignments.
 ///
 /// # Errors
 ///
@@ -592,7 +596,7 @@ fn prepare_qualified_archive_mode(
     pending_admission_keys: &[ProviderIngestFinalizedArchiveKeyV1],
 ) -> Result<ProviderIngestFinalizedArchiveStartupModeV1, ProviderIngestFinalizedArchiveStartupErrorV1>
 {
-    let reconciliation = match retention_authority {
+    let attempt = match retention_authority {
         Some(retention) => archive.reconcile_certified_state_tip_with_retention(
             state_view,
             kura,
@@ -601,13 +605,21 @@ fn prepare_qualified_archive_mode(
             pending_admission_keys,
         ),
         None => archive.reconcile_certified_state_tip(state_view, kura),
-    }
-    .map_err(
-        |source| ProviderIngestFinalizedArchiveStartupErrorV1::Archive {
-            stage: "exact Kura-tip reconciliation",
-            source: Box::new(source),
-        },
-    )?;
+    };
+    let reconciliation = match attempt {
+        Ok(reconciliation) => reconciliation,
+        Err(refusal) => {
+            archive
+                .suspend_incomplete_capture(state_view, kura, refusal)
+                .map_err(
+                    |source| ProviderIngestFinalizedArchiveStartupErrorV1::Archive {
+                        stage: "exact Kura-tip reconciliation",
+                        source: Box::new(source),
+                    },
+                )?;
+            return Ok(ProviderIngestFinalizedArchiveStartupModeV1::Recovering);
+        }
+    };
     let live_qualification = archive
         .qualify_against_certified_tip(state_view, kura, config.max_kura_tip_lag_blocks)
         .map_err(
@@ -628,7 +640,8 @@ fn activation_gate_for_startup_mode(
         ProviderIngestFinalizedArchiveStartupModeV1::BootstrapAwaitingGenesisCapture => {
             ArchiveActivationGateV1::AwaitingGenesis
         }
-        ProviderIngestFinalizedArchiveStartupModeV1::Qualified { .. } => {
+        ProviderIngestFinalizedArchiveStartupModeV1::Recovering
+        | ProviderIngestFinalizedArchiveStartupModeV1::Qualified { .. } => {
             ArchiveActivationGateV1::StrictLive
         }
     }
@@ -991,6 +1004,11 @@ impl ArchivedProviderIngestFinalizedLedgerV1 {
         ProviderIngestFinalizedArchiveErrorV1,
     > {
         for _ in 0..LIVE_SELECTION_ATTEMPTS_V1 {
+            if self.archive.capture_suspended() {
+                return Err(ProviderIngestFinalizedArchiveErrorV1::ArchiveUnavailable {
+                    reason: "provider archive awaits certified replay",
+                });
+            }
             let view = self.state.query_view();
             if view.network_id() != &self.network_id {
                 return Err(
@@ -1034,8 +1052,9 @@ impl ArchivedProviderIngestFinalizedLedgerV1 {
     /// Validate adapter identity readiness without requiring a first commit to
     /// have completed before Sumeragi starts.
     ///
-    /// Empty bootstrap, authenticated archive lag within the configured ceiling,
-    /// and an unstable boundary after bounded qualification defer activation.
+    /// Empty bootstrap, an outstanding certified recovery, ordinary one-block
+    /// publication skew, lag within the configured ceiling, and an unstable
+    /// boundary after bounded qualification defer activation.
     /// None grants query authority; corruption, incompatible
     /// finality and excessive lag retain their original errors.
     pub(crate) fn activation_ready(&self) -> Result<bool, ProviderIngestFinalizedArchiveErrorV1> {
@@ -1049,6 +1068,9 @@ impl ArchivedProviderIngestFinalizedLedgerV1 {
         &self,
         #[cfg(test)] interleave: &mut impl FnMut() -> Result<(), ProviderIngestFinalizedArchiveErrorV1>,
     ) -> Result<bool, ProviderIngestFinalizedArchiveErrorV1> {
+        if self.archive.capture_suspended() {
+            return Ok(false);
+        }
         match self.qualify_live_with_view_observed(
             #[cfg(test)]
             interleave,
@@ -1057,6 +1079,15 @@ impl ArchivedProviderIngestFinalizedLedgerV1 {
             Err(ProviderIngestFinalizedArchiveErrorV1::QualificationBoundaryChanged { .. }) => {
                 Ok(false)
             }
+            // Kura and State publish before the executor attempts this height’s
+            // archive insertion. A zero-lag reader must wait through that window,
+            // including a capacity refusal before the recovery flag is visible.
+            Err(ProviderIngestFinalizedArchiveErrorV1::ArchiveKuraTipLagExceeded {
+                lag: 1,
+                maximum: 0,
+                ..
+            }) => Ok(false),
+            Err(_) if self.archive.capture_suspended() => Ok(false),
             Err(error) => match self.activation_gate {
                 ArchiveActivationGateV1::StrictLive => Err(error),
                 ArchiveActivationGateV1::AwaitingGenesis => {
@@ -1488,6 +1519,9 @@ impl ArchivedProviderIngestFinalizedLedgerV1 {
             ProviderIngestFinalizedLedgerErrorV1,
         >,
     {
+        if self.archive.capture_suspended() {
+            return Err(ProviderIngestFinalizedLedgerErrorV1::Unavailable);
+        }
         if !self.replay_safe_capture || usize::from(request.limit()) > self.max_page_rows {
             return Err(ProviderIngestFinalizedLedgerErrorV1::Rejected);
         }
@@ -2411,7 +2445,7 @@ mod tests {
         );
         let generation = first.archive().health_generation().unwrap();
         drop(first);
-        // Simulate the only allowed crash gap: Kura and State commit one block before capture.
+        // A single crash successor can be restored directly from live State.
         chain.commit_at(2_000, Vec::new());
         let recovered = prepare(&chain).unwrap();
         assert!(recovered.runtime_query().activation_ready().unwrap());
@@ -2481,8 +2515,9 @@ mod tests {
         );
         let mut zero_lag = reader.as_ref().clone();
         zero_lag.max_kura_tip_lag_blocks = 0;
+        assert!(!zero_lag.activation_ready().unwrap());
         assert!(matches!(
-            zero_lag.activation_ready(),
+            zero_lag.qualify_live(),
             Err(
                 ProviderIngestFinalizedArchiveErrorV1::ArchiveKuraTipLagExceeded {
                     archive_height: 1,
@@ -2563,11 +2598,26 @@ mod tests {
         );
         assert!(reader.activation_ready().unwrap());
         let held = archive_root.join("held-records");
-        std::fs::rename(&records, &held).unwrap();
-        std::fs::create_dir(&records).unwrap();
-        let replaced = reader.activation_ready();
-        std::fs::remove_dir(&records).unwrap();
-        std::fs::rename(&held, &records).unwrap();
+        #[cfg(not(windows))]
+        let replaced = {
+            std::fs::rename(&records, &held).unwrap();
+            std::fs::create_dir(&records).unwrap();
+            let replaced = reader.activation_ready();
+            std::fs::remove_dir(&records).unwrap();
+            std::fs::rename(&held, &records).unwrap();
+            replaced
+        };
+        #[cfg(windows)]
+        let replaced = {
+            assert_eq!(
+                std::fs::rename(&records, &held).unwrap_err().raw_os_error(),
+                Some(32)
+            );
+            assert!(!held.exists());
+            iroha_core::sumeragi::test_chain::with_unavailable_windows_archive(&records, || {
+                reader.activation_ready()
+            })
+        };
         assert!(replaced.is_err(), "reopened custody must remain fatal");
         assert!(reader.activation_ready().unwrap());
 

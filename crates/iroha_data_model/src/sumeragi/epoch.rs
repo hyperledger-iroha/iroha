@@ -1,10 +1,13 @@
 //! Complete native validator epochs and the boundary results authorized by their incumbents.
 //!
-//! A generation owns the ordered BLS roster; a scheduling authorization owns an epoch and its
+//! A generation owns the ordered consensus roster; a scheduling authorization owns an epoch and its
 //! bounds. These bodies contain no certificate and therefore cannot authenticate themselves.
 
 mod authorization;
 mod generation;
+mod voting_upgrade;
+
+pub use voting_upgrade::{VOTING_UPGRADE_VERSION, ValidatorVotingUpgradeV1};
 
 pub use authorization::{
     BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorEpochAuthorizationErrorV1,
@@ -27,7 +30,7 @@ pub const MAX_VALIDATORS: usize = 31;
 const EPOCH_DOMAIN: &[u8] = b"iroha:native-validator-epoch:v1";
 const SEAT_DOMAIN: &[u8] = b"iroha:validator-seat:v1";
 
-/// One equal-vote BLS member and its original proof of possession.
+/// One equal-vote consensus member and its original proof of possession.
 #[derive(
     Clone,
     Debug,
@@ -43,9 +46,9 @@ const SEAT_DOMAIN: &[u8] = b"iroha:validator-seat:v1";
 #[norito(deny_unknown_fields)]
 #[norito_schema(name = "iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1")]
 pub struct ValidatorCommitteeMemberV1 {
-    /// Canonical BLS-normal peer identity.
+    /// Canonical validator peer identity.
     pub validator: PeerId,
-    /// Original 96-byte proof for this exact peer, retained across scheduling epochs.
+    /// Original consensus proof for this exact peer, retained across scheduling epochs.
     pub proof_of_possession: Vec<u8>,
 }
 
@@ -75,7 +78,7 @@ pub struct ValidatorEpochContextV1 {
     pub mode: ConsensusMode,
     /// Exact scheduling epoch, bounds, validator generation, predecessor and beacon binding.
     pub authorization: ValidatorEpochAuthorizationV1,
-    /// Canonically ordered, equal-vote committee and original BLS proofs.
+    /// Canonically ordered, equal-vote committee and original consensus proofs.
     pub committee: Vec<ValidatorCommitteeMemberV1>,
     /// Fresh boundary-derived leader randomness; genesis uses its signed initial seed.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
@@ -83,7 +86,7 @@ pub struct ValidatorEpochContextV1 {
 }
 
 impl ValidatorEpochContextV1 {
-    /// Validate the complete roster, every ordered BLS proof and its authorized generation.
+    /// Validate the complete roster, every ordered consensus proof and its authorized generation.
     ///
     /// This does not establish finality. The caller must authenticate signed genesis or the
     /// exact predecessor boundary's native certificate before accepting the context.
@@ -113,6 +116,11 @@ impl ValidatorEpochContextV1 {
         self.authorization
             .validate_against_generation(&self.generation())
             .map_err(|error| error.to_string())?;
+        if self.authorization.version == VOTING_UPGRADE_VERSION
+            && (self.mode != ConsensusMode::Npos || self.validator_algorithm()? != Algorithm::MlDsa)
+        {
+            return Err("voting upgrade requires an NPoS ML-DSA committee".into());
+        }
         let length = self
             .authorization
             .last_height
@@ -122,7 +130,62 @@ impl ValidatorEpochContextV1 {
         if self.mode == ConsensusMode::Npos && length < 3 {
             return Err("native NPoS epoch must leave a real preboundary pulse and parent".into());
         }
+        // The first B−2 freeze requires a certified successor of genesis.
+        // Later epochs can place the freeze in their first height.
+        if self.authorization.beacon == BeaconEpochBindingV1::PqV1
+            && (self.mode != ConsensusMode::Npos
+                || self.validator_algorithm()? != Algorithm::MlDsa
+                || (self.authorization.decision == ValidatorEpochDecisionV1::Genesis && length < 4))
+        {
+            return Err(
+                "PQ beacon requires NPoS, ML-DSA and a certified first freeze height".into(),
+            );
+        }
         Ok(())
+    }
+
+    /// Native voting algorithm of this epoch. Ordinary rotations preserve it.
+    ///
+    /// # Errors
+    /// Rejects an empty committee or an unreadable identity. Call [`Self::validate`]
+    /// first to check homogeneity, key widths and possession of every seat.
+    pub fn validator_algorithm(&self) -> Result<Algorithm, String> {
+        committee_algorithm(&self.committee)
+    }
+
+    /// Bind a complete frozen target to this validated E+1 context.
+    ///
+    /// # Errors
+    /// Rejects a foreign voting suite outside an explicit, one-way NPoS preparation.
+    pub fn validate_preparation(
+        &self,
+        preparation: &ValidatorCommitteePreparationV1,
+    ) -> Result<(), String> {
+        preparation.validate_against_preparing_authorization(&self.authorization)?;
+        if !cfg!(all(test, sumeragi_model_mutation = "DM64"))
+            && !self.permits_voting_transition(
+                preparation.version,
+                committee_algorithm(&preparation.committee)?,
+            )?
+        {
+            return Err("native preparation changes validator signature suite".into());
+        }
+        Ok(())
+    }
+
+    // These are structural checks. The signed selecting boundary commits the version
+    // and transition ID. Execution additionally requires the governed prestate order.
+    fn permits_voting_transition(&self, version: u16, target: Algorithm) -> Result<bool, String> {
+        let source = self.validator_algorithm()?;
+        Ok(match version {
+            1 => source == target,
+            VOTING_UPGRADE_VERSION => {
+                self.mode == ConsensusMode::Npos
+                    && source == Algorithm::BlsNormal
+                    && target == Algorithm::MlDsa
+            }
+            _ => false,
+        })
     }
 
     /// Project this context's network, authorized generation number and ordered roster.
@@ -156,7 +219,7 @@ impl ValidatorEpochContextV1 {
     /// Validate one contiguous successor, preserving exact original credentials on retention.
     ///
     /// # Errors
-    /// Rejects epoch/height gaps, changed mode/network, or relabeled retained credentials.
+    /// Rejects epoch/height gaps, changed mode/network, unscheduled suite changes, or relabeled retained credentials.
     pub fn validate_successor(&self, previous: &Self) -> Result<(), String> {
         self.validate_successor_with_context_validation(previous, &mut |context| context.validate())
     }
@@ -182,6 +245,14 @@ impl ValidatorEpochContextV1 {
             || self.da_layout != previous.da_layout
         {
             return Err("native epoch successor changes network or consensus policy".into());
+        }
+        if !cfg!(all(test, sumeragi_model_mutation = "DM63"))
+            && !previous.permits_voting_transition(
+                self.authorization.version,
+                self.validator_algorithm()?,
+            )?
+        {
+            return Err("native successor changes validator signature suite".into());
         }
         if matches!(
             self.authorization.decision,
@@ -252,7 +323,7 @@ impl ValidatorEpochBoundaryV1 {
         validate(&self.next)?;
         self.next.validate_successor_relationship(current)?;
         if let Some(preparation) = &self.preparation {
-            preparation.validate_against_preparing_authorization(&self.next.authorization)?;
+            self.next.validate_preparation(preparation)?;
             if preparation.selection_epoch != current.authorization.epoch
                 || preparation.selection_height != self.height
                 || preparation.selection_anchor != self.selection_anchor
@@ -264,6 +335,18 @@ impl ValidatorEpochBoundaryV1 {
     }
 }
 
+// validate_committee proves the exact widths, uniform suite and all original PoPs.
+// Compare the first key after those checks, without cloning a generation.
+fn committee_algorithm(members: &[ValidatorCommitteeMemberV1]) -> Result<Algorithm, String> {
+    members
+        .first()
+        .ok_or("missing native committee")?
+        .validator
+        .public_key()
+        .try_algorithm()
+        .map_err(|error| error.to_string())
+}
+
 /// Validate the exact bounded equal-vote roster and every original proof.
 ///
 /// A proof of possession depends only on its exact key and proof bytes, so a verified pair
@@ -272,7 +355,7 @@ impl ValidatorEpochBoundaryV1 {
 /// Failures are never recorded.
 ///
 /// # Errors
-/// Rejects invalid committee size, non-BLS identities, duplicates/order, or invalid proofs.
+/// Rejects invalid committee size, unsupported identities, duplicates/order, or invalid proofs.
 pub fn validate_committee(members: &[ValidatorCommitteeMemberV1]) -> Result<(), String> {
     let n = members.len();
     if !(4..=MAX_VALIDATORS).contains(&n) || !(n - 1).is_multiple_of(3) {
@@ -285,21 +368,19 @@ pub fn validate_committee(members: &[ValidatorCommitteeMemberV1]) -> Result<(), 
             .public_key()
             .try_to_bytes()
             .map_err(|error| error.to_string())?;
-        if algorithm != Algorithm::BlsNormal
-            || key.len() != 48
-            || previous.is_some_and(|previous| previous >= key)
-            || member.proof_of_possession.len() != 96
+        if !matches!(
+            (algorithm, key.len()),
+            (Algorithm::BlsNormal, 48) | (Algorithm::MlDsa, 1952)
+        ) || previous.is_some_and(|previous| previous.len() != key.len() || previous >= key)
+            || member.proof_of_possession.len() != algorithm.signature_payload_len()
         {
-            return Err("native committee key order or proof shape is invalid".into());
+            return Err("native committee suite, order or proof shape is invalid".into());
         }
-        let pair = verified_pops::pair(key, &member.proof_of_possession);
-        if !verified_pops::contains(&pair) {
-            iroha_crypto::verify_bls_normal_pop_borrowed(
-                member.validator.public_key(),
-                &member.proof_of_possession,
-            )
-            .map_err(|error| error.into_error().to_string())?;
-            verified_pops::insert(pair);
+        let proof = &member.proof_of_possession;
+        if !verified_pops::contains(key, proof) {
+            iroha_crypto::consensus_pop_verify(member.validator.public_key(), proof)
+                .map_err(|error| error.to_string())?;
+            verified_pops::insert(key, proof);
         }
         previous = Some(key);
     }
@@ -307,59 +388,55 @@ pub fn validate_committee(members: &[ValidatorCommitteeMemberV1]) -> Result<(), 
 }
 
 mod verified_pops {
-    //! Bounded record of verified BLS proofs of possession: the exact 48-byte key and 96-byte
-    //! proof of each pair that verified. Only successful verifications enter it.
-
+    //! Exact successful key/proof pairs only. Suite widths are checked before lookup.
     use std::sync::{Mutex, PoisonError};
-
-    /// The committees of several epochs at `MAX_VALIDATORS` seats each.
     const CAPACITY: usize = 128;
-    const PAIR: usize = 48 + 96;
-
-    struct Ring {
-        pairs: [[u8; PAIR]; CAPACITY],
-        len: usize,
-        next: usize,
+    struct Entry {
+        key: [u8; 1952],
+        proof: [u8; 3309],
+        key_len: usize,
     }
-
-    static VERIFIED: Mutex<Ring> = Mutex::new(Ring {
-        pairs: [[0; PAIR]; CAPACITY],
-        len: 0,
-        next: 0,
-    });
-
-    pub(super) fn pair(key: &[u8], proof: &[u8]) -> [u8; PAIR] {
-        let mut pair = [0_u8; PAIR];
-        pair[..48].copy_from_slice(key);
-        pair[48..].copy_from_slice(proof);
-        pair
+    static VERIFIED: Mutex<([Entry; CAPACITY], usize)> = Mutex::new((
+        [const {
+            Entry {
+                key: [0; 1952],
+                proof: [0; 3309],
+                key_len: 0,
+            }
+        }; CAPACITY],
+        0,
+    ));
+    pub(super) fn contains(key: &[u8], proof: &[u8]) -> bool {
+        VERIFIED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .iter()
+            .any(|p| {
+                p.key_len == key.len()
+                    && p.key[..key.len()] == *key
+                    && p.proof[..proof.len()] == *proof
+            })
     }
-
-    pub(super) fn contains(pair: &[u8; PAIR]) -> bool {
-        let ring = VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
-        ring.pairs[..ring.len].contains(pair)
-    }
-
-    pub(super) fn insert(pair: [u8; PAIR]) {
+    pub(super) fn insert(key: &[u8], proof: &[u8]) {
         let mut ring = VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
-        if ring.pairs[..ring.len].contains(&pair) {
-            return;
-        }
-        let next = ring.next;
-        ring.pairs[next] = pair;
-        ring.next = (next + 1) % CAPACITY;
-        ring.len = (ring.len + 1).min(CAPACITY);
+        let index = ring.1;
+        let pair = &mut ring.0[index];
+        pair.key_len = key.len();
+        pair.key[..key.len()].copy_from_slice(key);
+        pair.proof[..proof.len()].copy_from_slice(proof);
+        ring.1 = (index + 1) % CAPACITY;
     }
 }
 
-/// Rank one already custody-eligible candidate for one exact E-to-E+2 election.
+/// Break a Phragmén score tie for one exact E-to-E+2 election.
 ///
-/// Stake gates eligibility and does not multiply votes. Rank collisions are broken by the
+/// Stake affects selection only. Each elected peer has one vote. Rank collisions are broken by the
 /// canonical peer identity by the selector; changing network, epoch, seed or peer changes the
 /// domain-separated input. The caller authenticates all supplied inputs from the B prestate.
 ///
 /// # Errors
-/// Rejects a zero network/seed, invalid scheduling arithmetic or a non-BLS peer.
+/// Rejects a zero network/seed, invalid scheduling arithmetic or a unsupported peer.
 pub fn validator_seat_rank(
     network: NetworkId,
     selection_epoch: u64,
@@ -370,7 +447,10 @@ pub fn validator_seat_rank(
     if network.as_bytes() == &[0; 32]
         || seed == [0; 32]
         || selection_epoch.checked_add(2) != Some(target_epoch)
-        || peer.public_key().try_algorithm() != Ok(Algorithm::BlsNormal)
+        || !matches!(
+            peer.public_key().try_algorithm(),
+            Ok(Algorithm::BlsNormal | Algorithm::MlDsa)
+        )
     {
         return Err("invalid native validator election rank context".into());
     }

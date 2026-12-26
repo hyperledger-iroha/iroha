@@ -1,8 +1,8 @@
 //! A certified test chain (test support): a real signed genesis applied by
 //! [`startup::apply_genesis`], blocks built by the leader's payload builder, executed, prepared,
 //! stored and applied through the node's executor and block store, and every block certified by a
-//! `CommitQC` of the exact authenticated four-validator committee with real BLS-normal signatures. The
-//! [`certified_chain`](super::certified_chain) reader accepts its blocks as it accepts a running
+//! `CommitQC` of the exact authenticated four-validator committee with real validator signatures. The
+//! [`certified_chain`] reader accepts its blocks as it accepts a running
 //! node's.
 //!
 //! The only shortcut is who produces the certificate: the fixture signs the Commit votes itself
@@ -11,11 +11,22 @@
 //! fixture's cadence is one millisecond, and [`CertifiedTestChain::commit_at`] reaches an exact
 //! block time with a `Log` transaction of its own clock account when the block's transactions do
 //! not.
+//!
+//! [`CertifiedTestChain::commit_at`]: crate::sumeragi::test_chain::CertifiedTestChain::commit_at
+
+mod native_fixture;
+/// Genuine native signatures over synthetic execution results for integration tests.
+pub use native_fixture::NativeFinalityFixture;
 
 #[path = "test_chain/native_publication.rs"]
 mod native_publication;
 /// Original funded native publication owner for certified lane fixtures.
 pub use native_publication::NativeLanePublication;
+
+#[cfg(windows)]
+pub(crate) mod windows_archive;
+#[cfg(windows)]
+pub use windows_archive::with_unavailable_windows_archive;
 
 #[path = "test_chain/lane_authority.rs"]
 mod lane_authority;
@@ -43,6 +54,13 @@ pub use amx_approval::native_amx_approval_route_fixture;
 mod private_context;
 /// Real paid, certified private context for downstream HTTP authorization tests.
 pub use private_context::native_private_context_route_fixture;
+#[path = "test_chain/private_settlement_committee.rs"]
+mod private_settlement_committee;
+/// Live private-settlement committee lane and governed pools for downstream route tests.
+pub use private_settlement_committee::{
+    InstalledPrivateSettlementPoolV1, install_private_settlement_committee_and_pools_v1,
+    install_private_settlement_committee_lane_v1,
+};
 /// Genuine maximum payment originals shared with downstream native HTTP-owner fixtures.
 pub mod native_payment;
 #[path = "test_chain/retail_multisig.rs"]
@@ -124,6 +142,8 @@ const STATE_VIEW_BUSY_HANG_GUARD: Duration = Duration::from_secs(120);
 pub enum Signers {
     /// A quorum: the first three validators in committee order.
     Quorum,
+    /// Exact topology-derived quorum for a round in the four-validator fixture.
+    Selected([u32; 3]),
     /// All four validators: an oversized certificate for negative verification tests.
     All,
     /// Three validators other than the first ones (another valid certificate of the same block).
@@ -133,9 +153,10 @@ pub enum Signers {
 }
 
 impl Signers {
-    fn indices(self) -> &'static [u32] {
+    fn indices(&self) -> &[u32] {
         match self {
             Self::Quorum => &[0, 1, 2],
+            Self::Selected(seats) => seats,
             Self::All => &[0, 1, 2, 3],
             Self::LastThree => &[1, 2, 3],
             Self::BelowQuorum => &[0, 1],
@@ -152,7 +173,7 @@ pub struct TestChainConfig {
     pub world: World,
     /// The genesis key: its account authorizes every genesis transaction.
     pub genesis_key: KeyPair,
-    /// Optional original BLS-normal committee custody, ordered canonically before signing genesis.
+    /// Optional original committee custody, ordered canonically before signing genesis.
     /// The signed genesis validator rules still reject invalid committee sizes or keys.
     pub validator_keys: Option<Vec<KeyPair>>,
     /// Register the fixture clock through its signed genesis instead of initial World.
@@ -227,7 +248,7 @@ pub(crate) fn staking_fixture_policy(
 
 /// Explicit fixed fixture author input, serialized before genesis authentication.
 /// Runtime State never reads node-local staking configuration as policy authority.
-fn authored_staking_fixture_parameter() -> Parameter {
+pub(crate) fn authored_staking_fixture_parameter() -> Parameter {
     Parameter::Custom(
         staking_fixture_policy(
             iroha_data_model::asset::AssetDefinitionId::derive_from_components(
@@ -287,7 +308,7 @@ pub struct PreparedTestChainConfig {
     pub state: Arc<State>,
     /// The same empty Kura retained by `state`.
     pub kura: Arc<Kura>,
-    /// Exact BLS private keys, in signed genesis committee order.
+    /// Exact validator private keys, in signed genesis committee order.
     pub validator_keys: Vec<KeyPair>,
     /// Signing key of an account present after original genesis executes.
     pub clock: KeyPair,
@@ -429,6 +450,19 @@ impl CertifiedTestChain {
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     pub fn prepare(config: TestChainConfig) -> Result<PreparedTestChainConfig, StartFailure> {
+        Self::prepare_with_crypto_policy(config, crypto_fixture_policy())
+    }
+
+    /// Author an explicit ordinary signing policy before signing the fixture genesis.
+    /// Use `commit_entrypoints` to admit work under that authenticated policy.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Preserve the original State on failed fixture preparation."
+    )]
+    pub(crate) fn prepare_with_crypto_policy(
+        config: TestChainConfig,
+        signing_policy: iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+    ) -> Result<PreparedTestChainConfig, StartFailure> {
         iroha_genesis::init_instruction_registry();
         let TestChainConfig {
             chain_id,
@@ -482,8 +516,8 @@ impl CertifiedTestChain {
             .map(|key| {
                 (
                     PeerId::new(key.public_key().clone()),
-                    bls_normal_pop_prove(key.private_key())
-                        .expect("fixture committee has checked BLS custody"),
+                    iroha_crypto::consensus_pop_prove(key.private_key())
+                        .expect("fixture committee has checked signing custody"),
                 )
             })
             .collect::<Vec<_>>();
@@ -525,13 +559,13 @@ impl CertifiedTestChain {
                     .expect("fixture authors the complete root fee policy"),
             ));
         }
-        let (genesis, manifest) = match build_genesis(
+        let (genesis, manifest) = match build_genesis_with_policy(
             &chain_id,
             &genesis_key,
             &validators,
             genesis_instructions,
             genesis_parameters,
-            (consensus_mode, root_scope),
+            (consensus_mode, root_scope, signing_policy),
             (genesis_time_ms, genesis_block_cadence_ms),
         ) {
             Ok(genesis) => genesis,
@@ -720,7 +754,9 @@ impl CertifiedTestChain {
                 "fixture clock account is absent after original genesis".into(),
             ));
         }
-        let crypto = Arc::new(BlsCrypto::new());
+        let crypto = Arc::new(BlsCrypto::with_availability_pool(
+            state.pipeline_parallelism().pool(),
+        ));
         crypto
             .admit_committee(
                 validators
@@ -785,7 +821,7 @@ impl CertifiedTestChain {
         .expect("executor thread");
         let signers = keys
             .iter()
-            .map(|key| KeyPairSigner::new(key).expect("BLS-normal fixture key"))
+            .map(|key| KeyPairSigner::new(key).expect("supported fixture validator key"))
             .collect::<Vec<_>>();
         Ok(Self {
             state,
@@ -978,6 +1014,15 @@ impl CertifiedTestChain {
         Self::npos_boundary_fixture_with_currency(true, false, true)
     }
 
+    /// Start from the ordinary NPoS component fixture's exact signed genesis. The caller
+    /// may author each intervening proposal with its actual elected origin and Set A.
+    #[must_use]
+    pub fn npos_genesis_fixture(clock_bootstrap_in_genesis: bool) -> Self {
+        let mut config = Self::npos_boundary_config(true, false);
+        config.clock_bootstrap_in_genesis = clock_bootstrap_in_genesis;
+        Self::start(config).expect("actual signed NPoS genesis")
+    }
+
     /// Build the real `NPoS` boundary fixture with an explicit genesis grant for AMX registration.
     /// The original genesis authority may then register independently authenticated private roots.
     /// DKG remains explicit proved component prestate, as in [`Self::npos_boundary_fixture`].
@@ -1051,6 +1096,18 @@ impl CertifiedTestChain {
         allow_amx_registration: bool,
         advance: bool,
     ) -> Self {
+        let config = Self::npos_boundary_config(include_currency, allow_amx_registration);
+        let mut chain = Self::start(config).expect("actual signed NPoS genesis");
+        if advance {
+            chain.advance_to_npos_pre_boundary_fixture();
+        }
+        chain
+    }
+
+    fn npos_boundary_config(
+        include_currency: bool,
+        allow_amx_registration: bool,
+    ) -> TestChainConfig {
         use iroha_data_model::{
             asset::{AssetBalancePolicy, AssetDefinition},
             isi::Register,
@@ -1095,11 +1152,7 @@ impl CertifiedTestChain {
             )),
             Parameter::Custom(policy.into_custom_parameter()),
         ]);
-        let mut chain = Self::start(config).expect("actual signed NPoS genesis");
-        if advance {
-            chain.advance_to_npos_pre_boundary_fixture();
-        }
-        chain
+        config
     }
 
     /// Advance this native `NPoS` component fixture to its next real pre-boundary pulse.
@@ -1112,16 +1165,160 @@ impl CertifiedTestChain {
     /// # Panics
     /// Missing `NPoS` authority or signing custody, changed fixture validators or an invalid real pulse.
     pub fn advance_to_npos_pre_boundary_fixture(&mut self) {
+        let control = self.npos_pre_boundary_control();
+        self.commit_with_control(None, Vec::new(), Signers::Quorum, control);
+    }
+
+    fn prepare_fixture_session(
+        &mut self,
+        current: &iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1,
+    ) -> crate::beacon::ValidatedGlobalThresholdBeaconSessionV1 {
+        use crate::beacon::prepared_session_and_signers_fixture_for_keys_v1;
+        use iroha_data_model::{
+            consensus::{GLOBAL_THRESHOLD_BEACON_VERSION_V1, GlobalThresholdBeaconDkgSessionV1},
+            sumeragi::epoch::BeaconEpochBindingV1,
+        };
+        assert!(self.npos_beacon_signers.is_none());
+        let pairs = fixture_keys();
+        let roster = pairs
+            .iter()
+            .map(|key| PeerId::new(key.public_key().clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            roster,
+            current
+                .committee
+                .iter()
+                .map(|member| member.validator.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            current.authorization.beacon,
+            BeaconEpochBindingV1::Bootstrap,
+            "an installed beacon requires its original private signing custody"
+        );
+        let id = iroha_crypto::Hash::new(b"native original BLS boundary fixture DKG").into();
+        let (session, signers) = prepared_session_and_signers_fixture_for_keys_v1(
+            GlobalThresholdBeaconDkgSessionV1 {
+                version: GLOBAL_THRESHOLD_BEACON_VERSION_V1,
+                network_id: self.network_id(),
+                session_id: id,
+                attempt_id: id,
+                authority_generation: current.authorization.authority_generation,
+                roster_hash: crate::beacon::global_threshold_beacon_roster_hash_v1(&roster),
+                committee_size: 4,
+                threshold: 2,
+                start_height: current.authorization.first_height,
+                commitments_end_height: current.authorization.first_height + 1,
+                deliveries_end_height: current.authorization.first_height + 2,
+                acceptances_end_height: current.authorization.first_height + 3,
+            },
+            &pairs,
+            &self.state().ivm_execution_budget(),
+        );
+        self.npos_beacon_signers = Some(signers);
+        session
+    }
+
+    /// Build the first certified DKG installation as an ordinary signed transaction.
+    /// The World changes only when the actual executor accepts this transaction.
+    pub fn npos_bootstrap_transaction(&mut self) -> SignedTransaction {
+        use iroha_data_model::isi::consensus_keys::{
+            ApplyThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleActionV1,
+            ThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleSignatureV1,
+        };
+        let height = self.height() + 1;
+        let current = self
+            .state
+            .view()
+            .world()
+            .consensus_schedule()
+            .ready(height)
+            .unwrap()
+            .epoch
+            .clone();
+        let session = self.prepare_fixture_session(&current);
+        let record = crate::beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1::new(
+            session.record().clone(),
+            &self.state().ivm_execution_budget(),
+        )
+        .unwrap();
+        let keys = fixture_keys();
+        let mut certificate = ThresholdKeyLifecycleCertificateV1 {
+            version: crate::state::THRESHOLD_KEY_LIFECYCLE_CERTIFICATE_VERSION_V1,
+            action: ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey,
+            expected_active_session_id: None,
+            effective_height: height,
+            network_id: self.network_id(),
+            roster_hash: session.roster_hash,
+            committee_size: 4,
+            quorum: 3,
+            session_id: session.session_id,
+            transcript_hash: session.transcript_hash,
+            public_state: norito::encode_canonical(&record).unwrap(),
+            signatures: Vec::new(),
+        };
+        let bytes =
+            crate::state::threshold_key_lifecycle_certificate_preimage_v1(&certificate).unwrap();
+        certificate.signatures = keys
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(index, key)| ThresholdKeyLifecycleSignatureV1 {
+                signer_index: u16::try_from(index).unwrap(),
+                signature: iroha_crypto::Signature::try_new(key.private_key(), &bytes).unwrap(),
+            })
+            .collect();
+        let owner = KeyPair::from_seed(vec![0xce; 32], Algorithm::Ed25519);
+        assert_eq!(
+            &AccountId::new(owner.public_key().clone()),
+            self.genesis_account()
+        );
+        self.sign(
+            &owner,
+            [ApplyThresholdKeyLifecycleCertificateV1 { certificate }.into()],
+            self.committed(self.height()).block_time_ms() + 1,
+        )
+    }
+
+    /// Prepare the next mandatory control under this exact fixture's retained signer custody.
+    /// Stops before execution so a caller can inspect the genuine prestate and author the
+    /// same control under its scheduled leader. Bootstrap installs an explicit proved DKG
+    /// component prestate. Subsequent calls use the existing retained original unchanged.
+    pub fn npos_pre_boundary_control(&mut self) -> iroha_sumeragi::types::ControlWitness {
+        self.npos_pre_boundary_material(2).0
+    }
+
+    /// Consume only the synthetic providers built by this test chain's fixture DKG.
+    /// The signed-epoch example provisions independent local fixture validators
+    /// after the last block. Runtime share custody has no corresponding export.
+    #[cfg(all(feature = "dev-tools", feature = "iroha-core-tests"))]
+    pub fn take_fixture_beacon_shares(&mut self) -> Vec<zeroize::Zeroizing<[[u8; 32]; 3]>> {
+        self.npos_beacon_signers
+            .take()
+            .into_iter()
+            .flatten()
+            .map(|signer| signer.consume_test_chain_share())
+            .collect()
+    }
+
+    /// Also return the public proof-carrying shares for an independent reducer.
+    /// The four-seat fixture can exercise either its minimal quorum or every pair.
+    pub fn npos_pre_boundary_material(
+        &mut self,
+        count: usize,
+    ) -> (
+        iroha_sumeragi::types::ControlWitness,
+        Vec<iroha_data_model::consensus::GlobalThresholdBeaconPartialSignatureV1>,
+        crate::beacon::GlobalThresholdBeaconPulseAggregatorV1,
+    ) {
+        assert!(matches!(count, 2 | 4));
         use crate::beacon::{
             GlobalThresholdBeaconPartialSignerV1 as _, GlobalThresholdBeaconPulseAggregatorV1,
             RetainedFinalizedGlobalThresholdBeaconSessionV1,
-            prepared_session_and_signers_fixture_for_keys_v1,
         };
         use iroha_data_model::{
-            consensus::{
-                GLOBAL_THRESHOLD_BEACON_VERSION_V1, GlobalThresholdBeaconChainAnchorV1,
-                GlobalThresholdBeaconDkgSessionV1, GlobalThresholdBeaconPulseContextV1,
-            },
+            consensus::{GlobalThresholdBeaconChainAnchorV1, GlobalThresholdBeaconPulseContextV1},
             sumeragi::epoch::{BeaconEpochBindingV1, InstalledBeaconEpochBindingV1},
         };
         let boundary = self
@@ -1150,48 +1347,9 @@ impl CertifiedTestChain {
             .unwrap()
             .epoch
             .clone();
-        let mut pairs = VALIDATOR_SEEDS
-            .iter()
-            .map(|seed| KeyPair::from_seed(vec![*seed; 32], Algorithm::BlsNormal))
-            .collect::<Vec<_>>();
-        pairs.sort_by_key(|key| PeerId::new(key.public_key().clone()));
-        let roster = pairs
-            .iter()
-            .map(|key| PeerId::new(key.public_key().clone()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            roster,
-            current
-                .committee
-                .iter()
-                .map(|member| member.validator.clone())
-                .collect::<Vec<_>>()
-        );
         if self.npos_beacon_signers.is_none() {
-            assert_eq!(
-                current.authorization.beacon,
-                BeaconEpochBindingV1::Bootstrap,
-                "an installed beacon requires its original private signing custody"
-            );
-            let id = iroha_crypto::Hash::new(b"native original BLS boundary fixture DKG").into();
-            let (session, signers) = prepared_session_and_signers_fixture_for_keys_v1(
-                GlobalThresholdBeaconDkgSessionV1 {
-                    version: GLOBAL_THRESHOLD_BEACON_VERSION_V1,
-                    network_id: self.network_id(),
-                    session_id: id,
-                    attempt_id: id,
-                    authority_generation: current.authorization.authority_generation,
-                    roster_hash: crate::beacon::global_threshold_beacon_roster_hash_v1(&roster),
-                    committee_size: 4,
-                    threshold: 2,
-                    start_height: current.authorization.first_height,
-                    commitments_end_height: current.authorization.first_height + 1,
-                    deliveries_end_height: current.authorization.first_height + 2,
-                    acceptances_end_height: current.authorization.first_height + 3,
-                },
-                &pairs,
-                &self.state().ivm_execution_budget(),
-            );
+            let session = self.prepare_fixture_session(&current);
+            let id = session.session_id;
             let mut record = RetainedFinalizedGlobalThresholdBeaconSessionV1 {
                 session,
                 activated_at_height: None,
@@ -1211,7 +1369,6 @@ impl CertifiedTestChain {
                     .global_beacon_active_session
                     .insert(crate::state::GLOBAL_THRESHOLD_BEACON_SINGLETON_KEY, id);
             });
-            self.npos_beacon_signers = Some(signers);
         }
         // Read authority from the current native World. Providers only supply the exact
         // original shares: signing and native pulse admission both verify this session.
@@ -1269,12 +1426,22 @@ impl CertifiedTestChain {
             },
         )
         .unwrap();
-        for signer in self.npos_beacon_signers.as_ref().unwrap().iter().take(2) {
+        let empty = aggregate.clone();
+        let mut shares = Vec::new();
+        for signer in self
+            .npos_beacon_signers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .take(count)
+        {
             let partial = signer
                 .sign_partial(aggregate.session(), aggregate.payload())
                 .unwrap();
-            aggregate.accept_partial(partial).unwrap();
+            assert!(aggregate.accept_partial(partial).unwrap());
+            shares.push(partial);
         }
+        assert_eq!(shares.len(), count);
         let pulse = aggregate.finalize().unwrap();
         assert_eq!(
             pulse.transcript_hash,
@@ -1292,9 +1459,19 @@ impl CertifiedTestChain {
             current.authorization.beacon,
             installed,
         );
-        let control = super::epoch_beacon::control::encode(Some(pulse).as_ref()).unwrap();
-        self.commit_with_control(None, Vec::new(), Signers::Quorum, control);
-        assert_eq!(self.height(), boundary - 1);
+        (
+            super::epoch_beacon::control::encode(Some(pulse).as_ref()).unwrap(),
+            shares,
+            empty,
+        )
+    }
+
+    /// Route subsequent committed blocks through the node's queue cleanup.
+    #[cfg(test)]
+    pub(crate) fn attach_queue(&self, queue: Arc<crate::queue::Queue>) {
+        self.executor
+            .attach_queue(queue)
+            .expect("fixture Queue attachment");
     }
 
     /// The State the chain applies to.
@@ -1309,6 +1486,40 @@ impl CertifiedTestChain {
         &self.kura
     }
 
+    /// Restart a keyed fixture from its current snapshot on its original temporary Kura.
+    /// Copy the certified suffix into Kura first. Replay must still authenticate the
+    /// decoded claim against its first successor before executing that suffix.
+    ///
+    /// # Errors
+    /// Returns the capture, restore, or configuration failure of the fixture.
+    pub fn into_snapshot_replay_state(self) -> Result<Arc<State>, String> {
+        let original = self.state();
+        let snapshot = crate::snapshot::CapturedStateSnapshot::capture(original)
+            .map_err(|error| format!("capture original replay snapshot: {error:?}"))?;
+        let mut restored = crate::state::deserialize::KuraSeed {
+            execution_budget: original.ivm_execution_budget(),
+            kura: Arc::clone(self.kura()),
+            lane_manifests: original.lane_manifests.read().clone(),
+            query_handle: LiveQueryStore::start_test(),
+            #[cfg(feature = "telemetry")]
+            telemetry: crate::telemetry::StateTelemetry::default(),
+        }
+        .into_state_from_json_str_with_configured_nexus(
+            snapshot.as_json(),
+            original.nexus_snapshot(),
+        )
+        .map_err(|error| format!("restore original replay snapshot: {error:?}"))?;
+        restored
+            .install_node_zk(original.installed_zk().clone())
+            .map_err(|error| format!("install original ZK configuration: {error:?}"))?;
+        restored.install_crypto_snapshot_for_isolated_replay((*original.crypto()).clone());
+        restored.set_oracle(original.oracle.clone());
+        restored.install_node_fraud_monitoring(original.fraud_monitoring.clone());
+        restored.set_gov(original.gov.clone());
+        let _ = restored.install_node_content(original.content.clone());
+        Ok(Arc::from(restored))
+    }
+
     /// Original block store used to reconstruct the native kernel's startup history.
     #[must_use]
     pub fn replay_block_store(&self) -> &KuraBlockStore {
@@ -1320,7 +1531,21 @@ impl CertifiedTestChain {
         &mut self,
         op: super::driver::exec::ExecOp,
     ) -> super::driver::exec::ExecDone {
-        super::driver::replay_worker(&mut self.executor, &self.blocks, op)
+        use super::driver::exec::{ExecDone, ExecOp};
+
+        // Startup replay and proposal construction both read the fixture tip.
+        // A durable append alone still leaves the previous State visible.
+        let published = match &op {
+            ExecOp::Commit(job) => Some((job.qc.height, job.qc.block_hash, job.qc.result)),
+            _ => None,
+        };
+        let done = super::driver::replay_worker(&mut self.executor, &self.blocks, op);
+        if let (Some(tip), ExecDone::Committed(Ok(_))) = (published, &done)
+            && tip.0 > self.tip.0
+        {
+            self.tip = tip;
+        }
+        done
     }
 
     /// The signed genesis block.
@@ -1806,6 +2031,19 @@ impl CertifiedTestChain {
         result: Hash32,
         signers: Signers,
     ) -> Qc {
+        self.commit_qc_at_view(height, 0, block_hash, result, signers)
+    }
+
+    /// Sign the selected commit votes at their actual round view.
+    #[must_use]
+    pub fn commit_qc_at_view(
+        &self,
+        height: u64,
+        view: u64,
+        block_hash: Hash32,
+        result: Hash32,
+        signers: Signers,
+    ) -> Qc {
         let context = self.certificate_context(height);
         assert_eq!(context.committee.len(), 4, "four-seat component fixture");
         let epoch = super::schedule::core_epoch(&context).unwrap().id;
@@ -1826,7 +2064,7 @@ impl CertifiedTestChain {
                     instance: self.instance,
                     epoch,
                     height,
-                    view: 0,
+                    view,
                     block_hash,
                     result,
                     signer,
@@ -1836,7 +2074,7 @@ impl CertifiedTestChain {
                 };
                 vote.sig = self
                     .signer_for_member(&context.committee[signer as usize].validator)
-                    .expect("provisioned exact scheduled BLS custody")
+                    .expect("provisioned exact scheduled validator custody")
                     .sign(&vote.preimage())
                     .unwrap();
                 vote
@@ -1847,7 +2085,7 @@ impl CertifiedTestChain {
             Ok(qc) => qc,
             // Only explicitly malformed controls may bypass QC construction: wrong quorum
             // cardinality.
-            // These retain genuine BLS signatures and are never admitted by publication.
+            // These retain genuine signatures and are never admitted by publication.
             Err(error) => {
                 assert!(
                     matches!(signers, Signers::BelowQuorum | Signers::All),
@@ -1857,13 +2095,16 @@ impl CertifiedTestChain {
                 for vote in &votes {
                     signers_bitmap.set(vote.signer);
                 }
-                let sigs = votes.iter().map(|vote| vote.sig).collect::<Vec<_>>();
+                let sigs = votes
+                    .iter()
+                    .map(|vote| vote.sig.clone())
+                    .collect::<Vec<_>>();
                 Qc {
                     kind: VoteKind::Commit,
                     instance: self.instance,
                     epoch,
                     height,
-                    view: 0,
+                    view,
                     block_hash,
                     result,
                     signers: signers_bitmap,
@@ -1872,6 +2113,27 @@ impl CertifiedTestChain {
                 }
             }
         }
+    }
+
+    /// Built-in names probed by cross-implementation Initial executor fixtures.
+    pub fn initial_permission_names() -> &'static [&'static str] {
+        crate::executor::INITIAL_EXECUTOR_PERMISSION_NAMES
+    }
+
+    /// Install a historical role original, including sparse epochs that a fresh
+    /// registration would stamp. Use only in a detached fixture after certification.
+    pub fn install_role_original(
+        tx: &mut crate::state::StateTransaction<'_, '_>,
+        role: iroha_data_model::role::Role,
+    ) {
+        use iroha_data_model::Identifiable as _;
+        tx.world.roles.insert(role.id().clone(), role);
+    }
+
+    /// Project a single original with the same sparse-epoch rule as a statement.
+    pub fn single_role_permission_root(role: &iroha_data_model::role::Role) -> [u8; 32] {
+        use iroha_data_model::Identifiable as _;
+        crate::fastpq::permission_table_root([(role.id(), role)])
     }
 
     /// Test setup outside consensus: run `edit` on a transaction of an overlay for the next
@@ -1932,6 +2194,8 @@ impl CertifiedTestChain {
                 view.pipeline(),
                 &view.zk().gas,
                 draft.payload(),
+                &iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
+                    .expect("signer witness"),
                 created_ms,
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                     .expect("original committed fixture time"),
@@ -2065,13 +2329,27 @@ impl PendingTestExecution<'_> {
     /// # Errors
     /// Refuses changed signing choices, source mutation, invalid quorum, or production refusal.
     pub fn prepare(&mut self, signers: Signers) -> Result<(), String> {
+        self.prepare_observing_allocation(signers, |_| {})
+    }
+
+    /// Prepare the retained execution and expose a deferred allocation refusal
+    /// to the test before converting the original diagnostic to text.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::prepare`].
+    pub fn prepare_observing_allocation(
+        &mut self,
+        signers: Signers,
+        observe: impl FnOnce(&iroha_allocation::AllocationRefusal),
+    ) -> Result<(), String> {
         if let Some((original, _)) = &self.certificate {
             if *original != signers {
                 return Err("original pending certificate cannot be replaced".into());
             }
         } else {
-            let qc = self.chain.commit_qc(
+            let qc = self.chain.commit_qc_at_view(
                 self.block.header().height,
+                self.block.header().origin_view,
                 self.block_hash,
                 self.result,
                 signers,
@@ -2092,7 +2370,15 @@ impl PendingTestExecution<'_> {
                 )) if std::time::Instant::now() < busy_until => {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                other => break other.map_err(|error| error.to_string())?,
+                Err(error) => {
+                    if let super::driver::traits::PublicationError::Deferred(reason) = &error
+                        && let Some(refusal) = reason.allocation_refusal()
+                    {
+                        observe(refusal);
+                    }
+                    return Err(error.to_string());
+                }
+                Ok(prepared) => break prepared,
             }
         };
         match prepared {
@@ -2525,6 +2811,7 @@ pub(crate) fn signed_genesis_fixture(
 }
 
 /// The signed genesis of the fixed committee with `instructions` in its ordinary transaction.
+#[cfg(test)]
 fn build_genesis(
     chain_id: &ChainId,
     genesis_key: &KeyPair,
@@ -2537,7 +2824,31 @@ fn build_genesis(
     ),
     timing: (u64, NonZeroU64),
 ) -> Result<(SignedBlock, iroha_genesis::RawGenesisTransaction), String> {
-    let (consensus_mode, root_scope) = consensus;
+    build_genesis_with_policy(
+        chain_id,
+        genesis_key,
+        validators,
+        instructions,
+        parameters,
+        (consensus.0, consensus.1, crypto_fixture_policy()),
+        timing,
+    )
+}
+
+fn build_genesis_with_policy(
+    chain_id: &ChainId,
+    genesis_key: &KeyPair,
+    validators: &[(PeerId, Vec<u8>)],
+    instructions: Vec<InstructionBox>,
+    parameters: Vec<Parameter>,
+    consensus: (
+        SumeragiConsensusMode,
+        iroha_data_model::block::consensus::SumeragiRootScope,
+        iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+    ),
+    timing: (u64, NonZeroU64),
+) -> Result<(SignedBlock, iroha_genesis::RawGenesisTransaction), String> {
+    let (consensus_mode, root_scope, signing_policy) = consensus;
     let (genesis_time_ms, genesis_block_cadence_ms) = timing;
     let entries = validators
         .iter()
@@ -2545,11 +2856,10 @@ fn build_genesis(
         .collect::<Vec<_>>();
     let mut context = SumeragiGenesisContextParameters::recommended();
     context.root_scope = root_scope;
-    let builder =
-        GenesisBuilder::new_without_executor(chain_id.clone(), ".", crypto_fixture_policy())
-            .with_block_cadence_ms(genesis_block_cadence_ms)
-            .set_topology(entries)
-            .with_sumeragi_context_parameters(context);
+    let builder = GenesisBuilder::new_without_executor(chain_id.clone(), ".", signing_policy)
+        .with_block_cadence_ms(genesis_block_cadence_ms)
+        .set_topology(entries)
+        .with_sumeragi_context_parameters(context);
     let builder = parameters
         .into_iter()
         .fold(builder, GenesisBuilder::append_parameter);
@@ -3126,6 +3436,33 @@ mod tests {
             view.world().assets().get(&escrow_asset).unwrap().as_ref(),
             &amount
         );
+    }
+
+    #[test]
+    fn replay_reply_releases_request_custody_before_the_caller_reuses_the_pool() {
+        // Retired State generations must not perturb this exact request accounting.
+        let _pin = crossbeam_epoch::pin();
+        let config = || TestChainConfig::new(World::new(), 1_000);
+        let mut source = CertifiedTestChain::start(config()).unwrap();
+        assert_eq!(source.commit(vec![source.tick(1_999)]), [true]);
+        let mut restored = CertifiedTestChain::start(config()).unwrap();
+        restored.replay_from(&source).unwrap();
+        let budget = restored.state.ivm_execution_budget();
+        budget.with_deferred_refund_notifications(|_| {
+            let baseline = budget.reserved_bytes();
+            for change_certificate in [false, true, false] {
+                let (body, mut qc) = restored.committed_body(source.height()).unwrap().unwrap();
+                assert!(budget.reserved_bytes() > baseline);
+                if change_certificate {
+                    qc.result.0[0] ^= 1;
+                }
+                let result = restored.executor.replay(&body, &qc);
+                assert_eq!(result.is_err(), change_certificate);
+                drop((result, body, qc));
+                assert_eq!(budget.reserved_bytes(), baseline);
+                assert_eq!(restored.tip, source.tip);
+            }
+        });
     }
 
     #[test]

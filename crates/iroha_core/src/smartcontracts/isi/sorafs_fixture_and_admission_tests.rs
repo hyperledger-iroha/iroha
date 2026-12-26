@@ -227,8 +227,11 @@ const NONCANONICAL_ED25519_R: [u8; 32] = [
     0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
 ];
+/// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
+/// not the default ML-DSA, which would refuse every account these fixtures register.
 fn checked_keypair() -> KeyPair {
-    KeyPair::try_random().expect("SoraFS fixture key generation should succeed")
+    KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+        .expect("SoraFS fixture key generation should succeed")
 }
 fn checked_ed25519_keypair() -> KeyPair {
     KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
@@ -910,10 +913,7 @@ fn musubi_archive_for_pin(pin: &PinManifestRecord, seed: u8) -> MusubiArchiveRec
     let archive = MusubiArchiveRecordV1 {
         archive_id,
         commitment,
-        staging_receipt: MusubiSeedIngressReceiptV1 {
-            payload,
-            approvals: vec![approval],
-        },
+        staging_receipt: MusubiSeedIngressReceiptV1::new(payload, vec![approval], None),
         registered_by: alice(),
         registered_at_height: 1,
         location_revision: 1,
@@ -953,9 +953,25 @@ pub(super) fn alias_binding_for(
     bound_at: u64,
     expiry_epoch: u64,
 ) -> ManifestAliasBinding {
+    alias_binding_for_root(
+        root_cid_for_manifest(digest),
+        namespace,
+        name,
+        bound_at,
+        expiry_epoch,
+    )
+}
+/// Build a signed alias proof for the exact root in a test fixture.
+pub(crate) fn alias_binding_for_root(
+    root_cid: ManifestRootCid,
+    namespace: &str,
+    name: &str,
+    bound_at: u64,
+    expiry_epoch: u64,
+) -> ManifestAliasBinding {
     let binding_payload = AliasBindingV1 {
         alias: format!("{namespace}/{name}"),
-        manifest_cid: root_cid_for_manifest(digest).as_bytes().to_vec(),
+        manifest_cid: root_cid.as_bytes().to_vec(),
         bound_at,
         expiry_epoch,
     };
@@ -1321,6 +1337,34 @@ fn pin_expiry_uses_consensus_time_and_releases_live_content_atomically() {
         0,
     );
     let mut block = state.block(header);
+    let refusal = crate::execution_attempt::with_refused_execution_reservations(|| {
+        expire_pin_manifests_at_consensus_time(&mut block)
+    })
+    .expect_err("the node cannot complete this expiry pass yet");
+    assert!(matches!(
+        refusal,
+        PinExpiryMaintenanceError::Deferred(original)
+            if original.reason() == ::ivm::error::ExecutionDeferral::AllocationUnavailable
+    ));
+    assert!(matches!(
+        block
+            .world
+            .pin_manifests
+            .get(&default_digest())
+            .expect("live pin")
+            .status,
+        PinStatus::Approved(5)
+    ));
+    assert!(
+        block
+            .world
+            .smart_contract_state
+            .get(&pin_expiry_key(
+                default_policy().retention_epoch,
+                &default_digest(),
+            ))
+            .is_some()
+    );
     assert_eq!(
         expire_pin_manifests_at_consensus_time(&mut block)
             .expect("due expiry maintenance succeeds"),

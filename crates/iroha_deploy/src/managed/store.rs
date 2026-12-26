@@ -396,7 +396,9 @@ impl ManagedStore {
         }
         transport::supported()?;
         validate_name(&request.name)?;
-        if request.startup_timeout.is_zero() || request.startup_timeout > WORKER_STARTUP_MAXIMUM {
+        if request.startup_timeout.is_zero()
+            || request.startup_timeout > MAX_LOCALNET_STARTUP_TIMEOUT
+        {
             return Err(Error::Invalid(
                 "startup timeout must be greater than zero and at most ten minutes".into(),
             ));
@@ -1345,7 +1347,25 @@ fn confined_path(root: &Path, path: &Path) -> Result<bool> {
     {
         return Ok(false);
     }
-    Ok(path.canonicalize()? == path && root.canonicalize()? == root)
+    let is_canonical = |candidate: &Path| -> std::io::Result<bool> {
+        let canonical = candidate.canonicalize()?;
+        // Windows returns a verbatim drive path even for an ordinary drive
+        // input. Account only for that prefix, keeping the entire name exact.
+        #[cfg(windows)]
+        if let Some(Component::Prefix(prefix)) = candidate.components().next() {
+            match prefix.kind() {
+                std::path::Prefix::Disk(_) => {
+                    let mut expected = std::ffi::OsString::from(r"\\?\");
+                    expected.push(candidate.as_os_str());
+                    return Ok(canonical.as_os_str() == expected);
+                }
+                std::path::Prefix::VerbatimDisk(_) => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(canonical.as_os_str() == candidate.as_os_str())
+    };
+    Ok(is_canonical(path)? && is_canonical(root)?)
 }
 
 pub(super) fn exchange(
