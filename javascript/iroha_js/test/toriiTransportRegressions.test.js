@@ -1,5 +1,6 @@
 //! Transport regressions: base-path prefixes, protocol probes, fetch receivers,
 //! capability preflight, transaction hashes and event-stream filters/cancellation.
+import { signedTransactionSchemaHashHex } from "./fixtures/signedTransactionSchema.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -31,6 +32,7 @@ function capabilities(dataModelVersion = 5) {
   return {
     abi_version: 1,
     data_model_version: dataModelVersion,
+    signed_transaction_schema_hash_hex: signedTransactionSchemaHashHex,
     crypto: {
       sm: {
         enabled: false,
@@ -486,7 +488,7 @@ test("a caller cancelled during signal registration cannot start a capability pr
   let probes = 0;
   client.getNodeCapabilities = () => {
     probes++;
-    return { dataModelVersion: 5 };
+    return { dataModelVersion: 5, signedTransactionSchemaHashHex };
   };
   const signal = {
     aborted: false,
@@ -513,7 +515,7 @@ test("a submission started during signal registration shares the same capability
   });
   client.getNodeCapabilities = () => {
     probes++;
-    return { dataModelVersion: 5 };
+    return { dataModelVersion: 5, signedTransactionSchemaHashHex };
   };
   let sibling;
   const signal = {
@@ -564,12 +566,12 @@ test("an abandoned capability result cannot match the client while a later probe
     [TORII_TEST_NATIVE_BINDING]: transactionNative(),
     fetchImpl: () => { posts++; return minimalSubmissionResponse(); },
   });
-  client.getNodeCapabilities = () => pending[probes++]?.promise ?? { dataModelVersion: 5 };
+  client.getNodeCapabilities = () => pending[probes++]?.promise ?? { dataModelVersion: 5, signedTransactionSchemaHashHex };
   const first = client.submitTransaction(SIGNED_TRANSACTION, { signal: controller.signal });
   controller.abort();
   await assert.rejects(first, { name: "AbortError" });
   const second = client.submitTransaction(SIGNED_TRANSACTION);
-  pending[0].resolve({ dataModelVersion: 5 });
+  pending[0].resolve({ dataModelVersion: 5, signedTransactionSchemaHashHex });
   await new Promise((resolve) => setImmediate(resolve));
   const third = client.submitTransaction(SIGNED_TRANSACTION);
   pending[1].resolve({ dataModelVersion: 6 });
@@ -751,6 +753,38 @@ test("a data-model mismatch is reported and probed again on the next submission"
   version = 5;
   await client.submitTransaction(SIGNED_TRANSACTION);
   assert.equal(probes, 2);
+});
+
+test("transaction preflight blocks invalid schema adverts before POST and retries with the Rust hash", async () => {
+  const requests = [];
+  const advert = capabilities();
+  const client = new ToriiClient("https://node.example", {
+    fetchImpl: async (url, init) => {
+      const path = new URL(url).pathname;
+      requests.push(`${init.method} ${path}`);
+      return path === "/v1/node/capabilities" ? jsonResponse(advert) : minimalSubmissionResponse();
+    },
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+  });
+
+  for (const invalid of [
+    undefined, null, 42, "", "ab", "x".repeat(32), signedTransactionSchemaHashHex.toUpperCase(),
+    ` ${signedTransactionSchemaHashHex}`, "00".repeat(16),
+  ]) {
+    // JSON serialization omits the field when its value is undefined.
+    advert.signed_transaction_schema_hash_hex = invalid;
+    await assert.rejects(client.submitTransaction(SIGNED_TRANSACTION), /signed_transaction_schema_hash_hex/u);
+    assert.deepEqual(requests.splice(0), ["GET /v1/node/capabilities"]);
+  }
+  await assert.rejects(client.submitTransactionBatch([SIGNED_TRANSACTION]), /signed_transaction_schema_hash_hex/u);
+  assert.deepEqual(requests.splice(0), ["GET /v1/node/capabilities"]);
+
+  advert.signed_transaction_schema_hash_hex = signedTransactionSchemaHashHex;
+  await client.submitTransaction(SIGNED_TRANSACTION);
+  await client.submitTransaction(SIGNED_TRANSACTION);
+  assert.deepEqual(requests, [
+    "GET /v1/node/capabilities", "POST /v1/pipeline/transactions", "POST /v1/pipeline/transactions",
+  ]);
 });
 
 test("submitTransactionAndWait derives the transaction hash and verifies an asserted one", async () => {

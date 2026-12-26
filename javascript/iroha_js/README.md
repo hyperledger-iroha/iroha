@@ -128,7 +128,10 @@ and limits the JSON response to 1 MiB. Duplicate keys and success responses
 with a rejection code are invalid. The
 `abi_version` and `data_model_version` fields must be positive JSON integers
 that fit in 16 and 32 unsigned bits respectively. The Node transaction
-preflight caches only a successful probe with a matching data model version.
+preflight requires both a matching data model version and an exact match
+for Rust's `SignedTransaction` schema hash. A missing, malformed or different
+`signed_transaction_schema_hash_hex` stops single and batch submissions before
+the POST. Only successful checks are cached.
 Concurrent submissions share this check. Cancelling the last caller aborts
 the probe and lets a new submission start a fresh check immediately. A late
 response from the abandoned probe cannot populate the cache.
