@@ -23,14 +23,14 @@ pub fn prepaid_validation_active() -> bool {
     PREPAID_VALIDATION.get() != 0
 }
 
-/// Select a fixed diagnostic before any legacy formatting allocation begins.
+/// Use a fixed diagnostic during prepaid validation to avoid formatting allocations.
 /// Outside prepaid validation the original diagnostic is constructed unchanged.
 #[doc(hidden)]
-pub fn prepaid_validation_error(context: &'static str, legacy: impl FnOnce() -> Error) -> Error {
+pub fn prepaid_validation_error(context: &'static str, ordinary: impl FnOnce() -> Error) -> Error {
     if prepaid_validation_active() {
         Error::InvalidValue { context }
     } else {
-        legacy()
+        ordinary()
     }
 }
 
@@ -174,10 +174,10 @@ mod tests {
     }
 
     #[test]
-    fn prepaid_diagnostics_skip_legacy_allocation_and_preserve_ordinary_errors() {
+    fn prepaid_diagnostics_skip_ordinary_allocation_and_preserve_ordinary_errors() {
         assert!(
-            matches!(prepaid_validation_error("fixed", || Error::Message("legacy".into())),
-            Error::Message(message) if message == "legacy")
+            matches!(prepaid_validation_error("fixed", || Error::Message("ordinary".into())),
+            Error::Message(message) if message == "ordinary")
         );
         let pool = AllocationBudget::new(4096);
         let context =
@@ -186,7 +186,7 @@ mod tests {
         let reservation = pool.try_reserve_bytes(128).unwrap();
         with_prepaid_validation(&reservation, &context, || {
             assert!(matches!(
-                prepaid_validation_error("fixed", || panic!("legacy formatter ran")),
+                prepaid_validation_error("fixed", || panic!("ordinary formatter ran")),
                 Error::InvalidValue { context: "fixed" }
             ));
             assert!(matches!(

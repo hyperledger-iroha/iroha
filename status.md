@@ -814,7 +814,7 @@ passes.
 - **Consensus/staking:** complete [Sumeragi S1–S9](specs/sumeragi_goals.md), signed
   RS16 availability at whole-node/network scope, DS-local State/AMX and E+2/beacon
   custody. The [staking runner](scripts/validator_staking_network.py) now requires
-  nine disposable scenarios on one candidate. The seven earlier scenarios
+  ten disposable scenarios on one candidate. The seven earlier scenarios
   passed on the pinned working tree based on `36aad3b5af` with source manifest
   `17dab7b660db`. Admission rejects an underfunded gas payer. Once funded,
   the operator bonds and pays both charges. All four peers recover the bond,
@@ -824,8 +824,8 @@ passes.
   at maturity, pays the remainder and checks both consumed withdrawals after
   restart. All eight processes confirm the nomination is gone. Retention and
   readiness renewal also pass. Historical lots and suspended readiness require governed
-  adoption. That evidence excludes public onboarding from four to seven voters
-  and the four-peer Parliament votes on payouts and pricing. The
+  adoption. That evidence excludes both public onboarding elections
+  from four to seven voters and the four-peer Parliament votes on payouts and pricing. The
   [resumable ledger](specs/staking_validator_completion.md#resumable-ledger-qualification)
   still needs an enacted price, actual retail charges, a closed earning month
   and funded claims after restart.

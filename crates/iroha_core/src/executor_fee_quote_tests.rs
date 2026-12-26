@@ -596,6 +596,63 @@ fn transfer_admission_checks_limits_and_balance_without_a_gas_tail() {
 }
 
 #[test]
+fn direct_fee_admission_borrows_the_live_balance_until_export() {
+    let (world, nexus, mut pipeline, payload) = multi_component_fee_quote_fixture();
+    pipeline.gas.accepted_assets.clear();
+    let payer = AssetId::new(nexus.fees.fee_asset_id.clone(), payload.authority.clone());
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let evaluate = |world: &crate::state::WorldBlock<'_>, reserved: bool| {
+        let admission = evaluate_nexus_fee_admission_payload(
+            world,
+            &nexus,
+            &nexus.fees,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            FeeQuoteSubject::Draft {
+                payload: &payload,
+                witness: &witness,
+            },
+            0,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+            false,
+        )
+        .unwrap();
+        let [bucket] = admission.authority_buckets.as_slice() else {
+            panic!("one direct fee balance");
+        };
+        assert_eq!(bucket.asset, payer);
+        match &bucket.amount {
+            Cow::Borrowed(live) => {
+                assert!(!reserved);
+                assert!(std::ptr::eq(
+                    *live,
+                    world.assets().get(&payer).unwrap().as_ref()
+                ));
+            }
+            Cow::Owned(_) => assert!(reserved),
+        }
+        admission.into_quote()
+    };
+    let mut overlay = world.block();
+    let original = evaluate(&overlay, false);
+    overlay
+        .public_lane_stake_reserves
+        .insert(payer.clone(), "999997.5".parse().unwrap());
+    let reduced = evaluate(&overlay, true);
+    assert_eq!(
+        reduced.authority_balances[&payer],
+        "2.5".parse::<Quantity>().unwrap()
+    );
+    assert_eq!(
+        original.authority_balances[&payer],
+        Quantity::from(1_000_000_u32)
+    );
+    drop(overlay);
+    assert_eq!(evaluate(&world.block(), false), original);
+}
+
+#[test]
 fn admission_aggregates_shared_gas_and_nexus_funding_before_checking_balances() {
     let (world, mut nexus, mut pipeline, payload) = multi_component_fee_quote_fixture();
     let asset = nexus.fees.fee_asset_id.clone();

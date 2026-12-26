@@ -113,8 +113,10 @@ A length change, a heartbeat, a backlog or a smaller grant can interrupt
 this pattern. Only a delayed stream can send an authenticated marker after
 20 ms without another write following a 4–16 KiB run record. Include packet
 count and link bytes when assessing its effect on loss recovery.
-The sender uses faster matching from 128 KiB, or from 64 KiB after two
-waits of at most 4 ms. Compare both verified throughput and link bytes
+The sender uses level −7 from 128 KiB. From 64 KiB up to that threshold
+it uses level −3 by default, −7 after two waits of at most 4 ms, and
+1 after two waits of at least 20 ms. Both negative levels use a
+4,096-entry match table. Compare both verified throughput and link bytes
 when testing this trade-off. See
 [public transaction gossip](../../../specs/p2p.md#public-transaction-gossip).
 

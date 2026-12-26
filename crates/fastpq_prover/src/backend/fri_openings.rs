@@ -18,7 +18,8 @@ pub(super) struct FriOpeningTrees {
 }
 
 impl FriOpeningTrees {
-    /// Retain layer leaves until their first requested authentication path.
+    /// Build the test reference from layer leaves on the first path request.
+    #[cfg(test)]
     pub(super) fn new(leaves: Vec<Vec<GoldilocksDigest384V1>>, mode: ExecutionMode) -> Self {
         Self {
             layers: leaves

@@ -6,21 +6,11 @@ use std::{net::TcpListener, time::Duration};
 use tokio::time::timeout;
 #[tokio::test]
 async fn torii_bind_failure_results_in_non_zero_exit() -> eyre::Result<()> {
+    let context = stringify!(torii_bind_failure_results_in_non_zero_exit);
     // occupy a random port so Torii cannot bind to it
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,
-        Err(err) => {
-            let msg = err.to_string();
-            if msg.to_ascii_lowercase().contains("permission denied")
-                || msg.to_ascii_lowercase().contains("operation not permitted")
-            {
-                eprintln!(
-                    "Skipping test: environment denies binding TCP sockets on 127.0.0.1 ({msg})"
-                );
-                return Ok(());
-            }
-            return Err(err.into());
-        }
+        Err(err) => return sandbox::network_start_refused(err.into(), context),
     };
     let port = listener.local_addr()?.port();
     // build a network with Torii configured to the occupied port
@@ -31,7 +21,7 @@ async fn torii_bind_failure_results_in_non_zero_exit() -> eyre::Result<()> {
                 socket_addr!(127.0.0.1:port).to_string(),
             );
         }),
-        stringify!(torii_bind_failure_results_in_non_zero_exit),
+        context,
     ) else {
         return Ok(());
     };
@@ -39,11 +29,7 @@ async fn torii_bind_failure_results_in_non_zero_exit() -> eyre::Result<()> {
     let mut events = peer.events();
     // start the peer; it should fail to bind Torii and exit
     if let Err(err) = peer.start(network.config_layers(), None).await {
-        if let Some(reason) = sandbox::sandbox_reason(&err) {
-            eprintln!("Skipping test: environment denied loopback networking ({reason})");
-            return Ok(());
-        }
-        return Err(err);
+        return sandbox::network_start_refused(err, context);
     }
     // wait for the termination event and ensure exit status is non-zero
     let status = timeout(Duration::from_secs(10), async {

@@ -44,6 +44,10 @@ def test_checked_manifest_refuses_decoys_and_missing_entries(tmp_path):
             ledger.checked_manifest(raw, tmp_path, exhaustive=False)
     with pytest.raises(ValueError, match="omits"):
         ledger.checked_manifest(entry, tmp_path, exhaustive=True)
+    (tmp_path / "link").unlink()
+    (tmp_path / "dangling").symlink_to(tmp_path / "absent")
+    with pytest.raises(ValueError, match="aliases"):
+        ledger.checked_manifest(entry, tmp_path, exhaustive=True)
     payload.write_bytes(b"changed")
     with pytest.raises(ValueError, match="changed"):
         ledger.checked_manifest(entry, tmp_path, exhaustive=False)
@@ -225,6 +229,7 @@ def test_finite_native_stack_and_refusal_evidence_retains_open_rows():
                   native_allowance_bytes=22 << 20, workspace_reserved_bytes=42 << 20,
                   native_malloc_bytes=17, native_mapping_bytes=23, native_storage_enforced=False)
     image = Image({"recur": ["bl {recur}", "ret"]}, imports=ledger.HOOKS)
+    image.thread_storage = {"template_bytes": 24}
     mode = SimpleNamespace(name="accel", image=image, campaign=[{"case": case(), "report": report}],
                            stamp_sweep={"shapes": 1}, boundaries=[])
     evidence = SimpleNamespace(modes=[mode], permutations={3: {"verification_panic": 1},
@@ -235,6 +240,11 @@ def test_finite_native_stack_and_refusal_evidence_retains_open_rows():
         with pytest.raises(ledger.Unproven) as exc:
             check(evidence)
         assert exc.value.facts["accel"][key] == value
+        if check is ledger.native_storage:
+            assert exc.value.facts["accel"]["main_image_tls"] == image.thread_storage
+    image.thread_storage = {"template_bytes": (22 << 20) + 1}
+    with pytest.raises(ValueError, match="TLS template"):
+        ledger.native_storage(evidence)
     report["native_storage_enforced"] = True
     with pytest.raises(ValueError, match="native observation"):
         ledger.native_storage(evidence)

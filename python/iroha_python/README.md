@@ -837,7 +837,7 @@ call = client.call_contract_and_wait(
 
 policy = client.get_sns_policy(2)
 registration = client.get_sns_name("domain", "wonderland.is")
-vk_active = client.zk_verifying_key_active("halo2/ipa", "vk_transfer")
+vk_active = client.zk_verifying_key_active("pipa-r/pasta", "vk_transfer")
 ```
 
 Contract deployment is performed by locally signing the native code-upload,
@@ -848,14 +848,16 @@ Binding-only IVM verifier labels are retired and rejected. Production proof-back
 
 Verifying-key register/update helpers validate production backends, the
 required `authority`, height ranges, and inline verifier-key commitments before
-requesting an unsigned transaction draft from Torii:
+requesting an unsigned transaction draft from Torii. Supply the network's
+`network_id_literal`, the compiled confidential-transfer relation's
+`public_inputs_schema_hash_hex` and its padded Base64 key carrier
+`vk_bytes_b64`. Registration and withdrawal are separate examples. Request
+withdrawal only for an existing registration.
 
 ```python
 from iroha_python import LocalSigningContext, NetworkId, ToriiClient
 
-network_id = NetworkId.parse(
-    "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
-)
+network_id = NetworkId.parse(network_id_literal)
 
 signing_client = ToriiClient(
     "https://taira.sora.org",
@@ -865,24 +867,27 @@ signing_client = ToriiClient(
 
 register_draft = signing_client.register_zk_verifying_key({
     "authority": "<canonical-i105-account-id>",
-    "backend": "halo2/ipa",
+    "backend": "pipa-r/pasta",
     "name": "vk_transfer",
     "version": 1,
-    "circuit_id": "halo2/ipa::transfer_v1",
-    "public_inputs_schema_hash_hex": "a" * 64,
-    "gas_schedule_id": "halo2_default",
-    "vk_bytes": "AQID",
+    "circuit_id": "pipa-r/pasta/confidential-transfer-v1",
+    "public_inputs_schema_hash_hex": public_inputs_schema_hash_hex,
+    "gas_schedule_id": "native_pipa_r_default",
+    "curve": "vesta",
+    "vk_bytes": vk_bytes_b64,
     "status": "Active",
 })
 
 update_draft = signing_client.update_zk_verifying_key({
     "authority": "<canonical-i105-account-id>",
-    "backend": "halo2/ipa",
+    "backend": "pipa-r/pasta",
     "name": "vk_transfer",
     "version": 2,
-    "circuit_id": "halo2/ipa::transfer_v1",
-    "public_inputs_schema_hash_hex": "a" * 64,
-    "vk_bytes": "AQID",
+    "circuit_id": "pipa-r/pasta/confidential-transfer-v1",
+    "public_inputs_schema_hash_hex": public_inputs_schema_hash_hex,
+    "gas_schedule_id": "native_pipa_r_default",
+    "curve": "vesta",
+    "vk_bytes": vk_bytes_b64,
     "status": "Withdrawn",
 })
 
@@ -912,8 +917,8 @@ signing_client.register_zk_asset_and_wait(
     authority="<asset-owner>",
     fee_payment=register_fee_payment,
     private_key_hex="<64-hex-private-key>",
-    asset_definition_id="ds#wonderland.is",
-    vk_unshield="halo2/ipa:vk_unshield",
+    asset_definition_id=asset_definition_id,
+    vk_unshield="pipa-r/pasta:vk_unshield",
 )
 ```
 
@@ -1272,7 +1277,7 @@ client = create_torii_client(
 )
 
 # Event filters use the collection-query grammar over the event fields listed above.
-proof_filter = (F.proof_backend == "halo2/ipa") & (F.proof_call_hash == "deadbeef" * 8)
+proof_filter = (F.proof_backend == "pipa-r/pasta") & (F.proof_call_hash == "deadbeef" * 8)
 try:
     for event in client.stream_events(filter=proof_filter):
         if isinstance(event, ProofVerifiedEvent):
@@ -2909,8 +2914,8 @@ python/iroha_python/scripts/run_integration.sh
 ```
 
 Harness options are available as CLI flags (see `--help`). Common environment
-variables follow. The compatibility-named `docker-compose.single.yml` fixture
-starts a four-validator committee by default.
+variables follow. The default `docker-compose.single.yml` fixture
+starts a four-validator committee.
 
 | Variable | Purpose |
 |----------|---------|

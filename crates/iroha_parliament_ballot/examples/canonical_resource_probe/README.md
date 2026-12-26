@@ -224,14 +224,23 @@ directory after input drift or a failed build.
 
 After the primary campaign, `capture` writes a separate `refusals/`
 directory in each mode. The [supplement](../../../../scripts/parliament_ballot_worker_refusals.py)
-replays nine controls for each accepted fixture. It checks the two
+replays 13 controls for each accepted fixture. It checks the two
 input copy boundaries, one byte below the observed peak, acceptance
 at that peak with the same allocation trace, three semantic refusals
-and two wrong proof lengths with recomputed frame checksums.
+and two wrong proof lengths with recomputed frame checksums. It also
+supplies each input once as a missing file and once as a directory.
+All four retrieval errors must identify the failed input and leave
+the debit and arena allocation count at zero.
 The ledger checks the exact copy and drop order and rejects any
 intervening reuse of either input address. It replays the
 commands, child output, fatal control pages and journals from these
-27 calls per mode. They never enter the cold samples.
+39 calls per mode. They never enter the cold samples.
+
+The image reader checks Xcode's import and fixup tables against each
+other and the Mach-O sections. The native ledger reports the main
+image's static thread-local template, descriptors and offsets. A new
+provider, relocation form or thread-local layout requires review. The
+template cannot establish the runtime cost of creating a thread.
 
 The separate cold series requires successful `build` and `fixtures`
 stages. It keeps the first launch and takes 31 samples for each fixture

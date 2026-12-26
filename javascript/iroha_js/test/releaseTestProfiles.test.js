@@ -65,7 +65,9 @@ test("a test profile fails when a file that it names is missing", (t) => {
   mkdirSync(path.join(sdk, "scripts"));
   mkdirSync(path.join(sdk, "test"));
   const runner = path.join(sdk, "scripts", "run-test-profile.mjs");
-  copyFileSync(path.join(SDK_DIRECTORY, "scripts", "run-test-profile.mjs"), runner);
+  for (const script of ["run-test-profile.mjs", "run-tests.mjs"]) {
+    copyFileSync(path.join(SDK_DIRECTORY, "scripts", script), path.join(sdk, "scripts", script));
+  }
   writeFileSync(path.join(sdk, "scripts", "build-dist.mjs"), "export async function buildDistribution() {}\n");
   const environment = { ...process.env, NODE_OPTIONS: "" };
   delete environment.NODE_TEST_CONTEXT; // Set by the outer runner; it changes the reporter.

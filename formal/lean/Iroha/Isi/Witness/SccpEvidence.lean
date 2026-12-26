@@ -3,6 +3,7 @@ import Iroha.Isi.Governance.SccpInit
 import Iroha.Isi.Governance.SccpForgery
 import Iroha.Isi.Governance.SccpLight
 import Iroha.Isi.Governance.SccpPanel
+import Iroha.Isi.Runtime.Foundation
 
 /-! Success witnesses of the SCCP instructions that move no value: initialization, forged-mint
 proofs, forgery evidence, light-client advances and equivocation reports, and the fast-pause panel. -/
@@ -55,12 +56,75 @@ def base : State Unit where
   selfClaim := false
   pol := ()
 
-/-- The signed genesis block initializes SCCP with route 1 and its escrow account 100. -/
+/-- Opaque selection symbols match `Runtime.Foundation.recipes`. Each expected route and
+asset pair has a distinct fixture account in this network. -/
+def origin : EscrowContext where
+  network := 100
+  selection := 0
+  sccp := some 2
+  combined := some 5
+  deriveAccount := fun root route asset =>
+    ⟨root + (if route = "taira_eth_xor" ∧ asset = "xor" then 1
+      else if route = "taira_bsc_xor" ∧ asset = "xor" then 2
+      else if route = "taira_ton_xor" ∧ asset = "xor" then 4
+      else if route = "taira_ton_testnet_xor" ∧ asset = "xor" then 6
+      else if route = "taira_ton_testnet_kusd" ∧ asset = "kusd" then 7
+      else 0)⟩
+
+def genesisWorld (c : EscrowContext) : World (GState Unit) :=
+  ⟨emptyLedger, noAuthz, ⟨base, true, some 4, fun _ => true, true, fun _ => true, none, none, c⟩⟩
+
+def xorRoutes : List (Nat × AccountId) := [(1, ⟨101⟩), (2, ⟨102⟩), (4, ⟨104⟩), (6, ⟨106⟩)]
+def allRoutes : List (Nat × AccountId) := xorRoutes ++ [(7, ⟨107⟩)]
+
+/-- The baseline signed genesis installs exactly the four original XOR registrations. -/
 theorem initialize_succeeds :
-    (Initialize.exec [(1, ⟨100⟩)] ⟨true, 1, 100, 0⟩ 5).succeeds
-      ⟨emptyLedger, noAuthz, ⟨base, true, some 4, fun _ => true, true, fun _ => true, none, none⟩⟩
-      = true := by decide +kernel
+    (Initialize.exec xorRoutes ⟨true, 1, 100, 0⟩ 5).succeeds (genesisWorld origin) = true := by
+  decide +kernel
 witness "iroha.instruction.v1::sccp::InitializeSccpV1" := initialize_succeeds
+
+def initializes (c : EscrowContext) (nets : List (Nat × AccountId)) : Bool :=
+  (Initialize.exec nets ⟨true, 1, 100, 0⟩ 5).succeeds (genesisWorld c)
+
+/-- For these six original selections, exactly the recipes containing the SCCP risk
+implementation (symbol 2) select the extended inventory. -/
+theorem release_inventory :
+    ∀ r ∈ Iroha.Isi.Runtime.Foundation.recipes,
+      Initialize.founded { origin with selection := r.identity } = some (r.impls.contains 2) := by
+  decide
+
+/-- Either SCCP selection includes KUSD. The first match skips the second lookup. -/
+theorem sccp_foundations_initialize :
+    initializes { origin with selection := 2 } allRoutes = true ∧
+    initializes { origin with selection := 5 } allRoutes = true ∧
+    initializes { origin with selection := 2, combined := none } allRoutes = true := by
+  decide +kernel
+
+/-- A missing required lookup cannot silently supply the baseline. -/
+theorem unresolved_catalog_refused :
+    initializes { origin with sccp := none } xorRoutes = false ∧
+    initializes { origin with selection := 5, sccp := none } allRoutes = false ∧
+    initializes { origin with combined := none } xorRoutes = false := by decide +kernel
+
+/-- The NPoS election recipe has no SCCP addition. Partial, reordered and foreign-root
+registrations cannot be substituted for the selected inventory. -/
+theorem wrong_inventory_refused :
+    initializes { origin with selection := 6 } xorRoutes = true ∧
+    initializes { origin with selection := 6 } allRoutes = false ∧
+    initializes origin allRoutes = false ∧
+    initializes origin [] = false ∧
+    initializes origin [(1, ⟨101⟩)] = false ∧
+    initializes origin xorRoutes.reverse = false ∧
+    initializes { origin with selection := 2 } xorRoutes = false ∧
+    initializes { origin with network := 200 } xorRoutes = false := by decide +kernel
+
+/-- Even the selected inventory cannot overwrite a registered route or account. -/
+theorem occupied_registration_refused :
+    let w := genesisWorld origin
+    let init : Prog (GState Unit) Unit := Initialize.exec xorRoutes ⟨true, 1, 100, 0⟩ 5
+    init.succeeds { w with ledger.account := fun a => decide (a = ⟨106⟩) } = false ∧
+    init.succeeds { w with fam.base.routes := [(6, ⟨⟨106⟩, 0, []⟩)] } = false := by
+  decide +kernel
 
 /-- Revision 0 is quarantined. Local time has passed the earliest closure at 2000,
 but the rate is still open and proof 6 is exactly at the finalized source cut. -/

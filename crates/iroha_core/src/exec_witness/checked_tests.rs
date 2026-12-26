@@ -55,6 +55,23 @@ fn assert_inactive_empty() {
 }
 
 #[test]
+fn direct_recorder_mutation_invalidates_the_original_public_seal() {
+    use crate::state::native_capture_fixture::{seal_native_source, with_native_capture_source};
+
+    with_native_capture_source(true, |_, mut block, _recording, mut source, call| {
+        seal_native_source(&mut block, &mut source).unwrap();
+        {
+            let mut recorder = lock_slot();
+            let row = &mut recorder.fastpq_transcripts.get_mut(&call).unwrap()[0];
+            assert!(row.poseidon_preimage_digest.take().is_some());
+        }
+        let error = block.capture_exec_witness().unwrap_err();
+        assert!(error.contains("public content differs"), "{error}");
+        assert_inactive_empty();
+    });
+}
+
+#[test]
 fn checked_drain_validates_raw_map_under_lock_before_returning_exact_content() {
     let _guard = exec_witness_guard();
     start_block();
@@ -68,14 +85,14 @@ fn checked_drain_validates_raw_map_under_lock_before_returning_exact_content() {
     record_marker();
     let map_address: *const BTreeMap<Hash, Vec<TransferTranscript>> = {
         let g = lock_slot();
-        &raw const g.fastpq_transcripts
+        std::ptr::from_ref(&*g.fastpq_transcripts)
     };
     let mut calls = 0;
     let witness = drain_exec_witness_checked(|raw| {
         calls += 1;
         assert!(matches!(slot().try_lock(), Err(TryLockError::WouldBlock)));
-        assert!(std::ptr::eq(raw, map_address));
-        assert_eq!(raw, &expected);
+        assert!(std::ptr::eq(&**raw, map_address));
+        assert_eq!(&**raw, &expected);
         Ok(())
     })
     .unwrap();
@@ -221,7 +238,7 @@ fn checked_drain_uses_only_committed_overlay_replacements() {
         }
         let expected = if commit { replacement } else { original };
         let witness = drain_exec_witness_checked(|raw| {
-            assert_eq!(raw, &expected);
+            assert_eq!(&**raw, &expected);
             Ok(())
         })
         .unwrap();
@@ -352,7 +369,7 @@ fn caught_validator_panic_discards_capture_before_the_exclusive_guard_is_dropped
     synchronize_fastpq_transcripts(&original);
     let panic = std::panic::catch_unwind(|| {
         let _ = drain_exec_witness_checked(|raw| {
-            assert_eq!(raw, &original);
+            assert_eq!(&**raw, &original);
             panic!("validator panic must discard the active capture");
         });
     });
@@ -376,7 +393,7 @@ fn caught_validator_panic_discards_capture_before_the_exclusive_guard_is_dropped
     record_marker();
     synchronize_fastpq_transcripts(&original);
     let fresh = drain_exec_witness_checked(|raw| {
-        assert_eq!(raw, &original);
+        assert_eq!(&**raw, &original);
         Ok(())
     })
     .unwrap();
@@ -440,7 +457,7 @@ fn ordered_transcript_suffix_matches_eager_grouping_after_nested_commit_and_rese
             assert!(lock_slot().pending_transcripts.first.is_some());
             let drained = if checked {
                 drain_exec_witness_checked(|map| {
-                    assert_eq!(map, &expected);
+                    assert_eq!(&**map, &expected);
                     Ok(())
                 })
                 .unwrap()

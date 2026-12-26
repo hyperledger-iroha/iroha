@@ -9,6 +9,11 @@ open Fastpq.Security
 -- Interactive game, actual profile and the external coding theorem.
 #print Compiled.Satisfiable
 #print Agreement.Correlated
+#check Agreement.small
+#print axioms Agreement.small
+#check Agreement.given_sets
+#print Curve.Exact
+#check Agreement.correlated
 #check Agreement.profile_bounds
 #check Agreement.reindex
 #check Agreement.weighted
@@ -26,11 +31,33 @@ open Fastpq.Security
 #print Verifier.Profile
 #check Verifier.interactive
 #print axioms Verifier.interactive
+#check FieldRealization.sizes
+#check DeepColumns.batch_value
+#check DeepGeometry.fold
+#check DeepPaths.accepted
+#check DeepFolds.folds
+#check DeepIndexed.round_pinned
+#print DeepIndexed.Strategy
+#check Concrete.indexed
+#print axioms Concrete.indexed
 
 -- From authenticated frames to transcript recovery and oracle queries.
 #print OracleStep.Semantics
 #check OracleStep.opened
 #check OracleStep.recovered
+#check LeafReader.stable
+#check DeepReader.initial_value
+#check DeepReader.group
+#check DeepReader.terminal_vector
+#print axioms DeepReader.initial_value
+#check DeepScript.continuation
+#print DeepReplay.Accepts
+#check DeepReplay.semantic
+#check DeepClassical.receipt
+#check DeepClassical.example_bound
+#print axioms DeepClassical.example_bound
+#check VerifierSchedule.accepted
+#check WalkRefinement.accepted
 #check FrontierCount.accepted
 #print Verifier.Trace
 #print Verifier.Classical
@@ -45,6 +72,9 @@ open Fastpq.Security
 #check Verifier.quantum
 #check Verifier.quantum_example
 #print axioms Verifier.quantum_example
+#print Purified.Replay
+#check Purified.replay_example
+#print axioms Purified.replay_example
 
 -- Algebraic simulator, conditional populations, and decoders.
 #check compiledSimulation
@@ -57,12 +87,21 @@ open Fastpq.Security
 #check SimulatorLaw.stream_failure
 #check SimulatorLaw.stream_bound
 #print axioms SimulatorLaw.stream_bound
+#check ProverCoins.uniform
+#check MaskLawSchedule.counts
+#check MaskLawSchedule.scores
+#print MaskLawEndpoint.Request
+#check MaskLawEndpoint.equal_of_common_abort
+#print axioms MaskLawEndpoint.equal_of_common_abort
+#check MaskLawEndpoint.advantage
+#print axioms MaskLawEndpoint.advantage
 
 -- Physical query and observation hypotheses used in the hybrid.
 #print Hybrid.Edit
 #print Sources.Case
 #print Retention.Selection
 #print ZeroKnowledge.Later
+#check RawExperiment.Reads.bound
 #print Attempt.Projection
 #print ZeroKnowledge.Branch
 #check ZeroKnowledge.Branch.ood
@@ -72,3 +111,61 @@ open Fastpq.Security
 #print axioms ZeroKnowledge.sequential
 #check ZeroKnowledge.one_request
 #print axioms ZeroKnowledge.one_request
+
+-- Source translations, concrete arithmetic and the raw experiment.
+#check DecoderRefinement.correspondence
+#print axioms DecoderRefinement.correspondence
+#check DecoderRefinement.from_bytes
+#print axioms DecoderRefinement.from_bytes
+#check DecoderRefinement.to_bytes
+#print axioms DecoderRefinement.to_bytes
+#check DecoderRefinement.on_tapes
+#print axioms DecoderRefinement.on_tapes
+#check DecoderRefinement.positions_eq
+#print axioms DecoderRefinement.positions_eq
+#check DecoderRefinement.slot_unique
+#print axioms DecoderRefinement.slot_unique
+#print axioms VerifierSchedule.accepted
+#print axioms WalkRefinement.accepted
+#check Concrete.interactive
+#print axioms Concrete.interactive
+#check Concrete.simulation
+#print axioms Concrete.simulation
+#check Concrete.scheduled_example
+#print axioms Concrete.scheduled_example
+#check Concrete.circuit_example
+#print axioms Concrete.circuit_example
+#check RawExperiment.failure
+#print axioms RawExperiment.failure
+#print axioms RawExperiment.Reads.bound
+#check RawExperiment.sequential
+#print axioms RawExperiment.sequential
+#check RawExperiment.one_request
+#print axioms RawExperiment.one_request
+#print RawExperiment.Hidden
+#print RawExperiment.Patch
+#print RawExperiment.Switch
+
+-- Actual call counts, recovered paths and adjacent experiments.
+#check VerifierLog.authenticated
+#print axioms VerifierLog.authenticated
+#check VerifierLog.opened
+#print axioms VerifierLog.opened
+#check VerifierLog.count
+#print axioms VerifierLog.count
+#check VerifierLog.budget
+#print axioms VerifierLog.budget
+#check VerifierLog.replay
+#print axioms VerifierLog.replay
+#check VerifierLog.quantum_example
+#print axioms VerifierLog.quantum_example
+#check RawSwap.Gate.sparse
+#print axioms RawSwap.Gate.sparse
+#check RawTargets.Batch.prior_support
+#print axioms RawTargets.Batch.prior_support
+#check RawSequence.one_request
+#print axioms RawSequence.one_request
+#print VerifierLog.Recorded
+#print RawSequence.Consistent
+#check RawSequence.sequential
+#print axioms RawSequence.sequential

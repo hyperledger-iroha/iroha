@@ -234,7 +234,8 @@ mod tests {
             budget.reserved_bytes(),
             MAX_ACCOUNTS * size_of::<AccountRow>()
         );
-        let full_plan_bytes = 20_000 * size_of::<PaymentDigest>() + budget.reserved_bytes();
+        let full_plan_bytes =
+            20_000 * (size_of::<PaymentDigest>() + 4 * size_of::<u16>()) + budget.reserved_bytes();
         assert!(2 * full_plan_bytes <= PREPARATION_BUDGET.limit_bytes());
         for _ in 0..400 {
             plan.1.observe(&ALICE_ID).unwrap();

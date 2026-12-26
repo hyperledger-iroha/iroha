@@ -62,6 +62,12 @@ def cases(original: probe.Case, peak: int) -> tuple[probe.Case, ...]:
         # all enclosing lengths and the checksum so only the field is invalid.
         *(probe.Case(name, encode(network, [*ballot[:6], proof]), context, (), 1, "rejected", "envelope_decode")
           for name, proof in (("short_proof", ballot[6][:-1]), ("long_proof", ballot[6] + b"\0"))),
+        # Both retrieval orders matter. A failed context read follows a successful
+        # envelope read, but neither failure may enter the charged interval.
+        *(probe.Case(f"{part}_{kind}", b"" if part == "envelope" else envelope,
+                     b"" if part == "context" else context, (), 3, "input_error", stage, part)
+          for part in ("envelope", "context")
+          for kind, stage in (("missing", "staging_open"), ("directory", "staging_not_regular"))),
     )
 
 

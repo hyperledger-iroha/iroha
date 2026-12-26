@@ -27,7 +27,7 @@ form the first-release Iroha 3 data model, as implemented in the
 
 String forms of IDs (round-trippable with `Display`/`FromStr`):
 - `iroha_model_base::domain::DomainId`: exactly `name.dataspace` (e.g., `wonderland.paynet`), with one validated DNS label per component.
-- `AccountId`: canonical domainless account identifier encoded via `AccountAddress` as I105 only. Strict parser inputs must be canonical I105; domain suffixes (`@domain`), account-alias literals, canonical hex parser input, legacy `norito:` payloads, and `uaid:`/`opaque:` account parser forms are rejected. On-chain account aliases use `name@domain.dataspace` or `name@dataspace` and resolve to canonical `AccountId` values.
+- `AccountId` uses canonical I105 text for the configured chain. `AccountId::parse_encoded` accepts only this form. On-chain account aliases use `name@domain.dataspace` or `name@dataspace` and resolve separately to canonical `AccountId` values.
 - `AssetDefinitionId`: canonical unprefixed Base58 address over the canonical asset-definition bytes. This is the public asset ID. On-chain asset aliases use `name#domain.dataspace` or `name#dataspace` and resolve only to this canonical Base58 asset ID.
 - `AssetId`: public asset identifier in canonical bare Base58 form. Asset aliases like `name#dataspace` or `name#domain.dataspace` resolve to `AssetId`. Internal ledger holdings may additionally expose split `asset + account + optional dataspace` fields where needed, but that composite shape is not the public `AssetId`.
 - `NftId`: `nft$domain.dataspace` (e.g., `rose$garden.paynet`).
@@ -41,10 +41,10 @@ String forms of IDs (round-trippable with `Display`/`FromStr`):
 - Builder: `NewDomain` with `with_logo`, `with_metadata`, then `Registrable::build(authority)` sets `owned_by`.
 
 ### Account
-- `AccountId` is the canonical domainless account identity keyed by the controller and encoded as canonical I105.
+- `AccountId` is a domainless [50-byte commitment](account_id_commitment.md). The controller is stored separately when revealed.
 - `Account { id, metadata, label?, uaid?, opaque_ids[] }` — `label` is an optional primary `AccountAlias` used by rekey records, `uaid` carries the optional Nexus-wide [Universal Account ID](./universal_accounts_guide.md), and `opaque_ids` tracks hidden identifiers bound to that UAID. A canonical UAID is always a Blake2b-256 digest with the final-byte LSB set to `1`; account onboarding must provide it explicitly. Stored account state no longer carries any linked-domain field.
 - Builders:
-  - `NewAccount` via `Account::new(id)` registers the canonical domainless account subject.
+  - `Account::new(id)` constructs a `NewAccount`. Use `with_controller(Some(controller))` to reveal the matching controller at registration. Multisig accounts require it, protocol accounts forbid it, and single-key accounts can reveal it when they first sign.
 - Alias model:
   - Canonical account identity never includes a domain or dataspace segment.
   - `AccountAlias` values are separate SNS bindings layered on top of `AccountId`.
@@ -146,7 +146,7 @@ These types sit alongside the existing Ed25519/BLS/ML-DSA primitives and become 
     owns routing and admission of the complete signed transaction.
   - Admission rejects an empty mixed batch. Its items execute in input order against one transaction view and commit or roll back as one atomic unit. A transaction batch containing a contract call requires one signature-bound gas limit shared by all of its explicit ISIs and calls; fees settle once for the transaction.
 - Trigger actions may also carry a mixed batch. One trigger invocation preserves the same ordered atomic semantics and shares one deterministic trigger gas budget across all items.
-- `SignedTransaction` (versioned with `iroha_version`): carries `TransactionSignature` and payload; provides hashing and signature verification.
+- `SignedTransaction` carries a primary signature, the payload, an optional multisig signature bundle and an `authority_witness`. The witness binds the controller to the payload's authority. It is included in the envelope hash and excluded from the payload-based transaction ID.
 - Entrypoints and results:
   - `TransactionEntrypoint`: `External(SignedTransaction)` |
     `SealedCommitment(SignedSealedTransactionCommitment)` | `SealedReveal(SealedTransactionReveal)` |
@@ -168,9 +168,9 @@ These types sit alongside the existing Ed25519/BLS/ML-DSA primitives and become 
     are available through `scripts/test_parliament_ballot_local.sh`.
   - `ExecutionStep(ConstVec<InstructionBox>)`: a single ordered batch of instructions in a transaction.
 
-The only supported SDK/node compatibility handshake is
-`DATA_MODEL_VERSION = 4`. SDKs must reject any other value before submission;
-the first release does not decode superseded data-model layouts.
+SDKs require `DATA_MODEL_VERSION = 5` from
+[`GET /v1/node/capabilities`](samples/node_capabilities.md) before submission.
+The `SignedTransaction` frame name alone cannot identify the account layout.
 
 ### Validation-fee Parliament governance
 
@@ -344,15 +344,15 @@ curl -sS http://127.0.0.1:8080/v1/assets/aliases/resolve \
   -d '{"alias":"pkr#bankb.paynet"}'
 ```
 
-Migration note:
-- Old `name#domain` asset-definition IDs are not accepted in v1.
+### Asset selectors
+
 - Public asset selectors use one asset-definition format only: canonical Base58 ids. Aliases remain optional selectors, but resolve to the same canonical id.
 - Public asset lookups address owned balances with `asset + account + optional scope`; raw encoded `AssetId` literals are an internal representation and are not part of the Torii/CLI selector surface.
 - `POST /v1/assets/definitions/query` and `GET /v1/assets/definitions` accept asset-definition filters/sorts over `alias_binding.status`, `alias_binding.lease_expiry_ms`, `alias_binding.grace_until_ms`, and `alias_binding.bound_at_ms` in addition to `id`, `name`, `alias`, and `metadata.*`.
 
 ## Versioning
 
-- `SignedTransaction`, `SignedBlock`, and `SignedQuery` are canonical Norito-encoded structs. Each implements `iroha_version::Version` to prefix their payload with the current ABI version (currently `1`) when encoded via `EncodeVersioned`.
+- `SignedTransaction` and `SignedQuery` use wire version `1` through `EncodeVersioned`. `SignedBlock::canonical_wire` produces a `SignedBlockWire` containing version byte `1`, the Norito header and the payload. These wire versions are independent of the SDK data model version and the IVM ABI version.
 
 ## Documentation Ownership
 

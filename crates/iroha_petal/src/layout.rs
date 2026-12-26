@@ -7,7 +7,7 @@
 //! cell *order* is defined by integer indices only, and the slot count of every
 //! band is a fixed table.
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// Canvas side length in design units.
 pub const CANVAS: f32 = 1024.0;
@@ -238,62 +238,61 @@ pub const fn ring_offset(ring: usize) -> usize {
     }
 }
 
-fn gate_slots(ring: usize) -> (Vec<usize>, Vec<usize>) {
-    let n = RING_SLOTS[ring];
-    let bases = [0, n / 4, n / 2]; // right, bottom, left
-    let mut gates = Vec::new();
-    let mut guards = Vec::new();
-    for (gate, &base) in bases.iter().enumerate() {
-        let count = GATE_DOTS[gate][ring];
-        let (first, last) = match count {
-            1 => (base, base),
-            2 => (base, base + 1),
-            _ => (base + n - 1, base + 1),
-        };
-        let span = (last + n - first) % n + 1;
-        for step in 0..span {
-            gates.push((first + step) % n);
-        }
-        guards.push((first + n - 1) % n);
-        guards.push((last + 1) % n);
-    }
-    (gates, guards)
+/// The encoder and decoder use the same fixed mapping in both directions.
+/// Gate and guard samples stay in flat slot order, including the wrap at slot zero.
+pub(crate) struct RingLayout {
+    roles: [SlotRole; TOTAL_SLOTS],
+    pub data: Vec<usize>,
+    pub gates: [Vec<usize>; RING_COUNT],
+    pub guards: [Vec<usize>; RING_COUNT],
 }
 
-/// Computes the role of every ring slot in flat index order.
+pub(crate) static RINGS: LazyLock<RingLayout> = LazyLock::new(|| {
+    let mut layout = RingLayout {
+        roles: [SlotRole::Spare; TOTAL_SLOTS],
+        data: Vec::with_capacity(D_BITS),
+        gates: Default::default(),
+        guards: Default::default(),
+    };
+    for (ring, &n) in RING_SLOTS.iter().enumerate() {
+        let offset = ring_offset(ring);
+        let roles = &mut layout.roles[offset..offset + n];
+        for (gate, counts) in GATE_DOTS.iter().enumerate() {
+            let count = counts[ring];
+            // One or two dots start on the cardinal slot. Three straddle it.
+            let first = n + gate * (n / 4) - usize::from(count == 3);
+            roles[(first - 1) % n] = SlotRole::Guard;
+            for slot in first..first + count {
+                roles[slot % n] = SlotRole::Gate;
+            }
+            roles[(first + count) % n] = SlotRole::Guard;
+        }
+        for (slot, role) in roles.iter_mut().enumerate() {
+            let flat = offset + slot;
+            match role {
+                SlotRole::Gate => layout.gates[ring].push(flat),
+                SlotRole::Guard => layout.guards[ring].push(flat),
+                _ if layout.data.len() < D_BITS => {
+                    *role = SlotRole::Data(layout.data.len() as u16);
+                    layout.data.push(flat);
+                }
+                _ => {}
+            }
+        }
+    }
+    layout
+});
+
+/// The role of every ring slot in flat index order.
 #[must_use]
 pub fn slot_roles() -> Vec<SlotRole> {
-    let mut roles = vec![SlotRole::Spare; TOTAL_SLOTS];
-    for ring in 0..RING_COUNT {
-        let (gates, guards) = gate_slots(ring);
-        let offset = ring_offset(ring);
-        for slot in guards {
-            roles[offset + slot] = SlotRole::Guard;
-        }
-        for slot in gates {
-            roles[offset + slot] = SlotRole::Gate;
-        }
-    }
-    let mut next = 0u16;
-    for role in &mut roles {
-        if *role == SlotRole::Spare && usize::from(next) < D_BITS {
-            *role = SlotRole::Data(next);
-            next += 1;
-        }
-    }
-    roles
+    RINGS.roles.to_vec()
 }
 
 /// Flat slot index of every lane `D` bit, in bit order.
 #[must_use]
 pub fn data_slots() -> Vec<usize> {
-    let mut slots = vec![0usize; D_BITS];
-    for (index, role) in slot_roles().into_iter().enumerate() {
-        if let SlotRole::Data(bit) = role {
-            slots[usize::from(bit)] = index;
-        }
-    }
-    slots
+    RINGS.data.clone()
 }
 
 /// Splits a flat slot index into `(ring, slot)`.
@@ -795,10 +794,22 @@ mod tests {
     }
 
     #[test]
+    fn reference_slots_follow_sampling_order_across_the_outer_ring_seam() {
+        let offset = ring_offset(2);
+        let local = |slots: &[usize]| slots.iter().map(|s| s - offset).collect::<Vec<_>>();
+        assert_eq!(local(&RINGS.gates[2]), [0, 1, 27, 28, 54, 55, 107]);
+        assert_eq!(local(&RINGS.guards[2]), [2, 26, 29, 53, 56, 106]);
+        let roles = slot_roles();
+        for (bit, slot) in data_slots().into_iter().enumerate() {
+            assert_eq!(roles[slot], SlotRole::Data(bit as u16));
+        }
+    }
+
+    #[test]
     fn gates_never_touch_the_top() {
         for (ring, &n) in RING_SLOTS.iter().enumerate() {
-            let (gates, guards) = gate_slots(ring);
-            for slot in gates.into_iter().chain(guards) {
+            for &flat in RINGS.gates[ring].iter().chain(&RINGS.guards[ring]) {
+                let slot = flat - ring_offset(ring);
                 assert!(
                     slot.abs_diff(3 * n / 4) > 2,
                     "ring {ring} slot {slot} near the top"

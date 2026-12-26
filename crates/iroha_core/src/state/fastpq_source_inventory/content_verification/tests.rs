@@ -74,6 +74,85 @@ fn assert_both_reject(
 }
 
 #[test]
+fn first_drain_reuses_only_the_original_unchanged_unmetered_recorder() {
+    use super::super::native_capture_fixture::{seal_native_source, with_native_capture_source};
+    use crate::exec_witness;
+
+    let check = |case: &str| {
+        with_native_capture_source(true, |_, mut block, _recording, mut source, _| {
+            seal_native_source(&mut block, &mut source).unwrap();
+            let inventory = block
+                .verified_fastpq_source_inventory_for_capture()
+                .unwrap();
+            let expected = bundles(source.fastpq_transcripts());
+            MAP_SEAL_PASSES.set(0);
+            let drain = |owner: &FastpqSourceInventoryV1| {
+                let witness = DrainedWitness::drain(owner).unwrap();
+                assert_eq!(witness.bundles, expected, "{case}");
+            };
+            match case {
+                "original" => drain(&inventory),
+                "equal inventory" => drain(&(*inventory).clone()),
+                "resynchronized" => {
+                    exec_witness::synchronize_fastpq_transcripts(source.fastpq_transcripts());
+                    drain(&inventory);
+                }
+                "overlay" => {
+                    let overlay = exec_witness::begin_exec_witness_overlay();
+                    exec_witness::synchronize_fastpq_transcripts(source.fastpq_transcripts());
+                    overlay.commit();
+                    drain(&inventory);
+                }
+                "nested" => {
+                    let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+                    drain(&inventory);
+                }
+                "decode limits" => {
+                    norito::with_decode_limits_scope(
+                        norito::canonical_decode_limits(1 << 20),
+                        || {
+                            drain(&inventory);
+                        },
+                    );
+                }
+                "encode meter" => {
+                    norito::core::with_bounded_encode_work(
+                        norito::core::EncodeWorkLimits {
+                            max_frame_bytes: 1 << 20,
+                            max_byte_visits: usize::MAX,
+                            max_operations: usize::MAX,
+                            max_depth: 128,
+                        },
+                        || {
+                            drain(&inventory);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                MAP_SEAL_PASSES.get(),
+                usize::from(case != "original"),
+                "{case}"
+            );
+        });
+    };
+    for case in [
+        "original",
+        "equal inventory",
+        "resynchronized",
+        "overlay",
+        "nested",
+        "decode limits",
+        "encode meter",
+    ] {
+        check(case);
+    }
+}
+
+#[test]
 fn checked_drain_moves_exact_bundles_and_rechecks_foreign_or_metered_views() {
     use super::super::public_seal::BUNDLE_SEAL_PASSES as passes;
     use crate::exec_witness;

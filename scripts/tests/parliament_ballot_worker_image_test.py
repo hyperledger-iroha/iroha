@@ -1,10 +1,12 @@
 """Control flow, stack use and refusals of the executable model."""
 
+import struct
 import subprocess
 
 import pytest
 
 from parliament_ballot_image_double import TEXT, Image
+from parliament_ballot_worker_tls_test import image as tls_image
 import parliament_ballot_worker_image as model
 
 
@@ -107,14 +109,68 @@ def test_operand_splitting_and_fixups():
     assert model.split("x0, [sp, #0x10], lsl #2") == ["x0", "[sp, #0x10]", "lsl #2"]
     assert model.split("") == [] and model.split("{v0.16b, v1.16b}, x1") == ["{v0.16b, v1.16b}", "x1"]
     assert model.number("#0x20") == 32
-    text = """        segment      section          address                 type   target
+    text = """worker [arm64]:
+    -imports:
+        _malloc (from libSystem.B.dylib)
+        _free (from libSystem.B.dylib) [weak-import]
+    -fixups:
+        segment      section          address                 type   target
         __DATA_CONST __const          0x100010000              rebase 0x100004000
         __DATA_CONST __got            0x100010008              bind   libSystem.B.dylib/_malloc
         __DATA_CONST __got            0x100010010              weak-bind  libSystem.B.dylib/_free [weak-import]
 """
-    assert model.Image._fixups(text) == ({0x100004000}, {"_malloc", "_free"})
+    sections = {("__DATA_CONST", "__const"): dict(address=0x100010000, size=8, zerofill=False),
+                ("__DATA_CONST", "__got"): dict(address=0x100010008, size=16, zerofill=False)}
+    assert model.Image._fixups(text, sections) == ({0x100004000}, {"_malloc", "_free"}, set())
     with pytest.raises(ValueError, match="no relocations"):
-        model.Image._fixups("")
+        model.Image._fixups("", sections)
+    for invalid in (text.replace("0x100010008", "0x100010018"), text.replace("weak-bind", "unknown-bind"),
+                    text.replace("-fixups:", "_open (from libSystem)\n-fixups:"),
+                    text.replace("_malloc (from", "_other (from"), text.replace("libSystem", "other"),
+                    text.replace("0x100010010", "0x100010008"), text.replace("rebase", "rebased"),
+                    text.replace("__const", "__missing"), text + "ignored trailing record\n"):
+        with pytest.raises(ValueError):
+            model.Image._fixups(invalid, sections)
+
+
+def test_each_thread_descriptor_requires_its_own_bootstrap_and_template_offset():
+    data = tls_image("canonical_resource_probe")
+    sections = model.eh.parse_macho(data)["sections"]
+    sections["__DATA", "__la_symbol_ptr"] = dict(address=0x100001030, size=8, flags=7, zerofill=False)
+    text = """worker [arm64]:
+    -imports:
+        __tlv_bootstrap (from libSystem)
+        _free (from libSystem)
+    -fixups:
+        segment section address type target
+        __DATA __thread_vars 0x100001000 bind libSystem/__tlv_bootstrap
+        __DATA __la_symbol_ptr 0x100001030 rebase 0x100000400
+        __DATA __la_symbol_ptr 0x100001030 lazy-bind libSystem/_free
+"""
+    _, _, bindings = model.Image._fixups(text, sections)
+    assert bindings == {0x100001000}
+    value = model.thread_storage(data, sections, bindings)
+    assert value["template_bytes"] == 24 and value["template_offsets"] == [0]
+    assert value["descriptor_bytes_separate"] == 24 and value["descriptor_count"] == 1
+    assert value["initialized_sha256"] == model.digest(b"\x01" + bytes(7))
+    for invalid in (text.replace(" bind ", " weak-bind "), text.replace("lazy-bind", "bind"),
+                    text.replace("__thread_vars", "__thread_data"),
+                    text.replace("__DATA __la_symbol_ptr 0x100001030 rebase 0x100000400", "")):
+        with pytest.raises(ValueError):
+            model.Image._fixups(invalid, sections)
+    for bad in (set(), {0x100001008}, bindings | {0x100001010}):
+        with pytest.raises(ValueError):
+            model.thread_storage(data, sections, bad)
+    for i in range(3):
+        damaged = bytearray(data)
+        struct.pack_into("<Q", damaged, 0x1000 + 8 * i, 24)
+        with pytest.raises(ValueError, match="descriptor"):
+            model.thread_storage(damaged, sections, bindings)
+    for kind, edit in (("__thread_bss", dict(address=0x100001018)), ("__thread_bss", dict(offset=16)),
+                       ("__thread_data", dict(flags=0x15)), ("__thread_vars", dict(size=16))):
+        key = "__DATA", kind
+        with pytest.raises(ValueError):
+            model.thread_storage(data, {**sections, key: {**sections[key], **edit}}, bindings)
 
 
 def test_constant_ranges_are_recognized_by_words_that_are_no_code():

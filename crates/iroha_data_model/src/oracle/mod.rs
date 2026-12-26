@@ -141,15 +141,15 @@ pub struct DefiOracleAttestation {
     pub oracle_slot: FeedSlot,
     /// Payload status flags embedded in the contract payload.
     pub status_flags: u32,
-    /// Deterministic non-zero compatibility hash embedded in the contract payload.
+    /// Deterministic non-zero attestation hash embedded in the contract payload.
     pub attestation_hash: u64,
     /// Exact compact JSON bytes signed for the existing `DeFi` contract ABI.
     pub oracle_payload: Vec<u8>,
     /// Signature bytes over [`Self::oracle_payload`].
     pub oracle_signature: Vec<u8>,
-    /// Signer public key bytes for the compatibility signature.
+    /// Signer public key bytes for [`Self::oracle_signature`].
     pub signer_public_key: Vec<u8>,
-    /// Compatibility signature scheme (`1` is Ed25519).
+    /// Signature scheme for the oracle payload (`1` is Ed25519).
     pub oracle_scheme: u32,
     /// Optional native feed events retained on-chain that justify payload field values.
     #[norito(default)]

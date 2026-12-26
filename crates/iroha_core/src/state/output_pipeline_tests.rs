@@ -83,6 +83,108 @@ fn execute_all(block: &mut StateBlock<'_>, source: &SignedBlock) {
 }
 
 #[test]
+fn empty_pipeline_retains_the_same_network_rows_as_metered_dispatch() {
+    let state = fixture(65_536, None);
+    let source = carrier(
+        &state,
+        [
+            write("applied"),
+            Unregister::trigger("absent".parse().unwrap()).into(),
+        ]
+        .into_iter()
+        .map(|isi| {
+            input(
+                &state,
+                vec![isi],
+                FeePaymentIntent::authority(vec![], None),
+                false,
+            )
+        })
+        .collect(),
+    );
+    let run = |metered: bool| {
+        let (mut block, _recording) = recorded_network_block(&state, &source);
+        block.reserve_ordinary_execution_outputs(&source).unwrap();
+        block
+            .produce_ordinary_execution_outputs(&source, |producer| {
+                producer.execute_network_sources(None)?;
+                let maximum = producer.state.pipeline_trigger_candidate_limit()?;
+                assert_eq!(maximum, 0);
+                assert!(producer.can_skip_pipeline_events(maximum));
+                if metered {
+                    norito::with_decode_limits_scope(
+                        norito::canonical_decode_limits(1 << 20),
+                        || {
+                            assert!(!producer.can_skip_pipeline_events(maximum));
+                            producer.execute_pipeline_outputs()
+                        },
+                    )?;
+                } else {
+                    producer.execute_pipeline_outputs()?;
+                }
+                producer.execute_scheduled_time_outputs()
+            })
+            .unwrap();
+        let rows = &retained(&block).rows;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].result().is_ok());
+        assert!(rows[1].result().is_err());
+        norito::encode_canonical(rows).unwrap()
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
+fn empty_pipeline_still_checks_network_positions_and_poisons_on_error() {
+    let (state, source) = pipeline_fixture(65_536, vec![]);
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let result = block.produce_ordinary_execution_outputs(&source, |producer| {
+        producer.execute_network_sources(None)?;
+        producer.rows[0] = ExecutionOutputV1::network_output_limit_rejection(1);
+        producer.execute_pipeline_outputs()?;
+        producer.execute_scheduled_time_outputs()
+    });
+    assert!(
+        matches!(result, Err(ExecutionOutputAttemptError::Owner(reason))
+        if reason == "Pipeline event changed its Network position")
+    );
+    assert!(block.retained_execution_outputs_for_test().is_err());
+}
+
+#[test]
+fn pipeline_skip_requires_zero_capacity_and_both_live_registries_clear() {
+    use iroha_data_model::events::TriggeringEventType;
+
+    let (state, source) = pipeline_fixture(
+        65_536,
+        vec![callback("once", vec![write("fired")], block_filter(), 1)],
+    );
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    block.reserve_ordinary_execution_outputs(&source).unwrap();
+    block
+        .produce_ordinary_execution_outputs(&source, |producer| {
+            producer.execute_network_sources(None)?;
+            assert!(!producer.can_skip_pipeline_events(0));
+            producer.execute_pipeline_outputs()?;
+            // The callback exhausted its repeat. The frozen capacity is still one.
+            assert!(!producer.can_skip_pipeline_events(1));
+            assert!(producer.can_skip_pipeline_events(0));
+            let id: TriggerId = "late_candidate".parse().unwrap();
+            producer
+                .state
+                .world
+                .c10_trigger_candidates
+                .insert(id.clone(), TriggeringEventType::Pipeline);
+            assert!(!producer.can_skip_pipeline_events(0));
+            producer.state.world.c10_trigger_candidates.remove(id);
+            producer.execute_scheduled_time_outputs()
+        })
+        .unwrap();
+    assert_eq!(retained(&block).rows.len(), 2);
+}
+
+#[test]
 fn actual_pipeline_uses_network_then_approved_block_and_distinct_calls() {
     let (state, source) = pipeline_fixture(
         65_536,

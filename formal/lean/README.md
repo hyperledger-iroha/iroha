@@ -1530,7 +1530,7 @@ cargo test --locked -p iroha_data_model --test iroha_data_model_group_01 fastpq_
 
 Names in this table are under `Fastpq`. The arithmetic starts with correctly decoded, typed, common-scale quantities. The bundle proofs assume canonical decoding, resource admission, the expected statement from the caller, and the indicated child verification contract. An AXT envelope's own claims cannot establish finalized source execution. For the worker, service includes access to the original source, successful proving or verified recovery, persistence and a representable next height. Polls that always encounter resource refusal can leave the job pending indefinitely.
 
-With independent uniform pads, the bijection gives identical distributions of the honest witnesses' algebraic answers for each fixed choice of independent verifier coins. The proof uses the quartic Frobenius and fixed-field laws. The compiler checks that its graph has total degree two. Lean derives the masked degree bound from that check for every pad and challenge. Trace validity requires each of the 923 equations to vanish on every unmasked base-field row. `FixedAirInputs.valid_of_rows` carries these checks into the verifier field for every choice of the 923 challenges. Both witnesses use the same compiled hash ledger, checked SMT statement and public challenges. The two statement updates determine all 49 fixed-column values at each of the 704 stored positions. The model derives agreement between the sampled numerator and this evaluator on the whole field. Lean derives the off-subgroup and distinct-point conditions from the LDE constants and a non-base OOD challenge. It covers overlapping current and next rows and quadratic OOD challenges. The five-round FRI completeness result assumes authenticated openings and exact field laws. The CPU fiber transform is checked for arities 2, 4, 8 and 16. The correspondence between the BLAKE2b specification and the gadget’s generated hash equations remains open. The scalar CPU transform proof follows the Rust loops on a representable power-of-two domain with a generator of exact order and invertible length. Compiler and machine-code correspondence, a concrete field instance for the whole verifier, accelerator equivalence, source entropy and side channels remain open. The following section covers adaptive queries and numerical bounds in the ideal-oracle model. Concrete hash security and wall-clock proving time remain open. [FASTPQ DEEP protocol](../../specs/fastpq_deep_protocol_contract.md) · [Masking construction](../../specs/fastpq_deep_hiding_construction.md)
+With independent uniform pads, the bijection gives identical distributions of the honest witnesses' algebraic answers for each fixed choice of independent verifier coins. The proof uses the quartic Frobenius and fixed-field laws. The compiler checks that its graph has total degree two. Lean derives the masked degree bound from that check for every pad and challenge. Trace validity requires each of the 923 equations to vanish on every unmasked base-field row. `FixedAirInputs.valid_of_rows` carries these checks into the verifier field for every choice of the 923 challenges. Both witnesses use the same compiled hash ledger, checked SMT statement and public challenges. The two statement updates determine all 49 fixed-column values at each of the 704 stored positions. The model derives agreement between the sampled numerator and this evaluator on the whole field. Lean derives the off-subgroup and distinct-point conditions from the LDE constants and a non-base OOD challenge. It covers overlapping current and next rows and quadratic OOD challenges. The five-round FRI completeness result assumes authenticated openings and exact field laws. The CPU fiber transform is checked for arities 2, 4, 8 and 16. The correspondence between the BLAKE2b specification and the gadget’s generated hash equations remains open. The scalar CPU transform proof follows the Rust loops on a representable power-of-two domain with a generator of exact order and invertible length. The [concrete field model](Fastpq/Security/FieldRealization.lean) supplies the base and quartic fields, the embedding and both enumerations. Compiler and machine-code correspondence, accelerator equivalence, source entropy and side channels remain open. The following section covers adaptive queries and numerical bounds in the ideal-oracle model. Concrete hash security and wall-clock proving time remain open. [FASTPQ DEEP protocol](../../specs/fastpq_deep_protocol_contract.md) · [Masking construction](../../specs/fastpq_deep_hiding_construction.md)
 
 The native checks below exercise the scalar, quartic and masked transforms, including the opt-in 8,388,608-point run. The final diagnostic runs the complete q77 witness, prover and verifier and reports proof size, elapsed time and verifier work.
 
@@ -1551,11 +1551,11 @@ budget. A whole raw tape counts as one oracle call.
 
 | Experiment | Bound | Lean theorem |
 | --- | --- | --- |
-| False AIR acceptance with ten independent challenges | $<2^{-198}$ | [`Verifier.interactive`](Fastpq/Security/Verifier.lean) |
-| Classical Fiat–Shamir, $t=2^{40}$ calls | $<2^{-157}$ | [`Verifier.classical_example`](Fastpq/Security/Verifier.lean) |
-| Quantum Fiat–Shamir, $t=2^{40}$ calls | $\le 2^{-114}$ | [`Verifier.quantum_example`](Fastpq/Security/Verifier.lean) |
+| False AIR acceptance with ten independent challenges | $<2^{-198}$ | [`Concrete.indexed`](Fastpq/Security/ConcreteExecution.lean) |
+| Classical Fiat–Shamir, $t=2^{40}$ calls | $<2^{-157}$ | [`DeepClassical.example_bound`](Fastpq/Security/DeepClassical.lean) |
+| Quantum Fiat–Shamir, $t=2^{40}$ calls | $\le 2^{-114}$ | [`VerifierLog.quantum_example`](Fastpq/Security/VerifierLog.lean) |
 | Sampling failure in one independent attempt | $<2^{-139}$ | [`SimulatorLaw.stream_bound`](Fastpq/Security/SimulatorLaw.lean) |
-| Absolute difference in output probabilities for one simulated reply at $t=2^{40}$ | $<2^{-72}$ | [`ZeroKnowledge.one_request`](Fastpq/Security/ZeroKnowledge.lean) |
+| Absolute difference in output probabilities for one simulated reply at $t=2^{40}$ | $<2^{-72}$ | [`RawSequence.one_request`](Fastpq/Security/RawSequence.lean) |
 
 **Soundness.** [`Compiled.Satisfiable`](Fastpq/Security/Compiled.lean) asks for base-valued
 rows that make all 923 constraints vanish on the trace subgroup. When this
@@ -1570,17 +1570,42 @@ Adaptive choices may depend on all earlier raw words, including rejected words.
 reduced rates, ceiling and exact squared threshold at all six lengths.
 [`Agreement.reindex`](Fastpq/Security/Agreement.lean) sums the surviving
 starts by domain point, preserving multiplicity at every merged position.
-The implication from many agreeing batches to one common agreement set
-is the explicit `Agreement.Correlated` hypothesis. Its mathematical source
-is [Ben-Sasson et al., Theorem 4.2 and Corollary 4.4](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=27).
+The cap $1/n$ on point mass turns each successful match set into at least
+$n/6$ distinct positions. On the four larger domains, the standard-library
+build uses the given-set result of [Ben-Sasson et al., Theorems 4.2–4.3](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=27)
+via `Agreement.Correlated`. Using the same match set when restoring
+multiplicities is essential. An arbitrary set of size $n/6$ can have no live starts.
 
-**Oracle access.** [`OracleStep`](Fastpq/Security/OracleStep.lean) follows typed
-links and opened paths backwards from a recorded tape. The first exceptional
-challenge or a collision flags the table. [`FrontierCount`](Fastpq/Security/FrontierCount.lean)
-bounds the verifier's call log by 5,993 entries. The classical proof uses
-fresh reads. The quantum proof uses [two reflections per read](Fastpq/Security/XorQuery.lean)
-and sums squared amplitudes over selected records. Both count preprocessing
-and verification in the same budget.
+For $(n,b)=(512,8)$ and $(128,2)$, [`Agreement.small`](Fastpq/Security/AgreementSets.lean)
+proves the result directly. After choosing $j<b$ shared interpolation
+positions, each surviving set still has at least $n/6-j$ unused points.
+Since $42(b-1)\le n$, some point belongs to at least a seventh of the
+remaining sets. After $b$ choices we retain more than $nm$ scalars,
+where $m$ is the largest batching exponent. At most $nm$ scalars can
+touch a point covered by at most $m$ sets. On every point of one
+remaining set, more than $m$ evaluations therefore identify all $m+1$
+coefficients. This proves joint agreement on that entire set.
+
+**Verifier and oracle access.** [`DeepIndexed`](Fastpq/Security/DeepIndexed.lean)
+takes arbitrary indexed prover tables. Each table is fixed before its
+challenge. [`DeepGeometry.fold`](Fastpq/Security/DeepGeometry.lean) relates
+interpolation to the bit-reversed fold. The compressed opening at index
+$i$ uses group $i\bmod w$ and entry $\lfloor i/w\rfloor$ in a round of
+width $w$. [`DeepPaths.accepted`](Fastpq/Security/DeepPaths.lean) follows
+every original query through the five folds and the full terminal check.
+
+[`LeafReader.stable`](Fastpq/Security/LeafReader.lean) proves that replaying
+a longer prefix preserves earlier leaf reads, including missing leaves.
+[`DeepReader`](Fastpq/Security/DeepReader.lean) pins every authenticated
+and successfully decoded entry. [`DeepReplay.semantic`](Fastpq/Security/DeepReplay.lean)
+turns a single successful replay into legality of all branches required
+by the transcript argument. The classical player chooses the context
+and transcript after adaptive reads. Repeated addresses reuse an answer.
+[`VerifierLog`](Fastpq/Security/VerifierLog.lean) counts the uncontracted
+verifier calls and derives the 5,993 limit. The quantum proof follows a
+finite real-amplitude circuit through two reflections per XOR query,
+a copied verifier log and projection onto accepting outcomes. Both
+budgets include preprocessing and verification.
 
 **Zero knowledge.** [`compiledSimulation`](Fastpq/Security/Privacy.lean)
 gives equal event counts for the honest openings and a witness-free simulator
@@ -1592,27 +1617,42 @@ then fixes the composition mask. [`Disclosure.independent`](Fastpq/Security/Disc
 proves that the conditional trace-pad lists at any two batching scalars
 are permutations. This permits guesses to depend on the scalar.
 
+[`ProverCoins.uniform`](Fastpq/Security/ProverCoins.lean) counts the raw
+preimages of every mask triple in Rust order. Conditional on successful
+sampling each has probability $p^{-573362}$. The exponent is
+$301\cdot162+4(78+131072)$. [`MaskLawSchedule.counts`](Fastpq/Security/MaskLawSchedule.lean)
+retains the ten public tapes and all six FRI coefficient lists.
+[`MaskLawEndpoint`](Fastpq/Security/MaskLawEndpoint.lean) proves exact
+equality for a common abort response and charges at most the sampling
+failure probability for differing aborts.
+
 For $m$ sequential adaptive requests with no intervening observer queries
-during a reply, [`ZeroKnowledge.sequential`](Fastpq/Security/ZeroKnowledge.lean)
+during a reply, [`RawSequence.sequential`](Fastpq/Security/RawSequence.lean)
 bounds the absolute difference in output probabilities by
 $\min(1,m(272u+2tv+\epsilon_{\rm abort}))$. Here $k=p^4$, $L=2^{23}$,
 $u,v\ge0$, $u^2\ge t/k$ and $v^2\ge(1+40L)/k$. The terms cover 136
 programming batches, at most $t$ later reads and sampling failure.
 Count each child and each retry as a request.
 
-**Open verification obligations.** The following links still require proof.
+**Scope of the checks.** The main Lean project keeps the coding premise
+explicit. The [curve interface](Fastpq/Security/Curve.lean) and
+[`Agreement.correlated`](Fastpq/Security/MeasuredAgreement.lean) isolate
+the unweighted result from the q77 verifier. A kernel audit of this project
+alone does not discharge that premise.
 
-* Formalize the external correlated agreement theorem. Instantiate the
-  abstract field operations and enumerations with the complete implementation.
-* Prove that the Rust verifier, framed commitments, authenticated paths and
-  decoded payloads realize `Compiled.Continuation`, `PointTree`, `Folds`
-  and [`OracleStep.Semantics`](Fastpq/Security/OracleStep.lean) for all inputs.
-  Ledger validity also requires correspondence with the AIR relation.
-* Construct the query and record decompositions for arbitrary oracle
-  algorithms. For the simulator, prove that the actual programming
-  experiment realizes [`Switch`](Fastpq/Security/ZeroKnowledge.lean),
-  including its isometries, conditional address laws, [projection of raw draws](Fastpq/Security/Attempt.lean)
-  and successful branch observations.
+* The Rust correspondence still requires the right frame labels, route keys
+  and byte decoders. For a successful receipt, [`Recorded`](Fastpq/Security/VerifierLog.lean)
+  requires the actual call log up to permutation and successful replay when
+  tagged outputs are distinct. Ledger validity also requires correspondence
+  with the AIR relation.
+* The circuit model assumes the indicated basis, work operations and copied
+  output representation. Compiling arbitrary adversary code to that circuit
+  is outside this proof.
+* The simulation uses uniform independent raw draws, typed fresh targets,
+  conditional populations after disclosure and isometric continuations.
+  [`RawSequence.Consistent`](Fastpq/Security/RawSequence.lean) requires
+  equality of measured probabilities at adjacent experiments. Showing that
+  an implementation supplies those distributions and joins remains open.
 
 The results concern ideal oracles. Concrete SHA3/SHAKE security, entropy,
 side channels and knowledge extraction are outside these claims. The

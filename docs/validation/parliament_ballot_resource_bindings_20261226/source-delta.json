@@ -15,7 +15,7 @@
     ],
     "sha256": "031603b02eafd6ae72836e386f17113932856d6b70a2a15a215ecf6b4eefe0ae"
   },
-  "logical_accounting_sha256": "55fa46ae84b27f6decb611b895b1eecd130b95e1334817f54eda8bab0482a3af",
+  "logical_accounting_sha256": "5c89f34555132d7c3bca0ad655b9f80e0b8b97952864cf64d74ac6c0b6b009ea",
   "previous_update_sha256": "d9ed87cf1ea6cf2972b3f22bb9785d209714cd14f7d6009f2a5ec9a3d6b1d807",
   "production_qualified": false,
   "scope": "Source inventory only. No current binary or timings are represented.",
@@ -46,7 +46,7 @@
     "crates/norito/src/core.rs": "aae8c3c5167290149228ee6834ee1fa35261614ceca206b567e51a1bb72d59aa",
     "crates/norito/src/lib.rs": "f50ceef4c8df6c3a5919c8bfeeddec0969a0ece27e5edee971cedc440212b72a",
     "crates/norito_derive/src/lib.rs": "0bd79fed656bd8a6442992a79b3307ec84cd28f00bd741a9151ae0466db9a4ec",
-    "scripts/check_parliament_ballot_canonical_resources.py": "6436ecc0173de45db1bc6e7e4ae03aec0225b2ce3ccdf59654e2c02308775bd8",
+    "scripts/check_parliament_ballot_canonical_resources.py": "3a90e0b13bd7432805d404e2bc4567a5db187c10832643bd054c2307efd3b81c",
     "scripts/check_parliament_ballot_cold.py": "94b0f4abcd6ba00a181bf3ac1b228437b5baad7d9bff21e3ee4563f5abe1f251",
     "scripts/check_parliament_ballot_resource_accounting.py": "beca9538d639b42a9ad483fb7456d7117c0f42f57237b48a75b96aa58f133a8e",
     "scripts/parliament_ballot_arena_backend.py": "1b9403b9b56cab9c8e20542b37559e326506ddc3564ecda76b06831b1dc94cdd",
@@ -54,6 +54,6 @@
     "scripts/parliament_ballot_frontend_accounting.py": "e370a2d3222e20d4fec65b31899619204b27b83d894af2cb216384587ee3f1cd",
     "scripts/parliament_ballot_registration_accounting.py": "a5c931fddb947659d9bfff3b1c0d0ab235488879c8fcfe3b04717f8d99ab2bd6",
     "scripts/parliament_ballot_verifier_schedule.py": "455b0f830942b17b8ce613264b99ca13de8b9a9043a0d729079714d282464814",
-    "scripts/parliament_ballot_workspace_accounting.py": "d87a56c89aaee766289bd54044ed27e449815ff81c04fa5dece7ddbde473bc66"
+    "scripts/parliament_ballot_workspace_accounting.py": "8927b7e4f261ad943f75c2b61f1a23f120b5b26a8c98220b6fcb1f8a11c8a29a"
   }
 }

@@ -453,7 +453,7 @@ fn rejected_merge_does_not_propagate_empty_replacement_or_change_target_identity
         let mut target = WitnessOverlayFrame {
             witness: BlockWitness {
                 generation: Some(Arc::clone(&token)),
-                fastpq_transcripts: transcript_map(1),
+                fastpq_transcripts: transcript_map(1).into(),
                 ..BlockWitness::default()
             },
             replaces_fastpq_transcripts: false,
@@ -467,7 +467,7 @@ fn rejected_merge_does_not_propagate_empty_replacement_or_change_target_identity
         };
         merge_overlay_frame(&mut target, source);
         assert!(!target.replaces_fastpq_transcripts);
-        assert_eq!(target.witness.fastpq_transcripts, transcript_map(1));
+        assert_eq!(*target.witness.fastpq_transcripts, transcript_map(1));
         assert!(Arc::ptr_eq(
             target.witness.generation.as_ref().unwrap(),
             &token

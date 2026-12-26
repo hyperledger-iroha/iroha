@@ -22,8 +22,7 @@ use crate::governance::parliament::{ParliamentDecisionModeV1, ParliamentReducerE
 use crate::governance::parliament_anonymous::AnonymousParliamentAttemptStateV1;
 /// Canonical parameter MV value with inseparable validated pipeline fee and limit policies.
 pub use crate::pipeline_gas_policy::{
-    LegacyGenesisPolicies, ParameterIngressError, ParameterRetentionError, RetainedStateParameters,
-    StateParameters, install_legacy_genesis_policies, legacy_genesis_policies,
+    ParameterIngressError, ParameterRetentionError, RetainedStateParameters, StateParameters,
 };
 use crate::private_settlement::{
     carrier::{PrivateSettlementCarrierBindingErrorV1, PrivateSettlementCarrierBindingV1},
@@ -431,6 +430,7 @@ mod fastpq_source_quota_tests;
 pub(crate) mod native_maintenance;
 mod prepared_transfer_transcript;
 pub use fastpq_source_inventory::FastpqSourceInventoryV1;
+pub(crate) use fastpq_source_inventory::RecorderTranscripts;
 mod lane_authority;
 mod native_execution_projection;
 mod native_lane_state;
@@ -40742,13 +40742,12 @@ fn compute_execution_policy_digest_v1(
             settlement,
             nexus_policy_digest,
             compute_zk_consensus_policy_hash(zk),
-            nexus.legacy_genesis.as_ref().map(|legacy| &legacy.crypto),
         ),
     )
 }
 include!("state/diagnostic_state_generation.rs");
 impl State {
-    /// Compute the canonical V1 identity of all process-local policy that can affect execution.
+    /// Compute the canonical V1 digest of the effective execution policy.
     ///
     /// The identity is suitable for peer admission and comparison with an authenticated recovery
     /// context. Operational cache, worker, transport, telemetry, and filesystem settings are

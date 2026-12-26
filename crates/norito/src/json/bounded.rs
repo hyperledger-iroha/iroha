@@ -58,8 +58,8 @@ impl BoundedJsonError {
 /// A JSON output sink which checks every append before accepting it.
 ///
 /// Implementations used by [`to_json_bounded`] never expose their destination
-/// as an unbounded string. The hidden escape hatch exists only so legacy manual
-/// serializers keep their ordinary, unbounded behaviour.
+/// as an unbounded string. A serializer that writes directly to a string
+/// can only use an unbounded sink.
 pub trait JsonWriteSink {
     /// Append one Unicode scalar value.
     fn push(&mut self, value: char) -> Result<(), BoundedJsonError>;
@@ -104,7 +104,7 @@ pub trait JsonWriteSink {
     }
     /// Leave one successfully entered JSON array or object, including on a returned write refusal.
     fn end_container(&mut self) {}
-    /// Return the legacy output only for an ordinary unbounded write.
+    /// Expose the destination string only for unbounded writes.
     #[doc(hidden)]
     fn unbounded_output(&mut self) -> Option<&mut String> {
         None
@@ -706,12 +706,12 @@ pub trait FastJsonWrite {
     {
         None
     }
-    /// Serialize into the legacy unbounded string destination.
+    /// Serialize directly into an unbounded string.
     fn write_json(&self, output: &mut String);
     /// Serialize into a checked sink.
     ///
-    /// Existing manual implementations inherit a fail-closed bounded path but
-    /// continue to work through the legacy unbounded destination.
+    /// The default implementation returns [`BoundedJsonError::Unsupported`] for
+    /// bounded sinks before calling [`Self::write_json`].
     fn write_json_to(&self, output: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
         let Some(unbounded) = output.unbounded_output() else {
             return Err(BoundedJsonError::Unsupported);
@@ -733,13 +733,13 @@ pub fn write_with_unbounded_sink(
     write(&mut sink).expect("checked JSON serialization must accept an unbounded sink");
 }
 
-/// Run a checked typed writer against the legacy unbounded destination.
+/// Run a checked typed writer against an unbounded string destination.
 #[doc(hidden)]
 pub fn write_json_unbounded<T: FastJsonWrite + ?Sized>(value: &T, output: &mut String) {
     let mut sink = UnboundedJsonSink::new(output);
     value
         .write_json_to(&mut sink)
-        .expect("checked JSON writer must accept the legacy unbounded sink");
+        .expect("checked JSON writer must accept the unbounded sink");
 }
 impl FastJsonWrite for Value {
     fn write_json(&self, output: &mut String) {
@@ -1641,7 +1641,7 @@ mod tests {
     fn unchecked_raw_value_fails_closed_before_destination_allocation() {
         let raw = super::super::RawValue::from_string(r#"{"ok":[1,true,null]}"#.to_owned());
         assert_eq!(
-            super::super::to_json(&raw).expect("legacy raw JSON serialization"),
+            super::super::to_json(&raw).expect("unbounded raw JSON serialization"),
             raw.get()
         );
         DESTINATION_ALLOCATION_ATTEMPTS.with(|attempts| attempts.set(0));
@@ -1823,7 +1823,7 @@ mod tests {
         }
     }
     #[test]
-    fn legacy_manual_serializer_fails_closed_before_allocation() {
+    fn string_only_serializer_fails_closed_before_allocation() {
         DESTINATION_ALLOCATION_ATTEMPTS.with(|attempts| attempts.set(0));
         assert_eq!(
             to_json_bounded(&UnsupportedManual, usize::MAX),
@@ -1831,7 +1831,7 @@ mod tests {
         );
         DESTINATION_ALLOCATION_ATTEMPTS.with(|attempts| assert_eq!(attempts.get(), 0));
         assert_eq!(
-            super::super::to_json(&UnsupportedManual).expect("legacy serializer"),
+            super::super::to_json(&UnsupportedManual).expect("string-only serializer"),
             "null"
         );
     }

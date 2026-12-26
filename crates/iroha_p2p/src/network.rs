@@ -1998,8 +1998,9 @@ pub struct NetworkReplyRoute {
     tenure: Arc<ReliableReplyRouteTenure>,
     delivery_ordinal: u128,
     delivery_binding: Arc<ReliableReplyDeliveryBinding>,
-    /// Sealed from the immutable delivery tuple when this private capability is minted.
-    process_local_identity: Hash,
+    /// Direct deliveries already retain both encoded identities in the tenure.
+    /// Relayed targets are encoded and hashed at mint time.
+    process_local_identity: std::sync::OnceLock<Hash>,
     /// Shared immutable source identity; obtaining or cloning a key neither
     /// rehashes its peer nor allocates another source owner.
     source_key: NetworkReplySourceKey,
@@ -2327,7 +2328,7 @@ impl NetworkReplyRoute {
         delivery_ordinal: u128,
     ) -> Self {
         let (process_local_identity, source_key) =
-            Self::seal_process_local_identities(&semantic_target, &tenure, delivery_ordinal);
+            Self::capture_process_local_identities(&semantic_target, &tenure, delivery_ordinal);
         let delivery_binding = Arc::new(ReliableReplyDeliveryBinding {
             owner: Arc::clone(&tenure.owner),
             minting_tenure: Arc::downgrade(&tenure),
@@ -2563,25 +2564,26 @@ impl NetworkReplyRoute {
     /// projections from substitution.
     #[must_use]
     pub fn process_local_identity_hash(&self) -> Hash {
-        self.process_local_identity
+        *self.process_local_identity.get_or_init(|| {
+            // Only direct deliveries defer this work. Both key encodings
+            // were captured at mint time, independent of caller layout flags.
+            let (source, _) = self
+                .tenure
+                .source_identity
+                .get()
+                .expect("minted route retains its authenticated source");
+            Self::delivery_hash(&self.tenure, self.delivery_ordinal, source, source)
+        })
     }
-    /// Reuse the source bytes and key while sealing each delivery separately.
-    /// Liveness remains checked independently by the capability predicates.
-    fn seal_process_local_identities(
+    /// Capture every encoding while the actor owns the delivery.
+    fn capture_process_local_identities(
         semantic_target: &PeerId,
         tenure: &Arc<ReliableReplyRouteTenure>,
         delivery_ordinal: u128,
-    ) -> (Hash, NetworkReplySourceKey) {
-        const ROUTE_DOMAIN: &[u8] = b"iroha:p2p:reply-route-process-local-identity:v1\n";
+    ) -> (std::sync::OnceLock<Hash>, NetworkReplySourceKey) {
         const SOURCE_DOMAIN: &[u8] = b"iroha:p2p:reply-source-process-local-identity:v1\n";
-        let actor = (Arc::as_ptr(&tenure.owner) as usize as u128).to_le_bytes();
-        let tenure_identity = (Arc::as_ptr(tenure) as usize as u128).to_le_bytes();
-        let connection_ordinal = tenure.connection_ordinal.to_le_bytes();
-        let delivery_ordinal = delivery_ordinal.to_le_bytes();
-        let source_capacity = u64::try_from(tenure.source_capacity)
-            .expect("bounded reply-source capacity fits u64")
-            .to_le_bytes();
         let (source, source_key) = tenure.source_identity.get_or_init(|| {
+            let actor = (Arc::as_ptr(&tenure.owner) as usize as u128).to_le_bytes();
             let bytes = tenure.delivery_peer.encode().into_boxed_slice();
             let key = NetworkReplySourceKey {
                 identity: Arc::new(NetworkReplySourceIdentity {
@@ -2592,9 +2594,35 @@ impl NetworkReplyRoute {
             };
             (bytes, key)
         });
-        let relayed_target =
-            (semantic_target != &tenure.delivery_peer).then(|| semantic_target.encode());
-        let route = Hash::new_from_chunks(&[
+        let route = if semantic_target == &tenure.delivery_peer {
+            std::sync::OnceLock::new()
+        } else {
+            std::sync::OnceLock::from(Self::delivery_hash(
+                tenure,
+                delivery_ordinal,
+                source,
+                &semantic_target.encode(),
+            ))
+        };
+        (route, source_key.clone())
+    }
+    /// The immutable delivery tuple excludes liveness and the binding used
+    /// to check the capability independently.
+    fn delivery_hash(
+        tenure: &Arc<ReliableReplyRouteTenure>,
+        delivery_ordinal: u128,
+        source: &[u8],
+        target: &[u8],
+    ) -> Hash {
+        const ROUTE_DOMAIN: &[u8] = b"iroha:p2p:reply-route-process-local-identity:v1\n";
+        let actor = (Arc::as_ptr(&tenure.owner) as usize as u128).to_le_bytes();
+        let tenure_identity = (Arc::as_ptr(tenure) as usize as u128).to_le_bytes();
+        let connection_ordinal = tenure.connection_ordinal.to_le_bytes();
+        let delivery_ordinal = delivery_ordinal.to_le_bytes();
+        let source_capacity = u64::try_from(tenure.source_capacity)
+            .expect("bounded reply-source capacity fits u64")
+            .to_le_bytes();
+        Hash::new_from_chunks(&[
             ROUTE_DOMAIN,
             &actor,
             &tenure_identity,
@@ -2602,9 +2630,8 @@ impl NetworkReplyRoute {
             &delivery_ordinal,
             &source_capacity,
             source,
-            relayed_target.as_deref().unwrap_or(source),
-        ]);
-        (route, source_key.clone())
+            target,
+        ])
     }
 }
 /// Valid update of one authenticated reply-source attempt.

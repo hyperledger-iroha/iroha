@@ -1411,7 +1411,7 @@ fn canonical_remote_account(value: &str, field: &str) -> Result<AccountId> {
 
 /// Exact public metadata byte fields accepted by the offline compact relation.
 ///
-/// The type cannot carry the legacy batch seal or private transcript metadata.
+/// The public fields exclude the batch seal and private transcript metadata.
 #[derive(Clone, Copy)]
 pub struct AxtPublicMetadataBytes<'a> {
     /// Concrete execution parameter, exact-compared to the canonical binding.
@@ -1449,7 +1449,7 @@ pub struct AxtProofContextMirrors {
     pub(crate) expiry_slot: Option<u64>,
 }
 
-/// Check path-free prepared facts using the same AXT predicates as legacy replay.
+/// Check path-free prepared transfers against the public AXT predicates.
 ///
 /// The caller must first apply its public resource bounds. This validates the
 /// public relation, not source finality, permissions, or handle signatures.
@@ -1518,7 +1518,7 @@ pub fn validate_axt_public_transfer_facts<V>(
     .map(|_| ())
 }
 
-/// Parse the exact legacy public encodings and compare their outer mirrors.
+/// Check each compact AXT execution field against its proof envelope or blob mirror.
 pub fn validate_axt_public_metadata(
     binding: &AxtFastpqBinding,
     metadata: AxtPublicMetadataBytes<'_>,

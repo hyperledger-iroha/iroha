@@ -1,4 +1,4 @@
-//! Synthetic Nexus/AMX context preimages and lane policies for genesis dataspace tests.
+//! Synthetic Nexus/AMX context preimages and lane policies for genesis data space tests.
 //!
 //! The preimage uses the canonical writer and the complete tag grammar; opaque fields carry
 //! synthetic values. It is never a real node configuration or deployment input.
@@ -17,7 +17,7 @@ use iroha_model_base::{
 };
 use std::num::NonZeroU32;
 
-/// One synthetic physical routing rule: lane, dataspace override, account, instruction.
+/// One synthetic physical routing rule: lane, data space override, account, instruction.
 pub type NexusRuleFixture = (u32, Option<DataSpaceId>, Option<String>, Option<String>);
 
 /// A synthetic physical Nexus catalog rendered as an exact context preimage.
@@ -27,7 +27,7 @@ pub struct NexusAmxContextFixture {
     pub lane_count: u32,
     /// Lane catalog entries.
     pub lanes: Vec<LaneConfig>,
-    /// Dataspace catalog entries (identity, alias).
+    /// Data space catalog entries (identity, alias).
     pub dataspaces: Vec<(DataSpaceId, String)>,
     /// Ordered routing rules.
     pub rules: Vec<NexusRuleFixture>,
@@ -110,20 +110,6 @@ impl NexusAmxContextFixture {
     /// Panics if the lanes do not form a valid lane catalog.
     #[must_use]
     pub fn preimage(&self) -> Vec<u8> {
-        self.render(&tag::TAIL)
-    }
-
-    /// Render the same catalog with the retired tail that nodes of a network whose signed
-    /// genesis predates genesis-authored policy commit.
-    ///
-    /// # Panics
-    /// Panics if the lanes do not form a valid lane catalog.
-    #[must_use]
-    pub fn pre_policy_preimage(&self) -> Vec<u8> {
-        self.render(&tag::pre_policy::TAIL)
-    }
-
-    fn render(&self, tail: &[&'static str]) -> Vec<u8> {
         let catalog = LaneCatalog::new(
             NonZeroU32::new(self.lane_count).expect("non-zero fixture lane count"),
             self.lanes.clone(),
@@ -153,7 +139,7 @@ impl NexusAmxContextFixture {
             writer.field(tag::ROUTING_RULE_ACCOUNT, account);
             writer.field(tag::ROUTING_RULE_INSTRUCTION, instruction);
         }
-        for &field in tail {
+        for field in tag::TAIL {
             match field {
                 tag::AUTOSCALE_ENABLED => writer.field(field, &self.autoscale.0),
                 tag::AUTOSCALE_MIN_LANE_ID => writer.field(field, &self.autoscale.1),
@@ -168,12 +154,6 @@ impl NexusAmxContextFixture {
     #[must_use]
     pub fn context_hash(&self) -> [u8; 32] {
         Hash::new(self.preimage()).into()
-    }
-
-    /// The signed context commitment of [`Self::pre_policy_preimage`].
-    #[must_use]
-    pub fn pre_policy_context_hash(&self) -> [u8; 32] {
-        Hash::new(self.pre_policy_preimage()).into()
     }
 }
 

@@ -2027,7 +2027,13 @@ impl PartialOrd for Quantity {
 }
 impl Ord for Quantity {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.cmp_mul_u64(1, other, 1)
+        // Balances and fee or custody limits often already share a unit.
+        // No decimal alignment or wide products are needed in that case.
+        if self.scale() == other.scale() {
+            self.mantissa().cmp(other.mantissa())
+        } else {
+            self.cmp_mul_u64(1, other, 1)
+        }
     }
 }
 impl core::fmt::Display for Quantity {

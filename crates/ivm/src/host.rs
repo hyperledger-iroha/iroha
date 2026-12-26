@@ -1465,7 +1465,7 @@ pub fn require_host_syscall_metering_spec(
 pub fn conservative_syscall_gas_quote(number: u32, vm: &IVM) -> u64 {
     let mut argument_bytes = 0_u64;
     for &register in crate::ivm::syscall_public_input_registers(number) {
-        let pointer = vm.register(register);
+        let pointer = vm.syscall_argument(register);
         if pointer == 0 {
             continue;
         }
@@ -2440,7 +2440,7 @@ impl DefaultHost {
         let nodes = u64::try_from(depth).unwrap_or(u64::MAX);
         MERKLE_PATH_GAS_BASE.saturating_add(MERKLE_PATH_GAS_PER_NODE.saturating_mul(nodes))
     }
-    fn complete_tree_depth(leaf_count: usize) -> usize {
+    pub(crate) fn complete_tree_depth(leaf_count: usize) -> usize {
         usize::try_from(usize::BITS - leaf_count.max(1).saturating_sub(1).leading_zeros())
             .unwrap_or(usize::MAX)
     }
@@ -2452,7 +2452,7 @@ impl DefaultHost {
             .max(1);
         Self::complete_tree_depth(leaf_count)
     }
-    fn compact_merkle_depth(full_depth: usize, requested: u64) -> usize {
+    pub(crate) fn compact_merkle_depth(full_depth: usize, requested: u64) -> usize {
         if requested == 0 {
             full_depth
         } else {

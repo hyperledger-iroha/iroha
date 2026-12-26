@@ -393,7 +393,7 @@ impl InProcessTool {
 enum ToolBacking {
     /// Re-enter one exact route through Torii's authoritative in-process router.
     Route {
-        /// Compatibility effect used while route-backed tools migrate to explicit semantics.
+        /// Catalog effect combined with the route's access policy by `tool_semantics`.
         effect: ToolEffect,
         /// Exact target method.
         method: Method,
@@ -720,8 +720,8 @@ fn tool_semantics(tool: &ToolSpec) -> ToolSemantics {
     } else {
         route.map_or(AuthorityClass::ListenerCredential, authority_for_route)
     };
-    // TODO: Move audited `AdditiveOnly` declarations into explicit curated capability entries as
-    // each legacy `ToolEffect` descriptor is migrated. Unknown mutations stay destructive.
+    // Route effects carry no audited additive-only guarantee. Treat every mutation as
+    // potentially destructive, including unreviewed manual tools.
     let mutation = mutation_nature_for_operation(operation, false);
     let retry = match operation {
         OperationKind::Observe | OperationKind::Construct => RetrySemantics::Safe,
@@ -757,7 +757,7 @@ fn visit_schema_children(schema: &mut Map, depth: usize, mut visit: impl FnMut(&
             | "dependencies" => {
                 if let Some(children) = value.as_object_mut() {
                     for child in children.values_mut() {
-                        // Legacy dependencies can also contain property-name arrays.
+                        // JSON Schema's `dependencies` can also contain property-name arrays.
                         if child.is_object() || matches!(child, Value::Bool(_)) {
                             visit(child, depth + 2);
                         }

@@ -142,24 +142,21 @@ fn observe<T, E>(
     sink: Box<dyn RecordSink>,
     operation: impl FnOnce(&Session) -> Result<T, E>,
 ) -> Result<T, E> {
-    let session = Session::begin(
+    // This session surrounds exactly one SDK operation. Share the root's
+    // clock samples so recorder transitions cannot leave an unlabelled gap.
+    let session = Session::begin_operation(
         RunIdentity::new(context, workload, FlowKind::Sdk, EMITTER),
         "sdk_flow",
+        "sdk_operation",
         WorkerDeclaration {
             workers: 1,
             provenance: "diagnostic.calling_thread",
         },
         sink,
     );
-    // Public-call granularity: this parent includes setup between actual API
-    // calls. Nested phases expose preparation, signing and frame work separately.
-    let parent = session.enter("sdk_operation");
     let result = operation(&session);
     if result.is_err() {
         session.record_failure("sdk_operation", "sdk_error");
-        drop(parent);
-    } else {
-        parent.complete();
     }
     session.finish();
     result
@@ -169,6 +166,13 @@ fn successful(record: &MeasurementRecord, bound: bool) {
     assert_eq!(record.identity.flow, FlowKind::Sdk);
     assert_eq!(record.identity.emitter, EMITTER);
     assert_eq!(record.outcome, RunOutcome::Succeeded);
+    let root = &record.phase_tree.nodes[0];
+    let operation = &record.phase_tree.nodes[1];
+    assert_eq!(operation.label, "sdk_operation");
+    assert_eq!(operation.parent, Some(0));
+    assert_eq!(operation.completed, 1);
+    assert_eq!(operation.wall_inclusive_ns, root.wall_inclusive_ns);
+    assert_eq!(root.wall_exclusive_ns, 0);
     let findings: Vec<_> = record
         .findings()
         .into_iter()
@@ -245,6 +249,7 @@ fn actual_sdk_prepare_sign_and_canonical_frame_emit_shared_records() {
             .iter()
             .find(|node| node.label == label)
             .unwrap();
+        assert_eq!(node.parent, Some(1));
         assert_eq!(node.calls, REPETITIONS);
         assert_eq!(node.completed, REPETITIONS);
         assert_eq!(node.unwound, 0);
@@ -318,6 +323,11 @@ fn actual_sdk_error_is_returned_and_failed_record_is_retained() {
     assert_eq!(norito::encode_canonical(&payload).unwrap(), before);
     let record = delivery.only();
     assert_eq!(record.outcome, RunOutcome::Failed);
+    let operation = &record.phase_tree.nodes[1];
+    assert_eq!(operation.label, "sdk_operation");
+    assert_eq!(operation.interrupted, 1);
+    assert_eq!(operation.truncated, 0);
+    assert_eq!(operation.unwound, 0);
     assert_eq!(record.failures.entries.len(), 1);
     assert_eq!(record.failures.entries[0].stage, "sdk_operation");
     assert_eq!(record.failures.entries[0].code, "sdk_error");
@@ -350,6 +360,11 @@ fn sdk_unwind_is_retained_and_next_actual_call_remains_usable() {
     let record = delivery.only();
     assert_eq!(record.outcome, RunOutcome::Unwound);
     assert_eq!(record.phase_tree.nodes[0].unwound, 1);
+    let operation = &record.phase_tree.nodes[1];
+    assert_eq!(operation.label, "sdk_operation");
+    assert_eq!(operation.interrupted, 1);
+    assert_eq!(operation.truncated, 0);
+    assert_eq!(operation.unwound, 1);
     assert!(record.findings().iter().any(|finding| matches!(
         finding,
         Finding::RunNotSucceeded {

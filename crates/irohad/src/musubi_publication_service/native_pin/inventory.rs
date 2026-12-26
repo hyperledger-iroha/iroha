@@ -38,13 +38,9 @@ pub(super) struct Operation {
     /// Existing canonical finalized archive query frame; this record grants no finality.
     pub(super) source: String,
     pub(super) authorization: NativePinAuthorizationV1,
-    /// Retained only on a new storage coordination operation. Legacy pin inventory bytes
-    /// must hash identically, including operations with an existing chain high-water.
-    #[norito(default, skip_serializing_if = "is_false")]
+    /// Whether the operation reserves one additional transaction for an archive order.
+    /// Both choices are explicit in the inventory commitment.
     pub(super) includes_archive_order: bool,
-}
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 impl Operation {
     fn validate(&self, original: &NativeMusubiPinSessionV1) -> Result<()> {

@@ -332,6 +332,31 @@
       "path": "crates/iroha_core/src/kura/bound_progress_and_retained_support.rs",
       "name": "validate_against_old_layout",
       "classification": "checks an append or prepend intent against the sidecar index it is about to replace; same current layout, no version dispatch"
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_sccp/storage.rs",
+      "name": "MigrationError",
+      "classification": "Reports failures in the governed SCCP row transform. The source storage definition determines the row codec before decoding."
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_settlement.rs",
+      "name": "MigrationError",
+      "classification": "Reports invalid authenticated settlement evidence or an outstanding obligation that must drain under its installed definition."
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_settlement.rs",
+      "name": "migrate",
+      "classification": "The governed transformation checks receipt signatures and retains the exact signed frame under its explicit tag. Live prepare barriers must drain."
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_soracloud.rs",
+      "name": "MigrationError",
+      "classification": "Reports refusal of the governed transition for an installed SoraCloud deployment, lease or replica."
+    },
+    {
+      "path": "crates/iroha_data_model/src/isi/installed_soracloud.rs",
+      "name": "migrate",
+      "classification": "The selected SoraCloud row transform validates keys and lease obligations and requires outstanding replica observations to drain before replacement."
     }
   ],
   "test_only_references": [],
@@ -340,6 +365,10 @@
     "integration_tests"
   ],
   "retired_identifiers": [
+    {
+      "identifier": "LEGACY_RNS_LIMBS_V1",
+      "retired": "unused alternate width in the native40 polynomial reader. Its malformed manifest test still requires rejection of 38 limbs"
+    },
     {
       "identifier": "SMARTCONTRACT_INSTRUCTION_TAG_RECORD_SCCP_MESSAGE",
       "retired": "contract-originated SCCP record operation tag 2; ABI v1 instruction execution admits only SubmitBallot"
@@ -435,6 +464,34 @@
     {
       "identifier": "DeframedSignedBlockBytes",
       "retired": "parallel headerless block carrier; canonical SignedBlockWire is the only standalone wire representation"
+    },
+    {
+      "identifier": "decode_migration_data_model",
+      "retired": "second interpretation of an executor migration result after the unit decoder failed"
+    },
+    {
+      "identifier": "LegacyReplay",
+      "retired": "replay proof tag zero in the public compact artifact identity"
+    },
+    {
+      "identifier": "LegacyPreprocessing",
+      "retired": "preprocessing root tag zero in the compact AIR commitment description"
+    },
+    {
+      "identifier": "LegacyGenesisPolicies",
+      "retired": "node-supplied signing and monetary policies in place of authenticated genesis parameters"
+    },
+    {
+      "identifier": "install_legacy_genesis_policies",
+      "retired": "process-wide installation of node-supplied genesis policies"
+    },
+    {
+      "identifier": "legacy_genesis_policies",
+      "retired": "process-wide fallback for missing committed policies"
+    },
+    {
+      "identifier": "decode_nexus_amx_context_any_layout_v1",
+      "retired": "selection between current and historical Nexus/AMX layouts by inspecting payload tags"
     }
   ],
   "retired_impls": [
@@ -1488,41 +1545,6 @@
   ],
   "open_findings": [
     {
-      "id": "T1-A02",
-      "owner": "I.5",
-      "path": "crates/iroha_core/src/executor.rs",
-      "anchor": "if let Ok(verdict) = <Result<(), ValidationFail>>::decode(&mut slice_unit)",
-      "summary": "executor migrate entrypoint result is decoded as one layout, then as a second one"
-    },
-    {
-      "id": "T1-A03",
-      "owner": "A.4",
-      "path": "crates/iroha_data_model/src/fastpq/public_artifact.rs",
-      "anchor": "LegacyReplay,",
-      "summary": "FASTPQ public artifact still names the replay-based proof kind next to the compact ones"
-    },
-    {
-      "id": "T1-A04",
-      "owner": "A.4",
-      "path": "crates/iroha_data_model/src/fastpq/public_artifact.rs",
-      "anchor": "LegacyPreprocessing(GoldilocksDigest384V1),",
-      "summary": "FASTPQ commitment description still carries the replay-driver preprocessing commitment"
-    },
-    {
-      "id": "T1-A05",
-      "owner": "B.3",
-      "path": "crates/fastpq_prover/src/axt_binding.rs",
-      "anchor": "Parse the exact legacy public encodings and compare their outer mirrors.",
-      "summary": "AXT binding parses the replay driver's public encodings next to the compact statement"
-    },
-    {
-      "id": "T1-A06",
-      "owner": "B.3",
-      "path": "crates/fastpq_prover/src/backend.rs",
-      "anchor": "Preserve the legacy empty-input branch",
-      "summary": "prover backend keeps a branch for the replay driver's empty-input shape"
-    },
-    {
       "id": "T1-A07",
       "owner": "R.6",
       "path": "crates/iroha_crypto/src/ram_lfe.rs",
@@ -1548,21 +1570,7 @@
       "owner": "C.5",
       "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/collective/incremental_source_rns_native_tail_publication_v2.rs",
       "anchor": "const LEGACY_LIMBS_V2: usize = 38;",
-      "summary": "ZK-AMS MKHE keeps the 38-limb release basis and its V1 read receipts next to the native 40-limb target"
-    },
-    {
-      "id": "T1-A11",
-      "owner": "C.5",
-      "path": "crates/iroha_zkp_halo2/src/vega/zk_ams/mkhe/rns_native_public_polynomial_reader.rs",
-      "anchor": "const LEGACY_RNS_LIMBS_V1: usize = 38;",
-      "summary": "ZK-AMS MKHE public-polynomial reader still handles the 38-limb release layout"
-    },
-    {
-      "id": "T1-A13",
-      "owner": "outside-zk-plan:query",
-      "path": "crates/iroha_data_model/src/query/tx_predicate.rs",
-      "anchor": "Convert the legacy flat filter representation into the lossless predicate tree.",
-      "summary": "transaction query predicates keep a flat representation convertible to and from the typed tree"
+      "summary": "The MKHE source publisher retains authenticated receipts for the 38-limb prefix when staging the native40 source. The native40 reader requires the complete set"
     }
   ]
 }

@@ -204,9 +204,9 @@ candidate. Geometry changes cannot silently remove or replace live lanes.
 consent, immutable validator authority generations, E+2 elections, a full E+1 preparation
 interval, per-seat beacon custody and atomic activation. Qualify the staking storage
 successor for historical lots and readiness, including restored pending custody and
-reward cohorts. Run all nine disposable scenarios on one release candidate,
-including public onboarding, nomination exit, readiness renewal, separate gas
-charging and the four-peer Parliament votes. After the governance scenario
+reward cohorts. Run all ten disposable scenarios on one release candidate,
+including both public onboarding elections, nomination exit, readiness renewal,
+separate gas charging and the four-peer Parliament votes. After the governance scenario
 passes, enact both policies on the [resumable ledger](specs/staking_validator_completion.md#resumable-ledger-qualification)
 in time for the intended activation month. Verify a signed staking payment and distinct retail fee under an
 enacted policy on peers using [independent replay evidence](specs/staking_validator_completion.md#fee-evidence-from-stopped-peers).

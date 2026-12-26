@@ -1052,7 +1052,11 @@ first time you create or join a call, and is required again to leave or end it.
 ```bash
 # As the host. The output gives participants their join command.
 iroha --fee-payer authority app kaigi create --domain universal.universal --call-name standup \
-  --host <host-account> --privacy-mode zk-roster-v1 --secret-file host.secret
+  --host <host-account> --room-policy authenticated --privacy-mode zk-roster-v1 --secret-file host.secret
+
+# The default authenticated policy requires a fresh host invitation before each join.
+iroha --fee-payer authority app kaigi invite --domain universal.universal --call-name standup \
+  --participant <participant-account>
 
 # As a participant, configured with that participant's account.
 iroha --fee-payer authority app kaigi join --domain universal.universal --call-name standup \

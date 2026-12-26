@@ -307,7 +307,11 @@ mod tests {
         std::fs::write(&path, &opened)?;
         check_open_board(&path, &board)?;
         opened.push(0);
-        for wrong in [premature, opened, norito::encode_canonical(&board.record())?] {
+        for wrong in [
+            premature,
+            opened,
+            norito::encode_canonical(&board.record())?,
+        ] {
             std::fs::write(&path, wrong)?;
             assert_eq!(
                 check_open_board(&path, &board).unwrap_err().to_string(),

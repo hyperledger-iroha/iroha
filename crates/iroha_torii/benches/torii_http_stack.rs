@@ -18,6 +18,8 @@
 //! - `socket`: the real accept loop over loopback TCP with warmed keep-alive connections.
 //!   Request totals include all responses. Latency statistics include only the expected
 //!   HTTP status, with other replies counted separately in `unexpected_status`.
+//!   Typed State-busy and deadline refusals during status warmup are reported
+//!   separately. Every phase must still return the expected status.
 //!   Selecting both `livez` and `metrics` also measures one liveness client while the
 //!   other connections scrape Prometheus, to expose HTTP worker starvation.
 //! - `dump`: canonical responses for a fixed request matrix, for byte comparison of two
@@ -58,8 +60,10 @@ use iroha_torii::{
     profile_stats::{p999_label, summarize_profile},
     test_utils,
 };
+use iroha_torii_shared::status::StatusFailureReason;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    collections::BTreeMap,
     net::SocketAddr,
     num::NonZeroU32,
     sync::{
@@ -982,18 +986,30 @@ async fn socket_worker(
     request: Arc<Vec<u8>>,
     expected_status: u16,
     deadline: Instant,
-) -> (Vec<Duration>, u64) {
+) -> (Vec<Duration>, BTreeMap<(u16, &'static str), u64>) {
     let mut latencies = Vec::with_capacity(1 << 16);
-    let mut unexpected = 0_u64;
+    let mut unexpected = BTreeMap::new();
     loop {
         let started = Instant::now();
         stream.write_all(&request).await.expect("write request");
-        let (status, _) = read_socket_response(&mut stream, &mut buffer).await;
+        let (status, length) = read_socket_response(&mut stream, &mut buffer).await;
         let finished = Instant::now();
         if status == expected_status {
             latencies.push(finished.duration_since(started));
         } else {
-            unexpected += 1;
+            // Decode only refusals. A deadline and a busy State have different
+            // causes, even though they share an HTTP status.
+            let reason = if status == 503 {
+                norito::json::from_slice::<iroha_torii_shared::ErrorEnvelope>(
+                    &buffer[buffer.len() - length..],
+                )
+                .ok()
+                .and_then(|error| StatusFailureReason::from_code(error.code()))
+                .map_or("other", StatusFailureReason::code)
+            } else {
+                "other"
+            };
+            *unexpected.entry((status, reason)).or_default() += 1;
         }
         if finished >= deadline {
             break;
@@ -1039,11 +1055,17 @@ async fn liveness_during_scrapes(
         .collect();
     let (mut latencies, unexpected) = workers.swap_remove(0).await.expect("liveness client");
     let elapsed = start.elapsed();
-    assert_eq!(unexpected, 0, "liveness failed while scraping metrics");
+    assert!(
+        unexpected.is_empty(),
+        "liveness failed while scraping metrics: {unexpected:?}"
+    );
     let mut scrapes = 0;
     for worker in workers {
         let (samples, rejected) = worker.await.expect("metrics client");
-        assert_eq!(rejected, 0, "unexpected scrape response");
+        assert!(
+            rejected.is_empty(),
+            "unexpected scrape response: {rejected:?}"
+        );
         scrapes += samples.len();
     }
     let summary = summarize_profile(&mut latencies, 1, 1, elapsed);
@@ -1166,6 +1188,7 @@ fn run_socket(mcp_mode: bool) {
             let mut sockets = Vec::with_capacity(concurrency);
             let mut body_length = None;
             let mut busy_warmups = 0;
+            let mut expired_warmups = 0;
             client_runtime.block_on(async {
                 for _ in 0..concurrency {
                     let mut stream = connect(address, nodelay).await;
@@ -1174,13 +1197,15 @@ fn run_socket(mcp_mode: bool) {
                         stream.write_all(&request).await.expect("write request");
                         let (actual, length) = read_socket_response(&mut stream, &mut buffer).await;
                         let body = &buffer[buffer.len() - length..];
-                        // Nonblocking State snapshots may legitimately be busy. Count
-                        // those separately even in warmup, never as a successful read.
+                        // Never infer a healthy status from a transient refusal.
                         if matches!(probe.name, "status" | "status_weighted") && actual == 503 {
                             let error: iroha_torii_shared::ErrorEnvelope =
                                 norito::json::from_slice(body).expect("JSON status refusal");
-                            assert_eq!(error.code(), "status_state_busy");
-                            busy_warmups += 1;
+                            match StatusFailureReason::from_code(error.code()) {
+                                Some(StatusFailureReason::StateBusy) => busy_warmups += 1,
+                                Some(StatusFailureReason::DeadlineElapsed) => expired_warmups += 1,
+                                _ => panic!("unexpected status refusal: {}", error.code()),
+                            }
                             continue;
                         }
                         assert_eq!(
@@ -1207,9 +1232,9 @@ fn run_socket(mcp_mode: bool) {
                     sockets.push((stream, buffer));
                 }
             });
-            if busy_warmups != 0 {
+            if busy_warmups != 0 || expired_warmups != 0 {
                 eprintln!(
-                    "torii_http_stack mode=warmup probe={} concurrency={concurrency} requests={} status_state_busy={busy_warmups}",
+                    "torii_http_stack mode=warmup probe={} concurrency={concurrency} requests={} status_state_busy={busy_warmups} status_deadline_elapsed={expired_warmups}",
                     probe.name,
                     warmups * concurrency,
                 );
@@ -1218,7 +1243,7 @@ fn run_socket(mcp_mode: bool) {
             let before = Counters::now();
             let started = Instant::now();
             let deadline = started + duration;
-            let (mut latencies, unexpected) = client_runtime.block_on(async {
+            let (mut latencies, refusals) = client_runtime.block_on(async {
                 let workers: Vec<_> = sockets
                     .into_iter()
                     .map(|(stream, buffer)| {
@@ -1232,15 +1257,18 @@ fn run_socket(mcp_mode: bool) {
                     })
                     .collect();
                 let mut latencies = Vec::new();
-                let mut unexpected = 0_u64;
+                let mut unexpected = BTreeMap::new();
                 for worker in workers {
                     let (measured, other) = worker.await.expect("socket worker");
                     latencies.extend(measured);
-                    unexpected += other;
+                    for (reason, count) in other {
+                        *unexpected.entry(reason).or_insert(0_u64) += count;
+                    }
                 }
                 (latencies, unexpected)
             });
             let wall = started.elapsed();
+            let unexpected = refusals.values().sum::<u64>();
             let phase = Phase {
                 concurrency,
                 requests: u64::try_from(latencies.len()).expect("sample count fits") + unexpected,
@@ -1249,6 +1277,12 @@ fn run_socket(mcp_mode: bool) {
                 used: Counters::now().since(before),
             };
             report_phase("socket", &probe, status, &phase);
+            for ((actual, reason), count) in refusals {
+                eprintln!(
+                    "torii_http_stack mode=refusal probe={} concurrency={concurrency} status={actual} reason={reason} count={count}",
+                    probe.name,
+                );
+            }
             assert!(
                 !latencies.is_empty(),
                 "no {} responses with HTTP status {status} at concurrency {concurrency}",

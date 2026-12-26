@@ -33,7 +33,7 @@ FILES = (
 )
 # Recheck the native layout, routing interval, exit semantics and allocator
 # placement policy before accepting different worker or trace sources.
-REVIEWED = "702ccc6339b749e5c5b0a73b89f573d9aacecbe8ca6a6f5e9928a9b416fb8ff6"
+REVIEWED = "3fff26de42f48a129e7a1e00ceb8b5c53657ddcf61a9fba5547fb998cbc14039"
 CONTROL = 64 << 10
 FATAL_HEADER_BYTES = 4 * 8  # memory_entry/fatal.rs::Control and supervisor HEADER (=4Q)
 LIMIT = 64 << 20

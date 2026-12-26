@@ -27,7 +27,7 @@ def test_nonzero_limits_and_semantic_changes_preserve_framing():
     values = controls.cases(source, peak)
     first, second = [controls.block_bytes(n, 1) for n in source.lengths]
     assert [int(c.options[1]) for c in values[:4]] == [first - 1, first + second - 1, peak - 1, peak]
-    assert [c.code for c in values] == [73, 73, 73, 0, 1, 1, 4, 1, 1]
+    assert [c.code for c in values] == [73, 73, 73, 0, 1, 1, 4, 1, 1, 3, 3, 3, 3]
     assert all(c.lengths == source.lengths for c in values[:7])
     for child in values[4:7]:
         for field, kind in (("envelope", "AnonymousBallotEnvelopeV1"), ("context", "AuthenticatedBallotContextV1")):
@@ -35,7 +35,7 @@ def test_nonzero_limits_and_semantic_changes_preserve_framing():
             assert wire.frame(kind, raw[wire.HEADER:]) == raw
             diff = sum(x != y for x, y in zip(raw[wire.HEADER:], getattr(source, field)[wire.HEADER:]))
             assert diff == int((field == "context") == (child.stage == "context_check"))
-    for child, length in zip(values[7:], (233_011, 233_013), strict=True):
+    for child, length in zip(values[7:9], (233_011, 233_013), strict=True):
         assert child.context == source.context and child.stage == "envelope_decode"
         payload = child.envelope[wire.HEADER:]
         assert wire.frame("AnonymousBallotEnvelopeV1", payload) == child.envelope
@@ -43,6 +43,8 @@ def test_nonzero_limits_and_semantic_changes_preserve_framing():
         assert [len(field) for field in fields] == [64, 4, 128, 64, 64, 33, length]
         with pytest.raises(ValueError, match="canonical V1 framing"):
             controls.cases(replace(source, envelope=child.envelope), peak)
+    assert {(c.staging_input, c.stage) for c in values[9:]} == {
+        (part, stage) for part in ("envelope", "context") for stage in ("staging_open", "staging_not_regular")}
     for wrong in (True, 0, peak - 1, first + second, 33 << 20):
         with pytest.raises(ValueError, match="heap peak"):
             controls.cases(source, wrong)
@@ -71,6 +73,15 @@ def test_supplement_replays_all_children_and_rejects_edited_budgets(tmp_path, mo
         path = Path(command[-1])
         child, = (c for c in expected if c.name == path.parent.name)
         assert input_bytes == sum(child.lengths) and timeout == 120
+        if child.code == 3:
+            for kind, arg in zip(("envelope", "context"), command[1:3], strict=True):
+                if child.staging_input != kind:
+                    assert Path(arg).read_bytes() == getattr(source, kind)
+                elif child.stage == "staging_open":
+                    assert not Path(arg).exists()
+                else:
+                    assert Path(arg).is_dir()
+            return observed(child)
         if child.code == 73:
             return observed(child)
         raw = trace([("envelope", len(child.envelope), 1), ("context", len(child.context), 1), ("fixture", 1, 1)])
@@ -84,6 +95,17 @@ def test_supplement_replays_all_children_and_rejects_edited_budgets(tmp_path, mo
     monkeypatch.setattr(probe.supervisor, "run", run)
     assert controls.main(["--worker", str(worker)]) == 0
     assert [r["case"] for r in mode.boundaries] == list(expected)
+    for child in expected[9:]:
+        root = folder / "refusals/s3-valid" / child.name
+        input_path = root / f"{child.staging_input}.norito"
+        if input_path.is_dir():
+            input_path.rmdir()
+        input_path.write_bytes(b"")
+        with pytest.raises(ValueError, match="unexpected input|expected an empty directory"):
+            ledger.replay_case(root, child, mode.json("campaign/s3-valid/manifest.json"), worker)
+        input_path.unlink()
+        if child.stage == "staging_not_regular":
+            input_path.mkdir()
     with pytest.raises(FileExistsError):
         controls.collect(mode)
     case = expected[2]

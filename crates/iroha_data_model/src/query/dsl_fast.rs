@@ -1,8 +1,8 @@
 //! Allocation-conscious DSL used by the canonical query representation.
 //!
-//! This preserves the established `query::dsl` public surface. Predicate payloads are captured
-//! and evaluated via JSON when enabled. Selectors carry no projection: every iterable query
-//! returns whole items, and [`SelectorTuple`] has a single wire layout that carries no data.
+//! Committed transaction predicates use typed trees. Other query types retain
+//! canonical JSON predicates. Iterable queries return whole items, and
+//! [`SelectorTuple`] has a single wire layout that carries no data.
 use crate::query::json::{EqualsCondition, InCondition, PredicateJson};
 pub use crate::query::tx_predicate::CommittedTxPredicate;
 use crate::query::tx_predicate::{
@@ -254,6 +254,20 @@ impl<T> CompoundPredicate<T> {
             (None, None) => Self::PASS,
             (None, Some(payload)) | (Some(payload), None) => Self::with_payload(payload),
             (Some(left), Some(right)) => {
+                if core::any::TypeId::of::<T>()
+                    == core::any::TypeId::of::<crate::query::CommittedTransaction>()
+                {
+                    let (Some(left_tree), Some(right_tree)) = (
+                        left.as_ref().downcast_ref::<CommittedTxPredicate>(),
+                        right.as_ref().downcast_ref::<CommittedTxPredicate>(),
+                    ) else {
+                        return Self::with_committed_tx_predicate(CommittedTxPredicate::Const(
+                            false,
+                        ));
+                    };
+                    let merged = and_committed_tx_predicates(left_tree.clone(), right_tree.clone());
+                    return Self::with_committed_tx_predicate(merged);
+                }
                 if let (Some(left_json), Some(right_json)) = (
                     left.as_ref().downcast_ref::<PredicateJsonPayload>(),
                     right.as_ref().downcast_ref::<PredicateJsonPayload>(),
@@ -263,37 +277,6 @@ impl<T> CompoundPredicate<T> {
                 ) {
                     let merged = merge_predicate_json(left_pred, right_pred);
                     return merged.into_predicate();
-                }
-                if let (Some(left_tree), Some(right_tree)) = (
-                    left.as_ref().downcast_ref::<CommittedTxPredicate>(),
-                    right.as_ref().downcast_ref::<CommittedTxPredicate>(),
-                ) {
-                    let merged = and_committed_tx_predicates(left_tree.clone(), right_tree.clone());
-                    return Self::with_committed_tx_predicate(merged);
-                }
-                // JSON and typed committed-transaction predicates must preserve both
-                // sides. Convert the JSON side through the strict typed codec;
-                // unsupported mixed payloads reject every row instead of
-                // silently dropping a condition.
-                if let (Some(json), Some(tree)) = (
-                    left.as_ref().downcast_ref::<PredicateJsonPayload>(),
-                    right.as_ref().downcast_ref::<CommittedTxPredicate>(),
-                ) {
-                    let merged = committed_tx_predicate_from_json_payload(json.as_str())
-                        .map_or(CommittedTxPredicate::Const(false), |left| {
-                            and_committed_tx_predicates(left, tree.clone())
-                        });
-                    return Self::with_committed_tx_predicate(merged);
-                }
-                if let (Some(tree), Some(json)) = (
-                    left.as_ref().downcast_ref::<CommittedTxPredicate>(),
-                    right.as_ref().downcast_ref::<PredicateJsonPayload>(),
-                ) {
-                    let merged = committed_tx_predicate_from_json_payload(json.as_str())
-                        .map_or(CommittedTxPredicate::Const(false), |right| {
-                            and_committed_tx_predicates(tree.clone(), right)
-                        });
-                    return Self::with_committed_tx_predicate(merged);
                 }
                 Self::with_committed_tx_predicate(CommittedTxPredicate::Const(false))
             }
@@ -452,7 +435,8 @@ impl<T> CompoundPredicate<T> {
         })
     }
 
-    /// Return the raw JSON payload embedded in this predicate, if the predicate originated from JSON.
+    /// Return the retained JSON payload, if present. Committed transaction
+    /// predicates use typed trees even when constructed from JSON.
     pub fn json_payload(&self) -> Option<&str> {
         self.payload
             .as_ref()
@@ -602,13 +586,6 @@ impl<T: 'static> norito::json::JsonSerialize for CompoundPredicate<T> {
                 predicate.json_serialize(out);
                 return;
             }
-            if let Some(json) = payload.downcast_ref::<PredicateJsonPayload>()
-                && let Some(predicate) = predicate_json_from_raw(json.as_str())
-                && let Ok(predicate) = committed_tx_predicate_from_predicate_json(&predicate)
-            {
-                predicate.json_serialize(out);
-                return;
-            }
             CommittedTxPredicate::Const(false).json_serialize(out);
             return;
         }
@@ -630,12 +607,6 @@ impl<T: 'static> norito::json::JsonSerialize for CompoundPredicate<T> {
             && let Some(payload) = self.payload.as_ref()
         {
             if let Some(predicate) = payload.downcast_ref::<CommittedTxPredicate>() {
-                return predicate.json_serialize_to(out);
-            }
-            if let Some(json) = payload.downcast_ref::<PredicateJsonPayload>()
-                && let Some(predicate) = predicate_json_from_raw(json.as_str())
-                && let Ok(predicate) = committed_tx_predicate_from_predicate_json(&predicate)
-            {
                 return predicate.json_serialize_to(out);
             }
             return CommittedTxPredicate::Const(false).json_serialize_to(out);
@@ -689,10 +660,6 @@ fn predicate_json_from_raw(raw: &str) -> Option<PredicateJson> {
     crate::query::json::predicate_json_from_raw_for_execution(raw)
 }
 
-fn committed_tx_predicate_from_json_payload(raw: &str) -> Option<CommittedTxPredicate> {
-    predicate_json_from_raw(raw)
-        .and_then(|predicate| committed_tx_predicate_from_predicate_json(&predicate).ok())
-}
 #[cfg(test)]
 fn predicate_json_from_value(value: &Value) -> Option<PredicateJson> {
     PredicateJson::try_from_value(value).ok()
@@ -825,7 +792,8 @@ impl CompoundPredicate<crate::query::CommittedTransaction> {
     fn payload_any(&self) -> Option<&Arc<dyn Any + Send + Sync + 'static>> {
         self.payload.as_ref()
     }
-    /// Return committed-transaction filters carried by this predicate, if available.
+    /// Project a typed conjunction onto filter fields when all conditions fit.
+    /// Pass-through predicates and unsupported tree shapes return `None`.
     pub fn committed_tx_filters(&self) -> Option<crate::query::CommittedTxFilters> {
         self.payload_any()?
             .downcast_ref::<CommittedTxPredicate>()
@@ -1469,6 +1437,9 @@ mod codec_tests {
     #[test]
     fn committed_tx_compound_predicate_json_expression_rejects_adversarial_shapes() {
         let invalid = [
+            norito::json!({"result_ok": true}),
+            norito::json!({"equals": [{"field": "result_ok", "value": true}]}),
+            norito::json!({"op": "eq", "args": ["creation_time_ms", 901]}),
             norito::json!({"op": "unknown", "args": []}),
             norito::json!({"op": "eq", "args": [{"FieldPath": "result_ok"}]}),
             norito::json!({"op": "eq", "args": [{"FieldPath": "result_ok"}, "true"]}),
@@ -1547,7 +1518,7 @@ mod codec_tests {
         assert!(norito::decode_from_bytes::<CompoundPredicate<Domain>>(&bytes).is_err());
     }
     #[test]
-    fn committed_tx_compound_predicate_and_preserves_both_mixed_payloads() {
+    fn committed_tx_builder_and_typed_tree_preserve_both_conditions() {
         let json = PredicateJson {
             equals: vec![EqualsCondition::new(
                 "result_ok",
@@ -1555,8 +1526,9 @@ mod codec_tests {
             )],
             ..PredicateJson::default()
         };
-        let json_predicate: CompoundPredicate<query::CommittedTransaction> =
-            CompoundPredicate::with_payload(Arc::new(PredicateJsonPayload::from_predicate(&json)));
+        assert!(json.into_compound::<query::CommittedTransaction>().is_err());
+        let json_predicate: CompoundPredicate<query::CommittedTransaction> = json.into_predicate();
+        assert!(json_predicate.json_payload().is_none());
         let tree_predicate =
             CompoundPredicate::<query::CommittedTransaction>::from_committed_tx_predicate(
                 P::TsGte(10),
@@ -1573,6 +1545,27 @@ mod codec_tests {
             CompoundPredicateWire::TxPredicate(P::And(children))
                 if matches!(children.as_slice(), [P::TsGte(10), P::ResultEq(true)])
         ));
+    }
+    #[test]
+    fn committed_tx_rejects_untyped_internal_payloads() {
+        type Predicate = CompoundPredicate<query::CommittedTransaction>;
+        let untyped = Predicate::with_payload(Arc::new(PredicateJsonPayload::from_predicate(
+            &PredicateJson {
+                equals: vec![EqualsCondition::new("result_ok", Value::Bool(true))],
+                ..PredicateJson::default()
+            },
+        )));
+        let typed = Predicate::from_committed_tx_predicate(P::TsGte(10));
+        let reject = Predicate::from_committed_tx_predicate(P::Const(false));
+        assert_eq!(untyped.clone().and(typed.clone()), reject);
+        assert_eq!(typed.and(untyped.clone()), reject);
+        assert_eq!(untyped.clone().and(untyped.clone()), reject);
+        let expected = norito::json::to_json(&reject).expect("encode reject predicate");
+        assert_eq!(norito::json::to_json(&untyped).unwrap(), expected);
+        assert_eq!(
+            norito::json::to_json_bounded(&untyped, expected.len()).unwrap(),
+            expected
+        );
     }
     #[test]
     fn committed_tx_generic_builder_promotes_to_typed_tree_before_wire_encoding() {
@@ -1834,13 +1827,14 @@ impl<T> IntoSelectorTuple for SelectorTuple<T> {
 mod checked_json_tests {
     use super::*;
     fn assert_exact<T: norito::json::JsonSerialize>(value: &T) {
-        let legacy = norito::json::to_json(value).expect("serialize legacy JSON");
+        let unbounded = norito::json::to_json(value).expect("serialize JSON");
         assert_eq!(
-            norito::json::to_json_bounded(value, legacy.len()).expect("serialize at exact bound"),
-            legacy
+            norito::json::to_json_bounded(value, unbounded.len())
+                .expect("serialize at exact bound"),
+            unbounded
         );
         assert_eq!(
-            norito::json::to_json_bounded(value, legacy.len() - 1),
+            norito::json::to_json_bounded(value, unbounded.len() - 1),
             Err(norito::json::BoundedJsonError::BodyTooLarge)
         );
     }

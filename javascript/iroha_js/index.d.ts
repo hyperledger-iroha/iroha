@@ -7542,7 +7542,7 @@ export interface RegisterZkAssetInstructionInput {
 
 export interface ScheduleConfidentialPolicyTransitionInstructionInput {
   assetDefinitionId: string;
-  newMode: "TransparentOnly" | "ShieldedOnly" | "Convertible" | string;
+  newMode: "TransparentOnly" | "ShieldedOnly" | "Convertible";
   effectiveHeight: NumericLike;
   transitionId: HashLike;
   conversionWindow?: NumericLike | null;

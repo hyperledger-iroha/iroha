@@ -116,7 +116,12 @@ def checked_manifest(raw: bytes, root: Path, *, exhaustive: bool) -> dict[str, s
         members[name] = value
     require(members, "empty evidence manifest")
     if exhaustive:
-        files = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+        files = set()
+        for p in root.rglob("*"):
+            require(not p.is_symlink() and (p.is_dir() or p.is_file()),
+                    f"campaign inventory omits or aliases an entry: {p}")
+            if p.is_file():
+                files.add(p.relative_to(root).as_posix())
         require(files == members.keys() | {"SHA256SUMS"} and "SHA256SUMS" not in members,
                 "campaign inventory omits evidence or contains unexpected files")
     return members
@@ -157,8 +162,14 @@ def check_invocation(invocation: dict, case: probe.Case, manifest: dict, folder:
 def replay_case(case_root: Path, case: probe.Case, manifest: dict, worker: Path) -> tuple[dict, Path | None]:
     """Check a retained child against the expected executable, inputs and command."""
     for part, content in (("envelope", case.envelope), ("context", case.context)):
-        require(content is None or (case_root / f"{part}.norito").read_bytes() == content,
-                f"{case_root}: input differs")
+        path = case_root / f"{part}.norito"
+        require(not path.is_symlink(), f"{case_root}: input alias")
+        if content is None or (part == case.staging_input and case.stage == "staging_open"):
+            require(not path.exists(), f"{case_root}: unexpected input")
+        elif part == case.staging_input and case.stage == "staging_not_regular":
+            require(path.is_dir() and not any(path.iterdir()), f"{case_root}: expected an empty directory")
+        else:
+            require(path.is_file() and path.read_bytes() == content, f"{case_root}: input differs")
     check_invocation(probe.strict_json((case_root / "invocation.json").read_text()),
                      case, manifest, case_root, worker=worker)
     raw = probe.strict_json((case_root / "raw.json").read_text())
@@ -772,8 +783,14 @@ def native_storage(evidence: Evidence) -> dict:
                     and report["native_allowance_bytes"] == allowance and sum(values) <= allowance
                     and report["native_storage_enforced"] is False, "missing or inconsistent native observation")
             charges.append(sum(values))
+        # The template is a static per-thread extent. A callback may already
+        # include it in a larger allocation. Do not infer independent charges.
+        tls = mode.image.thread_storage
+        require(0 < tls["template_bytes"] <= rows[0]["native_allowance_bytes"],
+                "one main-image TLS template exceeds the native allowance")
         facts[mode.name] = {"allowance_bytes": rows[0]["native_allowance_bytes"],
-                            "largest_observed_bytes": max(charges), "observations": len(rows)}
+                            "largest_observed_bytes": max(charges), "observations": len(rows),
+                            "main_image_tls": tls}
     raise Unproven("Darwin callbacks run after acquisition. TLS, unreported storage and pre-admission remain unbounded.",
                    facts)
 

@@ -157,14 +157,12 @@ fn genesis_asset_minted_across_peers() -> Result<()> {
         return Ok(());
     };
     let sync_timeout = network.sync_timeout();
-    let block_result: Result<()> = rt.block_on(async {
+    rt.block_on(async {
         if let Err(err) = network.start_all().await {
-            if let Some(reason) = sandbox::sandbox_reason(&err) {
-                return Err(eyre!(
-                    "sandboxed network restriction detected while starting peers: {reason}"
-                ));
-            }
-            return Err(err);
+            return sandbox::network_start_refused(
+                err,
+                stringify!(genesis_asset_minted_across_peers),
+            );
         }
         for peer in network.peers() {
             timeout(sync_timeout, peer.once_block(1))
@@ -189,17 +187,7 @@ fn genesis_asset_minted_across_peers() -> Result<()> {
             assert_eq!(asset.value(), &Quantity::from(13_u32));
         }
         Ok(())
-    });
-    if let Err(err) = block_result {
-        if let Some(reason) = sandbox::sandbox_reason(&err) {
-            eprintln!(
-                "sandboxed network restriction detected while running genesis_asset_minted_across_peers; skipping ({reason})"
-            );
-            return Ok(());
-        }
-        return Err(err);
-    }
-    Ok(())
+    })
 }
 #[test]
 fn malformed_genesis_file_fails() {
@@ -236,14 +224,12 @@ fn genesis_norito_bytes_roundtrip_network() -> Result<()> {
         Some(iroha::data_model::block::SignedBlock::WIRE_VERSION)
     );
     let sync_timeout = network.sync_timeout();
-    let roundtrip_result: Result<()> = rt.block_on(async {
+    rt.block_on(async {
         if let Err(err) = network.start_all().await {
-            if let Some(reason) = sandbox::sandbox_reason(&err) {
-                return Err(eyre!(
-                    "sandboxed network restriction detected while starting peers: {reason}"
-                ));
-            }
-            return Err(err);
+            return sandbox::network_start_refused(
+                err,
+                stringify!(genesis_norito_bytes_roundtrip_network),
+            );
         }
         let peer = network.peer();
         timeout(sync_timeout, peer.once_block(1))
@@ -254,17 +240,7 @@ fn genesis_norito_bytes_roundtrip_network() -> Result<()> {
             .await
             .expect("a peer that applied genesis must serve its status");
         Ok(())
-    });
-    if let Err(err) = roundtrip_result {
-        if let Some(reason) = sandbox::sandbox_reason(&err) {
-            eprintln!(
-                "sandboxed network restriction detected while running genesis_norito_bytes_roundtrip_network; skipping ({reason})"
-            );
-            return Ok(());
-        }
-        return Err(err);
-    }
-    Ok(())
+    })
 }
 #[tokio::test]
 async fn tampered_genesis_block_is_rejected() -> Result<()> {

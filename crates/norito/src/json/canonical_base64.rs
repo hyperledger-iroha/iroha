@@ -156,7 +156,7 @@ pub fn write_frame_base64_json_to<T: NoritoSerialize>(
 ///
 /// This keeps ordinary JSON bytes identical while avoiding a second
 /// frame-sized byte vector and base64 string. It panics only if the audited
-/// canonical serializer fails, matching legacy `JsonSerialize` contracts.
+/// canonical serializer fails, as required by the infallible `JsonSerialize` interface.
 pub fn write_canonical_base64_json<T: NoritoSerialize>(value: &T, output: &mut String) {
     let mut sink = UnboundedJsonSink::new(output);
     write_canonical_base64_json_to(value, &mut sink)

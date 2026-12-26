@@ -473,24 +473,17 @@ def _bool_field(payload: dict, key: str) -> bool | None:
 def extract_status_fields(payload: dict) -> dict[str, int | bool | str | None]:
     """Extract compact high-signal counters from Torii /status JSON."""
     sumeragi = payload.get("sumeragi") or {}
-    tx_gossip = sumeragi.get("tx_gossip") or {}
     return {
         "blocks": _int_field(payload, "blocks"),
         "blocks_non_empty": _int_field(payload, "blocks_non_empty"),
         "txs_approved": _int_field(payload, "txs_approved"),
         "txs_rejected": _int_field(payload, "txs_rejected"),
         "queue_size": _int_field(payload, "queue_size"),
-        "queue_retained_bytes": _int_field(payload, "queue_retained_bytes")
-        or _int_field(sumeragi, "tx_queue_retained_bytes"),
-        "queue_max_retained_bytes": _int_field(payload, "queue_max_retained_bytes")
-        or _int_field(sumeragi, "tx_queue_max_retained_bytes"),
-        "queue_saturated": _bool_field(payload, "queue_saturated")
-        if "queue_saturated" in payload
-        else _bool_field(sumeragi, "tx_queue_saturated"),
+        "queue_retained_bytes": _int_field(sumeragi, "tx_queue_retained_bytes"),
+        "queue_max_retained_bytes": _int_field(sumeragi, "tx_queue_max_retained_bytes"),
+        "queue_saturated": _bool_field(sumeragi, "tx_queue_saturated"),
         "queue_saturated_by_count": _bool_field(sumeragi, "tx_queue_saturated_by_count"),
         "queue_saturated_by_bytes": _bool_field(sumeragi, "tx_queue_saturated_by_bytes"),
-        "tx_gossip_queued": _int_field(tx_gossip, "queued"),
-        "tx_gossip_evicted_total": _int_field(tx_gossip, "evicted_total"),
     }
 
 

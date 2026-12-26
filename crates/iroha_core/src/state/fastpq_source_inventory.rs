@@ -1,10 +1,11 @@
 //! Validator-owned FASTPQ inventory reconciled against applied execution sources.
 
-#[cfg(test)]
-use std::collections::BTreeMap;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
-use iroha_data_model::fastpq::FastpqSourceStatementContextV1;
+use iroha_data_model::fastpq::{FastpqSourceStatementContextV1, TransferTranscript};
 
 use super::{Hash, StateBlock, output_capacity::OwnedExecutionSources};
 use crate::fastpq::FastpqSourceExecutionEntryV1;
@@ -59,6 +60,56 @@ pub struct FastpqSourceInventoryV1 {
     transcript_entry_hashes: BTreeSet<Hash>,
     transcript_seal: SourceTranscriptSeal,
     tx_set_hash: [u8; 32],
+}
+
+/// A recorder copy can retain the public seal of the exact immutable inventory
+/// that measured it. Only the original completed producer sets this identity.
+/// Borrowing the map mutably invalidates it even if the caller restores the bytes.
+#[derive(Default)]
+pub(crate) struct RecorderTranscripts {
+    map: BTreeMap<Hash, Vec<TransferTranscript>>,
+    original: Option<(Arc<FastpqSourceInventoryV1>, u64)>,
+}
+
+impl RecorderTranscripts {
+    fn unmetered_limit() -> Option<u64> {
+        (norito::core::unmetered_encode_root() && norito::core::effective_decode_flags().is_none())
+            .then(norito::core::max_archive_len)
+    }
+
+    /// A pending append or overlay merge also changes the logical recorder.
+    pub(crate) fn invalidate(&mut self) {
+        self.original = None;
+    }
+
+    /// Consume the copy, dropping any inventory identity before further edits.
+    pub(crate) fn into_map(self) -> BTreeMap<Hash, Vec<TransferTranscript>> {
+        self.map
+    }
+}
+
+impl From<BTreeMap<Hash, Vec<TransferTranscript>>> for RecorderTranscripts {
+    fn from(map: BTreeMap<Hash, Vec<TransferTranscript>>) -> Self {
+        Self {
+            map,
+            original: None,
+        }
+    }
+}
+
+impl std::ops::Deref for RecorderTranscripts {
+    type Target = BTreeMap<Hash, Vec<TransferTranscript>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for RecorderTranscripts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.invalidate();
+        &mut self.map
+    }
 }
 
 /// Fixed local custody retained by State through capture, extraction and commit.
@@ -163,6 +214,7 @@ impl StateBlock<'_> {
         sources: &OwnedExecutionSources,
         pending: Option<crate::fastpq::PendingTransferTranscriptDigests>,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
+        let original_limit = RecorderTranscripts::unmetered_limit();
         let result = self.finalize_fastpq_source_inventory_from(
             pending,
             |state| state.validate_owned_fastpq_sources(sources),
@@ -176,6 +228,21 @@ impl StateBlock<'_> {
                 // archive retention; physical refusal leaves no consensus result.
                 self.retain_finalized_quantity_source()?;
                 self.retain_quantity_source_census();
+                // The exclusive producer has verified or filled every singleton
+                // and sealed this exact map. Only its own recorder copy can reuse
+                // that public hash at first drain. No caller can supply the pair.
+                crate::exec_witness::synchronize_fastpq_transcripts_with(|| {
+                    let map = self.fastpq_transcripts.clone();
+                    let original = match (&self.fastpq_source_inventory, original_limit) {
+                        (Some(Ok(inventory)), Some(limit))
+                            if RecorderTranscripts::unmetered_limit() == Some(limit) =>
+                        {
+                            Some((Arc::clone(inventory), limit))
+                        }
+                        _ => None,
+                    };
+                    RecorderTranscripts { map, original }
+                });
                 Ok(())
             }
             Err(error) => {

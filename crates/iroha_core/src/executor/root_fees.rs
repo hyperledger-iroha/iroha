@@ -440,7 +440,7 @@ mod tests {
             );
             for amount in &amounts {
                 let expected = amount > maximum;
-                assert_eq!(fee_exceeds_signed_limit(amount, maximum), expected);
+                assert_eq!(fee_exceeds_limit(amount, maximum), expected);
                 let charge = FeeChargeBound {
                     kind: FeeChargeKind::Nexus,
                     asset_definition_id: asset.clone(),

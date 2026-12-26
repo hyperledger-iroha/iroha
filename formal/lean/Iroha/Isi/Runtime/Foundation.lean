@@ -54,14 +54,16 @@ the larger one has more. -/
 def Distinct (release : List Recipe) : Prop :=
   ∀ r ∈ release, ∀ x ∈ release, r.within x = true → r = x ∨ r.impls.length < x.impls.length
 
-/-- `RECIPES`. The symbols are 1 for the private swap, 2 for SCCP risk accounting, 3 for SoraFS
-reliability and 4 for citizen referenda. -/
+/-- `RECIPES`. The implementation symbols are 1 for the private swap, 2 for SCCP risk accounting,
+3 for SoraFS reliability, 4 for citizen referenda and 5 for the nomination-weighted election.
+The election recipe owns the rebound candidate registration implementation. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
    ⟨"runtime_sorafs_reliability_foundation_v1", 3, [3]⟩,
    ⟨"runtime_citizen_referenda_foundation_v1", 4, [4]⟩,
-   ⟨"runtime_sccp_citizen_referenda_foundation_v1", 5, [2, 4]⟩]
+   ⟨"runtime_sccp_citizen_referenda_foundation_v1", 5, [2, 4]⟩,
+   ⟨"runtime_npos_election_foundation_v1", 6, [5]⟩]
 
 theorem recipes_distinct : Distinct recipes := by unfold Distinct; decide
 
@@ -179,12 +181,22 @@ theorem baseline_owns_none {release : List Recipe} {baseline : Nat} {s : Root} {
     obtain ⟨_, hf, _⟩ := originally_within h hr ho hn
     cases hf
 
-/-- The five recipes of this release: each founded root owns exactly its own. -/
+/-- Each root founded on one of the six release recipes owns exactly its own. -/
 theorem release_owns_signed_only {baseline : Nat} {s : Root} {f r : Recipe}
     (h : Founded recipes baseline (some f) s) (hf : f ∈ recipes) (hr : r ∈ recipes) :
     owns recipes baseline s r = true ↔ r = f :=
   owns_signed_only recipes_distinct h hf hr
     ((by decide : ∀ r ∈ recipes, r.impls ≠ []) r hr)
+
+/-- The same election implementation can be present from genesis or published by a later
+change set. Only the former protects the signed marker. Child roots own no global marker. -/
+theorem election_ownership :
+    let signed : Root := ⟨false, fun i => [5].contains i, []⟩
+    let later := adopt ⟨false, fun _ => false, []⟩ ⟨0, 6, [5]⟩
+    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
+        ["runtime_npos_election_foundation_v1"] ∧
+      recipes.filter (owns recipes 0 later) = [] ∧
+      recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 
 /-- Why the rule looks for a larger recipe. Without that part, a root founded on the combined recipe
 would also own the SCCP recipe and the referenda recipe. -/

@@ -149,6 +149,75 @@ mod tests {
     }
 
     #[test]
+    fn compact_requests_append_exact_proofs_for_the_original_guest_state() {
+        use crate::{Memory, merkle_utils};
+        let mut vm = IVM::new(100_000);
+        vm.memory
+            .store_bytes(Memory::OUTPUT_START, b"prefix")
+            .unwrap();
+        for index in 10..=13 {
+            vm.set_register(index, 1000 + index as u64);
+        }
+        let registers = vm.registers.snapshot();
+        let root = vm.register_root();
+        for (index, cap) in [(10, None), (11, Some(3)), (12, None), (13, Some(32))] {
+            let before = vm.read_output_used().to_vec();
+            let gas = vm.remaining_gas();
+            let expected =
+                merkle_utils::registers_compact_bundle(&vm.registers, index, cap).unwrap();
+            let actual = vm.get_registers_compact_bundle(index, cap).unwrap();
+            assert_eq!(actual, expected);
+            if cap.is_none() {
+                assert_eq!(actual.root, root);
+            }
+            assert_eq!(vm.registers.snapshot(), registers);
+            assert_eq!(vm.register_root(), root);
+            assert!(vm.remaining_gas() < gas);
+            assert!(vm.read_output_used().starts_with(&before));
+            assert_eq!(
+                vm.read_output_used().len(),
+                before.len() + 9 + 32 * (usize::from(actual.depth) + 1)
+            );
+            assert!(vm.read_output_used().ends_with(&actual.root));
+        }
+        for cap in [Some(4), None] {
+            let before = vm.read_output_used().to_vec();
+            let addr = Memory::HEAP_START;
+            let expected = merkle_utils::memory_compact_bundle(&mut vm.memory, addr, cap).unwrap();
+            let actual = vm.get_memory_compact_bundle(addr, cap).unwrap();
+            assert_eq!(actual, expected);
+            assert!(vm.read_output_used().starts_with(&before));
+            assert!(vm.read_output_used().ends_with(&actual.root));
+            assert_eq!(vm.registers.snapshot(), registers);
+        }
+    }
+
+    #[test]
+    fn compact_append_requires_room_for_the_whole_proof_and_root() {
+        use crate::Memory;
+        let mut vm = IVM::new(100_000);
+        // A one-level proof uses the 9-byte header, a sibling and the root.
+        let start = Memory::OUTPUT_START + Memory::OUTPUT_SIZE - (9 + 32 + 32);
+        vm.memory.store_u8(start, 7).unwrap();
+        let before = vm.read_output_used().to_vec();
+        for result in [
+            vm.get_registers_compact_bundle(1, Some(1)),
+            vm.get_memory_compact_bundle(0, Some(1)),
+        ] {
+            assert!(matches!(
+                result,
+                Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
+            ));
+        }
+        assert_eq!(vm.read_output_used(), before);
+        assert_eq!(vm.remaining_gas(), 100_000);
+        vm.memory.clear_output().unwrap();
+        vm.memory.store_u8(start - 1, 7).unwrap();
+        vm.get_registers_compact_bundle(1, Some(1)).unwrap();
+        assert_eq!(vm.output_used_len(), Memory::OUTPUT_SIZE);
+    }
+
+    #[test]
     fn compact_proof_denial_preserves_guest_registers_without_charging_a_quote() {
         let mut vm = IVM::new(100);
         vm.set_host(PolicyHost {
@@ -196,6 +265,7 @@ mod tests {
                 .unwrap();
             assert_eq!(host.calls, calls);
             assert_eq!(vm.register(10), 987);
+            assert_eq!(vm.syscall_quote().public_register(10).unwrap(), 987);
             assert_eq!(vm.syscall_reserved_gas(), 0);
             assert_eq!(vm.remaining_gas(), 100 - 2 * calls as u64);
         }

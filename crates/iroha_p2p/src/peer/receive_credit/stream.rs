@@ -25,6 +25,53 @@ impl Phase {
     }
 }
 
+// Each scheduled class contributes Request, Data and a shared grant rank.
+// The last two ranks belong to Ping and Pong. Keep the same weighted order
+// even when the cursor starts partway through a repeated class.
+const PING_RANK: usize = Class::SCHEDULE.len() * 3;
+const PONG_RANK: usize = PING_RANK + 1;
+const RANKS: usize = PONG_RANK + 1;
+const _: () = assert!(RANKS == u32::BITS as usize);
+const REQUEST_RANKS: [u32; Class::COUNT] = {
+    let mut ranks = [0; Class::COUNT];
+    let mut i = 0;
+    while i < Class::SCHEDULE.len() {
+        ranks[Class::SCHEDULE[i].index()] |= 1 << (3 * i);
+        i += 1;
+    }
+    ranks
+};
+const GRANT_RANKS: u32 = {
+    let mut ranks = 0;
+    let mut i = 0;
+    while i < Class::COUNT {
+        ranks |= REQUEST_RANKS[i] << 2;
+        i += 1;
+    }
+    ranks
+};
+
+fn ready_ranks(queues: &[(bool, bool); Class::COUNT], grants: bool, ping: bool, pong: bool) -> u32 {
+    let mut ready = if grants { GRANT_RANKS } else { 0 };
+    for (&(request, data), ranks) in queues.iter().zip(REQUEST_RANKS) {
+        if request {
+            ready |= ranks;
+        }
+        if data {
+            ready |= ranks << 1;
+        }
+    }
+    ready | (u32::from(ping) << PING_RANK) | (u32::from(pong) << PONG_RANK)
+}
+
+fn next_ready_rank(ready: u32, cursor: usize) -> Option<usize> {
+    if ready == 0 {
+        return None;
+    }
+    let offset = ready.rotate_right(cursor as u32).trailing_zeros() as usize;
+    Some((cursor + offset) % RANKS)
+}
+
 // Give a later real write first chance to expose a missing TCP segment.
 // The deadline never holds up Data, its flush acknowledgement or delivery.
 const TAIL_DELAY: Duration = Duration::from_millis(20);
@@ -553,37 +600,27 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         self.next[i] = next;
         Ok(())
     }
-    fn schedule(&mut self, mut check_grants: bool) -> Result<(), Error> {
-        // Weighted fixed ranks include bounded Ping/Pong. Control chatter cannot
-        // exclude an eligible application rank on an honest completing stream.
-        const RANKS: usize = Class::SCHEDULE.len() * 3 + 2;
+    fn schedule(&mut self, check_grants: bool) -> Result<(), Error> {
         if self.writing.is_some() {
             return Ok(());
         }
-        // Skip the weighted scan between fragments when all posts await
-        // grants. Requests are issued in FIFO order, so grants form a
-        // prefix and unsent requests a suffix of each class queue.
-        if !check_grants
-            && self.pong.is_none()
-            && self.ping.as_ref().is_none_or(|(_, sent)| *sent)
-            && self.queued.iter().all(|queue| {
-                !queue.front().is_some_and(|p| p.phase.granted())
-                    && !queue.back().is_some_and(|p| p.phase == Phase::Waiting)
-            })
-        {
-            return Ok(());
-        }
-        for offset in 0..RANKS {
-            let rank = (self.cursor + offset) % RANKS;
-            let i = if rank < Class::SCHEDULE.len() * 3 {
-                Class::SCHEDULE[rank / 3].index()
-            } else {
-                0
-            };
-            let writing = if rank == Class::SCHEDULE.len() * 3 {
-                let Some((header, sent)) = self.ping.as_mut().filter(|(_, sent)| !*sent) else {
-                    continue;
-                };
+        // Grants form a FIFO prefix and unsent requests a suffix. Inspect
+        // the ends once per class, then search only the winning request FIFO.
+        let queues = self.queued.each_ref().map(|queue| {
+            (
+                queue.back().is_some_and(|p| p.phase == Phase::Waiting),
+                queue.front().is_some_and(|p| p.phase.granted()),
+            )
+        });
+        let mut ready = ready_ranks(
+            &queues,
+            check_grants,
+            self.ping.as_ref().is_some_and(|(_, sent)| !*sent),
+            self.pong.is_some(),
+        );
+        while let Some(rank) = next_ready_rank(ready, self.cursor) {
+            let writing = if rank == PING_RANK {
+                let (header, sent) = self.ping.as_mut().expect("ready ping");
                 if let Some((advance, _)) = self.advance.take() {
                     // The next heartbeat provides a bounded opportunity to
                     // return unused capacity without a separate idle timer.
@@ -597,21 +634,17 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                 let writing = Writing::control(&self.crypto, *header)?;
                 *sent = true;
                 writing
-            } else if rank == Class::SCHEDULE.len() * 3 + 1 {
-                let Some(header) = self.pong.take() else {
-                    continue;
-                };
-                Writing::control(&self.crypto, header)?
+            } else if rank == PONG_RANK {
+                Writing::control(&self.crypto, self.pong.take().expect("ready pong"))?
             } else {
+                let i = Class::SCHEDULE[rank / 3].index();
                 match rank % 3 {
                     0 => {
                         let backlog = self.queued[i].len() > 1;
-                        let Some(post) = self.queued[i]
+                        let post = self.queued[i]
                             .iter_mut()
                             .find(|p| p.phase == Phase::Waiting)
-                        else {
-                            continue;
-                        };
+                            .expect("ready request");
                         if backlog && post.header.kind()? == Kind::RequestRun {
                             post.header = post.header.with_kind(Kind::Request);
                         }
@@ -623,23 +656,19 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         record
                     }
                     1 => {
-                        if !self.queued[i].front().is_some_and(|p| p.phase.granted()) {
-                            continue;
-                        }
                         let post = self.queued[i].pop_front().expect("checked granted post");
                         let class = post.header.class()?;
                         Writing::data(&self.crypto, post, class)?
                     }
-                    _ if check_grants => {
-                        // Every grant rank shares the same ledger. A release
-                        // during this scan wakes the already registered stream.
-                        check_grants = false;
+                    _ => {
+                        // All grant ranks use the same ledger. Try it at most
+                        // once, retaining every other rank and the cursor.
                         let Some(header) = self.ledger.next_grant()? else {
+                            ready &= !GRANT_RANKS;
                             continue;
                         };
                         Writing::control(&self.crypto, header)?
                     }
-                    _ => continue,
                 }
             };
             self.pending_tail = None;

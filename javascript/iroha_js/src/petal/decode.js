@@ -295,42 +295,31 @@ function normalisedDot(image, pose, reference, flat) {
   return (dotSamples(image, pose, SLOT_CENTER_X[flat], SLOT_CENTER_Y[flat], DOT_SPREAD) - dark) / (lit - dark);
 }
 
+// Group once in flat slot order. The gate across slot zero must be sampled in
+// the same order as the other dots to preserve floating-point sums.
+const RING_REFERENCES = Array.from({ length: RING_COUNT }, (_, ring) => ({
+  gates: GATE_SLOT_LIST.filter((slot) => SLOT_RING[slot] === ring),
+  guards: GUARD_SLOT_LIST.filter((slot) => SLOT_RING[slot] === ring),
+}));
+
+function dotMean(image, pose, reference, slots) {
+  let sum = -0;
+  for (const slot of slots) sum += normalisedDot(image, pose, reference, slot);
+  return sum / slots.length;
+}
+
 /** The mean normalised level of the gate dots minus that of the guards. Exported for tests only. */
 export function gateScore(image, pose, reference) {
-  let gates = -0;
-  for (const slot of GATE_SLOT_LIST) gates += normalisedDot(image, pose, reference, slot);
-  let guards = -0;
-  for (const slot of GUARD_SLOT_LIST) guards += normalisedDot(image, pose, reference, slot);
-  return gates / GATE_SLOT_LIST.length - guards / GUARD_SLOT_LIST.length;
+  return dotMean(image, pose, reference, GATE_SLOT_LIST) - dotMean(image, pose, reference, GUARD_SLOT_LIST);
 }
 
 /** Reads lane D: returns the transmitted bytes and per-byte confidence. */
 function readDots(image, pose, reference) {
-  // per-ring thresholds from the gates (lit) and guards (dark)
-  const thresholds = [0.5, 0.5, 0.5];
-  for (let ring = 0; ring < RING_COUNT; ring += 1) {
-    let litSum = -0;
-    let litCount = 0;
-    for (const slot of GATE_SLOT_LIST) {
-      if (SLOT_RING[slot] !== ring) continue;
-      litSum += normalisedDot(image, pose, reference, slot);
-      litCount += 1;
-    }
-    let darkSum = -0;
-    let darkCount = 0;
-    for (const slot of GUARD_SLOT_LIST) {
-      if (SLOT_RING[slot] !== ring) continue;
-      darkSum += normalisedDot(image, pose, reference, slot);
-      darkCount += 1;
-    }
-    if (litCount > 0 && darkCount > 0) {
-      const l = litSum / litCount;
-      const d = darkSum / darkCount;
-      if (l - d > 0.2) {
-        thresholds[ring] = 0.5 * (l + d);
-      }
-    }
-  }
+  const thresholds = RING_REFERENCES.map(({ gates, guards }) => {
+    const lit = dotMean(image, pose, reference, gates);
+    const dark = dotMean(image, pose, reference, guards);
+    return lit - dark > 0.2 ? 0.5 * (lit + dark) : 0.5;
+  });
   const word = new Uint8Array(D_WORD);
   const confidence = new Float64Array(D_WORD).fill(Number.MAX_VALUE);
   for (let bit = 0; bit < D_BITS; bit += 1) {
@@ -421,12 +410,11 @@ let neighbourTable = null;
 export function neighbourhoods() {
   if (neighbourTable === null) {
     const start = new Uint32Array(FIELD_CELLS + 1);
-    const lists = [];
+    const cells = [];
     const nearStart = new Uint32Array(FIELD_CELLS + 1);
     const totals = new Float64Array(FIELD_CELLS);
     const close = [];
     const rawWeights = [];
-    let total = 0;
     let longest = 0;
     for (let cell = 0; cell < FIELD_CELLS; cell += 1) {
       const x = CELL_CENTER_X[cell];
@@ -434,13 +422,13 @@ export function neighbourhoods() {
       const band = CELL_BAND[cell];
       const first = BAND_OFFSETS[Math.max(band - 3, 0)];
       const last = BAND_OFFSETS[Math.min(band + 4, BAND_COUNT)];
-      const around = [];
+      start[cell] = cells.length;
       nearStart[cell] = close.length;
       for (let other = first; other < last; other += 1) {
         const dx = CELL_CENTER_X[other] - x;
         const dy = CELL_CENTER_Y[other] - y;
         const distance2 = dx * dx + dy * dy;
-        if (distance2 <= NEIGHBOURHOOD * NEIGHBOURHOOD) around.push(other);
+        if (distance2 <= NEIGHBOURHOOD * NEIGHBOURHOOD) cells.push(other);
         if (cell !== other && distance2 < 16 * 16) {
           const weight = 16 - Math.sqrt(distance2);
           close.push(other);
@@ -448,20 +436,15 @@ export function neighbourhoods() {
           totals[cell] += weight;
         }
       }
-      start[cell] = total;
-      total += around.length;
-      longest = Math.max(longest, around.length);
-      lists.push(around);
+      longest = Math.max(longest, cells.length - start[cell]);
     }
-    start[FIELD_CELLS] = total;
-    const cells = new Uint16Array(total);
-    lists.forEach((around, cell) => cells.set(around, start[cell]));
+    start[FIELD_CELLS] = cells.length;
     const sorted = new Float64Array(longest);
     // one view per neighbourhood size, so sorting a neighbourhood allocates nothing
     const views = Array.from({ length: longest + 1 }, (_, length) => sorted.subarray(0, length));
     nearStart[FIELD_CELLS] = close.length;
     neighbourTable = Object.freeze({
-      start, cells, sorted, views, nearStart, totals,
+      start, cells: Uint16Array.from(cells), sorted, views, nearStart, totals,
       nearCells: Uint16Array.from(close), weights: Float64Array.from(rawWeights),
     });
   }

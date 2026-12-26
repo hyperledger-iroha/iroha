@@ -345,6 +345,53 @@ mod tests {
         assert_eq!(signed, pinned);
     }
 
+    #[test]
+    fn election_foundation_owns_only_the_rebound_candidate_registration() {
+        let catalog = release_catalog().unwrap();
+        let election = catalog.compiled_recipe(&NPOS_ELECTION).unwrap();
+        let candidate = election
+            .selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == "iroha.staking.register_public_lane_candidate")
+            .expect("candidate registration");
+        assert_eq!(
+            election.implementations,
+            BTreeSet::from([candidate.implementation])
+        );
+        assert!(
+            !catalog
+                .baseline_definitions
+                .contains(&candidate.implementation)
+        );
+        assert!(!catalog.is_sccp_foundation(&election.selection).unwrap());
+    }
+
+    #[test]
+    fn sccp_foundation_requires_exact_selections_and_every_consulted_recipe() {
+        let catalog = release_catalog().unwrap();
+        let sccp = catalog.sccp_foundation().unwrap();
+        let combined = catalog.compiled_recipe(&SCCP_CITIZEN_REFERENDA).unwrap();
+        assert!(catalog.is_sccp_foundation(&sccp.selection).unwrap());
+        assert!(catalog.is_sccp_foundation(&combined.selection).unwrap());
+        let mut changed = sccp.selection.clone();
+        changed.bindings.pop().unwrap();
+        assert!(!catalog.is_sccp_foundation(&changed).unwrap());
+
+        // The short circuit can skip the combined recipe only on an exact first match.
+        let mut partial = (*catalog).clone();
+        partial
+            .global_foundations
+            .retain(|entry| entry.parameter.id() != combined.parameter.id());
+        assert!(partial.is_sccp_foundation(&sccp.selection).unwrap());
+        assert!(partial.is_sccp_foundation(&catalog.baseline).is_err());
+        partial.global_foundations.push(combined.clone());
+        partial
+            .global_foundations
+            .retain(|entry| entry.parameter.id() != sccp.parameter.id());
+        assert!(partial.is_sccp_foundation(&combined.selection).is_err());
+    }
+
     /// The combined recipe is what an SCCP network becomes when it adopts citizen referenda, so
     /// every rule that holds for that governed path holds for a network founded on the recipe.
     #[test]

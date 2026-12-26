@@ -279,6 +279,18 @@ fn baseline_storage_layouts_stay_frozen() {
 
 #[test]
 fn governed_table_programs_cover_the_exact_source_and_target_positions() {
+    let fresh: BTreeMap<_, _> = FRESH_GENESIS_DELTA
+        .strip_prefix(DELTA_HEADER)
+        .unwrap()
+        .lines()
+        .map(|row| {
+            let [table, position, old, new, _] = row.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("invalid fresh-genesis storage evidence");
+            };
+            ((table, position), (old, new))
+        })
+        .collect();
+    assert_eq!(fresh.len(), 36);
     let pinned = std::fs::read_to_string(PINNED).unwrap();
     let installed: BTreeMap<_, _> = pinned
         .strip_prefix(HEADER)
@@ -308,7 +320,23 @@ fn governed_table_programs_cover_the_exact_source_and_target_positions() {
             "{source} {position}"
         );
         assert_eq!(changed, original != successor, "{source} {position}");
+        assert_eq!(
+            fresh.contains_key(&(source, position)),
+            changed,
+            "fresh and governed changed positions differ at {source} {position}"
+        );
         if changed {
+            let (baseline, direct) = fresh[&(source, position)];
+            assert_eq!(original, baseline, "{source} {position}");
+            // Only the governed receipt needs to distinguish an authenticated
+            // installed frame from a receipt issued after the transition.
+            let preserves_frame =
+                (source, position) == ("world.private_settlement_receipts", "value");
+            assert_eq!(
+                successor != direct,
+                preserves_frame,
+                "unexpected fresh/retained layout relationship at {source} {position}"
+            );
             writeln!(evidence, "{destination}\t{position}\t{successor}").unwrap();
         }
     }

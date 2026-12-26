@@ -7,11 +7,7 @@ use iroha_crypto::Hash;
 use iroha_data_model::{
     account::{AccountId, protocol_domains::LOCALNET_GAS_CUSTODY},
     block::consensus::PublicLaneStakingPolicy,
-    nexus::{
-        NEXUS_AMX_CONTEXT_DOMAIN_V1, NexusAmxContextLayoutV1,
-        decode_nexus_amx_context_any_layout_v1,
-        tag::{self, pre_policy as old},
-    },
+    nexus::{NEXUS_AMX_CONTEXT_DOMAIN_V1, tag},
     sccp::escrow::sccp_taira_xor_asset_definition_id,
     sumeragi_finality::{SumeragiFinalityProof, taira_history::TairaOriginV1},
 };
@@ -38,8 +34,30 @@ fn take<'a>(rest: &mut &'a [u8], count: usize) -> Checked<&'a [u8]> {
     Ok(value)
 }
 
-// The catalog decoder validates the order, count and field envelopes, but
-// leaves monetary fields opaque. Consume precisely those original values.
+// Only the exact authenticated Taira archive uses these eight monetary tags.
+// The current Nexus context has a single grammar shared by nodes and clients.
+mod original {
+    /// Minimum validator stake.
+    pub const STAKING_MIN_VALIDATOR_STAKE: &str = "nexus.staking.min_validator_stake";
+    /// Maximum stake shares per validator.
+    pub const STAKING_MAX_STAKE_SHARES_PER_VALIDATOR: &str =
+        "nexus.staking.max_stake_shares_per_validator";
+    /// Maximum pending unbonds per share.
+    pub const STAKING_MAX_PENDING_UNBONDS_PER_SHARE: &str =
+        "nexus.staking.max_pending_unbonds_per_share";
+    /// Unbonding delay.
+    pub const STAKING_UNBONDING_DELAY_NS: &str = "nexus.staking.unbonding_delay_ns";
+    /// Maximum slash basis points.
+    pub const STAKING_MAX_SLASH_BPS: &str = "nexus.staking.max_slash_bps";
+    /// Stake asset.
+    pub const STAKING_STAKE_ASSET_ID: &str = "nexus.staking.stake_asset_id";
+    /// Stake escrow account.
+    pub const STAKING_STAKE_ESCROW_ACCOUNT_ID: &str = "nexus.staking.stake_escrow_account_id";
+    /// Slash sink account.
+    pub const STAKING_SLASH_SINK_ACCOUNT_ID: &str = "nexus.staking.slash_sink_account_id";
+}
+
+// Extract the eleven staking fields from the authenticated archive.
 struct Terms<'a>(BTreeMap<&'a str, &'a [u8]>);
 impl<'a> Terms<'a> {
     fn read(raw: &'a [u8]) -> Checked<Self> {
@@ -82,13 +100,9 @@ fn authenticated(raw: &[u8]) -> Checked<Original> {
         .map_err(|_| 1313u32)?
         .sumeragi_context
         .nexus_amx_context_hash;
-    if raw.len() != CONTEXT.len()
-        || Hash::new(raw).as_ref() != &context
-        || decode_nexus_amx_context_any_layout_v1(raw)
-            .map_err(|_| 1314u32)?
-            .0
-            != NexusAmxContextLayoutV1::PrePolicy
-    {
+    // Only this specific artifact may supply the archived terms. The signed
+    // context digest authenticates the complete input, including the opaque fields.
+    if raw != CONTEXT || Hash::new(raw).as_ref() != &context {
         return Err(1314);
     }
     let mut terms = Terms::read(raw)?;
@@ -104,23 +118,24 @@ fn authenticated(raw: &[u8]) -> Checked<Original> {
     let retired = PredecessorDerivation::NonSigningKey(vec![seed]).retired_id(LOCALNET_GAS_CUSTODY);
     let owner = retired_literal(&retired, TAIRA_DISCRIMINANT).map_err(|_| 1316u32)?;
     let asset = sccp_taira_xor_asset_definition_id();
-    if terms.decode::<String>(old::STAKING_STAKE_ASSET_ID)? != asset.to_string()
-        || terms.decode::<String>(old::STAKING_STAKE_ESCROW_ACCOUNT_ID)? != owner
-        || terms.decode::<String>(old::STAKING_SLASH_SINK_ACCOUNT_ID)? != owner
+    if terms.decode::<String>(original::STAKING_STAKE_ASSET_ID)? != asset.to_string()
+        || terms.decode::<String>(original::STAKING_STAKE_ESCROW_ACCOUNT_ID)? != owner
+        || terms.decode::<String>(original::STAKING_SLASH_SINK_ACCOUNT_ID)? != owner
     {
         return Err(1316);
     }
-    let nanos = terms.decode::<u128>(old::STAKING_UNBONDING_DELAY_NS)?;
+    let nanos = terms.decode::<u128>(original::STAKING_UNBONDING_DELAY_NS)?;
     if !nanos.is_multiple_of(1_000_000) {
         return Err(1317);
     }
     let policy = PublicLaneStakingPolicy {
-        min_validator_stake: terms.decode(old::STAKING_MIN_VALIDATOR_STAKE)?,
+        min_validator_stake: terms.decode(original::STAKING_MIN_VALIDATOR_STAKE)?,
         max_stake_shares_per_validator: terms
-            .decode(old::STAKING_MAX_STAKE_SHARES_PER_VALIDATOR)?,
-        max_pending_unbonds_per_share: terms.decode(old::STAKING_MAX_PENDING_UNBONDS_PER_SHARE)?,
+            .decode(original::STAKING_MAX_STAKE_SHARES_PER_VALIDATOR)?,
+        max_pending_unbonds_per_share: terms
+            .decode(original::STAKING_MAX_PENDING_UNBONDS_PER_SHARE)?,
         unbonding_delay_ms: u64::try_from(nanos / 1_000_000).map_err(|_| 1317u32)?,
-        max_slash_bps: terms.decode(old::STAKING_MAX_SLASH_BPS)?,
+        max_slash_bps: terms.decode(original::STAKING_MAX_SLASH_BPS)?,
         stake_asset_id: asset,
         stake_escrow_account_id: custody.clone(),
         slash_sink_account_id: custody,

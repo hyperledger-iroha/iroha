@@ -1517,3 +1517,45 @@ async fn queued_work_at_paired_flush_keeps_the_next_request_and_skips_the_tail()
     link.data(large(4), fourth).await;
     link.assert_quiet().await;
 }
+
+#[test]
+fn ready_ranks_match_the_linear_weighted_schedule_for_every_cursor() {
+    const PING: usize = Class::SCHEDULE.len() * 3;
+    const RANKS: usize = PING + 2;
+
+    // A FIFO can have both a granted head and a waiting suffix. Exercise
+    // all four states per class and every independent control combination.
+    for bits in 0..1_usize << (2 * Class::COUNT) {
+        let queues = std::array::from_fn(|i| {
+            let state = bits >> (2 * i);
+            (state & 1 != 0, state & 2 != 0)
+        });
+        for (ping, pong) in [(false, false), (true, false), (false, true), (true, true)] {
+            let without_grants = ready_ranks(&queues, false, ping, pong);
+            let with_grants = ready_ranks(&queues, true, ping, pong);
+            // All grant ranks share one ledger. A blocked attempt must leave
+            // precisely the choices of a pass without a grant candidate.
+            assert_eq!(with_grants & !GRANT_RANKS, without_grants);
+            for (grants, ready) in [(false, without_grants), (true, with_grants)] {
+                for cursor in 0..RANKS {
+                    let expected = (cursor..RANKS).chain(0..cursor).find(|&rank| {
+                        if rank >= PING {
+                            return if rank == PING { ping } else { pong };
+                        }
+                        let (request, data) = queues[Class::SCHEDULE[rank / 3].index()];
+                        match rank % 3 {
+                            0 => request,
+                            1 => data,
+                            _ => grants,
+                        }
+                    });
+                    assert_eq!(
+                        next_ready_rank(ready, cursor),
+                        expected,
+                        "cursor {cursor}, queues {queues:?}, grants {grants}, ping {ping}, pong {pong}"
+                    );
+                }
+            }
+        }
+    }
+}

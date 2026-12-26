@@ -99,8 +99,8 @@ pub fn predicate_json_from_raw_for_execution(raw: &str) -> Option<PredicateJson>
 ///
 /// The bounded ordinary-query lane deliberately returns no candidate plan:
 /// its source proof covers the full world scan, while the predicate itself is
-/// still evaluated through [`predicate_json_from_raw_for_execution`]. Legacy
-/// callers retain their existing indexed plan outside that execution scope.
+/// still evaluated through [`predicate_json_from_raw_for_execution`]. Callers
+/// outside that scope can use an indexed plan.
 #[doc(hidden)]
 pub fn predicate_json_candidate_plan_for_execution(raw: &str) -> Option<PredicateJson> {
     if predicate_json_execution_bounds().is_some() {
@@ -330,11 +330,14 @@ impl PredicateJson {
         predicate.sort_in_place();
         Ok(predicate)
     }
-    /// Convert into a [`CompoundPredicate`] by serialising the canonical JSON representation. The
-    /// resulting predicate carries the JSON payload that backends can interpret later.
+    /// Decode the canonical JSON value as a [`CompoundPredicate`] for `T`.
+    /// An empty predicate passes every row. For committed transactions, use
+    /// [`IntoPredicate::into_predicate`](crate::query::dsl::IntoPredicate::into_predicate)
+    /// to build a typed tree from these conditions.
     ///
     /// # Errors
-    /// Returns an error when serialisation of the canonical JSON representation fails.
+    /// Returns an error when `T` rejects the JSON value. Committed transaction
+    /// queries require an `op` and `args` expression for nonempty predicates.
     pub fn into_compound<T: 'static>(&self) -> Result<CompoundPredicate<T>, json::Error> {
         if self.is_empty() {
             Ok(CompoundPredicate::PASS)
@@ -689,7 +692,7 @@ mod tests {
         assert!(denied.is_err());
     }
     #[test]
-    fn execution_scope_checks_candidate_body_and_restores_legacy_path() {
+    fn execution_scope_checks_candidate_body_and_restores_unbounded_execution() {
         let value = norito::json!({"id": "alice", "metadata": {"rank": 7}});
         let canonical = json::to_json(&value).expect("canonical JSON");
         let admitted = with_bounded_predicate_json_execution(canonical.len(), 8 * 1_024, || {
@@ -734,7 +737,7 @@ mod tests {
         assert!(compound.json_payload().is_none());
     }
     #[test]
-    fn direct_predicate_json_matches_legacy_value_and_exact_bound() {
+    fn direct_predicate_json_matches_value_encoding_and_exact_bound() {
         let predicate = PredicateJson {
             equals: vec![
                 EqualsCondition::new("z", Value::Bool(true)),
@@ -747,15 +750,15 @@ mod tests {
             ],
             exists: vec!["z".to_owned(), "a".to_owned(), "a".to_owned()],
         };
-        let legacy = json::to_json(&predicate.to_value()).expect("serialize legacy value");
+        let value_json = json::to_json(&predicate.to_value()).expect("serialize predicate value");
         let direct = json::to_json(&predicate).expect("serialize direct predicate");
         assert_eq!(
-            direct, legacy,
+            direct, value_json,
             "stable sorting and object-key order changed"
         );
         assert_eq!(
-            json::to_json_bounded(&predicate, legacy.len()).expect("serialize at exact bound"),
-            legacy
+            json::to_json_bounded(&predicate, value_json.len()).expect("serialize at exact bound"),
+            value_json
         );
         assert_eq!(
             json::to_json_bounded(&predicate, direct.len() - 1),

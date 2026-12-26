@@ -371,6 +371,15 @@ retain their own source and executable identities. Their TLS, thread,
 registration, relocation and release conclusions require fresh verification
 on changed images.
 
+The current ARM64 reader compares the import declarations with the
+bindings and native stubs. It validates each relocation against its
+section and each thread-local descriptor against its bootstrap binding
+and template offset. The ledger reports the main executable's initialized
+and zero-fill bytes per template, with descriptor storage separate.
+This static extent excludes other images, thread runtime overhead and
+destructors. It cannot be added to the callbacks as an independent
+charge because a callback may already include the allocation.
+
 The worker journals allocator transitions in existing control storage and
 samples stack depth at those events. Matching layouts, replaying every
 buddy transition and checking guard pages do not bound recursion, indirect
@@ -403,8 +412,8 @@ uses six public fixtures shared by both modes. Each 3-, 500- and
 1,000-seat valid vote has 17 controls. Each seat count also has one
 separately stamped late-invalid vote. Both largest contexts exercise the
 maximum policy. This gives **57 cases per mode**. The separate
-[boundary checks](../scripts/parliament_ballot_worker_refusals.py) add nine
-calls per accepted fixture, or 27 per mode. Three calls reserve one byte
+[boundary checks](../scripts/parliament_ballot_worker_refusals.py) add 13
+calls per accepted fixture, or 39 per mode. Three calls reserve one byte
 less than the rounded envelope copy, both live input copies and the
 observed live heap peak, respectively. Each must exhaust the arena with
 the debit intact. At the peak the accepted result and complete journal
@@ -413,6 +422,10 @@ profile and incorrect derived list digest with valid checksums and must
 reach their distinct refusal stages. Two more calls encode a proof one
 byte short or long with consistent enclosing lengths and checksums.
 Both must fail envelope decoding before any stamp or proof check.
+The final four calls exercise missing paths and directories separately
+for the envelope and context. A retrieval failure must identify the
+correct input and stage, with zero debit, no arena use and no journal.
+Replay checks the supplied paths, including absence and directory type.
 For every charged journal the original nonempty input copies must
 remain live until the final drops in reverse order. Freeing an input
 and reusing its address for an identical layout fails this check.

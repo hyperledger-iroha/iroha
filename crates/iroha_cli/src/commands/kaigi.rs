@@ -440,7 +440,6 @@ impl From<PrivacyModeArg> for KaigiPrivacyMode {
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomPolicyArg {
     Public,
-    #[clap(alias = "auth")]
     Authenticated,
 }
 impl From<RoomPolicyArg> for KaigiRoomPolicy {
@@ -1337,6 +1336,20 @@ mod tests {
         let mut cli_argv = vec!["test"];
         cli_argv.extend_from_slice(args);
         TestCli::parse_from(cli_argv).command
+    }
+    #[test]
+    fn room_policy_requires_the_advertised_names() {
+        for (label, expected) in [
+            ("authenticated", RoomPolicyArg::Authenticated),
+            ("public", RoomPolicyArg::Public),
+        ] {
+            let Command::Quickstart(args) = parse_command(&["quickstart", "--room-policy", label])
+            else {
+                panic!("expected quickstart");
+            };
+            assert_eq!(args.room_policy, expected);
+        }
+        assert!(TestCli::try_parse_from(["test", "quickstart", "--room-policy", "auth"]).is_err());
     }
     #[test]
     fn admission_commands_separate_the_host_from_the_joining_account() {

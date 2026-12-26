@@ -93,17 +93,16 @@ All of the above share the same validation and consensus pipeline once they beco
 - Update telemetry metrics, logs, and any plug‑in indexers.
 - Clear included transactions from mempool; decrement TTL on remaining transactions and purge expired ones.
 - If the block contains an executor upgrade, the new IVM bytecode becomes active at the defined point (typically next block), and the node updates the executor cache (`IvmCache`).
-- Executor migration is guest-defined: every production upgrade runs the admitted
-  IVM program and accepts only its canonical Norito migration result: a
-  standard `Result<ExecutorDataModel, ValidationFail>` installs a data model,
-  and `Result<(), ValidationFail>`, the same framing as a validation verdict,
-  keeps the current one. Header
-  fields, bytecode size, and other artifact shape do not select
-  host-side migration or permission behavior. The host applies the declared
-  executor data model exactly; it has no legacy permission-name purge or
-  pre-release grant migration step. Synthetic executor emulation is
-  available only in builds that explicitly enable the non-default
-  `iroha-core-tests` feature.
+- Executor migration runs the admitted IVM program. Register `r10` points to
+  an eight-byte little-endian length that includes the prefix itself. The
+  remaining bytes contain exactly one compact Norito `Result` frame with a
+  one-byte tag, a field length and a field body. Success (tag `0`) keeps the
+  current model when the field is empty, as in the bundled executor's
+  `00 00` verdict. A nonempty success field installs exactly one
+  `ExecutorDataModel`. Rejection (tag `1`) carries one `ValidationFail`.
+  Invalid tags, malformed fields and trailing bytes reject the upgrade.
+  The [host](../crates/iroha_core/src/executor.rs) reads only this frame to
+  determine the guest's verdict.
 
 ## Validation Details
 

@@ -5,6 +5,17 @@ import Iroha.Isi.Governance.SccpVoidCatalog
 namespace Iroha.Isi.Governance.Sccp
 variable {P : Type}
 
+/-- The installed genesis selection and compiled recipe lookups. Each selection symbol denotes
+the complete selection, supplied by the authenticated genesis owner. A missing catalog or failed
+first lookup gives `sccp = none`. The protocol account derivation is a host function of the
+network, route id and asset text. It takes neither the operator nor a custom parameter. -/
+structure EscrowContext where
+  network : Nat
+  selection : Nat
+  sccp : Option Nat
+  combined : Option Nat
+  deriveAccount : Nat → String → String → AccountId
+
 /-- Genesis facts next to the route state. Policy validation, the epoch bound and the genesis
 generation preparation are checks of other families' committed parameters. -/
 structure GState (P : Type) where
@@ -17,15 +28,38 @@ structure GState (P : Type) where
   generationOk : Params → Bool
   resetNonce : Option Nat
   generation : Option Params
+  escrows : EscrowContext
 
 namespace Initialize
 
-/-- `networks` with their derived escrow accounts (`SCCP_ROUTE_NETWORKS_V1`). -/
+/-- `is_sccp_foundation` compares the installed selection with the two compiled recipes.
+The second lookup is reached only when the first succeeded and its selection differs. -/
+def founded (c : EscrowContext) : Option Bool :=
+  match c.sccp with
+  | none => none
+  | some s => if c.selection = s then some true else c.combined.map fun t => decide (c.selection = t)
+
+/-- External domain IDs in registration order. The two TON testnet routes have distinct
+derivation inputs even though the chain supplying their light client is the same. -/
+def profiles (extended : Bool) : List (Nat × String × String) :=
+  [(1, "taira_eth_xor", "xor"), (2, "taira_bsc_xor", "xor"),
+   (4, "taira_ton_xor", "xor"), (6, "taira_ton_testnet_xor", "xor")] ++
+    (if extended then [(7, "taira_ton_testnet_kusd", "kusd")] else [])
+
+def registrations (c : EscrowContext) (extended : Bool) : List (Nat × AccountId) :=
+  (profiles extended).map fun r => (r.1, c.deriveAccount c.network r.2.1 r.2.2)
+
+/-- `nets` records the ordered registrations observed in the loop. The model projects the
+aggregate account and empty-route effects of a successful transaction. -/
+def inventoryOk (c : EscrowContext) (nets : List (Nat × AccountId)) : Bool :=
+  (founded c).any fun extended => decide (nets = registrations c extended)
+
 def checks (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) (w : World (GState P)) : List (Bool × Err) :=
   let s := w.fam
   [(s.genesis, .policy), (s.base.params.isNone, .alreadyExists), (s.maxValidators.isSome, .notFound),
    (s.maxValidators.all (fun m => decide (4 ≤ m ∧ m ≤ 31)), .policy), (s.paramsOk p, .policy),
    (nonce != 0, .malformed), (s.epochOk, .policy), (s.generationOk p, .policy),
+   (inventoryOk s.escrows nets, .policy),
    (nets.all (fun n => (s.base.routes.get n.1).isNone && !w.ledger.account n.2), .alreadyExists),
    (decide ((nets.map (·.1)).Nodup ∧ (nets.map (·.2)).Nodup), .malformed)]
 
@@ -78,6 +112,33 @@ theorem within (nets : List (Nat × AccountId)) (p : Params) (nonce : Nat) :
     (exec nets p nonce : Prog (GState P) Unit).Within { fam := true, registers := true } := by
   unfold exec; effects [checkAll_within, createAll_within]
 
+/-- A successful initialization has a resolved recipe comparison and the exact ordered
+registrations derived on this root. A failed lookup cannot select a default inventory. -/
+theorem selected_inventory {nets p nonce} {w w' : World (GState P)}
+    (h : (exec nets p nonce).run w = .ok ((), w')) :
+    ∃ extended, founded w.fam.escrows = some extended ∧
+      nets = registrations w.fam.escrows extended := by
+  have hc := ((ok_iff ..).1 h).1
+  have hi : inventoryOk w.fam.escrows nets = true :=
+    hc (inventoryOk w.fam.escrows nets, .policy) (by simp [checks])
+  simpa only [inventoryOk, Option.any_eq_true, decide_eq_true_eq] using hi
+
+/-- With both recipes compiled, only the SCCP and combined founding selections add KUSD. -/
+theorem exact_profiles {nets p nonce s t} {w w' : World (GState P)}
+    (h : (exec nets p nonce).run w = .ok ((), w'))
+    (hs : w.fam.escrows.sccp = some s) (ht : w.fam.escrows.combined = some t) :
+    nets = registrations w.fam.escrows
+      (decide (w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t)) := by
+  obtain ⟨extended, he, hn⟩ := selected_inventory h
+  have hsel : founded w.fam.escrows =
+      some (decide (w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t)) := by
+    by_cases ha : w.fam.escrows.selection = s
+    · simp [founded, hs, ha]
+    · simp [founded, hs, ht, ha]
+  rw [hsel] at he
+  rw [Option.some.inj he]
+  exact hn
+
 /-- The signed genesis block is the only authority, and SCCP is initialized once. -/
 theorem genesis_once {nets p nonce} {w w' : World (GState P)} (h : (exec nets p nonce).run w = .ok ((), w')) :
     w.fam.genesis = true ∧ w.fam.base.params = none ∧ w'.fam.base.params = some p ∧
@@ -95,13 +156,38 @@ theorem no_value {nets p nonce} {w w' : World (GState P)} (h : (exec nets p nonc
   (within nets p nonce).ledger_eq rfl rfl rfl rfl h
 
 isi "iroha.instruction.v1::sccp::InitializeSccpV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    InitializeSccpV1 => init::execute_initialize,", "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn execute_initialize(", "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn check_parameters(", "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn create_route_escrows("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    InitializeSccpV1 => init::execute_initialize,",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn execute_initialize(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/init.rs::pub fn check_parameters(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn create_route_escrows(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) const BASELINE_ROUTES:",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) const FOUNDATION_ROUTES:",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn create_escrows_for(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn escrow_account(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn is_sccp_foundation(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn sccp_foundation(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::fn compiled_recipe(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(crate) fn global_foundation(",
+    "crates/iroha_data_model/src/bridge/sccp.rs::pub const fn domain_id(",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_NETWORKS_V1:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_TON_XOR_V1:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const SCCP_ROUTE_ID_TAIRA_TON_TESTNET_KUSD_V1:",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub const fn route_id_for(",
+    "crates/iroha_data_model/src/sccp/registry.rs::pub fn empty(",
+    "crates/iroha_data_model/src/sccp/escrow.rs::pub const SCCP_XOR_ASSET_ID_TEXT:",
+    "crates/iroha_data_model/src/sccp/escrow.rs::pub const SCCP_KUSD_ASSET_ID_TEXT:",
+    "crates/iroha_data_model/src/sccp/escrow.rs::pub fn sccp_network_escrow_account_id_v1(",
+    "crates/iroha_data_model/src/sccp/escrow.rs::pub fn sccp_route_escrow_account_id_v1(",
+    "crates/iroha_data_model/src/sccp/escrow.rs::pub const fn sccp_route_asset_id_text("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
   authority := [genesis_once]
   conservation := [no_value]
-  invariant := [genesis_once]
+  invariant := [genesis_once, selected_inventory, exact_profiles]
 
 end Initialize
 
