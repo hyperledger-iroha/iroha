@@ -27,6 +27,7 @@ REBUILD = "Run scripts/build_norito_simulator.sh."
 CONFIGURATION = (
     "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
     ".cargo/config", ".cargo/config.toml", "scripts/build_norito_simulator.sh",
+    "scripts/norito_simulator_common.sh",
 )
 WALLET = {
     "wallet_runtime_authority": "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY",
@@ -75,7 +76,9 @@ def native_inputs(dep_info: Path) -> list[str]:
         raise ValueError(f"Cargo dependency file names no checkout sources: {dep_info}")
     # Cargo does not list patched crates that only registry crates depend on.
     vendored = git_paths("ls-files", "-z", "-co", "--exclude-standard", "--", "vendor")
-    inputs.update(name for name in vendored if (ROOT / name).is_file())
+    # SwiftPM sources in vendor are unrelated to the Rust archive. Keep any
+    # file Cargo explicitly named above, regardless of its extension.
+    inputs.update(name for name in vendored if not name.endswith(".swift") and (ROOT / name).is_file())
     return sorted(inputs)
 
 

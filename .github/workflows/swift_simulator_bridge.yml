@@ -12,6 +12,7 @@ on:
       - "crates/connect_norito_bridge/include/**"
       - "crates/connect_norito_bridge/module.modulemap.template"
       - "scripts/build_norito_simulator.sh"
+      - "scripts/norito_simulator_common.sh"
       - "scripts/norito_simulator_provenance.py"
       - "scripts/with_norito_simulator.sh"
       - "scripts/tests/swift_simulator_debug_test.py"
@@ -35,6 +36,7 @@ jobs:
       - name: Shell syntax
         run: |
           bash -n scripts/build_norito_simulator.sh
+          bash -n scripts/norito_simulator_common.sh
           bash -n scripts/with_norito_simulator.sh
       - name: Provenance, package selector and platform guards
         run: python3 -I -S -B scripts/tests/swift_simulator_debug_test.py

@@ -627,6 +627,12 @@ from a sibling application checkout, run
     -scheme App -destination 'platform=iOS Simulator,name=iPhone 16e'
 ```
 
+Several wrapper commands can use the same bridge at once. A rebuild takes
+exclusive access before Cargo starts and keeps it through the final checks.
+If another command holds an incompatible lock, retry when it finishes. A
+failed preflight restores the previous framework, or removes the rejected
+framework on a first build.
+
 The wrapper sets `MOBILE_SDK_IOS_SIMULATOR_DEBUG=1` and evaluates the ordinary
 manifest with `--manifest-cache none` before starting the command. Setting the
 variable alone can reuse a cached manifest after the checkout or files change.

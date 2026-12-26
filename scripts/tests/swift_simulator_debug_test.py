@@ -12,6 +12,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PROVENANCE = "scripts/norito_simulator_provenance.py"
+COMMON = "scripts/norito_simulator_common.sh"
+BUILDER = "scripts/build_norito_simulator.sh"
+WRAPPER = "scripts/with_norito_simulator.sh"
 MODULE_MAP = "crates/connect_norito_bridge/module.modulemap.template"
 WALLET = {
     "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY": "application-release-v1",
@@ -57,6 +60,7 @@ class ProvenanceTests(unittest.TestCase):
         ".gitignore": "target/\n", "Cargo.toml": "[workspace]\n", "Cargo.lock": "version = 4\n",
         "crates/bridge/Cargo.toml": "[package]\n", "crates/bridge/src/lib.rs": "pub fn native() {}\n",
         "crates/bridge/tests/native.rs": "#[test] fn native() {}\n", "certs/root.der": "root",
+        "vendor/nearby/Package.swift": "// SwiftPM\n",
         "vendor/patched/src/lib.rs": "pub fn patched() {}\n", "IrohaSwift/Sources/Client.swift": "// Swift\n",
     }
 
@@ -134,7 +138,8 @@ class ProvenanceTests(unittest.TestCase):
     def test_only_native_changes_require_a_rebuild(self):
         self.manifest()
         self.assertEqual(self.verify().returncode, 0)
-        for name in ("IrohaSwift/Sources/Client.swift", "crates/bridge/tests/native.rs", "target/generated.rs"):
+        for name in ("IrohaSwift/Sources/Client.swift", "vendor/nearby/Package.swift",
+                     "crates/bridge/tests/native.rs", "target/generated.rs"):
             self.write(name, "// edited")
         self.assertEqual(self.verify().returncode, 0)
         for name in ("crates/bridge/src/lib.rs", "crates/bridge/Cargo.toml", "certs/root.der", "Cargo.lock",
@@ -148,6 +153,16 @@ class ProvenanceTests(unittest.TestCase):
                 self.assertEqual(self.verify().returncode, 0)
         self.write(".cargo/config.toml", "[build]\n")
         self.assert_refused("was built: .cargo/config.toml.")
+
+    def test_cargo_inputs_and_shared_build_script_are_tracked(self):
+        source = "vendor/nearby/Package.swift"
+        write_dep_info(self.repo, self.dep_info, (source,))
+        self.manifest()
+        self.write(source, "// changed Cargo input")
+        self.assert_refused(f"was built: {source}.")
+        self.write(source, self.FILES[source])
+        self.write(COMMON, "# changed shared setup")
+        self.assert_refused(f"was built: {COMMON}.")
 
     def test_wallet_selection_must_match(self):
         self.manifest()
@@ -166,6 +181,108 @@ class ProvenanceTests(unittest.TestCase):
                 partial = {k: v for k, v in manifest.items() if k != field}
                 (self.framework / "NoritoBridge.artifacts.json").write_text(json.dumps(partial))
                 self.assert_refused("has no source or wallet record")
+
+
+@unittest.skipUnless(os.name == "posix", "requires Bash and flock")
+class PublicationTests(unittest.TestCase):
+    """Run both shell entry points with stand-ins for the native build tools."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name).resolve() / "local checkout"
+        for name in (BUILDER, WRAPPER, COMMON, PROVENANCE, MODULE_MAP):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, self.repo / name)
+        include = "crates/connect_norito_bridge/include"
+        shutil.copytree(ROOT / include, self.repo / include)
+        self.base = self.repo / "target/norito-simulator"
+        self.base.mkdir(parents=True)
+        self.framework = self.base / "NoritoBridge.xcframework"
+        tools = self.repo / "tools"
+        tools.mkdir()
+        # Avoid the Xcode python3 shim resolving the fixture SDK.
+        (tools / "python3").symlink_to(sys.executable)
+        self.env = dict(clean_environment(), **WALLET, PATH=f"{tools}:{os.environ['PATH']}")
+        for name, script in {
+            "git": 'if [[ "$1" == rev-parse ]]; then echo "fixture"; fi',
+            "xcrun": 'echo "fixture-sdk"',
+            "cargo": """
+                # Readers must be excluded before the first Cargo write.
+                if scripts/with_norito_simulator.sh 2>lock-error; then exit 1; fi
+                grep -q "bridge is in use" lock-error
+                touch cargo-ran
+                d="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/debug"
+                mkdir -p "$d"
+                echo "fixture" > "$d/libconnect_norito_bridge.a"
+                echo "lib.a: crates/connect_norito_bridge/include/NoritoBridge.h" > "$d/libconnect_norito_bridge.d"
+            """,
+            "xcodebuild": """
+                dest="${7}/ios-arm64-simulator"
+                mkdir -p "$dest"
+                cp -R "$5" "$dest/"
+                cp "$3" "$dest/"
+            """,
+            "swift": """
+                test "$MOBILE_SDK_IOS_SIMULATOR_DEBUG" = 1
+                test -z "${SDKROOT:-}"
+                if [[ ${FAIL_CHECK:-} == swift ]]; then exit 42; fi
+                if [[ ${FAIL_CHECK:-} == provenance ]]; then touch Cargo.lock; fi
+            """,
+        }.items():
+            tool = tools / name
+            tool.write_text("#!/bin/bash\nset -eu\n" + script + "\n")
+            tool.chmod(0o700)
+
+    def invoke(self, *args, **env):
+        return subprocess.run(args, cwd=self.repo, env=dict(self.env, **env),
+                              text=True, capture_output=True, timeout=30)
+
+    def test_failed_preflight_restores_previous_or_removes_first_build(self):
+        result = self.invoke(BUILDER, FAIL_CHECK="swift")
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertFalse(self.framework.exists())
+        self.framework.mkdir()
+        previous = self.framework / "previous"
+        previous.write_bytes(b"working bridge")
+        for check in ("swift", "provenance"):
+            with self.subTest(check=check):
+                result = self.invoke(BUILDER, FAIL_CHECK=check)
+                self.assertNotEqual(result.returncode, 0)
+                if check == "provenance":
+                    self.assertIn("native sources changed", result.stderr)
+                self.assertEqual(list(self.framework.iterdir()), [previous])
+                self.assertEqual(previous.read_bytes(), b"working bridge")
+                self.assertFalse(list(self.base.glob("stage.*")))
+        result = self.invoke(BUILDER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(previous.exists())
+        self.assertTrue((self.framework / "NoritoBridge.artifacts.json").is_file())
+
+    def test_writer_excludes_build_and_preflight_before_cargo(self):
+        import fcntl
+
+        descriptor = os.open(self.base, os.O_RDONLY)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        for command in (BUILDER, WRAPPER):
+            result = self.invoke(command)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("bridge is in use", result.stderr)
+        self.assertFalse((self.repo / "cargo-ran").exists())
+
+    def test_consumer_holds_shared_lock_through_command(self):
+        result = self.invoke(BUILDER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.repo / "cargo-ran").unlink()
+        result = self.invoke(WRAPPER, WRAPPER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.invoke(WRAPPER, BUILDER)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bridge is in use", result.stderr)
+        self.assertFalse((self.repo / "cargo-ran").exists())
+        result = self.invoke(BUILDER)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "requires Xcode")
@@ -190,7 +307,7 @@ class SimulatorDebugTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "local checkout"
             native_source = "crates/connect_norito_bridge/src/lib.rs"
-            for path in ("scripts/with_norito_simulator.sh", PROVENANCE, "IrohaSwift/Package.swift",
+            for path in (WRAPPER, COMMON, PROVENANCE, "IrohaSwift/Package.swift",
                          "Cargo.toml", "crates/connect_norito_bridge/Cargo.toml", native_source, MODULE_MAP):
                 (repo / path).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / path, repo / path)
