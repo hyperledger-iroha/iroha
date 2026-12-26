@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use iroha_payment::client::workflow_ledger::{
-    binding_for, signed_hash, signed_step, verified_account_identity,
+    binding_for, signed_hash, signed_step, verified_account_identity, verified_dispatch_identity,
 };
 pub(super) use iroha_payment::client::workflow_ledger::{
     decode_signed, decode_unsigned, signing_failure,
@@ -151,19 +151,12 @@ impl WorkflowLedger for AccountWorkflowContext {
         identity: &'a TransactionIdentityV1,
     ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
         Box::pin(async move {
-            let expected = verified_account_identity(
+            let expected = verified_dispatch_identity(
                 signed_transaction,
                 self.account.network_id(),
                 self.account.authority(),
+                identity,
             )?;
-            // Compare both raw digests. Constructing a typed hash from journal
-            // bytes first would normalize its marker bit and hide substitution.
-            if TransactionIdentityV1::from(expected) != *identity {
-                return Err(StepFailure::new(
-                    WorkflowErrorCode::NonCanonicalEncoding,
-                    "workflow identity differs from the signed transaction",
-                ));
-            }
             let payload = PreparedTransactionPayload {
                 bytes: Bytes::copy_from_slice(signed_transaction),
                 hash: expected.signed_transaction_hash,

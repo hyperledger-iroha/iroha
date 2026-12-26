@@ -864,8 +864,39 @@ directory~\cite{directorybinding}.
 
 An asset issuer can also require an active manifest and a grant covering
 the transfer. A matching denial overrides every grant. Otherwise the last
-matching grant determines the amount limit, if any%
+matching grant determines the amount limit, if any
+(Figure~\ref{fig:manifest-order})%
 ~\cite{assetbinding,manifestgrants}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=3.15cm,y=.84cm,
+    rule/.style={nxbox,minimum width=2.7cm,inner sep=3pt}]
+  \node[nxnote,anchor=east] at (-.55,1.3) {\textbf{Request}};
+  \node[rule] at (0,1.3) {\textbf{1. Allow X}\\Up to 100};
+  \node[rule] at (1,1.3) {\textbf{2. Deny Y}\\Any amount};
+  \node[rule] at (2,1.3) {\textbf{3. Allow all}\\Up to 50};
+  \node[nxnote] at (3,1.3) {\textbf{Result}};
+  \foreach \y/\amt/\result in {0/50/Passes,-1/51/Over limit} {
+    \node[nxnote,anchor=east] at (-.55,\y) {\amt\ X};
+    \draw[nxarrow] (-.48,\y) -- (2.54,\y);
+    \node[nxnote,fill=white] at (0,\y) {Limit 100};
+    \node[nxnote,fill=white] at (1,\y) {Skip};
+    \node[nxnote,fill=white] at (2,\y) {\textbf{Limit 50}};
+    \node[nxnote] at (3,\y) {\result};
+  }
+  \node[nxnote,anchor=east] at (-.55,-2) {1 Y};
+  \draw[nxarrow] (-.48,-2) -- (.69,-2);
+  \node[nxnote,fill=white] at (0,-2) {Skip};
+  \node[nxaccent,inner sep=3pt,text=nexusred] at (1,-2) {\textbf{Stop}};
+  \node[nxnote] at (2,-2) {Not reached};
+  \node[nxnote,text=nexusred] at (3,-2) {Denied};
+\end{tikzpicture}
+\caption{Three independent requests under one active manifest. The
+last grant lowers the limit for X to 50. The denial of Y ends the
+check before the general grant can apply.}
+\label{fig:manifest-order}
+\end{figure}
 
 \newpage
 \subsection{Multisignature Authorization}
@@ -1164,7 +1195,8 @@ Within each global block, direct transactions on lane~0 run first.
 Validators then process certified batches in order of lane identifier,
 lane height and position within the batch. Each certificate binds a
 batch to a committee, a lane incarnation and a global block. If that
-anchor is stale, the merge advances past the batch. Its transactions
+anchor is stale, the merge advances past the batch
+(Figure~\ref{fig:anchor-window}). Its transactions
 remain pending for a fresh proposal. Validators also skip duplicate and
 misrouted entries. Skipped entries incur no fee~\cite{nexusmerge}.
 
@@ -1192,6 +1224,31 @@ signers authorized to use the same balance. Lane~1 precedes lane~2 even
 though its local height is higher. The second payment fails for lack of
 funds. Fees are paid separately.}
 \label{fig:merge-order}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=2.28cm]
+  \node[nxnote,anchor=west] at (-.43,1.74) {\textbf{Global block height}};
+  \fill[nexuslight,rounded corners=2pt] (.56,-.49) rectangle (4.44,.49);
+  \draw[nxarrow] (-.39,0) -- (5.5,0);
+  \node[nxseat,fill=white,draw=nexusgray,text=nexusgray] at (0,0) {3};
+  \foreach \x in {1,...,4}
+    \node[nxseat] at (\x,0) {\the\numexpr\x+3\relax};
+  \node[nxseat,fill=nexusred] at (5,0) {8};
+  \node[nxnote] at (0,-.83) {Anchor};
+  \node[nxnote] at (2.5,-.83) {Four eligible heights};
+  \node[nxnote,text=nexusred] at (5,-.83) {\textbf{Stale}};
+  \draw[nexusgray] (1,.61) |- (4,.79) -- (4,.61);
+  \node[nxnote,above] at (2.5,.79) {Fresh through $3+4=7$};
+  \draw[nexusred,dashed] (4.5,-.54) -- (4.5,1.26);
+\end{tikzpicture}
+\caption{A public lane batch anchored at global height 3 has a
+four-block freshness window in this test. At height 8 the global
+root marks the lane block as merged but executes none of its
+transactions. The freshness check alone would still pass at height 7%
+~\cite{nexusmerge,laneanchortest}.}
+\label{fig:anchor-window}
 \end{figure}
 
 \clearpage
@@ -1715,10 +1772,40 @@ changed balances. Dotted paths omit the intervening tree levels.}
 
 An atomic cross-transaction (AXT) envelope records which data spaces
 and keys a contract declares and touches through \texttt{AXT\_BEGIN}
-and \texttt{AXT\_TOUCH}. At \texttt{AXT\_COMMIT} the host checks the
+and \texttt{AXT\_TOUCH}. The host checks read and write prefixes
+separately (Figure~\ref{fig:axt-prefixes}). At \texttt{AXT\_COMMIT} it checks the
 declaration and required proofs. The transfer verifier requires a
 witnessed transfer. Block admission rejects AXT envelopes containing
 remote spends~\cite{axttransfer,axtpolicy,axtblock}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[nxprefix/.style={nxbox,minimum width=3.4cm,inner sep=5pt},
+    nxkey/.style={nxnote,font=\ttfamily\footnotesize,anchor=west}]
+  \node[nxnote] at (0,1) {\textbf{Data space 5}};
+  \node[nxnote] at (5,1) {\textbf{Requested key}};
+  \node[nxnote] at (10,1) {\textbf{Prefix check}};
+  \node[nxprefix] (read) at (0,-.45) {\textbf{Read}\\\texttt{orders/}};
+  \node[nxprefix] (write) at (0,-2.25) {\textbf{Write}\\\texttt{ledger/}};
+  \foreach \op/\y/\good/\bad in {read/0/orders/payments,write/-1.8/ledger/orders} {
+    \node[nxkey] (yes) at (3.6,\y) {\textbf{\good/}1};
+    \node[nxkey] (no) at (3.6,\y-.9) {\bad/1};
+    \draw[nxarrow] (\op.east) -- ++(.68,0) |- (yes.west);
+    \draw[nxarrow] (\op.east) -- ++(.68,0) |- (no.west);
+    \draw[nexusgray] (7.07,\y) -- (8.63,\y);
+    \draw[nexusred,dashed] (7.07,\y-.9) -- (8.63,\y-.9);
+    \node[nxnote] at (10,\y) {Matches};
+    \node[nxnote,text=nexusred] at (10,\y-.9) {Rejected};
+  }
+  \draw[coverline] (-1.7,-1.35) -- (11.65,-1.35);
+\end{tikzpicture}
+\caption{Four alternative touches for the same AXT declaration.
+A read of \texttt{orders/1} matches the declared prefix. A write to
+that key fails because only \texttt{ledger/} is open for writes.
+The host test also rejects a read of \texttt{payments/1}%
+~\cite{axttouch,ivmhost}.}
+\label{fig:axt-prefixes}
+\end{figure}
 
 The prover masks private trace columns and leaves the public statement
 visible. Appendix~\ref{sec:air} explains the equations.
@@ -1741,7 +1828,8 @@ Contracts request typed operations called Iroha Special Instructions
 The host decodes the arguments, checks the balance scope and computes
 the gas charge. It queues the transfer under the contract's identity.
 The executor then checks that identity's authority to debit Alice
-(Figure~\ref{fig:contract-checks})~\cite{ivmhost,ivmtransfer}.
+(Figures~\ref{fig:contract-checks} and~\ref{fig:transfer-scope})%
+~\cite{ivmhost,ivmtransfer}.
 
 \begin{figure}[htbp]
 \centering
@@ -1762,6 +1850,28 @@ The executor then checks that identity's authority to debit Alice
 contract needs permission to transfer either this specific balance or
 any balance of the same asset definition.}
 \label{fig:contract-checks}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[balance/.style={nxbox,minimum width=2.85cm,inner sep=5pt}]
+  \filldraw[fill=nexuslight,draw=coverline,rounded corners=4pt]
+    (-2,-1) rectangle (5.75,1.26);
+  \node[nxnote] at (1.87,.85) {\textbf{Permission for asset definition X}};
+  \node[balance,fill=white,draw=nexusred,thick] (ax) at (0,-.18)
+    {\textbf{Alice}\\Asset X};
+  \node[balance,fill=white] at (3.76,-.18) {\textbf{Bob}\\Asset X};
+  \node[balance,fill=white,dashed] at (9,-.18) {\textbf{Alice}\\Asset Y};
+  \node[nxnote,align=center] at (9,.85) {Outside both grants};
+  \draw[nexusred] (ax.south) -- (0,-1.52) -- (.48,-1.52);
+  \node[nxnote,anchor=west,text=nexusred] at (.48,-1.52)
+    {Permission for Alice's X balance alone};
+\end{tikzpicture}
+\caption{Two alternative grants to a contract acting on customer
+balances. The outlined grant covers just one balance. The shaded
+grant covers both holders of X and leaves Y outside its scope.
+The executor still checks the contract's identity~\cite{ivmtransfer}.}
+\label{fig:transfer-scope}
 \end{figure}
 
 Given the same runtime, program, state and inputs, validators agree on
@@ -1822,7 +1932,30 @@ the amount under the same identity conflicts with a successful receipt.}
 After settlement, a recall request cannot reverse the transfer. The
 gateway records a \texttt{pacs.004} return report alongside the original
 payment. To verify a refund, the bank needs the receipt for a separately
-authorized payment in the reverse direction~\cite{isomapping}.
+authorized payment in the reverse direction
+(Figure~\ref{fig:iso-return})~\cite{isomapping}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[record/.style={nxbox,minimum width=4.45cm,inner sep=5pt}]
+  \foreach \x/\heading in {0/Incoming message,8.7/Recovered record}
+    \node[nxnote] at (\x,1.48) {\textbf{\heading}};
+  \node[record] (original) at (0,.48) {\texttt{pacs.008}\\USD 10 payment};
+  \node[record] (report) at (0,-1.36) {\texttt{pacs.004}\\USD 5 return report};
+  \node[record] (settled) at (8.7,.48) {\textbf{USD 10 settled}\\Original transaction hash};
+  \node[record,draw=nexusred!65,fill=nexusred!4] (linked) at (8.7,-1.36)
+    {\textbf{External report}\\No reverse transaction};
+  \draw[nxarrow] (original) -- (settled);
+  \draw[nxarrow] (report) -- (linked);
+  \draw[coverline,dashed] (4.35,-1.95) -- (4.35,1.07);
+  \node[nxnote,fill=white,align=center] at (4.35,-.44) {Gateway restart};
+  \draw[nxarrow,dashed] (report.north) -- node[nxnote,right] {Refers to} (original.south);
+\end{tikzpicture}
+\caption{The gateway recovers two linked records after a restart.
+The USD 5 report has no settlement time or transaction hash of its own.
+It leaves the original USD 10 payment intact~\cite{isoreturntest}.}
+\label{fig:iso-return}
+\end{figure}
 
 A connector that observes another chain follows that chain's finality
 and replay rules. An oracle signs its observation so the receiving
@@ -2054,9 +2187,34 @@ In a separate quota test the service reserves $D=2^{30}+1$ bytes,
 again billed as 2~GiB. For five blocks at $r=0.3$ and
 $s=0.1$, the fixed cost is
 $F=5(0.3+2\cdot0.1)=2.5$. With $Q=2.625$ and $e=0.125$ the
-remaining quota buys exactly one MiB of traffic. If previous reporting
-epochs used $0\le U\le 2^{20}M$ bytes, giving each slot $a$ bytes must
-keep $U+na\le 2^{20}M$. The largest equal allowance is
+remaining quota buys exactly one MiB of traffic
+(Figure~\ref{fig:lease-budget}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.64cm]
+  \node[nxnote,anchor=west] at (0,1.75) {\textbf{Service quota}\quad 2.625 units for five blocks};
+  \fill[nexusgray] (0,0) rectangle (12,.86);
+  \fill[nexuslight] (12,0) rectangle (20,.86);
+  \fill[nexusred] (20,0) rectangle (21,.86);
+  \foreach \i in {1,...,20} \draw[white,thick] (\i,0) -- (\i,.86);
+  \draw[nexusgray] (0,-.12) |- (12,-.31) -- (12,-.12);
+  \draw[nexusgray] (12,-.31) -- (20,-.31) -- (20,-.12);
+  \node[nxnote,align=center] at (6,-.92) {\textbf{Runtime}\\$5\times0.3=1.500$};
+  \node[nxnote,align=center] at (16,-.92) {\textbf{Storage}\\$5\times2\times0.1=1.000$};
+  \draw[nexusred] (20.5,.86) -- (20.5,1.42) -- (19.82,1.42);
+  \node[nxnote,anchor=east,text=nexusred] at (19.82,1.42)
+    {\textbf{Traffic}\quad 0.125 buys 1 MiB};
+\end{tikzpicture}
+\caption{Each cell represents 0.125 quota units. The fixed costs
+consume 20 of the 21 cells. The remaining cell buys one MiB for
+all three replicas together~\cite{leaseaccounting,leaseexamples}.}
+\label{fig:lease-budget}
+\end{figure}
+
+If previous reporting epochs used $0\le U\le 2^{20}M$ bytes, giving
+each slot $a$ bytes must keep $U+na\le 2^{20}M$. The largest equal
+allowance is
 \[
    a=\left\lfloor\frac{2^{20}M-U}{n}\right\rfloor
    \quad\text{bytes},\qquad
@@ -2141,6 +2299,38 @@ fixed (Figure~\ref{fig:release-route})~\cite{soracloudcontrol}.
 \caption{Both clients reach the same service through different hostnames.
 After the release, the same request path selects revision B for both.}
 \label{fig:release-route}
+\end{figure}
+
+Two requests can have the same hostname and path but select different
+handlers. In the preferences example, Torii uses the HTTP method to
+separate a local read from an update (Figure~\ref{fig:method-routing}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[verb/.style={nxbox,minimum width=1.7cm,inner sep=4pt},
+    handler/.style={nxbox,minimum width=4.6cm,inner sep=5pt}]
+  \node[nxnote] at (0,1.88) {\textbf{Method}};
+  \node[nxnote] at (4.45,1.88) {\textbf{Handler}};
+  \node[nxnote] at (10.25,1.88) {\textbf{Destination}};
+  \node[verb,fill=nexusgray,text=white] (get) at (0,.94) {\textbf{GET}};
+  \node[verb,fill=nexusgray,text=white] (put) at (0,-.94) {\textbf{PUT}};
+  \node[handler] (query) at (4.45,.94) {\texttt{preferences\_get}};
+  \node[handler] (update) at (4.45,-.94) {\texttt{preferences\_put}};
+  \node[handler] (read) at (10.25,.94) {\textbf{Local query}};
+  \node[handler,fill=nexusred!4,draw=nexusred!65] (mail) at (10.25,-.94)
+    {\textbf{Ordered mailbox}\\\texttt{user\_updates}};
+  \foreach \a/\b/\c in {get/query/read,put/update/mail} {
+    \draw[nxarrow] (\a) -- (\b);
+    \draw[nxarrow] (\b) -- (\c);
+  }
+  \draw[coverline] (-.85,0) -- (12.55,0);
+  \node[nxnote,fill=white] at (5.85,0)
+    {\texttt{portal.sora/api/v1/user/preferences}};
+\end{tikzpicture}
+\caption{One address serves two operations in the Torii routing test.
+The GET handler reads preferences locally. PUT selects the handler
+whose updates enter the service's ordered mailbox~\cite{toriihttproutes}.}
+\label{fig:method-routing}
 \end{figure}
 
 \clearpage
@@ -2553,7 +2743,29 @@ SORA Parliament governs the global root's runtime, settlement routes and
 validation fees. Each proposal type specifies which bodies must publish
 findings before the Policy Jury votes. A validation fee proposal, for
 example, requires findings from both the Monetary Policy Committee and
-the Financial Markets Authority~\cite{nexusgovernance}.
+the Financial Markets Authority
+(Figure~\ref{fig:fee-review})~\cite{nexusgovernance}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1.63cm]
+  \draw[nxarrow] (0,0) -- (8.77,0);
+  \foreach \body/\seatfill [count=\i from 0] in
+      {Rules/nexusgray,Agenda/nexusgray,Interest/nexusgray,Review/nexusgray,
+       Coordination/nexusgray,MPC/nexusred,FMA/nexusred, Oversight/nexusgray,
+       Policy Jury/nexusgray} {
+    \pgfmathtruncatemacro{\side}{1-2*mod(\i,2)}
+    \draw[coverline] (\i,0) -- (\i,.65*\side);
+    \node[nxseat,fill=\seatfill] at (\i,0) {\the\numexpr\i+1\relax};
+    \node[nxnote] at (\i,.93*\side) {\textbf{\body}};
+  }
+\end{tikzpicture}
+\caption{Required bodies for a validation fee proposal in protocol
+order. The Monetary Policy Committee (MPC) and Financial Markets
+Authority (FMA) occupy positions 6 and 7. The initial draw covers all
+nine bodies together~\cite{nexusgovernance}.}
+\label{fig:fee-review}
+\end{figure}
 
 \newpage
 \subsection{Selection and Decisions}
@@ -2748,7 +2960,8 @@ last block that needed it~\cite{upgrades}.
 \subsection{Emergency Containment}
 The global root can appoint separate primary and backup emergency panels.
 A containment order needs endorsements from at least two thirds of one
-panel, or more if its policy requires. Endorsements must be between
+panel, or more if its policy requires (Figure~\ref{fig:panel-threshold}).
+Endorsements must be between
 zero and 30 minutes old, inclusive. From the next block the order can close admission
 to an active definition or limit its use to completing
 existing work. Neither panel can install code or restrict governance,
@@ -2759,6 +2972,34 @@ renewal opens after $\lfloor T/2\rfloor$ milliseconds. It requires
 fresh endorsements and recorded progress on
 the review. At expiry the root restores the prior rules wherever Parliament
 has yet to replace the temporary restrictions~\cite{upgrades,upgradetimes}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.53cm,y=.75cm]
+  \foreach \x/\panel in {4/Primary panel,15/Backup panel,23/Threshold}
+    \node[nxnote] at (\x,1) {\textbf{\panel}};
+  \foreach \y/\primary/\backup/\verdict in {0/6/0/Met,-1/3/3/Short,-2/0/6/Met} {
+    \foreach \start/\votes in {0/\primary,11/\backup}
+      \foreach \i in {1,...,9} {
+        \ifnum\i>\votes
+          \draw[nexusgray!60] (\start+\i-1,\y) circle (4pt);
+        \else
+          \fill[nexusgray] (\start+\i-1,\y) circle (4pt);
+        \fi
+      }
+    \ifnum\primary=3
+      \node[nxnote,text=nexusred] at (23,\y) {\textbf{\verdict}};
+    \else
+      \node[nxnote] at (23,\y) {\verdict};
+    \fi
+  }
+  \draw[coverline] (9.5,.41) -- (9.5,-2.41);
+\end{tikzpicture}
+\caption{Each row shows six fresh endorsements, one per filled seat.
+With a threshold of six on each nine-member panel, splitting them
+three and three leaves both panels short~\cite{upgrades}.}
+\label{fig:panel-threshold}
+\end{figure}
 
 \newpage
 \subsection{Stake and Funded Rewards}
@@ -2845,8 +3086,34 @@ The same largest-remainder rule divides the rest by eligible stake.
 If no stake qualifies, the validator receives the entire group share.
 In a test with 100 units, a 10\% commission and stakes of 1 for the
 operator and 9 for the nominator, the operator earns $10+9=19$ and
-the nominator earns 81. A beneficiary can claim the accumulated credit
+the nominator earns 81 (Figure~\ref{fig:beneficiary-split}).
+A beneficiary can claim the accumulated credit
 once it reaches the policy minimum~\cite{rewardallocation,rewardreserve}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=.136cm]
+  \fill[nexusgray] (0,0) rectangle (10,.78);
+  \fill[nexusred] (10,0) rectangle (19,.78);
+  \fill[nexuslight] (19,0) rectangle (100,.78);
+  \foreach \x in {10,19,...,91}
+    \draw[white,thick] (\x,0) -- (\x,.78);
+  \node[nxnote,text=white] at (5,.39) {\textbf{10}};
+  \node[nxnote,text=white] at (14.5,.39) {\textbf{9}};
+  \foreach \x in {23.5,32.5,...,95.5}
+    \node[nxnote] at (\x,.39) {9};
+  \draw[nexusgray] (0,-.1) |- (100,-.27) -- (100,-.1) (19,-.1) -- (19,-.27);
+  \node[nxnote] at (9.5,-.62) {\textbf{Operator 19}};
+  \node[nxnote] at (59.5,-.62) {\textbf{Nominator 81}};
+  \node[nxnote,anchor=east] at (10,1.17) {Commission};
+  \draw[nexusred] (14.5,.78) |- (18,1.17);
+  \node[nxnote,anchor=west,text=nexusred] at (18,1.17) {Operator's stake share};
+\end{tikzpicture}
+\caption{The operator takes 10 units of commission first. The remaining
+90 units form ten equal shares of 9. One goes to the operator and nine
+to the nominator~\cite{rewardallocation}.}
+\label{fig:beneficiary-split}
+\end{figure}
 
 \section{Offline Payments with KAGEMUSHA}
 \label{sec:offline}
@@ -3040,9 +3307,35 @@ During ordinary operation the local gap satisfies
 Within one epoch, applying block $a$ supplies the configuration for
 block $a+2$. To advance further, the node must apply another block.
 At the last height $B$ of an epoch, the node must apply $B$ before it
-can enter $B+1$ under the next committee. The bound concerns a single
+can enter $B+1$ under the next committee
+(Figure~\ref{fig:height-window}). The bound concerns a single
 node. The network can be much farther ahead of a disconnected
 node~\cite{sumeragi,irohaformal}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=3.45cm,y=1.13cm,
+    slot/.style={nxbox,minimum width=3.05cm,minimum height=.84cm,inner sep=3pt},
+    ready/.style={slot,fill=nexusgray,draw=nexusgray,text=white}]
+  \node[nxnote,anchor=east] at (-.55,1) {\textbf{Certified to 3}};
+  \foreach \x/\applied/\gap in {0/1/2,1/2/1,2/3/0}
+    \node[nxnote,align=center] at (\x,1)
+      {\textbf{Applied to \applied}\\Gap \gap};
+  \node[nxnote,anchor=east] at (-.55,0) {Same epoch at 4};
+  \node[nxnote,anchor=east] at (-.55,-1) {New epoch at 4};
+  \foreach \y in {0,-1} {
+    \node[slot] at (0,\y) {Wait};
+    \node[ready] at (2,\y) {Ready for 4};
+  }
+  \node[ready] at (1,0) {Ready for 4};
+  \node[slot,draw=nexusred!65,fill=nexusred!4,text=nexusred] at (1,-1) {Wait for block 3};
+\end{tikzpicture}
+\caption{When can this node enter height 4? In the middle column it
+has applied block 2. That suffices within an epoch. If block 3 ends
+the epoch, the node must also apply block 3 to establish the next
+committee~\cite{sumeragi,epochboundary}.}
+\label{fig:height-window}
+\end{figure}
 
 After a restart, the node restores its certified history and applies
 outstanding work before accepting writes that depend on it. The bank
@@ -3857,6 +4150,7 @@ while leaving 20\% of the byte budget unused.}
 \end{figure}
 
 \clearpage
+\setstretch{1.17}
 \section{Security Proofs for FASTPQ}
 \label{sec:fastpq-security}
 \subsection{What the Two Proofs Establish}
@@ -3902,10 +4196,10 @@ for the analysis and a requested missing symbol causes rejection.
 \end{tabularx}
 \end{center}
 
-In the noninteractive experiment we model the typed digest and tape
-functions as independent random oracles. Section~\ref{sec:fastpq-results}
-gives bounds for a specified query budget. These are mathematical
-claims about the model. Applying them to SHA3-256 and SHAKE256 or
+We model the digest and tape functions as independent random oracles
+on the profile's bounded input spaces. All initial advice is independent
+of their tables. Section~\ref{sec:fastpq-results} gives bounds at a
+specified query budget. Applying them to SHA3-256 and SHAKE256 or
 equating the AIR with the intended ledger operation requires separate
 evidence~\cite{fastpqparams,fastpqready,irohaformal}.
 
@@ -3936,16 +4230,19 @@ $\max(3,\lceil\sqrt\rho/(\tau-\sqrt\rho)\rceil)=3$. Taking $u=3+1/2$ gives
  B=n\,\frac{2u^5+3u\gamma\rho}{3\rho^{3/2}}+\frac{u}{\sqrt\rho}
    < 2^{20} n \le 2^{43}.
 \]
+For the upper estimate use $1/\sqrt\rho<12$, $u=7/2$ and $n\le2^{23}$.
 We apply the contrapositive. Without such a common set, at most
 $m2^{43}$ scalars can make the sum agree that often.
 
 \textbf{How many candidate traces must we consider?}
-List all tuples of degree-below-$d$ polynomials agreeing with a
+List all tuples of polynomials of degree below $d$ agreeing with a
 committed row word on at least $L/6$ points. There are at most 12,
 even if we include the joined word in the tuple. Otherwise take 13.
 Let $J$ count how many match at a uniform point of $D$. Two different
 tuples agree on at most $d-1$ points, by a coordinate in which they differ.
-Nonnegative variance would give
+Each tuple contributes at least $1/6$ to $\mathrm{E}[J]$. Counting ordered
+pairs gives $\mathrm{E}[J(J-1)]\le13\cdot12(d-1)/L$. Nonnegative variance
+would then give
 \[
  \frac{13}{6}\left(\frac{13}{6}-1\right)
  \le (\mathrm{E}[J])^2-\mathrm{E}[J]
@@ -4027,7 +4324,10 @@ invariant under
 \[
  \mu_{i+1}(y)=\nu(y)\,\mathbf 1\{f_{i+1}(y)=v_\beta(y)\}.
 \]
-Each unit of surviving mass still represents one original start.
+For example, suppose three of the sixteen positions in a first-round
+fiber survive. They contribute $3/L$ to the next point. A matching
+answer keeps all $3/L$, and a mismatch removes it all. This counts
+starts even after they have merged.
 The verifier checks every incoming equality at a shared fiber, including
 the coordinate it reconstructs from the preceding round%
 ~\cite{fastpqengine,q77paths}.
@@ -4104,7 +4404,7 @@ Use one partial table across all contexts. Flag it if two different
 inputs to the same oracle have the same output. Otherwise every
 recorded output has at most one preimage in that table.
 
-Start at an entry $G_i(c,\sigma_{i-1})$. Look up $\sigma_{i-1}$
+Start at an entry $G_i(c,\sigma_{i-1})$. For $i>1$ look up $\sigma_{i-1}$
 backwards as a chain digest, then look up its complete preceding tape
 in $G_{i-1}$. Continue to the zero anchor, checking the context, tags,
 rounds and decoding. A missing chain link gives no prefix. For each
@@ -4167,7 +4467,9 @@ cell's flag. Splitting $v$ into its two orthogonal components gives
  \|[\Pi,J]\|=2\sqrt{a(1-a)}\le\sqrt{2\delta},\qquad
  \|[\Pi,JD_\chi J]\|\le 2\sqrt{2\delta}.
 \]
-Here $[A,B]=AB-BA$ and $D_\chi$ commutes with $\Pi$. The bound holds
+Indeed the two off-diagonal blocks of $[\Pi,J]$ each have norm
+$2\|\Pi v\|\,\|(I-\Pi)v\|$. Here $[A,B]=AB-BA$ and $D_\chi$
+commutes with $\Pi$. The bound holds
 on the direct sum of all these blocks. Each query adds at most one
 occupied cell, so before each query there are at most $t-1$ others.
 Intermediate computation leaves the table alone. Starting with zero
@@ -4250,7 +4552,10 @@ $\omega$ has order $N>77$. Set
  h(X)=\prod_{s\in S\setminus\{y\}}(X-s)\in F[X].
 \]
 Then $\deg h\le161$ and $h(x)h(y)\ne0$. Translating all pads by
-$h\,w$ for $w\in F^{301}$ changes only row $y$ within $S$. Only the
+$h\,w$ for $w\in F^{301}$ changes only row $y$ within $S$. This choice
+also covers $x$ outside $S$ when all 162 interpolation conditions are
+in use. We vary an undisclosed shifted row instead of asking the mask
+to interpolate a 163rd point. Only the
 total at $\omega^{-1}y$ can constrain this change. With the current
 row fixed, the hash transitions are affine in the private next cells,
 as are the packed inputs and carry equations. Public selectors and
@@ -4324,15 +4629,16 @@ between hidden leaves or between guesses is needed.
 proof requests, with no intervening observer queries during a reply.
 Count all oracle reads in a budget $t$ including preprocessing, earlier
 real prover calls, verification and subsequent observations. Fresh pads
-are private to each attempt. In the programmable random-oracle model
-the difference in any observer's acceptance probabilities, even with
-quantum oracle access, is at most
+are private to each attempt. In the programmable random-oracle model,
+even a quantum observer can distinguish real replies from the
+simulation with advantage at most
 \[
  \min\left\{1,\ m\left(272\sqrt{t/k}
        +2t\sqrt{(1+40L)/k}+\epsilon_{\rm abort}\right)\right\}.
 \]
-Here $\epsilon_{\rm abort}$ bounds sampling failure for one independent
-attempt. We compute it in Section~\ref{sec:fastpq-results}.
+Advantage is the absolute difference in probabilities of outputting one.
+Section~\ref{sec:fastpq-results} bounds the sampling failure probability
+$\epsilon_{\rm abort}$ for one independent attempt.
 
 \textbf{Simulator.} Read the public first tape at the zero anchor.
 Sample the remaining tapes independently, matching the finite decoder
@@ -4465,6 +4771,7 @@ consistency and equality of fixed-view counts under their hypotheses%
 ~\cite{irohaformal,q77fixed,q77paths}.
 
 \clearpage
+\setstretch{1.08}
 \section{Guide to the Sources}
 The links to Hyperledger Iroha source files point to revision
 \texttt{c8466f0406e3}. The project documentation covers client integration

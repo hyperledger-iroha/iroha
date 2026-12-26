@@ -242,6 +242,28 @@ fn public_routes_stay_below_the_torii_gateway_mount() {
 }
 
 #[test]
+fn route_prefix_is_required_for_public_and_internal_routes() {
+    let mut service = sample_service(Vec::new());
+    for visibility in [
+        SoraRouteVisibilityV1::Public,
+        SoraRouteVisibilityV1::Internal,
+    ] {
+        for prefix in ["", " \t"] {
+            let route = service.route.as_mut().expect("sample route");
+            route.visibility = visibility;
+            route.path_prefix = prefix.to_owned();
+            assert_eq!(
+                service.validate(),
+                Err(SoracloudManifestError::EmptyField {
+                    manifest: "sora service manifest",
+                    field: "route.path_prefix",
+                })
+            );
+        }
+    }
+}
+
+#[test]
 fn inrou_containers_may_not_require_undelivered_materials() {
     let mut container = sample_container();
     container.runtime = SoraContainerRuntimeV1::Inrou;

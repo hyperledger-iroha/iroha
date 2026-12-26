@@ -20,7 +20,6 @@ from iroha_python.validator_staking import (
     decode_staking_preparation_frame_v1,
 )
 
-_U64_MAX = (1 << 64) - 1
 # RFC 8032 test 1 public key.
 _ED25519_KEY = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
 _PATH = Path(__file__).resolve().parents[3] / "fixtures/validator_staking/preparation_v1.tsv"
@@ -83,7 +82,7 @@ def _nomination(**changes):
         {
             **terms,
             "validator": _custody(),
-            "delegation": StakingDelegationTermsV1(_U64_MAX, 0),
+            "delegation": StakingDelegationTermsV1(commission_bps=0),
             **changes,
         },
     )
@@ -97,7 +96,7 @@ def _nomination(**changes):
             register,
             "direct_registration",
             {
-                "delegation": StakingDelegationTermsV1(_U64_MAX, 525),
+                "delegation": StakingDelegationTermsV1(commission_bps=525),
                 "metadata": {"purpose": "sdk-fixture"},
             },
         ),
@@ -202,33 +201,62 @@ def _other_definition():
     return asset_definition_id_from_bytes(bytes(raw))
 
 
-def test_nominations_restate_covering_terms_and_self_bonds_never_change_them():
+def test_nominations_restate_commission_and_self_bonds_never_change_it():
     prepared, terms = _nomination()
     assert bond(prepared, **terms).name == "BondPublicLaneStake"
     with pytest.raises(ValueError, match="requires the validator's exact delegation terms"):
         bond(prepared, **{**terms, "delegation": None})
-    # 1000 XOR is 10^12 minor units.
-    exact = StakingDelegationTermsV1(10**12, 0)
-    assert exact.covers(KotodamaQuantity("1000"))
-    bond(prepared, **{**terms, "delegation": exact})
-    with pytest.raises(ValueError, match="exceeds the signed delegation limit"):
-        bond(prepared, **{**terms, "delegation": StakingDelegationTermsV1(10**12 - 1, 0)})
-    prepared, terms = _case("bond", delegation=exact)
+    prepared, terms = _case("bond", delegation=StakingDelegationTermsV1(0))
     with pytest.raises(ValueError, match="self-bond cannot change"):
         bond(prepared, **terms)
 
 
-def test_delegation_terms_are_exact_integers_and_own_their_metadata_keys():
-    for limit in (0, -1, 1 << 64, True, 1.0, "1"):
-        with pytest.raises(ValueError, match="delegation limit"):
-            StakingDelegationTermsV1(limit, 0)
-    for commission in (-1, 10_000, True, 1.0):
+def test_nomination_can_exceed_u64_minor_units():
+    prepared, terms = _nomination()
+    amount = KotodamaQuantity("18446744073.709551616")
+    operation = replace(prepared.request.operation, amount=amount)
+    prepared = replace(
+        prepared,
+        request=replace(prepared.request, operation=operation),
+        plan=replace(prepared.plan, amount=amount),
+    )
+    instruction = bond(prepared, **{**terms, "amount": amount})
+    assert bytes(instruction.to_instruction().to_norito_bytes()) == instruction.to_norito_bytes()
+
+
+def test_delegation_metadata_distinguishes_zero_commission_from_self_stake_only():
+    from iroha_python.staking_instructions import _signed_metadata
+
+    metadata = {"purpose": "nomination"}
+    for rate in (0, 9999):
+        assert _signed_metadata(metadata, StakingDelegationTermsV1(rate)) == {
+            "purpose": "nomination",
+            "operator_commission_bps": rate,
+        }
+    assert _signed_metadata(metadata, None) == {"purpose": "nomination"}
+    assert metadata == {"purpose": "nomination"}
+
+
+def test_delegation_terms_require_only_an_exact_commission():
+    with pytest.raises(TypeError):
+        StakingDelegationTermsV1()
+    with pytest.raises(TypeError):
+        StakingDelegationTermsV1(limit_xor_minor=1, commission_bps=0)
+    for commission in (-1, 10_000, True, 1.0, "0", None):
         with pytest.raises(ValueError, match="operator commission"):
-            StakingDelegationTermsV1(1, commission)
+            StakingDelegationTermsV1(commission)
+
+
+def test_builders_refuse_reserved_delegation_fields():
+    for build, (prepared, terms) in (
+        (register, _case("direct_registration")),
+        (bond, _nomination()),
+    ):
+        for key in ("delegation_limit_xor_minor", "operator_commission_bps"):
+            for value in (1, 0, None):
+                with pytest.raises(ValueError, match="reserved delegation fields"):
+                    build(prepared, **terms, metadata={key: value})
     prepared, terms = _case("bond")
-    for key in ("delegation_limit_xor_minor", "operator_commission_bps"):
-        with pytest.raises(ValueError, match="cannot restate delegation terms"):
-            bond(prepared, **terms, metadata={key: 1})
     with pytest.raises(TypeError, match="metadata must be a mapping"):
         bond(prepared, **terms, metadata=[("purpose", "x")])
     with pytest.raises(TypeError, match="delegation must be"):

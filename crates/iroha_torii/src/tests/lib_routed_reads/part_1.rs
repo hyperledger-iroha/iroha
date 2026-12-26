@@ -104,7 +104,7 @@ fn torii_explicit_lane_route_rejects_inactive_autoscale_range_lane() {
     let authority = routed_read_test_account(0x7e);
     let mut app = mk_app_state_for_tests_with_world(world_with_account(&authority));
     let (inactive_lane, _) = configure_corrupt_inactive_autoscale_range_route_for_test(&mut app);
-    let err = torii_route_for_lane_id(app.as_ref(), inactive_lane)
+    let err = torii_route_for_public_lane_id(app.as_ref(), inactive_lane)
         .expect_err("explicit lane routing must not expose inactive autoscale-range lanes");
     let Error::PushIntoQueue { source, .. } = err else {
         panic!("inactive explicit lane routing should report route unavailability");
@@ -145,6 +145,80 @@ fn public_lane_route_rejects_restricted_selector_like_absent() {
         torii_route_for_public_lane_id(app.as_ref(), LaneId::SINGLE).is_ok(),
         "the active public lane remains addressable",
     );
+}
+#[tokio::test]
+async fn public_lane_reads_bind_visible_selector_and_data_space_on_local_and_proxy_paths() {
+    let account = routed_read_test_account(0x79);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world_and_nexus(
+        world_with_account(&account),
+        crate::tests_runtime_handlers::private_ingress_nexus_for_test(),
+    );
+    let (lane, space) = configure_private_ingress_routes_for_test(&mut app);
+    let restricted = RoutingDecision::new(lane, space);
+    let public = torii_route_for_public_lane_id(&app, LaneId::SINGLE).unwrap();
+    let other = torii_route_for_public_lane_id(&app, LaneId::new(1)).unwrap();
+    let stale = RoutingDecision::new(public.lane_id, other.dataspace_id);
+    let path = |route: RoutingDecision| vec![route.lane_id.as_u32().to_string()];
+    let rewards = encode_torii_proxy_query(&routing::PublicLaneRewardsQueryParams {
+        account: Some(account.to_string()),
+        asset_id: None,
+    })
+    .unwrap();
+    for (endpoint, query) in [
+        (ToriiReadEndpointV1::NexusPublicLaneValidators, None),
+        (ToriiReadEndpointV1::NexusPublicLaneStake, None),
+        (ToriiReadEndpointV1::NexusPublicLaneRewards, rewards),
+    ] {
+        for via in ["local", "proxy"] {
+            let request = |hint, args| {
+                torii_read_request(
+                    endpoint,
+                    ToriiFanoutRouteScopeV1::AllDataspaces,
+                    hint,
+                    args,
+                    query.clone(),
+                    Vec::new(),
+                )
+            };
+            for (route, hint, args) in [
+                (public, public, path(other)),
+                (restricted, restricted, path(restricted)),
+                (stale, stale, path(public)),
+                (public, other, path(public)),
+                (public, public, Vec::new()),
+                (public, public, [path(public), path(other)].concat()),
+            ] {
+                let read = request(hint, args);
+                let response = if via == "proxy" {
+                    execute_incoming_torii_read_request_locally_bounded(&app, read, route).await
+                } else {
+                    execute_torii_read_request_locally(&app, read, route, via).await
+                };
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "{via} {endpoint:?}"
+                );
+                assert!(!response.headers().contains_key("x-iroha-route-lane-id"));
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("x-iroha-route-dataspace-id")
+                );
+            }
+            let read = request(other, path(other));
+            let response = if via == "proxy" {
+                execute_incoming_torii_read_request_locally_bounded(&app, read, other).await
+            } else {
+                execute_torii_read_request_locally(&app, read, other, via).await
+            };
+            assert_eq!(response.status(), StatusCode::OK, "{via} {endpoint:?}");
+            assert_eq!(response.headers()["x-iroha-routed-by"], via);
+            assert_eq!(response.headers()["x-iroha-route-lane-id"], "1");
+            assert_eq!(response.headers()["x-iroha-route-dataspace-id"], "1");
+            assert_eq!(response_json(response).await["lane_id"].as_u64(), Some(1));
+        }
+    }
 }
 #[test]
 fn torii_fanout_route_discovery_excludes_inactive_autoscale_range_lane() {

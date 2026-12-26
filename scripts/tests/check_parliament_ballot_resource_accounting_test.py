@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from parliament_ballot_measurement import measured_tool_digest
+from parliament_ballot_measurement import measured_tool_digest, source_delta
 
 SCRIPT = Path(__file__).resolve().parents[1] / "check_parliament_ballot_resource_accounting.py"
 sys.path.insert(0, str(SCRIPT.parent))
@@ -78,7 +78,9 @@ def measured_source_identity():
                 or path.endswith(".rs") and path.startswith(MODULE.SOURCE_DIRECTORIES)}
     assert len(measured) == 92
     scope = json.loads((EVIDENCE / "codec-scope.json").read_bytes())
-    delta = {**scope["updated_sha256"], **scope["additional_sha256"]}
+    revision = source_delta()
+    delta = {**scope["updated_sha256"], **scope["additional_sha256"],
+             **revision["updated_sha256"], **revision["additional_sha256"]}
     files = current["files"]
     changed = {path for path in measured.keys() | files.keys() if measured.get(path) != files.get(path)}
     assert changed == (delta.keys() & (measured.keys() | files.keys())) | {"Cargo.lock"}
@@ -87,7 +89,7 @@ def measured_source_identity():
     retained = (EVIDENCE / lock["retained_copy"]).read_bytes()
     assert sha256(retained) == lock["measured_sha256"] == measured["Cargo.lock"]
     assert MODULE.locked_dependency_closure(retained.decode()) == lock["measured_packages"]
-    assert current["locked_packages"] == lock["locked_packages"]
+    assert current["locked_packages"] == revision["locked_packages"]
     return sha256(json.dumps(measured, sort_keys=True, separators=(",", ":")).encode())
 
 
@@ -520,16 +522,35 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         lock = scope["lockfile"]
         assert sources.pop("Cargo.lock") == lock["measured_sha256"]
         assert measured_source_identity() == json.loads((folder / "charged-peaks.json").read_bytes())["source_sha256"]
-        # The derive split added one workspace crate. Nothing else that the
-        # ballot crates can reach resolves differently from the timed build.
+        # Replay the historical derive split on its own inputs. The new
+        # resolution also changes registry versions and Windows dependencies.
         assert lock["locked_packages"]["packages"] == lock["measured_packages"]["packages"] + 1
-        resolved = (MODULE.ROOT / "Cargo.lock").read_text()
+        retained = (folder / lock["retained_copy"]).read_text()
+        resolved = retained
+        for owner in ("norito_derive", "iroha_schema_derive"):
+            anchor = f'name = "{owner}"\nversion = "2.0.0-rc.2.0"\ndependencies = [\n'
+            assert retained.count(anchor) == 1
+            resolved = resolved.replace(anchor, anchor + ' "norito_derive_syntax",\n')
+        resolved += (
+            '\n[[package]]\nname = "norito_derive_syntax"\nversion = "2.0.0-rc.2.0"\n'
+            'dependencies = ["proc-macro2", "quote", "syn 3.0.9"]\n')
+        assert MODULE.locked_dependency_closure(resolved) == lock["locked_packages"]
         assert MODULE.locked_dependency_closure(
             resolved.replace(' "norito_derive_syntax",\n', "")) == lock["measured_packages"]
+        revision = source_delta()
+        assert MODULE.locked_dependency_closure((MODULE.ROOT / "Cargo.lock").read_text()) == revision["locked_packages"]
+        assert revision["locked_packages"] != lock["locked_packages"]
+        for relative, expected in revision["updated_sha256"].items():
+            assert sources[relative] != expected
+            sources[relative] = expected
+        assert sources.keys().isdisjoint(revision["additional_sha256"])
+        sources.update(revision["additional_sha256"])
+        assert len(sources) == 197
         for relative, expected in sources.items():
             assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
         encoded = (json.dumps(MODULE.report(), indent=2, sort_keys=True) + "\n").encode()
-        assert hashlib.sha256(encoded).hexdigest() == scope["logical_accounting_sha256"]
+        assert hashlib.sha256(encoded).hexdigest() == revision["logical_accounting_sha256"]
+        assert revision["logical_accounting_sha256"] != scope["logical_accounting_sha256"]
         assert scope["logical_accounting_sha256"] != update["logical_accounting_sha256"]
     elif edition == "optimized":
         # Freeze the prior receipt. Its workspace manifest predates the payment split.

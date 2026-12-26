@@ -14,6 +14,9 @@ comparator and two substitution controls. All fixture, aggregate and closing
 assessment processes completed with known exit 0; no retry or partial case was
 used to complete the census.
 
+The [receipt](receipt.json) identifies the aggregate checksum list, postcheck
+and provenance correction for the local review files.
+
 The aggregate (`.codex/parliament-native-profile-remaining-sha3-review-successor-aggregate1-20261019/aggregate.json`)
 and distinct closing postcheck (`.codex/parliament-native-profile-remaining-sha3-review-successor-assessment-capture1-20261019/run/POSTCHECK.json`)
 bind the exact ordered captures, source archives, process/start/invocation records,

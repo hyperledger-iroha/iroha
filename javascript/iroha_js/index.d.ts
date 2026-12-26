@@ -5114,6 +5114,348 @@ export function buildParliamentTransitionDraftRequestV1(
   governanceAttemptId: string,
   transition: ParliamentLifecycleTransitionV1,
 ): ParliamentTransitionDraftRequestV1;
+/** The transitions in which a member acts for their own seat or invitation. */
+export type ParliamentMemberTransitionV1 =
+  | {
+      transition: "RecordInvitationResponse";
+      payload: {
+        election_attempt_id: string;
+        body: ParliamentBodyNameV1;
+        decision: { decision: "Accept" | "Decline"; details?: null };
+      };
+    }
+  | {
+      transition: "RecordAttemptAbsence";
+      payload: { body_instance_id: string; assignment_id: string };
+    }
+  | {
+      transition: "EndorsePublicFinding";
+      payload: { body_instance_id: string; result_root: ReadonlyArray<number> | Buffer };
+    };
+/** The canonical payloads of `ParliamentMemberTransitionV1`. */
+export type ParliamentMemberTransitionJsonV1 =
+  | {
+      transition: "RecordInvitationResponse";
+      payload: {
+        election_attempt_id: string;
+        body: ParliamentBodyNameV1;
+        decision: { decision: "Accept" | "Decline"; details: null };
+      };
+    }
+  | {
+      transition: "RecordAttemptAbsence";
+      payload: { body_instance_id: string; assignment_id: string };
+    }
+  | {
+      transition: "EndorsePublicFinding";
+      payload: { body_instance_id: string; result_root: number[] };
+    };
+/** Committed ledger time behind one governance read. Heights and times are decimal strings. */
+export interface GovernanceLedgerClockV1 {
+  readonly current_height: string;
+  readonly current_block_timestamp_ms: string;
+  readonly target_block_time_ms: string;
+}
+/** Options of one page of a governance read. */
+export interface GovernancePageOptionsV1 extends RequiredCanonicalRequestOptions {
+  /** Rows to return, from 1 to 50. The node's default is 25. */
+  limit?: number;
+  /** `next_cursor` of the page before. */
+  cursor?: string;
+}
+export type GovernanceReferendumCreationRefusalV1 =
+  | "FEATURE_NOT_ACTIVE"
+  | "PLAIN_VOTING_DISABLED"
+  | "CITIZENSHIP_REQUIRED"
+  | "ACTIVE_REFERENDUM_EXISTS";
+export interface GovernanceReferendumCreationV1 {
+  readonly available: boolean;
+  readonly refusal: GovernanceReferendumCreationRefusalV1 | null;
+  readonly active_referendum_id: string | null;
+  readonly earliest_start_height: string;
+  readonly latest_start_height: string;
+  readonly minimum_window_blocks: string;
+  readonly maximum_window_blocks: string;
+  readonly title_max_bytes: number;
+  readonly question_max_bytes: number;
+}
+export interface GovernanceReferendumTallyV1 {
+  readonly approve: string;
+  readonly reject: string;
+  readonly abstain: string;
+  readonly ballots: string;
+}
+export type GovernanceBallotRefusalV1 =
+  | "PLAIN_VOTING_DISABLED"
+  | "NOT_OPEN_YET"
+  | "CLOSED"
+  | "CITIZENSHIP_REQUIRED"
+  | "BALLOT_PERMISSION_REQUIRED"
+  | "BALLOT_SLASHED"
+  /** The ledger retains as many public ballots as it can, over all referenda and citizens. */
+  | "BALLOT_CAPACITY_REACHED";
+export interface GovernanceReferendumRowV1 {
+  readonly referendum_id: string;
+  readonly origin: "CITIZEN" | "STANDALONE";
+  readonly mode: "PLAIN" | "ZK";
+  readonly status: "PROPOSED" | "OPEN" | "CLOSED";
+  readonly start_height: string;
+  readonly end_height: string;
+  readonly proposal: {
+    readonly proposer: string;
+    readonly title: string;
+    readonly question: string;
+    readonly details_digest: string | null;
+    readonly created_at_height: string;
+  } | null;
+  readonly policy: {
+    readonly asset_definition_id: string;
+    readonly asset_scale: number;
+    readonly conviction_step_blocks: string;
+    readonly max_conviction: string;
+    readonly approval_threshold_numerator: string;
+    readonly approval_threshold_denominator: string;
+    readonly minimum_turnout: string;
+    readonly minimum_bond: string;
+    readonly bond_escrow_account: string;
+    readonly slash_receiver_account: string;
+  } | null;
+  readonly tally: GovernanceReferendumTallyV1;
+  readonly decision: {
+    readonly approve: string;
+    readonly reject: string;
+    readonly abstain: string;
+    readonly approved: boolean;
+  } | null;
+  /** The caller's ballot, never another account's. */
+  readonly own_ballot: {
+    readonly direction: "AYE" | "NAY" | "ABSTAIN";
+    readonly amount: string;
+    readonly slashed: string;
+    readonly duration_blocks: string;
+    readonly expiry_height: string;
+    readonly weight: string;
+  } | null;
+  /** What the next block accepts from the caller; exactly one of the first two is non-null. */
+  readonly ballot: {
+    readonly action: "CAST_PLAIN_BALLOT" | "UPDATE_PLAIN_CONVICTION" | null;
+    readonly refusal: GovernanceBallotRefusalV1 | null;
+    readonly minimum_amount: string;
+    readonly minimum_duration_blocks: string;
+  } | null;
+}
+export interface GovernanceReferendaPageV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly creation: GovernanceReferendumCreationV1;
+  readonly referenda: ReadonlyArray<GovernanceReferendumRowV1>;
+  readonly next_cursor: string | null;
+}
+export type ParliamentProposalKindNameV1 =
+  | "DEPLOY_CONTRACT"
+  | "RUNTIME_UPGRADE"
+  | "SCCP_ROUTE_GOVERNANCE"
+  | "VALIDATION_FEE_POLICY"
+  | "VALIDATION_FEE_PAYOUT_LIFECYCLE"
+  | "MUSUBI_REGISTRY_GOVERNANCE"
+  | "SORAFS_PROVIDER_GOVERNANCE"
+  | "CONTRACT_LIFECYCLE_GOVERNANCE"
+  | "CONTRACT_EMERGENCY_HOLD"
+  | "GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE"
+  | "SORAFS_AUTHORITY";
+/** A transition that the next block accepts from the caller. IDs that it does not need are null. */
+export interface ParliamentMemberActionV1 {
+  readonly kind:
+    | "RECORD_INVITATION_RESPONSE"
+    | "RECORD_ATTEMPT_ABSENCE"
+    | "ENDORSE_PUBLIC_FINDING"
+    | "REGISTER_BALLOT_PARTICIPANT"
+    | "RECORD_BALLOT_DROPOUT";
+  readonly body: ParliamentBodyNameV1;
+  readonly election_attempt_id: string | null;
+  readonly body_instance_id: string | null;
+  readonly assignment_id: string | null;
+  readonly ballot_attempt_id: string | null;
+  /** Last height at which the action is accepted. */
+  readonly deadline_height: string | null;
+}
+export interface ParliamentAttemptRowV1 {
+  readonly governance_attempt_id: string;
+  readonly proposal_content_id: string;
+  readonly proposal_kind: ParliamentProposalKindNameV1;
+  readonly proposer: string;
+  readonly sequence: number;
+  readonly risk_tier: "ROUTINE" | "STANDARD" | "CONSTITUTIONAL" | "EMERGENCY";
+  readonly stage:
+    | "QUALIFICATION"
+    | "RULES"
+    | "AGENDA"
+    | "INTEREST"
+    | "REVIEW"
+    | "COORDINATION"
+    | "MPC"
+    | "FMA"
+    | "OVERSIGHT"
+    | "POLICY_JURY"
+    | "CONFIRMATION_JURY"
+    | "CERTIFICATION"
+    | "ENACTMENT";
+  readonly status:
+    | "ACTIVE"
+    | "CERTIFIED"
+    | "REJECTED"
+    | "ENACTED"
+    | "SUPERSEDED"
+    | "EXECUTION_FAILED";
+  readonly terminal_height: string | null;
+  readonly bodies: ReadonlyArray<{
+    readonly body: ParliamentBodyNameV1;
+    readonly decision_mode: "PUBLIC_FINDING" | "HIDDEN_BINDING_BALLOT";
+    readonly body_status:
+      | "AWAITING_SORTITION"
+      | "ACCEPTING_INVITATIONS"
+      | "ROSTER_SEALED"
+      | "DELIBERATING"
+      | "BALLOTING"
+      | "APPROVED"
+      | "REJECTED"
+      | "NO_QUORUM"
+      | "NO_RESULT"
+      | "SUPERSEDED"
+      | null;
+    readonly deliberation_phase:
+      | "ORIENTATION"
+      | "EVIDENCE"
+      | "QUESTIONS"
+      | "RESPONSES"
+      | "DELIBERATION"
+      | "REFLECTION"
+      | "VOTE"
+      | null;
+  }>;
+  readonly own_seats: ReadonlyArray<{
+    readonly body: ParliamentBodyNameV1;
+    readonly body_instance_id: string;
+    readonly assignment_id: string;
+    readonly absent: boolean;
+    readonly endorsed_result_root: string | null;
+  }>;
+  readonly own_invitations: ReadonlyArray<{
+    readonly body: ParliamentBodyNameV1;
+    readonly election_attempt_id: string;
+    readonly rank: "PRIMARY" | "ALTERNATE";
+    readonly response: "ACCEPTED" | "DECLINED" | null;
+    readonly close_height: string | null;
+  }>;
+  readonly actions: ReadonlyArray<ParliamentMemberActionV1>;
+}
+export interface ParliamentAttemptsPageV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly attempts: ReadonlyArray<ParliamentAttemptRowV1>;
+  readonly next_cursor: string | null;
+}
+interface CitizenshipBondHeldByReferendumV1<Code extends string> {
+  readonly code: Code;
+  readonly referendum_id: string;
+  readonly governance_attempt_id: null;
+}
+interface CitizenshipBondHeldByAttemptV1<Code extends string> {
+  readonly code: Code;
+  readonly referendum_id: null;
+  readonly governance_attempt_id: string;
+}
+/** What holds a citizenship bond. Every code is its own member, so checking `code` narrows. */
+export type CitizenshipBondBlockerV1 =
+  | CitizenshipBondHeldByReferendumV1<"OPEN_REFERENDUM_PROPOSAL">
+  | CitizenshipBondHeldByReferendumV1<"OPEN_REFERENDUM_BALLOT">
+  | CitizenshipBondHeldByAttemptV1<"PARLIAMENT_ATTEMPT">
+  | CitizenshipBondHeldByAttemptV1<"ANONYMOUS_PARLIAMENT_ATTEMPT">;
+export interface CitizenshipReleaseV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly account_id: string;
+  readonly is_citizen: boolean;
+  readonly bonded_amount: string | null;
+  readonly releasable: boolean;
+  /** In this order: the caller's own open referendum, ballots, then attempts. */
+  readonly blockers: ReadonlyArray<CitizenshipBondBlockerV1>;
+  readonly blockers_truncated: boolean;
+}
+export type AssetEscrowActionV1 =
+  | "ACCEPT_ASSET_ESCROW"
+  | "MARK_ESCROW_PAYMENT_SENT"
+  | "RELEASE_ASSET_ESCROW"
+  | "CANCEL_ASSET_ESCROW"
+  | "OPEN_ESCROW_DISPUTE"
+  | "RESOLVE_ESCROW_DISPUTE";
+export interface AssetEscrowRowV1 {
+  readonly escrow_id: string;
+  readonly kind: "MARKETPLACE" | "LOCK" | "CONDITIONAL";
+  readonly status:
+    | "OPEN"
+    | "ACCEPTED"
+    | "PAYMENT_SENT"
+    | "DISPUTED"
+    | "RELEASED"
+    | "CANCELLED"
+    | "RESOLVED"
+    | "LOCKED"
+    | "DRAWN_DOWN"
+    | "EXPIRED";
+  readonly seller: string;
+  readonly buyer: string | null;
+  readonly asset_definition_id: string;
+  readonly amount: string;
+  readonly remaining_amount: string;
+  readonly custody: string;
+  readonly release_authority: string | null;
+  readonly expires_at_ms: string | null;
+  readonly condition_count: number;
+  readonly evidence_hashes: ReadonlyArray<string>;
+  readonly created_at_ms: string;
+  readonly accepted_at_ms: string | null;
+  readonly payment_sent_at_ms: string | null;
+  readonly disputed_at_ms: string | null;
+  readonly closed_at_ms: string | null;
+  readonly resolution: {
+    readonly resolver: string;
+    readonly buyer_amount: string;
+    readonly seller_amount: string;
+    readonly evidence_hashes: ReadonlyArray<string>;
+    readonly resolved_at_ms: string;
+  } | null;
+  readonly caller_role: "SELLER" | "BUYER" | null;
+  readonly actions: ReadonlyArray<AssetEscrowActionV1>;
+}
+export interface AssetEscrowsPageV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly escrows: ReadonlyArray<AssetEscrowRowV1>;
+  readonly next_cursor: string | null;
+}
+export interface AssetEscrowReadV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly escrow: AssetEscrowRowV1;
+}
+export interface CourtDocketPageV1 {
+  readonly version: 1;
+  readonly clock: GovernanceLedgerClockV1;
+  readonly status: "DISPUTED" | "RESOLVED";
+  readonly disputes: ReadonlyArray<AssetEscrowRowV1>;
+  readonly next_cursor: string | null;
+}
+/** Build the instruction in which a member acts for their own seat or invitation. */
+export function buildParliamentTransitionInstruction(options: {
+  governanceAttemptId: string;
+  transition: ParliamentMemberTransitionV1;
+}): {
+  SubmitParliamentLifecycleTransitionV1: {
+    governance_attempt_id: string;
+    transition: ParliamentMemberTransitionJsonV1;
+  };
+};
 export function normalizeParliamentAttemptDraftResponseV1(
   value: unknown,
   bindings: {
@@ -11636,6 +11978,23 @@ export declare class ToriiClient {
     governanceAttemptId: string,
     options: RequiredCanonicalRequestOptions,
   ): Promise<ParliamentAttemptReadResponseV1>;
+  /** Referenda with the caller's own ballots, and whether the caller can create one. */
+  listGovernanceReferendaV1(options: GovernancePageOptionsV1): Promise<GovernanceReferendaPageV1>;
+  /** Parliament attempts with only the caller's seats, invitations and legal actions. */
+  listParliamentAttemptsV1(options: GovernancePageOptionsV1): Promise<ParliamentAttemptsPageV1>;
+  /** Whether the caller's citizenship bond can be released, and what holds it. */
+  getCitizenshipReleaseV1(options: RequiredCanonicalRequestOptions): Promise<CitizenshipReleaseV1>;
+  /** The escrows in which the caller is the seller or the buyer. */
+  listAssetEscrowsV1(options: GovernancePageOptionsV1): Promise<AssetEscrowsPageV1>;
+  /** One escrow by its hash literal, or `null` when the caller may not read such an escrow. */
+  getAssetEscrowV1(
+    escrowId: string,
+    options: RequiredCanonicalRequestOptions,
+  ): Promise<AssetEscrowReadV1 | null>;
+  /** The court docket, for holders of `CanResolveEscrowDispute`. */
+  listCourtDisputesV1(
+    options: GovernancePageOptionsV1 & { status?: "DISPUTED" | "RESOLVED" },
+  ): Promise<CourtDocketPageV1>;
   draftParliamentTransitionV1(
     governanceAttemptId: string,
     transition: ParliamentLifecycleTransitionV1,
@@ -14022,6 +14381,34 @@ export function buildCastPlainBallotInstruction(
 export function buildUpdatePlainConvictionInstruction(
   input: UpdatePlainConvictionInstructionInput,
 ): object;
+/** Bond the signer as a citizen. `amount` is the total bond, not an increase. */
+export function buildRegisterCitizenInstruction(options: {
+  owner: string;
+  amount: QuantityInput;
+}): { RegisterCitizen: { owner: string; amount: string } };
+/** End the signer's citizenship and release the bond. */
+export function buildUnregisterCitizenInstruction(options: {
+  owner: string;
+}): { UnregisterCitizen: { owner: string } };
+/** Ask every citizen a public question. The voting window counts both heights. */
+export function buildCreateCitizenReferendumInstruction(options: {
+  referendumId: string;
+  title: string;
+  question: string;
+  /** Exact hash literal of a longer document kept off the ledger. */
+  detailsDigest?: string | null;
+  startHeight: NumericLike;
+  endHeight: NumericLike;
+}): {
+  CreateCitizenReferendumV1: {
+    referendum_id: string;
+    title: string;
+    question: string;
+    details_digest: string | null;
+    start_height: number | bigint;
+    end_height: number | bigint;
+  };
+};
 
 export function buildSubmitAgendaProposalInstruction(input: {
   proposal: Record<string, unknown>;
@@ -14248,6 +14635,56 @@ export function buildAttestEscrowConditionInstruction(options: {
 export function buildExpireConditionalEscrowInstruction(options: {
   escrowId: string;
 }): { ExpireConditionalEscrow: { escrow_id: string } };
+
+/** Offer an asset in a marketplace escrow. The signer is the seller. */
+export function buildOpenAssetEscrowInstruction(options: {
+  escrowId: string;
+  assetDefinitionId: string;
+  amount: QuantityInput;
+  evidenceHashes?: ReadonlyArray<string> | null;
+}): {
+  OpenAssetEscrow: {
+    escrow_id: string;
+    asset_definition: string;
+    amount: string;
+    evidence_hashes: string[];
+  };
+};
+/** Become the buyer of an open escrow. */
+export function buildAcceptAssetEscrowInstruction(options: {
+  escrowId: string;
+}): { AcceptAssetEscrow: { escrow_id: string } };
+/** Say, as the buyer, that the payment was sent. */
+export function buildMarkEscrowPaymentSentInstruction(options: {
+  escrowId: string;
+}): { MarkEscrowPaymentSent: { escrow_id: string } };
+/** Give the asset to the buyer, as the seller. */
+export function buildReleaseAssetEscrowInstruction(options: {
+  escrowId: string;
+}): { ReleaseAssetEscrow: { escrow_id: string } };
+/** Take the asset back, as the seller, before the payment is marked as sent. */
+export function buildCancelAssetEscrowInstruction(options: {
+  escrowId: string;
+}): { CancelAssetEscrow: { escrow_id: string } };
+/** Give the escrow to the court, as the seller or the buyer. */
+export function buildOpenEscrowDisputeInstruction(options: {
+  escrowId: string;
+  evidenceHashes?: ReadonlyArray<string> | null;
+}): { OpenEscrowDispute: { escrow_id: string; evidence_hashes: string[] } };
+/** Decide a dispute, as a court member. The amounts must add up to the escrow amount. */
+export function buildResolveEscrowDisputeInstruction(options: {
+  escrowId: string;
+  buyerAmount: QuantityInput;
+  sellerAmount: QuantityInput;
+  evidenceHashes?: ReadonlyArray<string> | null;
+}): {
+  ResolveEscrowDispute: {
+    escrow_id: string;
+    buyer_amount: string;
+    seller_amount: string;
+    evidence_hashes: string[];
+  };
+};
 
 export interface SettleAtomicMovementInput {
   sourceAssetHoldingId: string;
@@ -15555,12 +15992,11 @@ export interface StakingInstructionPinsV1 {
 }
 /** Nomination terms a validator registers and each nominator restates exactly. */
 export interface StakingDelegationTermsV1 {
-  /** Nominated principal ceiling in 10^-9 XOR, a nonzero u64. */
-  limitXorMinor: bigint | number;
-  /** Operator share of gross rewards in basis points, below 10000. */
+  /** Operator share of gross rewards in basis points, 0–9999. Zero accepts nominations. */
   commissionBps: bigint | number;
 }
 export interface StakingSignedTermsV1 {
+  /** Omit for self-stake only. Nominators must match the registered commission. */
   delegation?: StakingDelegationTermsV1 | null;
   /** Other signed metadata; the reserved delegation fields are refused here. */
   metadata?: { readonly [key: string]: StakingExactJsonV1 };

@@ -15351,7 +15351,6 @@ mod tests {
         use iroha_data_model::nexus::DelegationTerms;
         init_instruction_registry();
         let mut metadata = Metadata::default();
-        metadata.insert(DelegationTerms::LIMIT.parse().unwrap(), 5_000_000_000_u64);
         metadata.insert(DelegationTerms::COMMISSION.parse().unwrap(), 1_000_u32);
         let network = build_with_isolated_permit(
             NetworkBuilder::new()
@@ -15382,7 +15381,6 @@ mod tests {
             terms,
             vec![
                 Some(DelegationTerms {
-                    limit_xor_minor: 5_000_000_000,
                     commission_bps: 1_000,
                 });
                 4

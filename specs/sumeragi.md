@@ -2942,8 +2942,10 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    The core checks ID equality, interval membership, exact epoch continuity and retained-generation
    committee equality. Context IDs never depend on which exact quorum produced a local receipt.
    Ordinary candidate admission, activation, rebinding and election use the incumbent voting
-   algorithm. Each election filters by one algorithm before sizing the largest eligible
-   `3f+1` prefix. Fewer than four eligible seats yield no preparation.
+   algorithm. Each election filters by one algorithm before selecting the largest allowed
+   `3f+1` committee with [nomination-weighted sequential Phragmén](npos_election.md).
+   Stake affects the selection only. Each seat has one vote. Fewer than four eligible
+   seats yield no preparation.
 
    **Governed voting upgrade.** An authorized `SetParameter` may publish
    `validator_voting_upgrade_v1` on an existing NPoS network. Its closed fields are
@@ -4154,6 +4156,9 @@ layout, frame, original allocation owner, row quorum and custody checks unchange
 **Worker and persistence contract.**
 
 1. `AuthorPayload` retains the original funded nonempty builder payload and exact header/config.
+   The worker checks the header's instance against its own instance and the height against
+   the original epoch before using the selected proposer key. The authenticated source
+   binds the final header hash only after the availability digest is known.
    `PayloadAuthoring` computes the codeword and all original signatures once. A local allocation
    refusal retains completed phases and the same owners; no refusal becomes `EMPTY` or invalid
    execution. `PayloadAuthored` returns exact custody for the original request. Core rechecks
@@ -5714,6 +5719,8 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC1045 | Reserve a proposal while a Queue mutation prevents checking the original lease | `sumeragi::lanes::executor::queue_lease_tests::busy_queue_defers_lane_reservation_and_reuses_the_paid_selection` | A busy Queue defers reservation and the cleared fence permits reuse of the original paid selection. |
 | HC1065 | Certify fresh work beyond the original incarnation's merge window | `sumeragi::lanes::merge::tests::lane_sweep::recovered_lane_waits_for_its_own_merge_before_certifying_more_work` | The recovered builder waits across views and selects the original queued input when Global advances its frontier. |
 | HC1066 | Suppress readiness when the live lane's proposal window grows | `sumeragi::driver::tests::threaded::retirement_tests::shorter_merge_rotation_wakes_the_original_waiting_lane` | A sibling leaving rotation reopens capacity for queued work with no new arrival or timer tick. |
+| HC1067 | Use a Queue view from a different height than the lane's sampled merge frontier | `sumeragi::lanes::executor::queue_lease_tests::global_advance_between_frontier_and_queue_retries_the_original_admission` | A Global advance before selection forces a new frontier check. The original admission remains queued and charged until the matching selection. |
+| HC1068 | Defer the author's instance check until after signing | `sumeragi::driver::payload_worker_tests::foreign_author_instance_is_rejected_before_any_signature` | A foreign request must cause zero signer calls even when the final custody check would also reject it. |
 | HC828 | Skip notification to readers of a released body file | `sumeragi::bodies::tests::release_cancels_only_readers_of_the_original_file_after_republication`, `sumeragi::driver::payload_worker_tests::lock_superseded_release_preserves_pending_serve_and_fetch` | Only the interrupted read of the removed file reports absence, even after republication. Sibling and fresh reads remain valid. Serve and Fetch check committed storage before responding or requesting the body from peers. |
 | HC829 | Delay notification until directory sync succeeds | `sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_original_before_retry` | A refusal after the first unlink cancels only the original read. The next body remains readable until retry, and republication remains readable afterwards. |
 | HC838 | SR46 omits the durable refusal before publishing the halt | `sumeragi::driver::tests::kernel::contradiction_refuses_restart_until_quarantine` | A verified uncovered vote closes the shared gate and bars startup with the same key until quarantine or key replacement, even when persistence holds the halt report. |
@@ -5733,6 +5740,10 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
 
 ### 13.5 Driver conformance and soak (the runtime, not only the reducer)
 
+- The DEBUG audit event `sumeragi persistence attempt` reports local
+  `elapsed_us` for a body or safety record write, including its hash or
+  encoding, and distinguishes `ok` from `retry`. It excludes queueing and
+  barrier release. Only the durable record event supplies signing evidence.
 - The production driver in `iroha_core` is generic over `Net`, `RecordStore`, `BodyStore`,
   `BlockStore`, `Clock` and `Executor` traits, so the **same driver code** runs in the simulator with
   fake backends (F9, F13, F14, F27, F29, F32 at minimum).

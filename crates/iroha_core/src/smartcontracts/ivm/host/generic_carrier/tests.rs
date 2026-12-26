@@ -70,8 +70,8 @@ fn select_access(
     let DefinitionDescriptorV1::Implementation(inner) = &mut implementation else {
         panic!("implementation");
     };
-    inner.reads = reads;
-    inner.writes = writes;
+    inner.reads = reads.into();
+    inner.writes = writes.into();
     inner.limits.max_effects = effects;
     let replacement = implementation.id().unwrap();
     binding.implementation = replacement;

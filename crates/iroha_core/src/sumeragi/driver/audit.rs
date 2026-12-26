@@ -10,6 +10,9 @@
 //! - At DEBUG, `sumeragi certified block queued` marks a post-barrier CommitQC and
 //!   `sumeragi block worker completed` records monotonic service time and outcome for
 //!   each execution, preparation, durable append and publication attempt.
+//! - `sumeragi persistence attempt` (DEBUG) separates body and record service time
+//!   from queueing and the time spent behind the publication barrier. Only
+//!   `sumeragi record durable` supplies signing evidence.
 //!
 //! The fields are stable; hashes and keys are lowercase hex. `signed` lists what the record
 //! says its key signed at `height` (`-` when nothing), comma-separated:
@@ -33,8 +36,38 @@ use iroha_sumeragi::{
 
 use super::{
     exec::{ExecDone, ExecOp},
+    persist::Write,
     traits::PublicationError,
 };
+
+/// One local storage attempt, without retaining the body or cloning the record.
+pub(super) struct PersistenceTiming(Instant);
+
+impl PersistenceTiming {
+    pub(super) fn start(write: &Write) -> Option<Self> {
+        (matches!(write, Write::Body(_) | Write::Record(_))
+            && tracing::enabled!(tracing::Level::DEBUG))
+        .then(|| Self(Instant::now()))
+    }
+
+    pub(super) fn finish(self, write: &Write, ok: bool) {
+        let elapsed_us = u64::try_from(self.0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let outcome = if ok { "ok" } else { "retry" };
+        match write {
+            Write::Body(body) => iroha_logger::debug!(
+                instance = %body.header().instance, height = body.header().height,
+                block = %body.source().block_hash(), phase = %"body", outcome = %outcome,
+                elapsed_us, "sumeragi persistence attempt"
+            ),
+            Write::Record(record) => iroha_logger::debug!(
+                instance = %record.instance, height = record.height,
+                phase = %"record", outcome = %outcome, elapsed_us,
+                "sumeragi persistence attempt"
+            ),
+            Write::Prune(_) | Write::Release { .. } => {}
+        }
+    }
+}
 
 /// Core has released this certificate through its durability barrier to the apply queue.
 pub(super) fn commit_queued(qc: &Qc) {
@@ -502,6 +535,48 @@ mod tests {
             line.field("signed"),
             Some(Signed(&record).to_string().as_str())
         );
+    }
+
+    #[test]
+    fn persistence_timings_separate_the_original_body_and_record_retries() {
+        let crypto = FakeCrypto::new();
+        let records = FakeRecords::default();
+        let bodies = FakeBodies::default();
+        let body = block(7, Hash32([1; 32]), Hash32([2; 32]), &[3]);
+        let hash = body.source().block_hash().to_string();
+        let writes = [
+            Write::Body(Box::new(body)),
+            Write::Record(Box::new(signed_record())),
+        ];
+        let lines = Capture::matching(
+            || {
+                assert!(PersistenceTiming::start(&Write::Prune(1)).is_none());
+                records.fail_next(1);
+                bodies.fail_next(1);
+                for write in writes {
+                    let retry = perform(&records, &bodies, &crypto, write.clone()).unwrap_err();
+                    assert_eq!(retry, write);
+                    assert!(perform(&records, &bodies, &crypto, retry).is_ok());
+                }
+            },
+            |line| line.message == "sumeragi persistence attempt",
+        );
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        for (i, line) in lines.iter().enumerate() {
+            assert_eq!(line.level, "DEBUG");
+            assert_eq!(line.field("height"), Some("7"));
+            assert_eq!(line.field("block"), (i < 2).then_some(hash.as_str()));
+            assert_eq!(
+                line.field("phase"),
+                Some(if i < 2 { "body" } else { "record" })
+            );
+            assert_eq!(
+                line.field("outcome"),
+                Some(if i % 2 == 0 { "retry" } else { "ok" })
+            );
+            assert!(line.field("elapsed_us").unwrap().parse::<u64>().is_ok());
+            assert!(line.field("signed").is_none());
+        }
     }
 
     /// The persistence worker logs a record only once it is durable: a failed write is retried,

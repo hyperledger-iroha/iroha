@@ -28,7 +28,7 @@ OPEN_TERMS = (
 RUST_REVISION = "58cf8f9c35b355199727627d07ae34a4e2846d67"
 # Updating this pin requires reviewing the symbolic schedules against the new
 # implementation, not merely accepting changed hashes.
-REVIEWED_RUST_SOURCE_SHA256 = "a1d8cbdbd08dcf952c7c6d7652288127dd88b89b6d517913b6a796ac74a6c4dd"
+REVIEWED_RUST_SOURCE_SHA256 = "d235a1bed6e85d3eae438612ae8c926b0ca41cd9ba180b390bfc52e62a79c03d"
 SOURCE_DIRECTORIES = ("crates/iroha_zkp_vole/src", "crates/iroha_parliament_ballot_proof/src", "vendor/aes/src")
 SOURCE_MANIFESTS = ("Cargo.toml", "rust-toolchain.toml", "vendor/aes/Cargo.toml",
                     "crates/iroha_zkp_vole/Cargo.toml", "crates/iroha_parliament_ballot_proof/Cargo.toml")

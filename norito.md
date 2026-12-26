@@ -544,6 +544,12 @@ count allowance and compact-length marker of the per-element path. Their
 decoders accept canonical `[len = 1][byte]` runs in one pass with the same
 checks and charges in the original order; any other input takes the
 per-element decoder and its original rejection. The bytes are unchanged.
+
+Element sequences of derived records whose only encoded field is a `[u8; N]`,
+`N <= 126`, emit their `[len = N + 1][len = N][N raw bytes]` elements from a
+stack block in the layouts with compact lengths. Bounded work and count scopes
+keep the per-element path, which charges every element. The bytes are unchanged.
+
 The signature decoder admits the sequence once and inspects every one-byte
 prefix under the declared layout. For an exact run, one stateless field
 ceiling check covers the entire run and the last prefix records the furthest

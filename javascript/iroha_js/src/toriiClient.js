@@ -6937,6 +6937,73 @@ export class ToriiClient {
     return normalizeParliamentAttemptReadResponseV1(payload, governanceAttemptId);
   }
 
+  /** Send one signed governance read and check its complete response. */
+  async _readGovernanceV1(kind, input, options, context) {
+    const { signal, canonicalAuth } = normalizeVpnSessionOptions(options, context);
+    const { GOVERNANCE_READS_V1, GOVERNANCE_READ_MAX_BYTES_V1 } = await loadToriiOptionalModule();
+    const { path, params, read } = GOVERNANCE_READS_V1[kind](input, context);
+    const response = await this._request("GET", path, {
+      headers: JSON_ACCEPT_HEADERS,
+      params,
+      signal,
+      canonicalAuth,
+    });
+    await this._expectStatus(response, [200]);
+    const payload = await this._readBoundedLosslessIntegerJson(
+      response, GOVERNANCE_READ_MAX_BYTES_V1, `${context} response`, { signal },
+    );
+    return read(payload, `${context} response`);
+  }
+
+  async _readGovernancePageV1(kind, options, context, filters = []) {
+    const { limit, cursor, status, ...rest } = ensureRecord(options, `${context} options`);
+    const page = { limit, cursor };
+    if (filters.includes("status")) {
+      page.status = status;
+    } else if (status !== undefined) {
+      rest.status = status;
+    }
+    return this._readGovernanceV1(kind, page, rest, context);
+  }
+
+  /** List standalone referenda with the caller's own ballots and creation limits. */
+  async listGovernanceReferendaV1(options) {
+    return this._readGovernancePageV1("referenda", options, "listGovernanceReferendaV1");
+  }
+
+  /** List Parliament attempts with only the caller's seats, invitations and legal actions. */
+  async listParliamentAttemptsV1(options) {
+    return this._readGovernancePageV1("attempts", options, "listParliamentAttemptsV1");
+  }
+
+  /** Read whether the caller's citizenship bond can be released, and what holds it. */
+  async getCitizenshipReleaseV1(options) {
+    return this._readGovernanceV1("release", undefined, options, "getCitizenshipReleaseV1");
+  }
+
+  /** List the escrows in which the caller is the seller or the buyer. */
+  async listAssetEscrowsV1(options) {
+    return this._readGovernancePageV1("escrows", options, "listAssetEscrowsV1");
+  }
+
+  /** Read one escrow by its hash literal, or `null` when the caller may not read such an escrow. */
+  async getAssetEscrowV1(escrowId, options) {
+    try {
+      return await this._readGovernanceV1("escrow", escrowId, options, "getAssetEscrowV1");
+    } catch (error) {
+      // Only the ledger's own answer means "no escrow". A node without the route also says 404.
+      if (error instanceof ToriiHttpError && error.status === 404 && error.code === "escrow_not_found") {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** List disputed or resolved escrows. The caller must hold `CanResolveEscrowDispute`. */
+  async listCourtDisputesV1(options) {
+    return this._readGovernancePageV1("disputes", options, "listCourtDisputesV1", ["status"]);
+  }
+
   /**
    * Build one authenticated public Parliament lifecycle-transition draft.
    * Automatic execution outcomes are deliberately rejected by the builder.

@@ -99,6 +99,38 @@ nearest-rank summaries. An unexpected result emits `malformed_case_error` and
 fails. Qualification flags stay false. The ordinary seven-phase campaign and
 its historical results are unchanged.
 
+## Paired cold measurements on Apple silicon
+
+On an idle Mac with the pinned dependencies cached, choose a fresh
+`WORKERS` path under a private directory outside the checkout and run
+
+```sh
+python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers "$WORKERS" --stage build
+python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers "$WORKERS" --stage fixtures
+python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers "$WORKERS" --stage cold --samples 31
+python3.12 -B scripts/measure_parliament_ballot_cold.py --workers "$WORKERS"
+```
+
+Keep every run, including misses. The last driver has separate `build`,
+`measure` and `reconcile` stages. It checks the original candidate release
+series and three deploy repeats against the portable proofs, retries and
+verdicts. Both release modes also exercise the comparator, malformed cases
+and the standalone reservation campaign. The primary accelerated series
+combines candidate cold inputs, canonical calls and fresh charged processes.
+The charged clock includes process launch, input retrieval and exit.
+`popen_ns` records time until the parent's launch call returned and can
+overlap child execution. Canonical supervised time includes process
+overhead and is reported separately from the worker's verification interval.
+
+`timing/timing.json` retains every duration, series distribution, first
+sample and miss. The diagnostic fails at or above 250,000,000 ns for any
+primary sample or accelerated candidate malformed verification. Portable
+timings are descriptive. To compare two runs, supply the first
+`timing/timing.json` to the second driver's `--compare` option. Comparisons
+require identical input identities, retries, verdicts, debits and sample
+positions. Keep single-threaded fixture mining for reproducible stamps.
+The resulting maxima apply only to the sampled calls.
+
 ## Temporary device host
 
 The module is reusable by a temporary device test host:

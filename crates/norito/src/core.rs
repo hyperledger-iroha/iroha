@@ -103,6 +103,9 @@ pub use payload_ref::PayloadRef;
 #[path = "core/byte_element_tests.rs"]
 mod byte_element_tests;
 #[cfg(test)]
+#[path = "core/byte_record_tests.rs"]
+mod byte_record_tests;
+#[cfg(test)]
 #[path = "core/compare_tests.rs"]
 mod compare_tests;
 #[cfg(test)]
@@ -2682,6 +2685,50 @@ fn write_byte_slice(
     Ok(())
 }
 
+/// Longest record field whose length and enclosing length are one-byte varints.
+const BYTE_RECORD_MAX_LEN: usize = 126;
+/// Bytes of framed records gathered before each write.
+const BYTE_RECORD_BLOCK: usize = 2048;
+
+/// Emit `[len = N + 1][len = N][N raw bytes]` elements in blocks.
+///
+/// The bytes and errors are those of framing each record on its own. The caller keeps bounded
+/// work and count scopes on that path, because they charge every element.
+fn write_byte_records<T, I>(
+    writer: &mut Encoder<'_>,
+    record: &ByteRecord<T>,
+    mut count: EntryCount,
+    items: I,
+) -> Result<(), Error>
+where
+    I: Iterator,
+    I::Item: std::borrow::Borrow<T>,
+{
+    let mut block = [0_u8; BYTE_RECORD_BLOCK];
+    let mut used = 0;
+    for item in items {
+        count.accept()?;
+        let bytes = (record.bytes)(std::borrow::Borrow::borrow(&item));
+        if bytes.len() != record.len {
+            return Err(Error::LengthMismatch);
+        }
+        if block.len() - used < bytes.len() + 2 {
+            writer.write_all(&block[..used])?;
+            used = 0;
+        }
+        let framed = &mut block[used..used + bytes.len() + 2];
+        framed[0] = bytes.len() as u8 + 1;
+        framed[1] = bytes.len() as u8;
+        framed[2..].copy_from_slice(bytes);
+        used += framed.len();
+    }
+    if used != 0 {
+        writer.write_all(&block[..used])?;
+        note_compact_len_emitted();
+    }
+    count.finish()
+}
+
 /// Write an element sequence in the active layout.
 ///
 /// Minor 0 uses a fixed-width count and a length prefix on every element.
@@ -2707,6 +2754,17 @@ where
     let mut count = EntryCount::write(writer, iter.len())?;
     let flags = effective_layout_flags();
     if !bytes {
+        if let Some(record) = T::__norito_byte_record()
+            && record.len <= BYTE_RECORD_MAX_LEN
+            && compact_len_enabled_for_flags(flags)
+            && validate_layout_code(flags).is_ok()
+            && !encode_work::thread_accounting_active()
+            // Each record needs one more level. At the limit, let the normal framer
+            // compare the prefix before reporting a nesting error.
+            && ENCODE_VALUE_NESTING_DEPTH.get() < MAX_VALUE_NESTING_DEPTH
+        {
+            return write_byte_records::<T, _>(writer, &record, count, iter);
+        }
         for item in iter {
             count.accept()?;
             let value: &T = std::borrow::Borrow::borrow(&item);
@@ -4320,6 +4378,27 @@ pub trait SerializePayload {
         let _ = values;
         None
     }
+    /// Codec-internal view of a record whose only encoded field is a `[u8; N]`.
+    ///
+    /// Generated implementations return it for exactly those records, whose complete payload is
+    /// `[len = N][N raw bytes]`. Element sequences use it to emit many records in one write; the
+    /// emitted bytes are identical. Other implementations must keep this default.
+    #[doc(hidden)]
+    #[inline]
+    fn __norito_byte_record() -> Option<ByteRecord<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+/// The only encoded field of a record, a `[u8; N]`.
+#[doc(hidden)]
+pub struct ByteRecord<T> {
+    /// The length `N` of the field.
+    pub len: usize,
+    /// The bytes of the field.
+    pub bytes: fn(&T) -> &[u8],
 }
 /// Serialize a value into an arbitrary writer after erasing its concrete type.
 ///

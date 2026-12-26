@@ -14,6 +14,22 @@ use mv::storage::StorageReadOnly;
 
 use crate::state::{StateTransaction, WorldReadOnly};
 
+/// Whether `account` holds a permission that `wanted` accepts, directly or through a role.
+pub fn account_holds(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+    wanted: impl Fn(&Permission) -> bool,
+) -> bool {
+    world
+        .account_permissions()
+        .get(account)
+        .is_some_and(|permissions| permissions.iter().any(&wanted))
+        || world
+            .account_roles_iter(account)
+            .filter_map(|role| world.roles().get(role))
+            .any(|role| role.permissions().any(&wanted))
+}
+
 /// Whether `authority` holds `permission` directly or through one of its roles in the
 /// transaction's world view.
 pub fn transaction_account_has_permission(

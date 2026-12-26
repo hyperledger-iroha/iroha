@@ -230,14 +230,27 @@ The reader requests the four-byte prefix and fixed-width header together,
 checking the declared width as soon as the prefix is complete. It reserves
 space for the sealed body and its alignment padding only after matching the
 Data header to its grant. Reads resume at the last completed offset and stop
-at the current record boundary. A buffered record takes two reads in one
-scheduling turn. The parser retains at most 16 KiB of body storage between records.
+at the current record boundary. A fully buffered record can take two reads
+in one scheduling turn. For a fragmented body the reader can consume up to
+four ready fragments per turn. After the first fragment, a pending read
+immediately returns control to the scheduler. The parser retains at most
+16 KiB of body storage between records.
 
 The reader sends admitted messages directly to the network actor while the
 class queue has space. On the first full queue it starts a FIFO worker for
 that class and directs its later messages through the same worker for the rest
 of the connection. Other classes can continue independently. Teardown joins
 the workers before closing the connection's delivery producer fence.
+
+The actor can process up to four consecutive ready Low messages between
+explicit yields, capped by the peer post queue capacity. It still checks
+shutdown, drains priority queues and runs the fair selection for each
+message. A broadcast, higher-priority drain or empty Low queues end the run.
+
+The actor reuses the authenticated source encoding and process-local reply
+source key for deliveries on the same connection. Each delivery still binds
+its semantic target, exact connection and unique ordinal independently.
+Reconnecting creates a fresh cache, and relayed targets use their own encoding.
 
 All transport controls, including run grants, returns and Tail, use fixed,
 independently precharged cells. Remote Ping requests retain a two-token

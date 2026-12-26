@@ -180,11 +180,16 @@ async fn preflight_checks_both_identities_and_authorization_before_the_http_prob
     )));
     for (network, authority, key) in [
         (other_network, &*ALICE_ID, &*ALICE_KEYPAIR),
-        (account.network_id, &*BOB_ID, &*iroha_test_samples::BOB_KEYPAIR),
+        (
+            account.network_id,
+            &*BOB_ID,
+            &*iroha_test_samples::BOB_KEYPAIR,
+        ),
     ] {
-        let foreign = TransactionBuilder::new(network, authority.clone(), tx.fee_payment_intent().clone())
-            .try_sign(key.private_key())
-            .unwrap();
+        let foreign =
+            TransactionBuilder::new(network, authority.clone(), tx.fee_payment_intent().clone())
+                .try_sign(key.private_key())
+                .unwrap();
         let wire = foreign.encode_wire_v1().unwrap();
         assert_eq!(
             account.identify(&wire).unwrap_err().code,
@@ -271,9 +276,13 @@ async fn incompatible_and_inconclusive_probes_are_local_nonadmissions() {
 async fn only_canonical_dispatch_evidence_can_establish_nonadmission() {
     let account = account("http://127.0.0.1:1".parse().unwrap());
     let step = signed(&account).await;
-    let expected = account
-        .submission_identity(&step.signed_transaction, &step.identity)
-        .unwrap();
+    let expected = verified_dispatch_identity(
+        &step.signed_transaction,
+        &account.network_id,
+        &account.authority,
+        &step.identity,
+    )
+    .unwrap();
     for row in DEFINITE_DISPATCH_ROWS {
         let envelope =
             ErrorEnvelope::new(row.envelope_code, "scripted").with_details(ErrorDetails {

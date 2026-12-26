@@ -32698,7 +32698,7 @@ mod tests {
                         if carries_account_auth {
                             json_response(
                                 StatusCode::FORBIDDEN,
-                                r#"{"code":"query_validation_failed","message":"canonical request account is not registered"}"#,
+                                r#"{"code":"canonical_account_not_registered","message":"Operation is not permitted: canonical request account is not registered"}"#,
                             )
                         } else {
                             json_response(StatusCode::OK, &compatible_capabilities_body())

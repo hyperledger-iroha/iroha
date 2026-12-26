@@ -812,7 +812,7 @@
    "owner": "F.4",
    "path": "crates/irohad/src/main.rs",
    "symbol": "assume_valid",
-   "gates": "`confidential.enabled`, `confidential.assume_valid` and `confidential.verifier_backend` of the node configuration: a validator refuses to start without confidential verification, an observer may accept confidential blocks without verifying them, and the three values are advertised and compared in the P2P handshake (ConfidentialHandshakeCaps; a mismatch is HandshakeConfidentialMismatch). Taira join checks the generated node configuration after applying the SORA profile and requires verification enabled with `assume_valid` false.",
+   "gates": "Taira join checks both the observer and candidate configurations after applying the SORA profile. Both require `confidential.enabled` to be true and `confidential.assume_valid` to be false. Validators refuse to start without confidential verification. Observers outside this join flow may accept confidential blocks without verifying them. The P2P handshake advertises and compares both settings and `confidential.verifier_backend` in ConfidentialHandshakeCaps. A mismatch raises HandshakeConfidentialMismatch.",
    "decided_by": "Delete (plan-author decision of this task): verification implementations ship unconditionally and supported proofs are always verified; an observer that does not verify is not a mode of this release. The handshake keeps the release-bound confidential feature digest only (the rules version and the protocol-default policy hash; it reads no State since this change).",
    "attribution": "read",
    "open_reason": "Deleting them changes the P2P handshake record, its comparison and its tests in iroha_p2p, the validator start checks of irohad and the localnet, test-network, profile and Taira configurations that write the keys. The handshake record is pinned field by field as protocol carrier `peer_handshake` in crates/iroha_core/src/state/state_table_inventory_tests.rs and specs/state_table_inventory.json (`ConfidentialHandshakeCaps.assume_valid`, `.verifier_backend`, `HandshakeConfidentialMeta.assume_valid`, `.verifier_backend`), files of G.1/BH.3 that are being edited in this wave and that F.4 may not change; the deletion is filed as a shared-file request for the integration pass. It is not a validity change of a validator (which must already run with enabled=true, assume_valid=false). TODO(F.4) at the handshake caps in irohad and at the schema fields in iroha_config.",
@@ -820,7 +820,7 @@
     {
      "path": "crates/iroha_cli/src/taira_join.rs",
      "function": "write_configs",
-     "contains": "config.confidential.enabled && !config.confidential.assume_valid"
+     "contains": "config.confidential.enabled && !config.confidential.assume_valid,"
     },
     {
      "path": "crates/irohad/src/main.rs",
@@ -1925,6 +1925,7 @@
     ["crates/iroha_core/src/queue.rs", "node_policy_read", "governance.citizenship_bond_amount", 1],
     ["crates/iroha_core/src/smartcontracts/isi/asset.rs", "node_policy_read", "governance.citizenship_asset_id", 4],
     ["crates/iroha_core/src/smartcontracts/isi/asset.rs", "node_policy_read", "governance.citizenship_escrow_account", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs", "node_policy_read", "governance.voting_asset_id", 1],
     ["crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs", "node_policy_read", "governance.bond_escrow_account", 1],
     ["crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs", "node_policy_read", "governance.citizenship_asset_id", 1],
     ["crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs", "node_policy_read", "governance.citizenship_escrow_account", 1],
@@ -4556,6 +4557,9 @@
     ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "unavailable", "suspended", 7],
     ["crates/iroha_core/src/sumeragi/evidence/sccp_record.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/sumeragi/penalties/sccp.rs", "activation", "activation", 2],
+    ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "activation", 5],
+    ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "lifecycle", 6],
+    ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "unavailable", "suspended", 3],
     ["crates/iroha_data_model/src/sccp/events.rs", "activation", "activation", 6],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "suspended", 1],
     ["crates/iroha_data_model/src/sccp/generation.rs", "activation", "activation", 2],
@@ -4602,6 +4606,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/committee.rs", "time_budget", "deadline", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/views.rs", "time_budget", "deadline", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/self_claim.rs", "time_budget", "deadline", 1],
+    ["crates/iroha_data_model/src/isi/installed_sccp.rs", "time_budget", "deadline", 1],
     ["crates/iroha_data_model/src/sccp/events.rs", "time_budget", "deadline", 2],
     ["crates/iroha_data_model/src/sccp/generation.rs", "time_budget", "deadline", 2],
     ["crates/iroha_data_model/src/sccp/outbound.rs", "time_budget", "deadline", 1],
@@ -4754,11 +4759,12 @@
    "gates": "SoraCloud FHE: lifecycle actions and hooks of hosted services, containers and model hosts.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`SoraServiceLifecycleActionV1` (Deploy, Upgrade, Rollout, the FHE policy register, rotate and revoke actions and the others), `SoraLifecycleHooksV1`, `container_lifecycle`, `SORA_INROU_LIFECYCLE_GRACE_MAX_SECS_V1`, and the model-host names `Activate`, `ActivationFailed`, `activation_audit_sequence`, `deactivated_by_transaction_hash` and `HF_QUEUED_WINDOW_EXPIRED_BEFORE_ACTIVATION_REASON`: audit kinds and state of ordinary authorized SoraCloud deployment transactions and of shared model leases. In isi/soracloud.rs the field `lifecycle` is also the in-force state of an FHE policy version compared with `Active` (its type is entry soracloud.revocation_state). They are committed State transitions of the hosting product and gate no proof operation. The rollout field max_unavailable_replicas bounds replica replacement. PinRegistryUnavailable is the error of a CLI wait that cannot read the SoraFS pin registry; the wait reports it and tries again until its deadline. Service permission activation uses a governed change set.",
+   "note": "`SoraServiceLifecycleActionV1` (Deploy, Upgrade, Rollout, the FHE policy register, rotate and revoke actions and the others), `SoraLifecycleHooksV1`, `container_lifecycle`, `SORA_INROU_LIFECYCLE_GRACE_MAX_SECS_V1`, and the model-host names `Activate`, `ActivationFailed`, `activation_audit_sequence`, `deactivated_by_transaction_hash` and `HF_QUEUED_WINDOW_EXPIRED_BEFORE_ACTIVATION_REASON`: audit kinds and state of ordinary authorized SoraCloud deployment transactions and of shared model leases. In isi/soracloud.rs the field `lifecycle` is also the in-force state of an FHE policy version compared with `Active` (its type is entry soracloud.revocation_state). They are committed State transitions of the hosting product and gate no proof operation. The rollout field max_unavailable_replicas bounds replica replacement. PinRegistryUnavailable is the error of a CLI wait that cannot read the SoraFS pin registry; the wait reports it and tries again until its deadline. Service permission activation uses a governed change set. The installed service model rejects migration of a suspended lease because the successor cannot represent that state.",
    "sites": [
     ["crates/iroha_cli/src/soracloud.rs", "activation", "lifecycle", 42],
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "activation", "activation", 13],
     ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs", "activation", "lifecycle", 37],
+    ["crates/iroha_data_model/src/isi/installed_soracloud.rs", "unavailable", "suspended", 4],
     ["crates/iroha_data_model/src/soracloud/deployment.rs", "activation", "lifecycle", 4],
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "activation", "activation", 3],
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "activation", "lifecycle", 8],
@@ -5347,6 +5353,7 @@
    "attribution": "read",
    "note": "Phases of one election and the schedule of its keys, all committed State. `TimedOvnLifecycleStateV1` / `TimedOvnLifecyclePhaseV1` (Registered, RegistrationClosed, SurvivorsFrozen, CorpusOpen, Sealed, Released) and `InvalidLifecycleTransition` order the steps of a timed-OVN ballot; `ParliamentLifecycleTransitionV1` and `validate_ballot_lifecycle` are the transitions of a parliament ballot; `TleKeySessionLifecycleV1` with its `activation_height` is the committed height from which a time-lock key session is the current key. No capability is switched: these are the real stages of the protocol, which the plan keeps (P.8). The CLI parliament ballot commands (iroha_cli gov/parliament/ballot.rs) and the Torii timed-OVN progress, casting-context, casting-proof and TLE-release routes were removed; ParliamentLifecycleTransitionV1 is still named by iroha_cli gov/parliament.rs, which is no family file and yields no row.",
    "sites": [
+    ["crates/iroha_core/src/governance/parliament/member.rs", "activation", "lifecycle", 6],
     ["crates/iroha_core/src/governance/parliament/reducer_ballot.rs", "activation", "lifecycle", 5],
     ["crates/iroha_core/src/tle_release.rs", "activation", "lifecycle", 2],
     ["crates/iroha_core/src/tle_release/casting.rs", "activation", "lifecycle", 14],
@@ -6030,9 +6037,10 @@
    "gates": "JavaScript SDK: parliament API models.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`CompleteQualification` is a public transition kind of the Parliament procedure and \"Qualification\" the label of its stage, both committed governance State. Where the word `readiness` occurs, it names the projection of `GET /v1/gov/capabilities` (network identity, ABI version, supported proposal kinds, body sizes), a read of committed governance State. The SDK decodes these values; no qualification record is involved. The timed-OVN TLE models with their qualified dealer sets were removed from the clients. The runtime change-set proposal models name `qualification`, the 32-byte digest of the composition the proposer tested and validators attest to (specs/live_runtime_upgrades.md §6); the SDK checks its hex shape, and Core binds it into the committed change set. It is a field of committed governance State, not a qualification record.",
+   "note": "`CompleteQualification` is a public transition kind of the Parliament procedure and \"Qualification\" the label of its stage, both committed governance State. Where the word `readiness` occurs, it names the projection of `GET /v1/gov/capabilities` (network identity, ABI version, supported proposal kinds, body sizes), a read of committed governance State. The SDK decodes these values; no qualification record is involved. The timed-OVN TLE models with their qualified dealer sets were removed from the clients. The runtime change-set proposal models name `qualification`, the 32-byte digest of the composition the proposer tested and validators attest to (specs/live_runtime_upgrades.md §6); the SDK checks its hex shape, and Core binds it into the committed change set. It is a field of committed governance State, not a qualification record. The account view in governanceReadsV1.js decodes QUALIFICATION as a Parliament attempt stage.",
    "sites": [
     ["javascript/iroha_js/src/governanceProposalV1.js", "sdk_availability", "qualification", 4],
+    ["javascript/iroha_js/src/governanceReadsV1.js", "sdk_availability", "qualification", 1],
     ["javascript/iroha_js/src/parliamentApiV1.js", "sdk_availability", "qualification", 3]
    ]
   },
@@ -7883,7 +7891,7 @@
  },
  "summary": {
   "entries": 254,
-  "sites": 1684,
+  "sites": 1692,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 39, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

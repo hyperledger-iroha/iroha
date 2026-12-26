@@ -711,6 +711,7 @@ fn account_identity_birth_multisig_typed_policy_and_original_decode_refusal_surv
                     &view.nexus().dataspace_catalog,
                     view.world(),
                     Some(0),
+                    None,
                 )
                 .is_err()
             );

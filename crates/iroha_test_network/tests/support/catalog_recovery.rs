@@ -6,8 +6,12 @@
 //! fixed canonical result-bearing carrier reader.
 use super::*;
 use iroha::client::Client;
+use iroha_data_model::sumeragi_lanes::SumeragiLaneMerge;
 use iroha_genesis::ValidatedGenesisBundle;
 use std::path::PathBuf;
+
+#[path = "catalog_paid_aliases.rs"]
+pub(crate) mod paid;
 
 /// A new fixed lane starts after two more global blocks (sumeragi_lanes.md §2.2).
 pub(crate) const CATALOG_ACTIVATION_BLOCKS: u64 = 2;
@@ -46,6 +50,7 @@ enum Phase {
 
 pub(crate) struct CatalogScenario {
     fixture: CatalogFixture,
+    paid: paid::Deployment,
     finality: FixtureFinality,
     before: LaneLifecycleStatusV1,
     after: LaneLifecycleStatusV1,
@@ -410,6 +415,62 @@ async fn assert_resolution_delegation(fixture: &CatalogFixture) -> Result<()> {
     Ok(())
 }
 
+// Each permission change is the sole input to a fresh block of the new lane.
+// A higher global carrier alone cannot establish continuity after replay.
+fn check_lane_step(previous: Option<&SumeragiLaneMerge>, next: &SumeragiLaneMerge) -> Result<()> {
+    ensure!(
+        next.incarnation != [0; 32]
+            && next.from == next.to
+            && previous.map_or(next.from == 1, |prior| {
+                prior.incarnation == next.incarnation
+                    && prior.lane == next.lane
+                    && prior.to.checked_add(1) == Some(next.from)
+            }),
+        "catalog recovery skipped, repeated or replaced a certified lane block"
+    );
+    Ok(())
+}
+
+#[test]
+fn catalog_replay_requires_the_exact_next_height_and_incarnation() -> Result<()> {
+    let first = SumeragiLaneMerge {
+        lane: LaneId::new(9),
+        incarnation: [1; 32],
+        from: 1,
+        to: 1,
+        tip_hash: [2; 32],
+        tip_result: [3; 32],
+    };
+    let second = SumeragiLaneMerge {
+        from: 2,
+        to: 2,
+        ..first
+    };
+    check_lane_step(None, &first)?;
+    check_lane_step(Some(&first), &second)?;
+    assert!(check_lane_step(None, &second).is_err());
+    for wrong in [
+        first,
+        SumeragiLaneMerge {
+            from: 3,
+            to: 3,
+            ..second
+        },
+        SumeragiLaneMerge { to: 3, ..second },
+        SumeragiLaneMerge {
+            incarnation: [4; 32],
+            ..second
+        },
+        SumeragiLaneMerge {
+            lane: LaneId::new(8),
+            ..second
+        },
+    ] {
+        assert!(check_lane_step(Some(&first), &wrong).is_err());
+    }
+    Ok(())
+}
+
 async fn assert_catalog_and_history(
     scenario: &CatalogScenario,
     permission_present: bool,
@@ -447,6 +508,7 @@ async fn assert_catalog_and_history(
             permissions.contains(&permission(fixture.added_dataspace)) == permission_present,
             "replayed permission state differs from committed history"
         );
+        let mut previous = None;
         for applied in history {
             let current = canonical_execution(
                 finality,
@@ -462,7 +524,20 @@ async fn assert_catalog_and_history(
                 current == applied.canonical_block,
                 "recovery changed a historical executed block"
             );
+            if applied.lane == fixture.added_lane {
+                let cache = finality.peers[&peer.peer_id]
+                    .lock()
+                    .map_err(|_| eyre!("catalog proof cache poisoned"))?;
+                let merge = cache.verified[&applied.height]
+                    .block()
+                    .lane_merge()
+                    .and_then(|section| section.merges.first())
+                    .ok_or_else(|| eyre!("authenticated lane merge missing"))?;
+                check_lane_step(previous.as_ref(), merge)?;
+                previous = Some(*merge);
+            }
         }
+        scenario.paid.verify(peer, finality).await?;
         Ok::<(), eyre::Report>(())
     }))
     .await?;
@@ -524,7 +599,7 @@ fn full_replay_requires_the_nodes_completion_at_the_exact_unsnapshotted_tip() ->
 impl CatalogScenario {
     /// Commit an expansion and the first new-lane permission grant. All inputs
     /// describe the already running real-custody fixture; no daemon is started here.
-    pub(crate) async fn begin(fixture: CatalogFixture) -> Result<Self> {
+    pub(crate) async fn begin(fixture: CatalogFixture, paid: paid::Deployment) -> Result<Self> {
         let finality = finality_from_genesis(&fixture)?;
         ensure!(
             fixture.delegator != fixture.grantee
@@ -742,6 +817,7 @@ impl CatalogScenario {
         history.push(granted);
         let scenario = Self {
             fixture,
+            paid,
             finality,
             before,
             after,

@@ -85,28 +85,17 @@ impl ParliamentAttemptStateV1 {
         Ok(())
     }
 
-    /// Record a member-authenticated absence without changing the quorum denominator.
+    /// Check a member's absence at `current_height` without changing the attempt.
     ///
-    /// The reducer records no slash, cooldown, or future-selection penalty. The
-    /// same assignment cannot be excluded twice, and an exclusion cannot be
-    /// introduced after balloting starts. `member` must own the exact named
-    /// assignment, preventing a manager or another member from fabricating it.
-    /// A public-finding body is marked `NoResult` and the governance attempt is
-    /// rejected as soon as the remaining nonexcluded seats can no longer reach
-    /// its immutable original-seat quorum.
-    ///
-    /// # Errors
-    /// Returns an error for wrong bindings, an unknown assignment, an authority
-    /// that does not own it, replay, or a body that has already entered or
-    /// completed balloting.
-    pub fn record_attempt_absence(
-        &mut self,
+    /// Returns how the body decides.
+    pub(crate) fn check_attempt_absence(
+        &self,
         governance_attempt_id: GovernanceAttemptId,
         body_instance_id: BodyInstanceId,
         assignment_id: AssignmentId,
         member: &AccountId,
         current_height: u64,
-    ) -> Result<(), ParliamentReducerErrorV1> {
+    ) -> Result<ParliamentDecisionModeV1, ParliamentReducerErrorV1> {
         self.ensure_active(governance_attempt_id)?;
         let body =
             self.bodies
@@ -144,20 +133,49 @@ impl ParliamentAttemptStateV1 {
             body.instance.status,
             BodyInstanceStatusV1::RosterSealed | BodyInstanceStatusV1::Deliberating(_)
         ) || !body.public_finding_endorsements.is_empty()
+            || body.excluded_assignments.contains(&assignment_id)
         {
             return Err(ParliamentReducerErrorV1::InvalidLifecycleTransition(
                 ParliamentReducerEntityV1::BodyInstance,
             ));
         }
+        Ok(decision_mode)
+    }
+
+    /// Record a member-authenticated absence without changing the quorum denominator.
+    ///
+    /// The reducer records no slash, cooldown, or future-selection penalty. The
+    /// same assignment cannot be excluded twice, and an exclusion cannot be
+    /// introduced after balloting starts. `member` must own the exact named
+    /// assignment, preventing a manager or another member from fabricating it.
+    /// A public-finding body is marked `NoResult` and the governance attempt is
+    /// rejected as soon as the remaining nonexcluded seats can no longer reach
+    /// its immutable original-seat quorum.
+    ///
+    /// # Errors
+    /// Returns an error for wrong bindings, an unknown assignment, an authority
+    /// that does not own it, replay, or a body that has already entered or
+    /// completed balloting.
+    pub fn record_attempt_absence(
+        &mut self,
+        governance_attempt_id: GovernanceAttemptId,
+        body_instance_id: BodyInstanceId,
+        assignment_id: AssignmentId,
+        member: &AccountId,
+        current_height: u64,
+    ) -> Result<(), ParliamentReducerErrorV1> {
+        let decision_mode = self.check_attempt_absence(
+            governance_attempt_id,
+            body_instance_id,
+            assignment_id,
+            member,
+            current_height,
+        )?;
         let body = self
             .bodies
             .get_mut(&body_instance_id)
             .expect("body checked above");
-        if !body.excluded_assignments.insert(assignment_id) {
-            return Err(ParliamentReducerErrorV1::InvalidLifecycleTransition(
-                ParliamentReducerEntityV1::BodyInstance,
-            ));
-        }
+        body.excluded_assignments.insert(assignment_id);
         if decision_mode == ParliamentDecisionModeV1::PublicFinding
             && public_finding_quorum_is_unreachable(body)?
         {
@@ -313,31 +331,17 @@ impl ParliamentAttemptStateV1 {
         })
     }
 
-    /// Record one seated member's endorsement of a public, nonbinding finding.
+    /// Check a member's endorsement at `result_height` without changing the attempt.
     ///
-    /// Each assignment may endorse exactly one result root. The body result
-    /// finalizes automatically once one root reaches the immutable two-thirds
-    /// original-seat quorum, so a manager cannot invent or select the finding.
-    /// If immutable endorsements split so that no root can reach quorum even if
-    /// every remaining eligible assignment joins it, the body becomes
-    /// `NoResult` and the governance attempt is rejected deterministically.
-    ///
-    /// # Errors
-    /// Returns an error for a binding body, wrong stage/bindings, zero result
-    /// root, a nonmember/excluded authority, replay, or a body that has not
-    /// completed reflection. Returns whether this endorsement finalized the body.
-    pub fn endorse_public_finding(
-        &mut self,
+    /// Returns the seat that endorses.
+    pub(crate) fn check_public_finding_endorsement(
+        &self,
         governance_attempt_id: GovernanceAttemptId,
         body_instance_id: BodyInstanceId,
-        result_root: [u8; 32],
         member: &AccountId,
         result_height: u64,
-    ) -> Result<bool, ParliamentReducerErrorV1> {
+    ) -> Result<AssignmentId, ParliamentReducerErrorV1> {
         self.ensure_active(governance_attempt_id)?;
-        if root_is_zero(&result_root) {
-            return Err(ParliamentReducerErrorV1::ZeroCommitmentRoot);
-        }
         let body =
             self.bodies
                 .get(&body_instance_id)
@@ -391,7 +395,42 @@ impl ParliamentAttemptStateV1 {
                 ParliamentReducerEntityV1::BodyInstance,
             ));
         }
-        let assignment_id = assignment.assignment_id;
+        Ok(assignment.assignment_id)
+    }
+
+    /// Record one seated member's endorsement of a public, nonbinding finding.
+    ///
+    /// Each assignment may endorse exactly one result root. The body result
+    /// finalizes automatically once one root reaches the immutable two-thirds
+    /// original-seat quorum, so a manager cannot invent or select the finding.
+    /// If immutable endorsements split so that no root can reach quorum even if
+    /// every remaining eligible assignment joins it, the body becomes
+    /// `NoResult` and the governance attempt is rejected deterministically.
+    ///
+    /// # Errors
+    /// Returns an error for a binding body, wrong stage/bindings, zero result
+    /// root, a nonmember/excluded authority, replay, or a body that has not
+    /// completed reflection. Returns whether this endorsement finalized the body.
+    pub fn endorse_public_finding(
+        &mut self,
+        governance_attempt_id: GovernanceAttemptId,
+        body_instance_id: BodyInstanceId,
+        result_root: [u8; 32],
+        member: &AccountId,
+        result_height: u64,
+    ) -> Result<bool, ParliamentReducerErrorV1> {
+        self.ensure_active(governance_attempt_id)?;
+        if root_is_zero(&result_root) {
+            return Err(ParliamentReducerErrorV1::ZeroCommitmentRoot);
+        }
+        let assignment_id = self.check_public_finding_endorsement(
+            governance_attempt_id,
+            body_instance_id,
+            member,
+            result_height,
+        )?;
+        let body = &self.bodies[&body_instance_id];
+        let body_role = body.instance.body;
         let quorum = parliament_quorum_seats_v1(body.instance.original_seats);
         {
             let body = self

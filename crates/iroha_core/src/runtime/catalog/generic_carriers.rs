@@ -143,7 +143,7 @@ mod tests {
         assert!(implementation.writes.contains(&storage));
         assert_eq!(
             implementation.entrypoint,
-            EntrypointV1::Instructions(vec![addition.interfaces[wire]])
+            EntrypointV1::Instructions(vec![addition.interfaces[wire]].into())
         );
         // A stage-only successor is a real governed change, and leaves the current
         // kernel, host profiles and existing storage identities untouched.

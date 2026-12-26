@@ -185,7 +185,7 @@ async fn prepared_workflow_dispatch_sends_only_after_the_journal_can_commit() {
     assert!(matches!(
         context.prepare_dispatch(&bytes, &other).await,
         Err(StepFailure {
-            code: WorkflowErrorCode::NonCanonicalEncoding,
+            code: WorkflowErrorCode::BindingMismatch,
             ..
         })
     ));
@@ -197,7 +197,7 @@ async fn prepared_workflow_dispatch_sends_only_after_the_journal_can_commit() {
         assert!(matches!(
             context.prepare_dispatch(&bytes, &changed).await,
             Err(StepFailure {
-                code: WorkflowErrorCode::NonCanonicalEncoding,
+                code: WorkflowErrorCode::BindingMismatch,
                 ..
             })
         ));
@@ -224,7 +224,10 @@ async fn workflow_recovery_and_preflight_check_the_original_account_and_signatur
     let key = &account.client().key_pair;
     let forged = TransactionBuilder::from_payload(tx.payload().clone())
         .unwrap()
-        .try_build_with_signature(Signature::try_from_bytes(&[0x31; 64]).unwrap(), key.public_key())
+        .try_build_with_signature(
+            Signature::try_from_bytes(&[0x31; 64]).unwrap(),
+            key.public_key(),
+        )
         .unwrap();
     assert_eq!(identity_of(&forged), identity);
     let (stranger, _) = scripted(Vec::new(), false);
@@ -243,7 +246,9 @@ async fn workflow_recovery_and_preflight_check_the_original_account_and_signatur
             WorkflowErrorCode::BindingMismatch
         );
         assert!(matches!(
-            context.prepare_dispatch(&wire, &identity_of(&transaction)).await,
+            context
+                .prepare_dispatch(&wire, &identity_of(&transaction))
+                .await,
             Err(StepFailure {
                 code: WorkflowErrorCode::BindingMismatch,
                 ..
@@ -479,7 +484,7 @@ async fn a_dispatch_that_never_left_the_client_is_reported_by_its_cause() {
     assert!(matches!(
         context.dispatch(&bytes, &other).await,
         DispatchOutcome::NotAdmitted {
-            code: WorkflowErrorCode::NonCanonicalEncoding,
+            code: WorkflowErrorCode::BindingMismatch,
             ..
         }
     ));

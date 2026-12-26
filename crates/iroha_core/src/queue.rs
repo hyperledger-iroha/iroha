@@ -108,6 +108,10 @@ use parking_lot::RwLock;
 pub(crate) use payload_leases::{PendingPayloadLease, PendingPayloadSelection};
 #[cfg(test)]
 pub(crate) use router::account_pattern_refusal;
+pub(crate) use router::{
+    AccountLiteral, matchers_match_with_world, native_execution_target,
+    native_instruction_execution_target, private_genesis_instruction_target,
+};
 pub use router::{
     ConfigLaneRouter, LaneRouter, NativeAmxRoutingPlan, RouteLeg, RouteLegRole, RoutingDecision,
     RoutingPlan, RoutingResolveError, TransactionRoutingView, evaluate_policy_plan_with_catalog,
@@ -116,10 +120,6 @@ pub use router::{
     evaluate_policy_plan_with_nexus_and_world_at_block_height, evaluate_policy_with_catalog,
     evaluate_policy_with_catalog_and_world, evaluate_policy_with_catalog_and_world_at,
     resolve_query_routing_decision, resolve_routing_decision,
-};
-pub(crate) use router::{
-    matchers_match_with_world, native_execution_target, native_instruction_execution_target,
-    private_genesis_instruction_target,
 };
 #[cfg(test)]
 use std::sync::mpsc;

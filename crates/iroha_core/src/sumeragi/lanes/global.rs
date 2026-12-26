@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     queue::Queue,
-    state::{State, StateReadOnly, WorldReadOnly},
+    state::{BlockHashRead, State, StateReadOnly, WorldReadOnly},
 };
 
 /// The global chain's applied tip, published by its executor after each applied block and read
@@ -129,6 +129,12 @@ impl GlobalAnchors {
 impl AnchorView for GlobalAnchors {
     fn applied_hash(&self, height: u64) -> Option<HashOf<BlockHeader>> {
         let index = usize::try_from(height).ok()?.checked_sub(1)?;
+        // A hash-only check needs the published journal, not the routing projection.
+        // If a writer intervenes, preserve the original blocking read. Contention
+        // cannot become evidence that the applied anchor is missing.
+        if let Ok(hashes) = self.state.try_published_block_hashes() {
+            return hashes.hash_at(index).copied();
+        }
         let view = self.state.view();
         view.block_hashes().hash_at(index).copied()
     }
@@ -380,6 +386,15 @@ impl QueueLaneTransactions {
             .state
             .try_view_once()
             .map_err(crate::sumeragi::driver::traits::PublicationError::from)?;
+        // The frontier check precedes this view. A new Global block can change
+        // the rotation and routing before the Queue fence even sees a generation.
+        // Retry from proposal_tip without advancing the FIFO or acquiring a lease.
+        let next_height = u64::try_from(view.height())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        if height != next_height && !cfg!(all(test, sumeragi_core_mutation = "HC1067")) {
+            return Err(LaneSelectionError::Changed);
+        }
         // A retiring worker may still be draining when a replacement with this
         // numeric lane ID activates. It has no claim on the replacement's inputs.
         if !cfg!(all(test, sumeragi_core_mutation = "HC887"))
@@ -400,9 +415,6 @@ impl QueueLaneTransactions {
             .ok_or(LaneSelectionError::Changed)?;
         // Each fresh frame merges whole. Reserve its input and executed-byte
         // slots against the next global block (§4.2), even on later FIFO pages.
-        let next_height = u64::try_from(view.height())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
         let Some(merge_budget) = super::merge::MergeBudget::at(view.world(), next_height) else {
             return Ok((Vec::new(), None));
         };
@@ -426,7 +438,9 @@ impl QueueLaneTransactions {
         let mut selected = Vec::new();
         let mut bytes = 0usize;
         let wall_time = self.time_source.now();
-        let direct = merge_budget.direct_share(&inputs, height, &pending, wall_time)?;
+        let mut literals = super::routing::QueueLiterals::default();
+        let direct =
+            merge_budget.direct_share(&inputs, height, &pending, wall_time, &mut literals)?;
         let target = fresh_capacity.min(merge_budget.capacity.saturating_sub(direct));
         let mut future = scan.saw_future;
         for transaction in pending {
@@ -436,7 +450,9 @@ impl QueueLaneTransactions {
             if skip.contains(&transaction.hash_as_entrypoint()) {
                 continue;
             }
-            let routed_here = inputs.route(transaction.as_accepted(), height)? == Some(self.lane);
+            let routed_here =
+                inputs.route_with_literals(transaction.as_accepted(), height, &mut literals)?
+                    == Some(self.lane);
             if (routed_here || cfg!(all(test, sumeragi_core_mutation = "HC888")))
                 && !cfg!(all(test, sumeragi_core_mutation = "HC259"))
                 && transaction
@@ -739,6 +755,30 @@ mod tests {
             }
             other => panic!("a bad commitment signature is a completed rejection: {other:?}"),
         }
+    }
+
+    #[test]
+    fn lane_anchor_hash_reads_the_published_journal_without_a_world_view() {
+        use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(crate::state::World::default(), 1_000))
+                .unwrap();
+        let state = chain.state().clone();
+        let anchors = GlobalAnchors::new(state.clone(), Arc::new(AppliedWatch::new(1, None)));
+        let first = state.view().latest_block_hash().unwrap();
+        let before = state.lane_manifests.observe_release();
+        assert_eq!(anchors.applied_hash(0), None);
+        assert_eq!(anchors.applied_hash(1), Some(first));
+        assert_eq!(anchors.applied_hash(2), None);
+        assert_eq!(state.lane_manifests.observe_release(), before);
+        chain.commit_at(2_000, Vec::new());
+        let second = state.view().latest_block_hash().unwrap();
+        assert_ne!(first, second);
+        let after = state.lane_manifests.observe_release();
+        assert_eq!(anchors.applied_hash(1), Some(first));
+        assert_eq!(anchors.applied_hash(2), Some(second));
+        assert_eq!(anchors.applied_hash(3), None);
+        assert_eq!(state.lane_manifests.observe_release(), after);
     }
 
     #[test]

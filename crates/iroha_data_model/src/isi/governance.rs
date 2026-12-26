@@ -392,6 +392,8 @@ impl crate::seal::Instruction for RegisterCitizen {}
     Encode,
     Decode,
     iroha_schema::IntoSchema,
+    crate::DeriveJsonSerialize,
+    crate::DeriveJsonDeserialize,
     norito::NoritoSchema,
 )]
 #[norito_schema(name = "iroha_data_model::isi::governance::UnregisterCitizen")]

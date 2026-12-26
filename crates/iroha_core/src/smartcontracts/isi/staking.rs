@@ -2410,13 +2410,7 @@ impl Execute for BondPublicLaneStake {
         let bonded = quantity_add(&share.bonded, &amount)?;
         if self.staker != self.validator {
             delegation::check_floor(state_transaction, &bonded)?;
-            delegation::admit(
-                &state_transaction.world,
-                &validator_record,
-                &amount,
-                &self.metadata,
-            )
-            .map_err(|error| retain_staking_attempt(state_transaction, error))?;
+            delegation::admit(&validator_record, &self.metadata)?;
         }
         delegation::deposit(state_transaction, &validator_record, &mut share, &amount)?;
         share.metadata = self.metadata.clone();

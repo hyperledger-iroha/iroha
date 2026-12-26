@@ -18,7 +18,10 @@ import platform
 import statistics
 import sys
 
-import check_parliament_ballot_canonical_resources as probe
+if __package__:
+    from . import check_parliament_ballot_canonical_resources as probe
+else:
+    import check_parliament_ballot_canonical_resources as probe
 
 
 ROOT = Path(__file__).resolve().parents[1]

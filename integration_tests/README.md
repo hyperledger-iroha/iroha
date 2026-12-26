@@ -15,6 +15,8 @@ This crate hosts cross-component tests for Iroha.
   - `sccp_lanes`
   - `sumeragi_npos_committee_transition`
   - `nexus_and_streaming`
+- One harness holds a whole user story: `civic_lifecycle`
+  ([below](#citizens-referenda-and-the-escrow-court)).
 - Sumeragi on real peers: `cargo test -p integration_tests --test sumeragi` and
   `--test sumeragi_lanes`; message loss, partitions, crashes and Byzantine
   behavior are covered by the deterministic simulator
@@ -1266,6 +1268,42 @@ The independent-root test stays ignored until both roots can activate game parti
 through governance and the scenario and daemon delivery worker use certified reservations.
 The draft route refuses `iroha.game_partition.v1` on its own. The draftable
 `iroha.runtime.native_game_capture.v1` rejects the unreserved export and import used here.
+
+### Citizens, referenda and the escrow court
+
+`civic_lifecycle` founds four NPoS validators whose signed genesis selects
+`iroha.governance.referenda.v1` (`citizen_referenda_genesis_parameter_v1`), with TAIRA's chain ID,
+address prefix, XOR definition, citizenship bond and ballot minimum. Only the notice, the voting
+window and the conviction step are shorter. Neither scenario needs a Cargo feature.
+
+`citizens_decide_and_a_court_rules_on_four_validators` sends every step as a signed transaction
+and compares the six signed account reads (`/v1/gov/referenda`, `/v1/gov/parliament/attempts`,
+`/v1/gov/citizenship/release`, `/v1/gov/escrows`, `/v1/gov/escrows/{escrow_id}`,
+`/v1/gov/court/disputes`) of all four validators with the whole answer that the rules require:
+three citizens bond and join, one asks a question, they vote, one raises her ballot, the referendum
+closes, she takes her bond back, and the ballot bonds return when their locks end. Meanwhile a
+sale goes to court and the escrow is split as ruled. It also covers the refusals: outsiders cannot
+ask or vote, a second open question, a change of sides (and its slash), leaving while the own
+question or a ballot is open, ruling without the permission, and the 401, 403 and 404 answers, also
+to a key that has no account. At every stage the release read must say what the next block does
+with `UnregisterCitizen`. Only the scenario's own transactions make blocks, so its heights do not
+depend on the speed of the host.
+
+```bash
+IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test civic_lifecycle -- --nocapture
+```
+
+`wallet_localnet` keeps the same network up for the wallet's end-to-end script when
+`IROHA_CIVIC_LOCALNET_DIR` names a private directory. It reads the account IDs to fund and the court
+account from `accounts.json`, writes `network.json` when every validator serves them, makes a block
+per second, and stops when a file named `stop` appears or after `IROHA_CIVIC_LOCALNET_MAX_SECS`
+(two hours by default). It refuses anything but account IDs, so no wallet key can enter it. Without
+the variable the test plays the script's part against itself.
+
+```bash
+IROHA_CIVIC_LOCALNET_DIR=<directory> IROHA_TEST_REQUIRE_NETWORK=1 \
+  cargo test --locked -p integration_tests --test civic_lifecycle wallet_localnet -- --exact --nocapture
+```
 
 ### Governed runtime activation
 

@@ -71,6 +71,15 @@ impl ScopedHttps {
 }
 
 impl HttpTransport for ScopedHttps {
+    fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+        Some(Arc::new(Self {
+            origin: self.origin.clone(),
+            root: self.root.clone(),
+            blocking: OnceLock::new(),
+            pools: ReqwestHttpTransport::default(),
+        }))
+    }
+
     fn send_blocking(&self, request: TransportRequest) -> Result<Response<Bytes>> {
         let started = std::time::Instant::now();
         self.check_origin(&request)?;

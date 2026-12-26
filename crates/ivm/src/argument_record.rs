@@ -271,9 +271,10 @@ pub(crate) fn prepare_default_call_arguments(
     let syscall = crate::syscalls::SYSCALL_GET_PUBLIC_INPUT;
     let instruction = crate::encoding::wide::encode_scall(syscall);
     vm.debit_gas(crate::gas::cost_of(instruction).ok_or(VMError::Trap(VmTrap::DecodeError))?)?;
+    let call = crate::runtime::AuthorizedSyscall::require(host, vm.syscall_policy(), syscall)?;
     let name_pointer = vm.alloc_host_tlv(&encode_tlv(PointerType::Name, &name_payload)?)?;
     vm.set_register(10, name_pointer);
-    vm.execute_syscall_with_register_log(host, syscall, Some(&prepared_log))?;
+    vm.execute_syscall_with_register_log(call, Some(&prepared_log))?;
     let canonical_record = {
         let record = validate_tlv_any_region(vm, vm.register(10), PointerType::NoritoBytes)?;
         if record.payload.len() > MAX_ENTRYPOINT_ARGUMENT_RECORD_BYTES {

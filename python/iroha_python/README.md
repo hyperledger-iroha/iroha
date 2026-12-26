@@ -3416,6 +3416,11 @@ Pass a reviewed preparation to `build_register_public_lane_validator_instruction
 terms again, refuses a preparation that answers another request, and returns the
 canonical instruction for signing.
 
+Omit `delegation` at registration for self-stake only. Pass
+`delegation=StakingDelegationTermsV1(commission_bps=0)` to accept nominations
+without commission. The rate must be an integer from 0 to 9999 basis points.
+Nominators restate the exact registered rate. Self-bonds omit it.
+
 Python preparation uses one original absolute deadline, including request
 preparation, worker startup, headers, body and validation. On POSIX and Windows,
 its owned Requests worker prepares the request and resolves the original Session and

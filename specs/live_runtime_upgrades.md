@@ -201,6 +201,7 @@ The release compiles each closed recipe from the baseline and these additions al
 | `runtime_private_swap_foundation_v1` | `iroha.private_swap.v1` | five bindings and four empty tables | `private_swap_genesis_parameter_v1` |
 | `runtime_sccp_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2` | two bindings, five rebindings, two empty tables and one verifier hook | `sccp_genesis_parameter_v1` |
 | `runtime_sorafs_reliability_foundation_v1` | `iroha.sorafs.reliability.v1` | seventeen existing SoraFS bindings move to its implementation; no interface or table is added | `sorafs_reliability_genesis_parameter_v1` |
+| `runtime_citizen_referenda_foundation_v1` | `iroha.governance.referenda.v1` | one binding, two rebindings and two empty tables | `citizen_referenda_genesis_parameter_v1` |
 
 A recipe grants no child administrator authority and changes no service profile.
 Omitting every recipe preserves ordinary global genesis. A published recipe is
@@ -217,6 +218,10 @@ without a governed runtime change (`sccp.md` §4.14.8). It still selects no prof
 version and authorizes no route. This release compiles no SoraFS authority services
 (`iroha.sorafs.authority_governance.v1`) for a root that has selected the SCCP accounting, whether
 at genesis or by change set. Such a root needs a release that composes them first.
+
+`iroha.governance.referenda.v1` has no such limit. A baseline root, or one founded with
+`runtime_citizen_referenda_foundation_v1`, selects it and `iroha.sorafs.authority_governance.v1` in
+either order and reaches the same World schema.
 
 The original authenticated source, global scope, exact selection and transaction
 coordinate must agree on a pristine overlay. Repetition, a second recipe, a child

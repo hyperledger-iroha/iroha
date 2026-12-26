@@ -52,7 +52,7 @@ escrow and scope until discharged. Node configuration cannot supply monetary ter
 | `stake_account: AccountId` | Canonical self-bond account; it must equal `validator`. |
 | `total_stake: Quantity` | Self stake + approved delegations. |
 | `self_stake: Quantity` | Stake provided by the validator. |
-| `metadata: Metadata` | Signed nomination terms and descriptive information. Omit both reserved keys for self-only staking. |
+| `metadata: Metadata` | Signed nomination terms and descriptive information. Omit the commission for self-only staking. |
 | `status: PublicLaneValidatorStatus` | Lifecycle (pending, active, awaiting readiness, exiting, exited or slashed). The `PendingActivation` payload encodes the exact activation height. |
 | `activation_height: u64` | Inclusive first height at which the validator may be elected; it is fixed when activation is scheduled. |
 | `deactivation_height: Option<u64>` | Exclusive first height no longer covered by the validator binding; `None` denotes an open tenure. |
@@ -395,29 +395,34 @@ Validation rules:
 
 Bonds additional stake (validator self-bond or delegator contribution).
 
-Registration and every third-party bond must sign the same two metadata
-integers. `delegation_limit_xor_minor` is a positive u64 ceiling in 10⁻⁹ XOR
-on all nominated principal, including pending unbonds. `operator_commission_bps`
-ranges from 0 through 9,999. Omission of both at registration permits self-bonds
-only. Partial terms, quoted numbers and mismatched terms fail. The contract
-stays fixed for that registration. On `register`, `register-candidate` and
-`bond`, the CLI encodes `--delegation-limit-xor 250 --operator-commission-bps 500`
-as an integer cap of 250,000,000,000 minor units and a 5% commission.
-The CLI rejects supplying the same terms through both flags and metadata.
-Every nonzero nomination after a voluntary
-bond or withdrawal must meet `min_nomination_bond`. A full exit remains possible
-after a penalty or a floor increase.
+A validator accepts nominations without an aggregate amount limit by signing
+`operator_commission_bps` at registration. The value is an unsigned JSON integer
+from 0 through 9,999. Zero opens nominations without commission. Omission allows
+self-bonds only. The rate stays fixed for that registration. Every third-party
+bond must sign the same rate. Quoted numbers and mismatched rates fail.
+On `register`, `register-candidate` and `bond`, the CLI encodes
+`--operator-commission-bps 500` as a 5% commission. Supply the rate once,
+either via the flag or via metadata.
+
+A signature over a bounded amount cannot authorize unlimited nominations.
+Restoration rejects registrations and nominations carrying obsolete limits.
+A network with such registrations needs a governed transition with renewed
+consent or settlement before adopting this contract.
+
+Every nonzero nomination after a voluntary bond or withdrawal must meet
+`min_nomination_bond`. A full exit remains possible after a penalty or a floor
+increase.
 New stake is accepted only for `PendingActivation` and `Active` validators;
 terminal or exiting records cannot reacquire custody.
 Preparation checks the observed status and whether a new position fits the
 validator's share limit. A pending-only position keeps its slot. If the
 operator loses its entire self bond, one slot remains reserved for the operator.
 Existing positions can receive top-ups at the share limit. For third-party
-bonds, preparation also checks the registered terms, resulting active balance
-and monetary capacity including pending withdrawals. A top-up can be smaller
-than the floor when the resulting active balance meets it. Preparation reserves
-no capacity. Execution independently
-checks admission and requires the staker to sign the exact terms.
+bonds, preparation checks the registered commission and resulting active
+balance. Pending withdrawals do not count toward the minimum. A top-up can be
+smaller than the floor when the resulting active balance meets it. Preparation
+reserves no slots. Execution independently checks admission and requires the
+staker to sign the registered commission.
 
 ### 2.4 `SchedulePublicLaneUnbond`
 

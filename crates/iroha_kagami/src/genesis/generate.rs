@@ -143,17 +143,21 @@ pub(crate) enum RuntimeFoundationArg {
     PrivateSwap,
     /// The baseline and the complete SoraFS reliability rules.
     SorafsReliability,
+    /// The baseline and public referenda that citizens create.
+    CitizenReferenda,
 }
 impl RuntimeFoundationArg {
     pub(crate) fn parameter(
         self,
     ) -> color_eyre::Result<iroha_data_model::parameter::CustomParameter> {
         use iroha_core::runtime::catalog::{
-            private_swap_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
+            citizen_referenda_genesis_parameter_v1, private_swap_genesis_parameter_v1,
+            sorafs_reliability_genesis_parameter_v1,
         };
         match self {
             Self::PrivateSwap => private_swap_genesis_parameter_v1(),
             Self::SorafsReliability => sorafs_reliability_genesis_parameter_v1(),
+            Self::CitizenReferenda => citizen_referenda_genesis_parameter_v1(),
         }
         .wrap_err("compile the selected runtime foundation")
     }
@@ -1118,7 +1122,7 @@ mod consensus_manifest_tests {
     #[test]
     fn a_runtime_foundation_signs_only_its_compiled_selection() {
         let foundations = RuntimeFoundationArg::value_variants();
-        assert_eq!(foundations.len(), 2);
+        assert_eq!(foundations.len(), 3);
         let mut recipes = std::collections::BTreeSet::new();
         for foundation in foundations {
             let manifest = GenesisBuilder::new_without_executor(
@@ -1147,7 +1151,7 @@ mod consensus_manifest_tests {
             assert_eq!(added.len(), 1);
             recipes.extend(added);
         }
-        assert_eq!(recipes.len(), 2);
+        assert_eq!(recipes.len(), 3);
     }
     #[test]
     fn generated_genesis_does_not_reregister_its_preseeded_authority() {

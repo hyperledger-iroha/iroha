@@ -22,6 +22,7 @@ const PINNED: &str = concat!(
     "/../../specs/runtime_baseline_storage_layouts.tsv"
 );
 
+mod installed;
 mod structure;
 
 const HEADER: &str = "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n";

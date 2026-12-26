@@ -142,6 +142,29 @@ const TRANSITION_PAYLOAD_FIELDS = new Map([
   ["RecordInvitationResponse", ["election_attempt_id", "body", "decision"]],
   ["FailPublicFindingNoResult", ["body_instance_id"]],
 ]);
+// Each member transition with its canonical native payload.
+const MEMBER_TRANSITIONS = new Map([
+  ["RecordInvitationResponse", ({ election_attempt_id, body, decision }) => {
+    if (!PARLIAMENT_CANONICAL_BODY_ORDER_V1.includes(body)) {
+      throw new TypeError("RecordInvitationResponse.body is not a Parliament body");
+    }
+    const answer = exactObject(
+      decision,
+      Object.hasOwn(Object(decision), "details") ? ["decision", "details"] : ["decision"],
+      "RecordInvitationResponse.decision",
+    );
+    if (!["Accept", "Decline"].includes(answer.decision) || (answer.details ?? null) !== null) {
+      throw new TypeError("RecordInvitationResponse.decision must be Accept or Decline");
+    }
+    return { election_attempt_id, body, decision: { decision: answer.decision, details: null } };
+  }],
+  ["RecordAttemptAbsence", ({ body_instance_id, assignment_id }) => ({
+    body_instance_id, assignment_id,
+  })],
+  ["EndorsePublicFinding", ({ body_instance_id, result_root }) => ({
+    body_instance_id, result_root: [...result_root],
+  })],
+]);
 const ATTEMPT_RESPONSE_FIELDS = [
   "version", "proposal_content_id", "governance_attempt_id", "tx_instructions",
 ];
@@ -281,6 +304,31 @@ export function buildParliamentTransitionDraftRequestV1(
     version: PARLIAMENT_API_VERSION_V1,
     governance_attempt_id: canonicalId(governanceAttemptId, "governanceAttemptId"),
     transition: tagged,
+  };
+}
+
+/**
+ * Build the instruction in which a member acts for their own seat or invitation.
+ *
+ * `transition` has the shape that `buildParliamentTransitionDraftRequestV1` takes. Only an
+ * invitation response, an absence and a finding endorsement are member actions; every other
+ * transition is refused. The node derives the member from the transaction signer.
+ */
+export function buildParliamentTransitionInstruction(options) {
+  const source = exactObject(
+    options,
+    ["governanceAttemptId", "transition"],
+    "buildParliamentTransitionInstruction options",
+  );
+  const { transition: tag, payload } = normalizePublicTransition(source.transition);
+  if (!MEMBER_TRANSITIONS.has(tag)) {
+    throw new TypeError(`${tag} is not a member's own Parliament transition`);
+  }
+  return {
+    SubmitParliamentLifecycleTransitionV1: {
+      governance_attempt_id: canonicalId(source.governanceAttemptId, "governanceAttemptId"),
+      transition: { transition: tag, payload: MEMBER_TRANSITIONS.get(tag)(payload) },
+    },
   };
 }
 

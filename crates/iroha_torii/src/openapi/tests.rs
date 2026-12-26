@@ -2391,18 +2391,13 @@ fn registration_metadata_requires_the_complete_delegation_contract() {
         metadata.get("required").is_none(),
         "self-staking is allowed"
     );
-    let cap = DelegationTerms::LIMIT;
-    let rate = DelegationTerms::COMMISSION;
-    for (key, other, min, max) in [(cap, rate, 1, u64::MAX), (rate, cap, 0, 9_999)] {
-        let field = &metadata["properties"][key];
-        assert_eq!(field["type"].as_str(), Some("integer"));
-        assert_eq!(field["minimum"].as_u64(), Some(min));
-        assert_eq!(field["maximum"].as_u64(), Some(max));
-        assert_eq!(
-            metadata["dependentRequired"][key],
-            Value::Array(vec![Value::from(other)])
-        );
-    }
+    assert!(metadata.get("dependentRequired").is_none());
+    let properties = metadata["properties"].as_object().unwrap();
+    assert_eq!(properties.len(), 1);
+    let field = &properties[DelegationTerms::COMMISSION];
+    assert_eq!(field["type"].as_str(), Some("integer"));
+    assert_eq!(field["minimum"].as_u64(), Some(0));
+    assert_eq!(field["maximum"].as_u64(), Some(9_999));
 }
 
 #[test]

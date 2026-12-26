@@ -38,6 +38,7 @@ def test_operator_and_adoption_tools_require_their_own_build_selection() -> None
     for owner, feature, requires, binaries in (
         ("irohad", "pq-launcher-bin", ["daemon"], {"iroha3d_pq"}),
         ("iroha_cli", "stock-operator-bin", ["cli"], {"iroha-stock"}),
+        ("iroha_kaigi_route", "hub-cli", ["dep:clap", "dep:tracing-subscriber"], {"kaigi-hub"}),
         ("iroha_torii", "taira-connect-bin", ["connect"], {"iroha-taira-connect"}),
         ("iroha_adoption_import", "adoption-tools", [], {
             "taira-observe-boundary", "taira-proof-export", "taira-replay-parliament",
@@ -45,6 +46,7 @@ def test_operator_and_adoption_tools_require_their_own_build_selection() -> None
         }),
         ("iroha_adoption_import", "native-successor", [
             "adoption-tools", "dep:base64", "dep:iroha_core", "dep:iroha_core_privacy",
+            "dep:ivm_abi", "dep:ivm_artifact_admission",
         ], {"taira-review-runtime"}),
     ):
         package = packages[owner]

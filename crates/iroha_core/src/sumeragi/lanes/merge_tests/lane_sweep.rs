@@ -278,14 +278,14 @@ fn ready_rescue_shares_the_direct_budget_only_after_the_parent_cutoff() {
     inputs.ledger_time_ms = created + 2 * inputs.policy.unwrap().anchor_freshness * cadence;
     assert_eq!(
         budget
-            .direct_share(&inputs, 4, &pending, time.now())
+            .direct_share(&inputs, 4, &pending, time.now(), &mut Default::default())
             .unwrap(),
         0
     );
     inputs.ledger_time_ms += 1;
     assert_eq!(
         budget
-            .direct_share(&inputs, 4, &pending, time.now())
+            .direct_share(&inputs, 4, &pending, time.now(), &mut Default::default())
             .unwrap(),
         1
     );

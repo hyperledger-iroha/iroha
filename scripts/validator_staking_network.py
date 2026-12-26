@@ -30,6 +30,7 @@ else:
 HARNESS = "sumeragi_npos_committee_transition"
 SCENARIOS = (
     ("unlisted observers and funded four-to-seven activation", (
+        "eight_candidates_use_overlapping_nominations_to_expand_four_to_seven",
         "three_new_stakers_expand_four_to_seven_and_certify_the_successor",
     )),
     ("self-bond with a separate gas asset", (

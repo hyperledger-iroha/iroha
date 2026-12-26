@@ -624,6 +624,9 @@ mod addition_tests {
         for composition in catalog.kaigi_session_compositions.values() {
             expected.extend(composition.definitions());
         }
+        for composition in catalog.citizen_referendum_compositions.values() {
+            expected.extend(composition.definitions());
+        }
         for composition in catalog.padding_compositions.values() {
             expected.extend(composition.definitions());
         }
@@ -816,7 +819,7 @@ mod addition_tests {
         };
         assert_eq!(
             implementation.entrypoint,
-            EntrypointV1::Instructions(vec![interface])
+            EntrypointV1::Instructions(vec![interface].into())
         );
         for storage in catalog
             .baseline

@@ -436,10 +436,15 @@ governance.capabilities.read	GET	/v1/gov/capabilities	public	canonical_account_s
 governance.citizen.count	GET	/v1/gov/citizens	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.citizen.draft	POST	/v1/gov/citizens/draft	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.citizen.status	GET	/v1/gov/citizens/{account_id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.citizenship.release	GET	/v1/gov/citizenship/release	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.contract.read	GET	/v1/gov/contracts/{contract_address}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.court.dispute.list	GET	/v1/gov/court/disputes	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.escrow.list	GET	/v1/gov/escrows	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.escrow.read	GET	/v1/gov/escrows/{escrow_id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.events.stream_sse	GET	/v1/gov/stream	protocol	canonical_account_signature	authenticated_account	stream	sse	feature(app_api)	false	true	false	true
 governance.lock.list	GET	/v1/gov/locks/{rid}	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 governance.parliament.attempt.draft	POST	/v1/gov/parliament/attempts/draft	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.parliament.attempt.list	GET	/v1/gov/parliament/attempts	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.parliament.attempt.plan	GET	/v1/gov/parliament/attempts/{governance_attempt_id}/plan	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.parliament.attempt.read	GET	/v1/gov/parliament/attempts/{governance_attempt_id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.parliament.transition.draft	POST	/v1/gov/parliament/transitions/draft	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
@@ -447,6 +452,7 @@ governance.proposal.deploy_contract	POST	/v1/gov/proposals/deploy-contract	publi
 governance.proposal.read	GET	/v1/gov/proposals/{id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.proposal.sccp_route_governance	POST	/v1/gov/proposals/sccp-route-governance	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.protected_namespaces.read	GET	/v1/gov/protected-namespaces	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
+governance.referendum.list	GET	/v1/gov/referenda	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.referendum.read	GET	/v1/gov/referenda/{id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.sorafs.authority.head.read	GET	/v1/gov/sorafs/authority/heads/{id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true
 governance.sorafs.authority.lease.read	GET	/v1/gov/sorafs/authority/leases/{id}	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true

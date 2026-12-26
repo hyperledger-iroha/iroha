@@ -5709,6 +5709,8 @@ def test_retired_parliament_release_exposure_refuses_resurrection(
     (DAEMON_PATH, ".with_vpn_relay_trust(vpn_relay_trust);", ".with_renamed_release_provider(provider).with_vpn_relay_trust(vpn_relay_trust);"),
     (DAEMON_PATH, ".with_private_settlement_phase_signer(private_phase_signer);",
      ".with_private_settlement_phase_signer(private_phase_signer).with_renamed_release_provider(provider);"),
+    (DAEMON_PATH, ".with_private_settlement_phase_signer(private_phase_signer);",
+     ".with_renamed_release_provider(provider).with_private_settlement_phase_signer(private_phase_signer);"),
 ))
 def test_retired_release_cannot_hide_in_current_registered_owners(
     path: str, original: str, replacement: str, monkeypatch: pytest.MonkeyPatch,

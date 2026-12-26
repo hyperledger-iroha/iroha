@@ -51,7 +51,11 @@ impl<W> Clone for RoutingInputs<'_, W> {
 
 impl<W> Copy for RoutingInputs<'_, W> {}
 
-impl<W: WorldReadOnly> RoutingInputs<'_, W> {
+/// Fixed stack space for a single FIFO scan. Later rules use the same parser
+/// directly. Neither the number of rules nor the Queue length sizes this table.
+pub(in crate::sumeragi) type QueueLiterals<'a> = [crate::queue::AccountLiteral<'a>; 8];
+
+impl<'a, W: WorldReadOnly> RoutingInputs<'a, W> {
     /// Apply the same committed rescue boundary to the local packing hint
     /// and the final Global selection. The caller must resolve the route first.
     pub(in crate::sumeragi) fn global_candidate(
@@ -158,6 +162,17 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         tx: &dyn TransactionRoutingView,
         height: u64,
     ) -> Result<Option<LaneId>, crate::execution_attempt::ExecutionDeferred> {
+        self.route_with_literals(tx, height, &mut [])
+    }
+
+    /// Reuse only the literal conversion while scanning the same pending inputs.
+    /// Body placement, alias resolution, active lanes and first match are per input.
+    pub(in crate::sumeragi) fn route_with_literals(
+        &self,
+        tx: &dyn TransactionRoutingView,
+        height: u64,
+        literals: &mut [crate::queue::AccountLiteral<'a>],
+    ) -> Result<Option<LaneId>, crate::execution_attempt::ExecutionDeferred> {
         #[cfg(test)]
         route_probe::note(tx);
         if tx.is_anonymous_ballot() {
@@ -243,7 +258,7 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         let Some(policy) = self.policy else {
             return Ok(Some(GLOBAL_LANE));
         };
-        for route in &policy.routes {
+        for (index, route) in policy.routes.iter().enumerate() {
             if matchers_match_with_world(
                 route.account.as_deref(),
                 route.instruction.as_deref(),
@@ -251,6 +266,7 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
                 self.dataspaces,
                 self.world,
                 Some(self.ledger_time_ms),
+                literals.get_mut(index),
             )? {
                 return Ok(Some(
                     if self.admitted(route.lane, height)
@@ -755,6 +771,52 @@ mod tests {
                 scale_in_permille: 250,
                 cooldown: 8,
             }),
+        }
+    }
+
+    #[test]
+    fn fifo_literals_preserve_authority_first_match_activation_and_overflow_routes() {
+        let world = test_support::world(SumeragiRootScope::Global);
+        let dataspaces = DataSpaceCatalog::default();
+        let transactions = (1u8..=10).map(tx).collect::<Vec<_>>();
+        let mut routes = transactions[..9]
+            .iter()
+            .map(|tx| SumeragiLaneRoute {
+                lane: LaneId::new(3),
+                account: Some(tx.authority_opt().unwrap().to_string()),
+                instruction: None,
+            })
+            .collect::<Vec<_>>();
+        routes.push(SumeragiLaneRoute {
+            lane: GLOBAL_LANE,
+            account: routes[0].account.clone(),
+            instruction: None,
+        });
+        let policy = policy(routes);
+        let open = lanes(vec![record(3, 10, Some(20))]);
+        let view = world.view();
+        let inputs = RoutingInputs {
+            root_scope: committed_root_scope(&view),
+            policy: Some(&policy),
+            lanes: &open,
+            dataspaces: &dataspaces,
+            world: &view,
+            ledger_time_ms: 0,
+        };
+        let mut slots = QueueLiterals::default();
+        for height in [11, 10, 21, 12] {
+            for (index, tx) in transactions.iter().enumerate().rev() {
+                let expected = if index < 9 && (11..=20).contains(&height) {
+                    LaneId::new(3)
+                } else {
+                    GLOBAL_LANE
+                };
+                assert_eq!(inputs.route(tx, height).unwrap(), Some(expected));
+                assert_eq!(
+                    inputs.route_with_literals(tx, height, &mut slots).unwrap(),
+                    Some(expected)
+                );
+            }
         }
     }
 

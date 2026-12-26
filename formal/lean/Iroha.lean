@@ -380,6 +380,8 @@ import Iroha.Isi.Governance.AnonSubmit
 import Iroha.Isi.Governance.BallotCatalog
 import Iroha.Isi.Governance.Ballots
 import Iroha.Isi.Governance.Bridge
+import Iroha.Isi.Governance.CitizenBonds
+import Iroha.Isi.Governance.CitizenReferenda
 import Iroha.Isi.Governance.Citizens
 import Iroha.Isi.Governance.Closed
 import Iroha.Isi.Governance.Common
@@ -388,6 +390,7 @@ import Iroha.Isi.Governance.FeeProposals
 import Iroha.Isi.Governance.Findings
 import Iroha.Isi.Governance.HoldProposals
 import Iroha.Isi.Governance.LockCatalog
+import Iroha.Isi.Governance.LockDuration
 import Iroha.Isi.Governance.Locks
 import Iroha.Isi.Governance.Movement
 import Iroha.Isi.Governance.Musubi
@@ -428,6 +431,7 @@ import Iroha.Isi.Governance.SccpSettleSpec
 import Iroha.Isi.Governance.SccpState
 import Iroha.Isi.Governance.SccpVoid
 import Iroha.Isi.Governance.SccpVoidCatalog
+import Iroha.Isi.Governance.SignedBallot
 import Iroha.Isi.Governance.Solvency
 import Iroha.Isi.Governance.Tally
 import Iroha.Isi.Governance.ZkBallot
@@ -726,6 +730,7 @@ import Iroha.Isi.Runtime.ContainmentFacts
 import Iroha.Isi.Runtime.ContainmentOverlap
 import Iroha.Isi.Runtime.ContainmentReach
 import Iroha.Isi.Runtime.Coverage
+import Iroha.Isi.Runtime.Foundation
 import Iroha.Isi.Runtime.Keepalive
 import Iroha.Isi.Runtime.MultisigCurrent
 import Iroha.Isi.Runtime.ObligationContract

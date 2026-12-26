@@ -106,6 +106,9 @@ structure References where
   repos : List (AccountId × AccountId × Option AccountId)
   receipts : List Retention.Receipt
   proposers : List AccountId
+  /-- Accounts with a row in `world.citizen_referendum_proposers`: every author of a citizen
+  referendum, closed or not. -/
+  referendumAuthors : List AccountId
   slashes : List (List AccountId)
   content : List AccountId
   twitterProviders : List AccountId
@@ -146,6 +149,7 @@ def live (s : References) (a : AccountId) : Guards :=
 def audit (s : References) (a : AccountId) : Guards :=
   [(!(s.repos.any fun (i,c,k) => i == a || c == a || k == some a),.policy),
    (Retention.receiptsClear s.receipts a,.policy), (!s.proposers.contains a,.policy),
+   (!s.referendumAuthors.contains a,.policy),
    (!(s.locks.any (·.any fun l => l.key == a || l.owner == a)),.policy),
    (!(s.slashes.any (·.contains a)),.policy), (!s.content.contains a,.policy),
    (!s.twitterProviders.contains a,.policy), (!s.viralSenders.contains a,.policy),

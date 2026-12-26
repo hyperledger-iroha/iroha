@@ -233,6 +233,14 @@ remove every `X-API-Token` spelling from generic header defaults; clearing
 and the fresh operator signature authorize separate gates. Transport replacement
 preserves an existing absolute request deadline.
 
+For Parliament, each signerless submission, public board read and public attempt
+read uses a fresh HTTP transport. It keeps the client's origin restrictions,
+trust roots, routing policy and deadline. Registration and other signed requests
+stay on the account transport. An injected backend must implement
+`HttpTransport::isolated_ballot_transport` to support these three public routes.
+The SDK refuses them before dispatch if isolation is unavailable. Separate
+connections still expose network addresses and timing to peers.
+
 `Config::http_transport_policy` defaults to `HttpTransportPolicy::Ordinary`.
 Generated owned localnets select `DirectLoopback` explicitly. It requires cleartext
 HTTP to exact `localhost`, an IPv4 loopback address, or `::1`, with no URL

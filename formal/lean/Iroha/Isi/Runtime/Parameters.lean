@@ -154,8 +154,10 @@ structure Env where
   /-- Typed canonical decoding and validation of a runtime policy payload. -/
   policyOk : String → Nat → Bool
   /-- Typed decoding and transition of every other typed identity, from its committed predecessor.
-  On a root founded with `runtime_private_swap_foundation_v1`, `runtime_sccp_foundation_v1` or
-  `runtime_sorafs_reliability_foundation_v1`, this includes, for that name, the original
+  On a root founded with `runtime_private_swap_foundation_v1`, `runtime_sccp_foundation_v1`,
+  `runtime_sorafs_reliability_foundation_v1`, `runtime_citizen_referenda_foundation_v1`,
+  `runtime_sccp_citizen_referenda_foundation_v1` or any other
+  name that `names_global_foundation` accepts, this includes, for that name, the original
   `genesis_runtime_foundation` transaction, Global scope, network, selection and payload checks.
   The Rust caller supplies that authenticated context. A later governed activation leaves the
   same name subject to ordinary custom parameter admission. The accounts that a staking policy

@@ -2458,9 +2458,8 @@ impl Builtin {
             }
             Self::QueryPageDomains => S::new(&["int", "int"], "QueryPage<DomainView>"),
             Self::QueryPageNfts => S::new(&["int", "int"], "QueryPage<NftView>"),
-            Self::QueryGetParameter | Self::QueryGetContractInstance => {
-                S::new(&["Name|bytes"], "bytes")
-            }
+            Self::QueryGetParameter => S::new(&["Name"], "bytes"),
+            Self::QueryGetContractInstance => S::new(&["Name|bytes"], "bytes"),
             Self::BuildSubmitBallotInline => S::new(
                 &["string", "bytes", "bytes", "string", "bytes", "bytes"],
                 "bytes",
@@ -3810,6 +3809,11 @@ mod tests {
     }
     #[test]
     fn projected_core_query_registry_is_typed_and_pages_are_named_only() {
+        assert_eq!(Builtin::QueryGetParameter.signature().parameters, &["Name"]);
+        assert_eq!(
+            Builtin::QueryGetContractInstance.signature().parameters,
+            &["Name|bytes"]
+        );
         for (singular, plural, id, view) in [
             (
                 Builtin::QueryGetAccount,

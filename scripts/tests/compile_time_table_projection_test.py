@@ -18,7 +18,7 @@ KOTODAMA_MANIFEST = (
 )
 ISO_MANIFEST = ROOT / "crates/ivm/src/assets/iso20022_schema_v1/manifest.json"
 REGISTRY_PROVIDER_SHA256 = (
-    "a22557726c2a259f8b7e71d786b2b1eef35c42162dfdb1359e8a1704d7449ca5"
+    "9afbbff79901306fd7df6b3c439787454044ec9837106aa72b1ee4abf198f49f"
 )
 
 
@@ -451,9 +451,9 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
         self.assertEqual(
             collections.Counter(row[2] for row in rows),
             {
-                "register_slice": 374,
+                "register_slice": 373,
                 "register": 36,
-                "register_tolerant": 54,
+                "register_tolerant": 55,
                 "register_slice_tolerant": 9,
             },
         )
@@ -488,9 +488,10 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             "ProposeKagemushaVerifierReleaseInstallV1",
             "ProposeKagemushaVerifierReleaseActivateV1",
             "ProposeKagemushaVerifierReleaseRetireV1",
+            "SetSoracloudRuntimeState",
         ):
             self.assertFalse(any(retired in row[1] for row in rows), retired)
-        # The additions retain the registration mode and order of the preceding 449 rows.
+        # The additions retain the registration mode and order of the preceding 448 rows.
         additions = {
             ("base", "crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1",
              "register_tolerant", "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1"),
@@ -541,12 +542,15 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
              "register_tolerant", "iroha.kaigi.usage.refund.v1"),
             ("base", "crate::isi::kaigi_session::PruneKaigiV1",
              "register_tolerant", "iroha.kaigi.prune.v1"),
+            # iroha.governance.referenda.v1
+            ("base", "crate::isi::citizen_referendum::CreateCitizenReferendumV1",
+             "register_tolerant", "iroha.governance.citizen_referendum.create.v1"),
         }
         self.assertTrue(additions.issubset(rows))
         preceding = "".join("\t".join(row) + "\n" for row in rows if row not in additions)
         self.assertEqual(
             hashlib.sha256(preceding.encode()).hexdigest(),
-            "70afb35bbfb24e318f28e0015d7ea2de705aa2e5298190ae6ae5e5b0356bec1e",
+            "c943a189494403cc71f67062ca37ce645a4f721766db17937a04af1e0937f93f",
         )
         canonical = "".join("\t".join(row) + "\n" for row in rows).encode()
         self.assertEqual(hashlib.sha256(canonical).hexdigest(), REGISTRY_PROVIDER_SHA256)

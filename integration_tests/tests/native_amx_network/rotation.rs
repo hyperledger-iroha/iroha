@@ -371,6 +371,7 @@ fn prepare_rotation_exchange() -> Result<Box<RotationSetup>> {
     admit_candidates(
         &admin,
         &candidates,
+        false,
         global.network.network_id(),
         &amx::fee_asset(),
         &escrow,

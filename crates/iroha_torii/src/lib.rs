@@ -7773,7 +7773,7 @@ async fn push_authenticate_device_request(
             "push_auth_required",
             "signed account headers are required",
         )),
-        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(_))) => {
+        Err(error) if crate::app_auth::refuses_canonical_credentials(&error) => {
             Err(push_error_response(
                 StatusCode::UNAUTHORIZED,
                 "push_auth_invalid",
@@ -15873,23 +15873,13 @@ fn validate_incoming_read_proxy_route(
     Ok(resolved)
 }
 #[cfg(feature = "app_api")]
-fn torii_route_for_lane_id(
+fn torii_route_for_public_lane_id(
     app: &AppState,
     lane_id: iroha_model_base::topology::LaneId,
 ) -> Result<RoutingDecision, Error> {
     let state_view = app.state.view();
-    let nexus = state_view.nexus();
-    let Some(lane) = nexus
-        .lane_catalog
-        .lanes()
-        .iter()
-        .find(|lane| lane.id == lane_id)
-    else {
-        return Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::NotFound,
-        )));
-    };
-    if !torii_lane_active_for_routing(app, lane_id) {
+    let route = routing::public_lane_route(&state_view, lane_id)?;
+    if !state_view.is_lane_active_for_authority(lane_id) {
         return Err(Error::PushIntoQueue {
             source: Box::new(queue::Error::UnresolvedRoute {
                 reason: format!(
@@ -15900,35 +15890,36 @@ fn torii_route_for_lane_id(
             backpressure: current_torii_backpressure(app),
         });
     }
-    iroha_core::queue::resolve_routing_decision(
-        RoutingDecision::new(lane_id, lane.dataspace_id),
-        &nexus.lane_catalog,
-        &nexus.dataspace_catalog,
-    )
-    .map_err(|error| Error::PushIntoQueue {
-        source: Box::new(error.into()),
-        backpressure: current_torii_backpressure(app),
-    })
+    Ok(route)
+}
+/// An authenticated forwarder supplies the route and path separately. Bind both
+/// before decoding the query. The producer checks the route against its own view.
+#[cfg(feature = "app_api")]
+fn check_public_lane_selector(
+    request: &ToriiReadProxyRequestV1,
+    route: RoutingDecision,
+) -> Result<(), Error> {
+    let [selector] = request.path_args.as_slice() else {
+        return Err(routing::public_lane_not_found());
+    };
+    if request.expected_route != ToriiRouteHintV1::from(route)
+        || routing::parse_lane_id_literal(selector)? != route.lane_id
+    {
+        return Err(routing::public_lane_not_found());
+    }
+    Ok(())
 }
 #[cfg(feature = "app_api")]
-fn torii_route_for_public_lane_id(
-    app: &AppState,
-    lane_id: iroha_model_base::topology::LaneId,
-) -> Result<RoutingDecision, Error> {
-    let state_view = app.state.view();
-    let nexus = state_view.nexus();
-    let is_public = nexus
-        .lane_catalog
-        .lanes()
-        .iter()
-        .find(|lane| lane.id == lane_id)
-        .is_some_and(|lane| lane.visibility == iroha_data_model::nexus::LaneVisibility::Public);
-    if !is_public {
-        return Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-            iroha_data_model::query::error::QueryExecutionFail::NotFound,
-        )));
+fn finish_public_lane_read(
+    result: Result<impl IntoResponse, Error>,
+    route: RoutingDecision,
+    routed_by: &'static str,
+) -> Response {
+    // A restriction or change of data space must not disclose a route in headers.
+    match result {
+        Ok(reply) => finish_torii_read_result(Ok(reply), route, routed_by),
+        Err(error) => error.into_response(),
     }
-    torii_route_for_lane_id(app, lane_id)
 }
 #[derive(Clone, Debug)]
 enum ToriiAccountReadVisibility {
@@ -21082,6 +21073,15 @@ async fn execute_torii_read_request_locally_admitted(
         Ok(plan) => plan,
         Err(response) => return response,
     };
+    if matches!(
+        request.endpoint,
+        ToriiReadEndpointV1::NexusPublicLaneValidators
+            | ToriiReadEndpointV1::NexusPublicLaneStake
+            | ToriiReadEndpointV1::NexusPublicLaneRewards
+    ) && let Err(error) = check_public_lane_selector(&request, routing_decision)
+    {
+        return error.into_response();
+    }
     let visibility = match torii_routed_read_visibility(app.as_ref(), &request, routing_decision) {
         Ok(visibility) => visibility,
         Err(response) => return response,
@@ -21395,13 +21395,6 @@ async fn execute_torii_read_request_locally_admitted(
             )
         }
         ToriiReadEndpointV1::NexusPublicLaneValidators => {
-            let Ok(lane_literal) = torii_proxy_path_arg(&request, 0, "lane_id") else {
-                return torii_proxy_path_arg(&request, 0, "lane_id").unwrap_err();
-            };
-            let lane_id = match routing::parse_lane_id_literal(&lane_literal) {
-                Ok(lane_id) => lane_id,
-                Err(error) => return error.into_response(),
-            };
             let params = match decode_torii_proxy_query::<routing::PublicLaneValidatorsQueryParams>(
                 request_decode_plan,
                 request.query_string.as_deref(),
@@ -21409,10 +21402,10 @@ async fn execute_torii_read_request_locally_admitted(
                 Ok(params) => params,
                 Err(response) => return response,
             };
-            finish_torii_read_result(
+            finish_public_lane_read(
                 routing::handle_v1_nexus_public_lane_validators(
                     app.state.clone(),
-                    lane_id,
+                    routing_decision,
                     params,
                     app.telemetry.clone(),
                 )
@@ -21422,13 +21415,6 @@ async fn execute_torii_read_request_locally_admitted(
             )
         }
         ToriiReadEndpointV1::NexusPublicLaneStake => {
-            let Ok(lane_literal) = torii_proxy_path_arg(&request, 0, "lane_id") else {
-                return torii_proxy_path_arg(&request, 0, "lane_id").unwrap_err();
-            };
-            let lane_id = match routing::parse_lane_id_literal(&lane_literal) {
-                Ok(lane_id) => lane_id,
-                Err(error) => return error.into_response(),
-            };
             let params = match decode_torii_proxy_query::<routing::PublicLaneStakeQueryParams>(
                 request_decode_plan,
                 request.query_string.as_deref(),
@@ -21436,10 +21422,10 @@ async fn execute_torii_read_request_locally_admitted(
                 Ok(params) => params,
                 Err(response) => return response,
             };
-            finish_torii_read_result(
+            finish_public_lane_read(
                 routing::handle_v1_nexus_public_lane_stake(
                     app.state.clone(),
-                    lane_id,
+                    routing_decision,
                     params,
                     app.telemetry.clone(),
                 )
@@ -21449,13 +21435,6 @@ async fn execute_torii_read_request_locally_admitted(
             )
         }
         ToriiReadEndpointV1::NexusPublicLaneRewards => {
-            let Ok(lane_literal) = torii_proxy_path_arg(&request, 0, "lane_id") else {
-                return torii_proxy_path_arg(&request, 0, "lane_id").unwrap_err();
-            };
-            let lane_id = match routing::parse_lane_id_literal(&lane_literal) {
-                Ok(lane_id) => lane_id,
-                Err(error) => return error.into_response(),
-            };
             let params = match decode_torii_proxy_query::<routing::PublicLaneRewardsQueryParams>(
                 request_decode_plan,
                 request.query_string.as_deref(),
@@ -21463,10 +21442,10 @@ async fn execute_torii_read_request_locally_admitted(
                 Ok(params) => params,
                 Err(response) => return response,
             };
-            finish_torii_read_result(
+            finish_public_lane_read(
                 routing::handle_v1_nexus_public_lane_rewards(
                     app.state.clone(),
-                    lane_id,
+                    routing_decision,
                     params,
                     app.telemetry.clone(),
                 )
@@ -39969,6 +39948,12 @@ impl Torii {
 
                 GOV_CITIZENS_COUNT => canonical_account_get(handler_gov_citizen_count, app_state, 0);
                 GOV_CITIZEN_STATUS => canonical_account_get(handler_gov_citizen_status, app_state, 0);
+                GOV_REFERENDA_LIST => canonical_account_get(gov::account_reads::handle_referenda, app_state, 0);
+                GOV_PARLIAMENT_ATTEMPTS_LIST => canonical_account_get(gov::account_reads::handle_parliament_attempts, app_state, 0);
+                GOV_CITIZENSHIP_RELEASE => canonical_account_get(gov::account_reads::handle_citizenship_release, app_state, 0);
+                GOV_ESCROWS_LIST => canonical_account_get(gov::account_reads::handle_escrows, app_state, 0);
+                GOV_ESCROW_GET => canonical_account_get(gov::account_reads::handle_escrow, app_state, 0);
+                GOV_COURT_DISPUTES => canonical_account_get(gov::account_reads::handle_court_disputes, app_state, 0);
             );
         }
     }

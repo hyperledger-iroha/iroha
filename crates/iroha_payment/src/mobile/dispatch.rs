@@ -13,6 +13,7 @@ use crate::{
         sign::sign_transaction,
         workflow_ledger::{
             decode_unsigned, signed_step, signing_failure, verified_account_identity,
+            verified_dispatch_identity,
         },
     },
     media::{ACCEPT_NORITO_PREFERRED, APPLICATION_NORITO},
@@ -51,22 +52,6 @@ impl MobileAccount {
             .into_payload()
             .map_err(|error| StepFailure::new(WorkflowErrorCode::InvalidInput, error.to_string()))
     }
-
-    fn submission_identity(
-        &self,
-        bytes: &[u8],
-        identity: &TransactionIdentityV1,
-    ) -> Result<DispatchIdentity, StepFailure> {
-        // PaymentConfig::bind_account already binds the local key to this authority.
-        let expected = verified_account_identity(bytes, &self.network_id, &self.authority)?;
-        if TransactionIdentityV1::from(expected) != *identity {
-            return Err(StepFailure::new(
-                WorkflowErrorCode::BindingMismatch,
-                "payment dispatch identity differs from its signed bytes",
-            ));
-        }
-        Ok(expected)
-    }
 }
 
 impl WorkflowAccount for MobileAccount {
@@ -99,7 +84,12 @@ impl WorkflowLedger for MobileAccount {
         identity: &'a TransactionIdentityV1,
     ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
         Box::pin(async move {
-            let expected = self.submission_identity(signed_transaction, identity)?;
+            let expected = verified_dispatch_identity(
+                signed_transaction,
+                &self.network_id,
+                &self.authority,
+                identity,
+            )?;
             self.http.ensure_compatible(true).await.map_err(|error| {
                 let code = if error.downcast_ref::<Incompatible>().is_some() {
                     WorkflowErrorCode::UnsupportedOperation

@@ -28,7 +28,9 @@
 //! until a governed change set ([`ReleaseCatalog::activation`]) moves the root to them.
 
 pub(crate) mod additions;
+mod build_memo;
 mod child_admin;
+pub(crate) mod citizen_referenda;
 mod contract_lifecycle;
 mod deferred_consent;
 pub(crate) mod generic_carriers;
@@ -37,7 +39,8 @@ pub(crate) use global_foundation::{
     GlobalFoundation, has_foundation_form, names_global_foundation,
 };
 pub use global_foundation::{
-    private_swap_genesis_parameter_v1, sccp_genesis_parameter_v1,
+    citizen_referenda_genesis_parameter_v1, private_swap_genesis_parameter_v1,
+    sccp_citizen_referenda_genesis_parameter_v1, sccp_genesis_parameter_v1,
     sorafs_reliability_genesis_parameter_v1,
 };
 pub(crate) mod ivm_c10;
@@ -66,7 +69,7 @@ use iroha_data_model::{
     runtime::{
         definition::{
             BindingV1, CommitmentProfileDescriptorV1, DefinitionDescriptorV1, DefinitionError,
-            DefinitionId, DefinitionLookup, EntrypointV1, EventDescriptorV1,
+            DefinitionId, DefinitionIds, DefinitionLookup, EntrypointV1, EventDescriptorV1,
             HostProfileDescriptorV1, ImplementationCodeV1, ImplementationDescriptorV1,
             InterfaceDescriptorV1, KernelDescriptorV1, MigrationDescriptorV1,
             ParameterDescriptorV1, PermissionDescriptorV1, ProjectionV1, ResourceLimitsV1,
@@ -198,6 +201,8 @@ pub struct ReleaseCatalog {
     sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Typed Kaigi call owners keyed by the predecessor bundle that answers the call instructions.
     kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Citizen referendum owners keyed by the predecessor bundle that answers the public ballots.
+    citizen_referendum_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Pool policy successors keyed by the exact preceding native bundle.
     padding_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
@@ -231,6 +236,8 @@ pub struct ReleaseCatalog {
     parameter_additions: parameters::ParameterAdditions,
     /// Additive Ironwood definitions and the governed successor.
     pub ironwood: Option<super::ironwood::IronwoodCatalog>,
+    /// Present only while building the release. Later drafts must not retain a cache.
+    memo: Option<build_memo::BuildMemo>,
 }
 
 /// The definitions one addition after the baseline publishes (`additions`).
@@ -545,10 +552,20 @@ fn baseline_parameters() -> iroha_data_model::parameter::system::Parameters {
     parameters
 }
 
-fn sorted(mut ids: Vec<DefinitionId>) -> Vec<DefinitionId> {
+fn sorted<List: From<Vec<DefinitionId>>>(mut ids: Vec<DefinitionId>) -> List {
     ids.sort_unstable();
     ids.dedup();
-    ids
+    ids.into()
+}
+
+/// Add `added` to the sorted list `ids`. A list that already names them all is left as it is,
+/// so it keeps sharing its storage.
+fn declare(ids: &mut DefinitionIds, added: impl IntoIterator<Item = DefinitionId>) {
+    for id in added {
+        if let Err(position) = ids.binary_search(&id) {
+            ids.insert(position, id);
+        }
+    }
 }
 
 /// Baseline definitions every addition shares: like the baseline bundle, an addition emits the
@@ -557,7 +574,7 @@ fn sorted(mut ids: Vec<DefinitionId>) -> Vec<DefinitionId> {
 struct Shared {
     event: DefinitionId,
     parameter: DefinitionId,
-    permissions: Vec<DefinitionId>,
+    permissions: DefinitionIds,
     services_profile: DefinitionId,
     layout: String,
 }
@@ -611,9 +628,12 @@ impl Claimed {
 impl ReleaseCatalog {
     pub(super) fn publish(
         &mut self,
-        descriptor: DefinitionDescriptorV1,
+        mut descriptor: DefinitionDescriptorV1,
     ) -> Result<DefinitionId, CatalogError> {
-        let id = descriptor.id()?;
+        let id = match &mut self.memo {
+            Some(memo) => memo.identify(&mut descriptor)?,
+            None => descriptor.id()?,
+        };
         self.definitions.insert(id, descriptor);
         Ok(id)
     }
@@ -687,6 +707,7 @@ impl ReleaseCatalog {
             sorafs_reliability_compositions: BTreeMap::new(),
             sccp_risk_compositions: BTreeMap::new(),
             kaigi_session_compositions: BTreeMap::new(),
+            citizen_referendum_compositions: BTreeMap::new(),
             padding_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
@@ -704,6 +725,7 @@ impl ReleaseCatalog {
             generic_carriers: None,
             parameter_additions: BTreeMap::new(),
             ironwood: None,
+            memo: Some(build_memo::BuildMemo::default()),
         };
 
         let kernel = catalog.publish(DefinitionDescriptorV1::Kernel(KernelDescriptorV1 {
@@ -752,7 +774,7 @@ impl ReleaseCatalog {
                 installed.push(id);
             }
         }
-        let installed = sorted(installed);
+        let installed: DefinitionIds = sorted(installed);
 
         let layout = layout_suffix(crate::state::authority_registry::V1_LAYOUT);
         let event = catalog.publish(DefinitionDescriptorV1::Event(EventDescriptorV1 {
@@ -776,7 +798,7 @@ impl ReleaseCatalog {
                 },
             ))?);
         }
-        let permissions = sorted(permissions);
+        let permissions: DefinitionIds = sorted(permissions);
         let parameter =
             catalog.publish(DefinitionDescriptorV1::Parameter(ParameterDescriptorV1 {
                 name: "iroha.parameters.v1".into(),
@@ -807,7 +829,7 @@ impl ReleaseCatalog {
                         (instruction.payload)()
                     )),
                     rejection_codes: Vec::new(),
-                    events: vec![event],
+                    events: vec![event].into(),
                     metering_class: BASELINE_METERING.into(),
                     contract_statement: baseline_digest(&[
                         b"interface",
@@ -816,7 +838,7 @@ impl ReleaseCatalog {
                 }))?;
             interfaces.insert(instruction.wire_id, interface);
         }
-        let interface_ids = sorted(interfaces.values().copied().collect());
+        let interface_ids: DefinitionIds = sorted(interfaces.values().copied().collect());
 
         let bundle = catalog.publish(DefinitionDescriptorV1::Implementation(
             ImplementationDescriptorV1 {
@@ -831,9 +853,9 @@ impl ReleaseCatalog {
                 reads: installed.clone(),
                 writes: installed.clone(),
                 scans: installed.clone(),
-                events: vec![event],
+                events: vec![event].into(),
                 permissions: permissions.clone(),
-                parameters: vec![parameter],
+                parameters: vec![parameter].into(),
                 invokes: interface_ids.clone(),
                 host_profile: None,
                 services_profile,
@@ -852,7 +874,7 @@ impl ReleaseCatalog {
             kernel,
             commitment_profile,
             services_profile,
-            installed_storage: installed,
+            installed_storage: installed.into_vec(),
             active: sorted(active),
             bindings: interfaces
                 .iter()
@@ -903,6 +925,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::MULTISIG_REGISTRATION.module
                 || addition.module == additions::SCCP_RISK.module
                 || addition.module == additions::KAIGI_SESSIONS.module
+                || addition.module == additions::CITIZEN_REFERENDA.module
                 || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
                 || addition.module == additions::SORAFS_RELIABILITY.module
@@ -983,6 +1006,7 @@ impl ReleaseCatalog {
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
         catalog.compile_kaigi_sessions()?;
+        catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
@@ -1039,6 +1063,7 @@ impl ReleaseCatalog {
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
         catalog.compile_kaigi_sessions()?;
+        catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         // A signed child starts with its own administrator service. Index AMX
         // over those and all other compiled owners before Stock projects them
@@ -1050,6 +1075,7 @@ impl ReleaseCatalog {
             &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
         )?;
         catalog.compile_global_foundations()?;
+        catalog.memo = None;
 
         Ok(catalog)
     }
@@ -1080,7 +1106,7 @@ impl ReleaseCatalog {
             permission,
             &self.keyed_storage,
         );
-        let definition_ids = sorted(
+        let definition_ids: Vec<DefinitionId> = sorted(
             [
                 selection.kernel,
                 selection.services_profile,
@@ -1139,7 +1165,7 @@ impl ReleaseCatalog {
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()
-                    .map(sorted)
+                    .map(sorted::<DefinitionIds>)
             };
             let (from, to) = (storage(migration.from)?, storage(migration.to)?);
             if from.len() != migration.from.len()
@@ -1284,7 +1310,7 @@ impl ReleaseCatalog {
                     .copied()
                     .filter(|storage| current.installed_storage.binary_search(storage).is_err())
                     .collect();
-                publish = sorted(
+                publish = sorted::<Vec<DefinitionId>>(
                     install
                         .iter()
                         .copied()
@@ -1422,7 +1448,7 @@ impl ReleaseCatalog {
                     wire_id: (*wire_id).to_owned(),
                     payload: SchemaV1::Codec(format!("norito:{payload}@{}", shared.layout)),
                     rejection_codes: Vec::new(),
-                    events: vec![shared.event],
+                    events: vec![shared.event].into(),
                     metering_class: BASELINE_METERING.into(),
                     contract_statement: addition_digest(
                         module,
@@ -1441,7 +1467,7 @@ impl ReleaseCatalog {
             rebinds.insert(*wire_id, *interface);
         }
 
-        let touched = sorted(
+        let touched: DefinitionIds = sorted(
             storage_so_far
                 .iter()
                 .chain(storage.values())
@@ -1464,9 +1490,9 @@ impl ReleaseCatalog {
                 reads: touched.clone(),
                 writes: touched.clone(),
                 scans: touched,
-                events: vec![shared.event],
+                events: vec![shared.event].into(),
                 permissions: shared.permissions.clone(),
-                parameters: vec![shared.parameter],
+                parameters: vec![shared.parameter].into(),
                 invokes: sorted(
                     interfaces_so_far
                         .values()
@@ -1670,6 +1696,8 @@ impl ReleaseCatalog {
             self.sccp_risk_for(current)?
         } else if module == additions::KAIGI_SESSIONS.module {
             self.kaigi_sessions_for(current)?
+        } else if module == additions::CITIZEN_REFERENDA.module {
+            self.citizen_referenda_for(current)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             self.padding_for(current)?
         } else if module == additions::SORAFS_RELIABILITY.module {
@@ -1748,6 +1776,8 @@ impl ReleaseCatalog {
             Some(additions::SCCP_RISK.rebinds[0])
         } else if module == additions::KAIGI_SESSIONS.module {
             Some(additions::KAIGI_SESSIONS.rebinds[0])
+        } else if module == additions::CITIZEN_REFERENDA.module {
+            Some(additions::CITIZEN_REFERENDA.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
             Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])
         } else if module == additions::SORAFS_RELIABILITY.module {

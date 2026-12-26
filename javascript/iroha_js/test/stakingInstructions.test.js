@@ -45,7 +45,7 @@ const pins = (value) => ({
 function registration() {
   const value = prepared("direct_registration"), intent = value.request.operation.value;
   return [value, { ...pins(value), validator: intent.validator, peerId: intent.peer_id.public_key,
-    initialStake: intent.amount, delegation: { limitXorMinor: U64_MAX, commissionBps: 525 },
+    initialStake: intent.amount, delegation: { commissionBps: 525 },
     metadata: { purpose: "sdk-fixture" } }];
 }
 function selfBond() {
@@ -67,7 +67,7 @@ function nomination() {
   const { request } = value;
   return [
     { ...value, request: { ...request, operation: { kind: "bond", value: { ...request.operation.value, validator } } } },
-    { ...terms, validator, delegation: { limitXorMinor: U64_MAX, commissionBps: 0 } },
+    { ...terms, validator, delegation: { commissionBps: 0 } },
   ];
 }
 
@@ -90,13 +90,13 @@ test("staking builders reproduce every Rust instruction frame", () => {
   }
 });
 
-test("registration signs the full-width delegation limit exactly", () => {
+test("registration distinguishes zero commission from self-stake only", () => {
   const [value, terms] = registration();
   const { RegisterPublicLaneValidator: payload } = register(value, terms);
   assert.equal(payload.stake_account, payload.validator);
-  assert.equal(payload.metadata.delegation_limit_xor_minor, U64_MAX);
-  assert.equal(payload.metadata.operator_commission_bps, 525);
-  assert.equal(payload.metadata.purpose, "sdk-fixture");
+  assert.deepEqual({ ...payload.metadata }, { operator_commission_bps: 525, purpose: "sdk-fixture" });
+  const open = register(value, { ...terms, delegation: { commissionBps: 0 }, metadata: undefined });
+  assert.deepEqual({ ...open.RegisterPublicLaneValidator.metadata }, { operator_commission_bps: 0 });
   const closed = register(value, { ...terms, delegation: undefined, metadata: undefined });
   assert.deepEqual(Object.keys(closed.RegisterPublicLaneValidator.metadata), []);
 });
@@ -162,38 +162,56 @@ test("builders hold the caller's network, asset and prefix pins", () => {
   assert.deepEqual(noritoEncodeInstruction(instruction, 369), row("bond_stake_instruction"));
 });
 
-test("nominations restate covering delegation terms and self-bonds omit them", () => {
+test("nominations sign the exact commission and self-bonds omit it", () => {
   const [value, terms] = nomination();
-  const delegation = (limitXorMinor, commissionBps = 0) => ({ ...terms, delegation: { limitXorMinor, commissionBps } });
-  assert.equal(bond(value, delegation(1_000_000_000_000n)).BondPublicLaneStake.metadata.delegation_limit_xor_minor, 1e12);
-  assert.throws(() => bond(value, delegation(999_999_999_999n)), /exceeds the signed delegation limit/);
+  const delegation = (commissionBps) => ({ ...terms, delegation: { commissionBps } });
+  assert.deepEqual({ ...bond(value, terms).BondPublicLaneStake.metadata }, { operator_commission_bps: 0 });
+  assert.deepEqual({ ...bond(value, delegation(9_999n)).BondPublicLaneStake.metadata }, { operator_commission_bps: 9999 });
   assert.throws(() => bond(value, { ...terms, delegation: null }), /requires the validator's exact delegation terms/);
   const [own, ownTerms] = selfBond();
   assert.throws(() => bond(own, { ...ownTerms, delegation: terms.delegation }), /self-bond cannot change/);
 
-  for (const limit of [0n, U64_MAX + 1n, -1n]) assert.throws(() => bond(value, delegation(limit)), /out of range/);
-  for (const limit of [Number.MAX_SAFE_INTEGER + 1, 1.5, "1", NaN]) {
-    assert.throws(() => bond(value, delegation(limit)), /bigint or a safe integer/);
-  }
-  assert.throws(() => bond(value, delegation(U64_MAX, 10_000)), /out of range/);
-  assert.throws(() => bond(value, { ...terms, delegation: { limitXorMinor: 1n } }), /exactly limitXorMinor and commissionBps/);
-  for (const reserved of ["delegation_limit_xor_minor", "operator_commission_bps"]) {
-    assert.throws(() => bond(value, { ...terms, metadata: { [reserved]: 1 } }), /cannot restate delegation terms/);
+  for (const rate of [-1n, 10_000, U64_MAX]) assert.throws(() => bond(value, delegation(rate)), /out of range/);
+  for (const rate of [Number.MAX_SAFE_INTEGER + 1, 1.5, "1", NaN, true, null, undefined]) {
+    assert.throws(() => bond(value, delegation(rate)), /bigint or a safe integer/);
   }
   assert.throws(() => bond(value, { ...terms, metadata: { count: Number.MAX_SAFE_INTEGER + 1 } }), /integers must be safe/);
   assert.throws(() => bond(value, { ...terms, metadata: [] }), /plain object/);
 });
 
+test("a nomination may exceed u64 minor units without changing the signed amount", () => {
+  const [value, terms] = nomination();
+  const amount = "18446744073.709551616";
+  value.request.operation.value.amount = amount;
+  value.plan.value.amount = amount;
+  const instruction = bond(value, { ...terms, amount });
+  const frame = noritoEncodeInstruction(instruction, PREFIX);
+  assert.equal(noritoDecodeInstruction(frame, PREFIX).BondPublicLaneStake.amount, amount);
+});
+
+test("builders reject the retired cap and reserved metadata on both sides of a nomination", () => {
+  for (const [build, [value, terms]] of [[register, registration()], [bond, nomination()]]) {
+    for (const delegation of [{}, { limitXorMinor: 1n }, { limitXorMinor: 1n, commissionBps: 0 }]) {
+      assert.throws(() => build(value, { ...terms, delegation }), /only commissionBps/);
+    }
+    for (const reserved of ["delegation_limit_xor_minor", "operator_commission_bps"]) {
+      for (const field of [1, 0, null]) {
+        assert.throws(() => build(value, { ...terms, metadata: { [reserved]: field } }), /reserved delegation fields/);
+      }
+    }
+  }
+});
+
 // These cases need no fixture: the injected native owner records the exact JSON it is given.
-const nomineeInstruction = (limit = U64_MAX, height = U64_MAX) => ({
+const nomineeInstruction = (sequence = U64_MAX, height = U64_MAX) => ({
   BondPublicLaneStake: {
     lane_id: 0, amount: "1",
-    metadata: { delegation_limit_xor_minor: limit, operator_commission_bps: 9_999, ratio: 1.25 },
+    metadata: { sequence, operator_commission_bps: 9_999, ratio: 1.25 },
     monetary_plan: { valid_until_height: height },
   },
 });
 const nomineeJson = '{"BondPublicLaneStake":{"lane_id":0,"amount":"1","metadata":{'
-  + '"delegation_limit_xor_minor":18446744073709551615,"operator_commission_bps":9999,"ratio":1.25},'
+  + '"sequence":18446744073709551615,"operator_commission_bps":9999,"ratio":1.25},'
   + '"monetary_plan":{"valid_until_height":18446744073709551615}}}';
 
 test("staking instruction JSON keeps every u64 token and refuses rounded numbers", () => {
@@ -218,7 +236,7 @@ test("staking instruction JSON keeps every u64 token and refuses rounded numbers
     codec.noritoDecodeInstruction(Buffer.of(1), PREFIX), codec.noritoDecodeInstructionBoxArchive(Buffer.of(2), PREFIX),
   ]) {
     const { metadata, monetary_plan: plan } = decoded.BondPublicLaneStake;
-    assert.equal(metadata.delegation_limit_xor_minor, U64_MAX);
+    assert.equal(metadata.sequence, U64_MAX);
     assert.equal(metadata.operator_commission_bps, 9_999);
     assert.equal(metadata.ratio, 1.25);
     assert.equal(plan.valid_until_height, U64_MAX);
@@ -258,11 +276,11 @@ test("staking u64 tokens survive transaction building, inspection and quote sign
       return { signed_transaction: Buffer.of(1), hash: Buffer.alloc(32, 1) };
     },
   }));
-  const limit = (payload) =>
-    payload.instructions.Instructions[0].BondPublicLaneStake.metadata.delegation_limit_xor_minor;
+  const sequence = (payload) =>
+    payload.instructions.Instructions[0].BondPublicLaneStake.metadata.sequence;
   const draft = transaction.buildTransactionPayload({ ...common, instructions: [instruction] });
-  assert.equal(limit(draft.payload), U64_MAX);
-  assert.equal(limit(transaction.decodeSignedTransaction(Buffer.of(1), PREFIX).payload), U64_MAX);
+  assert.equal(sequence(draft.payload), U64_MAX);
+  assert.equal(sequence(transaction.decodeSignedTransaction(Buffer.of(1), PREFIX).payload), U64_MAX);
   const sign = (payload) => transaction.signQuotedTransactionPayload({
     networkId: common.networkId, payload, quotedFeePayment: common.feePayment, privateKey: Buffer.alloc(32, 1),
   });

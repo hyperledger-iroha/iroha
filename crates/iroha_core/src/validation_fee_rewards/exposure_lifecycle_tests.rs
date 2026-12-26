@@ -576,8 +576,6 @@ fn run_historical_reward_lifecycle() {
     }
     .execute(&validator, &mut stx)
     .unwrap();
-    // Leave exactly 100 XOR of the validator's signed 1,000 XOR delegation limit
-    // for the successor's nomination at the end of this lifecycle.
     BondPublicLaneStake {
         monetary_plan: fixture_bond_plan(
             &stx,

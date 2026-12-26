@@ -1570,6 +1570,46 @@ cargo test --locked -p irohad_lib --lib -- amx_relay::ledger::pending_progress_t
 cargo test --locked -p iroha_payment --lib -- workflow::engine_tests:: workflow::journal_tests::
 ```
 
+## Citizen referenda
+
+`Iroha.Isi.Governance.CitizenReferenda` models the governed addition `iroha.governance.referenda.v1`
+([specification](../../specs/governance_pipeline.md#citizen-referenda)): the new instruction, and the `citizen` variants of the two
+rebound ballot instructions. Titles and questions are lists of Unicode scalar values. Selectors are opaque numbers with
+the two pure functions of the baseline ballots, the grammar and the typed-fingerprint shape. The model takes the
+selected addition and the network's voting policy from the state; it does not model how a root selects the addition.
+`CitizenBonds` adds the release of a bond and the change of an account's ID. A ballot of the citizen holds the bond until
+the stored status of its referendum is closed. The citizen's own referendum holds it until the executing height is past the
+window, whether or not the stored status was updated. `SignedBallot` models what happens to a signed ballot before it runs:
+the binding of the transaction to its one ballot, and the check that reserves room for the penalty of a rejected ballot.
+`LockDuration` models the shortest and the longest lock of a ballot. `Runtime.Foundation` models which founding recipe a
+root owns ([specification](../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations)); its input is the publication history,
+and how a recipe compiles is outside the model.
+
+| Theorems | What Lean establishes |
+| --- | --- |
+| `authority`, `fresh` | Only a bonded citizen creates a referendum, and only for a selector that no referendum, election or lock uses. |
+| `words` | The title has one line of 1 to 160 bytes and the question 1 to 2,000 bytes. Neither has control, separator or text-direction characters, or a space or line break at either end. |
+| `window` | The start and the length lie within the published limits, and voting starts after the creating block. |
+| `voteable` | The selector passes every selector rule of a ballot, the policy is the network's at creation, and voting needs citizenship only. |
+| `live`, `creations_keep`, `one_open` | A proposer cannot create another referendum until the last voting height of the first is over, whatever ballots or creations by others come between. |
+| `UnregisterCitizen.releasable` | A bond is released only when no Parliament attempt retains the citizen, every referendum with its ballot is closed, and its own referendum is closed. |
+| `one_bond_one_referendum` | In every reachable state, two citizen referenda that are not closed have different proposers, and each proposer has a citizenship record. This also holds across releases and rekeys. |
+| `replace_keeps_open_referendum` | A successful `ReplaceAccountController` gives the new ID exactly the open referendum of the old one. It is refused if the new ID already had one. `Finalize.referenda` and the `referenda` invariants of `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` state the same for the other ways to change an ID. |
+| `others_kept` | Creation changes no other referendum or proposer, and no lock, bond or balance. |
+| `CitizenCast.authority`, `CitizenUpdate.authority`, `citizenship_checks` | A voter signs for itself and has a citizenship record at the bond. No permission is read. |
+| `CitizenCast.baseline`, `CitizenUpdate.baseline` | Without the addition, and for every other selector, the baseline ballot runs unchanged. |
+| `CitizenCast.keeps`, `CitizenUpdate.keeps` | A ballot never changes the frozen policy, window or proposer of a created referendum. |
+| `one_list`, `bound_ballot`, `unbound_has_none` | The binding and the penalty check agree on what a ballot is. The check is free of block-stopping faults exactly when it knows every ballot that the binding knows. The witness `update_is_a_ballot` shows the fault of a list without `UpdatePlainConviction`. |
+| `reachable_never_faults`, `signed` | In every reachable state, whoever signs a ballot of any kind, the penalty check does not stop the block. This rests on `Owned`: every lock is stored under its owner, also after a rekey. |
+| `reserved` | A penalty moves at most the locked amount, once, between the two accounts that the check reserved room for. |
+| `shortest_exact`, `shortest_falls` | The reported shortest lock says the same as the duration rules of the handlers, and it never rises while the window runs. |
+| `ballot_lasts` | A ballot that satisfies the rules of its referendum in one block satisfies them in every later block of the window, the limit included, if only the height has changed. |
+| `range_exists`, `raise_allowed` | In every reachable state and at every voting height, the longest lock is the same for every voter and never below the shortest one. A voter with an unslashed lock can always raise the bond. |
+| `CitizenCast.longest`, `CitizenUpdate.longest`, `longer_adds_nothing` | A lock in a citizen referendum keeps the limit, and a longer one would have the same weight. |
+| `places_become_free` | In every reachable state, each lock of a citizen referendum expires at most `longestIn` blocks after the last voting height, whatever anybody votes and however often. |
+| `Foundation.owns_signed_only`, `Foundation.baseline_owns_none` | A root owns the recipe that its genesis signed and no other, whatever it adopts later. A root founded on the recipe that combines SCCP and referenda owns neither of the two smaller recipes. |
+| `reachable_covered` | In every reachable state, custody covers every citizenship bond, ballot lock and restitutable slash, also when citizen referenda are created and voted in. |
+
 ## Kaigi calls
 
 `Iroha.Isi.Kaigi` models the call record in domain metadata. `Iroha.Isi.KaigiSession` models the typed calls of

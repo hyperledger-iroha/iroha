@@ -521,20 +521,20 @@ The signed `--activation-height` must match the registration plan's future
 election eligibility boundary. If it passes before inclusion, prepare a new
 plan and authorization. A committee change still requires a certified boundary.
 
-In this lane 0 example the validator accepts up to 100 XOR in nominations
-and charges 500 basis points (5%) on service rewards. A separate staker checks
-the registered terms and signs the same pair. Prepare each plan against
+In this lane 0 example the validator accepts nominations and charges 500 basis
+points (5%) on service rewards. The staker checks the registered commission
+and signs the same rate. Prepare each plan against
 current state before submitting the corresponding command.
 
 ```sh
 iroha --config validator.toml --fee-payer authority app staking register-candidate \
   --lane-id 0 --validator "$VALIDATOR" --peer-id "$PEER_ID" \
   --initial-stake 25000 --network-id "$NETWORK_ID" --activation-height "$ACTIVATION_HEIGHT" \
-  --delegation-limit-xor 100 --operator-commission-bps 500 \
+  --operator-commission-bps 500 \
   --peer-private-key-file /run/iroha/peer.key --monetary-plan candidate-plan.json
 iroha --config staker.toml app nexus public-lane validators --lane 0
 iroha --config staker.toml --fee-payer authority app staking bond \
-  --delegation-limit-xor 100 --operator-commission-bps 500 \
+  --operator-commission-bps 500 \
   --lane-id 0 --validator "$VALIDATOR" --amount 10.000000001 --monetary-plan bond-plan.json
 iroha --config staker.toml --fee-payer authority app staking schedule-unbond \
   --lane-id 0 --validator "$VALIDATOR" --amount 5 \
@@ -546,18 +546,16 @@ iroha --config staker.toml --fee-payer authority app staking claim-rewards \
   --lane-id 0 --claim-plan claim-plan.json
 ```
 
-**Delegation terms.** Omitting both terms at `register` or `register-candidate`
-permits self-stake only. The terms are fixed for that registration. Omit them
-on additional self-bonds and match them exactly on every nomination. The
-`--delegation-limit-xor` cap includes pending withdrawals across all nominators.
-It accepts 0.000000001 to 18446744073.709551615 XOR with up to nine decimal
-places. `--operator-commission-bps` accepts integers from 0 to 9999.
+**Delegation.** Set `--operator-commission-bps` to an integer from 0 to 9999
+on `register` or `register-candidate` to accept nominations of any amount.
+Use `0` to charge no commission. Omitting the commission permits self-stake
+only. The rate is fixed for that registration. Omit it on self-bonds and
+match it exactly on every nomination. The minimum active nomination and
+the number of stake positions per validator still apply.
 
-The terms belong to the signed instruction metadata, separate from the
-monetary plan. To supply them through `--metadata`, omit both flags and use
-unsigned JSON integers in a Norito JSON file. The example above corresponds to
-`{"delegation_limit_xor_minor":100000000000,"operator_commission_bps":500}`.
-One XOR equals 1,000,000,000 minor units. Preserve these integers exactly.
+The commission belongs to the signed instruction metadata, separate from
+the monetary plan. To supply it through `--metadata`, omit the flag and use
+an unsigned JSON integer, for example `{"operator_commission_bps":500}`.
 Bonding replaces the share's metadata.
 
 **Withdrawals.** `--staker` defaults to the transaction authority for `bond`

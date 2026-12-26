@@ -2,7 +2,7 @@
 use crate::transaction_dispatch_error::TransactionDispatchOutcomeUnknownIdentity as DispatchIdentity;
 use crate::workflow::{
     SignedStepTransaction, StepFailure, TransactionIdentityV1, WorkflowBindingV1, WorkflowError,
-    WorkflowErrorCode, WorkflowStage, authority_binding_text,
+    WorkflowErrorCode, WorkflowStage, authority_binding_text, local_read_refusal, writer_exhausted,
 };
 use crate::{Error as SdkError, TransactionSigningError};
 use iroha_crypto::{Hash, HashOf};
@@ -13,6 +13,7 @@ use iroha_data_model::{
     transaction::{SignedTransaction, TransactionPayload},
 };
 use iroha_version::codec::DecodeVersioned as _;
+use norito::core::encode_work_refusal;
 
 /// Bind an operation to its network and canonical authority independently of address display.
 /// # Errors
@@ -70,15 +71,14 @@ pub fn try_identity_of(
 }
 
 fn try_dispatch_identity(transaction: &SignedTransaction) -> Result<DispatchIdentity, StepFailure> {
-    DispatchIdentity::try_for_transaction(transaction)
-        .map_err(|error| {
-            let code = if error.is_local() {
-                WorkflowErrorCode::LocalResourceUnavailable
-            } else {
-                WorkflowErrorCode::NonCanonicalEncoding
-            };
-            StepFailure::new(code, error.to_string())
-        })
+    DispatchIdentity::try_for_transaction(transaction).map_err(|error| {
+        let code = if error.is_local() {
+            WorkflowErrorCode::LocalResourceUnavailable
+        } else {
+            WorkflowErrorCode::NonCanonicalEncoding
+        };
+        StepFailure::new(code, error.to_string())
+    })
 }
 
 /// Verify the supplied authorization before deriving the two journal identifiers.
@@ -120,6 +120,29 @@ pub fn verified_account_identity(
     try_dispatch_identity(&transaction)
 }
 
+/// Authenticate a workflow carrier and match both digests before a transport probe.
+///
+/// # Errors
+/// Preserves the canonical reader's refusal. A valid signed transaction bound
+/// to a different account, network or journal identity is a binding mismatch.
+pub fn verified_dispatch_identity(
+    bytes: &[u8],
+    network: &NetworkId,
+    authority: &AccountId,
+    journal: &TransactionIdentityV1,
+) -> Result<DispatchIdentity, StepFailure> {
+    let expected = verified_account_identity(bytes, network, authority)?;
+    // Compare raw journal bytes. Constructing a typed hash from them first
+    // would normalize the marker bit and conceal a changed digest.
+    if TransactionIdentityV1::from(expected) != *journal {
+        return Err(StepFailure::new(
+            WorkflowErrorCode::BindingMismatch,
+            "workflow identity differs from the signed transaction",
+        ));
+    }
+    Ok(expected)
+}
+
 fn verify_authorization(transaction: &SignedTransaction) -> Result<(), StepFailure> {
     transaction.verify_signature().map_err(|error| {
         let code = match error {
@@ -147,9 +170,13 @@ pub fn decode_signed(signed_transaction: &[u8]) -> Result<SignedTransaction, Ste
             "bytes are not one canonical versioned signed transaction",
         )
     };
+    let before = encode_work_refusal();
     let transaction =
         SignedTransaction::decode_all_versioned(signed_transaction).map_err(|error| {
-            if error.is_local_resource_refusal() {
+            if error.is_local_resource_refusal()
+                || matches!(&error, iroha_version::error::Error::NoritoCodec(source)
+                    if writer_exhausted(before, source))
+            {
                 StepFailure::new(
                     WorkflowErrorCode::LocalResourceUnavailable,
                     "the original signed-transaction read could not finish within local resources",
@@ -166,17 +193,20 @@ pub fn decode_signed(signed_transaction: &[u8]) -> Result<SignedTransaction, Ste
 /// # Errors
 /// Returns the typed bounds, allocator or encoding failure.
 pub fn decode_unsigned(unsigned_payload: &[u8]) -> Result<TransactionPayload, StepFailure> {
+    let before = encode_work_refusal();
     norito::core::classify_decode_attempt(|| norito::decode_canonical(unsigned_payload)).map_err(
-        |error| match error.kind() {
-            norito::core::DecodeAttemptErrorKind::Allocator
-            | norito::core::DecodeAttemptErrorKind::EnclosingLimit => StepFailure::new(
-                WorkflowErrorCode::LocalResourceUnavailable,
-                "the original unsigned-payload decoder could not finish within local resources",
-            ),
-            norito::core::DecodeAttemptErrorKind::Invalid => StepFailure::new(
-                WorkflowErrorCode::NonCanonicalEncoding,
-                format!("unsigned payload is not a canonical transaction payload: {error}"),
-            ),
+        |error| {
+            if local_read_refusal(before, &error) {
+                StepFailure::new(
+                    WorkflowErrorCode::LocalResourceUnavailable,
+                    "the original unsigned-payload decoder could not finish within local resources",
+                )
+            } else {
+                StepFailure::new(
+                    WorkflowErrorCode::NonCanonicalEncoding,
+                    format!("unsigned payload is not a canonical transaction payload: {error}"),
+                )
+            }
         },
     )
 }
@@ -290,11 +320,70 @@ mod tests {
         let signed = signed_step(&tx).unwrap();
         assert_eq!(signed.identity, identity);
         assert_eq!(signed.signed_transaction, tx.encode_wire_v1().unwrap());
-        let bound = || verified_account_identity(&signed.signed_transaction, tx.network_id().unwrap(), &ALICE_ID);
+        let bound = || {
+            verified_account_identity(
+                &signed.signed_transaction,
+                tx.network_id().unwrap(),
+                &ALICE_ID,
+            )
+        };
         assert_local_refusal(bound);
         assert_eq!(TransactionIdentityV1::from(bound().unwrap()), identity);
         // A warm intent hash must never bypass signature verification.
         assert_local_refusal(|| verified_identity_of(&tx));
+    }
+
+    #[test]
+    fn canonical_reads_distinguish_fresh_writer_exhaustion_from_bad_input() {
+        let tx = transaction();
+        let unsigned = norito::encode_canonical(tx.payload()).unwrap();
+        let signed = tx.encode_wire_v1().unwrap();
+        assert_local_refusal(|| decode_unsigned(&unsigned));
+        assert_local_refusal(|| decode_signed(&signed));
+        assert_eq!(decode_unsigned(&unsigned).unwrap(), *tx.payload());
+        assert_eq!(decode_signed(&signed).unwrap(), tx);
+
+        // An unrelated sticky refusal cannot reclassify malformed bytes.
+        assert_local_refusal(|| {
+            let original = decode_unsigned(&unsigned);
+            assert_eq!(
+                decode_signed(&[]).unwrap_err().code,
+                WorkflowErrorCode::NonCanonicalEncoding
+            );
+            assert_eq!(
+                decode_unsigned(&[]).unwrap_err().code,
+                WorkflowErrorCode::NonCanonicalEncoding
+            );
+            original
+        });
+    }
+
+    #[test]
+    fn dispatch_matches_both_raw_journal_digests_before_returning_typed_hashes() {
+        let tx = transaction();
+        let bytes = tx.encode_wire_v1().unwrap();
+        let check = |journal: &TransactionIdentityV1| {
+            verified_dispatch_identity(&bytes, tx.network_id().unwrap(), tx.authority(), journal)
+        };
+        let identity = identity_of(&tx);
+        assert_eq!(
+            check(&identity).unwrap(),
+            DispatchIdentity::for_transaction(&tx)
+        );
+        for index in [0, 31] {
+            let mut wrong = identity;
+            wrong.signed_transaction_hash[index] ^= 1;
+            assert_eq!(
+                check(&wrong).unwrap_err().code,
+                WorkflowErrorCode::BindingMismatch
+            );
+            let mut wrong = identity;
+            wrong.entrypoint_hash[index] ^= 1;
+            assert_eq!(
+                check(&wrong).unwrap_err().code,
+                WorkflowErrorCode::BindingMismatch
+            );
+        }
     }
 
     #[test]
