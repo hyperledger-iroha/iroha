@@ -1,0 +1,1663 @@
+% SORA Nexus (Hyperledger Iroha 3) Whitepaper
+% Build from this directory with Tectonic (including its BibTeX pass).
+% mkdir -p ../../output/pdf
+% tectonic --outdir ../../output/pdf sora_nexus_whitepaper.tex
+% The cover uses the original artwork in wp_logos/ and Sora in wp_fonts/.
+% Font source (SIL OFL 1.1, see wp_fonts/OFL.txt):
+% https://github.com/sora-xor/sora-font/tree/7f9a9c5d0ccd1c099cfac420aa27133df1c5fdc4/fonts/ttf
+\documentclass[12pt,a4paper]{article}
+\ifdefined\pdfminorversion\pdfminorversion=7\fi
+\ifdefined\pdfvariable\pdfvariable minorversion=7\fi
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage[no-math]{fontspec}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\newfontfamily\coverfont[
+  Path=wp_fonts/,
+  UprightFont=Sora-Regular.ttf,
+  BoldFont=Sora-Bold.ttf
+]{Sora}
+\usepackage{microtype}
+\usepackage{setspace}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usepackage{xcolor}
+\usepackage[pdfversion=1.7]{hyperref}
+\usepackage{enumitem}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage[section]{placeins}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{xurl}
+\usepackage{xstring}
+
+\graphicspath{{wp_logos/}}
+
+% The wordmark is a PDF 1.6 page (1624 by 216 bp). XeTeX measures graphics
+% using PDF 1.5, so give xdvipdfmx the page directly at its native aspect ratio.
+\ifdefined\XeTeXversion
+  \AtBeginDvi{\special{pdf:minorversion 7}}
+  \newcommand{\nexuswordmark}{%
+    \leavevmode\hbox to 7cm{%
+      \special{pdf:epdf width 7cm (wp_logos/sora_nexus.pdf)}%
+      \rule{0pt}{\dimexpr 7cm*216/1624\relax}\hfil}}
+\else
+  \newcommand{\nexuswordmark}{\includegraphics[width=7cm]{sora_nexus.pdf}}
+\fi
+
+\definecolor{nexusred}{RGB}{191,45,60}
+\definecolor{nexuscharcoal}{RGB}{18,25,32}
+\definecolor{nexuslight}{RGB}{238,241,244}
+\definecolor{nexusgray}{RGB}{75,85,94}
+\definecolor{coverpaper}{RGB}{248,247,244}
+\definecolor{coverline}{RGB}{212,212,208}
+\definecolor{coverwash}{RGB}{242,240,237}
+
+\newcommand{\WhitepaperTitle}{Hyperledger Iroha 3: SORA Nexus}
+\newcommand{\WhitepaperVersion}{2026-12-26 \textbullet{} Technical Whitepaper}
+\newcommand{\WhitepaperAuthors}{Hyperledger Iroha Maintainers}
+
+\setstretch{1.08}
+\setlength{\parskip}{0.55em}
+\setlength{\parindent}{0pt}
+\setlength{\emergencystretch}{2em}
+\renewcommand{\arraystretch}{1.15}
+\setcounter{tocdepth}{1}
+\clubpenalty=10000
+\widowpenalty=10000
+\displaywidowpenalty=10000
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=nexusred,
+  urlcolor=nexusred,
+  citecolor=nexusred,
+  pdfauthor={\WhitepaperAuthors},
+  pdftitle={\WhitepaperTitle}
+}
+
+\usetikzlibrary{calc,arrows.meta,positioning,fit,backgrounds,shapes.geometric}
+\tikzset{
+ nxbox/.style={draw=coverline,fill=nexuslight,rounded corners=2pt,
+   align=center,font=\sffamily\footnotesize,inner sep=7pt,text=nexuscharcoal},
+ nxaccent/.style={nxbox,draw=nexusred!65,fill=nexusred!4},
+ nxarrow/.style={-{Latex[length=2mm]},nexusgray,line width=.7pt},
+ nxnote/.style={align=left,font=\sffamily\footnotesize,text=nexusgray}
+}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.7}
+
+\begin{document}
+\hypersetup{pageanchor=false}
+
+% ------------------------------------------------------------------------------
+% Cover Page
+% ------------------------------------------------------------------------------
+% Original SORA Nexus and Hyperledger Iroha marks with vector network artwork.
+\begin{titlepage}
+  \thispagestyle{empty}
+  \begin{tikzpicture}[remember picture,overlay]
+    \begin{scope}[shift={(current page.north west)},x=1cm,y=-1cm]
+      \fill[coverpaper] (0,0) rectangle (21,29.7);
+      \fill[nexusred] (2.2,1.65) rectangle (3.35,1.73);
+
+      \node[anchor=west,inner sep=0] at (2.18,3.05)
+        {\includegraphics[width=1.15cm]{soranexus_circle.png}};
+      \node[anchor=west,inner sep=0] at (3.65,3.05)
+        {\nexuswordmark};
+      \node[anchor=east,inner sep=0,align=right,text=nexusgray,
+        font=\coverfont\fontsize{8}{12}\selectfont] at (18.8,3.05)
+        {{\addfontfeatures{LetterSpace=12.0}TECHNICAL}\\[-1pt]{\addfontfeatures{LetterSpace=12.0}WHITEPAPER}};
+      \draw[coverline,line width=0.45pt] (2.2,4.45) -- (18.8,4.45);
+
+      % The original three-part proposition gives the cover its typographic rhythm.
+      \node[anchor=north west,inner sep=0,text=nexusgray,
+        font=\coverfont\fontsize{10}{13}\selectfont] at (2.2,6.45)
+        {{\addfontfeatures{LetterSpace=10.5}HYPERLEDGER IROHA 3}};
+      \node[anchor=north west,inner sep=0,text=nexuscharcoal,
+        text width=16cm,align=left] at (2.12,7.45)
+        {\coverfont\bfseries\fontsize{43}{50}\selectfont
+         One\kern.24em World.\\
+         One\kern.24em Economy.\\
+         \textcolor{nexusred}{One\kern.24em Ledger.}\par};
+      \node[anchor=north west,inner sep=0,text=nexusgray,
+        text width=11cm,align=left,
+        font=\coverfont\fontsize{12}{18}\selectfont] at (2.2,13.75)
+        {A shared ledger for sovereign systems\\and public applications.};
+
+      % Concentric boundaries and connected nodes evoke sovereign data spaces
+      % participating in one settlement network. All artwork remains vector.
+      \begin{scope}
+        \coordinate (hub) at (16.4,19.9);
+        \fill[coverwash] (hub) circle[radius=2.65];
+        \foreach \radius in {2.65,3.9,5.15} {
+          \draw[coverline,line width=0.5pt] (hub) circle[radius=\radius];
+        }
+        \draw[nexusred!48,line width=0.9pt]
+          (10.9,23.05) -- (13.92,20.83) -- (16.4,19.9)
+          -- (18.36,17.46) -- (21.1,17.46);
+        \draw[nexusgray!23,line width=0.55pt]
+          (11.31,19.15) -- (13.92,20.83) -- (15.63,23.72)
+          -- (19.84,23.72);
+        \draw[nexusgray!23,line width=0.55pt]
+          (13.45,16.13) -- (16.4,19.9) -- (20.24,20.58);
+        \foreach \point in {(11.31,19.15),(13.45,16.13),(15.63,23.72),
+          (18.36,17.46),(20.24,20.58)} {
+          \filldraw[fill=coverpaper,draw=nexusgray!38,line width=0.65pt]
+            \point circle[radius=0.075];
+        }
+        \filldraw[fill=coverpaper,draw=nexusred!75,line width=0.9pt]
+          (13.92,20.83) circle[radius=0.09];
+        \fill[nexusred] (hub) circle[radius=0.115];
+        \draw[nexusred!30,line width=0.5pt] (hub) circle[radius=0.25];
+      \end{scope}
+
+      % Colophon aligned to the same grid as the header.
+      \draw[coverline,line width=0.45pt] (2.2,25.7) -- (18.8,25.7);
+      \node[anchor=north west,inner sep=0,text=nexuscharcoal,
+        font=\coverfont\bfseries\fontsize{10}{13}\selectfont] at (2.2,26.45)
+        {\WhitepaperAuthors};
+      \node[anchor=north west,inner sep=0,text=nexusgray,
+        font=\coverfont\fontsize{8.5}{12}\selectfont] at (2.2,27.15)
+        {\WhitepaperVersion};
+      \node[anchor=north west,inner sep=0,text=nexusgray,
+        font=\coverfont\fontsize{7.5}{10}\selectfont] at (15.0,26.25)
+        {{\addfontfeatures{LetterSpace=8.0}POWERED BY}};
+      \node[anchor=north west,inner sep=0] at (15.0,26.85)
+        {\includegraphics[width=3.8cm]{hyperledger_iroha_final.pdf}};
+    \end{scope}
+  \end{tikzpicture}
+  \null\vfill
+\end{titlepage}
+\hypersetup{pageanchor=true}
+
+\tableofcontents
+\newpage
+
+% ------------------------------------------------------------------------------
+% Body
+% ------------------------------------------------------------------------------
+
+\section{Abstract}
+SORA~Nexus connects data spaces, the environments in which institutions
+govern their data, applications and access policies. A data space can share
+the global ledger or operate an independently signed execution root with its
+own state and finality. Public lanes distribute transaction admission and
+certification. The global chain executes their batches in one order.
+
+This paper follows an exchange between two customers through both
+arrangements. On one root, a single instruction can move both assets. Across
+independent roots, each institution reserves funds and settles against one
+certified decision. The distinction determines who verifies a debit, what a
+recipient can prove, and how long funds can remain locked if a bank goes
+offline. We also examine confidential payments, offline transfers and the
+services that applications use to reach the ledger.
+
+The paper describes the first-release implementation and its protocol
+requirements as of December 2026. Section~\ref{sec:evidence} describes
+what local network tests have demonstrated and which release checks
+remain open~\cite{iroha3source,irohastatus}.
+
+\section{Shared Settlement}
+\label{sec:shared-settlement}
+Alice holds 100 units of asset~A at one bank. Bob holds 250 units of asset~B
+at another. They agree to exchange the full amounts. Alice should receive B
+if and only if Bob receives A. Each bank must enforce its own transfer rules,
+even if the other has already authorized its side of the exchange.
+
+The first question is where the balances live. Two banks can use different
+data spaces and still keep both balances on the global ledger. In that case
+one execution can check and apply both payments. If each bank maintains
+its own ledger state, neither can debit the other's accounts. The banks
+must agree on the same outcome, even when they learn it at different times.
+
+The parties name the asset, account, balance scope and quantity for each
+payment. Issuers determine the assets' legal and commercial terms. The
+parties supply liquidity and agree on the rate. Hyperledger Iroha~3 enforces
+the authorizations and records the outcome.
+
+\section{Architecture}
+\subsection{Data Spaces, Lanes, and Accounts}
+A \emph{root} is a ledger instance whose validators execute transactions,
+maintain state and certify the results. The global root provides shared
+execution. An institution can instead operate an independently signed root
+for its data space. This requires its own founding record, committee and
+block history. A catalog entry alone creates no such authority.
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.24\linewidth}X@{}}
+\toprule
+\textbf{Object} & \textbf{Responsibility} \\
+\midrule
+Data space & Defines the institutional context for applications, data, membership and policy. \\
+Public lane & Routes and certifies ordered batches for global execution. \\
+Domain & Organizes names and domain-owned entities. \\
+Account & Identifies the party whose controller authorizes an operation. \\
+Balance scope & Specifies which global or local balance of an asset an operation may use. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The data space catalog assigns each environment a \texttt{DataSpaceId}.
+The lane catalog assigns a separate \texttt{LaneId} to each lane and
+associates it with exactly one data space. Several lanes can serve the
+same data space. A lane incarnation identifies a particular lifetime and
+committee, keeping an earlier certificate from authorizing a later use of
+the same lane number~\cite{nexusmerge}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+  \node[nxbox,text width=6.15cm,minimum height=1.55cm] (a) at (0,0)
+    {\textbf{Data space A}\\Uses the global ledger\\Public lanes certify batches};
+  \node[nxbox,text width=6.15cm,minimum height=1.55cm] (b) at (7.4,0)
+    {\textbf{Data space B}\\Operates an independent root\\Local validators execute payments};
+  \node[nxaccent,text width=6.15cm,minimum height=1.45cm] (g) at (0,-2.5)
+    {\textbf{Global root}\\Executes the merged transactions\\Certifies the global result};
+  \node[nxaccent,text width=6.15cm,minimum height=1.45cm] (local) at (7.4,-2.5)
+    {\textbf{Bank B's root}\\Updates its own balances\\Certifies the local result};
+  \draw[nxarrow] (a.south) -- (g.north);
+  \draw[nxarrow] (b.south) -- (local.north);
+\end{tikzpicture}
+\caption{Two ways to host a data space. A local payment in B can reach
+finality without a global block. An exchange between independent roots
+requires additional evidence, as shown in Figure~\ref{fig:amx-state-flow}.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Global Validation}
+The global proposer names contiguous ranges of certified public lane blocks.
+Validators retrieve the batches and check the references. Every global
+validator executes the eligible transactions in the same order against
+the same state. Only the global result determines whether a payment in
+a public batch succeeded~\cite{nexusmerge}.
+
+An independent root certifies its own execution. For a transaction that
+spans roots, the global validators check authenticated records from each
+participant. They can verify that a bank certified a reservation without
+replaying its entire account history. Confidential settlement uses a
+separate protocol for verifying restricted proofs and applying public
+effects, described in Section~\ref{sec:private}.
+
+\subsection{Admission and Membership}
+Torii, the client gateway, accepts submissions and serves queries and
+events. A gateway acknowledgement confirms receipt of a request. Each
+root's validators still check the signer's authority and execute the
+transaction. Observers can verify evidence but have no quorum vote.
+
+The router first respects an explicit institutional destination. If the
+required private route is unavailable, the transaction cannot fall through
+to global execution. For ordinary public work, governed routing rules
+and the signing authority determine the lane. The global merge checks
+eligibility again against committed state~\cite{nexusmerge}.
+
+\section{Atomic Settlement}
+\label{sec:atomic}
+Atomicity means that the exchange has one outcome. Its implementation
+depends on which root has authority over each balance.
+
+\subsection{One Root, One Instruction}
+\label{sec:settlement-example}
+Suppose that both banks use the global root. Alice and Bob authorize
+one \texttt{SettleAtomic} instruction with two movements. Bob receives
+100~A in scope $D_A$, and Alice receives 250~B in scope $D_B$. Each
+asset stays in its original scope as ownership changes
+(Figure~\ref{fig:scoped-exchange})~\cite{nexusatomic}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+  \node[nxbox,text width=6.35cm,minimum height=3.0cm] at (0,-0.8) {};
+  \node[nxbox,text width=6.35cm,minimum height=3.0cm] at (7.4,-0.8) {};
+  \node[font=\sffamily\bfseries\footnotesize,text=nexusgray]
+    at (0,0.2) {Asset A in data space $D_A$};
+  \node[font=\sffamily\bfseries\footnotesize,text=nexusgray]
+    at (7.4,0.2) {Asset B in data space $D_B$};
+  \node[nxaccent,text width=2.05cm,minimum height=1.0cm]
+    (alicea) at (-1.95,-1.0) {Alice\\\mbox{$100\to 0$ A}};
+  \node[nxaccent,text width=2.05cm,minimum height=1.0cm]
+    (boba) at (1.95,-1.0) {Bob\\\mbox{$0\to 100$ A}};
+  \node[nxaccent,text width=2.05cm,minimum height=1.0cm]
+    (bobb) at (5.45,-1.0) {Bob\\\mbox{$250\to 0$ B}};
+  \node[nxaccent,text width=2.05cm,minimum height=1.0cm]
+    (aliceb) at (9.35,-1.0) {Alice\\\mbox{$0\to 250$ B}};
+  \draw[nxarrow] (alicea.east) -- node[above,font=\sffamily\footnotesize] {100 A} (boba.west);
+  \draw[nxarrow] (bobb.east) -- node[above,font=\sffamily\footnotesize] {250 B} (aliceb.west);
+  \node[font=\sffamily\footnotesize,text=nexusgray] at (0,-1.95)
+    {Both balances remain in $D_A$};
+  \node[font=\sffamily\footnotesize,text=nexusgray] at (7.4,-1.95)
+    {Both balances remain in $D_B$};
+  \node[nxaccent,text width=13.75cm,minimum height=0.65cm]
+    at (3.7,-3.0)
+    {One signed intent and settlement identifier bind both payments.};
+\end{tikzpicture}
+\caption{The exchange transfers ownership within each asset's original data space.
+Both transfers settle together. Amounts exclude network fees.}
+\label{fig:scoped-exchange}
+\end{figure}
+
+Suppose Alice submits the transaction. Her signature authorizes her own
+debit. Bob grants Alice \texttt{CanExecuteSettlement} for his exact source
+balance, the settlement identifier and the hash of the complete instruction.
+Changing either leg invalidates his consent. The instruction binds the
+network, an inclusive expiry height and a canonical list of movements.
+
+Execution rechecks current permissions and the total outgoing amount
+against each source's balance before the exchange. Incoming payments
+cannot fund another debit in the batch. If Bob has only 249~B, neither
+movement takes effect. A rejected transaction can still incur a processing
+fee~\cite{nexusatomic}.
+
+\subsection{A Payment Receipt After a Lost Reply}
+A single payment uses the same instruction. A business reference belongs
+to a participating debit owner. For a direct payment the durable identity is
+\[
+  (\text{network},\ \text{payer account},\ \text{reference}).
+\]
+An invoice keeps that identity when a client switches gateways. Its
+signed terms separately bind the asset, balance scope, recipient, quantity,
+expiry and metadata. Once a payment succeeds, a new submission under
+that identity cannot pay it again. A change of terms conflicts with the
+original receipt.
+
+Consider the four-validator test in Table~\ref{tab:invoice}. The payer sends
+250,000 units under the reference \texttt{invoice-250000}. One unit of a
+different asset pays the network fee. The merchant receives the full
+principal~\cite{paymenttest}.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular*}{0.93\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+\textbf{Balance} & \textbf{Before} & \textbf{Change} & \textbf{After}\\
+\midrule
+Payer's principal & 1,000,000 & $-250{,}000$ & 750,000 \\
+Recipient's principal & 0 & $+250{,}000$ & 250,000 \\
+Payer's fee asset & 100 & $-1$ & 99 \\
+\bottomrule
+\end{tabular*}
+\caption{Balances for one successful payment. Recovering its receipt
+leaves all three balances unchanged. The fee is specific to this test.}
+\label{tab:invoice}
+\end{table}
+
+If the gateway loses its reply, a receipt lookup can help locate the
+original transaction. A missing result leaves the payment unresolved.
+The bank starts from independently authenticated genesis, verifies the
+committee history and the certified block, and checks the original signed
+transaction, successful execution, exact movements and fee outcome against
+the retained intent. It can do this at the payment's own height even if
+the chain remains idle. A finalized rejection provides no basis for a
+customer credit~\cite{nexusatomic,paymentverify}.
+
+The bank records the credit and its pending notification together under
+the business identity. It can deliver the notification again after a crash
+without posting another credit. A return requires a separate reverse
+payment signed by the original recipient. Full and partial returns draw
+on the same remaining principal and preserve the original receipt.
+
+\subsection{Independent Roots and Escrow}
+\label{sec:native-amx}
+Now suppose that each bank operates an independently signed data space
+root. The native protocol for atomic execution across data spaces (AMX)
+coordinates the exchange through the global root. The banks can finish at different
+times, but both must follow the same certified decision~\cite{sumeragi,amxrelay}.
+
+\begin{enumerate}[leftmargin=1.55em]
+  \item \textbf{Begin.} The global root records the exchange digest, the
+    participating roots, a deadline height $d$ and an exclusive expiry
+    time $t$. A bank verifies the certified Begin before preparing its leg.
+  \item \textbf{Prepare.} Each bank checks the debit owner's current
+    \texttt{CanPrepareAmx} grant for the exact balance, parties, roots and
+    terms. It checks funds and the capacity to receive or refund them.
+    A Yes reserves the funds in escrow. A No reserves nothing. The global
+    Begin alone grants no authority over a bank balance.
+  \item \textbf{Decide.} Relays deliver proofs of the banks' certified
+    records. The global root commits only with Yes proofs from every
+    participant at height $h\leq d$ and ledger time $\tau<t$. A valid No
+    decides Abort. An undecided exchange aborts in the first global block
+    with $h>d$ or $\tau\geq t$.
+  \item \textbf{Settle.} Each bank verifies the global decision and applies
+    it once. Commit pays the recorded beneficiary. Abort refunds the
+    original payer. A bank that has already voted Yes must honor the
+    decision even if the payer later revokes the grant.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+  \node[nxaccent,text width=13.55cm,minimum height=1.05cm] (begin) at (0,0)
+    {\textbf{Global Begin}\\Exchange 100 A for 250 B under one deadline and expiry};
+  \node[nxbox,text width=6.15cm,minimum height=1.25cm] (a) at (-3.7,-2.25)
+    {\textbf{Bank A prepares}\\Lock Alice's 100 A and certify Yes};
+  \node[nxbox,text width=6.15cm,minimum height=1.25cm] (b) at (3.7,-2.25)
+    {\textbf{Bank B prepares}\\Lock Bob's 250 B and certify Yes};
+  \node[nxaccent,text width=13.55cm,minimum height=1.15cm] (decide) at (0,-4.55)
+    {\textbf{Global decision}\\Both Yes proofs arrive in time. The global root certifies Commit.};
+  \node[nxbox,text width=6.15cm,minimum height=1.2cm] (pa) at (-3.7,-6.8)
+    {\textbf{Bank A settles}\\Release 100 A to Bob};
+  \node[nxbox,text width=6.15cm,minimum height=1.2cm] (pb) at (3.7,-6.8)
+    {\textbf{Bank B settles}\\Release 250 B to Alice};
+  \foreach \bank/\pay in {a/pa,b/pb}{
+    \draw[nxarrow] (\bank.north |- begin.south) -- (\bank.north);
+    \draw[nxarrow] (\bank.south) -- (\bank.south |- decide.north);
+    \draw[nxarrow] (\pay.north |- decide.south) -- (\pay.north);
+  }
+\end{tikzpicture}
+\caption{The successful AMX exchange. Arrows carry certified records.
+Each bank holds and transfers its own asset. If a bank learns of Commit
+late, its obligation survives until it verifies and applies the decision.}
+\label{fig:amx-state-flow}
+\end{figure}
+
+\subsection{Failure and Recovery}
+Suppose Bank A reserves Alice's funds and Bank B then loses quorum.
+Bank A cannot infer the outcome from silence. Bank B might have
+certified Yes before losing contact. On an idle network a funded relay
+can submit \texttt{ExpireAmxV1}. The global root checks the block height
+and ledger time. Only a certified Abort lets Bank A refund Alice while
+Bank B is offline (Table~\ref{tab:amx-failures})~\cite{amxrelay,amxtest}.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.32\linewidth}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Condition} & \textbf{Effect on funds}\\
+\midrule
+Grant revoked before Prepare & The bank cannot use the revoked grant to reserve funds.\\[4pt]
+A bank certifies No & The global root records Abort upon verifying the proof. A bank that voted Yes waits for that decision before refunding.\\[4pt]
+Global quorum unavailable & No new decision can be certified. An outstanding escrow can remain locked indefinitely.\\[4pt]
+Decision proof delayed & A bank retains the authenticated committee history needed to verify its decision through rotations and restart.\\[4pt]
+Decision delivered twice & The bank checks the settled record and makes no second transfer.\\
+\bottomrule
+\end{tabularx}
+\caption{AMX recovery. The deadline bounds the decision in global heights.
+It places no wall-clock bound on release of escrow.}
+\label{tab:amx-failures}
+\end{table}
+
+The approval proof reveals the bank's entire inventory of state hashes.
+The relay needs full-ledger read access to obtain it. Only the owner
+can authorize the debit~\cite{amxrelay}.
+
+\section{Accounts, Assets, and Authorization}
+\subsection{Canonical Accounts and Human-Readable Names}
+An \texttt{AccountId} is a 50-byte commitment. A single public key, a
+multisignature policy or a keyless protocol identity determines the
+commitment. A signed operation carries a controller witness when verification
+requires the controller. The verifier recomputes the identifier from that
+witness before checking signatures~\cite{accountid}.
+
+An I105 address encodes the identifier with a chain discriminant and a
+checksum. The canonical identifier contains neither a domain nor a data space.
+Signed transactions bind the network identity derived from genesis.
+Separately governed aliases, such as \texttt{merchant@banka.paynet} and
+\texttt{merchant@paynet}, can resolve to the same account.
+
+Alias resolution checks the active SNS lease, account binding, and scoped
+lookup permissions. A domain-qualified alias and an alias at the data
+space root have distinct permission scopes. Clients resolve names before
+constructing operations.
+
+\subsection{Universal Account Identifiers}
+An account may have one Universal Account Identifier (UAID), a 32-byte
+identifier written as \texttt{uaid:} followed by 64 lowercase hexadecimal
+characters. Assigned separately from the controller, each UAID binds to one
+live canonical account and indexes its Space Directory records and portfolio.
+
+One account can have bindings in several data spaces while retaining its
+identity and each balance's placement. The account's controller authorizes
+transactions. Accounts without a UAID follow the applicable account and lane
+policies.
+
+Identifier services resolve opaque handles through policy-verified claims bound
+to both the UAID and \texttt{AccountId}, with their own authorization, expiry,
+and revocation rules.
+
+\subsection{Continuity When Control Changes}
+Replacing a controller changes the \texttt{AccountId}. An authorized replacement
+preserves the UAID and updates active alias bindings, allowing clients to find
+the new account through the same references. Historical signatures retain the
+old controller's identity and confer no authority under the new one.
+
+The replacement migrates supported account state and rejects changes that
+would invalidate retained protocol references.
+
+An account with an active stable alias can also recover through a configured
+guardian quorum and timelock.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+  \node[nxaccent,text width=12.5cm,minimum height=1.1cm] (stable) at (0,0)
+    {\textbf{Continuity references}\\Optional UAID and separately governed active aliases};
+  \node[nxbox,text width=5.2cm,minimum height=1.45cm] (old) at (-3.65,-2.25)
+    {\textbf{Before replacement}\\Old controller $\longrightarrow$ old \texttt{AccountId}};
+  \node[nxbox,text width=5.2cm,minimum height=1.45cm] (new) at (3.65,-2.25)
+    {\textbf{After replacement}\\New controller $\longrightarrow$ new \texttt{AccountId}};
+  \draw[nxarrow] ([xshift=-3.65cm]stable.south) -- (old.north);
+  \draw[nxarrow] ([xshift=3.65cm]stable.south) -- (new.north);
+  \draw[nxarrow] (old.east) -- (new.west);
+  \node[nxnote,align=center,text width=12.8cm] at (0,-3.65)
+    {Authorized replacement migrates supported state and updates live bindings.\\
+     Historical signatures still identify the controller that signed them.};
+\end{tikzpicture}
+\caption{Controller replacement preserves the optional UAID while changing its
+live account binding. The identities shown are successive states. Alias leases
+and lookup permissions remain separately governed.}
+\label{fig:account-continuity}
+\end{figure}
+
+A UAID establishes neither legal identity nor spending authority. Identity
+claims and access grants require issuers, validity periods, and revocation
+checks.
+
+\subsection{Directory Bindings and Capability Checks}
+Authorized publishers maintain a Space Directory manifest for each UAID and
+data space pair. Publication, expiry, and revocation change the committed
+directory. Ordinary admission checks a UAID-bound authority's routed binding,
+manifest lifecycle, and configured lane compliance rules.
+
+Asset issuer policies can require a manifest grant for a subject, asset, and
+amount in a specified data space. A matching denial overrides grants.
+Otherwise the last matching grant sets the amount limit. Transaction signatures, account
+permissions, and operation-specific authorization still apply.
+
+\subsection{Multisignature Authorization}
+Multisignature controllers contain a canonically ordered set of public keys,
+positive weights, and an approval threshold. Verification requires sufficient
+valid signing weight and rejects duplicate or unknown signers. Network policy
+sets the permitted key algorithms.
+
+In the native multisignature workflow, a proposal has an identity derived
+from the network, the original account and a caller-chosen nonce. Approvers
+check both that identity and a separate commitment to the instructions.
+Resubmitting the same nonce after a lost reply cannot renew the deadline
+or create another proposal. Two deliberate payments of identical amounts
+can use distinct nonces~\cite{multisig}.
+
+Each signatory account contributes its weight once. At quorum the executor
+checks the permissions required by the instructions and executes them under
+the multisignature account's authority.
+
+\subsection{Assets and Placement}
+An asset definition identifies the issued asset. Each balance is keyed by that
+definition, its canonical account and its scope. The universal route handles
+global balances. A restricted balance belongs to a particular data space.
+Display names and aliases cannot change these identities or routes.
+
+Portfolio queries return the UAID-bound account's visible, nonzero transparent
+balances. Their display grouping leaves balance scopes and routes unchanged.
+
+Issuance, transfer, burning, and administration require separate authorization.
+Monetary amounts use the units and precision of the asset. Execution
+accounting measures the work performed, independently of the asset's value.
+
+\section{Consensus and Finality}
+\subsection{Sumeragi and the Height Context}
+Sumeragi runs separately for the global chain, each independently signed
+data space root and each additional public lane. A certificate has authority only
+within its instance. For each height, validators derive the ordered committee,
+epoch, protocol parameters, and payload layout from authenticated history.
+They check the proposal against the certified parent block and its execution
+result~\cite{sumeragi}.
+
+The global committee has $n$ seats and tolerates up to $f$ Byzantine faults,
+with
+\[
+  n=3f+1,\qquad 1\leq f\leq 10,\qquad q=n-f=2f+1.
+\]
+Each Prepare, Commit, or Timeout certificate requires exactly $q$ distinct
+votes. Stake can affect selection. Each seated validator has one vote.
+For example, a seven-member committee requires five votes. A certificate
+with either four or six signers fails verification.
+
+Signed genesis establishes the initial voting suite. Committee admission
+checks each key's proof of possession. A committee uses either a BLS12-381
+aggregate or individual ML-DSA-65 signatures in signer order. Verifiers
+authenticate each committee change through the certified history.
+
+\subsection{Proposal, Prepare, and Commit}
+A \emph{view} is one attempt to decide a block at a given height.
+\begin{enumerate}[leftmargin=1.4em]
+  \item \textbf{Proposal.} The leader proposes a block with a signed payload
+  manifest, its parent evidence, and any required Timeout certificate.
+  An idle chain produces no blocks.
+  \item \textbf{Prepare.} A validator checks the proposal, acquires the
+  complete body, and executes it against the certified parent state.
+  Its vote binds the instance, epoch, height, view, block hash, and execution
+  commitment $R$. The body and the validator's signing record must be durable
+  before the vote leaves the node.
+  \item \textbf{Commit.} A validator can vote to commit the block and $R$
+  upon verifying a Prepare certificate for the current view, even while
+  fetching the body. It records the certificate durably before sending
+  its vote.
+  \item \textbf{Application.} A Commit certificate finalizes the block and
+  $R$. A node missing the body retrieves and verifies it. Before publishing
+  state, the node checks that its own execution reproduces $R$.
+\end{enumerate}
+
+A finalized block can contain a rejected transaction. The execution
+commitment binds the outcomes of individual transactions. A recipient
+checking a payment must verify that the certified outcome records successful
+execution of the intended transfer. Inclusion alone leaves that question open.
+
+\subsection{View Changes and Recovery}
+When a view times out, each validator reports the highest Prepare certificate
+it has seen at that height, if any. The next leader presents a Timeout
+certificate for the preceding view. Validators recompute the highest prepared
+view reported by its signers. If the certificate identifies a prepared block,
+the leader must propose that same block again. Each Prepare voter must
+reproduce its certified result. Otherwise the leader may propose a fresh block.
+
+Validators preserve their signing records across restarts. A validator
+that loses its signing record must abstain wherever it may already have
+signed~\cite{sumeragi}.
+
+\subsection{Safety Argument and Its Assumptions}
+Any two global quorum signer sets $Q_1,Q_2$ at the same height satisfy
+\[
+  |Q_1\cap Q_2| \geq |Q_1|+|Q_2|-n = 2q-n = f+1.
+\]
+With at most $f$ Byzantine members, at least one member of the intersection
+is honest. Within a view, an honest
+validator signs at most one value per voting phase. Across views, a timeout
+closes that validator's opportunity to cast new votes in the timed-out view.
+An honest member who already voted to commit carries evidence of the
+prepared value into the timeout. Quorum intersection and the rule for
+selecting the highest Prepare certificate preserve the decision in later
+views.
+
+The Lean proofs establish agreement and a common chain prefix under
+authenticated signatures, binding hashes, deterministic execution, and
+durable signing rules. Progress additionally requires admissible work, a
+responsive quorum, and eventual bounds on delivery, payload acquisition,
+execution, and storage within the available timeouts. Whole-network
+qualification of these conditions remains open~\cite{irohaformal}.
+
+\subsection{Parallel Lanes and Global Settlement}
+The global chain sequences lane~0 directly. Each additional public lane
+certifies admission of an ordered batch against a committed global block.
+Its certificate remains bound to the committee and incarnation
+that produced it. The global chain references contiguous ranges of certified
+lane blocks. Global validators process direct transactions first, then
+merged transactions in order of lane identifier, lane height, and position
+in the batch. Stale, duplicate, or misrouted entries are skipped without
+effect or fee~\cite{nexusmerge}.
+
+For example, two lanes may each admit a payment drawn against the same
+balance. If the first payment exhausts the balance, the second can fail
+during global execution. Parallel admission leaves the global execution
+budget unchanged.
+
+\section{Data Availability and Storage}
+\subsection{Signed RS16 Payloads}
+The \texttt{PayloadManifest} carries the block header and the original
+proposer's signatures over the Reed--Solomon shard commitments. A receiver derives
+the expected layout from the authenticated height context. It checks the
+author, block, shard index, length, and digest as it receives
+\texttt{PayloadChunk} messages~\cite{sumeragi}.
+
+Each stripe contains $k$ data shards and $m$ parity shards over
+$\mathrm{GF}(2^{16})$. Any $k$ distinct valid shards per stripe suffice for
+reconstruction. The final stripe uses shorter shards when possible. The
+receiver checks the terminal padding, payload length, and hash, then
+recomputes every data and parity commitment. Inconsistent parity invalidates
+the codeword even when the payload bytes are recoverable.
+
+A signed manifest identifies the expected bytes. Acquiring those bytes,
+verifying the complete codeword, and recording the body durably are separate
+steps. A receiver that lacks enough shards continues retrieval.
+
+\subsection{History, State, and Recovery}
+Kura stores canonical signed blocks and their finality evidence. Each
+independently signed root maintains its own history and execution state.
+A recovering node authenticates its starting point, verifies the committee
+history, and checks replayed results against their certificates. A snapshot
+can shorten replay when the active commitment scheme authenticates the
+restored state.
+
+The witnessed write set describes what changed in one block. An account
+balance can remain unchanged for many blocks. Under the governed keyed
+State profile, an authorized reader can request a proof of a row's value
+or absence at the current certified global tip. The reader checks the exact
+key and schema against the state root authenticated by finality~\cite{ledgerstate}.
+
+\subsection{Private Data}
+Participants in confidential settlement retain the restricted evidence
+required for verification and recovery. Global validators receive the public
+commitments and certificates described in Section~\ref{sec:private}.
+Reconstructing that public payload gives no access to the underlying audit
+records. Authorized recipients depend on separate retention of the encrypted
+records and custody of the corresponding decryption keys.
+
+\section{Confidential Settlement and Proofs}
+\label{sec:private}
+
+In a note-funded payment, the payer spends a private record of value called
+a \emph{note}. The wallet proves that it can spend the inputs and that the
+outputs conserve their value. Each participating data space checks its own
+leg. The global chain applies all the certified pool updates in one
+transaction. This protocol is separate from the escrow and decision process
+that native AMX uses across independent roots~\cite{nexusprivate}.
+
+\subsection{Local Verification, Public Settlement}
+
+A bundle contains 2 to 255 ordered legs, at most one per data space. Encoded
+size limits can impose a lower maximum. Each leg identifies its data space,
+lane, lane incarnation and opaque pool. The proof has two input slots and
+three output slots for the recipient, optional payer change and sponsor
+reimbursement. Positive inputs must belong to the pool at a retained root
+called the \emph{anchor}. A zero-valued dummy fills an unused input slot.
+A public tag called a \emph{nullifier} lets validators detect a second spend
+without publishing the note opening.
+
+The wallet builds the proof locally. It encrypts the parties, asset, amount,
+memo and note openings in a capsule for the leg's authorized auditors. The
+spending secrets stay in the wallet. An auditor decrypts the capsule, checks
+its contents against the proof statement and institutional records, and
+signs an approval under the pool's audit policy.
+
+At the manifest's authority height, the committed lane record identifies
+the four validators authorized to certify a leg. Each availability, Prepare
+and Commit certificate requires exactly three distinct signatures from
+that committee. Before voting Prepare, each signer checks the restricted
+proof, approvals, anchor, expiry, availability and uniqueness of the inputs
+and outputs. It durably records the transition and its reservations before
+releasing its vote~\cite{nexusprivate}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+  \node[nxbox,text width=3cm,minimum height=1.8cm] (wallet) at (-2,0)
+    {\textbf{Wallet}\\Private inputs and spending secrets\\Construct the proof};
+  \node[nxbox,text width=3cm,minimum height=1.8cm] (auditor) at (2,0)
+    {\textbf{Local auditor}\\Decrypt the capsule\\Check parties, amount, and policy};
+  \node[nxbox,text width=7cm,minimum height=1.65cm] (committee) at (0,-3)
+    {\textbf{Participant committee}\\Verify the restricted proof and audit approvals\\
+     Exactly three of four validators sign};
+  \node[nxaccent,text width=4.55cm,minimum height=1.8cm] (carrier) at (8,0)
+    {\textbf{Public carrier}\\Opaque deltas and certificates\\No proof bytes or audit plaintext};
+  \node[nxaccent,text width=4.55cm,minimum height=1.65cm] (global) at (8,-3)
+    {\textbf{Global validators}\\Check certificates and public state\\Apply every leg together};
+  \draw[nxarrow] (wallet.south) -- node[nxnote,left] {Proof} ([xshift=-2cm]committee.north);
+  \draw[nxarrow] (auditor.south) -- node[nxnote,right] {Approval} ([xshift=2cm]committee.north);
+  \draw[nxarrow] (wallet.north) -- ++(0,.65) -|
+    node[nxnote,pos=.25,above] {Encrypted audit capsule} (auditor.north);
+  \draw[dashed,nexusred!65] (4.6,1.4) -- (4.6,-4.3);
+  \draw[nxarrow] (committee.east) -- (4.1,-3) |- (carrier.west);
+  \node[nxnote,fill=white,inner sep=2pt] at (4.6,-1.5) {Certificates};
+  \draw[nxarrow] (carrier.south) -- (global.north);
+  \node[nxnote,align=center,text width=7.3cm] at (0,-5.05)
+    {\textbf{Restricted verification}\\Proof material and authorized business disclosure};
+  \node[nxnote,align=center,text width=4.8cm] at (8,-5.05)
+    {\textbf{Public verification}\\Certificates, ordering, and atomic application};
+\end{tikzpicture}
+\caption{For a note-funded payment, the participant committee checks the proof.
+Global validators check the certificates and apply the public effects.}
+\label{fig:private-verification-boundary}
+\end{figure}
+
+Global validators receive the manifest, opaque changes and certificates.
+They verify the committee's authority and signatures and check the proposed
+changes against public state. They rely on the committee for the restricted
+proof and audit checks. Figure~\ref{fig:private-verification-boundary} and
+Table~\ref{tab:private-disclosure} show who sees the payment details.
+
+\begin{table}[htbp]
+\centering
+\small
+\renewcommand{\arraystretch}{1.16}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.45cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Role} & \textbf{Information received} & \textbf{Decision or use} \\
+\midrule
+Wallet & Its private note openings and spending authority & Construct and verify its payment evidence \\
+Local auditor & Exact parties, asset, amount, memo and note openings for its authorized leg & Approve the business operation under local policy \\
+Participant validator & Proof, statement, audit approvals and opaque delta & Verify and certify the restricted transition \\
+Coordinator and sponsor & Manifest, certificates, status and public fee intent & Assemble the complete bundle and submit its carriers \\
+Global validator & Routes, opaque pool state, encrypted outputs and committee certificates & Check current public state and apply all certified legs \\
+\bottomrule
+\end{tabularx}
+\caption{Disclosure by role for a note-funded bundle. An institution holding
+several roles receives their combined authorized views.}
+\label{tab:private-disclosure}
+\end{table}
+
+With at most one faulty member per committee, each certificate includes at
+least two honest signers. Two unavailable members can halt certification.
+If three keys are compromised, a committee can certify an invalid hidden
+payment that passes the public checks. Compromised auditors can expose
+payment details and approve violations of local policy. Their keys confer
+neither spending authority nor committee votes~\cite{nexusprivatethreat}.
+
+The sponsor, fee terms, routes, timing, pool identifiers, roots, nullifiers,
+commitments and ciphertexts remain public. Even when the asset identifier
+is encrypted, a data space that supports just one currency can reveal the
+asset by its participation alone. Padding a capsule to a policy-defined
+size still leaves these signals visible.
+
+Funding from ordinary accounts changes the disclosure. The account bridge
+publishes the payers, recipients, assets and amounts at registration, even
+if the bundle later aborts. It seeks to conceal which pool corresponds to
+each asset. Observers may still infer that mapping~\cite{nexusprivate}.
+
+\subsection{Reservation, Commitment, and Failure}
+
+After collecting every Prepare certificate, the sponsor registers the
+complete set on the global chain strictly before the expiry height.
+Registration reserves nullifiers, outputs, recipients and space for each
+append. The pool head remains free to advance. For example, two bundles
+can spend distinct notes proved against the same anchor. If both finalize,
+validators append their outputs in block transaction order, so the second
+append starts from the root produced by the first.
+
+Each Commit voter checks its durable Prepare certificate and the complete
+set of live global reservations. Commit signatures bind the whole prepared
+bundle. The sponsor then submits the certified bundle for finalization,
+which may execute through the expiry height. Global validators check every
+leg before applying any of them. A successful transaction advances all
+pools, records the spent nullifiers, publishes the encrypted outputs and
+receipt, and removes the reservations. Registration and finalization each
+follow ordinary fee rules~\cite{nexusprivate}.
+
+After a lost reply, the coordinator can recover certificates from committee
+members. The wallet checks the original successful finalization against
+authenticated global history before recording settlement. The sponsor can
+also request an abort before settlement. Once the expiry height has passed,
+the ledger releases expired reservations at block start. The wallet keeps
+its bound inputs reserved until it verifies a terminal outcome. A local
+timeout or a rejected transaction leaves that outcome unresolved.
+
+Component tests cover proof handling and wallet recovery. Independent
+review, network fault and disclosure tests, and the five-second target
+from proof preparation to verified receipt remain open for the combined
+release~\cite{nexusprivate,nexusprivatethreat,iroha3source}.
+
+\subsection{FASTPQ Verification Boundary}
+
+FASTPQ checks a different statement. Its state-transition verifier takes
+a batch and a proof, checks the public inputs and batch commitments, and
+verifies the transcript and algebraic openings. The ordinary profile
+admits witnessed transfers and permits an empty batch only when the root
+is unchanged. Verification cost depends on the statement. FASTPQ provides
+no private-note confidentiality~\cite{fastpqprofile}.
+
+For the Asset Exchange Toolkit (AXT), the surrounding protocol selects
+either a witnessed transfer claim or a commitment to opaque effects.
+An opaque commitment alone establishes neither debit authority nor
+successful source execution. The IVM calls \texttt{AXT\_BEGIN} and
+\texttt{AXT\_TOUCH} bind an access declaration to the data spaces and
+keys a contract will use. \texttt{AXT\_COMMIT} checks that declaration
+and the required proofs. The current host rejects all nonempty remote
+spends before applying any changes~\cite{fastpqprofile,axtpolicy}.
+
+STARK and FRI check committed traces and low-degree
+relations~\cite{ben2018stark,ben2018fast}. Their security depends on the
+constraints, commitments, transcript and sampling rules together.
+Field size or query count alone cannot establish a security level.
+
+\section{Execution and Integration}
+\subsection{Contracts and Deterministic Effects}
+Kotodama compiles \texttt{.ko} contracts to \texttt{.to} bytecode for the Iroha
+Virtual Machine (IVM), the ledger's sole virtual machine. Admission checks each contract's ABI and code
+identity against its manifest before execution. Appendix~\ref{sec:profiles}
+specifies the instruction and encoding profile.
+
+Iroha Special Instructions (ISIs) are typed ledger operations. Contract host
+calls check permissions, identifiers and resource limits before staging effects.
+The host checks authority for each debit, even when the program already
+holds a valid pointer to the account.
+
+Given the same program, state and inputs, validators produce identical effects,
+gas charges and failures. Gas measures work. Hardware acceleration must
+preserve both the charge and the result. Ledger
+finality and application make the effects permanent.
+
+Triggers run authorized actions on ledger events or schedules within their own
+permissions and work budget. Contracts cannot make arbitrary network requests
+during consensus. Connectors supply authenticated external observations.
+
+\subsection{Messages and External Systems}
+Norito defines canonical binary and JSON representations across the ledger and
+SDKs, including signing material and account, asset and transaction identities.
+Torii can prepare material for local signing without holding the user's private
+key.
+
+An ISO~20022 integration profile maps message identifiers, accounts, currencies,
+quantities and lifecycle actions to ledger operations, retaining source-field
+provenance for reconciliation. An authorizing XML signature must cover every
+source field used to construct the operation.
+
+For the exchange in Section~\ref{sec:atomic}, a connector can supply a rate
+and business references. A currency label alone cannot select a balance.
+The signed instruction must identify the exact assets, scopes and quantities.
+A recall request cannot reverse a finalized payment. Returning funds
+requires a new authorization.
+
+External-chain settlement depends on that chain's finality and replay rules.
+An oracle signature identifies the source of a report. Consumers must still
+assess the accuracy of the reported price or event.
+
+\section{Application Infrastructure}
+\label{sec:application-infrastructure}
+Consider an application with a frontend published in SoraFS and an HTTP
+backend running in Inrou. SoraCloud binds the service artifact, route, host
+and lease to a committed revision. A wallet signs transactions that change
+ledger state. SNS and SoraDNS govern the application's name and resolution.
+SoraNet defines a private retrieval path for public SoraFS objects.
+Figure~\ref{fig:application-services} shows the storage, hosting and
+settlement paths.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+  \node[nxbox,text width=5.4cm,minimum height=1.25cm] (appfs) at (0,0)
+    {\textbf{SoraFS}\\Frontend and service artifacts};
+  \node[nxaccent,text width=5.4cm,minimum height=1.25cm] (appcloud) at (8,0)
+    {\textbf{SoraCloud}\\Deployment records on the ledger};
+  \node[nxbox,text width=5.4cm,minimum height=1.25cm] (appbrowser) at (0,-2.65)
+    {\textbf{Browser}\\Application frontend};
+  \node[nxbox,text width=5.4cm,minimum height=1.25cm] (appinrou) at (8,-2.65)
+    {\textbf{Inrou}\\Hosted HTTP service};
+  \node[nxbox,text width=5.4cm,minimum height=1.25cm] (appwallet) at (0,-5.3)
+    {\textbf{Wallet}\\Local keys and transaction approval};
+  \node[nxaccent,text width=5.4cm,minimum height=1.25cm] (appivm) at (8,-5.3)
+    {\textbf{Ledger execution}\\IVM contracts and typed operations};
+  \draw[nxarrow,dashed] (appcloud.west) -- node[above,align=center,
+    font=\sffamily\scriptsize,text=nexusgray]{Artifact\\references} (appfs.east);
+  \draw[nxarrow] (appfs.south) -- node[right,font=\sffamily\scriptsize,
+    text=nexusgray]{Fetch frontend} (appbrowser.north);
+  \draw[nxarrow,dashed] (appcloud.south) -- node[right,align=left,
+    font=\sffamily\scriptsize,text=nexusgray]{Revision, route\\and runtime policy}
+    (appinrou.north);
+  \draw[nxarrow] (appbrowser.east) -- node[above,font=\sffamily\scriptsize,
+    text=nexusgray]{HTTP request} (appinrou.west);
+  \draw[nxarrow] (appbrowser.south) -- node[right,font=\sffamily\scriptsize,
+    text=nexusgray]{Request approval} (appwallet.north);
+  \draw[nxarrow] (appwallet.east) -- node[above,align=center,
+    font=\sffamily\scriptsize,text=nexusgray]{Signed\\transaction} (appivm.west);
+\end{tikzpicture}
+\caption{Application storage, hosting and settlement. Solid arrows show content
+or requests. Dashed arrows show deployment references and policy. The wallet
+authorizes ledger effects independently of the hosted HTTP service.}
+\label{fig:application-services}
+\end{figure}
+
+\subsection{Publishing and Retrieving Files with SoraFS}
+SoraFS splits a release into chunks and records their order and commitments
+in a Norito manifest. The manifest also binds the content root, complete
+content-addressed archive (CAR), retrieval-proof root and storage policy. The
+archive digest covers the framing and index as well as the file contents~\cite{sorafsmanifest}.
+
+Publication registers the manifest in the Pin Registry, where approval and
+retention rules govern its use. A storage alias points to an approved manifest
+under scoped permission and expiry. Publishing a new version updates that
+reference while existing digests continue to identify the earlier bytes.
+Application releases register frontend files, service packages, Inrou artifacts
+and discovery documents before publishing the services that reference them.
+
+Clients retrieve chunks from eligible providers and verify their lengths and
+digests before reassembly. Provider selection and bounded retries let a client
+recover from an unavailable or incorrect source~\cite{sorafsretrieval}.
+Replica requirements and retention periods define the storage obligation.
+Sampled retrieval audits test providers against committed content~\cite{sorafspor}.
+Continued availability depends on retained replicas and successful retrieval.
+Private artifacts require encryption and controlled decryption keys.
+
+Validators reconstruct block bodies under the consensus availability rules.
+Kura retains canonical ledger history. Application artifacts have their own pin and retention policies.
+
+\subsection{SoraNet Relay Transport}
+A private read retrieves a public, immutable SoraFS object through three
+relays. The client starts with a trusted manifest digest and an authenticated
+relay directory. The entry guard sees the client's address. The middle relay
+sees its two neighbors. The exit sees the requested manifest and byte
+ranges. This separation depends on independent entry and exit operators.
+An observer at both ends can still correlate timing and volume
+(Figure~\ref{fig:storage-relay-retrieval})~\cite{soranettransport}.
+
+The relay handshake combines X25519 and ML-KEM contributions. The client
+checks returned bytes against the authenticated manifest. Private reads
+require qualified QUIC transport and fail if the three-relay route cannot
+be established. Other services, including Kaigi exit streams, use one
+relay and expose different information to its operator. Applications that
+need content confidentiality across intermediaries must protect the
+content end to end~\cite{soranettransport,soranetreads}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+  \node[nxbox,text width=1.7cm,minimum height=1.1cm] (fetchclient) at (0,0)
+    {\textbf{Client}};
+  \node[nxbox,text width=1.3cm,minimum height=1.1cm] (fetchguard) at (2.9,0)
+    {\textbf{Entry}\\Guard};
+  \node[nxbox,text width=1.3cm,minimum height=1.1cm] (fetchmiddle) at (5.6,0)
+    {\textbf{Middle}\\Relay};
+  \node[nxbox,text width=1.3cm,minimum height=1.1cm] (fetchexit) at (8.3,0)
+    {\textbf{Exit}\\Relay};
+  \node[nxbox,text width=1.9cm,minimum height=1.1cm] (fetchprovider) at (11.3,0)
+    {\textbf{SoraFS}\\Provider};
+  \foreach \from/\to in {fetchclient/fetchguard,fetchguard/fetchmiddle,
+      fetchmiddle/fetchexit,fetchexit/fetchprovider} {
+    \draw[nxarrow,{Latex[length=2mm]}-{Latex[length=2mm]}]
+      (\from.east) -- (\to.west);
+  }
+  \node[nxnote,align=center,text width=8.2cm] at (6.7,-1.35)
+    {Relay links protect transport records.\\
+     Application encryption protects content across intermediaries.};
+  \node[nxaccent,text width=5.0cm,minimum height=1.25cm] (fetchverify) at (1.5,-2.9)
+    {\textbf{Client verification}\\Check chunks, then reassemble};
+  \node[nxbox,text width=5.0cm,minimum height=1.25cm] (fetchmanifest) at (9.5,-2.9)
+    {\textbf{Authenticated manifest}\\Chunk plan and commitments};
+  \draw[nxarrow] (fetchclient.south) -- (0,-1.55) -| (fetchverify.north);
+  \draw[nxarrow] (fetchmanifest.west) -- node[above,align=center,
+    font=\sffamily\scriptsize,text=nexusgray]{Expected\\commitments} (fetchverify.east);
+\end{tikzpicture}
+\caption{A private read of a public SoraFS object. The three relays
+separate the client's address from the request. The client verifies the
+content against an independently authenticated manifest.}
+\label{fig:storage-relay-retrieval}
+\end{figure}
+
+\subsection{Hosting Applications with Inrou and SoraCloud}
+SoraCloud records admitted service revisions, artifact references, routes,
+resource limits and replica placement in ledger state. Deployment and upgrade
+operations bind exact manifests and required configuration and secret
+references. Node supervisors use the committed records to materialize the
+assigned service~\cite{soracloudcontrol}.
+
+An eligible Inrou host runs HTTP services in isolated Linux guests using
+KVM after local runtime qualification. The host supervisor controls public
+ingress and constrains the worker's CPU, memory,
+processes, storage and I/O. Ledger finality authenticates deployment records.
+HTTP responses depend on the application protocol and the assigned host.
+Operations that change ledger balances or contract state require authorized
+transactions through the ordinary ledger execution path. IVM remains the
+ledger's sole virtual machine. SoraCloud can also execute deterministic IVM
+handlers locally under committed service definitions. To change ledger state,
+a handler must submit an authorized transaction.
+
+Each replica has its own persistent root disk and separately attached data
+volumes. Applications that share mutable state across replicas use an
+authenticated distributed service or protocol. A replica remains assigned to
+the same validator, peer and guest architecture for its economic lease. If
+that host becomes ineligible, the replica stops serving. Its disks stay on the original
+host for the rest of the lease.
+
+The lease records an admitted service budget and accounts for runtime,
+storage and reported egress. Runtime and storage charges use canonical block
+height. Egress charges use authenticated usage reports bound to the exact
+lease and placement. Unit prices remain fixed for the lease. Expiry or budget
+exhaustion removes serving eligibility. These service-accounting records are
+separate from the transaction fees charged for ledger operations~\cite{soracloudmanifests}.
+
+\subsection{SNS, SoraDNS and Browser Access}
+SNS records who controls a name, what it identifies and when its lease
+expires. Account aliases resolve to canonical AccountIds under active leases
+and scoped permissions~\cite{snsregistry}. A familiar name can retain its
+spelling while its authorized binding changes. A payment still requires
+the debit owner's authorization. Storage aliases select manifests, while
+application hostnames select services or published content.
+
+SoraDNS records resolver attestations and gateway bindings. Resolver
+attestations carry endpoints and signatures. Directory records commit to the
+active set~\cite{soradnsmodel}. Content bindings connect a requested name and
+route to a particular SoraFS manifest, so clients and gateways can check which
+published content the response claims to serve~\cite{soradnsbindings}.
+
+The Mon gateway design uses DNS and TLS for conventional browsers. The
+application retains its registered alias as its canonical origin. A new release
+updates the committed service route while the hostname remains stable~\cite{soracloudcontrol}.
+
+\subsection{Oracles and Media}
+Soracles accepts provider-signed observations for registered feeds. It records
+a feed result after the configured quorum and aggregation checks. Disputes
+refer to retained results. Reliability still depends on the sources and
+measurement policy~\cite{soraclescode}.
+
+Kaigi records call membership, host-authorized usage and relay selection on
+the ledger. Media transport runs outside consensus~\cite{kaigicode}.
+Taikai binds broadcast segments to data-availability manifests, CAR commitments
+and playback metadata. Its signed anchor receipt acknowledges an exact upload
+and the ingest service verifies it. A ledger transaction requires separate
+authorization~\cite{taikaicode}.
+
+\section{Capacity and Transaction Costs}
+\subsection{Parallel Work and Shared Limits}
+Two banks with independently signed data space roots can process local
+payments at the same time. Each bank executes its own payments and certifies
+its own state. For an AMX exchange, both banks also depend on the global
+chain. It records the exchange terms, verifies proofs of the banks' responses
+and certifies a common decision. Each bank applies that decision to its own
+escrow~\cite{sumeragi}.
+
+Public lanes offer a different kind of parallelism. Their committees admit,
+distribute and certify batches concurrently. Every global validator executes
+the merged inputs in the same serial order. Opening a lane can relieve a
+queue at admission, but leaves the global execution budget
+unchanged~\cite{nexusmerge}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\sffamily\footnotesize]
+  \node[nxbox,text width=5.95cm,minimum height=1.05cm] (capL) at (-3.65,0)
+    {\textbf{Public lane 1}\\Admit and certify a batch};
+  \node[nxbox,text width=5.95cm,minimum height=1.05cm] (capR) at (3.65,0)
+    {\textbf{Public lane 2}\\Admit and certify a batch};
+  \node[nxaccent,text width=13.25cm,minimum height=1.35cm] (capG) at (0,-2.0)
+    {\textbf{Global chain}\\
+     Execute merged inputs in one order\\
+     Verify AMX records and certify decisions};
+  \draw[nxarrow] (capL.south) -- (capL.south |- capG.north);
+  \draw[nxarrow] (capR.south) -- (capR.south |- capG.north);
+  \node[nxbox,text width=5.95cm,minimum height=1.35cm] (capA) at (-3.65,-4.8)
+    {\textbf{Bank A's data space root}\\
+     Execute local payments\\Prepare and settle A's exchange leg};
+  \node[nxbox,text width=5.95cm,minimum height=1.35cm] (capB) at (3.65,-4.8)
+    {\textbf{Bank B's data space root}\\
+     Execute local payments\\Prepare and settle B's exchange leg};
+  \foreach \bank in {capA,capB}{
+    \draw[nxarrow] ([xshift=-2.35cm]\bank.north)
+      -- node[nxnote,right] {Prepared}
+         ([xshift=-2.35cm]\bank.north |- capG.south);
+    \draw[nxarrow] ([xshift=2.35cm]\bank.north |- capG.south)
+      -- node[nxnote,left] {Begin, Decision}
+         ([xshift=2.35cm]\bank.north);
+  }
+\end{tikzpicture}
+\caption{Public lanes supply batches for global execution. The lower arrows
+carry proofs for an exchange between the banks. A payment confined to one
+bank's root requires no global decision.}
+\label{fig:capacity-boundary}
+\end{figure}
+
+The global budget accounts for both input count and encoded size. A fresh
+lane batch with $n>0$ inputs and $b$ bytes, including the per-input overhead
+of merging, consumes
+\[
+  \max\!\left(n,\left\lceil b/s\right\rceil\right)
+\]
+input slots when the block allocates $s>0$ bytes per slot. For example,
+two inputs occupying $2.4$ slots by size consume three slots. The block's
+gas limit and the interval between blocks further constrain the rate at
+which the global chain can process work~\cite{nexusmerge}.
+
+For a workload of payments and exchanges, let $p_j$ be the fraction of
+operations of class $j$, with $p_j\geq 0$ and $\sum_j p_j=1$. For each
+resource $r$, let $C_r$ be its sustainable capacity per second and $w_{rj}$
+the mean demand of one operation of class $j$, measured in the same units.
+Resources can include a lane's admission capacity, a bank's execution
+budget, global input slots and the bandwidth for distributing block data.
+A local payment places zero demand on global input slots. An exchange
+includes the work of all the transactions that carry it to completion.
+
+At a sustained arrival rate $\lambda$, every resource must satisfy
+\[
+  \lambda\sum_j p_j w_{rj}\leq C_r,
+  \qquad
+  \lambda\leq
+  \min_{r:\,\sum_j p_j w_{rj}>0}
+      \frac{C_r}{\sum_j p_j w_{rj}}.
+\]
+This upper bound describes a given workload. Contention, batching and
+queueing can reduce throughput. Even with spare capacity, an exchange must
+wait for the last required proof before it can commit, and each bank needs
+the decision proof to complete settlement.
+
+\subsection{What a Transaction Pays For}
+The principal exchanged by Alice and Bob retains its denomination. Each
+transaction in the exchange incurs charges under the policy of the root
+that executes it. The global chain burns its Nexus fee in the network's
+canonical XOR. An independent data space root burns its fee in a registered
+currency restricted to that data space. Genesis fixes the currency and
+sponsor custody. Each block uses its predecessor's fee policy, so a rate
+change first affects the following block~\cite{nexusfees}.
+
+For a chargeable transaction the Nexus fee is
+\[
+ F=F_{\mathrm{base}}+p_{\mathrm{byte}}B
+   +p_{\mathrm{instruction}}I+p_{\mathrm{gas}}G,
+\]
+where $B$ is the charged byte count of the canonical payload, $I$ the
+instruction count and $G$ the metered gas. A quote reports the cost under
+the observed ledger state. The signed transaction identifies the payer and
+caps each charge. Admission rechecks the terms and reserves capacity to pay.
+Execution charges actual work within the signed limits and releases the
+unused reservation. A business rejection after admission can incur a fee.
+Admission and routing failures incur none~\cite{nexusfees}.
+
+For an \emph{illustrative tariff}, take a base fee of $0.01$ XOR, plus
+$0.000001$ XOR per byte, $0.001$ XOR per instruction and $0.0000001$ XOR per gas
+unit. An execution charged for $2{,}000$ bytes, two instructions and $10{,}000$
+gas units costs
+\[
+ 0.01+0.002+0.002+0.001=0.015\ \mathrm{XOR}.
+\]
+A reservation of $0.020$ XOR leaves $0.005$ XOR to release. The certified
+execution result binds the actual nonzero Nexus fee to the transaction,
+payer, metering inputs and amount. A fee receipt alone cannot establish
+that the payment succeeded.
+
+On the global chain, a transaction can select a funded sponsor program and
+an exact revision. The program checks eligibility, permitted operations,
+budgets and vault balances. If sponsorship fails, the transaction fails
+without a debit to the sender. The asset owner still authorizes the
+principal. The current sponsor vaults hold globally scoped assets and cannot
+fund an independent root's local fees~\cite{nexusfees}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\sffamily\footnotesize]
+  \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payOwner) at (-4.7,0)
+    {\textbf{Asset owner or escrow}};
+  \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payCounter) at (4.7,0)
+    {\textbf{Counterparty}};
+  \draw[nxarrow] (payOwner.east) -- node[nxnote,above,align=center]
+    {Settlement principal} (payCounter.west);
+  \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payNexus) at (-4.7,-1.4)
+    {Transaction authority\\or sponsor program};
+  \node[nxaccent,text width=3.55cm,minimum height=0.9cm] (payBurn) at (4.7,-1.4)
+    {\textbf{XOR burn}};
+  \draw[nxarrow] (payNexus.east) -- node[nxnote,above,align=center]
+    {Global Nexus fee} (payBurn.west);
+  \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payGas) at (-4.7,-2.8)
+    {Transaction authority\\or sponsor program};
+  \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payTech) at (4.7,-2.8)
+    {Designated technical account};
+  \draw[nxarrow] (payGas.east) -- node[nxnote,above,align=center]
+    {Optional PipelineGas fee} (payTech.west);
+  \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payTransfer) at (-4.7,-4.2)
+    {Authorized fee payer};
+  \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payTreasury) at (4.7,-4.2)
+    {Fee treasury};
+  \draw[nxarrow] (payTransfer.east) -- node[nxnote,above,align=center]
+    {Retail validation fee} (payTreasury.west);
+  \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payRewards) at (-4.7,-5.6)
+    {Funded reward reserve};
+  \node[nxbox,text width=3.55cm,minimum height=0.9cm] (payRecipients) at (4.7,-5.6)
+    {Validators and delegators};
+  \draw[nxarrow] (payRewards.east) -- node[nxnote,above,align=center]
+    {Recorded reward shares} (payRecipients.west);
+\end{tikzpicture}
+\caption{Principal, fees and rewards on the global chain. Each row shows a
+distinct flow. The Nexus fee reduces XOR supply. Reward claims draw on
+separately reserved funds.}
+\label{fig:fee-flows}
+\end{figure}
+
+When the Nexus per-gas rate is zero, PipelineGas can charge for gas in an
+accepted asset and credit the designated technical account. A separate
+retail validation policy can require a transfer to its fee treasury.
+Neither charge follows automatically from the Nexus
+fee~\cite{nexusfees,iroha3source}.
+
+\section{Governance and Accountability}
+\subsection{Local Rules and Shared Powers}
+Institutions administer permissions, application rules and access to
+restricted records in their data spaces. An independently signed root
+enforces its own rules at execution. A data space served by the global
+chain relies on global execution to enforce its policies. In either case,
+a lane committee's mandate to certify batches gives it no authority to
+change those rules~\cite{nexusmerge,sumeragi}.
+
+SORA Parliament governs shared matters including changes to the universal
+root's runtime, settlement routes and validation fees. The proposal type
+determines the sequence of reviews. For example, a validation fee policy
+requires review by the Monetary Policy Committee and Financial Markets
+Authority. Review bodies issue public findings. The Policy Jury decides
+whether to approve the proposal, subject to confirmation when the margin
+is narrow~\cite{nexusgovernance}.
+
+\subsection{Selection and Decisions}
+The protocol freezes the eligible candidate list before the designated
+future beacon pulse. The snapshot, pulse and election records let observers
+reproduce the draw. In the proposed anonymous ballot, a juror proves that
+a credential belongs to the sealed jury without naming the account on
+the ballot. A unique tag for that credential and ballot prevents a second
+vote. Choices and the running tally are public. Small juries, submission
+timing and outside information can reveal how a member voted. The anonymous
+ballot still awaits qualification for general binding
+use~\cite{parliamentballot}.
+
+Let $S$ be the sealed seat count and $A$, $N$ and $Z$ the accepted Aye, Nay
+and Abstain counts. Turnout must satisfy
+\[
+ Q=\left\lceil 2S/3\right\rceil,\qquad A+N+Z\geq\max(3,Q).
+\]
+Absence leaves $S$ unchanged. Abstentions count toward turnout. Ordinary
+approval requires $A>N$. An emergency proposal also requires $A\geq Q$ in
+the Policy Jury. A Policy Jury approval requires a fresh, disjoint
+Confirmation Jury if
+\[
+ 100(A-N)<5(A+N).
+\]
+The margin excludes abstentions. A margin of exactly five percent clears
+the confirmation threshold~\cite{parliamentballot}.
+
+\subsection{Governed Runtime Upgrades}
+Each execution root selects a set of immutable definitions. A runtime
+proposal names the current selection, the successor and the earliest
+activation height. Parliament can schedule a change for the universal root.
+A permissioned data space root founded with its own administration policy
+can schedule a change through its designated administrators. Enactment
+checks that the approved change still applies to the expected
+state~\cite{upgrades}.
+
+At the start of an eligible block, activation requires elapsed notice and
+signed support for the successor from every validator scheduled to vote at
+that height. For a four-validator root, three votes can certify a block
+while activation needs all four support statements. An ordinary change can
+wait for support within its bounded window. If the window closes without
+activation, the change lapses~\cite{sumeragi,upgrades}.
+
+A root can close admission to new work while preserving the operations
+needed to settle outstanding escrows. For example, a bank that voted Yes
+on an AMX exchange must still be able to apply a certified Commit or Abort.
+Retiring code requires all dependent obligations to end and every affected
+root's authenticated startup checkpoint to advance past the last block that
+needed the code~\cite{upgrades}.
+
+\subsection{Stake and Funded Rewards}
+On a staking network, bonded and delegated funds remain subject to the
+liabilities of the period in which the validator served. An unbonding
+request leaves those liabilities in force. Verified evidence of conflicting
+signed votes can lead to a penalty. Each committee member still has one
+vote regardless of stake~\cite{sumeragi,iroha3source}.
+
+Under the governed validation fee policy, a conversion can fund an XOR
+reward reserve. Allocation uses recorded validator service and the eligible
+stake held during the earning period. The ledger protects the reserved
+funds against other debits, and a claim pays the recorded recipient from
+that reserve~\cite{iroha3source}.
+
+\section{Offline Payments with KAGEMUSHA}
+\label{sec:offline}
+\subsection{Loading a Wallet}
+KAGEMUSHA is the design for moving funded value between two phones while
+both are disconnected. Enrollment binds a hardware-backed payment key to
+an approved wallet credential. An online Load moves value into a reserve.
+The wallet verifies the finalized transfer and the receipt that binds the
+credit to that wallet, network, asset and amount~\cite{kagemusha}.
+
+\subsection{Payment and Recovery}
+The receiver issues a request. Before committing a Send, the payer's wallet
+checks the request, policy, funds and local capacity. A committed Send is
+irreversible. If the connection breaks, the payer retransmits the exact
+Payment bytes to the same recipient. No timeout refunds the payer.
+
+The receiver verifies the payment and durably records the credit once.
+A local proof computation folds the new payment into the wallet's history.
+The recipient owns the value at Receive and can spend it onward when that
+computation reaches the current wallet state. Neither step needs a new
+ledger block or approval from the issuer~\cite{kagemusha}.
+
+\subsection{Device Assumptions and Redemption}
+A hardware-backed key protects signing authority. Preventing two spends
+from the same earlier state also depends on an uncompromised stock
+operating system, the authorized wallet and durable local state that
+survives a restart without rollback. Key attestation by itself gives no
+evidence that the wallet retained its most recent debit.
+
+To return online, a holder can submit an Unload. The ledger verifies the
+proof and beneficiary, checks reserve backing, and records the payout
+identity to prevent duplicate redemption. Complete device testing,
+recovery under interruption and independent proof review remain open
+for the first release~\cite{kagemushagoals}.
+
+\section{Operation and Security}
+\subsection{Admission, Observation, and Recovery}
+Admission limits payloads, execution, proof verification and recovery records.
+Lane policies allocate capacity within those limits. Operators monitor queue
+age, missing certificates, payload retrieval, reserved resources and application
+progress. Global block height can advance while local application remains due.
+
+Clients track submission, admission, decision and application separately. An
+accepted request can fail validation. A final decision remains binding during
+delayed application. Recovery restores authenticated history and reconciles
+outstanding application evidence before dependent writes proceed.
+
+Ordinary node and service signatures can use software key custody, with
+rotation, revocation, permissions and durable replay protection. KAGEMUSHA
+requires the device and wallet guarantees in Section~\ref{sec:offline}.
+
+\subsection{Assumptions by Guarantee}
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.26\textwidth}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Guarantee} & \textbf{Necessary assumptions} \\
+\midrule
+Agreement per root & At most $f$ Byzantine members of the authenticated
+$3f+1$ committee, secure signatures and hashes, durable signing records
+and deterministic validation. \\
+Progress & Eventual bounded message delivery, responsive quorums, adequate
+timeouts and resources, and completion of predecessor obligations. \\
+Transparent validity & Availability of the complete authenticated body and
+matching execution by the responsible root. \\
+AMX completion & A global decision, authenticated committee history and
+delivery of the decision proof to each bank. \\
+Private validity & The local committee's fault bound, correct proof verification,
+and the stated audit-approval policy, in addition to global checks. \\
+Confidentiality & The chosen proof and encryption constructions, restricted
+distribution, endpoint security, and custody of decryption keys. \\
+Offline spending & Hardware-backed keys, an uncompromised wallet and OS,
+durable state without rollback, valid proofs and funded reserves. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+A payment signed with ML-DSA can still depend on a committee that uses
+BLS. Each signature protects a specific step. The security of the full
+payment also depends on the committee history, any election beacon, and
+the release and custody policies used by the network.
+
+\subsection{Implementation Evidence and Open Work}
+\label{sec:evidence}
+Local four-validator networks have exercised payment recovery after
+concurrent gateway submissions, included rejections, and linked returns.
+In a separate test, two four-validator bank roots and a four-validator
+global root exchanged funds. When one bank lost quorum, a paid expiry
+transaction led to a certified Abort. The other bank recovered its funds
+before its counterparty returned~\cite{irohastatus,amxtest}.
+
+The Lean models state assumptions about storage, signing, execution and
+delivery. A model cannot establish that a particular deployment meets
+those assumptions. The combined release still needs testing of payload
+withholding, recovery after partition and restart, private settlement
+under load, and the native client libraries on supported
+devices~\cite{irohaformal,irohastatus}.
+
+\section{Conclusion}
+Alice and Bob can exchange the same assets under two arrangements.
+On a shared root one successful execution changes both balances.
+With independent roots each bank first locks its own asset and later
+applies the same certified decision. Independence lets a bank continue
+unrelated local work while another bank is offline. The corresponding
+cost is that a pending exchange can tie up funds until its decision
+reaches each bank.
+
+For the recipient, the practical test is whether authenticated execution
+evidence matches the payment that was authorized. Preserving that evidence
+and the payment's identity lets a bank recover from a lost reply without
+crediting the customer twice.
+
+\appendix
+\section{Protocol and Encoding Profiles}
+\label{sec:profiles}
+\subsection{IVM and Norito}
+The IVM instruction set contains 58 opcodes. Each instruction is a
+32-bit little-endian word aligned to a four-byte boundary. There are 32
+general-purpose 64-bit registers, with \texttt{r0} fixed to zero. The
+\texttt{SCALL} instruction carries a 24-bit system call number. A 48-byte
+program header binds ABI version~1 and the selected host profile's
+descriptor hash. The host checks the type and encoding of each pointer
+argument. An unknown call returns \texttt{VMError::UnknownSyscall}%
+~\cite{ivmprofile,ivmopcodes}.
+
+In Norito, either a version fixes the layout flags or a header
+declares them. Blocks use \texttt{SignedBlockWire}, whose version byte precedes
+the canonical Norito-framed representation. Receivers validate framing, schema,
+and lengths before relying on an object for execution or signature checks.
+
+\subsection{Cryptographic Roles and FASTPQ Parameters}
+The authenticated height context specifies a single voting suite. BLS12-381
+certificates aggregate votes. ML-DSA-65 certificates carry one signature
+per signer in committee order~\cite{sumeragi}.
+Application policy admits conventional signatures and ML-DSA, the
+module-lattice signature family standardized in FIPS~204~\cite{nist2024mldsa}.
+Each protocol fixes its hashes, transcript encodings, parameter identity and
+public-input layout.
+
+The FASTPQ V1 state-transition profile uses the Goldilocks prime
+$p=2^{64}-2^{32}+1$, a degree-four extension defined by $X^4-7$, and six
+separately parameterized Poseidon-x7 Goldilocks digest lanes. Its FRI fold is
+binary, its evaluation domain is eight times the trace length, and it applies
+no proof-of-work grinding~\cite{fastpqparams}.
+
+Application-specific Halo2 relations define their own public inputs, witnesses,
+and verification keys through gates, permutations, lookups, and polynomial
+opening arguments~\cite{halo2book}. A valid proof is accepted only in the
+ledger context and permission scope required by its consuming operation.
+
+\subsection{Resource Geometry}
+The global committee contains $3f+1$ members for $1\leq f\leq10$, and a global
+certificate contains exactly $q=n-f=2f+1$ distinct equal votes. The catalog admits
+at most 1,024 active lanes. The private settlement profile uses an exact
+four-member committee and three-signature certificates.
+
+\section{Mathematical Foundations}
+\subsection{Erasure Coding and Recovery}
+For one stripe, let $k$ be the number of data shards and $m$ the number of
+parity shards. A systematic Reed--Solomon code produces $n=k+m$ coded shards
+over $\mathrm{GF}(2^{16})$. At each symbol position, the coded values are
+evaluations of a polynomial of degree below $k$ at distinct nonzero field
+elements. Any $k$ distinct valid evaluations determine that polynomial and
+recover the original symbols~\cite{reed1960polynomial}.
+
+The authenticated layout permits $1\leq k,m\leq16$. Let $c$ be the
+maximum even shard length in bytes, at most 256~KiB. Given a nonempty
+payload of $D$ bytes, the number of stripes $S$ and the unpadded bytes
+$r$ in the last stripe are
+\[
+  S=\left\lceil\frac{D}{kc}\right\rceil,\qquad r=D-(S-1)kc.
+\]
+Only the first $S-1$ stripes necessarily use full-length shards. The final
+stripe rounds the length of each shard up to a whole number of 16-bit
+symbols. Its shard length $\ell$ and the total encoded bytes excluding
+framing are
+\[
+  \ell=2\left\lceil\frac{r}{2k}\right\rceil,\qquad
+  D_{\mathrm{encoded}}=(k+m)\big((S-1)c+\ell\big).
+\]
+For example, with $k=16$, $m=8$ and $c=256$~KiB, an 8~MiB payload fills
+two stripes and yields 12~MiB. A 5~MiB payload fills the first stripe
+and leaves 1~MiB for the second. The last 24 shards each occupy 64~KiB,
+giving 7.5~MiB in total~\cite{sumeragi}.
+
+Hash and signature checks reject altered shards. After reconstruction,
+re-encoding checks that the committed data and parity form the canonical
+codeword.
+
+\subsection{Sampling Audits}
+Suppose a population of $N$ items contains exactly $u$ unavailable or invalid
+items. For $0\leq u\leq N$ and $0\leq q\leq N$, sampling $q$ distinct items
+uniformly without replacement detects at least one of them with probability
+\[
+ P_{\mathrm{detect}}
+ = 1-\frac{\binom{N-u}{q}}{\binom{N}{q}}.
+\]
+Here $\binom{N-u}{q}=0$ when $q>N-u$. This probability assumes that the
+unavailable or invalid items are fixed before the unpredictable sample is
+drawn. Each sampled item must be authenticated and checked, or counted as
+unavailable after the response deadline. Sumeragi requires a Prepare voter
+to verify and store the complete body even when a sampling audit succeeds.
+
+\subsection{Algebraic Transition Relations}
+An algebraic intermediate representation (AIR) describes an execution trace
+through transition and boundary constraints. For a trace domain $H$, define
+the vanishing polynomial
+\[
+ Z_H(X)=\prod_{h\in H}(X-h).
+\]
+If a constraint numerator $C_j(X)$ vanishes on $H$, then
+\[
+ C_j(X)=Z_H(X)Q_j(X)
+\]
+for a quotient polynomial $Q_j$. The proof protocol checks the committed
+relations and their degree bounds. Boundary and transition constraints can
+use different domains and therefore different vanishing factors.
+
+A ledger-transition statement identifies the old and new state roots,
+operation ordering and affected ledger objects through its public inputs.
+
+\subsection{FRI and Fiat--Shamir}
+FRI checks proximity to a low-degree Reed--Solomon code through committed
+folding rounds and authenticated queries~\cite{ben2018fast}. For a binary fold,
+write
+\[
+ f(X)=f_{\mathrm{even}}(X^2)+Xf_{\mathrm{odd}}(X^2).
+\]
+A challenge $r$ defines
+\[
+g(Y)=f_{\mathrm{even}}(Y)+r f_{\mathrm{odd}}(Y).
+\]
+If $\deg f<d$, then $\deg g<\lceil d/2\rceil$.
+The verifier checks degree bounds, domain mappings, Merkle openings, and the
+terminal polynomial. DEEP techniques use evaluations outside the original
+domain to strengthen the connection to a low-degree
+polynomial~\cite{ben2020deep}.
+
+Fiat--Shamir derives verifier challenges from the
+transcript~\cite{fiat1986provably}. Protocol identifiers, parameters, public
+inputs, and commitments enter the transcript in a specified order.
+Domain separation distinguishes challenges used for different purposes.
+
+For a finite collection of failure events $E_j$ defined in the same security
+experiment, the union bound gives
+\[
+ \Pr\!\left[\bigcup_j E_j\right]\leq\sum_j\Pr[E_j].
+\]
+The events need not be independent. A concrete soundness analysis must also
+justify the Fiat--Shamir reduction and account for its losses, the adversary's
+oracle-query budget, and the number of proof targets. Post-quantum analysis
+uses the quantum random-oracle model and the soundness conditions required by
+the chosen reduction~\cite{don2020measure,chiesa2019succinct}.
+
+\subsection{Resource Admission}
+For capacity accounting, let $\mathbf{r}_i=(b_i,g_i,v_i,s_i)$ be conservative
+incremental charges for transaction $i$'s payload bytes, execution work,
+verification work, and retained storage. Let $\mathbf{R}$ be the remaining
+capacity after existing occupancy and shared overhead. The additive batch
+model requires
+\[
+ \sum_{i\in A}\mathbf{r}_i\preceq\mathbf{R},
+\]
+where $A$ is the batch and the inequality is componentwise. Runtime admission
+also enforces the applicable transaction, lane, proof, and storage limits.
+
+\section{Protocol References}
+The source paths in the bibliography link to revision
+\texttt{c8466f0406e3} of Hyperledger Iroha. The consensus specification
+defines the voting rules in Sections~1--6 and AMX in Section~11. The
+formal proof guide records the hypotheses and the checks that connect
+the models to Rust~\cite{sumeragi,irohaformal}. The project documentation
+covers client integration and operation~\cite{iroha3docs}.
+
+% Display repository paths in print, retaining the full revision in every link.
+\let\externalurl\url
+\renewcommand{\url}[1]{%
+  \IfSubStr{#1}{/hyperledger-iroha/iroha/blob/}{%
+    \StrBehind{#1}{/blob/}[\revisionpath]%
+    \StrBehind{\revisionpath}{/}[\sourcepath]%
+    \href{#1}{\expandafter\nolinkurl\expandafter{\sourcepath}}%
+  }{\externalurl{#1}}}
+\small
+\bibliographystyle{IEEEtran}
+\interlinepenalty=10000
+\bibliography{sora_nexus_refs}
+\end{document}
