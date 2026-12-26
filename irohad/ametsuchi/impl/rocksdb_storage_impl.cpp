@@ -63,6 +63,12 @@ namespace iroha::ametsuchi {
     if (rdb_command_executor == nullptr) {
       throw std::runtime_error("Bad CommandExecutor cast!");
     }
+    if (prepared_state_ != PreparedState::kNone) {
+      log()->error(
+          "Transaction unresolved. Recover the WSV before validating "
+          "proposals.");
+      return nullptr;
+    }
     // if we create temporary storage, then we intend to validate a new
     // proposal. this means that any state prepared before that moment is
     // not needed and must be removed to prevent locking
@@ -120,6 +126,9 @@ namespace iroha::ametsuchi {
   RocksDbStorageImpl::createMutableStorage(
       std::shared_ptr<CommandExecutor> command_executor,
       BlockStorageFactory &storage_factory) {
+    if (prepared_state_ != PreparedState::kNone) {
+      return "Transaction unresolved. Recover the WSV before replay.";
+    }
     // if we create mutable storage, then we intend to mutate wsv
     // this means that any state prepared before that moment is not needed
     // and must be removed to prevent locking

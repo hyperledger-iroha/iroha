@@ -48,7 +48,7 @@ namespace iroha::ametsuchi {
 
     std::optional<iroha::TopBlockInfo> getTopBlockInfo() const override;
 
-    expected::Result<CommitResult, std::string> commit(
+    expected::Result<CommitResult, CommitError> commit(
         BlockStorage &block_storage)
         && override;
 

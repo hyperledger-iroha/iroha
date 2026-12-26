@@ -5,8 +5,11 @@
 
 #include <gtest/gtest.h>
 
+#include <boost/optional/optional_io.hpp>
+
 #include "ametsuchi/impl/flat_file/flat_file.hpp"
 #include "ametsuchi/impl/postgres_block_query.hpp"
+#include "ametsuchi/impl/postgres_command_executor.hpp"
 #include "ametsuchi/impl/postgres_indexer.hpp"
 #include "ametsuchi/impl/postgres_temporary_wsv_impl.hpp"
 #include "ametsuchi/impl/postgres_wsv_command.hpp"
@@ -743,6 +746,63 @@ TEST_F(AmetsuchiTest, FailedIndexFlushDoesNotStageBlock) {
   validateAccountAsset(sql_query, kUserId, kAssetId, base_balance);
 }
 
+class OrdinaryCommitTest : public RestoreWsvTest {
+ public:
+  void checkCommitError(bool committed) {
+    auto genesis = createBlock({getGenesisTx()});
+    apply(storage, genesis);
+    auto candidate = createBlock({createAddAsset("5.00")}, 2, genesis->hash());
+    auto staging = createMutableStorage();
+    ASSERT_TRUE(staging->apply(candidate));
+
+    // PostgreSQL resolves the transaction, then the second statement makes
+    // SOCI throw before the caller can publish the outcome.
+    auto &session =
+        static_cast<PostgresCommandExecutor &>(*command_executor).getSession();
+    session.set_query_transformation([committed](const std::string &query) {
+      if (query == "COMMIT") {
+        return std::string(committed ? "COMMIT; SELECT 1/0"
+                                     : "ROLLBACK; SELECT 1/0");
+      }
+      return query;
+    });
+    ASSERT_TRUE(err(storage->commit(std::move(staging))));
+    EXPECT_EQ(block_storage_->size(), 2);
+    EXPECT_EQ((*storage->getLedgerState())->top_block_info.height, 1);
+    validateAccountAsset(
+        sql_query,
+        kUserId,
+        kAssetId,
+        shared_model::interface::Amount(committed ? "10.00" : "5.00"));
+
+    // Synchronization and proposal validation must stop at the stale tip.
+    EXPECT_TRUE(err(storage->createMutableStorage(command_executor)));
+    EXPECT_FALSE(storage->createTemporaryWsv(command_executor));
+    destroyWsvStorage();
+    initializeStorage(true);
+    restoreWsv();
+    restoreWsv();
+    ASSERT_TRUE(storage->getLedgerState());
+    EXPECT_EQ((*storage->getLedgerState())->top_block_info.top_hash,
+              candidate->hash());
+    validateAccountAsset(
+        sql_query, kUserId, kAssetId, shared_model::interface::Amount("10.00"));
+    int indexed = 0;
+    *sql << "SELECT count(*) FROM tx_positions WHERE height = 2",
+        soci::into(indexed);
+    EXPECT_EQ(indexed, 1);
+    EXPECT_EQ(committed_blocks_.size(), 1);  // Only genesis was published.
+  }
+};
+
+TEST_F(OrdinaryCommitTest, LostCommitReplyBlocksInProcessReplay) {
+  checkCommitError(true);
+}
+
+TEST_F(OrdinaryCommitTest, RollbackReplaysPersistedBlockOnceOnRecovery) {
+  checkCommitError(false);
+}
+
 class PreparedBlockTest : public RestoreWsvTest {
  public:
   void SetUp() override {
@@ -878,6 +938,37 @@ TEST_F(PreparedBlockTest, RestartAfterPreparedCommitReplyLost) {
   ASSERT_TRUE(storage->getLedgerState());
   EXPECT_EQ((*storage->getLedgerState())->top_block_info.height, 2);
   checkRecoveredCandidate();
+}
+
+TEST_F(PreparedBlockTest, LostPrepareReplyRollsBackBeforeNextProposal) {
+  ASSERT_TRUE(val(temp_wsv->apply(*initial_tx)));
+  auto &session =
+      static_cast<PostgresTemporaryWsvImpl &>(*temp_wsv).getSession();
+  session.set_query_transformation([](const std::string &query) {
+    return query.starts_with("PREPARE TRANSACTION ") ? query + " SELECT 1/0"
+                                                     : query;
+  });
+  storage->prepareBlock(std::move(temp_wsv), *candidate);
+  EXPECT_FALSE(storage->preparedCommitEnabled());
+  EXPECT_TRUE(err(storage->commitPrepared(candidate)));
+
+  auto pending = [&] {
+    int count = 0;
+    *sql << "SELECT count(*) FROM pg_prepared_xacts "
+            "WHERE database = current_database() AND gid = :gid",
+        soci::use(options_->preparedBlockName(), "gid"), soci::into(count);
+    return count;
+  };
+  EXPECT_EQ(pending(), 1);
+  EXPECT_TRUE(storage->createTemporaryWsv(command_executor));
+  if (pending() != 0) {
+    *sql << "ROLLBACK PREPARED '" + options_->preparedBlockName() + "'";
+    FAIL() << "New proposal accepted while the orphan held WSV locks";
+  }
+  validateAccountAsset(sql_query, kUserId, kAssetId, base_balance);
+  apply(storage, candidate);
+  validateAccountAsset(
+      sql_query, kUserId, kAssetId, shared_model::interface::Amount("10.00"));
 }
 
 TEST_F(PreparedBlockTest, RestartRollsBackOrphanedPreparation) {

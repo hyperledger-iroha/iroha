@@ -106,13 +106,23 @@ namespace iroha::ametsuchi {
 
   CommitResult StorageBase::commit(
       std::unique_ptr<MutableStorage> mutable_storage) {
-    if (prepared_state_ == PreparedState::kCommitting) {
-      return "Prepared commit unresolved. Recover the WSV before committing.";
+    auto idle = PreparedState::kNone;
+    if (not prepared_state_.compare_exchange_strong(
+            idle, PreparedState::kCommitting)) {
+      return "Transaction unresolved. Recover the WSV before committing.";
     }
     const auto previous = ledgerState();
-    IROHA_EXPECTED_TRY_GET_VALUE(
-        result, std::move(*mutable_storage).commit(*blockStore()));
+    auto outcome = std::move(*mutable_storage).commit(*blockStore());
+    if (expected::hasError(outcome)) {
+      auto error = std::move(outcome).assumeError();
+      if (not error.outcome_unknown) {
+        prepared_state_ = PreparedState::kNone;
+      }
+      return std::move(error.message);
+    }
+    auto result = std::move(outcome).assumeValue();
     ledgerState(result.ledger_state);
+    prepared_state_ = PreparedState::kNone;
     // The restorer's no-op staging store reindexes existing blocks without
     // publishing them as new commits.
     if (result.block_storage->size() != 0) {
@@ -160,11 +170,12 @@ namespace iroha::ametsuchi {
       log()->warn("prepared blocks are not enabled");
       return;
     }
-    if (prepared_state_ != PreparedState::kNone) {
-      log()->warn(
-          "Refusing to add new prepared state, because there already is one. "
-          "Multiple prepared states are not yet supported.");
+    auto idle = PreparedState::kNone;
+    if (not prepared_state_.compare_exchange_strong(
+            idle, PreparedState::kPreparing)) {
+      log()->warn("Another transaction is already in progress");
     } else {
+      bool prepare_attempted = false;
       try {
         // Restart uses this tip to decide which persistent blocks to replay.
         // Make it durable at exactly the same point as the balance changes.
@@ -173,19 +184,25 @@ namespace iroha::ametsuchi {
             std::move(indexer),
             logManager()->getChild("BlockIndex")->getLogger());
         if (not block_index.index(block)) {
+          prepared_state_ = PreparedState::kNone;
           return;
         }
         if (auto e = expected::resultToOptionalError(
                 wsv_command.setTopBlockInfo(prepared_top_))) {
           log()->warn("failed to prepare block tip: {}", e.value());
+          prepared_state_ = PreparedState::kNone;
           return;
         }
+        prepare_attempted = true;
         wsv->getDbTransaction().prepare(prepared_block_name_);
-        prepared_state_ = PreparedState::kPrepared;
-        log()->info("state prepared successfully");
       } catch (const std::exception &e) {
+        prepared_state_ = prepare_attempted ? PreparedState::kPrepareUncertain
+                                            : PreparedState::kNone;
         log()->warn("failed to prepare state: {}", e.what());
+        return;
       }
+      prepared_state_ = PreparedState::kPrepared;
+      log()->info("state prepared successfully");
     }
   }
 

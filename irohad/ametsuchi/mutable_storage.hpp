@@ -48,6 +48,12 @@ namespace iroha {
         std::shared_ptr<BlockStorage> block_storage;
       };
 
+      struct CommitError {
+        std::string message;
+        // Only a failure before COMMIT is known to leave the WSV unchanged.
+        bool outcome_unknown = false;
+      };
+
       /**
        * Applies block without additional validation function
        * @see apply(block, function)
@@ -69,8 +75,8 @@ namespace iroha {
 
       /// Apply the local changes made to this MutableStorage to block_storage
       /// and the global WSV.
-      virtual expected::Result<MutableStorage::CommitResult, std::string>
-      commit(BlockStorage &block_storage) && = 0;
+      virtual expected::Result<CommitResult, CommitError> commit(
+          BlockStorage &block_storage) && = 0;
 
       /**
        * Top block info of the ledger state this storage snapshot is based

@@ -67,9 +67,15 @@ namespace iroha::ametsuchi {
     TopBlockInfo prepared_top_{0, shared_model::crypto::Hash{}};
 
    protected:
-    // Once COMMIT PREPARED is issued even a connection error can mean the
-    // state is durable. Block further writes until the new tip is published.
-    enum class PreparedState { kNone, kPrepared, kCommitting };
+    // A lost PREPARE reply permits only rollback. A lost COMMIT reply
+    // (ordinary or prepared) requires reloading the durable ledger tip.
+    enum class PreparedState {
+      kNone,
+      kPreparing,
+      kPrepareUncertain,
+      kPrepared,
+      kCommitting
+    };
     std::atomic<PreparedState> prepared_state_{PreparedState::kNone};
 
     CommitResult commitPreparedImpl(

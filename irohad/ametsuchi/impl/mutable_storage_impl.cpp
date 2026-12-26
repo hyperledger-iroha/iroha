@@ -153,17 +153,19 @@ namespace iroha::ametsuchi {
     return (*ledger_state_)->top_block_info;
   }
 
-  expected::Result<MutableStorage::CommitResult, std::string>
+  expected::Result<MutableStorage::CommitResult, MutableStorage::CommitError>
   MutableStorageImpl::commit(BlockStorage &block_storage) && {
     if (committed) {
       assert(not committed);
-      return "Tried to commit mutable storage twice.";
+      return CommitError{"Tried to commit mutable storage twice."};
     }
     if (not ledger_state_) {
-      return "Tried to commit mutable storage with no blocks applied.";
+      return CommitError{
+          "Tried to commit mutable storage with no blocks applied."};
     }
-    return block_storage_->forEach([this, &block_storage](auto const &block)
-                                       -> expected::Result<void, std::string> {
+    auto append =
+        [this, &block_storage](
+            auto const &block) -> expected::Result<void, std::string> {
       if (not block_storage.insert(block)) {
         // A previous attempt can persist the block and then fail its WSV
         // commit. Only the exact ledger block makes this append idempotent.
@@ -184,17 +186,19 @@ namespace iroha::ametsuchi {
         return std::format("Failed to insert block {}", *block);
       }
       return {};
-    }) | [this]()
-               -> expected::Result<MutableStorage::CommitResult, std::string> {
-      try {
-        db_tx_.commit();
-        committed = true;
-      } catch (std::exception &e) {
-        return expected::makeError(e.what());
-      }
-      return MutableStorage::CommitResult{ledger_state_.value(),
-                                          std::move(block_storage_)};
     };
+    auto inserts = block_storage_->forEach(append);
+    if (expected::hasError(inserts)) {
+      return CommitError{std::move(inserts).assumeError()};
+    }
+    try {
+      db_tx_.commit();
+      committed = true;
+    } catch (const std::exception &e) {
+      // ROLLBACK on a reconnected session cannot undo a successful COMMIT.
+      return CommitError{e.what(), true};
+    }
+    return CommitResult{ledger_state_.value(), std::move(block_storage_)};
   }
 
   MutableStorageImpl::~MutableStorageImpl() {

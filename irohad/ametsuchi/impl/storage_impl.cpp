@@ -78,8 +78,9 @@ namespace iroha::ametsuchi {
     // not needed and must be removed to prevent locking
     tryRollback(postgres_command_executor->getSession());
     if (prepared_state_ != PreparedState::kNone) {
-      log()->error("Prepared transaction unresolved. Recover the WSV before "
-                   "validating proposals.");
+      log()->error(
+          "Transaction unresolved. Recover the WSV before "
+          "validating proposals.");
       return nullptr;
     }
     return std::make_unique<PostgresTemporaryWsvImpl>(
@@ -161,7 +162,7 @@ namespace iroha::ametsuchi {
     tryRollback(postgres_command_executor->getSession());
 
     if (prepared_state_ != PreparedState::kNone) {
-      return "Prepared transaction unresolved. Recover the WSV before replay.";
+      return "Transaction unresolved. Recover the WSV before replay.";
     }
 
     auto ms_log_manager = logManager()->getChild("MutableStorageImpl");
@@ -354,7 +355,10 @@ namespace iroha::ametsuchi {
   void StorageImpl::tryRollback(soci::session &session) {
     // TODO 17.06.2019 luckychess IR-568 split connection and schema
     // initialisation
-    if (preparedCommitEnabled()) {
+    // A lost PREPARE reply can leave the named transaction holding locks.
+    // Never commit that transaction. Only a confirmed rollback permits reuse.
+    if (preparedCommitEnabled()
+        or prepared_state_ == PreparedState::kPrepareUncertain) {
       auto result =
           PgConnectionInit::rollbackPrepared(session, prepared_block_name_);
       if (iroha::expected::hasError(result)) {
