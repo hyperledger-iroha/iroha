@@ -48,6 +48,24 @@ uses `--sealed-study` to check a private opening of both ordered parent
 records inside every child. These isolated builds reconstruct the public
 circuit locally and have no setup-file argument.
 
+The [affine study](affine/README.md) uses `--affine-study` to combine both
+PLONK identities and all ten tensor evaluations per parent. It retains
+the sealed wallet's source authentication through a new FRI composition.
+
+The [rank-two study](rank-two/README.md) uses `--rank-two-study` to
+verify the masked two-point calculation inside both parents. Its
+authentication backend still requires a complete FRI proof.
+
+The [public setup study](setup/README.md) uses `--setup-study` to replace
+the fixed-column FRI openings with a two-parent sumcheck and public
+recomputation. It also checks a masked reduction of the ten targets inside
+the prover. Private source authentication still uses FRI.
+
+The [coefficient study](coefficients/README.md) extends the sealed circuit.
+Both parent transcripts absorb lattice commitments to the original columns.
+A separate host verifier checks batched openings for two signed Sends.
+The recursive verifier still authenticates its columns through FRI.
+
 The [Lean model](Terminal.lean) proves algebraic identities for the
 weighted projections, round coefficients, adjacent-bit folds, explicit
 multilinear sum, rotation, normalization, split FRI forms and shared

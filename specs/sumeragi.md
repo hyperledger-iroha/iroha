@@ -3380,6 +3380,9 @@ Native validator propagation reads durable source exports and original certified
 archives, verifies the identical import predicate before signing, and submits an
 ordinary fee-paying import with the current validator key. No operator relay key,
 sidecar journal, external keeper or execution-proof producer authorizes progress.
+The daemon bounds each HTTP response before handing it to a recoverable worker.
+A panic during decoding, validation or import submission defers delivery to a
+later poll. Committee checks and the polling loop remain supervised.
 A missing/corrupt original archive is a retryable delivery failure, never evidence
 that the unit can be restored at source. Test setup funds validator accounts;
 automatic production fee-budget management is not implemented. The finite scheduled

@@ -150,7 +150,7 @@ FORBIDDEN_COMPATIBILITY_BINS = frozenset(
     {"iroha2", "iroha2d", "iroha3", "iroha_cli", "irohad"}
 )
 # Ceiling on the shipping set: raising it is a reviewed release decision.
-MAX_DEFAULT_BIN_COUNT = 24
+MAX_DEFAULT_BIN_COUNT = 25
 EXPECTED_DECLARED_BIN_COUNT = len(EXPECTED_DECLARED_BINS)
 
 

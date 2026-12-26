@@ -3683,8 +3683,9 @@ struct LeakageStorageStatV2 {
     nlink: u64,
     mode: u32,
     size: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
+    // rustix exposes signed nanoseconds on Darwin and unsigned ones on Linux.
+    mtime: (i128, i128),
+    ctime: (i128, i128),
 }
 
 #[cfg(unix)]
@@ -3703,8 +3704,8 @@ impl LeakageStorageStatV2 {
             nlink: u64::from(stat.st_nlink),
             mode: u32::from(stat.st_mode),
             size: u64::try_from(stat.st_size)?,
-            mtime: (i64::from(stat.st_mtime), i64::from(stat.st_mtime_nsec)),
-            ctime: (i64::from(stat.st_ctime), i64::from(stat.st_ctime_nsec)),
+            mtime: (i128::from(stat.st_mtime), i128::from(stat.st_mtime_nsec)),
+            ctime: (i128::from(stat.st_ctime), i128::from(stat.st_ctime_nsec)),
         })
     }
 }
@@ -18440,6 +18441,23 @@ fn leakage_poll_until_checks_the_deadline_before_polling_and_accepting() {
         .is_err()
     );
     assert_eq!(polls.get(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn leakage_storage_stat_preserves_both_subsecond_timestamps() {
+    let file = tempfile::tempfile().unwrap();
+    let mut stat = rustix::fs::fstat(&file).unwrap();
+    stat.st_mtime_nsec = 123_456_789;
+    stat.st_ctime_nsec = 987_654_321;
+    let original = LeakageStorageStatV2::of(&stat).unwrap();
+    assert_eq!(original.mtime, (i128::from(stat.st_mtime), 123_456_789));
+    assert_eq!(original.ctime, (i128::from(stat.st_ctime), 987_654_321));
+    stat.st_mtime_nsec += 1;
+    assert_ne!(original, LeakageStorageStatV2::of(&stat).unwrap());
+    stat.st_mtime_nsec -= 1;
+    stat.st_ctime_nsec -= 1;
+    assert_ne!(original, LeakageStorageStatV2::of(&stat).unwrap());
 }
 
 #[cfg(unix)]

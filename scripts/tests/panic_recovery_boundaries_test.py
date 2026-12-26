@@ -48,6 +48,7 @@ def test_pr_workflow_runs_panic_recovery_guard_and_regressions() -> None:
 @pytest.mark.parametrize(
     "relative",
     (
+        "crates/irohad/src/game_partition.rs",
         "crates/irohad/src/sorafs_provider_ingest_runtime/https_source.rs",
         "crates/irohad/src/external_software_signer/musubi_attestation.rs",
         "crates/irohad/src/musubi_publication_service/private_tls_ingress.rs",

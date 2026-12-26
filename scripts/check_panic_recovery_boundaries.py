@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # worker's suppression, signaling process shutdown before its JoinError was
 # handled.
 NO_BARE_BLOCKING = (
+    "crates/irohad/src/game_partition.rs",
     "crates/iroha_torii/src/lib.rs",
     "crates/iroha_torii/src/lib_pipeline_handlers.rs",
     "crates/iroha_torii/src/routing.rs",
