@@ -3,8 +3,9 @@
 
 Python reads public units/status and metadata only. Retained file metadata binds
 private configuration; the native daemon alone consumes config/key contents.
-Native alone retires the exact obsolete zk.halo2 table; Python never reads or
-rewrites config/key contents. No ledger removal, reset, or Python signing. Retired epoch
+Native alone retires zk.halo2 and the shipped soracloud_runtime.egress defaults.
+Python never reads or rewrites config/key contents. No ledger removal, reset,
+or Python signing. Retired epoch
 worker services and state are rejected without process or journal mutation.
 Startup replay may expose a lower prefix; success still requires each retained
 checkpoint and a fresh anchored quorum. A publication at the stopped tip has
