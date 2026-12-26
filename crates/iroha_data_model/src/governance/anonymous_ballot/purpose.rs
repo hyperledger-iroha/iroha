@@ -4,9 +4,8 @@
 //! the purpose travels into its boards and its certificate. A candidate-testing attempt
 //! runs the real protocol on a network whose original signed genesis selected the
 //! candidate; a qualified attempt runs under the owner's recorded qualification; a
-//! network-bootstrap attempt runs on the one deployment whose activated four-seat bootstrap
-//! certificate exercised the owner authorization this release names
-//! ([`TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1`]), for runtime upgrades only. Candidate
+//! network-bootstrap attempt requires the deployment’s own activated four-seat certificate
+//! and permits only runtime upgrades. Candidate
 //! testing and production never mix: production enactment accepts only
 //! [`ParliamentBallotPurposeV1::Qualified`] and [`ParliamentBallotPurposeV1::NetworkBootstrap`].
 //! A network-bootstrap purpose is not a qualification: it never makes the binding ballot
@@ -26,11 +25,17 @@ use crate::{DeriveJsonDeserialize, DeriveJsonSerialize, governance::types::Propo
 /// `owner-authorization-parliament-bootstrap-20261202.json`
 /// (`6b31722aa92491584b0180164c51059ecaf69897691c1a6688e95a2c0752fe20`), which the owner
 /// confirmed as written on 2026-12-02 (`owner-authorization-parliament-bootstrap-20261202.confirmation.json`);
-/// both are retained with the deployment evidence. A network-bootstrap purpose and the
-/// bootstrap certificate must name exactly this digest.
+/// both are retained with the original deployment evidence.
 pub const TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1: [u8; 32] = [
     0x6b, 0x31, 0x72, 0x2a, 0xa9, 0x24, 0x91, 0x58, 0x4b, 0x01, 0x80, 0x16, 0x4c, 0x51, 0x05, 0x9e,
     0xca, 0xf6, 0x98, 0x97, 0x69, 0x1c, 0x1a, 0x66, 0x88, 0xe9, 0x5a, 0x2c, 0x07, 0x52, 0xfe, 0x20,
+];
+
+/// SHA-256 of the separate owner decision for the 2536 genesis, retained in
+/// `specs/runtime/owner-authorization-parliament-bootstrap-2536-20261226.json`.
+pub const TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1: [u8; 32] = [
+    0xfa, 0xab, 0xe5, 0xd3, 0x61, 0xe0, 0x65, 0x69, 0x5f, 0x1f, 0x05, 0x92, 0xbb, 0xae, 0x86, 0xfe,
+    0x99, 0x69, 0xeb, 0xdf, 0xbe, 0x7b, 0xac, 0xda, 0xab, 0x61, 0x52, 0x8c, 0x10, 0x73, 0xaa, 0x36,
 ];
 
 /// Why a purpose is not one this release may record.
@@ -87,8 +92,7 @@ pub enum ParliamentBallotPurposeErrorV1 {
     name = "iroha_data_model::governance::anonymous_ballot::ParliamentNetworkBootstrapV1"
 )]
 pub struct ParliamentNetworkBootstrapV1 {
-    /// SHA-256 of the exact owner authorization record, which must be
-    /// [`TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1`].
+    /// SHA-256 of the owner decision in the signed bootstrap plan.
     #[norito(json = "crate::json_helpers::fixed_bytes_hex")]
     pub authorization_digest: [u8; 32],
     /// Identity of the activated certificate plan
@@ -98,8 +102,7 @@ pub struct ParliamentNetworkBootstrapV1 {
 }
 
 impl ParliamentNetworkBootstrapV1 {
-    /// The authority of the activated certificate plan `plan` under the owner authorization
-    /// this release names.
+    /// The authority of the original Taira bootstrap plan.
     #[must_use]
     pub const fn taira_v1(plan: [u8; 32]) -> Self {
         Self {
@@ -112,7 +115,8 @@ impl ParliamentNetworkBootstrapV1 {
     /// names and a nonzero plan.
     #[must_use]
     pub fn is_recognized(&self) -> bool {
-        self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+        (self.authorization_digest == TAIRA_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1
+            || self.authorization_digest == TAIRA_2536_PARLIAMENT_BOOTSTRAP_AUTHORIZATION_V1)
             && self.plan != [0; 32]
     }
 }
