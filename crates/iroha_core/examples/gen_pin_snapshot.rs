@@ -43,7 +43,7 @@ const FIXTURE_PATH: &str = "crates/iroha_core/tests/fixtures/sorafs_pin_registry
 fn main() -> Result<(), Box<dyn Error>> {
     let council_keys = council_keypair();
     let state = make_state(&council_keys);
-    seed_completion_anchor(&state);
+    seed_completion_anchor(&state, &council_keys)?;
     let mut block = state.block(block_header(2));
     let mut tx = block.transaction();
     bootstrap_sorafs(&mut tx);
@@ -513,13 +513,20 @@ fn completion_anchor_header() -> iroha_data_model::block::BlockHeader {
 fn completion_anchor() -> ProviderIngestFinalizedAnchorV1 {
     ProviderIngestFinalizedAnchorV1 {
         height: 1,
-        block_hash: *iroha_crypto::HashOf::new(&completion_anchor_header()).as_ref(),
+        block_hash: *completion_anchor_header().hash().as_ref(),
     }
 }
-fn seed_completion_anchor(state: &State) {
-    let mut committed_hashes = state.block_hashes.block();
-    committed_hashes.push_for_tests(iroha_crypto::HashOf::new(&completion_anchor_header()));
-    committed_hashes.commit_for_tests();
+fn seed_completion_anchor(state: &State, keys: &KeyPair) -> Result<(), Box<dyn Error>> {
+    // DA hydration authenticates each committed header against its Kura body.
+    let header = completion_anchor_header();
+    let body = iroha_data_model::block::builder::BlockBuilder::new(header)
+        .try_build_with_signature(0, keys.private_key())?;
+    assert_eq!(body.header(), header, "fixture signing changed the anchor");
+    state
+        .kura()
+        .store_block(iroha_core::block::reserve_block_for_tests().initialize(body))?;
+    state.append_committed_block_header_for_tests(header);
+    Ok(())
 }
 fn completion_authority(owner: &AccountId) -> ProviderIngestCompletionAuthorityV1 {
     ProviderIngestCompletionAuthorityV1::new(
@@ -807,6 +814,21 @@ mod tests {
             Metadata::default(),
         )
     }
+    #[test]
+    fn completion_anchor_survives_da_hydration() {
+        let keys = council_keypair();
+        let state = make_state(&keys);
+        seed_completion_anchor(&state, &keys).expect("persist anchor");
+        let body = state
+            .block_by_height(std::num::NonZeroUsize::MIN)
+            .expect("read committed history")
+            .expect("height-one anchor body");
+        assert_eq!(*body.hash().as_ref(), completion_anchor().block_hash);
+        let _block = state
+            .try_block(block_header(2))
+            .expect("hydrate DA indexes");
+    }
+
     #[test]
     fn alias_binding_uses_checked_signature_and_verifies() {
         let council_keys = council_keypair();
