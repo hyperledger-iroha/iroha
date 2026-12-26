@@ -178,6 +178,14 @@ negative_control_commands = (
         f"{main_command} --negative-control-rust-client-dual-manifest-source",
     ),
     (
+        "Rust client explicit fee intent negative control",
+        f"{main_command} --negative-control-rust-client-fee-intent",
+    ),
+    (
+        "Rust client fee payer forwarding negative control",
+        f"{main_command} --negative-control-rust-client-fee-forwarding",
+    ),
+    (
         "Rust client retired submitted-epoch negative control",
         f"{main_command} --negative-control-rust-client-submitted-epoch",
     ),
@@ -554,8 +562,14 @@ def check_rust_wire_contract():
     )
     require_exact_fields(
         rust_named_field_names(client_args),
-        ["manifest_payload", "alias", "successor_of"],
+        ["manifest_payload", "fee_payment", "alias", "successor_of"],
         "Rust client SorafsPinRegisterArgs",
+    )
+    # The Rust signer selects a transaction payer locally. Transport-only SDKs
+    # still accept just the signed transaction, never a separate fee override.
+    require(
+        "pub fee_payment: &'a FeePaymentIntent," in client_args,
+        "Rust pin-register requires an explicit typed fee intent",
     )
     require(
         "authority" not in client_args
@@ -571,6 +585,7 @@ def check_rust_wire_contract():
     require(pin_register_end >= 0, "Rust client pin-register operation is not structurally bounded")
     pin_register_source = client_source[pin_register_start:pin_register_end]
     for needle, label in (
+        ("params.fee_payment.clone()", "caller-selected transaction payer"),
         (
             ".quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })",
             "typed account fee quote",
@@ -601,6 +616,10 @@ def check_rust_wire_contract():
         client_path,
         r"^    fn build_sorafs_pin_register_instruction\b.*?^    \}",
         "Rust canonical pin instruction builder",
+    )
+    require(
+        "fee_payment: _," in builder,
+        "Rust pin registration must leave the fee intent on the transaction",
     )
     require("manifest_payload.to_vec()" in builder, "Rust pin instruction must retain its canonical manifest input")
     require("fn sorafs_pin_register_manifest_bytes(" not in client_source, "Rust client retains retired dual-source helper")
@@ -1295,6 +1314,18 @@ source_modes = {
         "    pub manifest_payload: &'a [u8],\n"
         "    pub manifest_bytes: Option<&'a [u8]>,\n",
         "Rust client dual manifest source drift",
+    ),
+    "--negative-control-rust-client-fee-intent": (
+        "crates/iroha/src/client.rs",
+        "    pub fee_payment: &'a FeePaymentIntent,\n",
+        "    pub fee_payment: Option<&'a FeePaymentIntent>,\n",
+        "Rust client optional fee intent drift",
+    ),
+    "--negative-control-rust-client-fee-forwarding": (
+        "crates/iroha/src/client.rs",
+        "            params.fee_payment.clone(),\n",
+        "            FeePaymentIntent::authority(Vec::new(), None),\n",
+        "Rust client overwritten fee payer drift",
     ),
     "--negative-control-rust-client-submitted-epoch": (
         "crates/iroha/src/client.rs",
