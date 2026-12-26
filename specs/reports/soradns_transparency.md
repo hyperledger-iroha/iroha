@@ -69,14 +69,14 @@ Run the tailer directly from the workspace using:
 `dashboards/alerts/soradns_transparency_rules.yml` defines the first guardrails:
 
 - `SoradnsProofAgeExceeded` (warning) – the resolver's oldest proof is older than
-  3600 s for five minutes.
+  3600 s and past half of its validity.
 - `SoradnsCidDriftDetected` (critical) – CID drift observed within ten minutes. It
   uses a tailer metric and **cannot fire without the collector** described above.
   The same holds for `SoraDnsCidDriftDetected` in `soradns_gateway_rules.yml`.
 
 The other alerts of `dashboards/alerts/soradns_gateway_rules.yml` use the resolver's
 own metrics: `SoraDnsResolverSyncStale` (a source keeps failing),
-`SoraDnsBundleProofStale`, `SoraDnsBundleProofExpiryRisk` and
+`SoraDnsBundleProofExpiryRisk` and
 `SoraDnsBundleCoverageMissing`.
 
 The accompanying promtool unit test

@@ -21,7 +21,6 @@ use crate::{
     },
     sumeragi_lanes::SumeragiLaneState,
 };
-use iroha_crypto::HashOf;
 
 /// Maximum canonical request: at most the protocol's 255 fixed-width pool selectors.
 /// This read bound neither increases a transaction nor a complete-World response limit.
@@ -424,21 +423,9 @@ impl PrivateSettlementContextProofV1 {
         if record.committee.len() != PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1 {
             return Err(invalid().into());
         }
-        let validators: Vec<_> = record
-            .committee
-            .iter()
-            .map(|member| member.peer.clone())
-            .collect();
-        let authority = PrivateSettlementCommitteeAuthorityV1 {
-            route: key.route,
-            validator_set_hash: HashOf::new(&validators),
-            validators,
-            validator_pops: record
-                .committee
-                .iter()
-                .map(|member| member.pop.clone())
-                .collect(),
-        };
+        let authority =
+            private_settlement_authority_from_lane_committee_v1(key.route, &record.committee)
+                .map_err(|_| invalid())?;
         validate_private_settlement_committee_assignment_v1(
             &self.lanes,
             &authority,

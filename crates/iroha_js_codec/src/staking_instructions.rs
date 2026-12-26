@@ -3,7 +3,7 @@
 //! The model owns quantities, hashes, signatures, and canonical account strings.
 //! Core separately verifies consent, custody, election readiness, and authority.
 //!
-//! Heights, revisions and signed metadata such as `delegation_limit_xor_minor` are full
+//! Heights, revisions and custom metadata counters can be full
 //! `u64` values. They are raw JSON integer tokens here, as in
 //! `RegisterDataspaceAssetDefinition`. JavaScript reads and writes those tokens as `BigInt`
 //! and refuses an unsafe `number` before it reaches this boundary.
@@ -13,6 +13,23 @@ use norito::json::{self, Value};
 
 use crate::{CodecError, CodecResult};
 
+// Validate reserved metadata at the JSON signing boundary. Core checks the
+// nominator's consent against the registered rate at execution.
+fn validate_commission(instruction: &InstructionBox) -> CodecResult<()> {
+    let typed = instruction.as_any();
+    let metadata = if let Some(candidate) = typed.downcast_ref::<RegisterPublicLaneCandidate>() {
+        &candidate.registration.metadata
+    } else if let Some(registration) = typed.downcast_ref::<RegisterPublicLaneValidator>() {
+        &registration.metadata
+    } else if let Some(bond) = typed.downcast_ref::<BondPublicLaneStake>() {
+        &bond.metadata
+    } else {
+        return Ok(());
+    };
+    iroha_data_model::nexus::DelegationTerms::read(metadata).map_err(crate::codec_error)?;
+    Ok(())
+}
+
 macro_rules! staking_codec {
     ($($ty:ident),+ $(,)?) => {
         pub fn from_json(value: &Value) -> Option<CodecResult<InstructionBox>> {
@@ -21,7 +38,9 @@ macro_rules! staking_codec {
                 return Some((|| {
                     crate::exact_json_object_fields(value, &[stringify!($ty)], "staking instruction envelope")?;
                     let instruction: $ty = crate::strict_typed_instruction(payload, stringify!($ty))?;
-                    Ok(instruction.into())
+                    let instruction = instruction.into();
+                    validate_commission(&instruction)?;
+                    Ok(instruction)
                 })());
             })+
             None
@@ -156,15 +175,26 @@ mod tests {
     }
 
     #[test]
+    fn staking_json_rejects_invalid_commission_metadata() {
+        let mut candidate = candidate();
+        candidate
+            .registration
+            .metadata
+            .insert(DelegationTerms::COMMISSION.parse().unwrap(), 10_001_u32);
+        let value = crate::instruction_to_json_value(&candidate.into()).unwrap();
+        assert!(crate::value_to_instruction(value).is_err());
+    }
+
+    #[test]
     fn staking_json_preserves_every_u64_as_an_exact_integer_token() {
-        let registration = |limit: u64, height: u64| {
+        let registration = |counter: u64, height: u64| {
             let mut registration = candidate().registration;
             registration
                 .metadata
-                .insert(DelegationTerms::LIMIT.parse().unwrap(), limit);
+                .insert("counter".parse().unwrap(), counter);
             registration
                 .metadata
-                .insert(DelegationTerms::COMMISSION.parse().unwrap(), 9_999_u32);
+                .insert(DelegationTerms::COMMISSION.parse().unwrap(), 10_000_u32);
             registration.monetary_plan.valid_until_height = height;
             registration
         };
@@ -178,7 +208,7 @@ mod tests {
             let original: InstructionBox = typed.clone().into();
             let frame = norito::encode_canonical(&original).unwrap();
             let text = crate::decode_instruction_frame(&frame, 753).unwrap();
-            assert!(text.contains(&format!(r#""delegation_limit_xor_minor":{value}"#)));
+            assert!(text.contains(&format!(r#""counter":{value}"#)));
             assert!(text.contains(&format!(r#""valid_until_height":{value}"#)));
             assert_eq!(crate::encode_instruction_frame(&text, 753).unwrap(), frame);
             let restored = crate::instruction_from_json(&text).unwrap();
@@ -191,8 +221,8 @@ mod tests {
                 DelegationTerms::read(&restored.metadata)
                     .unwrap()
                     .unwrap()
-                    .limit_xor_minor,
-                value
+                    .commission_bps,
+                10_000
             );
         }
 

@@ -4,11 +4,11 @@ use super::super::ivm_private_note::{
     IvmPrivateNoteInputWitnessV1, IvmPrivateNoteOutputWitnessV1, IvmPrivateNoteWitnessV1,
     PRIVATE_NOTE_TREE_DEPTH_V1, PRIVATE_PROGRAM_INSTRUCTION_COUNT_V1, PrivateInstructionV1,
     PrivateNotePlaintextV1, PrivateNoteRelationProfileV1, PrivateOpcodeV1, PrivateProgramV1,
-    derive_ivm_private_recipient_id_v1, derive_note_authority_v1,
+    derive_ivm_private_hybrid_recipient_id_v1, derive_note_authority_v1,
     derive_private_note_input_openings_commitment_v1, derive_private_program_id_v1,
     derive_profiled_input_commitment_v1, derive_profiled_output_commitment_v1,
     preflight_private_note_relation_with_profile_v1,
-    validate_ivm_private_wallet_encryption_opening_v1,
+    validate_ivm_private_hybrid_encryption_opening_v1,
 };
 use iroha_crypto::{Hash, HashOf, PublicKey};
 use iroha_data_model::{
@@ -831,7 +831,7 @@ pub(super) fn validate_audit_openings_v1_for_intent(
     let program_id = atomic_private_settlement_program_id_v1()?;
     for (index, (output, expected_memo)) in plaintext.outputs.iter().zip(fixed_memos).enumerate() {
         if output.note.memo_digest != expected_memo
-            || derive_ivm_private_recipient_id_v1(output.recipient_view_key)
+            || derive_ivm_private_hybrid_recipient_id_v1(&output.recipient_view_key)
                 .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?
                 != statement.encrypted_outputs[index].recipient
         {
@@ -854,14 +854,15 @@ pub(super) fn validate_audit_openings_v1_for_intent(
         {
             return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
         }
-        validate_ivm_private_wallet_encryption_opening_v1(
+        validate_ivm_private_hybrid_encryption_opening_v1(
             statement.pool_id,
             program_id,
             &note,
             output.note.commitment,
             &statement.encrypted_outputs[index],
-            output.recipient_view_key,
+            &output.recipient_view_key,
             &output.encryption_opening.ephemeral_secret,
+            &output.encryption_opening.ml_kem_seed,
         )
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
     }
@@ -955,7 +956,7 @@ pub(super) fn compile_witness_v1<'a>(
         .enumerate()
     {
         if output.note.memo_digest != expected_memo
-            || derive_ivm_private_recipient_id_v1(output.recipient_view_key)
+            || derive_ivm_private_hybrid_recipient_id_v1(&output.recipient_view_key)
                 .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?
                 != statement.encrypted_outputs[index].recipient
         {
@@ -1123,7 +1124,7 @@ mod tests {
         },
         ivm_private_note::{
             accumulator_leaf_digest_for_testing_v1, accumulator_node_digest_for_testing_v1,
-            ivm_private_recipient_public_key_v1,
+            ivm_private_hybrid_recipient_public_key_v1,
         },
         proof_managed_accumulator::{
             append_proof_managed_commitments_v1, build_proof_managed_frontier_v1,
@@ -1257,12 +1258,12 @@ mod tests {
         for (internal, parameter, verifier) in [
             (
                 &plain_internal,
-                "1d243d885360c6ef7097c9948d233cedc02d381b66e96bb54adc73804a7fef9c",
+                "65228565ba345bbf32aebce4cae35928d610b5e3e8517d64cfab5cbe091ec8dc",
                 "780a2e12845f2750ab0b20b904a51d9c03d89661af7241187f16caa7d424d7a0",
             ),
             (
                 &account_internal,
-                "ad7cda8b080fe1a7094025535f2a66b1951c1a485fd772ca7078265c0013f208",
+                "e541825eeec8eb70fa198f81867aca3d3cde8bf059da0a94719bbf8a72647a3d",
                 "e9609845cb4b20568880197d234d2c1cdc73891661417e53753d6a5e25467b14",
             ),
         ] {
@@ -1406,10 +1407,11 @@ mod tests {
                 None,
             );
             for (index, key) in [&recipient, &payer, &sponsor].into_iter().enumerate() {
-                plaintext.outputs[index].recipient_view_key = ivm_private_recipient_public_key_v1(
-                    &[0xA1 + u8::try_from(index).unwrap() + settlement * 3; 32],
-                )
-                .expect("fresh output view key");
+                plaintext.outputs[index].recipient_view_key =
+                    ivm_private_hybrid_recipient_public_key_v1(
+                        &[0xA1 + u8::try_from(index).unwrap() + settlement * 3; 64],
+                    )
+                    .expect("fresh output view key");
                 plaintext.outputs[index].note.rho[0] ^= settlement;
                 let body = plaintext
                     .output_view_key_authorization_body(index)
@@ -1706,7 +1708,7 @@ mod tests {
 
         let mut substituted_recipient = fixture.plaintext.clone();
         substituted_recipient.outputs[0].recipient_view_key =
-            ivm_private_recipient_public_key_v1(&[0xE1; 32]).expect("alternate view key");
+            ivm_private_hybrid_recipient_public_key_v1(&[0xE1; 64]).expect("alternate view key");
         assert_eq!(
             validate_output_view_key_authorizations_v1(&substituted_recipient),
             Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
@@ -2337,8 +2339,9 @@ mod tests {
         let mut unusable = statement.clone();
         unusable.encrypted_outputs[2].ephemeral_public_key =
             iroha_data_model::privacy::PrivacyEncryptionKeyV1::new(
-                ivm_private_recipient_public_key_v1(&[0xE6; 32])
-                    .expect("alternate ephemeral public key"),
+                ivm_private_hybrid_recipient_public_key_v1(&[0xE6; 64])
+                    .expect("alternate ephemeral public key")
+                    .x25519,
             );
         assert_eq!(
             validate_audit_openings_v1(manifest, &unusable, &fixture.plaintext),

@@ -1199,6 +1199,15 @@ fn transaction_wait_survives_real_connection_reset_and_premature_close() {
 
 #[test]
 fn transaction_wait_refused_connections_end_unresolved_at_the_original_deadline() {
+    // Winsock can spend about two seconds reporting each loopback refusal.
+    // Leave time for two real refusals, then expire in the poll delay so the
+    // last observed cause is ConnectionRefused even on a slow connect path.
+    #[cfg(windows)]
+    let options = TransactionWaitOptions {
+        timeout: Duration::from_secs(12),
+        poll_interval: Duration::from_secs(6),
+    };
+    #[cfg(not(windows))]
     let options = REFUSED_READ_WAIT;
     for asynchronous in [false, true] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");

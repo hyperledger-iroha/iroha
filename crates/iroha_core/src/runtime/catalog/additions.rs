@@ -22,7 +22,7 @@
 //! storage definition and interface of the baseline and of the additions before it. Additions are
 //! therefore activated in declaration order, except the explicitly independent additions (the
 //! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle, multisig
-//! registration and Kaigi session additions)
+//! registration, Kaigi session and citizen referendum additions)
 //! whose dependencies are exactly the baseline. Published dependency
 //! descriptors never change after a selection contains them.
 
@@ -117,7 +117,27 @@ pub const ADDITIONS: &[Addition] = &[
     STOCK_REPLAY,
     // Independent of every addition before it: its dependencies are exactly the baseline.
     KAIGI_SESSIONS,
+    // Independent of every addition before it: its dependencies are exactly the baseline.
+    CITIZEN_REFERENDA,
 ];
+
+/// Public referenda that citizens create and in which every citizen can vote
+/// (`specs/governance_pipeline.md`, "Citizen referenda").
+///
+/// The rebound ballot handlers look a selector up in the citizen table first. Every other
+/// selector keeps the baseline rule: a permission that names it exactly.
+pub const CITIZEN_REFERENDA: Addition = Addition {
+    module: "iroha.governance.referenda.v1",
+    instructions: &[iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1::WIRE_ID],
+    rebinds: &[
+        "iroha.instruction.v1::governance::CastPlainBallot",
+        "iroha.instruction.v1::governance::UpdatePlainConviction",
+    ],
+    storage: &[
+        StorageAddition::Table("world.citizen_referenda"),
+        StorageAddition::Table("world.citizen_referendum_proposers"),
+    ],
+};
 
 /// Typed Kaigi calls: bounded headers, paged rosters, per-member media keys and payment for
 /// acknowledged service (`specs/kaigi_sessions.md`).

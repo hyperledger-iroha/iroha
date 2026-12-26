@@ -121,9 +121,15 @@ missing or invalid, the service mints no tokens and the relay accepts none. Use 
 tokens offline, append `token_id_hex` entries to the revocation file, and audit
 existing credentials before pushing updates to production.
 
+`revoke` extends an existing list only. If the file is missing or empty, the command
+fails: check the path, and restore a lost list with every token that is still revoked.
+A new list with only the latest entry would make the other tokens valid again.
+
 The file holds at most 8,192 entries, and they do not expire. A revocation is
-needed only until the token itself expires. Once `max_ttl_secs` plus
-`clock_skew_secs` have passed since the last revocation, write `[]` to the file by
+needed until the token itself expires. A token of the puzzle service expires at most
+`max_ttl_secs` after its mint. A token that was minted ahead with `--issued-at`
+expires at its own `expires_at`, which can be much later. When the latest of these
+times plus `clock_skew_secs` has passed for all entries, write `[]` to the file by
 an atomic replacement that keeps its owner, group and mode. Do this well before
 the file is full, because a full file refuses an urgent revocation.
 
@@ -162,7 +168,11 @@ for nodes, or the equivalent top-level `pow.*` fields for the standalone relay.
 Place the snapshot on durable storage, keep the directory writable by the relay
 user, and size the TTL/capacity to cover the longest accepted ticket lifetime
 and peak issuance rate. Active entries are never evicted: a full store rejects
-new handshakes until records expire. A missing snapshot starts as an empty
+new handshakes until records expire. An attacker who solves
+`revocation_store_capacity / max_future_skew_secs` puzzles per second can therefore
+shut out every puzzle client. The relay's defaults, 65,536 tickets and 300 seconds, put
+that rate at 218. The relay accepts at most 900 seconds; a longer lifetime or a smaller
+store lowers the rate. Nodes have the same defaults. A missing snapshot starts as an empty
 persistent store at the configured path; an unreadable or malformed snapshot
 fails startup instead of silently discarding consumption history. Capacity is
 hard-limited to 65,536 entries in the first release. The loader admits only a
@@ -245,16 +255,17 @@ Norito snapshot and rejects handshakes while that replay ledger is unavailable.
   (`_sum` divided by `_count`). The relay exports no handshake latency. The
   [soak test](reports/pow_resilience.md) provides calibration data for guard
   throttles.
-- **Quota pressure:** Use `soranet_guard_capacity_report.py` with relay metrics
-  to tune `pow.quotas` cooldowns (`soranet_abuse_remote_cooldowns`,
-  `soranet_handshake_throttled_remote_quota_total`).
+- **Quota pressure:** `soranet_abuse_remote_cooldowns` and
+  `soranet_handshake_throttled_remote_quota_total` show networks under a penalty of
+  `pow.quotas`. `soranet_guard_capacity_report.py` suggests looser limits for circuits
+  and cooldowns only while there are none.
 - **Puzzle alignment:** `soranet_handshake_pow_difficulty` must match the static
   difficulty returned by `/v1/puzzle/config`. Divergence means the issuer and
   relay loaded different configuration and should fail deployment readiness.
 - **Token readiness:** Alert if `/v1/token/config` drops to `enabled = false`
   unexpectedly or if its revocation count differs from the file. Operators
-  should add a token to the Norito revocation file via the CLI whenever it is
-  retired to keep this endpoint accurate.
+  should add a token to the Norito revocation file via the CLI when it is
+  withdrawn before it expires.
 - **Token outcomes:** Track `soranet_token_verify_total{issuer,relay,outcome}`.
   Sustained increases in `outcome=replay|ttl_exceeded|store_error|issuer_mismatch`
   indicate token reuse, clock skew, or misconfiguration; page when replay/error
@@ -272,5 +283,5 @@ cooldown durations. Ensure the compliance pipeline described in
 policy changes remain auditable. Archive the minted puzzle-ticket samples and
 the Norito configuration snapshot with the rollout ticket for future audits.
 Admission tokens minted ahead of maintenance windows
-should be tracked with their `token_id_hex` values and inserted into the
-revocation file once they expire or are revoked.
+should be tracked with their `token_id_hex` and `expires_at` values. Add one to the
+revocation file when it must not be used any more. An expired token needs no entry.

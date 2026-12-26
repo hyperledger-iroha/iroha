@@ -44,6 +44,7 @@ use iroha_data_model::{
 use iroha_fs::{PrivateDirectory, PublishMode};
 use iroha_test_network::{Network, NetworkBuilder, NetworkPeer};
 use iroha_test_samples::ALICE_ID;
+use rand::seq::SliceRandom as _;
 
 use super::harness;
 
@@ -68,7 +69,7 @@ const EPOCH_BLOCKS: u64 = 8;
 const CITIZENS: usize = 24;
 const POLICY: ParliamentBody = ParliamentBody::PolicyJury;
 const BLOCK_CADENCE_MS: u64 = 800;
-// Reserve time in the signed fixture for three fresh stamp searches and a
+// Reserve time in the signed fixture for two fresh stamp searches, a relay and a
 // four-validator restart. A block committed during catch-up can already close
 // an expired ballot, in which case the open-board check must still fail.
 const CASTING_WINDOW_MS: u64 = 30 * 60_000;
@@ -978,6 +979,48 @@ fn closed_reads(
     agreed.ok_or_else(|| eyre!("missing validators"))
 }
 
+// This fixture acknowledges three submissions. Only a certified Network result can
+// describe the third as an executed rejection. A 202 alone proves no such thing.
+fn committed_duplicates(report: &norito::json::Value) -> Result<u64> {
+    let duplicates = report["rejected_duplicate"]
+        .as_u64()
+        .ok_or_else(|| eyre!("missing committed duplicate count"))?;
+    ensure!(
+        duplicates <= 1
+            && report["ballots_verified"].as_u64() == Some(2 + duplicates)
+            && report["accepted"].as_u64() == Some(2)
+            && report["other_scope_ballots"].as_u64() == Some(0)
+            && report["rejected_outside_window"].as_u64() == Some(0),
+        "certified ballot decisions do not account for exactly the two casts and their retry"
+    );
+    Ok(duplicates)
+}
+
+#[test]
+fn handled_retry_needs_a_certified_input_to_count_as_a_rejection() -> Result<()> {
+    let report = |verified: u64, duplicates: u64, outside: u64| {
+        norito::json!({
+            "ballots_verified": verified,
+            "accepted": 2,
+            "other_scope_ballots": 0,
+            "rejected_duplicate": duplicates,
+            "rejected_outside_window": outside,
+        })
+    };
+    assert_eq!(committed_duplicates(&report(2, 0, 0))?, 0);
+    assert_eq!(committed_duplicates(&report(3, 1, 0))?, 1);
+    for bad in [
+        report(2, 1, 0),
+        report(3, 0, 0),
+        report(3, 0, 1),
+        report(4, 2, 0),
+        norito::json!({ "accepted": 2 }),
+    ] {
+        assert!(committed_duplicates(&bad).is_err());
+    }
+    Ok(())
+}
+
 /// Exercise the activated candidate with a separate runtime proposal bound to the same daemon.
 pub(super) fn exercise(
     network: &Network,
@@ -1010,6 +1053,21 @@ pub(super) fn exercise(
     }
     let private = wallets.prefix("wallets-").tempdir_in(network.env_dir())?;
     let root = private.path();
+    // Never retain a wallet or its configuration as replay evidence. A caller can
+    // provide a fresh, private output directory separate from disposable custody.
+    let archive = if let Some(path) = std::env::var_os("IROHA_PARLIAMENT_PUBLIC_REPLAY_DIR") {
+        let archive = PrivateDirectory::open(&path)?;
+        ensure!(
+            archive.path().canonicalize()? == Path::new(&path)
+                && !archive.path().starts_with(iroha_test_network::repo_root())
+                && !archive.path().starts_with(network.env_dir())
+                && archive.entries(1)?.is_empty(),
+            "public replay requires a fresh private directory outside the checkout and network"
+        );
+        archive
+    } else {
+        PrivateDirectory::open(root)?.create_child("public-finality")?
+    };
     let clients = fund_citizens(network)?;
     eprintln!("BALLOT_STAGE stage=citizens count={CITIZENS}");
     let admin = network.client();
@@ -1070,11 +1128,13 @@ pub(super) fn exercise(
         .ok_or_else(|| eyre!("missing sortition generation"))?
         .slot();
     harness::carry_to_height(network, &admin, slot, "native Parliament draw")?;
-    let (seats, voter) = invitations(network, id, &clients, root, &examples)?;
+    let (mut seats, voter) = invitations(network, id, &clients, root, &examples)?;
     eprintln!("BALLOT_STAGE stage=registrations_checked accepted=3 refused=2");
     govern_to_opening(network, id, &clients)?;
     let opened = authenticated_opening(network, voter, &proposal)?;
     check_membership(&opened.board, &seats)?;
+    // Keep the public cast order independent of the signed registration order.
+    seats.shuffle(&mut rand::rng());
     ensure!(
         opened.board.context.policy.binding.stamp_difficulty_bits == 28
             && opened.board.context.policy.binding.casting_window_ms == CASTING_WINDOW_MS
@@ -1132,12 +1192,22 @@ pub(super) fn exercise(
         }
         let name = format!("peer-{peer}.toml");
         vote_config(&directory, network, &network.peers()[peer], &name)?;
-        public_example(
+        let handled = public_example(
             &examples,
             "parliament_ballot_wallet",
-            &[wallet.join(name).as_os_str(), wallet.as_os_str()],
+            &[
+                wallet.join(name).as_os_str(),
+                wallet.as_os_str(),
+                "--resume".as_ref(),
+            ],
             Some(format!("{choice}\nsubmit\n").as_bytes()),
         )?;
+        ensure!(
+            handled == b"Peer returned 202. Confirm inclusion from the whole public board.\n",
+            "wallet did not confirm peer handling"
+        );
+        let ready = directory.read("ready-ballot.nrt", ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1)?;
+        let digest = digests::envelope_digest_v1(&ready)?;
         let deadline = Instant::now() + Duration::from_secs(240);
         loop {
             carry(network)?;
@@ -1151,6 +1221,7 @@ pub(super) fn exercise(
             if board.entries.len() == expected {
                 ensure!(
                     board.closure.is_none()
+                        && board.entries[index].envelope_digest == digest
                         && board
                             .entries
                             .iter()
@@ -1191,19 +1262,32 @@ pub(super) fn exercise(
         "closure changed the frozen board or accepted votes"
     );
     eprintln!("BALLOT_STAGE stage=closed validators=4 accepted=2 quorum=false");
-    store(&pre, "closed.nrt", &before.0)?;
-    let archive = wallet.join("public-finality");
+    store(&archive, "closed.nrt", &before.0)?;
+    store(
+        &archive,
+        "sealed-board.nrt",
+        &norito::encode_canonical(&opened.board)?,
+    )?;
+    let proofs = archive.create_child("proofs")?;
+    eprintln!(
+        "BALLOT_REPLAY_PINS chain={} network={} height={} position={}",
+        network.chain_id(),
+        network.network_id(),
+        opened.anchor.height,
+        opened.anchor.position,
+    );
     let verify = |source: &[&std::ffi::OsStr]| -> Result<Vec<u8>> {
-        let path = wallet.join("closed.nrt");
+        let path = archive.path().join("closed.nrt");
         let height = opened.anchor.height.to_string();
         let position = opened.anchor.position.to_string();
-        let mut args = source.to_vec();
+        let mut args = vec![std::ffi::OsStr::new("--json")];
+        args.extend_from_slice(source);
         args.extend([path.as_os_str(), height.as_ref(), position.as_ref()]);
         public_example(&examples, "parliament_ballot_verify", &args, None)
     };
     let online = verify(&[
         "--save-finality".as_ref(),
-        archive.as_os_str(),
+        proofs.path().as_os_str(),
         config.as_os_str(),
     ])?;
     ensure!(
@@ -1212,11 +1296,33 @@ pub(super) fn exercise(
                 "--offline".as_ref(),
                 network.chain_id().to_string().as_ref(),
                 network.network_id().to_string().as_ref(),
-                archive.as_os_str(),
+                proofs.path().as_os_str(),
             ])? == online,
         "offline finality replay differs from the live verdict"
     );
-    eprintln!("BALLOT_STAGE stage=replayed");
+    let receipt: norito::json::Value = norito::json::from_slice(&online)?;
+    let duplicates = committed_duplicates(&receipt)?;
+    let record = closed
+        .closure
+        .as_ref()
+        .ok_or_else(|| eyre!("missing closure"))?;
+    let blocks = record
+        .closure_anchor
+        .height
+        .checked_sub(record.opening_anchor.height)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| eyre!("invalid casting interval"))?;
+    ensure!(
+        receipt["chain"].as_str() == Some(network.chain_id().as_str())
+            && receipt["network_id"].as_str() == Some(network.network_id().to_string().as_str())
+            && receipt["seal"] == norito::json::to_value(&opened.anchor)?
+            && receipt["closure"] == norito::json::to_value(record)?
+            && receipt["result_root"].as_str()
+                == Some(hex::encode(record.result_root()?.as_bytes()).as_str())
+            && receipt["blocks"].as_u64() == Some(blocks),
+        "independent replay differs from the pinned network, seal, interval or result"
+    );
+    eprintln!("BALLOT_STAGE stage=replayed blocks={blocks} committed_duplicates={duplicates}");
     restart()?;
     ensure!(
         closed_reads(network, &opened, id)? == before,
@@ -1228,6 +1334,7 @@ pub(super) fn exercise(
         verify(&[wallet.join("restored.toml").as_os_str()])? == online,
         "restored peer replay differs from the original verdict"
     );
+    store(&archive, "verified.json", &online)?;
     eprintln!("BALLOT_STAGE stage=replayed_after_restart");
     eprintln!(
         "ANONYMOUS_PARLIAMENT_BALLOT validators=4 accepted=2 aye=1 nay=1 quorum=false closed=true restarted=4"

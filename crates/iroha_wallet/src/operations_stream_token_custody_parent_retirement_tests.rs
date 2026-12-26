@@ -25,7 +25,11 @@ impl RequestJournals {
         let configure = configure(&service.config, now);
         let enroll = enroll(&service.config, now);
         let root = tempfile::tempdir().unwrap();
-        let mut parent = PrivateDirectory::open_or_create(root.path().join("parent")).unwrap();
+        // The absolute journal owner canonicalizes its ancestor. Start the
+        // retained parent with that same spelling (including the NTFS prefix)
+        // so the two receipts can be compared byte for byte.
+        let canonical = root.path().canonicalize().unwrap();
+        let mut parent = PrivateDirectory::open_or_create(canonical.join("parent")).unwrap();
         for index in 0..depth {
             parent = parent.create_child(format!("ancestor-{index}")).unwrap();
         }

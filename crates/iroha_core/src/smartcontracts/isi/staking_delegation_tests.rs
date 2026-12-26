@@ -1,16 +1,12 @@
 // Explicit signed terms in fixtures which exercise an actual third-party bond.
 pub(crate) fn delegation_fixture_terms() -> Metadata {
     let mut terms = Metadata::default();
-    terms.insert(
-        "delegation_limit_xor_minor".parse().unwrap(),
-        1_000_000_000_000_u64,
-    );
     terms.insert("operator_commission_bps".parse().unwrap(), 0_u32);
     terms
 }
 
 #[test]
-fn nomination_requires_bilateral_consent_minimum_and_capacity_including_pending() {
+fn nomination_requires_bilateral_consent_and_minimum_and_allows_top_ups_during_withdrawal() {
     for closed in [true, false] {
         let state = setup_state();
         let mut policy = staking_fixture_npos_policy(3);
@@ -83,7 +79,7 @@ fn nomination_requires_bilateral_consent_minimum_and_capacity_including_pending(
             validator: owner.clone(),
             staker: staker.clone(),
             amount: amount.into(),
-            request_id: Hash::new("nomination capacity"),
+            request_id: Hash::new("partial withdrawal"),
             release_at_ms: at,
         };
         assert!(
@@ -96,23 +92,25 @@ fn nomination_requires_bilateral_consent_minimum_and_capacity_including_pending(
         assert!(withdraw(900, u64::MAX).execute(&staker, &mut tx).is_err());
         assert!(withdraw(900, release).execute(&owner, &mut tx).is_err());
         withdraw(900, release).execute(&staker, &mut tx).unwrap();
-        assert!(
-            bond(&mut tx, 1, delegation_fixture_terms())
-                .unwrap_err()
-                .to_string()
-                .contains("signed capacity")
-        );
+        // This single top-up exceeds u64::MAX in XOR minor units.
+        let top_up = 20_000_000_000_u64;
+        Mint::asset_quantity(top_up, source.clone())
+            .execute(&ALICE_ID, &mut tx)
+            .unwrap();
+        bond(&mut tx, top_up, delegation_fixture_terms()).unwrap();
         assert_eq!(
             tx.world.assets.get(&source).unwrap().as_ref(),
             &Quantity::from(9_000_u64)
         );
+        let share = tx
+            .world
+            .public_lane_stake_shares
+            .get(&stake_key(lane, &owner, &staker))
+            .unwrap();
+        assert_eq!(share.bonded, Quantity::from(top_up + 100));
         assert_eq!(
-            tx.world
-                .public_lane_stake_shares
-                .get(&stake_key(lane, &owner, &staker))
-                .unwrap()
-                .bonded,
-            Quantity::from(100_u64)
+            share.pending_unbonds[&Hash::new("partial withdrawal")].amount,
+            Quantity::from(900_u64)
         );
     }
 }

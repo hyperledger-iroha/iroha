@@ -304,9 +304,35 @@ impl RelayPerformanceAccumulator {
             snapshot_failures: accumulator.snapshot_failures,
         })
     }
+    /// Returns one epoch snapshot without cloning unrelated epochs.
+    pub fn summary(&self, epoch: u32) -> Result<Option<EpochSummary>, IncentiveCapacityError> {
+        let Ok(index) = self
+            .epochs
+            .binary_search_by_key(&epoch, |(epoch, _)| *epoch)
+        else {
+            return Ok(None);
+        };
+        Self::try_summary(epoch, &self.epochs[index].1).map(Some)
+    }
+    /// Returns all bounded epoch snapshots with fallible reservations.
+    pub fn try_summaries(&self) -> Result<Vec<EpochSummary>, IncentiveCapacityError> {
+        let mut summaries = Vec::new();
+        summaries
+            .try_reserve_exact(self.epochs.len())
+            .map_err(|_| IncentiveCapacityError::Allocation)?;
+        for (epoch, accumulator) in &self.epochs {
+            summaries.push(Self::try_summary(*epoch, accumulator)?);
+        }
+        Ok(summaries)
+    }
+    /// Returns a snapshot of the currently accumulated epoch data.
+    #[must_use]
+    pub fn summaries(&self) -> Vec<EpochSummary> {
+        self.try_summaries().unwrap_or_default()
+    }
 }
-/// Bookkeeping of snapshot files, which only the relay runtime writes.
-#[cfg(any(test, feature = "runtime"))]
+/// Which snapshot files are missing. Only the runtime writes them.
+#[cfg(any(feature = "runtime", test))]
 impl RelayPerformanceAccumulator {
     fn held_epoch(&mut self, epoch: u32) -> Option<&mut RelayEpochAccumulator> {
         let index = self
@@ -353,34 +379,6 @@ impl RelayPerformanceAccumulator {
                     .map(move |kind| (*epoch, kind))
             })
             .collect()
-    }
-}
-impl RelayPerformanceAccumulator {
-    /// Returns one epoch snapshot without cloning unrelated epochs.
-    pub fn summary(&self, epoch: u32) -> Result<Option<EpochSummary>, IncentiveCapacityError> {
-        let Ok(index) = self
-            .epochs
-            .binary_search_by_key(&epoch, |(epoch, _)| *epoch)
-        else {
-            return Ok(None);
-        };
-        Self::try_summary(epoch, &self.epochs[index].1).map(Some)
-    }
-    /// Returns all bounded epoch snapshots with fallible reservations.
-    pub fn try_summaries(&self) -> Result<Vec<EpochSummary>, IncentiveCapacityError> {
-        let mut summaries = Vec::new();
-        summaries
-            .try_reserve_exact(self.epochs.len())
-            .map_err(|_| IncentiveCapacityError::Allocation)?;
-        for (epoch, accumulator) in &self.epochs {
-            summaries.push(Self::try_summary(*epoch, accumulator)?);
-        }
-        Ok(summaries)
-    }
-    /// Returns a snapshot of the currently accumulated epoch data.
-    #[must_use]
-    pub fn summaries(&self) -> Vec<EpochSummary> {
-        self.try_summaries().unwrap_or_default()
     }
 }
 #[cfg(test)]

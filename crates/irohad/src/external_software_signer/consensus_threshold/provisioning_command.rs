@@ -13,6 +13,10 @@ use iroha_core::validator_committee_evidence::{
     verify_validator_committee_provisioning_evidence_v1,
 };
 use iroha_crypto::Hash;
+use iroha_data_model::nexus::{
+    AdmitValidatorCommitteeSeatV1, ValidatorCommitteeOperationV1,
+    ValidatorCommitteeSeatReadinessV1, ValidatorCommitteeTransitionV1,
+};
 use iroha_model_base::chain::ChainId;
 use iroha_model_base::peer::PeerId;
 use std::{
@@ -25,16 +29,18 @@ use std::{
 
 const CATALOG: &str = "runtime-provider-catalog.norito";
 const RECEIPT: &str = "pending-beacon-custody.json";
-const FILES: [&str; 3] = [
+const ADMISSION: &str = "admit-seat.json";
+const FILES: [&str; 4] = [
     GLOBAL_BEACON_PARTIAL_SIGNER_CREDENTIAL_NAME_V1,
     CATALOG,
     RECEIPT,
+    ADMISSION,
 ];
 
 #[derive(Parser)]
 #[command(
     name = "beacon-prepare-custody",
-    about = "Prepare authenticated pending beacon custody; never activates a session or submits a transaction"
+    about = "Prepare authenticated pending beacon custody and admit-seat.json without submitting or activating"
 )]
 struct Args {
     /// Canonical public evidence exported by `iroha app staking committee export-custody-evidence`.
@@ -88,6 +94,7 @@ struct Receipt {
     retained_incumbent_session: Option<[u8; 32]>,
     credential_hash: Hash,
     catalog_hash: Hash,
+    admission_hash: Hash,
 }
 
 pub fn dispatch_if_requested() -> bool {
@@ -328,6 +335,8 @@ fn run(args: Args) -> Result<(), PreparationError> {
             Ok(components)
         })
         .map_err(|_| "invalid disposable pending share descriptor")?;
+    let pending =
+        RuntimeGlobalBeaconShareProvisioningV1::new(pending_session, target_index, components);
     let prepared = prepared::prepare_global_beacon_transition_from_retained_v1(
         retained_shares
             .as_ref()
@@ -336,7 +345,7 @@ fn run(args: Args) -> Result<(), PreparationError> {
         args.revision,
         verified.transition(),
         &args.local_validator,
-        &RuntimeGlobalBeaconShareProvisioningV1::new(pending_session, target_index, components),
+        &pending,
         &credential_budget,
     )?;
     let catalog = IrohaRuntimeProviderBindingsV1::with_prepared_beacon_inventory_v1(
@@ -351,6 +360,9 @@ fn run(args: Args) -> Result<(), PreparationError> {
     .map_err(|_| "invalid advanced catalog qualification")?
     .export_canonical_v1()
     .map_err(|_| "catalog encoding failed")?;
+    // Only the pending share just encoded in the restart credential can prove
+    // this seat. Do not expose a proof unless the complete generation publishes.
+    let admission = encode_seat_admission(verified.transition(), pending)?;
     let receipt = norito::json::to_vec(&Receipt {
         schema: "iroha.pending-beacon-custody.v1".to_owned(),
         network_id: args.network_id,
@@ -366,6 +378,7 @@ fn run(args: Args) -> Result<(), PreparationError> {
         retained_incumbent_session: incumbent_index.map(|_| verified.incumbent_beacon().session_id),
         credential_hash: Hash::new(prepared.credential.as_slice()),
         catalog_hash: Hash::new(&catalog),
+        admission_hash: Hash::new(&admission),
     })
     .map_err(|_| "receipt encoding failed")?;
     publish_generation(
@@ -374,12 +387,43 @@ fn run(args: Args) -> Result<(), PreparationError> {
         &prepared.credential,
         &catalog,
         &receipt,
+        &admission,
     )?;
     println!(
-        "Pending custody prepared at {}; no session activated",
+        "Pending custody and {ADMISSION} prepared at {} without submission or activation",
         args.output.display()
     );
     Ok(())
+}
+
+/// Encode the exact operation accepted by `committee-submit --file`. The
+/// authenticated transition supplies every binding, including the seat's
+/// zero-based committee index corresponding to its one-based DKG signer.
+pub(super) fn encode_seat_admission(
+    transition: &ValidatorCommitteeTransitionV1,
+    pending: RuntimeGlobalBeaconShareProvisioningV1,
+) -> Result<Vec<u8>, &'static str> {
+    let validator_index = u32::from(
+        pending
+            .signer_index()
+            .checked_sub(1)
+            .ok_or("invalid pending share index")?,
+    );
+    let context = transition
+        .readiness_context(validator_index)
+        .map_err(|_| "invalid target seat readiness context")?;
+    let beacon = pending
+        .prove_seat_readiness(&transition.preparation.generation(), &context)
+        .map_err(|_| "pending beacon seat readiness proof failed")?;
+    let operation = ValidatorCommitteeOperationV1::AdmitSeat(AdmitValidatorCommitteeSeatV1 {
+        transition_id: context.transition_id,
+        target_epoch: context.target_epoch,
+        readiness: ValidatorCommitteeSeatReadinessV1 {
+            validator_index,
+            beacon,
+        },
+    });
+    norito::json::to_vec(&operation).map_err(|_| "seat admission encoding failed")
 }
 
 pub(super) fn validate_retained_incumbent(
@@ -490,6 +534,7 @@ fn publish_generation(
     credential: &[u8],
     catalog: &[u8],
     receipt: &[u8],
+    admission: &[u8],
 ) -> Result<(), &'static str> {
     let stage_name = format!(
         ".pending-beacon-{}-{}",
@@ -503,6 +548,7 @@ fn publish_generation(
         staging.write_new(OsStr::new(FILES[0]), credential, true)?;
         staging.write_new(OsStr::new(FILES[1]), catalog, false)?;
         staging.write_new(OsStr::new(FILES[2]), receipt, false)?;
+        staging.write_new(OsStr::new(FILES[3]), admission, false)?;
         parent.publish_child(&staging, name)
     })();
     if result.is_err() {

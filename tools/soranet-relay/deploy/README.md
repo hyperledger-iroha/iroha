@@ -21,7 +21,7 @@ All manifests consume the same Norito JSON configuration file and rely on the
 
 The first-release loader admits relay configuration JSON up to 1 MiB, with at
 most 8,192 entries in one collection, 32 levels of nesting, and 128 KiB in one
-decoded string (the latter preserves the maximum legal GREASE payload). It
+decoded string. It
 admits descriptor-manifest JSON up to 16 KiB, with at most 8 entries in one
 collection, 16 entries overall, 4 levels of nesting, 8 KiB in one decoded
 string, and 12 KiB of decoded strings in total. SRCv2 certificate bundles use
@@ -51,7 +51,7 @@ it.
   manifest only as a runtime secret. Static ML-KEM fields are not part of this
   schema because the handshake encapsulates only to client-provided ephemeral
   KEM shares.
-- `systemd/` – unit file and environment example for Linux hosts.
+- `systemd/` – unit files and environment examples for Linux hosts.
 - `kubernetes/soranet-relay.yaml` – namespace-scoped resources that mount the
   configuration and manifest into the container filesystem.
 
@@ -235,13 +235,26 @@ it.
    compliance or proof paths outside these managed directories without
    pre-creating their complete canonical parent chain with the relay user as
    owner and mode `0700` on each writable leaf.
-6. Reload the systemd daemon, enable the unit, and start the service:
+   The unit confines the relay: it has no capabilities, sees no home directories and
+   can write only to these two directories. A path elsewhere, for example
+   `/var/spool/soranet` for `vpn.receipt_spool_dir`, needs a line `ReadWritePaths=` in a
+   drop-in (`systemctl edit soranet-relay`). A listener on a port below 1024 needs the
+   matching capability there, or a lower `net.ipv4.ip_unprivileged_port_start`.
+6. Give the relay's receive buffer room. The kernel drops packets of all circuits while the
+   receive buffer is full, and the default of Linux holds about 5 ms of 100 strict
+   circuits. The relay requests 8 MiB and logs a warning if the kernel grants less:
+   ```
+   echo net.core.rmem_max=8388608 | sudo tee /etc/sysctl.d/60-soranet-relay.conf
+   sudo sysctl --system
+   ```
+   `UdpRcvbufErrors` of `nstat -az` counts the dropped packets of the host.
+7. Reload the systemd daemon, enable the unit, and start the service:
    ```
    sudo systemctl daemon-reload
    sudo systemctl enable soranet-relay
    sudo systemctl start soranet-relay
    ```
-7. Confirm the QUIC listener is reachable, query the loopback admin endpoint
+8. Confirm the QUIC listener is reachable, query the loopback admin endpoint
    with its bearer token, and monitor logs via
    `journalctl -u soranet-relay`.
 
@@ -297,10 +310,17 @@ If the clock is correct now and the lead is too long to wait for:
 2. Wait for the longest lifetime of the credentials in the named store:
    `pow.max_future_skew_secs` for the ticket store, `pow.token.max_ttl_secs` plus
    `pow.token.clock_skew_secs` for the token store, `vpn.lease_secs` for the VPN
-   helper-ticket ledger, two minutes for both Kaigi stores. After that, no
-   credential that the store has seen can be used again.
+   helper-ticket ledger, two minutes for both Kaigi stores, 15 minutes for the
+   private-read ticket ledger. After that, no credential that was made with the right
+   clock can be used a second time.
 3. Move the store and its `.lock` file away, and start the relay. It creates an
-   empty store.
+   empty store. For the private-read ticket ledger, move everything in
+   `private_read.state_path` away, because the relay enrolls only in an empty folder.
+
+A credential that was made while the clock was wrong becomes valid when that time comes.
+The new store does not know it, so whoever kept it can use it once more. If you cannot
+accept this, wait until the old time is reached, or replace what the credentials are bound
+to: the issuer key for tokens, the identity of the relay for tickets.
 
 Do not do this with `vpn.receipt_spool_dir`. It holds money: the relay continues
 or settles the open VPN sessions from these files, and the operator is paid with
@@ -313,7 +333,8 @@ The relay checks before each use that a store is still its own file. A hard
 link, `chown`, `chmod` or a security relabel of a store or its `.lock` file makes
 that check fail, and the relay then refuses all clients until a restart. Exclude
 the stores from hard-link backups. `soranet_admission_faults_total` counts the
-refused clients, and `dashboards/alerts/soranet_relay_rules.yml` has the alert.
+refused clients, `soranet_private_read_ledger_faults_total` those of the private-read
+service, and `dashboards/alerts/soranet_relay_rules.yml` has an alert for each.
 A restored old copy of a store would allow replays, so a backup has no use.
 
 ## Using the Kubernetes manifests
@@ -420,7 +441,8 @@ if another owner is active. Before applying it:
    co-located scraper/proxy that reads the bearer token, talks to
    `127.0.0.1:9090`, and exposes metrics over an authenticated encrypted
    transport.
-7. Apply the manifest:
+7. Set `net.core.rmem_max` to 8,388,608 on the nodes that run the relay, as described
+   for the systemd unit. A pod cannot set it. Then apply the manifest:
    ```
    kubectl apply -f kubernetes/soranet-relay.yaml
    ```
@@ -467,7 +489,7 @@ Both sides check each other before the first session byte:
 
 | Relay setting | Backend setting | Value |
 |---|---|---|
-| `vpn.backend_endpoint` | `SORANET_VPN_BACKEND_ENDPOINT` | `unix:` and the absolute socket path; the backend's default is `unix:/run/sora-vpn-backend.sock` |
+| `vpn.backend_endpoint` | `SORANET_VPN_BACKEND_ENDPOINT` | `unix:` and the absolute socket path; the default of both is `unix:/run/sora-vpn-backend.sock` |
 | `vpn.backend_bootstrap_secret_path` | `SORANET_VPN_BACKEND_BOOTSTRAP_SECRET_PATH` | File with the same 64 lowercase hexadecimal characters and nothing else |
 | `vpn.backend_expected_uid`, `vpn.backend_expected_gid` | `SORANET_VPN_BACKEND_ALLOWED_UID`, `SORANET_VPN_BACKEND_ALLOWED_GID` | Each side names the user and group of the other |
 
@@ -478,10 +500,40 @@ to it.
 
 The backend creates the socket with its own user and group and mode `0660`. The
 relay account must therefore be a member of the backend's group, or the backend
-must run with a group of which the relay account is a member (for example systemd
-`Group=soranet`). Otherwise the relay cannot open the socket, and every session
-ends with an unavailable backend. The two `allowed` and `expected` settings compare
+must run with a group of which the relay account is a member, as the unit below does.
+Otherwise the relay cannot open the socket, and every session ends with an
+unavailable backend. The two `allowed` and `expected` settings compare
 the primary group of the other process; they give no access to the socket.
+
+### Install the backend
+
+`systemd/sora-vpn-backend.service` runs the backend as root, but only with the rights
+that the network needs. Prepare the host as described below, then install:
+
+```bash
+sudo install -m 0755 sora-vpn-backend /usr/local/bin/
+sudo install -m 0644 systemd/sora-vpn-backend.service /etc/systemd/system/
+sudo install -d -m 0755 /etc/soranet/vpn-backend
+sudo install -m 0600 systemd/vpn-backend.env.example /etc/soranet/vpn-backend/backend.env
+openssl rand -hex 32 | tr -d '\n' | sudo install -m 0600 /dev/stdin /etc/soranet/vpn-backend/bootstrap.secret
+sudo install -o soranet -g soranet -m 0400 /etc/soranet/vpn-backend/bootstrap.secret /etc/soranet/relay/secrets/vpn-bootstrap.secret
+```
+
+Write the numbers of the relay account into `backend.env`. In the relay configuration,
+set `vpn.backend_endpoint` to `unix:/run/sora-vpn-backend.sock`,
+`vpn.backend_bootstrap_secret_path` to the second secret file,
+`vpn.backend_expected_uid` to 0 and `vpn.backend_expected_gid` to the result of
+`id -g soranet`. Also set `vpn.receipt_spool_dir` and
+`vpn.helper_ticket_replay_store_path` as described under
+[Keep the settlement records](#keep-the-settlement-records). The default of the second
+one is a relative path, which the relay cannot create under systemd. Then start the
+backend and restart the relay:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now sora-vpn-backend
+sudo systemctl restart soranet-relay
+```
 
 ### Prepare the backend host
 
@@ -490,12 +542,18 @@ the primary group of the other process; they give no access to the socket.
 - IPv4 and IPv6 are both served by default. A host without an IPv6 default route
   must start the backend with `--ipv6-forward=false`. The kernel needs IPv6 in any
   case, because every tunnel has an IPv6 address; `ipv6.disable=1` does not work.
-- The kernel needs the iptables matches `conntrack` and `connlimit` (module
-  `xt_connlimit`). Without them the backend refuses to start.
-- Set `net.netfilter.nf_conntrack_max` to at least 262,144. Each client address may
-  have 512 connections at a time, so 128 sessions with IPv4 and IPv6 fill at most
-  half of that table. With a smaller table, a few clients can keep everybody else,
-  also other services of the host, from opening connections.
+- The kernel needs the iptables matches `conntrack`, `limit` and `connlimit` (module
+  `xt_connlimit`). Without them the backend refuses to start or to serve a session.
+- Set `net.netfilter.nf_conntrack_max` to at least 1,048,576 and
+  `net.netfilter.nf_conntrack_buckets` to at least 262,144. Each client address may
+  have 512 connections open at a time and open 512 at once and 16 per second after
+  that. The kernel keeps a closed connection for two minutes, so 128 sessions with IPv4
+  and IPv6 fill at most three quarters of that table. With a smaller table, a few
+  clients can keep everybody else, also other services of the host, from opening
+  connections. The same follows if you raise
+  `net.netfilter.nf_conntrack_tcp_timeout_time_wait` above 120. The backend searches
+  the table at the start and end of each session. With too few buckets a full table
+  makes that take longer than the 10 seconds that a command has.
 - If the host learns its IPv6 default route from router advertisements, set
   `accept_ra=2` for that interface. Otherwise the kernel drops the route as soon
   as forwarding is on, so the backend refuses to start.
@@ -515,12 +573,20 @@ exits can share one ledger without conflicts.
 
 ### Watch and recover the backend
 
+The backend checks every minute that its firewall chains, the forwarding settings and the
+default interfaces are still those of its start. A reload of the firewall
+(`systemctl restart nftables`) or a new uplink changes them. The backend then ends with an
+error that names the change, and systemd starts it again, which sets everything up. Until
+then clients stay connected but reach nothing, so restart the backend yourself after such
+a change.
+
 A stopped backend restores the forwarding settings and removes its firewall
 chains. After a crash, the next start does the same before it accepts a session.
 Until then the leftover chains keep refusing tunnel traffic. When the backend
 restarts, clients reconnect and keep their sessions.
 
-The restored forwarding settings are those from before the backend started. If other
+The restored forwarding settings are those from before the backend started. This includes
+`net.ipv4.conf.all.accept_redirects`, which the kernel changes together with forwarding. If other
 software on the host needs forwarding, for example for containers, enable it in
 `/etc/sysctl.d` before the backend starts. Otherwise a stop of the backend also ends
 the forwarding of that software.
@@ -547,7 +613,9 @@ of any of them. Its traffic stays blocked until the ticket expires. Therefore:
    has no ticket yet gets the whole fee back after the grace time.
 2. Wait `network.soranet_vpn.lease_secs`, 10 minutes by default. Every lease ends by
    then, because its time counts from the quote. When `vpn.receipt_spool_dir` has no
-   `.vpn-settlement-live-*.wal` file any more, the relay has settled all sessions.
+   `.vpn-settlement-live-*.wal` file any more, the relay has settled all sessions. If one
+   stays, look in the log for `a paid VPN session has no valid receipt`: the relay cannot
+   settle that session and keeps its record for you.
 3. Rotate the snapshot, the certificate and the TLS identity on the relay, and the
    guard directory of the Torii nodes. Restart both and enable the offer again.
 
@@ -557,7 +625,8 @@ A restart with the same trust needs none of this.
 
 Create a private directory with mode `0700` for `vpn.receipt_spool_dir`, for
 example `/var/spool/soranet/vpn-receipts`. A relay with VPN service does not start
-without it. Keep it and `vpn.helper_ticket_replay_store_path` on storage that
+without it. With the systemd unit, also allow the relay to write there
+(`ReadWritePaths=/var/spool/soranet`). Keep it and `vpn.helper_ticket_replay_store_path` on storage that
 survives restarts, and never restore either of them from a backup.
 
 - **During a session** the directory holds one `.vpn-settlement-live-*.wal` file
@@ -706,7 +775,9 @@ Persistence surfaces to wire into your ops pipelines:
   `compliance.pipeline_spool_dir` for shipper automation. The relay refuses a
   circuit, an exit route or a bandwidth proof whose record is not on disk in
   time, so a full or failed disk stops new work. Alert on
-  `soranet_compliance_records_lost_total`.
+  `soranet_compliance_records_lost_total`. Of refusals, which strangers can cause
+  without limit, the log takes 512 at once and then one per second. The others are in
+  that counter, and the log states how many are missing.
 - Incentive snapshots can be enabled via `incentives.enable` and are written
   as Norito `.to` payloads under `incentives.spool_dir`. **Set this path**, for
   example to `/var/lib/soranet-relay/incentives`. The default `artifacts/incentives`

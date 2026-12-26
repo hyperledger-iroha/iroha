@@ -572,6 +572,7 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
   const inputs = Object.keys(result.metafile.inputs);
   for (const owner of [
     "dist/anonymousBallot.js",
+    "dist/kaigiStaleStateV1.js",
     "dist/sccpRead.js",
     "dist/toriiCompatibility.js",
     "dist/toriiErrorEnvelope.js",
@@ -580,7 +581,7 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
   ]) {
     assert.ok(inputs.includes(owner), owner);
   }
-  assert.equal(inputs.length, 176);
+  assert.equal(inputs.length, 177);
   assertSplitByteInventory(result, metrics);
   assert.deepEqual(metrics.lazyChunks.map(({ specifier }) => specifier), [
     "./sumeragiTyped.js",
@@ -624,13 +625,15 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    ["toriiClient.js", { modules: 204 }],
+    // Three Kaigi V1 modules, and the governance reads that toriiOptional.js defers.
+    ["toriiClient.js", { modules: 208 }],
     // Game payouts also validate the destination's native account and controller.
     ["transactionCodec.js (browser)", { modules: 112 }],
     ["nexusApp.js (browser)", { modules: 126 }],
     // The 50-byte account ID codec (accountIdCommitment.js and Noble's BLAKE2)
-    // replaces accountId.js and blake2b.js in the canonical-request graph.
-    ["canonicalRequest.js (browser)", { modules: 55 }],
+    // replaces accountId.js and blake2b.js in the canonical-request graph, and
+    // kaigiStaleStateV1.js recognises a stale signed Kaigi call.
+    ["canonicalRequest.js (browser)", { modules: 56 }],
   ]);
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {
@@ -714,20 +717,20 @@ test("bundle targets retain canonical module ownership and accurate byte invento
       ]) {
         assert.ok(Object.hasOwn(result.metafile.inputs, owner), owner);
       }
-      const replicationInput = Object.keys(result.metafile.inputs).filter((input) =>
-        /(?:^|[/\\])sorafsReplicationResponses\.js$/u.test(input),
-      );
-      assert.equal(replicationInput.length, 1, "replication responses retain one owner");
-      const includesReplication = (outputs) => outputs.some((output) =>
-        Object.hasOwn(result.metafile.outputs[output].inputs, replicationInput[0]),
-      );
-      assert.equal(includesReplication(splitMetrics.eagerOutputs), false,
-        "replication response validation must remain outside the eager Torii graph");
       const optional = splitMetrics.lazyChunks.find(({ specifier }) =>
         specifier === "./toriiOptional.js");
       assert.ok(optional, "the existing optional closure must remain audited");
-      assert.equal(includesReplication(optional.outputs), true,
-        "replication responses belong to the existing audited optional closure");
+      for (const name of ["sorafsReplicationResponses.js", "governanceReadsV1.js"]) {
+        const owners = Object.keys(result.metafile.inputs).filter((input) =>
+          input.split(/[/\\]/u).at(-1) === name);
+        assert.equal(owners.length, 1, `${name} retains one owner`);
+        const includes = (outputs) => outputs.some((output) =>
+          Object.hasOwn(result.metafile.outputs[output].inputs, owners[0]));
+        assert.equal(includes(splitMetrics.eagerOutputs), false,
+          `${name} must remain outside the eager Torii graph`);
+        assert.equal(includes(optional.outputs), true,
+          `${name} belongs to the existing audited optional closure`);
+      }
       const emitsFullBls = Object.values(result.metafile.outputs).some(({ inputs }) =>
         Object.entries(inputs).some(([input, { bytesInOutput }]) =>
           input.includes("@noble/curves") && input.includes("bls12-381") && bytesInOutput > 0,

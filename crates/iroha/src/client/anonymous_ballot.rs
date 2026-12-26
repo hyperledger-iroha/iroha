@@ -1,6 +1,7 @@
 //! Client paths of the anonymous Parliament family (`specs/parliament_private_ballot_design.md`
-//! sections 6 and 12.3, slice 5). Use a dedicated connection for the two public whole-record
-//! reads and ballot submission, separate from the account-authenticated instruction drafts.
+//! sections 6 and 12.3, slice 5). Each public whole-record read and ballot submission uses
+//! a fresh transport, separate from the account-authenticated instruction drafts. Custom
+//! backends must implement [`crate::http::HttpTransport::isolated_ballot_transport`].
 //!
 //! A ballot is submitted with **none** of this client's configured headers: no API token, no
 //! canonical account authentication, no witness and no caller correlation header. The client
@@ -169,8 +170,8 @@ impl Client {
 
     fn public_ballot_request(&self, method: HttpMethod, url: Url) -> Result<DefaultRequestBuilder> {
         Self::validate_anonymous_ballot_endpoint(&self.torii_url)?;
-        let builder =
-            DefaultRequestBuilder::new(method, url).with_transport(self.http_transport.clone());
+        let transport = self.http_transport.isolated_ballot_transport()?;
+        let builder = DefaultRequestBuilder::new(method, url).with_transport(transport);
         Ok(if self.torii_request_timeout.is_zero() {
             builder
         } else {
@@ -337,6 +338,43 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("credential-free"));
             assert!(!err.to_string().contains("peer.example"));
+        }
+    }
+
+    #[test]
+    fn public_ballot_routes_refuse_an_account_only_transport_before_dispatch() {
+        use crate::http::{HttpTransport, TransportFuture, TransportRequest};
+
+        #[derive(Debug)]
+        struct AccountOnly;
+        impl HttpTransport for AccountOnly {
+            fn send_blocking(&self, _: TransportRequest) -> Result<Response<Vec<u8>>> {
+                panic!("ballot reached the account pool")
+            }
+
+            fn send(&self, _: TransportRequest) -> TransportFuture<'_> {
+                panic!("ballot reached the account pool")
+            }
+        }
+
+        let client = client_with_base_url("https://mock.local/".parse().unwrap())
+            .to_builder()
+            .http_transport(std::sync::Arc::new(AccountOnly))
+            .build()
+            .unwrap();
+        for error in [
+            client
+                .submit_anonymous_ballot(&envelope(*client.network_id()))
+                .unwrap_err(),
+            client
+                .anonymous_ballot_board(&BallotScopeV1::new([7; 64]))
+                .unwrap_err(),
+            client
+                .anonymous_parliament_attempt(&GovernanceAttemptId::new([2; 32]))
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("cannot isolate"));
+            assert!(!error.is::<AnonymousBallotPeerUnavailable>());
         }
     }
 

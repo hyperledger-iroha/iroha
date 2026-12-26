@@ -3,7 +3,7 @@
 This template provides:
 
 - `frontend/` Vue3 SPA (Vite).
-- `api/server.mjs` deterministic challenge-signature auth (`/api/auth/challenge|login|logout|me`).
+- `api/server.mjs` local development server with challenge-signature auth (`/api/auth/challenge|login|logout|me`).
 - Replay protection with single-use challenges persisted under `/state/auth/challenges`.
 - Shared session handles persisted under `/state/auth/sessions` with signed `session` cookies.
 - Soracloud manifests at the parent init directory (`container_manifest.json`, `service_manifest.json`).
@@ -33,6 +33,12 @@ npm run dev:frontend
   mode and fails closed unless `globalThis.__soracloudSharedStateAdapter` is
   provided by the host runtime. Set `AUTH_REQUIRE_EXTERNAL_SHARED_STATE=0` only
   for local single-replica development.
+
+## Write the API contract
+
+The manifests run the API as an IVM contract, and this template does not contain
+that contract. `api/server.mjs` is a Node server for local development only. Write
+the contract and compile it to `build/webapp-api.to` before you deploy.
 
 ## Deploy API service on Soracloud
 

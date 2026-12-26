@@ -2977,11 +2977,9 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let network_id = network_id("reputation-runtime-test");
         let trust_policy = trust_policy();
-        let config = config(
-            temp.path().to_path_buf(),
-            &network_id,
-            trust_policy.as_ref(),
-        );
+        let state_dir = temp.path().canonicalize().unwrap().join("reputation");
+        iroha_fs::PrivateDirectory::open_or_create(&state_dir).unwrap();
+        let config = config(state_dir, &network_id, trust_policy.as_ref());
         let runtime_dependencies = dependencies(
             &config,
             &network_id,

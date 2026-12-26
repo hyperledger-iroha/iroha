@@ -41,7 +41,7 @@ impl RelayRuntime {
         let listen_addr = self.config.listen_addr()?;
         let admin = self.bind_admin().await?;
         let reads = private_read::start(&self.config, Arc::clone(self.metrics.private_read()))?;
-        let endpoint = Endpoint::server(self.server_config.clone(), listen_addr)
+        let endpoint = crate::udp_socket::listen(self.server_config.clone(), listen_addr)
             .map_err(|error| RelayError::Quic(error.to_string()))?;
         let listen = endpoint
             .local_addr()

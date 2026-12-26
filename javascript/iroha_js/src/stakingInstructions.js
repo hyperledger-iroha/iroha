@@ -7,10 +7,9 @@ import {
   validateValidatorStakingPreparationV1,
 } from "./norito.js";
 import { exactStakingInstructionJson, parseStakingInstructionJson } from "./noritoStakingCodecs.js";
-import { NumericV1 } from "./numericV1.js";
 
 // Reserved registration and bond metadata; see `DelegationTerms` in iroha_data_model.
-const DELEGATION_LIMIT = "delegation_limit_xor_minor";
+const RETIRED_DELEGATION_LIMIT = "delegation_limit_xor_minor";
 const OPERATOR_COMMISSION = "operator_commission_bps";
 const PIN_TERMS = ["networkId", "networkPrefix", "xorAssetDefinitionId", "laneId"];
 const PRECONDITIONS = Object.freeze({ registration: "Registration", bond: "Bond", unbond: "Unbond" });
@@ -105,46 +104,31 @@ function claimPlanJson(plan, prefix) {
   };
 }
 
-function exactInteger(value, minimum, maximum, context) {
-  if (!(typeof value === "bigint" || (typeof value === "number" && Number.isSafeInteger(value)))) {
-    throw new TypeError(`${context} must be a bigint or a safe integer`);
-  }
-  const integer = BigInt(value);
-  if (integer < minimum || integer > maximum) throw new RangeError(`${context} is out of range`);
-  return integer;
-}
-
-function delegationTerms(delegation, label) {
+function operatorCommission(delegation, label) {
   if (delegation === undefined || delegation === null) return null;
   const keys = typeof delegation === "object" ? Reflect.ownKeys(delegation) : [];
-  if (keys.length !== 2 || !keys.includes("limitXorMinor") || !keys.includes("commissionBps")) {
-    throw new TypeError(`${label} delegation must contain exactly limitXorMinor and commissionBps`);
+  if (keys.length !== 1 || keys[0] !== "commissionBps") {
+    throw new TypeError(`${label} delegation must contain only commissionBps`);
   }
-  return {
-    limit: exactInteger(delegation.limitXorMinor, 1n, (1n << 64n) - 1n, `${label} delegation.limitXorMinor`),
-    commission: exactInteger(delegation.commissionBps, 0n, 9_999n, `${label} delegation.commissionBps`),
-  };
+  const value = delegation.commissionBps;
+  if (!(typeof value === "bigint" || (typeof value === "number" && Number.isSafeInteger(value)))) {
+    throw new TypeError(`${label} delegation.commissionBps must be a bigint or a safe integer`);
+  }
+  if (value < 0 || value > 10_000) {
+    throw new RangeError(`${label} delegation.commissionBps is out of range`);
+  }
+  return Number(value);
 }
 
-function signedMetadata(metadata, delegation, label) {
+function signedMetadata(metadata, commission, label) {
   const values = metadata ?? {};
   if (typeof values !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(values))) {
     throw new TypeError(`${label} metadata must be a plain object`);
   }
-  if (Object.hasOwn(values, DELEGATION_LIMIT) || Object.hasOwn(values, OPERATOR_COMMISSION)) {
-    throw new TypeError(`${label} metadata cannot restate delegation terms; pass delegation`);
+  if (Object.hasOwn(values, RETIRED_DELEGATION_LIMIT) || Object.hasOwn(values, OPERATOR_COMMISSION)) {
+    throw new TypeError(`${label} metadata cannot contain reserved delegation fields`);
   }
-  return delegation === null ? { ...values } : {
-    ...values,
-    [DELEGATION_LIMIT]: delegation.limit,
-    [OPERATOR_COMMISSION]: delegation.commission,
-  };
-}
-
-// Mirrors `DelegationTerms::covers`: the limit counts 10^-9 XOR.
-function delegationCovers(delegation, amount) {
-  const { mantissa, scale } = NumericV1.decodeQuantityJson(amount);
-  return mantissa * 1_000_000_000n <= delegation.limit * 10n ** BigInt(scale);
+  return commission === null ? { ...values } : { ...values, [OPERATOR_COMMISSION]: commission };
 }
 
 // Detach the instruction from the preparation and check that its exact JSON text is signable.
@@ -153,13 +137,12 @@ function finish(name, payload) {
   return parseStakingInstructionJson(json, name);
 }
 
-/** Build a direct validator registration from its authenticated preparation. */
+/** Register for self-stake only unless the validator publishes a commission, including zero. */
 export function buildRegisterPublicLaneValidatorInstruction(prepared, terms) {
   const label = "RegisterPublicLaneValidator";
   requireTerms(terms, ["validator", "peerId", "initialStake"], ["delegation", "metadata"], label);
   const validator = accountTerm(terms, "validator", label);
-  const delegation = delegationTerms(terms.delegation, label);
-  const metadata = signedMetadata(terms.metadata, delegation, label);
+  const metadata = signedMetadata(terms.metadata, operatorCommission(terms.delegation, label), label);
   const bound = bindPreparation(prepared, "registration", terms, {
     validator: ["validator", validator],
     peer_id: ["peerId", { public_key: terms.peerId }],
@@ -182,31 +165,27 @@ export function buildRegisterPublicLaneValidatorInstruction(prepared, terms) {
 /**
  * Build a self-bond or a nomination from its authenticated preparation.
  *
- * A nomination signs the validator's exact delegation terms, which must cover the
- * amount. A self-bond cannot restate them.
+ * A nomination signs the validator's exact commission. A self-bond omits it.
  */
 export function buildBondPublicLaneStakeInstruction(prepared, terms) {
   const label = "BondPublicLaneStake";
   requireTerms(terms, ["validator", "staker", "amount"], ["delegation", "metadata"], label);
   const validator = accountTerm(terms, "validator", label);
   const staker = accountTerm(terms, "staker", label);
-  const delegation = delegationTerms(terms.delegation, label);
-  if (staker === validator && delegation !== null) {
+  const commission = operatorCommission(terms.delegation, label);
+  if (staker === validator && commission !== null) {
     throw new TypeError("a self-bond cannot change the registered delegation terms");
   }
-  if (staker !== validator && delegation === null) {
+  if (staker !== validator && commission === null) {
     throw new TypeError("a nomination requires the validator's exact delegation terms");
   }
-  const metadata = signedMetadata(terms.metadata, delegation, label);
+  const metadata = signedMetadata(terms.metadata, commission, label);
   const bound = bindPreparation(prepared, "bond", terms, {
     validator: ["validator", validator],
     staker: ["staker", staker],
     amount: ["amount", terms.amount],
   }, label);
   const { amount } = bound.request.operation.value;
-  if (delegation !== null && !delegationCovers(delegation, amount)) {
-    throw new RangeError("the nomination exceeds the signed delegation limit");
-  }
   return finish(label, {
     lane_id: bound.request.lane_id,
     validator,

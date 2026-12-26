@@ -6,7 +6,7 @@ addition `iroha.kaigi.sessions.v1` creates its calls in typed tables instead
 ([kaigi_sessions.md](kaigi_sessions.md)). The proofs, identities, governed keys, admission
 rules and relay registry in this document apply to both.
 
-Core, model and SDK integration is being validated; the source changes
+Kaigi's Core, model and SDK tests pass in local diagnostics, which
 are not a deployment qualification. Current evidence and outstanding release
 gates are recorded in [privacy_first_release_closure.md](privacy_first_release_closure.md).
 
@@ -326,8 +326,7 @@ stream's `relay_manifest_updated`, then re-read the manifest from the call view.
 
 The [SoraNet route](soranet/kaigi_over_soranet.md) for typed calls goes through one exit
 relay and has its own credentials. Nothing consumes the relay keys or multi-hop manifests of
-this registry. Three-hop interoperability and transport recovery remain to be
-qualified with that work. Circuit
+this registry, so no route over several relays exists. Circuit
 and SDK unit results do not establish relay anonymity, hardware parity, an
 external cryptographic audit, pricing/settlement assurance, or four-validator
 release readiness. These gates remain open until their concrete evidence is

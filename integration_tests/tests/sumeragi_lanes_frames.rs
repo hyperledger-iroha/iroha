@@ -29,7 +29,10 @@ use iroha_core::{
     },
 };
 use iroha_fs::FileIdentity;
-use iroha_sumeragi::types::{Hash32, HeightConfig};
+use iroha_sumeragi::{
+    availability::SourceConfig,
+    types::{Hash32, HeightConfig},
+};
 
 /// Memory for reading back one small fixture frame at a time.
 const READ_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -69,8 +72,8 @@ impl AvailabilitySchedule for PinnedLane {
     fn height_config(
         &self,
         _height: u64,
-    ) -> Result<Option<HeightConfig>, ExecutionAttemptError<io::Error>> {
-        Ok(Some(self.config.clone()))
+    ) -> Result<Option<SourceConfig>, ExecutionAttemptError<io::Error>> {
+        Ok(Some(self.config.clone().into()))
     }
 }
 

@@ -270,7 +270,7 @@ fn bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity() 
 }
 
 #[test]
-fn bond_preparation_counts_pending_nominations_only_toward_capacity() {
+fn pending_only_nomination_keeps_its_slot_but_does_not_meet_the_floor() {
     let (chain, _, escrow) =
         signed_incumbent_with_limits(delegation_fixture_terms(), 0, nonzero!(2_u32));
     let state = chain.state();
@@ -315,9 +315,8 @@ fn bond_preparation_counts_pending_nominations_only_toward_capacity() {
     }
     let err = prepare(&tx, "0.5").unwrap_err();
     assert!(err.to_string().contains("minimum nomination"), "{err}");
-    prepare(&tx, "1").expect("the signed ceiling is inclusive");
-    // The pending-only share still owns the last slot. A different staker
-    // cannot spend the same one XOR of monetary headroom on a new position.
+    prepare(&tx, "1").expect("the minimum is inclusive");
+    // The pending-only share still owns the last slot.
     let newcomer = stake_index_demand_account(83);
     Register::account(Account::new(newcomer.clone()))
         .execute(&staker, &mut tx)
@@ -338,8 +337,7 @@ fn bond_preparation_counts_pending_nominations_only_toward_capacity() {
         );
     };
     assert_full(&tx);
-    let err = prepare(&tx, "1.000000001").unwrap_err();
-    assert!(err.to_string().contains("signed capacity"), "{err}");
+    prepare(&tx, "11").expect("an existing nominator can bond its full available balance");
     assert_eq!(
         tx.world.assets.get(&source).unwrap().as_ref(),
         &Quantity::from(11_u64)

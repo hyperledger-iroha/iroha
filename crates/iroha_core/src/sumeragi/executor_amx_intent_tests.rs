@@ -276,8 +276,7 @@ fn original_paid_intent_namespace_refusal_retains_both_buffers_and_exact_commit_
         worker.prepare(&block, &qc).unwrap();
         blocks.append(&block, &qc).unwrap();
         let directory = chain.kura().store_root().join("native-contexts");
-        let hidden = directory.with_extension("original-held");
-        fs::rename(&directory, &hidden).unwrap();
+        let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&directory);
         assert!(worker.commit(&block, &qc).is_err());
         for _ in 0..2 {
             let source = &worker.pending_commit.as_ref().unwrap().native_contexts;
@@ -290,7 +289,7 @@ fn original_paid_intent_namespace_refusal_retains_both_buffers_and_exact_commit_
             assert!(worker.commit(&block, &qc).is_err());
             assert_eq!(worker.applied.0, block.header().height - 1);
         }
-        fs::rename(&hidden, &directory).unwrap();
+        unavailable.restore();
         worker.commit(&block, &qc).unwrap();
         assert!(worker.pending_commit.is_none());
         assert_eq!(fs::read(&target).unwrap(), expected);
@@ -323,10 +322,9 @@ fn original_paid_intent_commit_repetition_and_archive_reopen_are_create_only_and
         // Retain the actual committed publication across a real archive refusal. Successful
         // acknowledgement retires these buffers; it must not leave a second live owner.
         let directory = chain.kura().store_root().join("native-contexts");
-        let hidden = directory.with_extension("reopen-original-held");
-        fs::rename(&directory, &hidden).unwrap();
+        let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&directory);
         assert!(worker.commit(&block, &qc).is_err());
-        fs::rename(&hidden, &directory).unwrap();
+        unavailable.restore();
         let original = &worker.pending_commit.as_ref().unwrap().native_contexts;
         assert_eq!(
             original.prepared_intent_bytes().unwrap().as_ptr(),

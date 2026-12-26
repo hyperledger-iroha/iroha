@@ -346,8 +346,9 @@ impl PrivateSettlementToriiRuntimeV1 {
     /// This retains the supplied node signers and validates local store custody;
     /// it does not authorize a settlement request. Request admission separately
     /// checks the selected native profile and the exact committed resource policy.
-    /// Emergency Fast startup and native ML-DSA consensus both withhold
-    /// this BLS-only protocol's store and signers, even if supplied.
+    /// Emergency Fast startup withholds the store and signers, even if
+    /// supplied. Signers of either committee suite (BLS-normal or ML-DSA-65)
+    /// are accepted.
     pub(crate) fn open(
         state: &iroha_core::state::State,
         kura_root: &std::path::Path,
@@ -501,6 +502,28 @@ mod runtime_startup_tests {
                 "Emergency Fast must not create the durable sidecar store"
             );
         }
+    }
+
+    #[test]
+    fn empty_reconciliation_page_needs_only_the_published_height() {
+        let state = state();
+        let expected = state.committed_height() as u64;
+        std::thread::scope(|scope| {
+            state.with_held_header_for_reader_test(|_| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let state = &state;
+                scope.spawn(move || {
+                    let result =
+                        snapshot_private_settlement_reconciliation_work_v1(state, Vec::new())
+                            .map(|(height, work)| (height, work.len()));
+                    let _ = tx.send(result);
+                });
+                assert_eq!(
+                    rx.recv_timeout(std::time::Duration::from_secs(5)),
+                    Ok(Ok((expected, 0)))
+                );
+            });
+        });
     }
 
     #[test]
@@ -1216,6 +1239,21 @@ fn snapshot_private_settlement_reconciliation_work_v1(
     (u64, Vec<PrivateSettlementReconciliationWorkV1>),
     PrivateSettlementReconciliationFailureV1,
 > {
+    // An empty page still needs a published height for pruning. Avoid
+    // acquiring every World table on each idle reconciliation tick.
+    if candidates.is_empty() {
+        match state.try_published_block_hashes() {
+            Ok(hashes) => {
+                let height = u64::try_from(hashes.len())
+                    .map_err(|_| PrivateSettlementReconciliationFailureV1::HeightUnavailable)?;
+                return Ok((height, Vec::new()));
+            }
+            // The page already runs on a blocking worker. Keep the original
+            // stable-view wait when publication is in progress.
+            Err(iroha_core::state::StateViewError::Busy(_)) => {}
+            Err(_) => return Err(PrivateSettlementReconciliationFailureV1::HeightUnavailable),
+        }
+    }
     let view = state.view();
     let authoritative_height = u64::try_from(view.height())
         .map_err(|_| PrivateSettlementReconciliationFailureV1::HeightUnavailable)?;
@@ -4018,11 +4056,11 @@ mod tests {
             mk_native_app_state_for_tests_with_world, world_with_account,
         };
         use iroha_core::state::{parameter_cell_block_for_testing, set_parameter_cell_for_testing};
-        use iroha_crypto::{Signature, bls_normal_aggregate_signatures};
         use iroha_data_model::{
             crypto_admission_policy::CryptoAdmissionPolicyV1,
             nexus::{
                 PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseCertificateV1,
+                PrivateSettlementQuorumSignatureV1,
                 private_settlement_required_continuation_bytes_v1,
             },
             parameter::{Parameter, system::TransactionParameter},
@@ -4071,19 +4109,15 @@ mod tests {
                 expiry_height: manifest.expiry_height,
             };
             let preimage = body.signature_preimage().unwrap();
-            let signatures = keys[..3]
-                .iter()
-                .map(|key| Signature::try_new(key.private_key(), &preimage).unwrap())
-                .collect::<Vec<_>>();
-            let signatures = signatures
-                .iter()
-                .map(Signature::payload)
-                .collect::<Vec<_>>();
             certificates.push(PrivateSettlementPhaseCertificateV1 {
                 body,
                 authority_catalog_index: leg.ordinal,
                 signers_bitmap: 0b0111,
-                aggregate_signature: bls_normal_aggregate_signatures(&signatures).unwrap(),
+                quorum_signature: PrivateSettlementQuorumSignatureV1::sign_by_members(
+                    [&keys[0], &keys[1], &keys[2]],
+                    &preimage,
+                )
+                .unwrap(),
             });
             authorities.push(authority);
         }
@@ -5818,7 +5852,10 @@ mod tests {
                 iroha_data_model::nexus::PrivateSettlementSidecarAvailabilityV1 {
                     body: material.availability_body,
                     signers_bitmap: 0,
-                    aggregate_signature: Vec::new(),
+                    quorum_signature:
+                        iroha_data_model::nexus::PrivateSettlementQuorumSignatureV1::BlsNormal(
+                            [0; 96].into(),
+                        ),
                 },
             ),
         };
@@ -6006,7 +6043,10 @@ mod tests {
                     },
                     authority_catalog_index: 0,
                     signers_bitmap: 0b0111,
-                    aggregate_signature: vec![0; 96],
+                    quorum_signature:
+                        iroha_data_model::nexus::PrivateSettlementQuorumSignatureV1::BlsNormal(
+                            [0; 96].into(),
+                        ),
                 },
             }
         };

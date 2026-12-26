@@ -1,4 +1,5 @@
 //! Native asset escrow instruction handlers.
+pub mod account_reads;
 pub(super) mod account_settlement;
 pub(crate) mod controlled;
 pub(crate) mod controlled_waterfall;
@@ -1271,7 +1272,9 @@ pub(crate) fn is_native_escrow_custody_asset(
                     record.asset_definition == *resolved_id.definition()
                         && record.custody == *resolved_id.account()
                 }))
-        || (!state_transaction.world.vpn_leases.is_empty()
+        // Every lease names a protocol account (`validate_static_vpn_quote`). Closed leases stay
+        // in the State, so other accounts must not pay for a walk through all of them.
+        || (resolved_id.account().class() == iroha_data_model::account::AccountClass::Protocol
             && state_transaction
                 .world
                 .vpn_leases
@@ -2922,6 +2925,7 @@ impl ValidQuery for FindAssetEscrowsByStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("escrow/account_reads_tests.rs");
     include!("escrow/native_capture_tests.rs");
     use crate::state::State;
     use iroha_data_model::{

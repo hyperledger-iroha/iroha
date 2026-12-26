@@ -13,11 +13,11 @@ from __future__ import annotations
 import struct
 import zlib
 from itertools import accumulate, repeat
-from operator import add, and_, floordiv, mul
+from operator import add, and_
 from pathlib import Path
 from typing import Tuple, Union
 
-from .image import Luma, Rgb
+from .image import Luma, Rgb, _rgb_luma
 
 __all__ = [
     "PNG_SIGNATURE",
@@ -169,19 +169,6 @@ def decode_png(data: bytes) -> Tuple[int, int, int, bytes]:
             raise ValueError("palette index out of range")
         return width, height, 3, b"".join(map(table.__getitem__, pixels))
     return width, height, bpp, pixels
-
-
-def _rgb_luma(width: int, height: int, pixels: bytes, channels: int) -> Luma:
-    r = pixels[0::channels]
-    g = pixels[1::channels]
-    b = pixels[2::channels]
-    weighted = map(
-        add,
-        map(add, map(mul, r, repeat(299)), map(mul, g, repeat(587))),
-        map(mul, b, repeat(114)),
-    )
-    luma = map(floordiv, map(add, weighted, repeat(500)), repeat(1000))
-    return Luma(width, height, bytes(luma))
 
 
 def png_to_luma(data: bytes) -> Luma:

@@ -220,8 +220,8 @@ directory withdraws the relay, its keys or its issuer, or if a publication was s
 
 `ReadConnector` needs the feature `private-read-quic`. A connection uses TLS 1.3 with the
 signed name, a trusted chain, the ALPN `soranet-read/1` and the signed key of the leaf
-certificate. Resumption, early data, reusable tokens, spin bits and datagrams are off, and
-the listener refuses a change of the peer address. A resolver answer with a disallowed
+certificate. Resumption, early data, reusable tokens, spin bits and datagrams are off at both
+ends, and the listener refuses a change of the peer address. A resolver answer with a disallowed
 address is refused as a whole. The first address is used once.
 
 Connections share one local UDP port, which links the circuits of one process at the guard.
@@ -248,7 +248,7 @@ Every path is absolute.
 | `max_pending` | 32 | Of these, circuits without an accepted ticket |
 | `max_pending_per_source` | 8 | Pending circuits of one IPv4 address or IPv6 /64 |
 | `max_verifications` | 2 | Tickets verified at once, each with the approved puzzle memory |
-| `ticket_ledger_entries` | 8192 | Spent tickets kept until they expire |
+| `ticket_ledger_entries` | 65536 | Spent tickets kept until they expire. A full ledger refuses every client. 65536 is also the upper limit |
 | `poll_secs` | 5 | Interval between checks for a new directory or pin |
 | `drain_secs` | 30 | Time for open circuits after a stop request. The end of the service takes up to 6 seconds more |
 
@@ -261,9 +261,12 @@ directory, the relay does not start, because spent tickets would be valid again.
 identity needs one ledger, so two processes must not share an identity.
 
 A connection closes with code 0 after a complete exchange and with code 1 otherwise. The
-reason is always empty, so a peer cannot tell why it was refused. Logs and the three counters
-`soranet_private_read_{refused,completed,failed}_total` name no peer, neighbor relay, role or
-content. A log line names only a pin that the operator stored and that does not verify.
+reason is always empty, so a peer cannot tell why it was refused. Logs and the four counters
+`soranet_private_read_{refused,completed,failed,ledger_faults}_total` name no peer, neighbor
+relay, role or content. A log line names only a pin that the operator stored and that does not
+verify. `ledger_faults` counts tickets that the relay refused because its ledger is full or
+cannot be used. The service does not start if the ledger has seen a time that is more than
+30 seconds ahead of the clock.
 
 A source counts after it has shown that it receives at its address. An entry connection
 stays pending until the complete flight for the next relay has arrived. An inner one stays
@@ -272,6 +275,8 @@ pending until its ticket is accepted. These limits have known gaps:
 - A junk ticket costs its sender nothing and the relay one Argon2 evaluation. The limit per
   source bounds one network, not a distributed attacker.
 - A valid ticket can hold one of the circuits for 30 seconds.
+- Whoever solves enough puzzles fills the ticket ledger. With the default size and tickets that live for
+  300 seconds, this takes 218 puzzles a second, and 73 at the longest permitted life of 900 seconds.
 - A middle or exit relay sees the clients of one guard under one address. A guard with many
   honest clients can reach the limit.
 

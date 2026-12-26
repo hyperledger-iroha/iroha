@@ -9,6 +9,9 @@ and mean paired delta (ms per block and µs per transfer), the relative change, 
 pairs in which B was cheaper, and the exact two-sided sign-test p-value. Independently of
 the selected metric, compare signed block identity and report the elapsed execution and
 block budgets, with State and worker CPU where the host exposes thread snapshots.
+For settled full blocks from `--one-second`, also compare execution against the default
+four-validator fresh proposal hint and report how often the same block fits both budgets.
+These in-process observations do not measure network finality.
 
 Usage:
   scripts/transfer_pipeline_ab.py --a BIN_A --b BIN_B [--pairs 7] [--out DIR] [--metric M]
@@ -43,6 +46,8 @@ from pathlib import Path
 
 DEFAULT_BENCH_ARGS = ["--sizes", "2048", "--reps", "3", "--warmup", "512"]
 DERIVED_PREFIX = "derived:"
+# Sumeragi §9.1 with the four-validator localnet defaults, independent of cadence.
+FRESH_PROPOSAL_HINT_MS = min(4_000, 2_000 // 4)
 
 
 def load1() -> float:
@@ -158,7 +163,7 @@ def transfer_budgets(pairs: list[tuple[Path, Path]]) -> list[dict]:
                 pool.append(sum(ms for name, ms, _ in threads if name.startswith("pipeline-worker-")))
         # Missing snapshots cannot establish a zero cost. Never substitute the
         # calling thread's clock for the State thread that executed the block.
-        rows.append({
+        row = {
             "workload": workload, "n": n, "cadence_ms": cadence, "arm": arm,
             "blocks": len(blocks),
             "execute_us_per_transfer": statistics.median(wall) * 1000 / n,
@@ -169,7 +174,25 @@ def transfer_budgets(pairs: list[tuple[Path, Path]]) -> list[dict]:
             "within_50us": sum(ms * 1000 <= 50 * n for ms in wall),
             "within_cadence": sum(ms <= cadence for ms in path),
             "unsettled": sum(not r["settled"] for r in blocks),
-        })
+        }
+        if n == 20_000 and cadence == 1_000 and all(r["max_inputs"] == n for r in blocks):
+            settled = [
+                (elapsed, total)
+                for block, elapsed, total in zip(blocks, wall, path, strict=True)
+                if block["settled"]
+            ]
+            row["full_block"] = {
+                "settled": len(settled),
+                "proposal_hint_ms": FRESH_PROPOSAL_HINT_MS,
+                "max_execute_ms": max((elapsed for elapsed, _ in settled), default=None),
+                "max_block_path_ms": max((total for _, total in settled), default=None),
+                "within_hint": sum(elapsed <= FRESH_PROPOSAL_HINT_MS for elapsed, _ in settled),
+                "within_hint_and_cadence": sum(
+                    elapsed <= FRESH_PROPOSAL_HINT_MS and total <= cadence
+                    for elapsed, total in settled
+                ),
+            }
+        rows.append(row)
     if not rows:
         raise ValueError("no measured transfer blocks")
     return rows
@@ -190,6 +213,24 @@ def render_budgets(rows: list[dict]) -> str:
             f" {cpu} {row['other_path_ms']:>9.2f} {row['block_path_ms']:>10.2f}"
             f" {row['within_50us']:>4}/{count:<3} {row['cadence_ms']:>10}"
             f" {row['within_cadence']:>6}/{count:<3} {row['unsettled']:>9}"
+        )
+    full = [row for row in rows if "full_block" in row]
+    if full:
+        lines.extend([
+            "",
+            "Settled 20,000-transfer blocks (in-process only, 1,000 ms cadence)",
+            "workload  arm  settled  max exec ms  max path ms  fresh hint ms  <=hint  <=both",
+        ])
+    for row in full:
+        stats = row["full_block"]
+        count = stats["settled"]
+        prefix = f"{row['workload']:<9} {row['arm']:>3} {count:>8}"
+        if not count:
+            lines.append(f"{prefix}   no settled blocks")
+            continue
+        lines.append(
+            f"{prefix} {stats['max_execute_ms']:>12.2f} {stats['max_block_path_ms']:>12.2f}"
+            f" {stats['proposal_hint_ms']:>14} {stats['within_hint']:>7} {stats['within_hint_and_cadence']:>7}"
         )
     return "\n".join(lines)
 

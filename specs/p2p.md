@@ -77,8 +77,12 @@ consumer work, including retained gossip and supervised proxy work.
 
 Each direction admits up to eight outstanding Requests per semantic class.
 Sequence numbers start at one, increase without gaps and stop before `u64::MAX`.
-The sender counts each message on admission and may send the following Requests
-while waiting for the first Grant. The window includes the Data record being
+At peer admission the sender counts the canonical payload once. It computes
+the post queue charge including the outer envelope and keeps the inner frame
+length with the post. The stream checks that length against the negotiated
+and topic limits, then checks the actual encoded length before sealing.
+The sender may send the following Requests while waiting for the first
+Grant. The window includes the Data record being
 flushed. Only the head can occupy the class's encoded writer partition. The
 other posts keep their original admission leases. The sender encodes the head
 directly behind the Data header and nonce slot in the final record buffer.
@@ -115,7 +119,10 @@ of at most `floor(7L/8)` bytes before encryption. Its content size must equal
 message is independent. Restricted gossip, DA proposals, consensus traffic,
 Connect and proxy traffic stay raw.
 
-The sender starts each stream at zstd level 1 with a 16 KiB minimum.
+The sender starts each stream with a 16 KiB minimum. At 128 KiB and above,
+it uses zstd level −1 regardless of the timing hint. This reduces synchronous
+compression and expansion work when local scheduling delays inflate grant
+waits. It can increase wire bytes on bandwidth-limited links.
 It times one Low Request from scheduling until its exact authenticated
 Grant. The next Request scheduled after the measured Grant starts a new
 sample, even when older messages are still queued. Overlapping Requests
@@ -124,9 +131,9 @@ to the interval. It guides compression and credit requests on this stream.
 
 | Consecutive Low grant waits on this stream | Minimum frame | zstd level |
 |---|---:|---|
-| Two of at least 20 ms | 4 KiB | 1 |
+| Two of at least 20 ms | 4 KiB | −1 from 128 KiB, otherwise 1 |
 | Two of at most 4 ms | 16 KiB | −1 from 64 KiB, otherwise 1 |
-| All other cases | 16 KiB | 1 |
+| All other cases | 16 KiB | −1 from 128 KiB, otherwise 1 |
 
 A single observation outside the active range restores the default.
 Short waits favor lower codec CPU cost on large frames and can increase
@@ -143,11 +150,18 @@ The Request, Grant, charged-byte window, Topic cap and all retention leases
 use `L`. Only the authenticated Data header declares a shorter body. The
 reader checks its extent against the exact head grant before reading the
 ciphertext. It verifies the tag before expansion, checks the public gossip
-cap and expands into the grant's aligned scratch. The raw and decoded Topic
-must both be public `TxGossip`. Inner Norito frames and signatures are
-unchanged. The sender's two-body charge covers the wire and temporary output
-buffers. The native codec also uses transient workspace during a synchronous
-one-shot call on the executing worker. No codec state survives a call.
+cap and expands into the grant's aligned scratch. When the allocation is
+already aligned and exactly `L` bytes, the decoder initializes it directly.
+Otherwise the decoder receives an aligned slice of exactly `L` bytes. The
+raw and decoded Topic must both be public `TxGossip`. Inner Norito frames
+and signatures are unchanged.
+
+The sender keeps the raw record intact while compressing into the body slot
+of a second record. The second allocation, including its header, nonce and
+tag, fits in `L` bytes within the existing two-body charge. On success that
+allocation becomes the record for sealing. The native codec uses transient
+workspace during a synchronous one-shot call on the executing worker. No
+codec state survives a call.
 
 ### Credit for a run of isolated messages
 
@@ -212,16 +226,31 @@ the same 12-byte nonce, associated data and 16-byte tag. Both paths draw a fresh
 nonce when sealing and reject failed authentication before decoding. The feature
 changes neither the bytes negotiated by peers nor the requirement for TLS.
 
-The reader reserves space for the sealed body and its alignment padding only
-after matching the Data header to its grant. Each read appends the bytes received
-and stops at the current record boundary. A buffered record can complete in one
-scheduling turn. The parser retains at most 16 KiB of body storage between records.
+The reader requests the four-byte prefix and fixed-width header together,
+checking the declared width as soon as the prefix is complete. It reserves
+space for the sealed body and its alignment padding only after matching the
+Data header to its grant. Reads resume at the last completed offset and stop
+at the current record boundary. A fully buffered record can take two reads
+in one scheduling turn. For a fragmented body the reader can consume up to
+four ready fragments per turn. After the first fragment, a pending read
+immediately returns control to the scheduler. The parser retains at most
+16 KiB of body storage between records.
 
 The reader sends admitted messages directly to the network actor while the
 class queue has space. On the first full queue it starts a FIFO worker for
 that class and directs its later messages through the same worker for the rest
 of the connection. Other classes can continue independently. Teardown joins
 the workers before closing the connection's delivery producer fence.
+
+The actor can process up to four consecutive ready Low messages between
+explicit yields, capped by the peer post queue capacity. It still checks
+shutdown, drains priority queues and runs the fair selection for each
+message. A broadcast, higher-priority drain or empty Low queues end the run.
+
+The actor reuses the authenticated source encoding and process-local reply
+source key for deliveries on the same connection. Each delivery still binds
+its semantic target, exact connection and unique ordinal independently.
+Reconnecting creates a fresh cache, and relayed targets use their own encoding.
 
 All transport controls, including run grants, returns and Tail, use fixed,
 independently precharged cells. Remote Ping requests retain a two-token
@@ -230,9 +259,11 @@ retires the sole outstanding local probe without spending remote Ping credit.
 Unknown, duplicate and substituted Pongs fail. Grant/control progress never waits
 on a data credit it must release. One bounded record scheduler gives each high
 class two ranks and each low class one rank. Each scheduling pass tries a blocked
-class at most once. The stream registers before that pass so a concurrently
-released grant or delivered-message guard wakes it for another attempt. FIFO remains within each semantic
-source/class; ordinary work is serviced after its retained predecessor releases.
+class at most once. A stream with a grant candidate registers for capacity
+releases before attempting the reservation. A release during the attempt
+remains observable on the first poll. Once a write is scheduled, the stream
+stops waiting for capacity and resumes scheduling after the write completes.
+Each source and class keeps FIFO order.
 This removes application-backpressure blockage on an honest ordered stream. It
 cannot bypass earlier bytes that the sender/network never delivers.
 
@@ -638,8 +669,9 @@ trust_min_score = -20              # drop trust gossip at or below this score
 - `preauth_max_connections_per_ip` caps concurrent accepted-but-unauthenticated
   transports from one canonical source IP (default: 8). One shared reservation
   gate covers TCP and address-validated QUIC, and reserves the source before
-  global capacity. IPv4-mapped IPv6 addresses canonicalise to native IPv4;
-  native IPv6 addresses otherwise remain exact. The reservation is released
+  global capacity. IPv4-mapped IPv6 addresses canonicalise to native IPv4.
+  All other IPv6 addresses of one /64 count as one source, because one customer
+  usually owns the whole /64. The reservation is released
   when authentication completes or the pending connection is cancelled or
   terminated. Operators whose legitimate peers share a NAT may raise the cap,
   but it remains enabled by default. Rejections increment
@@ -948,6 +980,23 @@ plus the `ConfidentialFeatureDigest` containing `vk_set_hash`, `poseidon_params_
 `pedersen_params_id`, and `conf_rules_version`). The encrypted payload is
 length-prefixed with a `u16`, so metadata larger than `65_535` bytes is rejected
 with a deterministic `HandshakeMessageTooLarge` error rather than panicking.
+
+#### After a wrong clock
+
+The replay store for handshake tickets, `network.soranet_handshake.pow.revocation_store_path`,
+never goes back in time. A node that accepted a ticket while its clock was ahead
+therefore refuses every inbound peer until that time is reached, also after a
+restart. It logs that its replay store has seen a much later time than the clock
+shows, and counts it in `soranet_pow_revocation_store_total`. Connections that the
+node dials itself still work. A start with a wrong clock alone does not cause this.
+
+1. Correct the clock, and check that it stays correct.
+2. Stop the node, move the store and its `.lock` file away, and start the node. It
+   creates an empty store.
+
+The empty store does not let anybody use a ticket twice. A ticket is bound to the
+client hello and to the transport certificate of the node, and the node makes a new
+certificate at every start. The restart therefore ends every older ticket.
 
 #### Confidential Capability Outcomes
 

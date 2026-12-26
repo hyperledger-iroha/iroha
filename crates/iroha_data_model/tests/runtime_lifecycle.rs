@@ -284,7 +284,7 @@ fn captured_expectations_follow_transitive_bindings_and_terminate_execution_cycl
         };
         // The immutable artifact graph stays acyclic: implementations refer to interfaces.
         // Resolving the interfaces creates the cycle in the execution graph.
-        descriptor.invokes = sorted(interfaces.clone());
+        descriptor.invokes = sorted(interfaces.clone()).into();
         binding.implementation = publish(
             &mut catalog,
             DefinitionDescriptorV1::Implementation(descriptor),
@@ -980,13 +980,13 @@ mod change_set_json_fixture {
         DefinitionDescriptorV1::Implementation(ImplementationDescriptorV1 {
             entrypoint,
             code,
-            reads: vec![id(5)],
-            writes: vec![id(5)],
-            scans: vec![id(5)],
-            events: vec![id(1)],
-            permissions: vec![id(6)],
-            parameters: vec![id(7)],
-            invokes: vec![id(3)],
+            reads: vec![id(5)].into(),
+            writes: vec![id(5)].into(),
+            scans: vec![id(5)].into(),
+            events: vec![id(1)].into(),
+            permissions: vec![id(6)].into(),
+            parameters: vec![id(7)].into(),
+            invokes: vec![id(3)].into(),
             host_profile,
             services_profile: id(8),
             limits: LIMITS,
@@ -1007,12 +1007,12 @@ mod change_set_json_fixture {
                     wire_id: WIRE_ID.into(),
                     payload: codec("iroha.fixture.Call"),
                     rejection_codes: vec!["fixture_rejected".into()],
-                    events: vec![id(1)],
+                    events: vec![id(1)].into(),
                     metering_class: "iroha.fixture".into(),
                     contract_statement: [2; 32],
                 }),
                 implementation(
-                    EntrypointV1::Instructions(vec![id(3)]),
+                    EntrypointV1::Instructions(vec![id(3)].into()),
                     native_code("iroha.fixture.instructions"),
                     None,
                 ),
@@ -1081,8 +1081,8 @@ mod change_set_json_fixture {
                 }),
                 DefinitionDescriptorV1::Migration(MigrationDescriptorV1 {
                     code: native_code("iroha.fixture.migration"),
-                    from: vec![id(17)],
-                    to: vec![id(18)],
+                    from: vec![id(17)].into(),
+                    to: vec![id(18)].into(),
                     cursor: codec("iroha.fixture.Cursor"),
                     host_profile: None,
                     services_profile: id(8),

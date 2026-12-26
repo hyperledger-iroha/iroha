@@ -38,7 +38,8 @@ use super::{
     },
 };
 use crate::{
-    config::VpnConfig, metrics::Metrics, vpn::VpnOverlay, vpn_settlement::VpnSettlementArtifact,
+    config::VpnConfig, dos::AttemptContext, metrics::Metrics, vpn::VpnOverlay,
+    vpn_settlement::VpnSettlementArtifact,
 };
 
 const MTU: usize = VPN_DEFAULT_TUNNEL_MTU_BYTES as usize;
@@ -743,10 +744,13 @@ fn the_handshake_binding_matches_its_wire_vector_and_covers_the_trust() {
     }
 }
 
-/// The client has not even sent its hello, so the relay did no work for the bearer of the ticket.
-#[tokio::test]
-async fn a_refused_request_ends_the_handshake_before_the_client_hello() {
-    let relay = Relay::start();
+/// Send a session-open frame over QUIC, without a client hello. When it has arrived, run the
+/// handshake of the relay together with `meanwhile`.
+async fn handshake_over_quic(
+    relay: &Relay,
+    frame: &[u8],
+    meanwhile: impl Future<Output = ()>,
+) -> (HandshakeError, AttemptContext) {
     let runtime = strict_test_identity([7; 32]);
     let mut context = runtime.circuit_context();
     context.vpn = Some(Arc::clone(&relay.service));
@@ -760,17 +764,46 @@ async fn a_refused_request_ends_the_handshake_before_the_client_hello() {
     let attempt = RelayRuntime::begin_validated_handshake(&context, connection.remote_address())
         .expect("an attempt within the quota");
 
-    let expired = ticket(now_ms() - 2 * TICKET_LIFETIME_MS);
-    let frame = Hello::new(&expired, 1).frame;
     let (mut send, _recv) = client.open_bi().await.expect("handshake stream");
     let length = u16::try_from(frame.len()).expect("frame length");
     send.write_all(&length.to_be_bytes()).await.expect("length");
-    send.write_all(&frame).await.expect("session-open frame");
-    let refused = RelayRuntime::perform_handshake(&connection, &context, &attempt).await;
+    send.write_all(frame).await.expect("session-open frame");
+    send.finish().expect("no client hello follows");
+    send.stopped().await.expect("the relay has the frame");
+    let handshake = RelayRuntime::perform_handshake(&connection, &context, &attempt);
+    let (refused, ()) = tokio::join!(handshake, meanwhile);
+    let error = refused.err().expect("the client hello is missing");
+    (error, attempt)
+}
+
+/// The client has not even sent its hello, so the relay did no work for the bearer of the ticket.
+#[tokio::test]
+async fn a_refused_request_ends_the_handshake_before_the_client_hello() {
+    let relay = Relay::start();
+    let expired = ticket(now_ms() - 2 * TICKET_LIFETIME_MS);
+    let frame = Hello::new(&expired, 1).frame;
+    let (error, _) = handshake_over_quic(&relay, &frame, async {}).await;
     assert!(matches!(
-        refused.err(),
-        Some(HandshakeError::Vpn(error)) if error.circuit_end() == CircuitEnd::Expired
+        error,
+        HandshakeError::Vpn(error) if error.circuit_end() == CircuitEnd::Expired
     ));
+}
+
+/// Otherwise a slow disk of the relay would earn a paying client the penalty for slow clients.
+#[tokio::test]
+async fn the_client_does_not_pay_for_a_busy_ledger() {
+    const BUSY: Duration = Duration::from_millis(400);
+    let relay = Relay::start();
+    let frame = Hello::new(&ticket(now_ms()), 1).frame;
+    let busy = relay.service.store.occupy_for_test();
+    let (error, attempt) = handshake_over_quic(&relay, &frame, async {
+        tokio::time::sleep(BUSY).await;
+        drop(busy);
+    })
+    .await;
+    assert!(!matches!(error, HandshakeError::Vpn(_)), "{error}");
+    let counted = attempt.relay_work_time();
+    assert!(counted >= BUSY / 4, "{counted:?}");
 }
 
 #[tokio::test]
@@ -843,6 +876,22 @@ async fn sessions_outlast_the_former_limit_of_256_vouchers() {
     assert_eq!(circuit.ended().await, CircuitEnd::Closed);
     let [receipt] = relay.artifacts().try_into().expect("one settlement");
     assert_eq!(receipt.highest_voucher_sequence, 300);
+}
+
+#[tokio::test]
+async fn a_backend_whose_folder_has_gone_ends_the_circuit() {
+    let relay = Relay::start_with(|config| {
+        let spool = config.receipt_spool_dir.as_ref().expect("spool");
+        let folder = spool.with_file_name("run");
+        create_private_directory(&folder);
+        config.backend_endpoint = Some(format!("unix:{}", folder.join("backend").display()));
+    });
+    fs::remove_dir(relay.directory.path().join("run")).expect("remove the folder");
+    let ticket = ticket(now_ms());
+    let (circuit, mut client) = relay.open(&ticket, 1).await.expect("open");
+    client.attach().await;
+    client.pay(1, 1_000, 1_000, 30_000).await;
+    assert_eq!(circuit.ended().await, CircuitEnd::BackendUnavailable);
 }
 
 #[tokio::test]
@@ -920,10 +969,9 @@ async fn a_service_starts_only_with_its_own_identity_and_a_complete_configuratio
     };
     let foreign = open(&config, relay_id(), RELAY_SEED + 1).expect_err("another identity");
     assert!(foreign.contains("identity"), "{foreign}");
-    let changes: [fn(&mut VpnConfig); 6] = [
+    let changes: [fn(&mut VpnConfig); 5] = [
         |config| config.helper_ticket_issuer_public_key_path = None,
         |config| config.backend_bootstrap_secret_path = None,
-        |config| config.backend_endpoint = None,
         |config| config.backend_expected_uid = None,
         |config| config.backend_expected_gid = None,
         |config| config.receipt_spool_dir = None,
@@ -1281,6 +1329,28 @@ async fn a_handshake_that_ends_early_releases_its_attempt_and_spends_nothing() {
     let (circuit, client, ..) = relay.connect(&ticket, 4, 1, GENEROUS).await;
     drop(client);
     circuit.ended().await;
+}
+
+#[tokio::test]
+async fn a_circuit_that_arrives_during_the_admission_of_its_session_waits_for_it() {
+    let mut relay = Relay::start();
+    let ticket = ticket(now_ms());
+    let _first = relay.connect(&ticket, 1, 1, GENEROUS).await;
+    let complete = relay
+        .service
+        .reopen_admission_for_test(ticket.session_id)
+        .await;
+    let (hello, trust) = (Hello::new(&ticket, 2), trust(u64::MAX));
+    let second = relay.service.verify_open_at(&hello.frame, &trust, now_ms());
+    tokio::pin!(second);
+    assert!(
+        timeout(Duration::from_millis(200), &mut second)
+            .await
+            .is_err(),
+        "the ticket is spent, but its session is still being admitted"
+    );
+    complete();
+    drop(second.await.expect("the session can be resumed"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

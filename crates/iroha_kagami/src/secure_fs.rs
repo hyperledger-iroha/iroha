@@ -1204,19 +1204,51 @@ pub use unix::{
     harden_private_tree_with_owner_executables, prepare_empty_private_directory, read_private_file,
     write_private_file_atomic,
 };
+/// Open an empty owner-private directory. Never repair an existing inherited ACL.
+#[cfg(windows)]
+pub fn prepare_empty_private_directory(path: &Path) -> Result<std::path::PathBuf> {
+    let root = iroha_fs::PrivateDirectory::open_or_create(path)?;
+    if !root.entries(1)?.is_empty() {
+        return Err(eyre!("private output directory must be empty"));
+    }
+    Ok(root.path().to_owned())
+}
+
+/// Stage a bounded private file and publish without replacing an existing name.
+#[cfg(windows)]
+pub fn write_private_file_atomic(path: &Path, raw: &[u8]) -> Result<()> {
+    if raw.is_empty() || raw.len() > MAX_PRIVATE_FILE_BYTES as usize {
+        return Err(eyre!(
+            "private file payload must be within 1..={MAX_PRIVATE_FILE_BYTES} bytes"
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre!("private output path has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| eyre!("private output path has no name"))?;
+    iroha_fs::PrivateDirectory::open(parent)?.write_atomic(
+        name,
+        raw,
+        iroha_fs::PublishMode::CreateNew,
+    )?;
+    Ok(())
+}
+
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
 ))]
 fn unsupported<T>() -> Result<T> {
     Err(eyre!(
-        "owner-only private artifact operations require a supported Unix platform"
+        "owner-only private artifact operations require Windows or a supported Unix platform"
     ))
 }
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
@@ -1225,7 +1257,7 @@ pub fn prepare_empty_private_directory(_path: &Path) -> Result<std::path::PathBu
     unsupported()
 }
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
@@ -1237,7 +1269,7 @@ pub fn harden_private_tree_with_owner_executables(
     unsupported()
 }
 #[cfg(any(
-    not(unix),
+    not(any(unix, windows)),
     target_os = "espidf",
     target_os = "horizon",
     target_os = "redox"
@@ -1270,6 +1302,22 @@ mod windows_tests {
     use super::*;
     use iroha_fs::{PrivateDirectory, PublishMode, RetainedFile};
     use std::{fs, io::Write as _, process::Command};
+
+    #[test]
+    fn native_private_outputs_are_bounded_and_never_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = prepare_empty_private_directory(&temp.path().join("private")).unwrap();
+        let path = root.join("client.toml");
+        assert!(write_private_file_atomic(&path, b"").is_err());
+        assert!(
+            write_private_file_atomic(&path, &vec![0; MAX_PRIVATE_FILE_BYTES as usize + 1])
+                .is_err()
+        );
+        write_private_file_atomic(&path, b"original").unwrap();
+        assert!(prepare_empty_private_directory(&root).is_err());
+        assert!(write_private_file_atomic(&path, b"changed").is_err());
+        assert_eq!(read_private_file(&path).unwrap(), b"original");
+    }
 
     #[test]
     fn private_reader_enforces_both_size_bounds() {

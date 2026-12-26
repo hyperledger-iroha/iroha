@@ -198,7 +198,7 @@ impl TapSocket {
         profile: LinkProfile,
         seed: u64,
     ) -> io::Result<Arc<Self>> {
-        let socket = UdpSocket::bind(address)?;
+        let socket = crate::udp_socket::bind(address)?;
         assert!(socket.local_addr()?.ip().is_loopback());
         let outgoing = socket.try_clone()?;
         let inner = quinn::TokioRuntime.wrap_udp_socket(socket)?;

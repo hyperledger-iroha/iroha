@@ -522,6 +522,18 @@ class FieldReadTest(unittest.TestCase):
     """The field read: levels, two-means thresholds, the local read and the distortion
     search."""
 
+    def test_projection_samples_both_axes_and_clamps_at_the_horizon(self) -> None:
+        image = Luma(2, 2, bytes([0, 40, 100, 200]))
+        plain = _projector(image, Pose.plain(Homography.IDENTITY))
+        self.assertEqual(plain(0.75, 1.25), 96.25)
+        self.assertEqual(plain(-1.0, 1.0), 50.0)
+        self.assertTrue(math.isnan(plain(math.nan, 1.0)))
+
+        distorted = Pose(Homography.IDENTITY, 0.5, (1.0, 1.0))
+        self.assertEqual(_projector(image, distorted)(1.25, 1.25), image.sample(1.265625, 1.265625))
+        horizon = Homography((0, 0, 1, 0, 0, -1, 1, 0, 0))
+        self.assertEqual(_projector(image, Pose.plain(horizon))(0.0, 1.0), 40.0)
+
     def test_two_means_splits_two_clusters_and_survives_one(self) -> None:
         values = [0.05] * 40 + [0.9] * 60
         threshold = _two_means(values)

@@ -117,6 +117,10 @@ fn wallet_call_and_original_reads_survive_compiled_openapi_projection() {
             Some(u64::try_from(maximum).unwrap())
         );
         assert_eq!(
+            compiled["paths"][route.path()]["get"]["x-iroha-max-response-bytes"].as_u64(),
+            Some(u64::try_from(maximum).unwrap())
+        );
+        assert_eq!(
             response["headers"]["Cache-Control"]["schema"]["const"].as_str(),
             Some("private, no-store")
         );

@@ -4,6 +4,15 @@
 
 #[path = "../tests/common/mod.rs"]
 mod common;
+// `tests/prover_lifecycle.rs` includes the same file and drives its test-only observer
+// hooks. Built as its own test target, this example has no caller for them.
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "observer hooks are driven by tests/prover_lifecycle.rs"
+    )
+)]
 #[path = "prover_lifecycle/job.rs"]
 mod job;
 

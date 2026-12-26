@@ -148,8 +148,8 @@ fn fixture_anchor(dsid: DataSpaceId, lane: LaneId) -> AxtFinalizedSpendAnchorV1 
         block_header_hash: HashOf::from_untyped_unchecked(fixture_hash(b"block-header", dsid)),
         quorum_certificate_digest: fixture_hash(b"commit-qc", dsid),
         committee_digest: fixture_hash(b"committee", dsid),
-        pre_state_root: fixture_hash(b"pre-state", dsid),
-        post_state_root: fixture_hash(b"post-state", dsid),
+        pre_state_root: fixture_hash(b"pre-state", dsid).into(),
+        post_state_root: fixture_hash(b"post-state", dsid).into(),
         transaction_set_digest: fixture_hash(b"transaction-set", dsid),
         da_manifest_digest: fixture_hash(b"da-manifest", dsid),
     }

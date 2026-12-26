@@ -15,9 +15,15 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import time
 
-import parliament_ballot_memory_supervisor as supervisor
+if __package__:
+    from . import parliament_ballot_memory_supervisor as supervisor
+    from .parliament_ballot_arena_model import Buddy
+else:
+    import parliament_ballot_memory_supervisor as supervisor
+    from parliament_ballot_arena_model import Buddy
 
 ENVELOPE_MAX, CONTEXT_MAX = 262144, 163840
 
@@ -144,6 +150,8 @@ def validate(case: Case, result) -> dict:
             or evidence.get('read_after_child_exit') is not True
             or evidence.get('refund_permitted') is not False):
         raise ValueError('child exit, exclusive output or supervisor evidence differs')
+    if type(evidence.get("raw_exit")) is not int or type(result.returncode) is not int:
+        raise ValueError("invalid exit status")
     report = strict_json(result.stdout)
     if not isinstance(report, dict) or report.get('outcome') != case.outcome:
         raise ValueError('unexpected outcome')
@@ -203,6 +211,8 @@ def validate(case: Case, result) -> dict:
             or end % 64 or bool(end) != bool(report['arena_allocations'])):
         raise ValueError('arena occupied prefix contradicts live blocks or reservation')
     if configured.get('--measure') == 'cold':
+        if {"arena_total_block_bytes", "stack_observed_bytes", "native_mapping_bytes", "native_malloc_bytes"} & report.keys():
+            raise ValueError("instrumented cold call")
         if type(report.get('cold_verification_ns')) is not int or report['cold_verification_ns'] <= 0:
             raise ValueError('missing or invalid cold call measurement')
     elif 'cold_verification_ns' in report:
@@ -219,6 +229,71 @@ def validate(case: Case, result) -> dict:
     return report
 
 
+# The final 56 KiB of the control mapping, in little-endian 16-byte events.
+EVENT = struct.Struct("<QQ")
+JOURNAL_BYTES = (64 - 8) << 10
+
+
+def replay_journal(raw: bytes, *, limit: int = 32 << 20) -> tuple[list[tuple[int, int]], dict]:
+    """Check every layout, placement and release, including reuse of freed addresses."""
+    if len(raw) > JOURNAL_BYTES or len(raw) % EVENT.size:
+        raise ValueError("truncated or oversized allocation journal")
+    arena = Buddy(alignment=os.sysconf("SC_PAGESIZE"), limit=limit)
+    requests = []
+    end = total = 0
+    for word, location in EVENT.iter_unpack(raw):
+        size, exponent = divmod(word, 256)
+        offset, release = location & ~1, location & 1
+        if exponent > 16 or not 0 < size <= arena.heap_bytes or offset % 64:
+            raise ValueError("invalid journal layout or offset")
+        align = 1 << exponent
+        key = str(offset)
+        if release:
+            live = arena.live.get(key)
+            if live is None or (live.size, live.alignment) != (size, align):
+                raise ValueError("unmatched journal release")
+            arena.release(key)
+        else:
+            if arena.allocate(key, size, align) != offset:
+                raise ValueError("journal differs from leftmost buddy placement")
+            block = arena.live[key].block
+            end = max(end, offset + block)
+            total += block
+            requests.append((size, align))
+    if arena.live or arena.live_blocks or arena.live_requested:
+        raise ValueError("journal has unreleased arena owners")
+    return requests, {"arena_allocations": arena.allocations, "arena_max_block_end": end,
+                      "arena_total_block_bytes": total, "arena_peak_block_bytes": arena.peak_blocks,
+                      "arena_peak_requested_bytes": arena.peak_requested,
+                      "arena_live_exit_requested_bytes": arena.live_requested,
+                      "arena_live_exit_block_bytes": arena.live_blocks}
+
+
+def read_journal(raw: bytes) -> list[tuple[int, int]]:
+    """Project the checked lifetime trace to the ordered requested layouts."""
+    return replay_journal(raw)[0]
+
+
+def validate_journal(report: dict, raw: bytes | None) -> None:
+    """Bind allocation and high-water counters to a complete, replayable trace."""
+    if raw is None or "cold_verification_ns" in report:
+        raise ValueError("missing journal or instrumented cold measurement")
+    requests, counters = replay_journal(raw, limit=report["heap_limit_bytes"])
+    for key, value in counters.items():
+        if type(report.get(key)) is not int or report[key] != value:
+            raise ValueError("journal counter differs: " + key)
+    allowance = (64 << 20) - report["workspace_reserved_bytes"]
+    if (report.get("native_allowance_bytes") != allowance or report.get("native_storage_enforced") is not False):
+        raise ValueError("invalid native allowance or claim of pre-admission")
+    native = [report.get(key) for key in ("native_malloc_bytes", "native_mapping_bytes")]
+    if native != [None, None] and (any(type(n) is not int or n < 0 for n in native) or sum(native) > allowance):
+        raise ValueError("invalid or excessive native charge")
+    sample = report.get("stack_observed_bytes")
+    if (type(sample) is not int or not 0 <= sample <= report["stack_usable_bytes"]
+            or bool(sample) != bool(requests)):
+        raise ValueError("invalid allocator stack sample")
+
+
 def run_case(worker: Path, root: Path, case: Case, manifest: dict, timeout: float) -> dict:
     """Retain exact inputs and both raw and interpreted child evidence for one call."""
     root.mkdir()
@@ -232,6 +307,10 @@ def run_case(worker: Path, root: Path, case: Case, manifest: dict, timeout: floa
             positional.append(str(path))
     options = {'--network': manifest['network_id'], '--body': manifest['body_instance_id']}
     options.update(zip(case.options[::2], case.options[1::2]))
+    journal = root / "journal.bin"
+    instrument = "--measure" not in options
+    if instrument:
+        options["--journal"] = str(journal)
     command = [str(worker), *positional, *(part for pair in options.items() for part in pair)]
     save_json(root / 'invocation.json', {'command': command, 'input_lengths': case.lengths,
               'expected_exit': case.code, 'expected_outcome': case.outcome, 'expected_stage': case.stage})
@@ -245,6 +324,10 @@ def run_case(worker: Path, root: Path, case: Case, manifest: dict, timeout: floa
                'returncode': result.returncode, 'pass': False}
     try:
         verdict['report'] = validate(case, result)
+        if instrument and case.code not in (3, 73):
+            validate_journal(verdict['report'], journal.read_bytes() if journal.is_file() else None)
+        elif journal.exists():
+            raise ValueError("unexpected journal on a cold or incomplete invocation")
         if verdict['report'].get('cold_verification_ns', 0) > math.ceil(elapsed * 1e9):
             raise ValueError('cold call exceeds total process time')
         verdict['pass'] = True
@@ -275,7 +358,7 @@ def main() -> int:
     worker = root / 'canonical_resource_probe'
     worker.write_bytes(worker_bytes)
     worker.chmod(0o700)
-    for script in (Path(__file__), Path(supervisor.__file__)):
+    for script in (Path(__file__), Path(supervisor.__file__), Path(__file__).with_name("parliament_ballot_arena_model.py")):
         shutil.copyfile(script, root / script.name)
     verdicts, fixture_ids = [], set()
     for source in args.fixture:
@@ -295,7 +378,7 @@ def main() -> int:
             verdicts.append({'fixture': fixture_id, **verdict})
             print(f"{fixture_id}/{case.name}: {'pass' if verdict['pass'] else 'FAIL'}", flush=True)
     binary_stable = digest(worker.read_bytes()) == build['worker_sha256']
-    complete = fixture_ids == {'s3-valid', 's500-valid', 's1000-valid', 's1000-late-invalid'}
+    complete = fixture_ids == {f's{n}-{variant}' for n in (3, 500, 1000) for variant in ('valid', 'late-invalid')}
     supplied_pass = binary_stable and all(verdict['pass'] for verdict in verdicts)
     passed = supplied_pass and complete
     save_json(root / 'summary.json', {'schema': 'parliament-canonical-resource-campaign-v1',

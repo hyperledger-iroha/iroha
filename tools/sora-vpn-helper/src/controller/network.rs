@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, net::IpAddr};
 use iroha_data_model::soranet::vpn::VPN_DEFAULT_TUNNEL_MTU_BYTES;
 use sora_vpn_helper::routes::{
     Exemption, HostRoute, Network, RouteError, RoutePlan, TunnelRoute, installed_routes, path_args,
-    relay_route,
+    relay_route, uses_another_table,
 };
 
 use crate::controller::{
@@ -135,6 +135,15 @@ pub(crate) fn prepare<H: Host>(
         let route = match exemption {
             Exemption::Relay(relay) => {
                 let path = step(host, check, IP, &path_args(*relay))?;
+                // Such a VPN marks its own packets, so that they use the main table. The routes of
+                // a full tunnel are there and would catch them: this VPN would carry the other one,
+                // and the other one this VPN, so nothing would arrive.
+                if plan.takes_default() && uses_another_table(&path)? {
+                    return refused(
+                        "another VPN already carries the traffic of this host with its own routing \
+                         table; disconnect it first",
+                    );
+                }
                 Some(relay_route(*relay, &path, found.as_ref())?)
             }
             Exemption::Excluded(_) => found.clone(),
@@ -779,6 +788,36 @@ mod tests {
         assert!(follower.restore(&mut host, &state).is_err());
     }
 
+    /// A server with several addresses, of which the relay or the provider accepts only one.
+    #[test]
+    fn the_route_to_the_relay_keeps_the_source_address_of_the_host() {
+        let policy = policy();
+        let mut host = FakeHost::with_ipv4_only();
+        let default = FakeRoute::default_via("192.168.1.1", "eth0", 100);
+        host.remove_route(&default);
+        host.add_route(default.with_source("203.0.113.5"));
+        let mut state = starting(&policy);
+        let (_device, follower) =
+            prepare(&mut host, &mut state, &policy, relay(), &mut || Ok(())).expect("network");
+        let to_the_relay = |host: &FakeHost| {
+            let is_exempt = |route: &&FakeRoute| route.is_marked() && !route.is_block();
+            host.routes()
+                .iter()
+                .filter(is_exempt)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let installed = to_the_relay(&host);
+        assert!(!installed.is_empty());
+        for route in &installed {
+            assert!(route.to_string().contains("src 203.0.113.5"), "{route}");
+        }
+        follower
+            .follow(&mut host, &mut state, false)
+            .expect("no change");
+        assert_eq!(to_the_relay(&host), installed);
+    }
+
     /// A rented server whose router is outside the network of its interface.
     #[test]
     fn a_host_with_an_onlink_router_gets_a_tunnel() {
@@ -833,10 +872,29 @@ mod tests {
         }
     }
 
+    /// What `wg-quick` sets up. Its own packets would enter the routes of a full tunnel.
+    #[test]
+    fn a_full_tunnel_is_refused_inside_another_one() {
+        for policy in [policy(), full_policy()] {
+            let mut host = FakeHost::with_ipv4_and_ipv6();
+            host.add_interface("wg0");
+            host.set_policy_path(&format!("{RELAY} dev wg0 table 51820 src 10.8.0.2 uid 0"));
+            let before = host.routes();
+            let mut state = starting(&policy);
+            let error = prepare(&mut host, &mut state, &policy, relay(), &mut || Ok(()))
+                .expect_err("no traffic could arrive");
+            assert!(error.to_string().contains("another VPN"), "{error}");
+            assert_eq!(host.routes(), before);
+            assert_eq!(state.network, None);
+        }
+    }
+
     /// Another VPN sends everything through itself with a policy routing rule.
     #[test]
-    fn the_relay_stays_in_an_outer_tunnel() {
-        let policy = policy();
+    fn the_relay_of_a_partial_tunnel_stays_in_an_outer_tunnel() {
+        let mut policy = policy();
+        policy.pushed_routes = vec!["93.184.216.0/24".parse().expect("network")];
+        sign(&mut policy);
         let mut host = FakeHost::with_ipv4_and_ipv6();
         host.add_interface("wg0");
         host.set_policy_path(&format!("{RELAY} dev wg0 table 51820 src 10.8.0.2 uid 0"));
@@ -946,5 +1004,173 @@ mod tests {
             .collect();
         assert_eq!(run.len(), 1, "{run:?}");
         assert_eq!(state.phase, Phase::RepairRequired);
+    }
+
+    /// The kernel and the installed `ip` instead of the simulated host.
+    #[cfg(target_os = "linux")]
+    mod kernel {
+        use std::os::fd::OwnedFd;
+
+        use super::*;
+        use crate::controller::{
+            command::{self, COMMAND_TESTS},
+            store::Store,
+            system_host::SystemHost,
+            test_dir::TestDir,
+        };
+
+        /// The host of the shipped program without its resolver, which does not see the interfaces
+        /// of a private network namespace.
+        struct KernelHost(SystemHost);
+
+        impl Host for KernelHost {
+            type Device = OwnedFd;
+
+            fn save(&mut self, state: &State) -> Result<(), ControllerError> {
+                self.0.save(state)
+            }
+
+            fn run(
+                &mut self,
+                program: &str,
+                arguments: &[String],
+            ) -> Result<String, ControllerError> {
+                if program == RESOLVECTL {
+                    return Ok(String::new());
+                }
+                self.0.run(program, arguments)
+            }
+
+            fn now_ms(&self) -> Result<u64, ControllerError> {
+                self.0.now_ms()
+            }
+
+            fn has_ipv6(&mut self) -> bool {
+                self.0.has_ipv6()
+            }
+
+            fn create_interface(&mut self, name: &str) -> Result<OwnedFd, ControllerError> {
+                self.0.create_interface(name)
+            }
+
+            fn end_persistence(&mut self, device: &OwnedFd) -> Result<(), ControllerError> {
+                self.0.end_persistence(device)
+            }
+
+            fn interface_is_gone(&mut self, name: &str) -> Result<bool, ControllerError> {
+                self.0.interface_is_gone(name)
+            }
+        }
+
+        fn ip(arguments: &str) -> Result<String, ControllerError> {
+            let arguments: Vec<_> = arguments.split(' ').map(ToOwned::to_owned).collect();
+            command::run(IP, &arguments)
+        }
+
+        fn change(arguments: &str) {
+            ip(arguments).expect(arguments);
+        }
+
+        /// All routes of the host. The kernel reports the carrier of a link some time later.
+        fn routes() -> String {
+            ["-4 route show", "-6 route show"]
+                .map(|listing| ip(listing).expect(listing).replace(" linkdown", ""))
+                .concat()
+        }
+
+        /// Interface to which the kernel sends packets for this address, unless it refuses them.
+        fn device_for(address: &str) -> Option<String> {
+            let path = path_args(address.parse().expect("address")).join(" ");
+            let answer = ip(&path).ok()?;
+            let mut words = answer.split_whitespace();
+            words.find(|word| *word == "dev")?;
+            words.next().map(ToOwned::to_owned)
+        }
+
+        // TODO: run as root in a network namespace of its own, with `/sys` mounted there again:
+        // `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored kernel`.
+        #[test]
+        #[ignore = "changes the network; needs root in a private network namespace"]
+        fn the_kernel_carries_out_every_step_of_a_session() {
+            let _alone = COMMAND_TESTS.lock();
+            assert_eq!(routes(), "", "this namespace belongs to somebody else");
+            let dir = TestDir::new();
+            let mut host = KernelHost(SystemHost {
+                store: Store::at(&dir.path().join("controller")),
+            });
+            for step in [
+                "link add eth0 type dummy",
+                "link set dev eth0 addrgenmode none",
+                "link set dev eth0 up",
+                "-4 address add 192.168.1.5/24 dev eth0",
+                "-6 address add 2001:470:1::5/64 dev eth0 nodad",
+                "-6 route add default via fe80::1 dev eth0 metric 1024",
+            ] {
+                change(step);
+            }
+            let policy = full_policy();
+            let interface = interface_name(&policy.session_id);
+            let outside = [RELAY, "192.0.2.1", "192.168.1.9", "2001:db8::1"];
+            let inside = ["9.9.9.9", "2620:fe::fe"];
+            let assert_paths = |tunnel: Option<&str>, moment: &str| {
+                for address in outside {
+                    let device = device_for(address);
+                    assert_eq!(device.as_deref(), Some("eth0"), "{address} {moment}");
+                }
+                for address in inside {
+                    assert_eq!(device_for(address).as_deref(), tunnel, "{address} {moment}");
+                }
+            };
+            for router in [
+                "via 192.168.1.1 dev eth0 metric 100",
+                "via 172.31.1.1 dev eth0 metric 100 onlink",
+                "via inet6 fe80::1 dev eth0 metric 100",
+            ] {
+                change(&format!("-4 route add default {router}"));
+                let before = routes();
+                assert_paths(Some("eth0"), "before");
+                let mut state = starting(&policy);
+                let (device, follower) =
+                    prepare(&mut host, &mut state, &policy, relay(), &mut || Ok(()))
+                        .expect("network");
+                let complete = routes();
+                assert_paths(Some(interface.as_str()), "in the session");
+                follower.restore(&mut host, &state).expect("complete");
+                follower
+                    .follow(&mut host, &mut state, false)
+                    .expect("no change");
+                assert_eq!(routes(), complete);
+
+                // Other software removes what it does not know.
+                change("-4 route flush proto 222");
+                change("-6 route flush proto 222");
+                follower.restore(&mut host, &state).expect("restore");
+                follower
+                    .follow(&mut host, &mut state, false)
+                    .expect("follow");
+                assert_eq!(routes(), complete);
+
+                // The host joins a network with another router.
+                change(&format!("-4 route del default {router}"));
+                change("-4 route add default via 192.168.1.9 dev eth0 metric 100");
+                follower
+                    .follow(&mut host, &mut state, false)
+                    .expect("roaming");
+                let route = ip(&format!("-4 route show exact {RELAY}/32")).expect("route");
+                assert!(route.contains("via 192.168.1.9 dev eth0"), "{route}");
+                assert_paths(Some(interface.as_str()), "in another network");
+                change("-4 route del default via 192.168.1.9 dev eth0 metric 100");
+                change(&format!("-4 route add default {router}"));
+
+                // The supervisor dies. Nothing may take another path than before.
+                drop(device);
+                assert_paths(None, "without the interface");
+                let mut state = host.0.store.load().expect("saved state");
+                clean_up(&mut host, &mut state).expect("clean up");
+                assert_eq!(routes(), before);
+                assert_eq!(state, State::default());
+                change(&format!("-4 route del default {router}"));
+            }
+        }
     }
 }

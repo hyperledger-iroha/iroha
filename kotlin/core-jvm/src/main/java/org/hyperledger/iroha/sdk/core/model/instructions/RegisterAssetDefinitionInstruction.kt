@@ -58,19 +58,13 @@ class RegisterAssetDefinitionInstruction(
                 }
             }
             return RegisterAssetDefinitionInstruction(
-                assetDefinitionId = requireArgument(arguments, "definition"),
+                assetDefinitionId = arguments.requiredArgument("definition"),
                 displayName = arguments["display_name"],
                 description = arguments["description"],
                 logo = arguments["logo"],
                 metadata = metadata,
                 arguments = arguments,
             )
-        }
-
-        private fun requireArgument(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

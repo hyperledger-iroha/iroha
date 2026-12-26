@@ -9451,6 +9451,12 @@ fn decode_world_fields_for_chain(
         iroha_data_model::kaigi::session::KaigiSeatKeyV1,
         iroha_data_model::kaigi::session::KaigiDepositV1,
     > = take_required_table(&mut map, "kaigi_deposits")?;
+    let citizen_referenda: Storage<
+        String,
+        iroha_data_model::governance::citizen_referendum::CitizenReferendumV1,
+    > = take_required_table(&mut map, "citizen_referenda")?;
+    let citizen_referendum_proposers: Storage<AccountId, String> =
+        take_required_table(&mut map, "citizen_referendum_proposers")?;
     let private_swap_pools: Storage<
         iroha_data_model::nexus::SwapPoolIdV1,
         iroha_data_model::nexus::SwapPoolRecordV1,
@@ -9939,6 +9945,8 @@ fn decode_world_fields_for_chain(
         kaigi_roster_pages,
         kaigi_seats,
         kaigi_deposits,
+        citizen_referenda,
+        citizen_referendum_proposers,
         sccp_risk,
         sccp_release_at,
         priced_settlement_bundles,

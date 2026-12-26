@@ -479,6 +479,19 @@ def test_directory_barriers_and_replacement_controls_are_selected():
     assert "soracloud::tests::windows_bundle_pack_snapshots_handles_and_atomically_replaces_existing_output" in cli.filters
 
 
+def test_core_selects_the_current_domain_and_asset_commitment_checks():
+    core, = runner.GROUPS["core"]
+    registry = runner.ROOT / "crates/iroha_core/src/state/authority_registry"
+    for path, name in (
+        ("domain_ownership/tests.rs", "named_descriptor_and_fixed_owner_commitments_are_exact_local_work"),
+        ("grouped_ownership/asset_definitions/work_tests.rs",
+         "asset_id_domain_commitment_policy_and_count_geometry_preserve_typed_refusal"),
+    ):
+        assert f"fn {name}(" in (registry / path).read_text(encoding="utf-8")
+        assert any(token in name for token in core.filters)
+        assert core.minimum[name] == 1
+
+
 def test_native_persistence_and_removal_groups_require_every_windows_case():
     core, = runner.GROUPS["core"]
     torii = next(s for s in runner.GROUPS["services"] if s.package == "iroha_torii")
@@ -508,8 +521,6 @@ def test_native_persistence_and_removal_groups_require_every_windows_case():
         ("query::reputation_finalized::tests::", 68),
         ("pipeline_gas_policy::tests::policy_and_receiver_preserve_original_scoped_resource_refusals", 1),
         ("full_reverse_opaque_tail_and_fixed_multisig_id_geometry_are_admitted", 1),
-        ("named_descriptor_and_fixed_owner_id_geometry_are_exact_local_work", 1),
-        ("asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal", 1),
         ("complete_asset_account_domain_scope_geometry_preserves_refusal", 1),
         ("complete_escrow_controller_id_status_and_optional_projection_geometry_is_paid", 1),
         ("borrowed_account_geometry_prepays_one_commitment_per_operand", 1),
@@ -607,12 +618,15 @@ def test_daemon_requires_offline_checks_including_both_live_store_refusals():
         assert daemon.minimum[f"check_{action}_refuses_a_store_owned_by_a_running_node"] == 1
     assert daemon.minimum["inventory_keeps_empty_locked_files_and_complete_nonempty_bytes"] == 1
     assert daemon.minimum["soracloud_runtime::tests::windows_inrou_egress_"] == 4
+    runtime = runner.ROOT / "crates/irohad/src/soracloud_runtime/tests"
+    startup_tests = (runtime / "part_04.rs").read_text(encoding="utf-8")
     for case in (
         "read_json_optional_treats_only_a_missing_file_as_absent",
-        "startup_rejects_invalid_persisted_snapshot_before_returning_handle",
+        "startup_discards_what_an_earlier_process_published",
     ):
         assert f"soracloud_runtime::tests::{case}" in daemon.filters
         assert daemon.minimum[case] == 1
+        assert f"fn {case}(" in startup_tests
 
 
 def test_daemon_requires_all_portable_receipt_tests_including_lock_and_process_custody():
@@ -685,8 +699,21 @@ def test_torii_issuer_expected_panic_counts_once_only_on_a_libtest_pass():
             runner.verify_result(focused, bad)
 
 
+def test_orchestrator_only_allows_the_three_explicit_cost_measurements():
+    library, = (
+        s for s in runner.GROUPS["sorafs"]
+        if s.package == "sorafs_orchestrator" and s.target == ("--lib",)
+    )
+    assert set(library.allowed_ignores) == {
+        "routing_authority::tests::measure_index_and_lookup_cost",
+        "soranet::tests::private_fetch::largest_private_read_at_production_cost",
+        "soranet::tests::selection_benchmark::benchmark_route_selection",
+    }
+
+
 def test_node_requires_root_walk_checkpointed_publication_and_ingest_leases():
     suite, = (s for s in runner.GROUPS["sorafs"] if s.package == "sorafs_node" and s.target == ("--lib",))
+    shutdown = "cooperative_shutdown_drains_an_active_store_and_admits_no_further_row"
     for case in (
         "windows_root_walk_allows_unrelated_sibling_changes",
         "windows_root_walk_rejects_indirect_parent_of_the_same_directory",
@@ -696,9 +723,11 @@ def test_node_requires_root_walk_checkpointed_publication_and_ingest_leases():
         "slow_fetch_renews_the_source_lease_until_atomic_storage_finishes",
         "missed_renewal_expires_the_claim_before_fetch_can_finish",
         "mutating_storage_soft_timeout_awaits_late_success_without_retry",
-        "cooperative_shutdown_drains_active_store_before_skipping_next_row",
+        shutdown,
     ):
         assert suite.minimum[case] == 1
+    ingest = runner.ROOT / "crates/sorafs_node/src/provider_ingest_runtime/tests/runtime.rs"
+    assert f"fn {shutdown}(" in ingest.read_text(encoding="utf-8")
 
 
 def test_node_cli_requires_original_receipts_and_both_proof_flows():

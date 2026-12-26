@@ -243,6 +243,7 @@ def test_actual_availability_boundaries_have_separate_strict_kill_tests():
         "MS20c": "signed_inconsistent_codeword_and_payload_commitments_are_rejected",
         "MS20d": "signed_inconsistent_codeword_and_payload_commitments_are_rejected",
         "MS20e": "stored_body_restoration_checks_actual_codeword_without_resigning_or_copying_payload",
+        "MS20f": "availability::artifact::tests::rebuilt_body_shares_the_funded_configuration_of_its_request",
         "MS35": "det_s35_relay_tamper_no_evidence",
     }
     for mutation, test in expected.items():
@@ -741,6 +742,8 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (1012, "sumeragi/lanes/global.rs"),
     (1065, "sumeragi/lanes/global.rs"),
     (1066, "sumeragi/lanes/runner.rs"),
+    (1067, "sumeragi/lanes/global.rs"),
+    (1068, "sumeragi/driver/payload_worker.rs"),
     (890, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -846,6 +849,8 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC1041": {"sumeragi/penalties/funded_actions.rs"},
         "HC1046": {"sumeragi/penalties.rs"},
         "HC1047": {"sumeragi/penalties/funded_actions.rs"},
+        "HC1048": {"sumeragi/runtime_availability.rs"},
+        "HC1049": {"sumeragi/runtime_availability.rs"},
         "HC1061": {"sumeragi/amx/native.rs"},
         "HC1062": {"smartcontracts/isi/asset.rs"},
         "HC1064": {"sumeragi/amx/native/retained.rs"},
@@ -2458,6 +2463,7 @@ def test_nightly_core_mutations_keep_dependency_instrumentation_and_full_invento
 
 SUMERAGI_CI_JOBS = (
     ("nightly_sumeragi.yml", "simulator"),
+    ("nightly_sumeragi.yml", "native_amx_network"),
     ("nightly_sumeragi.yml", "mutation_gate"),
     ("nightly_sumeragi.yml", "core_mutation_gate"),
     ("nightly_sumeragi.yml", "daemon_mutation_gate"),
@@ -12498,17 +12504,16 @@ def test_lane_shutdown_mutations_keep_independent_original_owners(identifier, ow
         assert body.index(guard) < body.index("self.request_shutdown();")
         assert "!thread.is_finished()" in body and "joiner.handoff" in body
     elif identifier == "HC394":
-        # The exact incarnation is always skipped first; only the refusal of every other
-        # incarnation of the same lane depends on the mutation, and both precede startup.
-        refusal = re.search(
-            r'continue;\s*\}\s*if !cfg!\(all\(test, sumeragi_core_mutation = "HC394"\)\)'
-            r'\s*&&\s*running\s*\.\s*keys\(\)\s*\.\s*any\(\|\(lane, _\)\| \*lane == record\.lane\)'
-            r'\s*\{\s*continue;\s*\}', code)
-        assert refusal
-        assert code.count("let mut running = self.running.lock();\n                if let Some(lane) = running.get_mut(&key) {") == 1
+        # The exact incarnation always keeps its running owner. Only the same-lane check is switched.
+        body = code[code.index("fn reconcile(self: &Arc<Self>)"):]
+        exact = re.search(r"if let Some\(lane\) = running\.get_mut\(&key\)\s*\{", body)
+        same_lane = re.search(r'if !cfg!\(all\(test, sumeragi_core_mutation = "HC394"\)\)\s*&&\s*running\s*\.\s*keys\(\)\s*\.\s*any\(\|\(lane, _\)\| \*lane == record\.lane\)\s*\{\s*continue;\s*\}', body)
+        assert exact and same_lane and exact.start() < same_lane.start()
+        assert re.search(r"continue;\s*\}\s*$", body[exact.end():same_lane.start()])
+        # Both checks read the one guard taken directly before the exact-incarnation check.
+        assert len(re.findall(r"let mut running = self\.running\.lock\(\);\s*if let Some\(lane\) = running\.get_mut\(&key\)\s*\{", code)) == 1
         assert code.count("PendingLane::new(self, key)") == 1
-        exact = code.index("if let Some(lane) = running.get_mut(&key) {")
-        assert exact < refusal.start() < code.index("PendingLane::new(self, key)")
+        assert same_lane.end() < body.index("PendingLane::new(self, key)")
     controls = (ROOT / source).read_text()
     body = named_rust_function(controls, control.rsplit("::", 1)[-1])
     assert body.index("lifecycle.join()") < body.index("joined.unwrap();") < body.index(json.dumps(cause))

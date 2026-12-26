@@ -844,12 +844,12 @@ impl Root {
         .await?
         .blocks;
         self.network.shutdown().await;
-        self.restart_stopped_from(height).await
+        self.restart_stopped_from(height, &self.relay_layer).await
     }
 
-    pub(super) async fn restart_stopped_from(&self, height: u64) -> Result<()> {
-        // Reopen the original relay journal on the first launch of its owner.
-        // A second shutdown and replay would consume signed payment lifetime.
+    pub(crate) async fn restart_stopped_from(&self, height: u64, layer: &Table) -> Result<()> {
+        // A stopped root always replays retained genesis. Configure its owner
+        // once, with an empty layer if the relay must remain paused.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         let validators = self.network.validators();
         restart_until(
@@ -857,8 +857,7 @@ impl Root {
             height,
             deadline,
             validators.len(),
-            self.network
-                .restart_with_first_validator_layer(&self.relay_layer),
+            self.network.restart_with_first_validator_layer(layer),
             |index| validators[index].status(),
         )
         .await

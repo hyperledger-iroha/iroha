@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Collect and reconcile paired cold verification observations on an idle development Mac.
+
+Use the private directory created by prepare_parliament_ballot_workers.py.
+Reconciliation requires that driver's cold stage with 31 samples. Build and
+measure are independently runnable. Measurements never qualify a platform.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import replace
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import resource
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+if __package__:
+    from . import check_parliament_ballot_resource_contract as contract, prepare_parliament_ballot_workers as driver
+    from .prepare_parliament_ballot_workers import ROOT, cold, ledger, probe, require
+else:
+    import check_parliament_ballot_resource_contract as contract
+    import prepare_parliament_ballot_workers as driver
+    from prepare_parliament_ballot_workers import ROOT, cold, ledger, probe, require
+
+QUALIFY = "parliament_ballot_qualify"
+CHARGED = "resource_contract"
+SAMPLES = 31
+CASES = {"registration": 0, "vote3": 3, "vote500": 500, "vote1000": 1000}
+PHASES = ["input_setup", "prove", "test_record_encode", "cold_input_valid",
+          "decode_only", "warm_valid", "cold_input_late_invalid"]
+ROWS = ["candidate", "comparator"]
+BUILDS = {"release-accel": "accel", "release-portable": "portable", "deploy-accel": "accel"}
+MUTATIONS = (
+    "empty_record", "truncated_record", "trailing_record_byte", "record_statement_length_u32_max",
+    "record_proof_length_zero", "wrong_statement_tag", "wrong_statement_field_count",
+    "statement_field_length_u32_max", "wrong_descriptor_digest", "trailing_statement_byte",
+    "proof_counter_above_limit", "proof_grinding_bit_set", "proof_nonzero_opening_padding",
+    "proof_opening_above_capacity",
+)
+REG = ("registration_body_above_limit", "registration_body_digest_mismatch")
+VOTE = ("vote_nullifier_length_127", "vote_authorization_length_63", "vote_choice_outside_enum",
+        "list_partial_entry", "list_duplicate_entry", "list_reversed_pair", "list_digest_mismatch",
+        "list_size_mismatch")
+
+
+def read(path: Path) -> dict:
+    return probe.strict_json(path.read_text())
+
+
+def hash_file(path: Path) -> str:
+    return probe.digest(path.read_bytes())
+
+
+def run_plan():
+    """One release series, three deployment repeats, mode parity and malformed controls."""
+    yield "release-accel", "release-accel", ROWS, False
+    for repeat in range(1, 4):
+        yield f"deploy-{repeat}", "deploy-accel", ["candidate"], False
+    yield "release-portable", "release-portable", ROWS, False
+    for mode in ledger.MODES:
+        yield f"malformed-{mode}", f"release-{mode}", ROWS, True
+
+
+def build(root: Path) -> None:
+    """Compile the proof diagnostics and the standalone reservation workers serially."""
+    root.mkdir(mode=0o700)
+    compiler = driver.compiler_identity(root)
+    sources = contract.source_inventory(ROOT)
+    probe.save_json(root / "sources.json", sources)
+    compiled = {name: sha for name, sha in sources.items() if not name.startswith(
+        (str(contract.FIXTURES) + "/", "specs/", "scripts/check_", "scripts/tests/"))}
+    binaries, hashes = {}, {}
+    for label, mode in BUILDS.items():
+        profile = label.partition("-")[0]
+        names = [QUALIFY, CHARGED] if profile == "release" else [QUALIFY]
+        features = ["default", "diagnostics"]
+        if mode == "accel":
+            features.insert(0, "accel")
+        command = ["cargo", "build", "--jobs", "1", "--locked", "--profile", profile, "-p", driver.PROOF,
+                   "--features", "diagnostics,accel" if mode == "accel" else "diagnostics",
+                   "--message-format", "json", *(part for name in names for part in ("--example", name))]
+        output = driver.run(root / f"build-{label}", command)
+        records = [probe.strict_json(line) for line in output.read_text().splitlines()]
+        require(records[-1]["reason"] == "build-finished" and records[-1]["success"] is True, "unfinished build")
+        artifacts = [row for row in records if row["reason"] == "compiler-artifact"]
+        for row in artifacts:
+            path = Path(row["manifest_path"])
+            require((path.is_relative_to(ROOT) and path.relative_to(ROOT).as_posix() in compiled)
+                    or row["package_id"].startswith("registry+"), f"unrecorded dependency {path}")
+        for name in [*names, driver.PROOF, "iroha_zkp_vole", "aes"]:
+            event, = [row for row in artifacts if row["target"]["name"] == name]
+            expected = features
+            if name == "iroha_zkp_vole":
+                expected = ["accel"] if mode == "accel" else []
+            if name == "aes":
+                expected = ["hardware", "zeroize"] if mode == "accel" else ["zeroize"]
+            package = driver.PROOF if name in names else name
+            folder = "vendor/aes" if package == "aes" else f"crates/{package}"
+            require(event["features"] == expected and Path(event["manifest_path"]) == ROOT / folder / "Cargo.toml",
+                    f"{label}: wrong provider or features for {name}")
+            if name in names:
+                binary = Path(event["executable"])
+                require(binary == root / "target" / profile / "examples" / name and event["fresh"] is False,
+                        "unexpected or stale executable")
+                copy = root / f"{label}-{name}"
+                copy.write_bytes(binary.read_bytes())
+                copy.chmod(0o500)
+                hashes[copy.name] = hash_file(copy)
+                if name == CHARGED:
+                    binaries[mode] = {"sha256": hashes[copy.name], "features": features}
+        hashes[output.name] = hash_file(output)
+        require(sources == contract.source_inventory(ROOT), "standalone source changed during compilation")
+    receipt = {"compiler": compiler, "started_source_sha256": compiled, "source_changes": {},
+               "source_id": hash_file(root / "sources.json"), "artifacts": hashes, "binaries": binaries,
+               "build_passed": True, "failure": None, "qualification": False}
+    contract.validate_build_provenance(receipt, sources, {mode: row["sha256"] for mode, row in binaries.items()})
+    probe.save_json(root / "build.json", receipt)
+
+
+def bound(root: Path) -> str:
+    """Recheck both modes and all retained build outputs before running or reporting."""
+    receipt = read(root / "build.json")
+    sources = contract.source_inventory(ROOT)
+    require(read(root / "sources.json") == sources and receipt["source_id"] == hash_file(root / "sources.json"),
+            "standalone source changed")
+    contract.validate_build_provenance(receipt, sources,
+        {mode: hash_file(root / f"release-{mode}-{CHARGED}") for mode in ledger.MODES})
+    for label in BUILDS:
+        for name in [f"build-{label}.out", f"{label}-{QUALIFY}"]:
+            require(receipt["artifacts"][name] == hash_file(root / name), f"{name} changed")
+    return receipt["source_id"]
+
+
+def charged_cases():
+    return [c for c in contract.cases(ROOT) if c["row"] == "candidate" and
+            c["case"] in ("valid", "late_invalid_coefficient")]
+
+
+def charged(root: Path, mode: str) -> None:
+    """Keep launch, retrieval, preparation, verification, cleanup and exit inside the clock."""
+    binary = root / f"release-{mode}-{CHARGED}"
+    record = root / f"{mode}.record"
+    cases = charged_cases()
+    with (root / f"charged-{mode}.jsonl").open("x") as stream:
+        for index in range(SAMPLES):
+            driver.idle()
+            for case in cases:
+                record.write_bytes(case["input"])
+                command = [str(binary), case["row"], case["role"], str(record), *case["flags"]]
+                before = resource.getrusage(resource.RUSAGE_CHILDREN)
+                start = time.perf_counter_ns()
+                child = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={})
+                launched = time.perf_counter_ns() - start
+                stdout, stderr = child.communicate()
+                elapsed = time.perf_counter_ns() - start
+                after = resource.getrusage(resource.RUSAGE_CHILDREN)
+                row = {"command": command, "sample": index, "fixture": case["fixture"], "case": case["case"],
+                       "input_sha256": hash_file(record), "elapsed_ns": elapsed, "popen_ns": launched,
+                       "exit": child.returncode, "stdout_hex": stdout.hex(), "stderr_hex": stderr.hex(),
+                       "user_ns": round((after.ru_utime - before.ru_utime) * 1e9),
+                       "system_ns": round((after.ru_stime - before.ru_stime) * 1e9),
+                       "minor_faults": after.ru_minflt - before.ru_minflt, "major_faults": after.ru_majflt - before.ru_majflt,
+                       "voluntary_switches": after.ru_nvcsw - before.ru_nvcsw,
+                       "involuntary_switches": after.ru_nivcsw - before.ru_nivcsw}
+                print(json.dumps(row, sort_keys=True), file=stream, flush=True)
+        os.fsync(stream.fileno())
+
+
+def measure(root: Path) -> None:
+    """Retain all complete runs and controls even if another process exits unsuccessfully."""
+    source = bound(root)
+    probe.save_json(root / "host.json", {"machine": platform.machine(), "os": platform.system(),
+                    "release": platform.release(), "initial_load": os.getloadavg(), "samples": SAMPLES})
+    commands = {"reservation": [*driver.PYTHON, "scripts/check_parliament_ballot_resource_contract.py",
+        "--build-receipt", root / "build.json", "--output-dir", root / "campaign",
+        *(arg for mode in ledger.MODES for arg in (f"--{mode}", root / f"release-{mode}-{CHARGED}"))]}
+    for label, build_label, rows, malformed in run_plan():
+        commands[label] = [root / f"{build_label}-{QUALIFY}", *(["malformed"] if malformed else []),
+                           "--samples", SAMPLES, "--row", "all" if rows == ROWS else "candidate", "--case", "all",
+                           "--source-id", source, "--run-id", label]
+    failed, captured = [], {}
+    for label, command in commands.items():
+        try:
+            driver.run(root / label, command)
+            captured[label + ".out"] = hash_file(root / (label + ".out"))
+        except subprocess.CalledProcessError:
+            failed.append(label)
+    for mode in ledger.MODES:
+        charged(root, mode)
+        captured[f"charged-{mode}.jsonl"] = hash_file(root / f"charged-{mode}.jsonl")
+    probe.save_json(root / "captured.json", captured)
+    require(source == bound(root), "build identity changed during measurement")
+    require(not failed, f"failed standalone runs: {failed}")
+
+
+def phase_metric(metric: dict) -> int:
+    """Check the wall-clock observation separately from optional scheduling counters."""
+    usage = metric["scheduling"]
+    required = {"user_ns", "system_ns", "minor_faults", "major_faults", "voluntary_switches", "involuntary_switches"}
+    require(required <= usage.keys() and all(type(n) is int and n >= 0 for n in usage.values()),
+            "invalid scheduling counters")
+    elapsed = metric["elapsed_ns"]
+    require(type(elapsed) is int and elapsed > 0, "missing elapsed_ns")
+    return elapsed
+
+
+def standalone(path: Path, plan: tuple, source: str, identities: dict, timings: dict) -> None:
+    """Require the full ordered stream. Pair proofs, retries, outcomes and exact malformed inputs."""
+    label, build_label, rows, malformed = plan
+    entries = iter(probe.strict_json(line) for line in path.read_text().splitlines())
+    header = next(entries)
+    schema = "malformed" if malformed else "resource"
+    require(header["kind"] == "run_header" and header["run_id"] == label and header["source_id"] == source
+            and header["target_arch"] == "aarch64" and header["target_os"] == "macos"
+            and header["schema"] == f"parliament-ballot-{schema}-observations-b6-v1"
+            and header["accel_feature"] is (BUILDS[build_label] == "accel")
+            and all(header[key] is False for key in ("debug_assertions", "profile_qualified", "hardware_qualification",
+                                                    "production_norito_mapping"))
+            and header["samples_per_case"] == SAMPLES and header["cases"] == list(CASES) and header["rows"] == rows
+            and (header["body_context_bytes"], header["registration_opaque_field_count"],
+                 header["registration_opaque_field_bytes"]) == (4096, 6, 256), f"{label}: header mismatch")
+    seen = set()
+    for row in rows:
+        for case, seats in CASES.items():
+            for mutation in MUTATIONS + (VOTE if seats else REG) if malformed else [None]:
+                key = f"{row}/{case}"
+                for index in range(SAMPLES):
+                    item = next(entries)
+                    require(item["row"] == row and item["case"] == case and item["sample_index"] == index
+                            and type(item["sample_index"]) is int, f"{label}: wrong sample position")
+                    if malformed:
+                        expected = "verification_rejected" if mutation.startswith("proof_") else "decode_rejected"
+                        require(item["kind"] == "malformed_sample" and item["mutation"] == mutation and
+                                item["outcome"] == expected and re.fullmatch("[0-9a-f]{64}", item["record_shake256_32"]),
+                                f"{label}: missing or misclassified mutation {mutation}")
+                        identity = [item["record_shake256_32"], item["record_bytes"], item["outcome"]]
+                        position = f"{key}/{mutation}"
+                        times = [(position, phase_metric(item["metric"]))]
+                    else:
+                        retry, proof = item["retry_counter"], item["proof_shake256_32"]
+                        size = sum(ledger.model.proof_layout(row, "vote" if seats else "registration").values())
+                        widths = ledger.model.encoding_inventory(seats or 3)
+                        statement = widths["vote_test_statement" if seats else "registration_test_statement_max"]
+                        require(item["kind"] == "sample" and item["seats"] == seats and item["proof_bytes"] == size
+                                and item["statement_bytes"] == statement and item["test_record_bytes"] == statement + size + 8
+                                and item["honest_result"] == "Ok(())" and item["late_invalid_result"] == "VerifyError::Rejected"
+                                and (index != 0 or "ProofError::ChallengeMismatch" in item["late_invalid_backend_diagnostic"])
+                                and type(retry) is int and 0 <= retry < 1 << 20 and item["challenge_attempts"] == retry + 1
+                                and re.fullmatch("[0-9a-f]{64}", proof) and proof not in seen
+                                and [phase["name"] for phase in item["phases"]] == PHASES, f"{label}: incomplete proof sample")
+                        seen.add(proof)
+                        identity = {k: v for k, v in item.items() if k != "phases"}
+                        position = f"{key}/{index}"
+                        times = [(f"{key}/{phase['name']}", phase_metric(phase["metric"])) for phase in item["phases"]]
+                    require(identities.setdefault(position, identity) == identity, f"{label}: unpaired {position}")
+                    for name, ns in times:
+                        timings[f"{label}/{name}"].append(ns)
+                summary = next(entries)
+                require(summary["kind"] == ("malformed_summary" if malformed else "case_summary") and
+                        summary["case"] == case and summary["row"] == row and
+                        (summary["mutation"] == mutation if malformed else summary["samples_completed"] == SAMPLES),
+                        f"{label}: incomplete case")
+    require(next(entries) == {"kind": "run_complete", "profile_qualified": False} and not list(entries),
+            f"{label}: missing final marker or extra results")
+
+
+def charged_series(path: Path, mode: str, identities: dict, timings: dict) -> None:
+    """Reconstruct the input of every timed process launch and recheck the exact debit."""
+    cases = charged_cases()
+    expected = ((index, case) for index in range(SAMPLES) for case in cases)
+    for line, (index, case) in zip(path.read_text().splitlines(), expected, strict=True):
+        record = probe.strict_json(line)
+        command = [str(path.parent / f"release-{mode}-{CHARGED}"), case["row"], case["role"],
+                   str(path.parent / f"{mode}.record"), *case["flags"]]
+        require(record["sample"] == index and record["case"] == case["case"] and record["fixture"] == case["fixture"]
+                and record["input_sha256"] == probe.digest(case["input"]) and record["stderr_hex"] == ""
+                and record["command"] == command and type(record["exit"]) is int
+                and 0 < record["popen_ns"] <= record["elapsed_ns"],
+                f"{mode}: charged launch differs")
+        report = probe.strict_json(bytes.fromhex(record["stdout_hex"]).decode())
+        contract.validate_observation(case, record["exit"], report, mode)
+        require(type(report["charged_units"]) is int and type(report["charged_bytes"]) is int and
+                report["verifier_stage"] == ("complete" if case["case"] == "valid" else "proof"), "wrong charged verdict")
+        name = f"charged/{case['fixture']}/{case['case']}"
+        identity = [record["input_sha256"], report["outcome"], report["verifier_stage"],
+                    report["charged_units"], report["charged_bytes"]]
+        require(identities.setdefault(name, identity) == identity, f"unpaired {name}")
+        timings[f"{mode}/{name}"].append(record["elapsed_ns"])
+
+
+def canonical(workers: Path, mode: str, identities: dict, timings: dict) -> None:
+    """Replay the cold runner's raw reports, including first launches and every miss."""
+    root = workers / mode / "cold"
+    ledger.checked_manifest((root / "SHA256SUMS").read_bytes(), root, exhaustive=True)
+    for name in (driver.WORKER, "build-record.json", "features.json", "source.sha256"):
+        require(hash_file(root / name) == hash_file(root.parent / name), f"{mode}: stale cold build")
+    summary = read(root / "summary.json")
+    require(summary["correctness_pass"] is True and summary["full_six_case_coverage"] is True and
+            summary["samples_per_fixture"] == SAMPLES and summary["build_mode_label"] == mode and
+            summary["observations"] == len(summary["cases"]) and summary["profile_qualified"] is False and
+            summary["worker_sha256"] == hash_file(root / driver.WORKER), f"{mode}: incomplete cold campaign")
+    fixtures = cold.load_fixtures([workers / "fixtures" / name for name in cold.FULL], {})
+    expected = ((i, name) for i in range(1, SAMPLES + 1) for name in fixtures)
+    for launch, ((index, name), row) in enumerate(zip(expected, summary["cases"], strict=True), 1):
+        folder = root / name / f"sample-{index:04d}"
+        manifest, _, hashes, original = fixtures[name]
+        invocation = read(folder / "invocation.json")
+        command = [str(root / driver.WORKER), str(folder / "envelope.norito"), str(folder / "context.norito"),
+                   "--network", manifest["network_id"], "--body", manifest["body_instance_id"], "--measure", "cold"]
+        require(invocation["command"] == command and not (folder / "journal.bin").exists(), "instrumented cold call")
+        require(row["pass"] is True and (row["sample"], row["fixture"], row["launch"]) == (index, name, launch)
+                and row == read(root / f"launch-{launch:05d}.json") and
+                (folder / "envelope.norito").read_bytes() == original.envelope and
+                (folder / "context.norito").read_bytes() == original.context, f"wrong cold input {name}/{index}")
+        raw = read(folder / "raw.json")
+        result = SimpleNamespace(returncode=raw["raw_exit"], stdout=(folder / "stdout.txt").read_text(),
+                                 stderr=(folder / "stderr.txt").read_text(), supervisor_evidence=raw)
+        report = probe.validate(replace(original, options=("--measure", "cold")), result)
+        saved = read(folder / "result.json")
+        require(report == saved["report"] and saved["pass"] is True and row["cold_verification_ns"] ==
+                report["cold_verification_ns"] <= row["supervised_ns"] == math.ceil(saved["elapsed_seconds"] * 1e9),
+                f"wrong cold observation {name}/{index}")
+        identity = [hashes["envelope.norito"], hashes["context.norito"], report["outcome"],
+                    report["verifier_stage"], report["charged_units"], report["charged_bytes"]]
+        require(identities.setdefault(name, identity) == identity, f"unpaired canonical {name}")
+        timings[f"{mode}/canonical/{name}"].append(row["cold_verification_ns"])
+        timings[f"{mode}/supervised/{name}"].append(row["supervised_ns"])
+    require(summary["aggregate"] == cold.measurements(summary["cases"]), "canonical aggregate differs")
+
+
+def summarize(timings: dict) -> dict:
+    """Keep the primary series separate from portable, malformed and launch diagnostics."""
+    groups, misses, primary = {}, [], []
+    for key, values in timings.items():
+        require(len(values) == SAMPLES, f"incomplete series {key}")
+        category, scope, *case = key.split("/")
+        selected = (category == "accel" and scope in ("charged", "canonical") or
+                    (category == "release-accel" or category.startswith("deploy-")) and
+                    scope == "candidate" and case[-1].startswith("cold_input_"))
+        groups[key] = {**cold.distribution(values), "primary": selected}
+        if selected:
+            primary.extend(values)
+        if scope in ("canonical", "charged", "supervised") or case[-1].startswith("cold_input_") or category.startswith("malformed"):
+            misses.extend({"series": key, "index": i, "elapsed_ns": ns, "primary": selected}
+                          for i, ns in enumerate(values) if ns >= cold.LIMIT_NS)
+    require(primary, "no primary samples")
+    accelerated = not any(row["primary"] or row["series"].startswith("malformed-accel/candidate/")
+                          for row in misses)
+    return {"series": groups, "misses": misses, "primary": cold.distribution(primary),
+            "primary_below_limit": max(primary) < cold.LIMIT_NS, "profile_qualified": False,
+            "accelerated_candidate_below_limit": accelerated,
+            "limit_exclusive_ns": cold.LIMIT_NS}
+
+
+def reconcile(root: Path, compare: Path | None) -> int:
+    """Refuse missing or mismatched evidence, including prior comparisons with different inputs."""
+    source = bound(root)
+    captured = read(root / "captured.json")
+    expected = {"reservation.out", *(plan[0] + ".out" for plan in run_plan()),
+                *(f"charged-{mode}.jsonl" for mode in ledger.MODES)}
+    require(set(captured) == expected and all(hash_file(root / name) == captured[name] for name in expected),
+            "missing or changed raw timing capture")
+    campaign = read(root / "campaign/report.json")
+    require(campaign["reservation_campaign_passed"] is True and campaign["source_sha256"] == contract.source_inventory(ROOT)
+            and campaign["observations"] == 2 * len(list(contract.cases(ROOT)))
+            and campaign["records_sha256"] == hash_file(root / "campaign/cases.jsonl")
+            and campaign["build_receipt_sha256"] == hash_file(root / "build.json"), "standalone reservation controls failed")
+    identities, timings, files = {}, defaultdict(list), {}
+    for plan in run_plan():
+        name = plan[0]
+        path = root / f"{name}.out"
+        require((root / f"{name}.exit").read_text().strip() == "0", f"failed run {name}")
+        standalone(path, plan, source, identities, timings)
+        files[path.name] = hash_file(path)
+    driver.bound_inputs(root.parent)
+    for mode in ledger.MODES:
+        path = root / f"charged-{mode}.jsonl"
+        charged_series(path, mode, identities, timings)
+        files[path.name] = hash_file(path)
+        canonical(root.parent, mode, identities, timings)
+        files[f"{mode}/cold/SHA256SUMS"] = hash_file(root.parent / mode / "cold/SHA256SUMS")
+    report = summarize(timings)
+    report.update(source_id=source, raw_sha256=files, build_sha256=hash_file(root / "build.json"),
+                  cases=identities, elapsed_ns=timings)
+    if compare:
+        old = read(compare)
+        require(old["cases"] == identities and old["elapsed_ns"].keys() == timings.keys() and
+                summarize(old["elapsed_ns"])["series"] == old["series"], "different before/after inputs or series")
+        report["before_sha256"] = hash_file(compare)
+        report["paired_delta_ns"] = {name: [a - b for a, b in zip(series, old["elapsed_ns"][name], strict=True)]
+                                     for name, series in timings.items()}
+    require(source == bound(root), "standalone evidence drift")
+    probe.save_json(root / "timing.json", report)
+    print(json.dumps(report["primary"], sort_keys=True))
+    return int(not report["accelerated_candidate_below_limit"])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workers", required=True, type=Path)
+    parser.add_argument("--stage", choices=("build", "measure", "reconcile", "all"), default="all")
+    parser.add_argument("--compare", type=Path, help="matching timing.json from a prior run of this driver")
+    args = parser.parse_args(argv)
+    workers = args.workers.resolve()
+    root = workers / "timing"
+    try:
+        require(workers.is_dir() and not workers.is_relative_to(ROOT) and workers.stat().st_uid == os.geteuid()
+                and not workers.stat().st_mode & 0o077, "requires a private external worker directory")
+        if args.stage in ("all", "build"):
+            build(root)
+        if args.stage in ("all", "measure"):
+            measure(root)
+        if args.stage in ("all", "reconcile"):
+            return reconcile(root, args.compare)
+        return 0
+    except (ValueError, KeyError, TypeError, IndexError, StopIteration, OSError, subprocess.CalledProcessError) as error:
+        print(f"cold diagnostic failed: {error or type(error).__name__}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

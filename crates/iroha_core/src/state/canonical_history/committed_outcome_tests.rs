@@ -1003,6 +1003,38 @@ fn bounded_outcome_untrusted_sequence_counts_do_not_establish_permanent_work() {
 }
 
 #[test]
+fn successor_headers_skip_small_and_large_bodies_across_pool_sizes() {
+    use crate::state::StateReadOnly;
+
+    for body in [128, 128 << 10] {
+        let (chain, _) = outcome_chain(body);
+        let height = NonZeroUsize::new(2).unwrap();
+        let wire_len = chain.committed(2).block().encode_wire().unwrap().len() as u64;
+        let view = chain.state().view();
+        let history = view.canonical_history();
+        let pool = AllocationBudget::new(16 << 20);
+        chain.kura().reset_canonical_query_reads_for_test();
+        let header = history.original_consensus_header(height, &pool).unwrap();
+        assert_eq!(header.header().height, 2);
+        let (reads, bytes) = chain.kura().canonical_query_reads_for_test();
+        assert_eq!(reads, 13);
+        assert!(bytes < wire_len);
+        // A smaller pool must still admit the same header using sparse probes.
+        let small = AllocationBudget::new(512 << 10);
+        chain.kura().reset_canonical_query_reads_for_test();
+        let sparse = history.original_consensus_header(height, &small).unwrap();
+        assert_eq!(sparse.header(), header.header());
+        assert_eq!(
+            chain.kura().canonical_query_reads_for_test(),
+            (reads, bytes)
+        );
+        drop((sparse, header));
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert_eq!(small.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn original_header_windows_fit_one_sccp_request_without_replenishing_its_owner() {
     use crate::{
         state::StateReadOnly,

@@ -12,7 +12,8 @@ use iroha_core::{
         protocol::{
             Apx1PrivateSwapProofSystemV1, PrivateSwapProofErrorV1, PrivateSwapProofSystemV1,
             aggregate_priced_phase_votes_v1, apx1_config_input_v1,
-            verify_priced_commit_certificate_v1, verify_priced_prepare_barrier_v1,
+            verify_priced_commit_certificate_v1, verify_priced_phase_vote_v1,
+            verify_priced_prepare_barrier_v1,
         },
         transport::{
             PricedBundleQueryV1, PricedCommitV1, PricedPoolQueryV1, PricedPrepareV1, PricedUploadV1,
@@ -40,12 +41,13 @@ use iroha_data_model::{
         RegisterPrivateSwapPoolV1,
     },
     nexus::{
-        PRICED_SETTLEMENT_RESOURCE_LOCKS_V1, PricedBundleStateV1, PricedPhaseCertificateV1,
-        PricedPhaseVoteV1, PricedPrepareBarrierV1, PricedSettlementIntentV1,
-        PrivateSettlementAuditCapsuleV1, PrivateSettlementPoolGovernanceProjectionV1,
-        PrivateSwapTermV1, SwapAssetBindingV1, SwapBookRootV1, SwapDirectionV1,
-        SwapOrderCommitmentV1, SwapPoolConfigV1, SwapPoolHeadV1, SwapRuleV1,
-        priced_authority_catalog_from_leg_authorities_v1, private_swap_pool_id_v1,
+        PRICED_SETTLEMENT_RESOURCE_LOCKS_V1, PricedBundleStateV1, PricedPhaseBodyV1,
+        PricedPhaseCertificateV1, PricedPhaseVoteV1, PricedPrepareBarrierV1,
+        PricedSettlementIntentV1, PrivateSettlementAuditCapsuleV1, PrivateSettlementPhaseV1,
+        PrivateSettlementPoolGovernanceProjectionV1, PrivateSwapTermV1, SwapAssetBindingV1,
+        SwapBookRootV1, SwapDirectionV1, SwapOrderCommitmentV1, SwapPoolConfigV1, SwapPoolHeadV1,
+        SwapRuleV1, priced_authority_catalog_from_leg_authorities_v1, priced_phase_body_v1,
+        private_swap_pool_id_v1,
     },
 };
 
@@ -454,8 +456,9 @@ fn submit(sponsor: &Client, instruction: InstructionBox) -> Result<SignedTransac
 enum Collect<'a> {
     /// Join all four members, so an unhealthy validator cannot hide behind a quorum.
     All,
-    /// Continue at the first three members whose answers carry their own roster
-    /// identity. The counter receives the requests repeated to a member that was
+    /// Continue at the first three members whose answers verify over one body: their own
+    /// roster identity, the requested body and their signature in the committee's suite.
+    /// The counter receives the requests repeated to a member that was
     /// overloaded or, for Commit, had not yet committed the registration.
     Quorum(&'a std::sync::atomic::AtomicU32),
 }
@@ -465,13 +468,16 @@ const QUORUM_PATIENCE: Duration = Duration::from_secs(10);
 
 /// One POST per member. `All` returns the four responses in roster order. `Quorum`
 /// returns the first three in roster order and leaves the fourth request running.
-/// Only three distinct signatures enter a certificate either way.
-fn members<R>(
+/// `verify` checks one reply against its roster index and this request's own terms
+/// (`verify_member` or `verify_priced_phase_vote_v1`) and returns the body it certifies.
+/// A reply counts only when it verifies, and only with replies over an equal body. `All`
+/// refuses any other reply. Only three distinct signatures enter a certificate either way.
+fn members<R, B: PartialEq>(
     sponsor: &Client,
     committee: &CommitteeEndpoints,
     request: &R,
     collect: Collect<'_>,
-    signer: impl Fn(&R::Response) -> &PeerId,
+    verify: impl Fn(usize, &R::Response) -> Option<B>,
 ) -> Result<Vec<R::Response>>
 where
     R: iroha_torii_shared::private_swap::PrivateSwapRequestV1 + Sync + 'static,
@@ -481,7 +487,20 @@ where
 
     let client = sponsor.client();
     match collect {
-        Collect::All => client.private_swap_committee_v1(&committee.endpoints, request),
+        Collect::All => {
+            let replies = client.private_swap_committee_v1(&committee.endpoints, request)?;
+            let bodies = replies
+                .iter()
+                .enumerate()
+                .map(|(index, reply)| verify(index, reply))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| eyre!("a committee member's reply did not verify"))?;
+            ensure!(
+                bodies.windows(2).all(|pair| pair[0] == pair[1]),
+                "committee members certified different bodies"
+            );
+            Ok(replies)
+        }
         Collect::Quorum(asked_again) => {
             let patience = iroha::client::PrivateSwapQuorumPatienceV1 {
                 window: QUORUM_PATIENCE,
@@ -491,7 +510,7 @@ where
                 &committee.endpoints,
                 request,
                 patience,
-                |index, reply| committee.authority.validators.get(index) == Some(signer(reply)),
+                verify,
             )?;
             asked_again.fetch_add(quorum.asked_again, std::sync::atomic::Ordering::Relaxed);
             Ok(quorum
@@ -517,10 +536,11 @@ fn in_roster_order<'a>(
 
 fn phase(
     committee: &CommitteeEndpoints,
+    expected: PricedPhaseBodyV1,
     votes: &[PricedPhaseVoteV1],
 ) -> Result<PricedPhaseCertificateV1> {
     let aggregate = |subset: &[PricedPhaseVoteV1]| {
-        aggregate_priced_phase_votes_v1(votes[0].body, &committee.authority, subset)
+        aggregate_priced_phase_votes_v1(expected, &committee.authority, subset)
     };
     if votes.len() == 3 {
         ensure!(
@@ -692,7 +712,14 @@ fn prepare_requests(
             capsule: evidence.capsules[i].clone(),
             policy: legs[i].policy.clone(),
         };
-        let shares = members(sponsor, committee, &request, collect, |share| &share.signer)?;
+        let terms = request.as_request().share_terms()?;
+        ensure!(*terms.authority() == committee.authority);
+        let shares = members(sponsor, committee, &request, collect, |index, share| {
+            share
+                .verify_member(&terms, index)
+                .is_ok()
+                .then_some(share.body)
+        })?;
         let aggregate =
             |subset: &[_]| PricedAvailabilityCertificateV1::aggregate(&committee.authority, subset);
         if shares.len() == 3 {
@@ -800,10 +827,20 @@ fn certify_requests(
     );
     let prepares = both_legs(|i| {
         let committee = &committees[i];
+        let expected = priced_phase_body_v1(
+            &a.manifest,
+            &a.authorities,
+            i,
+            PrivateSettlementPhaseV1::Prepare,
+            None,
+        )?;
         phase(
             committee,
-            &members(sponsor, committee, &requests[i], collect, |vote| {
-                &vote.signer
+            expected,
+            &members(sponsor, committee, &requests[i], collect, |index, vote| {
+                verify_priced_phase_vote_v1(vote, &committee.authority, index, &expected)
+                    .is_ok()
+                    .then_some(vote.body)
             })?,
         )
     })?;
@@ -986,9 +1023,15 @@ fn commit_votes(
             bundle_id: barrier.manifest.intent.bundle_id,
             leg_ordinal: u8::try_from(i)?,
         };
+        let expected = barrier.expected_phase_body(i, PrivateSettlementPhaseV1::Commit)?;
         let certificate = phase(
             committee,
-            &members(sponsor, committee, &request, collect, |vote| &vote.signer)?,
+            expected,
+            &members(sponsor, committee, &request, collect, |index, vote| {
+                verify_priced_phase_vote_v1(vote, &committee.authority, index, &expected)
+                    .is_ok()
+                    .then_some(vote.body)
+            })?,
         )?;
         ensure!(usize::from(verify_priced_commit_certificate_v1(barrier, &certificate)?) == i);
         Ok(certificate)
@@ -1175,20 +1218,32 @@ fn run_priced(
     Ok(())
 }
 
-fn priced_localnet(direction: SwapDirectionV1, restart: bool) -> Result<()> {
+fn priced_localnet(
+    suite: PrivateSettlementCommitteeSuiteV1,
+    direction: SwapDirectionV1,
+    restart: bool,
+) -> Result<()> {
     std::thread::Builder::new()
         .name("priced-localnet".to_owned())
         .stack_size(TEST_STACK_BYTES)
-        .spawn(move || priced_processes(direction, restart))?
+        .spawn(move || priced_processes(suite, direction, restart))?
         .join()
         .map_err(|_| eyre!("priced localnet worker panicked"))?
 }
 
-fn priced_processes(direction: SwapDirectionV1, restart: bool) -> Result<()> {
-    priced_network(
-        format!("bck26-priced-{direction:?}-{restart}"),
+fn priced_processes(
+    suite: PrivateSettlementCommitteeSuiteV1,
+    direction: SwapDirectionV1,
+    restart: bool,
+) -> Result<()> {
+    priced_network_in(
+        suite,
+        format!("bck26-priced-{suite:?}-{direction:?}-{restart}"),
         REAL_PROCESS_VALIDATOR_WORKER_THREADS,
-        |network, runtime, shape| run_priced(network, runtime, shape, direction, restart),
+        |network, runtime, shape| {
+            ensure_validator_suite(network, suite)?;
+            run_priced(network, runtime, shape, direction, restart)
+        },
     )
 }
 
@@ -1292,6 +1347,21 @@ fn priced_network(
     validator_rayon_threads: u64,
     run: impl FnOnce(&Network, &tokio::runtime::Runtime, TopologyShape) -> Result<()>,
 ) -> Result<()> {
+    priced_network_in(
+        PrivateSettlementCommitteeSuiteV1::BlsNormal,
+        seed,
+        validator_rayon_threads,
+        run,
+    )
+}
+
+/// As [`priced_network`], with every validator of the network in one consensus suite.
+fn priced_network_in(
+    suite: PrivateSettlementCommitteeSuiteV1,
+    seed: String,
+    validator_rayon_threads: u64,
+    run: impl FnOnce(&Network, &tokio::runtime::Runtime, TopologyShape) -> Result<()>,
+) -> Result<()> {
     use iroha_config::parameters::defaults::network::LOCALNET_TRANSACTION_GOSSIP_HORIZON_MS as HORIZON;
 
     let shape = TopologyShape::new(2);
@@ -1324,6 +1394,10 @@ fn priced_network(
                 }
             })
             .with_private_settlement_route_control();
+    let builder = match suite {
+        PrivateSettlementCommitteeSuiteV1::BlsNormal => builder,
+        PrivateSettlementCommitteeSuiteV1::MlDsa65 => builder.with_ml_dsa_validators(),
+    };
     let context = "priced_private_swap";
     let startup = Instant::now();
     let started = sandbox::start_network_blocking_or_skip(builder, context)?;
@@ -1348,11 +1422,29 @@ fn priced_network(
 #[test]
 #[ignore = "twelve fresh processes and three real STARKs"]
 fn priced_dlmm_base_in() -> Result<()> {
-    priced_localnet(SwapDirectionV1::BaseIn, false)
+    priced_localnet(
+        PrivateSettlementCommitteeSuiteV1::BlsNormal,
+        SwapDirectionV1::BaseIn,
+        false,
+    )
+}
+
+#[test]
+#[ignore = "twelve fresh ML-DSA-65 validators and three real STARKs"]
+fn priced_dlmm_base_in_on_ml_dsa_validators() -> Result<()> {
+    priced_localnet(
+        PrivateSettlementCommitteeSuiteV1::MlDsa65,
+        SwapDirectionV1::BaseIn,
+        false,
+    )
 }
 
 #[test]
 #[ignore = "reverse order, participant restart before Commit and global replay after finality"]
 fn priced_dlmm_quote_in_restart() -> Result<()> {
-    priced_localnet(SwapDirectionV1::QuoteIn, true)
+    priced_localnet(
+        PrivateSettlementCommitteeSuiteV1::BlsNormal,
+        SwapDirectionV1::QuoteIn,
+        true,
+    )
 }

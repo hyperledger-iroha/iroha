@@ -8,7 +8,10 @@ use iroha_data_model::{
     parameter::{Parameter, system::SumeragiConsensusMode},
 };
 use iroha_model_base::peer::PeerId;
+use iroha_primitives::numeric::NumericSpec;
 use std::{num::NonZeroU64, path::PathBuf};
+
+use crate::taira::parliament_seating::{civic_genesis_instructions, fixture_ballot_custody};
 
 // These fixed test-network pins are shared by every consumer of this executed fixture.
 const CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
@@ -52,10 +55,43 @@ impl Fixture {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
         FIXTURE
             .get_or_init(|| {
-                Self::build_with_escrow(
+                Self::build_with_governance(
                     20,
-                    seated_citizen_instructions(),
-                    Some(&crate::taira::parliament_seating::fixture_citizenship_escrow()),
+                    Vec::new(),
+                    seated_citizen_instructions(NumericSpec::default()),
+                    Some(&seated_governance()),
+                )
+            })
+            .clone()
+    }
+
+    /// The seated fixture as `--citizen-referenda` and `--escrow-court-public-key` found it: the
+    /// recipe that combines SCCP with citizen referenda, a voting asset with a fixed scale, the
+    /// fixture ballot custody that `referendum_seating_config_toml` names, and one court member.
+    pub(crate) fn seated_with_referenda() -> Self {
+        static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
+        FIXTURE
+            .get_or_init(|| {
+                let recipe =
+                    iroha_core::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1()
+                        .expect("compiled recipe");
+                let [(_, ballot_escrow), (_, slash_receiver)] = fixture_ballot_custody();
+                let court = AccountId::new(key(103, Algorithm::Ed25519).public_key().clone());
+                let mut instructions = seated_citizen_instructions(NumericSpec::fractional(9));
+                instructions.extend(civic_genesis_instructions(
+                    Some(&fixture_ballot_custody()),
+                    Some(&court),
+                    |_| false,
+                ));
+                Self::build_with_governance(
+                    20,
+                    vec![Parameter::Custom(recipe)],
+                    instructions,
+                    Some(&iroha_config::parameters::actual::Governance {
+                        bond_escrow_account: ballot_escrow,
+                        slash_receiver_account: slash_receiver,
+                        ..seated_governance()
+                    }),
                 )
             })
             .clone()
@@ -69,15 +105,16 @@ impl Fixture {
         epoch: u64,
         instructions: Vec<iroha_data_model::isi::InstructionBox>,
     ) -> Self {
-        Self::build_with_escrow(epoch, instructions, None)
+        Self::build_with_governance(epoch, Vec::new(), instructions, None)
     }
 
-    /// Build and execute the fixture genesis; `citizenship_escrow`, when given, replaces the
-    /// default `gov.citizenship_escrow_account` the genesis executes with.
-    pub(crate) fn build_with_escrow(
+    /// Build and execute the fixture genesis with these additional custom parameters.
+    /// `governance`, when given, replaces the default `[gov]` settings the genesis executes with.
+    pub(crate) fn build_with_governance(
         epoch: u64,
+        parameters: Vec<Parameter>,
         instructions: Vec<iroha_data_model::isi::InstructionBox>,
-        citizenship_escrow: Option<&AccountId>,
+        governance: Option<&iroha_config::parameters::actual::Governance>,
     ) -> Self {
         let _profile = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let genesis = key(101, Algorithm::Ed25519);
@@ -121,6 +158,9 @@ impl Fixture {
             ),
         ))
         .append_parameter(Parameter::Custom(npos.into_custom_parameter()));
+        for parameter in parameters {
+            builder = builder.append_parameter(parameter);
+        }
         if !instructions.is_empty() {
             // Genesis serializes topology registrations after a transaction's
             // explicit instructions. Staking must execute in the next batch,
@@ -140,8 +180,8 @@ impl Fixture {
         // Match Kagami's signing boundary: the unpublished draft may have unbound
         // policy commitments. Only the native validator's typed mismatch may supply
         // their actual values; the newly signed final fixture must pass unchanged.
-        let (nexus_hash, execution_hash) =
-            execute_fixture_genesis(&manifest, &genesis, citizenship_escrow).map_or_else(
+        let (nexus_hash, execution_hash) = execute_fixture_genesis(&manifest, &genesis, governance)
+            .map_or_else(
                 |derived_policies| derived_policies,
                 |(_, nexus, execution, _)| (nexus, execution),
             );
@@ -153,7 +193,7 @@ impl Fixture {
             .with_consensus_meta()
             .expect("valid fixture consensus parameters");
         let (mut block, final_nexus_hash, final_execution_hash, nexus_context) =
-            execute_fixture_genesis(&manifest, &genesis, citizenship_escrow)
+            execute_fixture_genesis(&manifest, &genesis, governance)
                 .expect("newly signed fixture must reproduce both exact native policies");
         assert_eq!(nexus_hash, final_nexus_hash);
         assert_eq!(execution_hash, final_execution_hash);
@@ -195,17 +235,25 @@ impl Fixture {
     }
 }
 
+/// Validators of a seated network name a fresh citizenship escrow, never the published default.
+fn seated_governance() -> iroha_config::parameters::actual::Governance {
+    iroha_config::parameters::actual::Governance {
+        citizenship_escrow_account: crate::taira::parliament_seating::fixture_citizenship_escrow(),
+        ..iroha_config::parameters::actual::Governance::default()
+    }
+}
+
 /// Sixteen genesis citizens bonded at the canonical Taira bond (`specs/sccp.md` §4.14.5), under
-/// the default citizenship asset and the fresh fixture escrow that the seated fixture genesis
-/// executes with and its `peer0.toml` names.
-fn seated_citizen_instructions() -> Vec<iroha_data_model::isi::InstructionBox> {
+/// the default citizenship asset with this `spec` and the fresh fixture escrow that the seated
+/// fixture genesis executes with and its `peer0.toml` names.
+fn seated_citizen_instructions(spec: NumericSpec) -> Vec<iroha_data_model::isi::InstructionBox> {
     use iroha_data_model::{
         asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId},
         domain::Domain,
         isi::Register,
     };
     use iroha_model_base::domain::DomainId;
-    use iroha_primitives::numeric::{NumericSpec, Quantity};
+    use iroha_primitives::numeric::Quantity;
 
     let _profile = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
     let asset = AssetDefinitionId::parse_address_literal(
@@ -224,7 +272,7 @@ fn seated_citizen_instructions() -> Vec<iroha_data_model::isi::InstructionBox> {
         Register::asset_definition(AssetDefinition::new(
             asset.clone(),
             "xor",
-            NumericSpec::default(),
+            spec,
             AssetBalancePolicy::Global,
             None,
         ))
@@ -254,7 +302,7 @@ type FixtureGenesisResult = std::result::Result<(SignedBlock, Hash, Hash, Vec<u8
 pub fn execute_fixture_genesis(
     manifest: &iroha_genesis::RawGenesisTransaction,
     key: &KeyPair,
-    citizenship_escrow: Option<&AccountId>,
+    governance: Option<&iroha_config::parameters::actual::Governance>,
 ) -> FixtureGenesisResult {
     use iroha_config::{
         kura::InitMode,
@@ -367,12 +415,8 @@ pub fn execute_fixture_genesis(
         .set_nexus_from_config(nexus)
         .expect("install the exact configured genesis Nexus baseline");
     state.set_crypto(actual::Crypto::default());
-    if let Some(escrow) = citizenship_escrow {
-        // Validators of a seated network name a fresh escrow, never the published default.
-        state.set_gov(actual::Governance {
-            citizenship_escrow_account: escrow.clone(),
-            ..actual::Governance::default()
-        });
+    if let Some(governance) = governance {
+        state.set_gov(governance.clone());
     }
     let topology = Topology::new(
         iroha_core::sumeragi::startup::genesis_committee_peers(&provisional.0).unwrap(),
@@ -452,7 +496,6 @@ pub fn deployment_lane_genesis_fixture() -> (SignedBlock, KeyPair) {
             isi::{ActivatePublicLaneValidator, Mint, Register, RegisterPublicLaneValidator},
         };
         use iroha_model_base::{domain::DomainId, metadata::Metadata, topology::LaneId};
-        use iroha_primitives::numeric::NumericSpec;
 
         let _profile = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let staking = fixture_staking_policy();
@@ -585,5 +628,109 @@ fn native_fixture_rejects_changed_signed_policies_after_draft_binding() {
             expected,
             "native execution must reject either changed commitment"
         );
+    }
+}
+
+#[test]
+fn a_fixture_founds_the_given_epoch_and_carries_the_given_instructions() {
+    use iroha_data_model::{Level, isi::Log, parameter::system::SumeragiNposParameters};
+
+    let note = Log::new(Level::INFO, "fixture".to_owned());
+    let fixture = Fixture::build_with_epoch_and_instructions(9, vec![note.clone().into()]);
+    let parameters = fixture.manifest.effective_parameters().unwrap();
+    let npos = SumeragiNposParameters::from_custom_parameter(
+        &parameters.custom()[&SumeragiNposParameters::parameter_id()],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(npos.epoch_length_blocks.get(), 9);
+    let notes = fixture
+        .manifest
+        .instructions()
+        .filter_map(|instruction| instruction.as_any().downcast_ref::<Log>())
+        .collect::<Vec<_>>();
+    assert_eq!(notes, [&note]);
+}
+
+#[test]
+fn a_fixture_signs_the_given_parameters_and_governance_policy() {
+    let recipe = iroha_core::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap();
+    let seated = seated_governance();
+    let build = |governance| {
+        Fixture::build_with_governance(
+            20,
+            vec![Parameter::Custom(recipe.clone())],
+            Vec::new(),
+            governance,
+        )
+    };
+    let own = build(Some(&seated));
+    let default = build(None);
+    for fixture in [&own, &default] {
+        let parameters = fixture.manifest.effective_parameters().unwrap();
+        assert_eq!(parameters.custom().get(recipe.id()), Some(&recipe));
+    }
+    // `[gov]` belongs to the execution policy, so another escrow is another signed policy.
+    let policy = |fixture: &Fixture| {
+        fixture
+            .manifest
+            .sumeragi_context_parameters()
+            .execution_policy_hash
+    };
+    assert_ne!(policy(&own), policy(&default));
+    assert_ne!(own.block.hash(), default.block.hash());
+}
+
+#[test]
+fn seated_governance_replaces_only_the_citizenship_escrow() {
+    let seated = seated_governance();
+    let default = iroha_config::parameters::actual::Governance::default();
+    assert_eq!(
+        seated.citizenship_escrow_account,
+        crate::taira::parliament_seating::fixture_citizenship_escrow()
+    );
+    assert_ne!(
+        seated.citizenship_escrow_account,
+        default.citizenship_escrow_account
+    );
+    assert_eq!(seated.bond_escrow_account, default.bond_escrow_account);
+    assert_eq!(
+        seated.slash_receiver_account,
+        default.slash_receiver_account
+    );
+    assert_eq!(
+        seated.citizenship_bond_amount,
+        default.citizenship_bond_amount
+    );
+}
+
+#[test]
+fn seated_citizens_bond_in_an_asset_of_the_given_scale() {
+    use iroha_data_model::{
+        asset::AssetDefinition,
+        isi::{Register, governance::RegisterCitizen, register::RegisterBox},
+    };
+
+    for spec in [NumericSpec::default(), NumericSpec::fractional(9)] {
+        let instructions = seated_citizen_instructions(spec);
+        let assets = instructions
+            .iter()
+            .filter_map(
+                |instruction| match instruction.as_any().downcast_ref::<RegisterBox>() {
+                    Some(RegisterBox::AssetDefinition(register)) => Some(register),
+                    _ => instruction
+                        .as_any()
+                        .downcast_ref::<Register<AssetDefinition>>(),
+                },
+            )
+            .map(|register| register.object.spec)
+            .collect::<Vec<_>>();
+        assert_eq!(assets, [spec]);
+        let bonds = instructions
+            .iter()
+            .filter_map(|instruction| instruction.as_any().downcast_ref::<RegisterCitizen>())
+            .map(|citizen| citizen.owner.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(bonds.len(), 16);
     }
 }

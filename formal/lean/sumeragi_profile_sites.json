@@ -1615,6 +1615,20 @@
     "const-eval overflow": 0
    }
   },
+  "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::deref(_1: &SourceConfig) -> &HeightConfig": {
+   "section": "reducer",
+   "crate": "iroha_sumeragi",
+   "readers": [
+    "wanted_mir"
+   ],
+   "independent": {
+    "bounds": 0,
+    "division": 0,
+    "unwrap": 0,
+    "panic": 0,
+    "const-eval overflow": 0
+   }
+  },
   "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::finish(_1: VerifiedMaterial, _2: &AllocationBudget) -> std::result::Result<AvailableBody, (VerifiedMaterial, ByteAdmissionError)>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
@@ -1672,7 +1686,7 @@
     "const-eval overflow": 0
    }
   },
-  "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::new(_1: Hash32, _2: u64, _3: Hash32, _4: HeightConfig) -> std::result::Result<AvailabilitySource, AvailabilityError>": {
+  "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::new(_1: Hash32, _2: u64, _3: Hash32, _4: impl Into<SourceConfig>) -> std::result::Result<AvailabilitySource, AvailabilityError>": {
    "section": "reducer",
    "crate": "iroha_sumeragi",
    "readers": [
@@ -15189,9 +15203,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::new(_1: Hash32, _2: u64, _3: Hash32, _4: HeightConfig) -> std::result::Result<AvailabilitySource, AvailabilityError>",
-   "block": "bb0",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/custody.rs:212-227",
+   "item": "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::new(_1: Hash32, _2: u64, _3: Hash32, _4: impl Into<SourceConfig>) -> std::result::Result<AvailabilitySource, AvailabilityError>",
+   "block": "bb2",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/custody.rs:273-289",
    "op": "ub:align",
    "types": [],
    "detail": "box",
@@ -15200,9 +15214,9 @@
   {
    "section": "reducer",
    "crate": "iroha_sumeragi",
-   "item": "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::new(_1: Hash32, _2: u64, _3: Hash32, _4: HeightConfig) -> std::result::Result<AvailabilitySource, AvailabilityError>",
-   "block": "bb7",
-   "line": "crates/iroha_sumeragi/src/availability/artifact/custody.rs:212-227",
+   "item": "fn custody::<impl at crates/iroha_sumeragi/src/availability/artifact/custody.rs>::new(_1: Hash32, _2: u64, _3: Hash32, _4: impl Into<SourceConfig>) -> std::result::Result<AvailabilitySource, AvailabilityError>",
+   "block": "bb9",
+   "line": "crates/iroha_sumeragi/src/availability/artifact/custody.rs:273-289",
    "op": "ub:null-ref",
    "types": [],
    "detail": "box",

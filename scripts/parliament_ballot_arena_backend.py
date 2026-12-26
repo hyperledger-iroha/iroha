@@ -6,8 +6,9 @@ semantics. No environment variables, external packages, builds or mutations are
 used. The JSON CLI is read-only. These traces cover Rust heap requests, including
 allocator-default allocate/copy/free reallocation; they are not a native-memory,
 stack, whole-process or production qualification certificate. Consumers must
-check source_inventory(), enforce trace_assumptions(), and prove each compressed
-repeat restores the allocator's complete state, not just its live-byte count.
+check source_inventory() and enforce trace_assumptions(). The PRG keeps its key
+schedule inline, so both feature modes make the same requests and no request
+depends on the number of keys, the hidden positions or the challenge.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ SOURCE_DIRECTORIES = (ZKP, BALLOT, "vendor/aes/src/")
 # A changed pin requires reviewing the trace against the changed implementation.
 # Portable and accelerated field products use the same caller-owned limb
 # buffers. Native CPU detection remains subject to the native/TLS exclusion.
-REVIEWED_SOURCE_SHA256 = "97ea0a5171cdf327e86a5cd2aec1be60060328cfc91976c67fed064f30b519aa"
+REVIEWED_SOURCE_SHA256 = "6a9c621325d6da32f8d24dfe13b6a820ed04c1d67114610018c5ad083850c936"
 RUST_SOURCE_SHA256: dict[str, str] = {
     "alloc/alloc.rs": "3949baaebc3310d1a88a097d3b31b02445bfcad74b196ea4f6ea776de368ab97",
     "alloc/raw_vec/mod.rs": "cda0e96514e65a55b8ed559b02b7bc5f2dcb7854695a501ac0b03b0eeab0361c",
@@ -55,17 +56,6 @@ def _alloc(name: str, size: int, align: int, source: str) -> dict:
 def _free(name: str) -> dict:
     """Describe release of exactly the named live allocation."""
     return {"op": "free", "id": name}
-
-
-def _provider_repeat(name: str, minimum: int, maximum: int, accel: bool,
-                     source: str, reason: str) -> dict:
-    """Compress sequential provider lifetimes, subject to state restoration."""
-    if not 0 <= minimum <= maximum:
-        raise ValueError("invalid repeat count")
-    return {"op": "repeat_restoring", "id": name, "min": minimum, "max": maximum,
-            "body": [_alloc(name + ".provider", 960, 16 if accel else 8,
-                            ZKP + "prg.rs:153-199"), _free(name + ".provider")],
-            "source": source, "reason": reason}
 
 
 def vec_trace(parts: tuple[int, ...], prefix: str, source: str, *,
@@ -146,20 +136,16 @@ def profile_trace(row: str, prefix: str = "profile") -> list[dict]:
     return events
 
 
-def backend_trace(row: str, role: str, seats: int = 3, accel: bool = False,
-                  prefix: str = "backend") -> list[dict]:
+def backend_trace(row: str, role: str, seats: int = 3, prefix: str = "backend") -> list[dict]:
     """Trace proof::verify from codec entry through normal success/rejection.
 
     The proof, statement and public list are borrowed and owned by the frontend
-    trace. Admitted valid-shape inputs all have this allocation schedule except
-    the count of balanced internal-node provider calls. Codec rejection stops at
-    a prefix, then releases live buffers without allocating. Later algebraic
-    values and public list bit patterns do not change the allocation schedule.
-    This does not model OOM unwinding, native runtime calls, or compiler stack.
+    trace. Every admitted valid-shape input has this exact schedule. Codec
+    rejection stops at a prefix, then releases live buffers without allocating.
+    Later algebraic values and public list bit patterns do not change it. This
+    does not model OOM unwinding, native runtime calls, or compiler stack.
     """
     d = dimensions(row, role)
-    if type(accel) is not bool:
-        raise ValueError("accel must be boolean")
     if role == "vote" and (type(seats) is not int or not 3 <= seats <= 1000):
         raise ValueError("vote seats must be in 3..=1000")
     tau, delta, gates = d["tau"], d["delta"], d["gates"]
@@ -172,75 +158,72 @@ def backend_trace(row: str, role: str, seats: int = 3, accel: bool = False,
     def free(*names: str) -> None:
         events.extend(_free(prefix + "." + name) for name in names)
 
-    def providers(name: str, minimum: int, maximum: int, source: str, reason: str) -> None:
-        events.append(_provider_repeat(prefix + "." + name, minimum, maximum, accel, source, reason))
-
-    alloc("decode.hidden", 2 * tau, 2, ZKP + "bavc.rs:1125-1151")
-    alloc("decode.marks", nodes, 1, ZKP + "bavc.rs:700-748")
+    alloc("decode.hidden", 2 * tau, 2, ZKP + "bavc.rs decode_challenge")
+    alloc("decode.marks", nodes, 1, ZKP + "bavc.rs mark_hidden")
     free("decode.marks", "decode.hidden")
 
-    alloc("layout.trees", 24 * tau, 8, ZKP + "vole.rs:327-409")
-    alloc("hidden", 2 * tau, 2, ZKP + "bavc.rs:1125-1151")
-    alloc("bavc.marks", nodes, 1, ZKP + "bavc.rs:1067")
-    alloc("bavc.keys", nodes * 32, 1, ZKP + "bavc.rs:1083")
-    providers("bavc.internal", 0, leaves - 1, ZKP + "bavc.rs:1090-1094",
-              "There are L-1 internal nodes; only unmarked nodes expand. Every expand_node Prg is dropped on return before the next node; no retained heap changes inside the loop.")
-    alloc("bavc.seeds", leaves * 32, 1, ZKP + "bavc.rs:1096")
-    alloc("bavc.com", 64, 1, ZKP + "bavc.rs:1097")
-    providers("bavc.leaves", leaves - tau, leaves - tau, ZKP + "bavc.rs:758-801",
-              "Exactly one hidden leaf per vector skips commit; the other L-tau leaves each create and drop one Prg; hash state and commitment temporaries are inline.")
-    alloc("bavc.offsets", 8 * (tau + 1), 8, ZKP + "bavc.rs:1106-1108")
-    alloc("bavc.hidden", 2 * tau, 2, ZKP + "bavc.rs:1111")
+    alloc("layout.trees", 24 * tau, 8, ZKP + "vole.rs Layout::new")
+    alloc("hidden", 2 * tau, 2, ZKP + "bavc.rs decode_challenge")
+    reconstruct = ZKP + "bavc.rs reconstruct_as"
+    alloc("bavc.marks", nodes, 1, ZKP + "bavc.rs mark_hidden")
+    alloc("bavc.keys", nodes * 32, 1, reconstruct)
+    alloc("bavc.seeds", leaves * 32, 1, reconstruct)
+    alloc("bavc.com", 64, 1, reconstruct)
+    alloc("bavc.offsets", 8 * (tau + 1), 8, reconstruct)
+    alloc("bavc.hidden", 2 * tau, 2, reconstruct)
     free("bavc.keys", "bavc.marks")
 
-    alloc("selector", 32, 8, ZKP + "vole.rs:1040")
-    alloc("columns", delta * width, 1, ZKP + "vole.rs:456-459")
-    alloc("shares", 320, 8, ZKP + "vole.rs:1044")
-    for instance, depth in enumerate(d["depths"]):
-        name = f"convert.{instance}"
-        alloc(name + ".stack", depth * width, 1, ZKP + "vole/convert.rs:90")
-        alloc(name + ".current", width, 1, ZKP + "vole/convert.rs:91")
-        providers(name + ".leaves", (1 << depth) - 1, (1 << depth) - 1,
-                  ZKP + "vole/convert.rs:92-99",
-                  "Verifier skips leaf0 and expands each remaining N_i-1 leaves with a temporary Prg; hidden index changes the seed slot, not allocation count/order.")
-        free(name + ".stack", name + ".current")
-    alloc("commitment", 64, 1, ZKP + "vole.rs:1075")
+    vole = ZKP + "vole.rs reconstruct_as"
+    alloc("selector", 32, 8, vole)
+    alloc("columns", delta * width, 1, ZKP + "vole.rs Layout::new_columns")
+    alloc("shares", 320, 8, vole)
+    # One Workspace serves every instance: four strings and the pending folds.
+    alloc("fold.strings", 4 * width, 1, ZKP + "vole/convert.rs Workspace::new")
+    alloc("fold.stack", (max(d["depths"]) - 2) * width, 1, ZKP + "vole/convert.rs Workspace::new")
+    free("fold.strings", "fold.stack")
+    alloc("commitment", 64, 1, vole)
     # Explicit drop(opened): completed Reconstruction fields drop in declaration order.
     free("bavc.offsets", "bavc.com", "bavc.seeds", "bavc.hidden")
-    alloc("delta.words", 32, 8, ZKP + "vole.rs:1078")
-    alloc("delta", 32, 1, ZKP + "vole.rs:1080")
-    alloc("labels.heads", delta * 32, 1, ZKP + "vole.rs:522")
-    alloc("labels", gates * 32, 1, ZKP + "vole.rs:532")
+    alloc("delta.words", 32, 8, vole)
+    alloc("delta", 32, 1, vole)
+    alloc("labels.heads", delta * 32, 1, ZKP + "vole.rs Layout::gate_labels")
+    alloc("labels", gates * 32, 1, ZKP + "vole.rs Layout::gate_labels")
     free("labels.heads")
-    alloc("gates", 10 * d["gate_words"] * 8, 8, ZKP + "vole.rs:1084")
-    alloc("gamma", d["gate_words"] * 8, 8, ZKP + "vole.rs:1099")
-    alloc("row", d["gate_words"] * 8, 8, ZKP + "vole.rs:1101")
-    alloc("q_masks", 320, 1, ZKP + "vole.rs:543")
-    alloc("mask.tree", 32, 8, ZKP + "vole.rs:544")
-    alloc("mask.gate", 32, 8, ZKP + "vole.rs:545")
+    alloc("gates", 10 * d["gate_words"] * 8, 8, vole)
+    alloc("gamma", d["gate_words"] * 8, 8, vole)
+    alloc("row", d["gate_words"] * 8, 8, vole)
+    alloc("q_masks", 320, 1, ZKP + "vole.rs Layout::mask_tags")
+    alloc("mask.tree", 32, 8, ZKP + "vole.rs Layout::mask_tags")
+    alloc("mask.gate", 32, 8, ZKP + "vole.rs Layout::mask_tags")
     free("mask.gate", "mask.tree")
-    alloc("lifted", 256 * width, 1, ZKP + "vole.rs:570")
-    free("columns")
-    alloc("q", ell * 32, 1, ZKP + "vole.rs:575")
-    free("lifted")
-    # q/q_masks are moved with mem::take, no copy or shrink allocation.
-    free("row", "gamma", "gates", "labels", "delta.words", "shares", "selector", "layout.trees")
+    alloc("q", ell * 32, 1, ZKP + "vole.rs Layout::lift")
+    # 8 row bytes, 16 nibbles and 64 lanes, then 256 sums of 64 lanes.
+    alloc("lift.tables", 8 * 16 * 64, 1, ZKP + "crt/matrix.rs BitMatrix::lift_byte_columns")
+    alloc("lift.sums", 256 * 64, 1, ZKP + "crt/matrix.rs BitMatrix::lift_byte_columns")
+    free("lift.sums", "lift.tables")
+    # q/q_masks are moved with mem::take, no copy or shrink allocation. The
+    # columns stay alive until reconstruct_as returns.
+    free("row", "gamma", "gates", "labels", "delta.words", "shares", "columns", "selector", "layout.trees")
 
-    alloc("challenge1", 264, 1, ZKP + "transcript.rs:234")
-    alloc("masks", 320, 8, ZKP + "vole.rs:283")
-    alloc("d_tilde.bytes", 128, 1, ZKP + "proof.rs:386-392,749-756")
-    alloc("challenge2", 104, 1, ZKP + "transcript.rs:279")
+    alloc("challenge1", 264, 1, ZKP + "transcript.rs challenge_1_as")
+    alloc("masks", 320, 8, ZKP + "vole.rs elements")
+    alloc("d_tilde.bytes", 128, 1, ZKP + "proof.rs to_bytes")
+    alloc("challenge2", 104, 1, ZKP + "transcript.rs challenge_2")
     free("d_tilde.bytes")
     if role == "vote":
-        alloc("relation.products", 40 * seats, 8, BALLOT + "vote.rs:339")
+        alloc("relation.products", 40 * seats, 8, BALLOT + "vote.rs VoteRelation::emit")
     for name, count, size in (("state", 1600, 40), ("theta", 1600, 40),
                               ("parity", 320, 40), ("column", 320, 40), ("source", 1600, 8)):
-        alloc("relation." + name, count * size, 8, BALLOT + "keccak_relation.rs:229-242,264-273")
+        alloc("relation." + name, count * size, 8, BALLOT + "keccak_relation.rs Scratch::new")
+    if role == "vote":
+        alloc("relation.selected", 1024 * 40, 8, BALLOT + "vote.rs VoteRelation::emit")
+        alloc("relation.sums", 256 * 40, 8, BALLOT + "selector.rs multiplex")
+        free("relation.sums", "relation.selected")
     # Scratch fields drop in declaration order, followed by the earlier products local.
     free(*(f"relation.{name}" for name in ("state", "theta", "parity", "column", "source")))
     if role == "vote":
         free("relation.products")
-    coefficients, live, _ = vec_trace((192,), prefix + ".coefficients", ZKP + "proof.rs:770-771", initial=32)
+    coefficients, live, _ = vec_trace((192,), prefix + ".coefficients", ZKP + "proof.rs grinder_of", initial=32)
     events += coefficients + [_free(live)]
     free("challenge2", "masks", "challenge1")
     # Returned VOLE Reconstruction fields drop in declaration order.
@@ -258,21 +241,18 @@ def trace_assumptions() -> dict:
             "TrustedLen map/range/fixed-array FlatMap and slice clone/concat reserve exact known lengths",
             "RawVec grow_amortized chooses max(2*capacity,required,MIN_NON_ZERO_CAP)",
             "Resource worker GlobalAlloc inherits default realloc: allocate/copy/free, never in-place growth",
-            "No heap allocation in zeroize, field operations, CRT matrix products, SHA3/SHAKE or selector arithmetic",
+            "No heap allocation in zeroize, field operations, the PRG, CRT matrix-vector products, SHA3/SHAKE or selector arithmetic",
             "Completed struct fields drop in declaration order; locals in reverse declaration order; moves do not allocate",
         ],
         "layouts": {"u8_bool": [1, 1], "u16": [2, 2], "u64_usize": [8, 8],
                     "Gf256": [32, 8], "Key_Gf256": [40, 8], "Tree": [24, 8],
-                    "aes256_portable_provider": [960, 8], "aes256_accel_provider": [960, 16]},
-        "layout_obligation": "Target/compiler-specific sizes and alignments are premises, not Rust ABI promises; provider receipt separately pins eight compiled target/mode observations",
-        "provider_receipt": "docs/validation/parliament_ballot_resource_accounting_20261104/provider-layout.json",
-        "provider_receipt_sha256": "3483a68bc29109f62a05dd266d10db36e026f63c258bb02ebfca72b55d4ec42c",
+                    "lift_tables": [8192, 1], "lift_sums": [16384, 1]},
+        "layout_obligation": "Target/compiler-specific sizes and alignments are premises, not Rust ABI promises; the journal of a compiled worker checks them for its target",
         "all_input_classes": [
             "Proof length/counter/padding/grinding/opening rejection follows a prefix of decode events and allocation-free cleanup",
             "Admitted proof codec shape fixes all retained buffer sizes; field byte values are always representable",
-            "Public vote-list contents and hidden challenge indices affect arithmetic and provider repetitions, not retained buffer sizes or lifetimes",
+            "Public vote-list contents and hidden challenge indices affect arithmetic, not requests or lifetimes",
             "Every accepted vote list length 3..1000 must be composed/replayed; registration backend has no variable-size allocation",
-            "Each repeat_restoring body must restore full allocator free topology and retained live-allocation state, for all repetitions in its finite count interval",
         ],
         "exclusions": ["caller-owned buffers (owned by frontend trace)", "native/TLS allocator activity",
                        "stack, allocator implementation metadata, compiler spills and code/globals",
@@ -339,12 +319,11 @@ def main() -> int:
     parser.add_argument("--row", choices=ROWS, default="candidate")
     parser.add_argument("--role", choices=WITNESS_BITS, default="vote")
     parser.add_argument("--seats", type=int, default=1000)
-    parser.add_argument("--accel", action="store_true")
     parser.add_argument("--rustdoc-root", type=Path, help="optional Rust1.99.1 html/src directory to verify")
     args = parser.parse_args()
     data = {"assumptions": trace_assumptions(), "sources": source_inventory(),
             "profile": profile_trace(args.row),
-            "backend": backend_trace(args.row, args.role, args.seats, args.accel)}
+            "backend": backend_trace(args.row, args.role, args.seats)}
     if args.rustdoc_root is not None:
         data["rust_allocation_sources"] = rust_source_inventory(args.rustdoc_root)
     print(json.dumps(data, indent=2, sort_keys=True))

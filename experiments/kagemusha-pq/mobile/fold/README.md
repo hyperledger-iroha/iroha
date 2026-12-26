@@ -87,9 +87,13 @@ inputs to the final compression are therefore identical. Cache slots
 are local to one tree and one parent. All lower hashes, leaf data,
 ordered query bits, sibling words and root checks are retained.
 
-The measured two-parent builder stabilizes at 25,432 step rows, 160
-rows for placement and public inputs and 7,072 blinding rows. The
-32,664 rows pad to 32,768. Expanded proofs use 131,554 bytes.
+The sizing pass with a virtual inactive key uses 25,432 step rows and
+160 rows for placement and public inputs. Rebuilding with the pinned
+inactive key needs four additional rows for constants. The active
+circuit therefore uses 25,596 rows before blinding, 7,072 blinding
+rows and 100 padding rows for a total of 32,768. The [wire mask
+study](../mask/README.md) checks this placement on the active circuit.
+Expanded proofs use 131,554 bytes.
 The wire format uses the existing tensor layout, with a different
 circuit pin. There is no new public terminal field.
 

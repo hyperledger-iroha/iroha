@@ -207,12 +207,18 @@ fn require_original_budgets(prepared: &PreparedLocalnet) -> Result<(), Box<dyn E
         let actual = user
             .parse()
             .map_err(|_| "original generated validator config could not be parsed")?;
-        if actual.pipeline.ivm_execution_max_bytes != 1024 * 1024 * 1024 {
-            return Err(
-                "installed publication must retain the original one-GiB native execution budget"
-                    .into(),
-            );
-        }
+        require_default_execution_budget(actual.pipeline.ivm_execution_max_bytes)?;
+    }
+    Ok(())
+}
+/// Generated validators select no execution budget, so each one must run with the shipped default.
+fn require_default_execution_budget(actual: usize) -> Result<(), Box<dyn Error>> {
+    let default = iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES;
+    if actual != default {
+        return Err(format!(
+            "installed publication must retain the default native execution budget of {default} bytes, got {actual}"
+        )
+        .into());
     }
     Ok(())
 }

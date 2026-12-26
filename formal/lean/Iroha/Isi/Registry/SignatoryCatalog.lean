@@ -52,6 +52,13 @@ theorem record {c who target key} {w v : World State} (h : (exec c who target ke
   obtain ⟨a,b,d,e⟩ := Signatory.edited_add he
   exact ⟨r,hr,hn,b,d,a,e,q1,q2⟩
 
+theorem referenda {c who target key} {w v : World State} (h : (exec c who target key).run w = .ok ((),v)) :
+    ∃ r, Signatory.prepared c (.add key) (Signatory.wholeWorld w) target = .ok r ∧
+      ((r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda) ∨
+        (r.next.account ≠ target ∧
+          w.fam.whole.refs.referenda.Follow target r.next.account v.fam.whole.refs.referenda)) :=
+  Signatory.referenda h
+
 theorem objects {c who target key} {w v : World State} (h : (exec c who target key).run w = .ok ((),v))
     (exact : Ownership.Exact w.fam.whole.owners) : Ownership.Exact v.fam.whole.owners := Signatory.objects h exact
 
@@ -90,7 +97,7 @@ isi "iroha.instruction.v1::transparent::AddSignatory" where
   effects := [within]
   authority := [authority, foreign_needs_token]
   conservation := [conservation, balances]
-  invariant := [record, objects, records, backed]
+  invariant := [record, objects, records, referenda, backed]
   property := [stranded_counterexample]
 
 end AddSignatory
@@ -137,6 +144,13 @@ theorem record {c who target key} {w v : World State} (h : (exec c who target ke
   obtain ⟨a,b,d,e⟩ := Signatory.edited_remove he
   exact ⟨r,hr,hn,a,b,d,e,q1,q2⟩
 
+theorem referenda {c who target key} {w v : World State} (h : (exec c who target key).run w = .ok ((),v)) :
+    ∃ r, Signatory.prepared c (.remove key) (Signatory.wholeWorld w) target = .ok r ∧
+      ((r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda) ∨
+        (r.next.account ≠ target ∧
+          w.fam.whole.refs.referenda.Follow target r.next.account v.fam.whole.refs.referenda)) :=
+  Signatory.referenda h
+
 theorem objects {c who target key} {w v : World State} (h : (exec c who target key).run w = .ok ((),v))
     (exact : Ownership.Exact w.fam.whole.owners) : Ownership.Exact v.fam.whole.owners := Signatory.objects h exact
 
@@ -174,7 +188,7 @@ isi "iroha.instruction.v1::transparent::RemoveSignatory" where
   effects := [within]
   authority := [authority, foreign_needs_token]
   conservation := [conservation, balances]
-  invariant := [record, objects, records, backed]
+  invariant := [record, objects, records, referenda, backed]
   property := [stranded_counterexample]
 
 end RemoveSignatory
@@ -219,6 +233,13 @@ theorem record {c who target q nz} {w v : World State} (h : (exec c who target q
   have hq : r.next.spec.quorum = q := by rw [eq]
   exact ⟨r,hr,hn,eq,hq ▸ q2⟩
 
+theorem referenda {c who target q nz} {w v : World State} (h : (exec c who target q nz).run w = .ok ((),v)) :
+    ∃ r, Signatory.prepared c (.quorum q nz) (Signatory.wholeWorld w) target = .ok r ∧
+      ((r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda) ∨
+        (r.next.account ≠ target ∧
+          w.fam.whole.refs.referenda.Follow target r.next.account v.fam.whole.refs.referenda)) :=
+  Signatory.referenda h
+
 theorem objects {c who target q nz} {w v : World State} (h : (exec c who target q nz).run w = .ok ((),v))
     (exact : Ownership.Exact w.fam.whole.owners) : Ownership.Exact v.fam.whole.owners := Signatory.objects h exact
 
@@ -255,7 +276,7 @@ isi "iroha.instruction.v1::transparent::SetAccountQuorum" where
   effects := [within]
   authority := [authority, foreign_needs_token]
   conservation := [conservation, balances]
-  invariant := [record, objects, records, backed]
+  invariant := [record, objects, records, referenda, backed]
   property := [stranded_counterexample]
 
 end SetAccountQuorum

@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use decision::{Action, next_actions};
+use decision::{Action, draw_ballot_order, next_actions};
 use eyre::{Result, WrapErr, bail, ensure};
 use iroha::{blocking::Client as BlockingClient, client::Client, config::Config};
 use iroha_core::governance::parliament_anonymous::AnonymousParliamentAttemptStateV1 as Attempt;
@@ -315,7 +315,9 @@ impl Run for Drive {
             let now = node.observed_at_ms;
             let mut sent_signed = false;
             let mut sent_ballot = false;
-            for action in next_actions(&state, board.as_ref(), now, self.finding_root)? {
+            let mut round = next_actions(&state, board.as_ref(), now, self.finding_root)?;
+            draw_ballot_order(&mut round, &mut rand::rng());
+            for action in round {
                 let account = action
                     .account()
                     .unwrap_or_else(|| citizens.first_key_value().expect("nonempty citizen map").0);

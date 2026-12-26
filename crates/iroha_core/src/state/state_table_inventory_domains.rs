@@ -436,6 +436,14 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Name,
+        reason: "Module name of the iroha.governance.referenda.v1 addition and exact wire identity of its one added instruction (specs/governance_pipeline.md), the creation of a citizen referendum. Each selects a definition or an instruction layout; neither computes a digest or grants authority",
+        literals: &[
+            r"iroha.governance.citizen_referendum.create.v1",
+            r"iroha.governance.referenda.v1",
+        ],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "Identity of one run of a typed Kaigi call, and the signing preimage of a member's usage voucher (specs/kaigi_sessions.md). The identity frames the network, call, host and creation time; the voucher frames one off-ledger acknowledgement for a signature. Neither commits State content",
         literals: &[

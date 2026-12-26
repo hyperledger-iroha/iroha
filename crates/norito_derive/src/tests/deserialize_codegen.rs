@@ -465,3 +465,36 @@ fn enum_byte_array_fields_use_the_exact_raw_field_helper() {
         expansion.contains("decode_context_field_canonical::<Vec<u16>>(__archived,&mutoffset)")
     );
 }
+
+#[test]
+fn only_records_of_one_byte_array_declare_the_byte_record_view() {
+    let declared: [DeriveInput; 4] = [
+        syn::parse_quote! { struct Id([u8; 32]); },
+        syn::parse_quote! { struct Id { digest: [u8; 32] } },
+        syn::parse_quote! { struct Id<const N: usize>([u8; N]); },
+        syn::parse_quote! { struct Id { #[norito(skip)] local: u32, digest: [u8; 32] } },
+    ];
+    for input in declared {
+        let expansion = compact(serialize(&input, false));
+        assert!(
+            expansion.contains("fn__norito_byte_record()"),
+            "{expansion}"
+        );
+        assert!(expansion.contains("ByteRecord{len:"), "{expansion}");
+    }
+    // Any other shape has other bytes between two elements.
+    let others: [DeriveInput; 8] = [
+        syn::parse_quote! { struct Unit; },
+        syn::parse_quote! { struct Pair([u8; 32], [u8; 32]); },
+        syn::parse_quote! { struct Tagged { digest: [u8; 32], tag: u8 } },
+        syn::parse_quote! { struct Words([u16; 32]); },
+        syn::parse_quote! { struct Alias(Digest); },
+        syn::parse_quote! { struct Flat { #[norito(flatten)] digest: [u8; 32] } },
+        syn::parse_quote! { struct Skipped { #[norito(skip)] digest: [u8; 32] } },
+        syn::parse_quote! { enum Choice { Digest([u8; 32]) } },
+    ];
+    for input in others {
+        let expansion = compact(serialize(&input, false));
+        assert!(!expansion.contains("__norito_byte_record"), "{expansion}");
+    }
+}

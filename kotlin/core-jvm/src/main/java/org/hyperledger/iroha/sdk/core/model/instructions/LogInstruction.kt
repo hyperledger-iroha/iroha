@@ -35,17 +35,9 @@ class LogInstruction(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): LogInstruction {
-            val level = requireArg(arguments, "level")
-            val message = requireArg(arguments, "message")
+            val level = arguments.requiredArgument("level")
+            val message = arguments.requiredArgument("message")
             return LogInstruction(level = level, message = message)
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            if (value.isNullOrBlank()) {
-                throw IllegalArgumentException("Instruction argument '$key' is required")
-            }
-            return value
         }
     }
 }

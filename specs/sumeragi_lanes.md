@@ -298,6 +298,13 @@ The queue-backed lane selection budget counts each complete cached entrypoint fr
 including its enum envelope, commitment and salt. The inner signed/variant size used
 for transaction admission is a separate limit. The lane builder still checks its
 actual complete encoded batch against the pinned payload limit.
+An unmetered fresh build reuses the final prefix's exact byte count within
+that call. The writer checks the actual output length. Before creating signing
+custody, the builder rechecks the original lease, clock and anchor hash.
+The hash checks read the generation-bound published journal. An intervening
+writer requires the regular State read before deciding whether a hash is absent.
+The authenticated anchor time belongs to that hash and that attempt. A retry
+reads the canonical anchor time again. Metered operations keep all traversals.
 
 It is never empty (work-driven, `sumeragi.md` §6.10): the lane's payload builder answers `EMPTY`
 when the lane queue partition (§5) has nothing admissible. Future-only queued work instead
@@ -455,7 +462,11 @@ the calculation. Queue contents cannot trigger early rescue or change
 lane validity.
 
 Before taking a new Queue selection, a lane reads its own incarnation's merged
-height and the applied Global anchor together. With `L` lanes in the next merge
+height and the applied Global anchor together. The Queue view must still be at
+that anchor height before scanning. If Global advanced, the builder resamples
+the frontier and rotation before taking any lease or moving its cursor. The
+original publication fence covers changes during and after selection.
+With `L` lanes in the next merge
 rotation, it may build up to `min(LANE_DEDUP_WINDOW, max(1, floor(A / L)))`
 heights ahead of that frontier. This keeps outstanding fresh frames within
 the recovered duplicate window. Under the service assumptions of §4.4, those
@@ -855,6 +866,13 @@ its partition from committed routing at selection time. A worker checks its exac
 before selecting work. A replacement at the same lane ID cannot borrow the original worker's
 lease. Admission, gossip limits, charges and expiry remain per node.
 
+Within an unmetered FIFO scan, a builder may reuse the successful I105
+conversion of an identical account pattern in the first eight route positions.
+It compares the current authority on every match. Body, alias, instruction,
+data space and activation checks still run for each input. No route decision,
+refusal or parsed ID survives the scan. A metered read always pays its own
+conversion cost.
+
 For a fresh global fill the same FIFO has two indexes, one for verified Parliament
 ballots and one for other residents. Each admission occupies exactly one of them.
 When ballots are resident, their page takes at most 256 positions and at most half
@@ -1011,6 +1029,11 @@ pinned committee and parameters, activation, closing, merged frontier, stall boo
 status of the node's instance of it (the same `SumeragiStatus` as `G`'s, or none before the
 instance runs). Lane instances report through the node's log observer like `G`.
 
+For public validator, stake and reward queries, the serving peer binds the
+path selector and expected route to the same lane and data space. The State
+view supplying the rows must authorize public visibility. A manifest lookup
+across views also checks the original tip and lane incarnation before release.
+
 Global work (`iroha_core::sumeragi::lanes::work::GlobalBlockWork`) is read from each committed
 `G` block once, by the telemetry actor's classification of the committed chain, so speculative
 execute-before-vote attempts never count: `sumeragi_global_work_inputs_total{lane}` (executed
@@ -1125,8 +1148,14 @@ The sole writer formats the Norito JSON row in order. A full or closed queue
 or a missed deadline on either side of enqueue prevents submission.
 Reanalysis checks the receipted collector journal against the planned account
 selection, effect limit, submission lag, preparation bounds, concurrency limits
-and polling interval. It follows the journal from preflight through the last
-scheduled drain sample and finish. The recorded ceiling must match the input
+and polling interval. After the last scheduled drain sample and resource
+finish, each scheduled request must have one final journal row in cohort
+order. Its account, input, offer, acknowledgment and global application must
+match the schedule and trace. The peer-local observation must report the same
+applied height after the offer and within the original deadline (strictly
+before measurement for warmup, through the drain endpoint for measurement).
+Only the global observation contributes to measured latency.
+The recorded ceiling must match the input
 slots observed on every validator at preflight and the recorded chain cadence.
 Each sample must
 meet the collector's timing bounds and retain the same four distinct process

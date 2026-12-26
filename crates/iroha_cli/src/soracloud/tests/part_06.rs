@@ -14,8 +14,7 @@ fn app_deploy_uses_app_level_infra_endpoint_when_available() {
     sync_test_app_manifests(&dir);
     let key_pair = soracloud_fixture_key_pair(0x45);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response =
-        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let status_payload = mock_control_plane_status_payload(&["travel-ops_api"]);
     let server = mock_bundle_mutation_server(
         &dir,
@@ -90,7 +89,7 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
     write_test_inrou_guest_images(&dir.join("services/live/inrou"), "deploy");
     fs::write(
         dir.join("services/live/build/live-api.tgz"),
-        b"deploy-live-bundle",
+        pack_test_inrou_bundle("app/server.mjs", 0o755, b"deploy-live-bundle"),
     )
     .expect("write live bundle");
     fs::write(
@@ -104,8 +103,7 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
         mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]);
     let key_pair = soracloud_fixture_key_pair(0x46);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response =
-        mock_soracloud_draft_response("/v1/soracloud/apps/deploy", &authority, &key_pair);
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         Some(&key_pair),
@@ -270,7 +268,7 @@ fn app_upgrade_split_app_cid_only_keeps_route_projection() {
     write_test_inrou_guest_images(&dir.join("services/live/inrou"), "upgrade");
     fs::write(
         dir.join("services/live/build/live-api.tgz"),
-        b"upgrade-live-bundle",
+        pack_test_inrou_bundle("app/server.mjs", 0o755, b"upgrade-live-bundle"),
     )
     .expect("write live bundle");
     fs::write(
@@ -284,8 +282,7 @@ fn app_upgrade_split_app_cid_only_keeps_route_projection() {
         mock_control_plane_status_payload(&["travel-ops_live", "travel-ops_vault"]);
     let key_pair = soracloud_fixture_key_pair(0x47);
     let authority = AccountId::new(key_pair.public_key().clone());
-    let draft_response =
-        mock_soracloud_draft_response("/v1/soracloud/apps/upgrade", &authority, &key_pair);
+    let draft_response = mock_soracloud_draft_response(&authority, &key_pair);
     let server = mock_bundle_mutation_server(
         &dir,
         Some(&key_pair),
@@ -654,9 +651,11 @@ fn static_asset_bytes_order_and_reconstruction_are_stable() {
         digest.update(Sha256::digest(asset.as_bytes()));
         digest.update([u8::from(asset.ends_with('\n'))]);
     }
+    // The shared-session harness expires challenges at the issuing replica's
+    // timestamp so Windows clock skew cannot change the expected rejection.
     assert_eq!(
         hex::encode(digest.finalize()),
-        "adc0c2faedc7cead0399b9e6cfe2f0691b3afc8fdb99f7887e7133a106fa0967"
+        "c1ba47d4944ca5d1b7e101c003a06ec7c97360e0e8de18f28b76743eb533fe10"
     );
     assert_eq!(
         webapp_api_server_mjs().strip_prefix(soracloud_auth_core_mjs()),

@@ -3,8 +3,9 @@
 //! Core owns the revision-identity rule. This module rebuilds its inputs from committed status,
 //! so a release that admission would reject stops while it is still free.
 
-use iroha::data_model::soracloud::find_sora_service_material_conflict_v1;
+use iroha::data_model::soracloud::{find_sora_service_material_conflict_v1, require_fhe_support};
 use iroha_core::soracloud_runtime::validate_soracloud_service_revision_identity;
+use iroha_model_base::chain::ChainId;
 
 use super::*;
 
@@ -22,8 +23,6 @@ pub(super) enum ReleaseAuthority {
 pub(super) struct Deployed<'a> {
     service: &'a ServiceStatusOutput,
     revision: &'a ControlPlaneServiceRevision,
-    /// Committed status of the network. Its audit events name versions that Core already admitted.
-    snapshot: &'a NetworkControlPlaneSnapshotV1,
 }
 
 impl<'a> Deployed<'a> {
@@ -60,7 +59,6 @@ impl<'a> Deployed<'a> {
         Ok(Some(Self {
             service: status,
             revision,
-            snapshot,
         }))
     }
 
@@ -181,13 +179,8 @@ impl<'a> Deployed<'a> {
     /// A version names one immutable revision. Core rejects it again, even after a rollback.
     fn check_version(&self, version: &str) -> Result<()> {
         let name = &self.service.service_name;
-        let admitted = version == self.revision.service_version
-            || self.snapshot.recent_audit_events.iter().any(|event| {
-                &event.service_name == name
-                    && (event.to_version == version
-                        || event.from_version.as_deref() == Some(version))
-            });
-        if admitted {
+        let admitted = &self.service.admitted_versions;
+        if admitted.iter().any(|known| known == version) {
             return Err(eyre!(
                 "service `{name}` already has a revision `{version}`; set `service_version` to a version that was never deployed"
             ));
@@ -322,7 +315,38 @@ pub(super) struct Materials<'a> {
     pub(super) secrets: &'a BTreeMap<String, SecretEnvelopeV1>,
 }
 
+/// Refuse a secret whose encryption this network does not admit.
+pub(super) fn check_secret_encryption(
+    chain: &ChainId,
+    name: &str,
+    secret: &SecretEnvelopeV1,
+) -> Result<()> {
+    require_fhe_support(chain, secret.encryption.require_production_support()).wrap_err_with(|| {
+        format!("network `{chain}` does not admit the encryption of secret `{name}`; use `ClientCiphertext`")
+    })
+}
+
 impl Materials<'_> {
+    /// Refuse an encryption declaration that this network does not admit.
+    pub(super) fn check_encryption(
+        &self,
+        chain: &ChainId,
+        service: &SoraServiceManifestV1,
+    ) -> Result<()> {
+        for binding in &service.state_bindings {
+            require_fhe_support(chain, binding.encryption.require_production_support())
+                .wrap_err_with(|| {
+                    format!(
+                        "network `{chain}` does not admit the encryption of state binding `{}` in service `{}`; use `ClientCiphertext`",
+                        binding.binding_name, service.service_name
+                    )
+                })?;
+        }
+        self.secrets
+            .iter()
+            .try_for_each(|(name, secret)| check_secret_encryption(chain, name, secret))
+    }
+
     /// Reject missing required names and names with no valid file layout. `stored` reads the
     /// names an upgraded service already holds; it runs only if the release omits one.
     pub(super) fn check(

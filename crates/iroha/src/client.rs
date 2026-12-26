@@ -7140,10 +7140,6 @@ pub(crate) enum PreflightFailure {
     CompatibilityProbe,
     /// The node advertises an incompatible data model or transaction schema.
     IncompatibleNode,
-    /// The original payload read or canonical writer could not finish locally.
-    LocalResourceRefusal,
-    /// The payload bytes and hash are not one canonical signed transaction.
-    NonCanonicalPayload,
     /// The HTTP request could not be built.
     RequestBuild,
 }
@@ -15600,7 +15596,9 @@ impl AccountClient {
     /// Register one `SoraFS` pin manifest through the bound account authority.
     ///
     /// The transaction is sent once. If nothing proves whether Torii admitted it, the error is a
-    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities.
+    /// downcastable [`TransactionDispatchOutcomeUnknownError`] with both local identities. That
+    /// includes a success answer whose `tx_hash_hex` is not the hash of the signed transaction, so
+    /// a caller can follow the returned hash.
     ///
     /// # Errors
     /// Returns an error for invalid Norito, fee quoting, local signing,
@@ -15644,13 +15642,20 @@ impl AccountClient {
             Some(_) => true,
             None => response.status().is_client_error(),
         };
-        Client::decode_json_response(
+        let answer: norito::json::Value = Client::decode_json_response(
             response,
             StatusCode::ACCEPTED,
             "Failed to register pin manifest",
             " ",
         )
-        .map_err(|error| if refused { error } else { unconfirmed(error) })
+        .map_err(|error| if refused { error } else { unconfirmed(error) })?;
+        let signed = hex::encode(transaction.hash().as_ref());
+        if answer.get("tx_hash_hex").and_then(JsonValue::as_str) != Some(signed.as_str()) {
+            return Err(unconfirmed(eyre!(
+                "Torii accepted the pin registration but did not name the signed transaction"
+            )));
+        }
+        Ok(answer)
     }
 
     /// Submit a prebuilt transaction with the asynchronous HTTP transport.
@@ -15753,8 +15758,12 @@ impl AccountClient {
         &self,
         payload: &PreparedTransactionPayload,
     ) -> Result<HashOf<SignedTransaction>> {
+        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(
+            payload.as_bytes(),
+            payload.hash(),
+        )?;
         let send = self
-            .dispatch_prepared_transaction_payload(payload, None)
+            .dispatch_prepared_transaction_payload(payload, expected)
             .await
             .map_err(|(_, report)| report)?;
         match send.await {
@@ -15773,11 +15782,12 @@ impl AccountClient {
     /// classification is typed: it is established from the dispatch stage, the
     /// outcome-unknown evidence and the closed non-admission table, never from
     /// report text.
-    /// Complete preflight first. Poll the returned future to send once.
-    pub(crate) async fn dispatch_prepared_transaction_payload(
+    /// The caller derives both identities from these bytes, verifying the original
+    /// authorization and account binding for a workflow. Poll the returned future to send once.
+    async fn dispatch_prepared_transaction_payload(
         &self,
         payload: &PreparedTransactionPayload,
-        journal: Option<&crate::workflow::TransactionIdentityV1>,
+        expected: TransactionDispatchOutcomeUnknownIdentity,
     ) -> Result<
         impl std::future::Future<Output = PreparedDispatch> + Send + use<>,
         (PreflightFailure, eyre::Report),
@@ -15802,38 +15812,6 @@ impl AccountClient {
                     PreflightFailure::CompatibilityProbe
                 },
                 report,
-            ));
-        }
-        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(
-            payload.as_bytes(),
-            payload.hash(),
-        )
-        .map_err(|report| {
-            let local = report.chain().any(|cause| {
-                cause
-                    .downcast_ref::<iroha_version::error::Error>()
-                    .is_some_and(iroha_version::error::Error::is_local_resource_refusal)
-                    || cause
-                        .downcast_ref::<iroha_data_model::transaction::signed::EncodeRefusal>()
-                        .is_some_and(|refusal| refusal.is_local())
-            });
-            let cause = if local {
-                PreflightFailure::LocalResourceRefusal
-            } else {
-                PreflightFailure::NonCanonicalPayload
-            };
-            (cause, report)
-        })?;
-        // Compare both original byte arrays. Converting a journal digest to a typed
-        // hash alone can normalize its marker bit and hide a changed identity.
-        if let Some(identity) = journal
-            && (identity.signed_transaction_hash
-                != *Hash::from(expected.signed_transaction_hash).as_ref()
-                || identity.entrypoint_hash != *Hash::from(expected.entrypoint_hash).as_ref())
-        {
-            return Err((
-                PreflightFailure::NonCanonicalPayload,
-                eyre!("workflow identity differs from the signed transaction"),
             ));
         }
         let alias_policy = client.alias_cache_policy.clone();
@@ -32720,7 +32698,7 @@ mod tests {
                         if carries_account_auth {
                             json_response(
                                 StatusCode::FORBIDDEN,
-                                r#"{"code":"query_validation_failed","message":"canonical request account is not registered"}"#,
+                                r#"{"code":"canonical_account_not_registered","message":"Operation is not permitted: canonical request account is not registered"}"#,
                             )
                         } else {
                             json_response(StatusCode::OK, &compatible_capabilities_body())
@@ -34126,7 +34104,12 @@ mod tests {
     }
     #[test]
     fn an_accepted_transaction_without_a_result_keeps_its_identity() {
-        for (kind, may_commit) in [("Queued", true), ("Expired", false)] {
+        // The queue of one node cannot tell that nobody else applies the transaction.
+        for (kind, source, may_commit) in [
+            ("Queued", "queue", true),
+            ("Expired", "queue", true),
+            ("Expired", "state", false),
+        ] {
             let mut client = client_with_base_url(
                 Url::parse("http://127.0.0.1:1/").expect("unreachable loopback URL"),
             );
@@ -34139,7 +34122,7 @@ mod tests {
                     block_height: None,
                 },
                 "global".to_owned(),
-                "queue".to_owned(),
+                source.to_owned(),
             );
             let status_body = norito::json::to_string(&status).expect("encode status");
             let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -34170,7 +34153,7 @@ mod tests {
             assert_eq!(
                 unknown,
                 may_commit.then(|| transaction.hash()),
-                "{kind}: {error:#}"
+                "{kind} from the {source}: {error:#}"
             );
             assert_eq!(submissions.load(std::sync::atomic::Ordering::SeqCst), 1);
         }

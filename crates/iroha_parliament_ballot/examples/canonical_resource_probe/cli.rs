@@ -11,7 +11,7 @@ use norito::json::JsonSerialize;
 
 use super::{arena, budget, fatal, staging, workspace};
 
-const USAGE: &str = "canonical_resource_probe ENVELOPE CONTEXT --network CHECKED_HASH_LITERAL --body LOWERCASE_HEX32 --fatal-fd FD [--heap-limit N] [--units N] [--input-bytes N] [--measure cold]\nThe two files contain complete canonical Enc frames. Either positional argument may be --borrowed-oversize to exercise its independent cap+1 borrow. FD is a fresh zeroed owner-only unlinked writable native page inherited from the supervisor. This candidate-only proof-validity diagnostic has no protocol effects or qualification authority.";
+const USAGE: &str = "canonical_resource_probe ENVELOPE CONTEXT --network CHECKED_HASH_LITERAL --body LOWERCASE_HEX32 --fatal-fd FD [--heap-limit N] [--units N] [--input-bytes N] [--measure cold | --journal NEW_PATH]\nThe two files contain complete canonical Enc frames. Either positional argument may be --borrowed-oversize to exercise its independent cap+1 borrow. FD is a fresh zeroed owner-only unlinked writable native page inherited from the supervisor. This candidate-only proof-validity diagnostic has no protocol effects or qualification authority.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Input<'a> {
@@ -49,6 +49,7 @@ struct Arguments<'a> {
     units: u64,
     input_bytes: u64,
     measure: bool,
+    journal: Option<&'a Path>,
 }
 
 fn unsigned(value: &OsStr) -> Result<u64, ()> {
@@ -70,6 +71,7 @@ fn parse(args: &[OsString]) -> Result<Arguments<'_>, ()> {
     let mut units = budget::VERIFICATION_UNITS;
     let mut input_bytes = budget::MAX_INPUT_BYTES as u64;
     let mut measure = false;
+    let mut journal = None;
     let mut seen = 0u8;
     for pair in args[3..].as_chunks::<2>().0 {
         let bit = match pair[0].to_str() {
@@ -110,12 +112,19 @@ fn parse(args: &[OsString]) -> Result<Arguments<'_>, ()> {
                 measure = true;
                 64
             }
+            Some("--journal") if !pair[1].is_empty() => {
+                journal = Some(Path::new(&pair[1]));
+                128
+            }
             _ => return Err(()),
         };
         if seen & bit != 0 {
             return Err(());
         }
         seen |= bit;
+    }
+    if measure && journal.is_some() {
+        return Err(());
     }
     Ok(Arguments {
         envelope: Input::parse(&args[1]),
@@ -127,6 +136,7 @@ fn parse(args: &[OsString]) -> Result<Arguments<'_>, ()> {
         units,
         input_bytes,
         measure,
+        journal,
     })
 }
 
@@ -207,6 +217,7 @@ pub fn run() -> i32 {
         heap_limit: args.heap_limit,
         units: args.units,
         input_bytes: args.input_bytes,
+        journal: args.journal,
     });
     let elapsed = start.map(|instant| instant.elapsed());
     drop(context);
@@ -276,6 +287,20 @@ mod tests {
             (parsed.heap_limit, parsed.units, parsed.input_bytes),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn journal_is_fresh_and_separate_from_cold_measurement() {
+        let mut args = arguments();
+        args.extend(["--journal", "events.bin"].map(OsString::from));
+        assert_eq!(parse(&args).unwrap().journal, Some(Path::new("events.bin")));
+        for pair in [["--journal", "second"], ["--measure", "cold"]] {
+            let mut extra = args.clone();
+            extra.extend(pair.map(OsString::from));
+            assert!(parse(&extra).is_err());
+        }
+        *args.last_mut().unwrap() = "".into();
+        assert!(parse(&args).is_err());
     }
 
     #[test]

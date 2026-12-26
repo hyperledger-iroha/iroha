@@ -432,15 +432,63 @@ read-only, owner-private regular files. Onboarding prepare/submit similarly
 accepts `--onboarding-token-fd <FD>` instead of `--onboarding-token-file`.
 Do not pass descriptor pseudo-paths through the ordinary file options.
 
-Public node onboarding is deliberately a single future surface:
-`iroha taira join --data-dir <owner-only-directory>`. It will consume the
-published signed bootstrap bundle, generate local keys, and join as a
-permissionless observer with no operator-issued admission token. Validator
-activation is a separate on-chain transition through the existing staking and
-peer lifecycle after the node has synchronized; it does not use a parallel
-off-chain token format. The command and bundle are not shipped yet. The
-disposable four-validator devnet is qualification tooling, not a way to join
-the public testnet.
+### Join public Taira
+
+On Unix, obtain the signed bundle for the existing network and independently
+verify the publisher's Ed25519 public key and genesis-derived network ID.
+Use a new absolute directory outside Git under an owned, non-writable-by-others
+parent. Supply your own reachable P2P endpoint. No wallet, admission token or
+operator signature for the joining node is required.
+
+```sh
+iroha taira join --bundle "$BUNDLE" --trusted-key "$PUBLISHER_PUBLIC_KEY" \
+  --network-id "$NETWORK_ID" --data-dir "$NODE" --public-address "$P2P_HOST:1337"
+iroha3d --sora --config "$NODE/observer.toml"
+```
+
+The default P2P listener is `0.0.0.0:1337` and Torii listens on
+`127.0.0.1:8080`. Use `--listen` and `--torii-port` to customize them.
+Join checks the signature, expiry, genesis, founder proofs and policy,
+replays genesis locally and publishes both configurations together. It prints
+the local peer ID, public `peer_endpoint` and the **genesis** election ceiling. It does not start a
+process, submit a transaction or guarantee a seat. Existing directories are
+never replaced. Keep the three local keys in `$NODE/secrets` private.
+
+1. Verify the observer has synchronized to a recent certified block. Compare
+   its height and block hash with the network. Check the current committed
+   NPoS ceiling, available registration capacity and self-bond requirement.
+2. To participate, stop the observer. Start
+   `iroha3d --sora --config "$NODE/candidate.toml"` on the same data directory.
+   Preserve the installation log and safety records. Do not assert a fresh
+   signing key on a running network.
+3. Use a separate funded account for the [staking commands](#public-lane-staking-commands)
+   below. Use the returned peer ID, `$NODE/secrets/validator.key` and lane 0
+   for `register-candidate`. Registration and self-bond enter the future election
+   pool. The local validator role alone grants no vote.
+4. If selected for a threshold-beacon committee, complete
+   [beacon rotation and custody](../irohad/BEACON_BOOTSTRAP.md#export-rotation-evidence)
+   with the other seats. Exchange `peer_endpoint` values and check each ID
+   against the certified selection. Independently verify the addresses.
+   To dial one another directly, the newcomers can append those contacts
+   to `trusted_peers` in their own `candidate.toml`. Keep the four founder
+   entries and leave `trusted_peers_pop` unchanged. An address grants no vote.
+   **Never point the ceremony's `--key-fd` at the persistent validator key.**
+   The ceremony consumes and truncates that file. For each invocation the
+   supervisor must supply a separate one-use, single-link, mode-`0600` copy
+   of the newline-terminated record.
+5. Stop the candidate. Before activation, install the local
+   `beacon-prepare-custody` output `iroha-global-beacon-partial-signer-v1.norito`
+   as the owner-only `$NODE/secrets/beacon.cred`. Keep `pending-share.bin`
+   separate. Restart with `candidate.toml` on the same data directory.
+   Check the node is synchronized and submit the public `admit-seat.json`
+   using the seat owner's `committee-submit` command before the deadline below.
+   Confirm the certified committee decision and first successor block.
+   The four founders can expand to seven only if the committed ceiling
+   allows seven and all seven seats are ready.
+
+[Bundle production](../../configs/soranexus/taira/README.md#sign-a-public-bootstrap-bundle)
+is a separate, network-wide operation. Publication and public endpoint
+reachability must be verified for the target deployment.
 
 ### Public-lane staking commands
 
@@ -473,20 +521,20 @@ The signed `--activation-height` must match the registration plan's future
 election eligibility boundary. If it passes before inclusion, prepare a new
 plan and authorization. A committee change still requires a certified boundary.
 
-In this lane 0 example the validator accepts up to 100 XOR in nominations
-and charges 500 basis points (5%) on service rewards. A separate staker checks
-the registered terms and signs the same pair. Prepare each plan against
+In this lane 0 example the validator accepts nominations and charges 500 basis
+points (5%) on service rewards. The staker checks the registered commission
+and signs the same rate. Prepare each plan against
 current state before submitting the corresponding command.
 
 ```sh
 iroha --config validator.toml --fee-payer authority app staking register-candidate \
   --lane-id 0 --validator "$VALIDATOR" --peer-id "$PEER_ID" \
   --initial-stake 25000 --network-id "$NETWORK_ID" --activation-height "$ACTIVATION_HEIGHT" \
-  --delegation-limit-xor 100 --operator-commission-bps 500 \
+  --operator-commission-bps 500 \
   --peer-private-key-file /run/iroha/peer.key --monetary-plan candidate-plan.json
 iroha --config staker.toml app nexus public-lane validators --lane 0
 iroha --config staker.toml --fee-payer authority app staking bond \
-  --delegation-limit-xor 100 --operator-commission-bps 500 \
+  --operator-commission-bps 500 \
   --lane-id 0 --validator "$VALIDATOR" --amount 10.000000001 --monetary-plan bond-plan.json
 iroha --config staker.toml --fee-payer authority app staking schedule-unbond \
   --lane-id 0 --validator "$VALIDATOR" --amount 5 \
@@ -498,18 +546,17 @@ iroha --config staker.toml --fee-payer authority app staking claim-rewards \
   --lane-id 0 --claim-plan claim-plan.json
 ```
 
-**Delegation terms.** Omitting both terms at `register` or `register-candidate`
-permits self-stake only. The terms are fixed for that registration. Omit them
-on additional self-bonds and match them exactly on every nomination. The
-`--delegation-limit-xor` cap includes pending withdrawals across all nominators.
-It accepts 0.000000001 to 18446744073.709551615 XOR with up to nine decimal
-places. `--operator-commission-bps` accepts integers from 0 to 9999.
+**Delegation.** Set `--operator-commission-bps` to an integer from 0 to 10000
+on `register` or `register-candidate` to accept nominations of any amount.
+Use `0` to charge no commission or `10000` to keep all service rewards.
+Omitting the commission permits self-stake only. The rate is fixed for that
+registration. Omit it on self-bonds and
+match it exactly on every nomination. The minimum active nomination and
+the number of stake positions per validator still apply.
 
-The terms belong to the signed instruction metadata, separate from the
-monetary plan. To supply them through `--metadata`, omit both flags and use
-unsigned JSON integers in a Norito JSON file. The example above corresponds to
-`{"delegation_limit_xor_minor":100000000000,"operator_commission_bps":500}`.
-One XOR equals 1,000,000,000 minor units. Preserve these integers exactly.
+The commission belongs to the signed instruction metadata, separate from
+the monetary plan. To supply it through `--metadata`, omit the flag and use
+an unsigned JSON integer, for example `{"operator_commission_bps":500}`.
 Bonding replaces the share's metadata.
 
 **Withdrawals.** `--staker` defaults to the transaction authority for `bond`
@@ -881,7 +928,8 @@ Generate a TOML snippet with default gateway settings (rate limits and ACME host
 iroha app sorafs gateway template-config --host gateway-a.example.com --host gateway-b.example.com
 ```
 
-Pipe the output into your node configuration to bootstrap `torii.sorafs_gateway`.
+Review the sample ACME settings and merge the generated `[sorafs.gateway]`
+tables into the node configuration.
 
 Derive canonical and vanity hostnames for a provider (useful for direct-mode tooling):
 
@@ -891,25 +939,27 @@ iroha app sorafs gateway generate-hosts --provider-id 0xaaaaaaaaaaaaaaaaaaaaaaaa
 
 The command prints JSON with the canonical and vanity hostnames derived from the provider id.
 
-Plan a direct-mode rollout by inspecting manifest metadata and (optionally) admission envelopes:
+Set `MANIFEST` to the path of the Norito-encoded SoraFS manifest and
+`PROVIDER_ID` to the provider's 32-byte hexadecimal ID. To use the ID and
+capabilities from a provider admission envelope, replace `--provider-id`
+and its value with `--admission-envelope "$ENVELOPE"`.
 
 ```bash
-iroha app sorafs gateway direct-mode plan \
-  --manifest fixtures/sorafs_manifest/example_manifest.to \
-  --provider-id 1111111111111111111111111111111111111111111111111111111111111111
+iroha --output-format json app sorafs gateway direct-mode plan \
+  --manifest "$MANIFEST" --provider-id "$PROVIDER_ID" > direct-mode-plan.json
 ```
 
-The command returns a JSON plan capturing host mapping, direct-CAR endpoints, and capability flags
-detected from the manifest/admission bundle.
-
-Apply the plan to generate a configuration snippet (the snippet targets `torii.sorafs_gateway` and
-the new `torii.sorafs_gateway.direct_mode` table):
+Review the plan's hosts, direct-CAR endpoints and capability flags.
+`enable` requires the derived HTTPS endpoints, manifest-envelope enforcement
+and direct-CAR support (`capability.direct_car=true` in the manifest).
+It prints a TOML snippet for `[sorafs.gateway]` and `[sorafs.gateway.direct_mode]`.
 
 ```bash
 iroha app sorafs gateway direct-mode enable --plan direct-mode-plan.json
 ```
 
-To restore default gateway settings, emit the rollback snippet:
+To disable the overrides, remove `[sorafs.gateway.direct_mode]` and merge
+the enforcement settings printed by the rollback command.
 
 ```bash
 iroha app sorafs gateway direct-mode rollback
@@ -1061,12 +1111,13 @@ Submit governance transactions and query governance state. The CLI signs every t
   `ProposeDeployContract` transaction, waits for the result and prints one JSON
   receipt with `hash`, `transaction`, `fee_quote`, `proposal_id` and
   `contract_address`. The configured account needs `CanProposeContractDeployment`
-  for that address:
+  for that address. Set `CODE_HASH` and `ABI_HASH` to the artifact's
+  64-character lowercase hexadecimal hashes.
 
 ```bash
 iroha --fee-payer authority app gov deploy propose \
   --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw \
-  --code-hash <64-lowercase-hex> --abi-hash <64-lowercase-hex> \
+  --code-hash "$CODE_HASH" --abi-hash "$ABI_HASH" \
   --abi-version 1
 ```
 
@@ -1076,12 +1127,12 @@ configured node resolves the address, so check the printed address.
 
 - Cast a plain ballot on an existing standalone referendum. This signs and
   submits a `CastPlainBallot` transaction, waits for the result and prints the
-  transaction hash. `--owner` must be the configured account. The command fails
+  transaction hash. Set `OWNER` to the configured account's I105 address. The command fails
   when the chain refuses the ballot, for example because the referendum does not
   exist. Standalone ZK ballots are not supported:
 
 ```bash
-iroha --fee-payer authority app gov vote --referendum-id r1 --owner <canonical-i105-owner> \
+iroha --fee-payer authority app gov vote --referendum-id r1 --owner "$OWNER" \
   --amount 1000 --duration-blocks 6000 --direction Aye
 ```
 
@@ -1092,10 +1143,17 @@ expose client finalization or proposal-enactment drafts.
 - Replace or empty the list of protected contract namespaces. Each command signs
   and submits a `SetParameter` transaction with the complete new list, waits for
   the result and prints the transaction hash. The configured account needs
-  `CanSetParameters`:
+  `CanSetParameters`. Choose one operation.
 
+  ```bash
   iroha --fee-payer authority app gov protected set --namespaces universal
+  ```
+
+  To clear every protected namespace, use
+
+  ```bash
   iroha --fee-payer authority app gov protected clear
+  ```
 
   An entry protects a contract address if it is `*`, the exact address,
   `dataspace:<id>`, or a data space alias such as `universal`; any other entry
@@ -1118,41 +1176,49 @@ expose client finalization or proposal-enactment drafts.
 
 - Build governance metadata for protected-namespace admission:
 
+  ```bash
   iroha app gov deploy meta --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw
+  ```
 
 - Audit a governed contract binding by canonical address or alias:
 
+  ```bash
   iroha app gov deploy audit --contract-address irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw
+  ```
 
-- Combined manifest command (prints or saves when --out is provided):
+- Fetch the contract manifest by its data space ID and canonical 32-byte
+  hexadecimal code hash. Set `DATA_SPACE_ID` to `0` for the universal data space.
+  Use `--out` to save the JSON.
 
-  iroha contract manifest get --code-hash 0xAA..AA
-  iroha contract manifest get --code-hash 0xAA..AA --out manifest.json
+  ```bash
+  iroha contract manifest get --dataspace-id "$DATA_SPACE_ID" --code-hash "$CODE_HASH"
+  iroha contract manifest get --dataspace-id "$DATA_SPACE_ID" --code-hash "$CODE_HASH" --out manifest.json
+  ```
 
-```
-
-- Read governance state:
+- Read governance state using a 64-character lowercase hexadecimal `PROPOSAL_ID`
+  and a referendum ID such as `r1`.
 
 ```bash
-iroha app gov proposal get --id 0123...ABCD
+iroha app gov proposal get --id "$PROPOSAL_ID"
 iroha app gov locks get --referendum-id r1
 iroha app gov referendum get --referendum-id r1
 iroha app gov tally get --referendum-id r1
-
-Governance events (subscribe via `iroha ledger events`)
-- ProposalSubmitted, ProposalRejected, ProposalEnacted
-- ParliamentAttemptCreated, ParliamentLifecycleTransitionApplied
-- ReferendumOpened, ReferendumClosed, ReferendumDecided
-- BallotAccepted { mode, weight }, BallotRejected { reason }
-- LockCreated { owner, amount, expiry }, LockExtended { ... }, LockUnlocked { ... },
-  LockSlashed { ... }, LockRestituted { ... }
-- CitizenRegistered, CitizenRevoked, ThresholdKeyLifecycleApplied
 ```
 
-- Stream governance events:
+The governance stream carries the following [event types](../iroha_data_model/src/events/data/governance.rs).
+
+- `ProposalSubmitted`, `ProposalRejected`, `ProposalEnacted`
+- `ParliamentAttemptCreated`, `ParliamentLifecycleTransitionApplied`
+- `ReferendumOpened`, `ReferendumClosed`, `ReferendumDecided`
+- `BallotAccepted`, `BallotRejected`
+- `LockCreated`, `LockExtended`, `LockUnlocked`, `LockSlashed`, `LockRestituted`
+- `CitizenRegistered`, `CitizenRevoked`, `ThresholdKeyLifecycleApplied`
+
+To stream events for one proposal or one referendum, use one of these filters.
 
 ```bash
-iroha ledger events governance [--proposal-id 0123...ABCD | --referendum-id r1]
+iroha ledger events governance --proposal-id "$PROPOSAL_ID"
+iroha ledger events governance --referendum-id r1
 ```
 
 

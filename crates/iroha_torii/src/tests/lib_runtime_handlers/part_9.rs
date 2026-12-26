@@ -1290,14 +1290,19 @@ async fn telemetry_handlers_ok() {
         .into_response();
     assert_eq!(resp.status(), axum::http::StatusCode::OK);
     // Metrics
-    let text = super::handler_metrics(
+    let response = super::handler_metrics(
         State(app.clone()),
         headers.clone(),
         axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
     )
     .await
     .expect("ok");
-    assert!(!text.is_empty());
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert!(!torii_body_bytes(response, "metrics").await.is_empty());
     app.state.metrics().set_axt_proof_cache_state(
         iroha_model_base::topology::DataSpaceId::new(1),
         "miss",
@@ -1639,6 +1644,24 @@ impl RuntimeApiRouterFixture {
         runtime_deps: ToriiRuntimeDeps,
         configure: impl FnOnce(&mut iroha_config::parameters::actual::Root),
     ) -> Self {
+        let (torii, child, data_dir) = Self::server(chain_id, kura, state, runtime_deps, configure);
+        Self {
+            router: torii
+                .api_router_for_tests()
+                .expect("test Torii router initializes"),
+            _kiso_child: child,
+            _data_dir: data_dir,
+        }
+    }
+
+    /// Build a server without its router, with the worker and the directory that it needs.
+    pub(crate) fn server(
+        chain_id: &'static str,
+        kura: Arc<Kura>,
+        state: Arc<IrohaState>,
+        runtime_deps: ToriiRuntimeDeps,
+        configure: impl FnOnce(&mut iroha_config::parameters::actual::Root),
+    ) -> (Torii, iroha_futures::supervisor::Child, tempfile::TempDir) {
         let (mut cfg, data_dir) = isolated_router_config();
         configure(&mut cfg);
         let (kiso, child) = KisoHandle::start(cfg.clone());
@@ -1673,13 +1696,7 @@ impl RuntimeApiRouterFixture {
             ),
         )
         .expect("valid Torii runtime API fixture");
-        Self {
-            router: torii
-                .api_router_for_tests()
-                .expect("test Torii router initializes"),
-            _kiso_child: child,
-            _data_dir: data_dir,
-        }
+        (torii, child, data_dir)
     }
 
     pub(crate) async fn shutdown(self) {
@@ -2316,6 +2333,14 @@ async fn appeal_finance_publication_routes_authenticate_before_decoding() {
                     snapshot.push((
                         relative,
                         Some(fs::read(&path).unwrap_or_else(|error| {
+                            // Windows denies even a read past EOF on the live
+                            // lock. Its zero length determines its exact bytes.
+                            #[cfg(windows)]
+                            if error.raw_os_error() == Some(33)
+                                && entry.metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+                            {
+                                return Vec::new();
+                            }
                             panic!("read snapshot file {}: {error}", path.display())
                         })),
                     ));

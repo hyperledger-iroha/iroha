@@ -1,9 +1,8 @@
 //! Settings of the private-read service.
 use super::ConfigError;
+use iroha_crypto::soranet::replay::REPLAY_LEDGER_MAX_ENTRIES_V1;
 use iroha_data_model::NetworkId;
 use norito::derive::{JsonDeserialize, JsonSerialize};
-#[cfg(feature = "runtime")]
-use std::time::Duration;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -84,8 +83,9 @@ impl PrivateReadConfig {
     const fn default_max_verifications() -> usize {
         2
     }
+    /// More than the verifiers can admit while a ticket lives. A full ledger refuses everybody.
     const fn default_ticket_ledger_entries() -> usize {
-        8192
+        REPLAY_LEDGER_MAX_ENTRIES_V1
     }
     const fn default_poll_secs() -> u64 {
         5
@@ -153,16 +153,6 @@ impl PrivateReadConfig {
     pub(crate) fn max_pin_bytes(&self) -> Option<usize> {
         self.max_pin_mib.checked_mul(1024 * 1024)
     }
-
-    #[cfg(feature = "runtime")]
-    pub(crate) const fn poll(&self) -> Duration {
-        Duration::from_secs(self.poll_secs)
-    }
-
-    #[cfg(feature = "runtime")]
-    pub(crate) const fn drain(&self) -> Duration {
-        Duration::from_secs(self.drain_secs)
-    }
 }
 
 #[cfg(test)]
@@ -205,10 +195,18 @@ mod tests {
                 config.poll_secs,
                 config.drain_secs,
             ),
-            (64, 32, 8, 2, 8192, 256, 5, 30)
+            (64, 32, 8, 2, 65_536, 256, 5, 30)
         );
         assert!(parse(r#", "allow_direct": true"#).is_err());
         assert!(norito::json::from_str::<PrivateReadConfig>("{}").is_err());
+    }
+
+    #[test]
+    fn the_default_ledger_cannot_be_filled_through_the_verifiers() {
+        let config = parse("").unwrap();
+        // The example policy lets a ticket live for 300 s, and one check takes 20 ms or more.
+        let admitted = 300_000 / 20 * config.max_verifications;
+        assert!(config.ticket_ledger_entries > admitted, "{admitted}");
     }
 
     #[test]

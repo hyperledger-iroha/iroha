@@ -3970,6 +3970,17 @@ fn inline_openapi_schema(spec: &Value, value: &Value, depth: usize) -> Value {
         _ => value.clone(),
     }
 }
+/// Check a JSON answer against the schema that the OpenAPI document declares for its status.
+#[cfg(all(test, feature = "app_api"))]
+pub(crate) fn check_openapi_answer(path: &str, status: u16, answer: &Value) -> Result<(), String> {
+    let spec = openapi::compiled_spec();
+    let schema = &spec["paths"][path]["get"]["responses"][status.to_string().as_str()]["content"]["application/json"]
+        ["schema"];
+    if schema.is_null() {
+        return Err(format!("GET {path} declares no JSON answer {status}"));
+    }
+    validate_json_schema_value(&inline_openapi_schema(spec, schema, 0), answer, "answer")
+}
 fn resolve_openapi_ref<'a>(spec: &'a Value, reference: &str) -> Option<&'a Value> {
     let path = reference.strip_prefix("#/")?;
     let mut current = spec;

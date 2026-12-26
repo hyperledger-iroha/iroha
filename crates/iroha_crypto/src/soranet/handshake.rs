@@ -1130,7 +1130,15 @@ pub fn diff_capabilities(
     warnings
 }
 fn capability_payloads_match(client: &CapabilityTlv, relay: &CapabilityTlv) -> bool {
-    if client.ty != relay.ty || client.value.len() != relay.value.len() {
+    if client.ty != relay.ty {
+        return false;
+    }
+    if client.ty == CAPABILITY_SUITE_LIST {
+        // A suite list is an ordered offer. Both sides need the same first choice, which is then
+        // the negotiated suite. Either may offer fewer alternatives.
+        return client.value.first() == relay.value.first();
+    }
+    if client.value.len() != relay.value.len() {
         return false;
     }
     client

@@ -67,7 +67,7 @@ def ordinary(path, case=None, mode="portable"):
             "profile_qualified": False, "complete_workspace_certificate": False}
 
 
-def simple_grammar(case, accelerated):
+def simple_grammar(case):
     if not case["expected_charge"]:
         return []
     return [{"op": "alloc", "id": "record", "size": len(case["input"]), "align": 1},

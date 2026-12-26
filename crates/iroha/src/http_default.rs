@@ -82,6 +82,16 @@ impl DefaultHttpTransport {
         }
     }
 
+    /// Retain the request deadline and origin policy, without sharing the account pool.
+    pub(crate) fn isolated_ballot_transport(&self) -> Result<Self> {
+        let isolated = self
+            .inner
+            .isolated_ballot_transport()
+            .filter(|inner| !Arc::ptr_eq(inner, &self.inner))
+            .ok_or_else(|| eyre!("HTTP transport cannot isolate anonymous ballot requests"))?;
+        Ok(self.with_inner(isolated))
+    }
+
     pub(crate) fn with_deadline(&self, deadline: std::time::Instant) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -501,6 +511,10 @@ fn blocking_body(method: &Method, url: &Url, body: Bytes) -> reqwest::blocking::
 pub(crate) mod scoped_tls;
 
 impl HttpTransport for ReqwestHttpTransport {
+    fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+        Some(Arc::new(Self::default()))
+    }
+
     fn send_blocking(&self, request: TransportRequest) -> Result<Response<Bytes>> {
         let started = std::time::Instant::now();
         let client = if request.direct_loopback {
@@ -635,6 +649,12 @@ impl std::fmt::Debug for MockHttpTransport {
 
 #[cfg(test)]
 impl HttpTransport for MockHttpTransport {
+    fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+        Some(Arc::new(Self {
+            responder: Arc::clone(&self.responder),
+        }))
+    }
+
     fn send_blocking(&self, request: TransportRequest) -> Result<Response<Bytes>> {
         (self.responder)(RequestSnapshot::from(&request))
     }
@@ -1000,6 +1020,42 @@ mod tests {
         assert!(transport.shares_pools_with(&clone));
         drop(clone);
         drop(transport);
+    }
+
+    #[test]
+    fn ballot_transport_isolates_each_request_and_keeps_policy_and_deadline() {
+        let account = DefaultHttpTransport::new()
+            .with_policy(crate::config::HttpTransportPolicy::DirectLoopback)
+            .with_deadline(Instant::now() + Duration::from_secs(10));
+        let first = account.isolated_ballot_transport().unwrap();
+        let second = account.clone().isolated_ballot_transport().unwrap();
+        assert!(!first.shares_pools_with(&account));
+        assert!(!second.shares_pools_with(&first));
+        assert_eq!(first.deadline(), account.deadline());
+        assert_eq!(first.policy(), account.policy());
+    }
+
+    #[test]
+    fn a_backend_cannot_return_its_own_account_transport_for_ballots() {
+        #[derive(Debug)]
+        struct Reused(std::sync::Weak<Self>);
+
+        impl HttpTransport for Reused {
+            fn isolated_ballot_transport(&self) -> Option<Arc<dyn HttpTransport>> {
+                Some(self.0.upgrade()?)
+            }
+
+            fn send_blocking(&self, _: TransportRequest) -> Result<Response<Bytes>> {
+                panic!("shared account transport received a ballot")
+            }
+
+            fn send(&self, _: TransportRequest) -> TransportFuture<'_> {
+                panic!("shared account transport received a ballot")
+            }
+        }
+        let reused = Arc::new_cyclic(|owner| Reused(owner.clone()));
+        let client = DefaultHttpTransport::from_shared(reused);
+        assert!(client.isolated_ballot_transport().is_err());
     }
 
     #[test]

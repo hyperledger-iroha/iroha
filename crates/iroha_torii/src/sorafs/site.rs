@@ -54,23 +54,14 @@ pub(crate) struct AuthoritativeAppSiteBinding {
 /// the host first lets the gateway return a stable service failure for a
 /// malformed authoritative binding instead of falling through to an unrelated
 /// Torii 404 or a weaker operator-file binding.
-pub(crate) fn has_authoritative_public_site_host(world: &impl WorldReadOnly, host: &str) -> bool {
-    world
-        .soracloud_service_deployments()
-        .iter()
-        .any(|(service_id, deployment)| {
-            world
-                .soracloud_service_revisions()
-                .get(&(
-                    service_id.to_string(),
-                    deployment.current_service_version.clone(),
-                ))
-                .and_then(|bundle| bundle.service.route.as_ref())
-                .is_some_and(|route| {
-                    route.visibility == SoraRouteVisibilityV1::Public
-                        && normalize_host_header(&route.host).as_deref() == Some(host)
-                })
-        })
+pub(crate) fn has_authoritative_public_site_host(
+    state: &iroha_core::state::State,
+    host: &str,
+) -> bool {
+    state.any_active_soracloud_route(|route| {
+        route.visibility == SoraRouteVisibilityV1::Public
+            && normalize_host_header(&route.host).as_deref() == Some(host)
+    })
 }
 
 /// Resolve and validate the newest ledger-authoritative binding for `host`.
@@ -1088,10 +1079,19 @@ mod tests {
         let bytes = encoded_sample_document();
         let (dir, path) = write_secure_fixture(&bytes);
         let canonical_dir = fs::canonicalize(dir.path()).expect("canonical fixture directory");
-        let traversal = canonical_dir
-            .join("nested")
-            .join("..")
-            .join("bindings.json");
+        // Joining a verbatim Windows path normalizes away the parent component.
+        // Preserve the actual spelling submitted by a configuration file.
+        let mut raw = canonical_dir.as_os_str().to_owned();
+        for part in ["nested", "..", "bindings.json"] {
+            raw.push(std::path::MAIN_SEPARATOR_STR);
+            raw.push(part);
+        }
+        let traversal = PathBuf::from(raw);
+        assert!(
+            traversal
+                .components()
+                .any(|part| part == Component::ParentDir)
+        );
         assert!(load_site_bindings_file(&traversal, bytes.len(), 1).is_err());
         assert!(load_site_bindings_file(&canonical_dir, bytes.len(), 1).is_err());
         assert!(load_site_bindings_file(&path, 0, 1).is_err());

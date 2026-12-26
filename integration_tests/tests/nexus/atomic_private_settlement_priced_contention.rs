@@ -116,8 +116,7 @@ fn contend(
                 vote.body == expected[first]
                     && vote.signer == committee.authority.validators[index]
             );
-            iroha_crypto::Signature::try_from_bytes(&vote.signature)
-                .map_err(|_| eyre!("invalid priced vote signature encoding"))?
+            vote.signature
                 .verify(vote.signer.public_key(), &vote.body.signature_preimage()?)
                 .map_err(|_| eyre!("invalid priced vote signature"))?;
             require_refusal(

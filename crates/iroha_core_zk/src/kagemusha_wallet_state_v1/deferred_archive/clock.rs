@@ -169,8 +169,10 @@ mod tests {
             from_wall_time(UNIX_EPOCH + Duration::from_nanos(1_999_999)),
             Ok(WallObservation { unix_ms: 1 })
         );
+        // SystemTime has 100 ns ticks on Windows. Subtract a representable instant.
+        let tick = Duration::from_nanos(if cfg!(windows) { 100 } else { 1 });
         assert_eq!(
-            from_wall_time(UNIX_EPOCH - Duration::from_nanos(1)),
+            from_wall_time(UNIX_EPOCH - tick),
             Err(ClockUnavailable::BeforeEpoch)
         );
     }

@@ -218,6 +218,50 @@ fn retail_debit_rejects_unbound_source_and_receiver() {
 }
 
 #[test]
+fn native_amx_day_admission_checks_both_original_parties_and_existing_usage_without_writes() {
+    use super::super::isi::admit_native_amx_delivery;
+    use iroha_data_model::sumeragi_amx::AmxTransferLegV1;
+
+    let (state, definition, source, alternate_source, carol) = retail_cap_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));
+    block.admit_fastpq_source_for_testing(Hash::prehashed([0xD8; Hash::LENGTH]));
+    let mut stx = block.transaction();
+    stx.current_dataspace_id = Some(DataSpaceId::new(7));
+    stx.world.current_dataspace_id = Some(DataSpaceId::new(7));
+    seed_test_call_hash(&mut stx, 0xD8);
+    let mut leg = AmxTransferLegV1 {
+        source: alternate_source,
+        destination: BOB_ID.clone(),
+        retail_assessment: None,
+        amount: 2_u32.into(),
+    };
+    seed_test_retail_policy(&mut stx, &definition, 5, &[(carol.clone(), [0xA1; 32])]);
+    let error = admit_native_amx_delivery(&mut stx, &leg).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no issuer-signed identity binding")
+    );
+    seed_test_retail_policy(
+        &mut stx,
+        &definition,
+        5,
+        &[
+            (ALICE_ID.clone(), [0xA1; 32]),
+            (carol, [0xA1; 32]),
+            (BOB_ID.clone(), [0xB1; 32]),
+        ],
+    );
+    Transfer::asset_quantity(source, 3_u32, BOB_ID.clone())
+        .execute(&ALICE_ID, &mut stx)
+        .unwrap();
+    assert!(admit_native_amx_delivery(&mut stx, &leg).unwrap());
+    assert!(admit_native_amx_delivery(&mut stx, &leg).unwrap());
+    leg.amount = 3_u32.into();
+    assert!(!admit_native_amx_delivery(&mut stx, &leg).unwrap());
+}
+
+#[test]
 fn retail_day_usage_is_shared_across_two_source_accounts() {
     let (state, definition, source, alternate_source, carol) = retail_cap_test_state();
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));

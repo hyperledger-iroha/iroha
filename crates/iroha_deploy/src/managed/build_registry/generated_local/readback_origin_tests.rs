@@ -584,16 +584,43 @@ fn cold_origin_joins_genuine_native_account_proof_before_any_provider_data_reque
 
     // The separately held provider operation lock must also retain its file identity.
     let original_lock = lock_path.with_extension("saved");
-    std::fs::rename(&lock_path, &original_lock).unwrap();
-    std::fs::copy(&original_lock, &lock_path).unwrap();
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&lock_path, &original_lock).unwrap();
+        std::fs::copy(&original_lock, &lock_path).unwrap();
+    }
+    #[cfg(windows)]
+    let (mut discovery, held_lock) = {
+        // Windows pins the named lock. Keep it held and give the verifier a
+        // different live lock with the same bytes to exercise the identity check.
+        let error = std::fs::rename(&lock_path, &original_lock).unwrap_err();
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+        assert!(!original_lock.try_exists().unwrap());
+        let other =
+            iroha_fs::PrivateDirectory::open_or_create(temporary.path().join("other")).unwrap();
+        let lock = other.create_lock("operation.lock").unwrap();
+        lock.try_lock().unwrap();
+        let mut discovery = discovery;
+        let held = discovery.replace_operation_lock_for_test(lock);
+        (discovery, held)
+    };
+    let error = discovery
+        .verify_enrollment::<()>(&retained, floor, &block, deadline, || {
+            panic!("replaced original lock must refuse before reading")
+        })
+        .unwrap_err();
+    assert!(matches!(error, crate::managed::Error::Invalid(message)
+        if message == "managed native operation lock was replaced"));
+    #[cfg(not(windows))]
+    std::fs::rename(&original_lock, &lock_path).unwrap();
+    #[cfg(windows)]
+    drop(discovery.replace_operation_lock_for_test(held_lock));
     assert!(
         discovery
-            .verify_enrollment::<()>(&retained, floor, &block, deadline, || panic!(
-                "replaced original lock must refuse before reading"
-            ))
-            .is_err()
+            .verify_enrollment::<()>(&retained, floor, &block, deadline, || Ok(None))
+            .unwrap()
+            .is_none()
     );
-    std::fs::rename(&original_lock, &lock_path).unwrap();
     drop(discovery);
     // A local policy refusal is terminal before the network selects a live height.
     let mut wrong_scope = policy.custody.clone();

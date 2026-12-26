@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from parliament_ballot_measurement import measured_tool_digest
+from parliament_ballot_measurement import measured_tool_digest, source_delta
 
 SCRIPT = Path(__file__).resolve().parents[1] / "check_parliament_ballot_resource_accounting.py"
 sys.path.insert(0, str(SCRIPT.parent))
@@ -64,22 +64,32 @@ def sha256(data):
 def measured_source_identity():
     """Rebuild the exact-byte identity of the timed sources and relate it to this tree.
 
-    The compiled receipts recorded one digest over 92 whole files. Only the
-    workspace manifest and the lockfile have changed since. The lockfile is
-    compared by the packages it resolves, through the retained measured copy.
+    The compiled receipts recorded one digest over 92 whole files. The later
+    source delta must name every covered file that differs now, with its present
+    digest. The receipts stay measurements of the earlier sources. The lockfile
+    is compared by the packages it resolves, through the retained measured copy.
     """
     manifest = (EVIDENCE / "runtime.sha256").read_bytes()
     assert sha256(manifest) == json.loads((EVIDENCE / "cold.json").read_bytes())["runtime_source_list_sha256"]
     frozen = dict(reversed(line.split("  ", 1)) for line in manifest.decode().splitlines())
     current = MODULE.reviewed_source_inventory(MODULE.ROOT)
-    measured = {path: frozen[path] for path in current["files"]}
+    measured = {path: digest for path, digest in frozen.items()
+                if path in (*MODULE.SOURCE_MANIFESTS, "Cargo.lock")
+                or path.endswith(".rs") and path.startswith(MODULE.SOURCE_DIRECTORIES)}
     assert len(measured) == 92
-    assert {path for path in measured if measured[path] != current["files"][path]} == {"Cargo.toml", "Cargo.lock"}
-    lock = json.loads((EVIDENCE / "codec-scope.json").read_bytes())["lockfile"]
+    scope = json.loads((EVIDENCE / "codec-scope.json").read_bytes())
+    revision = source_delta()
+    delta = {**scope["updated_sha256"], **scope["additional_sha256"],
+             **revision["updated_sha256"], **revision["additional_sha256"]}
+    files = current["files"]
+    changed = {path for path in measured.keys() | files.keys() if measured.get(path) != files.get(path)}
+    assert changed == (delta.keys() & (measured.keys() | files.keys())) | {"Cargo.lock"}
+    assert all(files.get(path) == delta[path] for path in changed - {"Cargo.lock"})
+    lock = scope["lockfile"]
     retained = (EVIDENCE / lock["retained_copy"]).read_bytes()
     assert sha256(retained) == lock["measured_sha256"] == measured["Cargo.lock"]
     assert MODULE.locked_dependency_closure(retained.decode()) == lock["measured_packages"]
-    assert current["locked_packages"] == lock["locked_packages"]
+    assert current["locked_packages"] == revision["locked_packages"]
     return sha256(json.dumps(measured, sort_keys=True, separators=(",", ":")).encode())
 
 
@@ -122,18 +132,10 @@ def test_exact_maximum_frame_inventory_is_not_a_production_envelope():
             MODULE.encoding_inventory(invalid)
 
 
-def test_fold_xor_formula_counts_actual_binary_merge_schedule():
-    for depth in range(2, 9):
-        count = 0
-        for leaf in range(1 << depth):
-            level = 0
-            while (leaf >> level) & 1:
-                count += 2
-                level += 1
-        assert count == 2 * ((1 << depth) - 1)
+def test_work_components_bound_the_selected_loops():
     vote = MODULE.work_components("candidate", "vote")
-    assert vote["conversion_fold_byte_xors"] == 85292332
-    assert vote["conversion_scratch_payload_max"] == 60282
+    width = (53504 + 80) // 8
+    assert vote["conversion_scratch_payload_max"] == 4 * width + (8 - 2) * width == 66980
     assert vote["aes_blocks_conservative"] == 2750672
     assert vote["backend_shake_calls_including_mu"] == 744
     small = MODULE.work_components("comparator", "vote")
@@ -151,7 +153,7 @@ def test_completeness_request_fails_closed(capsys):
     assert production["wire_and_admission"]["pair_max_bytes"] == 364450
     assert production["registration_and_seal"]["context_max_bytes"] == 130995
     assert len(production["verifier_schedule"]["cases"]) == 4
-    assert len(production["workspace"]["cases"]) == 8
+    assert len(production["workspace"]["cases"]) == 4
     assert not production["workspace"]["complete_workspace_certificate"]
     assert MODULE.main([]) == 0
 
@@ -240,26 +242,29 @@ def test_pinned_frame_capacity_schedules_and_conservative_reallocation_bound():
         MODULE.vec_append_schedule((-1,))
 
 
-def test_full_field_counts_keep_leaf_product_scalar_and_alignment_separate():
-    tables = MODULE.table_inventory(MODULE.ROOT, "candidate")
-    schedule = MODULE.backend_schedule("candidate", "registration", 3, tables)
-    arithmetic = schedule["arithmetic"]
-    relation = MODULE.relation_operations("registration")
-    ell, constraints, revealed = 35840, 72576, 6400 - 33
-    relation_full = 75136 + 192044 + 36736
-    assert relation_full == 303916
-    assert relation["constraints"] + ell == constraints
-    # Explicit distinct contributions: affine leaves, VOLE hash, D_tilde,
-    # powers, Booleanity, relation, constraint lifting, ZK hash, final masks.
-    expected = (revealed + 4 * (ell + 6) + 4 + 4 + 7 + ell
-                + 75136 + 192044 + constraints + constraints + 2 + 6 + 6)
-    assert arithmetic["gf256_full_multiply_upper_bound"] == expected
-    assert arithmetic["gf256_mul_u64"] == ell + 6 + constraints
-    assert arithmetic["gf256_mul_bit"] == ell + 35968 + 79276
-    assert arithmetic["gf256_times_gf768"] == revealed
-    assert arithmetic["clmul64_calls_upper_bound"] == 16 * expected + 4 * (ell + 6 + constraints) + 48 * revealed
-    assert schedule["sponges"]["H5"]["keccak_f1600"] == 2 * 704
-    assert schedule["prg"]["aes256_box_allocations_upper_bound"] == 6399 + 2 * revealed
+def test_backend_arithmetic_comes_from_the_relation_replay():
+    products = MODULE.field_products()
+    for role, seats, constraints in (("registration", 3, 72576), ("vote", 3, 108931), ("vote", 1000, 108931)):
+        tables = MODULE.table_inventory(MODULE.ROOT, "candidate")
+        schedule = MODULE.backend_schedule("candidate", role, seats, tables)
+        phases = products.verification("candidate", role, seats)
+        assert schedule["arithmetic"] == {
+            "vector_clmul64_calls_upper_bound": products.word_products(phases),
+            "scalar_clmul64_calls_upper_bound": products.scalar_word_products(phases)}
+        assert schedule["relation"]["constraints"] == constraints
+        assert schedule["prg"]["aes256_keys_upper_bound"] == 6399 + 2 * (6400 - 33)
+        assert schedule["sponges"]["H5"]["keccak_f1600"] == 2 * 704
+
+
+def test_backend_refuses_a_replay_of_another_relation(monkeypatch):
+    products = MODULE.field_products()
+    monkeypatch.setitem(products.OUTPUTS, "registration", (1024, 256))
+    products.relation.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="another number of constraints"):
+            MODULE.backend_schedule("candidate", "registration", 3, MODULE.table_inventory(MODULE.ROOT, "candidate"))
+    finally:
+        products.relation.cache_clear()
 
 
 def test_all_eight_shapes_lifetimes_and_fail_closed_source_binding(tmp_path):
@@ -268,15 +273,15 @@ def test_all_eight_shapes_lifetimes_and_fail_closed_source_binding(tmp_path):
     assert not model["complete_production_certificate"]
     for case in model["cases"]:
         phases = case["allocation"]["phases"]
-        assert max(p["provider_boxes"] for p in phases.values()) == 1
-        assert "columns" not in phases["transpose_rows"]["buffers"]
+        # The rows are written while the columns are alive. No buffer holds a lifted column.
+        assert {"columns", "rows", "partial_sums"} <= phases["lift_columns"]["buffers"].keys()
         assert "seeds" not in phases["lift_columns"]["buffers"]
         assert "heads" not in phases["mask_tags"]["buffers"]
         for phase in phases.values():
-            assert phase["requested_bytes_excluding_provider"] == sum(phase["buffers"].values())
+            assert phase["requested_bytes"] == sum(phase["buffers"].values())
+        limit = case["allocation"]["verifier_requested_bytes_upper_bound"]
+        assert limit == max(phase["requested_bytes"] for phase in phases.values())
         assert case["cold_keccak_f1600_total"] > case["ordinary_keccak_f1600_total"]
-        loops = case["backend"]["bounded_loops"]
-        assert loops["matrix_column_byte_xors_fixed_tables"] <= loops["matrix_column_byte_xors_all_bits_bound"]
     # A partial/different checkout must not silently reuse frozen formulas.
     with pytest.raises(ValueError, match="source changed"):
         MODULE.reviewed_source_inventory(tmp_path)
@@ -380,129 +385,65 @@ def test_only_a_covered_lock_change_invalidates_the_model(tmp_path):
             MODULE.reviewed_source_inventory(tmp_path)
 
 
-def test_provider_layout_receipt_checks_source_identity_and_target_uniqueness(tmp_path, monkeypatch):
-    evidence = tmp_path / MODULE.PROVIDER_LAYOUT_RECEIPT.parent
-    evidence.mkdir(parents=True)
-    source = tmp_path / "provider.rs"
-    source.write_text("reviewed provider")
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    ir = evidence / "probe.ll.txt"
-    ir.write_text("@B6_SOFT_SIZE = constant [960 x i8] zeroinitializer\n@B6_AUTO_SIZE = constant [960 x i8] zeroinitializer\n@B6_SOFT_ALIGN = constant [8 x i8] zeroinitializer\n@B6_AUTO_ALIGN = constant [8 x i8] zeroinitializer\n")
-    target = {"target": "aarch64-apple-darwin", "mode": "portable",
-              "bytes": {"SOFT_SIZE": 960, "AUTO_SIZE": 960, "SOFT_ALIGN": 8, "AUTO_ALIGN": 8}, "llvm_ir_file": ir.name,
-              "llvm_ir_sha256": hashlib.sha256(ir.read_bytes()).hexdigest()}
-    receipt = {"source_sha256": {source.name: digest}, "targets": [target, target],
-               "maximum_simultaneous_verifier_provider_boxes": 1}
-    path = evidence / "provider-layout.json"
-    path.write_text(json.dumps(receipt))
-    monkeypatch.setattr(MODULE, "REVIEWED_PROVIDER_LAYOUT_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
-    with pytest.raises(ValueError, match="duplicate"):
-        MODULE.provider_layout_inventory(tmp_path)
-    source.write_text("changed provider")
-    with pytest.raises(ValueError, match="source changed"):
-        MODULE.provider_layout_inventory(tmp_path)
-
-
-@pytest.mark.parametrize("mutation", [
-    "size", "alignment", "duplicate_global", "missing_global", "declared_size",
-    "declared_alignment", "missing_target", "unexpected_target", "receipt",
-])
-def test_provider_measurement_mutations_refuse_even_with_rebound_ir_hashes(tmp_path, monkeypatch, mutation):
-    evidence = tmp_path / MODULE.PROVIDER_LAYOUT_RECEIPT.parent
-    evidence.mkdir(parents=True)
-    rows = []
-    for target in ("aarch64-apple-darwin", "aarch64-apple-ios", "aarch64-linux-android", "x86_64-unknown-linux-musl"):
-        for mode in ("portable", "accel"):
-            sizes = {"SOFT_SIZE": 960, "AUTO_SIZE": 960, "SOFT_ALIGN": 8,
-                     "AUTO_ALIGN": 8 if mode == "portable" else 16}
-            ir = evidence / f"{target}-{mode}.ll.txt"
-            ir.write_text("".join(f"@B6_{name} = constant [{size} x i8] zeroinitializer\n"
-                                  for name, size in sizes.items()))
-            rows.append({"target": target, "mode": mode, "bytes": sizes,
-                         "llvm_ir_file": ir.name, "llvm_ir_sha256": hashlib.sha256(ir.read_bytes()).hexdigest()})
-    receipt = {"source_sha256": {}, "targets": rows, "maximum_simultaneous_verifier_provider_boxes": 1}
-    path = evidence / "provider-layout.json"
-    path.write_text(json.dumps(receipt))
-    monkeypatch.setattr(MODULE, "REVIEWED_PROVIDER_LAYOUT_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
-    assert MODULE.provider_layout_inventory(tmp_path)["bytes_per_box"] == 960
-
-    ir = evidence / rows[0]["llvm_ir_file"]
-    content = ir.read_text()
-    if mutation == "size":
-        content = content.replace("[960 x i8]", "[976 x i8]", 1)
-    elif mutation == "alignment":
-        content = content.replace("[8 x i8]", "[16 x i8]", 1)
-    elif mutation == "duplicate_global":
-        content += "@B6_AUTO_SIZE = constant [960 x i8] zeroinitializer\n"
-    elif mutation == "missing_global":
-        content = "\n".join(line for line in content.splitlines() if "AUTO_ALIGN" not in line)
-    elif mutation == "declared_size":
-        rows[0]["bytes"]["SOFT_SIZE"] = 976
-    elif mutation == "declared_alignment":
-        rows[0]["bytes"]["AUTO_ALIGN"] = 16
-    elif mutation == "missing_target":
-        rows.pop()
-    elif mutation == "unexpected_target":
-        rows[0]["target"] = "unmeasured-target"
-    ir.write_text(content)
-    rows[0]["llvm_ir_sha256"] = hashlib.sha256(ir.read_bytes()).hexdigest()
-    path.write_text(json.dumps(receipt) + "\n")
-    if mutation != "receipt":
-        monkeypatch.setattr(MODULE, "REVIEWED_PROVIDER_LAYOUT_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
-    with pytest.raises(ValueError):
-        MODULE.provider_layout_inventory(tmp_path)
-
-
-def test_current_bindings_preserve_every_historical_numeric_case():
+def test_a_faster_verifier_keeps_every_hash_input_and_protocol_width():
+    """The rewritten kernels may change storage and arithmetic only."""
     historical = json.loads((MODULE.ROOT / "docs/validation/parliament_ballot_b6/resource_accounting.json").read_text())
     current = MODULE.report()
-    assert current["cases"] == historical["cases"]
-    assert current["standalone_symbolic_bounds"]["cases"] == historical["standalone_symbolic_bounds"]["cases"]
+    for old, new in zip(historical["cases"], current["cases"], strict=True):
+        before, after = old.pop("work_components"), new.pop("work_components")
+        assert old == new
+        assert after.pop("conversion_scratch_payload_max") > before.pop("conversion_scratch_payload_max")
+        assert after.items() <= before.items()
+    pairs = zip(historical["standalone_symbolic_bounds"]["cases"],
+                current["standalone_symbolic_bounds"]["cases"], strict=True)
+    for old, new in pairs:
+        assert old["backend"]["sponges"] == new["backend"]["sponges"]
+        for part in ("cold_statement", "ordinary_statement", "cold_keccak_f1600_total", "ordinary_keccak_f1600_total"):
+            assert old[part] == new[part]
+        old_prg, new_prg = old["backend"]["prg"], new["backend"]["prg"]
+        assert new_prg["aes256_keys_upper_bound"] == old_prg["aes256_provider_constructions_upper_bound"]
+        for name in ("aes256_input_blocks_upper_bound", "expanded_output_bytes_upper_bound"):
+            assert new_prg[name] == old_prg[name]
+        assert (new["allocation"]["verifier_requested_bytes_upper_bound"]
+                < old["allocation"]["provider_specialized_requested_bytes_upper_bound"])
     assert not current["complete_certificate"]
     assert not current["profile_qualified"]
 
 
 @pytest.mark.parametrize("mode", ["portable", "accel"])
-def test_charged_peaks_and_timing_statement_ownership(mode):
-    """Compare the two observed boundaries without hiding the timing runner's Box."""
+def test_measured_peaks_of_the_previous_verifier_stay_above_the_present_bound(mode):
+    """The retained workers predate the present allocation order. They bound nothing in this tree."""
     path = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222/charged-peaks.json"
     receipt = json.loads(path.read_bytes())
     timing = json.loads((path.parent / "cold.json").read_bytes())
     assert hashlib.sha256(path.read_bytes()).hexdigest() == timing["charged_peaks_sha256"]
     assert receipt["profile_qualified"] is receipt["complete_workspace_certificate"] is False
     assert receipt["campaign_observations"] == 2 * receipt["campaign_pairs"] == 120
-    for relative, expected in receipt["worker_source_sha256"].items():
-        assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
     assert receipt["source_sha256"] == measured_source_identity()
-    model = MODULE.standalone_inventory(MODULE.ROOT)
-    schedules = {(c["row"], c["role"], c["seats"]): c["allocation"] for c in model["cases"]}
+    present = {(c["row"], c["role"], c["seats"]): c["allocation"]["verifier_requested_bytes_upper_bound"]
+               for c in MODULE.standalone_inventory(MODULE.ROOT)["cases"]}
     worker = receipt["workers"][mode]
     if mode == "accel":
         assert worker["timing_binary_sha256"] == timing["standalone"]["runner_sha256"]
         assert worker["timing_records_sha256"] == timing["standalone"]["raw_sha256"]
         assert worker["charged_binary_sha256"] == timing["charged_standalone"]["worker_sha256"]
-    assert len(worker["cases"]) == len(schedules) == 8
+    assert len(worker["cases"]) == len(present) == 8
     for sample in worker["cases"]:
         row, role, seats = sample["row"], sample["role"], sample["seats"]
-        allocation = schedules.pop((row, role, seats))
-        limit = allocation["provider_specialized_requested_bytes_upper_bound"]
-        record = sample["charged_input_bytes"]
-        assert 0 < record <= allocation["canonical_exact_capacity_record_bytes_optional"]
-        peaks = sample["charged_worker_peaks"]
+        limit = present.pop((row, role, seats))
+        record, peaks = sample["charged_input_bytes"], sample["charged_worker_peaks"]
         assert set(peaks) == {"valid", "late_invalid_coefficient"}
-        for peak in peaks.values():
-            assert record < peak <= record + limit
-            if row == "candidate" and role == "vote":
-                assert peak == record + limit
+        assert len(set(peaks.values())) == 1
         if row == "candidate":
-            assert sample["timing_calls"] == 62
-            layout = worker["statement_layout_bytes"][role]
-            assert layout == {"registration": 424, "vote": 480}[role]
-            assert sample["timing_incremental_peak"] == limit + layout
-    assert not schedules
+            # The heap peak of the clocked call includes the runner's own statement.
+            before = sample["timing_incremental_peak"] - {"registration": 424, "vote": 480}[role]
+            assert limit < before
+            if role == "vote":
+                assert set(peaks.values()) == {record + before}
+    assert not present
 
 
-@pytest.mark.parametrize("mutation", ["context", "typed", "provider", "missing", "duplicate", "claim"])
+@pytest.mark.parametrize("mutation", ["context", "typed", "missing", "duplicate", "claim"])
 def test_cross_boundary_mismatches_refuse(monkeypatch, mutation):
     import parliament_ballot_registration_accounting as registration
     import parliament_ballot_workspace_accounting as workspace
@@ -516,9 +457,7 @@ def test_cross_boundary_mismatches_refuse(monkeypatch, mutation):
         monkeypatch.setattr(registration, "report", lambda repo: data)
     else:
         data = workspace.report(MODULE.ROOT)
-        if mutation == "provider":
-            data["cases"][0]["with_frontend"]["provider_constructions_upper_bound"] -= 1
-        elif mutation == "missing":
+        if mutation == "missing":
             data["cases"].pop()
         elif mutation == "duplicate":
             data["cases"].append(data["cases"][0])
@@ -568,7 +507,7 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         assert len(sources) == 185
         assert update["logical_accounting_sha256"] != current["accounting_sha256"]
         revised = (folder / "codec-scope.json").read_bytes()
-        assert hashlib.sha256(revised).hexdigest() == "af562fddd70913dc4832c1f2b92485bf3fca3f5190bc0f5be39ff008c5e1f0b9"
+        assert hashlib.sha256(revised).hexdigest() == "d9ed87cf1ea6cf2972b3f22bb9785d209714cd14f7d6009f2a5ec9a3d6b1d807"
         scope = json.loads(revised)
         assert scope["previous_update_sha256"] == hashlib.sha256(raw).hexdigest()
         assert not scope["production_qualified"] and not scope["independent_review"]
@@ -583,16 +522,35 @@ def test_inventory_refresh_is_bound_to_its_sources_and_retains_timing_failures(e
         lock = scope["lockfile"]
         assert sources.pop("Cargo.lock") == lock["measured_sha256"]
         assert measured_source_identity() == json.loads((folder / "charged-peaks.json").read_bytes())["source_sha256"]
-        # The derive split added one workspace crate. Nothing else that the
-        # ballot crates can reach resolves differently from the timed build.
+        # Replay the historical derive split on its own inputs. The new
+        # resolution also changes registry versions and Windows dependencies.
         assert lock["locked_packages"]["packages"] == lock["measured_packages"]["packages"] + 1
-        resolved = (MODULE.ROOT / "Cargo.lock").read_text()
+        retained = (folder / lock["retained_copy"]).read_text()
+        resolved = retained
+        for owner in ("norito_derive", "iroha_schema_derive"):
+            anchor = f'name = "{owner}"\nversion = "2.0.0-rc.2.0"\ndependencies = [\n'
+            assert retained.count(anchor) == 1
+            resolved = resolved.replace(anchor, anchor + ' "norito_derive_syntax",\n')
+        resolved += (
+            '\n[[package]]\nname = "norito_derive_syntax"\nversion = "2.0.0-rc.2.0"\n'
+            'dependencies = ["proc-macro2", "quote", "syn 3.0.9"]\n')
+        assert MODULE.locked_dependency_closure(resolved) == lock["locked_packages"]
         assert MODULE.locked_dependency_closure(
             resolved.replace(' "norito_derive_syntax",\n', "")) == lock["measured_packages"]
+        revision = source_delta()
+        assert MODULE.locked_dependency_closure((MODULE.ROOT / "Cargo.lock").read_text()) == revision["locked_packages"]
+        assert revision["locked_packages"] != lock["locked_packages"]
+        for relative, expected in revision["updated_sha256"].items():
+            assert sources[relative] != expected
+            sources[relative] = expected
+        assert sources.keys().isdisjoint(revision["additional_sha256"])
+        sources.update(revision["additional_sha256"])
+        assert len(sources) == 197
         for relative, expected in sources.items():
             assert hashlib.sha256((MODULE.ROOT / relative).read_bytes()).hexdigest() == expected
         encoded = (json.dumps(MODULE.report(), indent=2, sort_keys=True) + "\n").encode()
-        assert hashlib.sha256(encoded).hexdigest() == scope["logical_accounting_sha256"]
+        assert hashlib.sha256(encoded).hexdigest() == revision["logical_accounting_sha256"]
+        assert revision["logical_accounting_sha256"] != scope["logical_accounting_sha256"]
         assert scope["logical_accounting_sha256"] != update["logical_accounting_sha256"]
     elif edition == "optimized":
         # Freeze the prior receipt. Its workspace manifest predates the payment split.
@@ -675,8 +633,6 @@ def test_optimized_deploy_repeats_the_same_proofs_including_every_previous_miss(
 
 def test_compiled_worker_measurements_use_the_timed_builds():
     """Tie each native observation to the mode, worker, audit and source calculations."""
-    import parliament_ballot_worker_provider as audit
-
     folder = MODULE.ROOT / "docs/validation/parliament_ballot_resource_bindings_20261222"
     timing = json.loads((folder / "cold.json").read_bytes())
     charged = json.loads((folder / "charged-peaks.json").read_bytes())
@@ -694,7 +650,6 @@ def test_compiled_worker_measurements_use_the_timed_builds():
     assert not exceptions["complete_exception_semantics"] and not exceptions["complete_stack_certificate"]
     assert provider["proof_and_provider_sha256"] == measured_source_identity() == charged["source_sha256"]
     assert provider["matched_source_files_per_build"] == 92
-    schedule = {case["row"] + "/" + case["role"]: case for case in audit.schedule.report()["cases"]}
     assert not provider["actual_dispatch_verified"]
     assert not tls["external_allocations_covered"] and not tls["complete_stack_certificate"]
     modes = ("accel", "portable")
@@ -733,10 +688,7 @@ def test_compiled_worker_measurements_use_the_timed_builds():
         canonical = name.startswith("canonical/")
         assert memory["template_bytes"] == (6488 if canonical else 96)
         assert memory["descriptor_bytes_separate"] == (336 if canonical else 168)
-        # Recompose the retained slice observations under the current schedule.
-        assert path["ordinary_case_ceilings"] == {
-            label: audit.compose(schedule[label], name.split("/")[1], path["slice_lengths_1_to_8"])
-            for label in path["ordinary_case_ceilings"]}
+        # These workers still built a cipher object for every key.
         vote = path["ordinary_case_ceilings"]["candidate/vote"]
         assert vote["indirect_encrypt_calls"] == 356584
         assert vote["drop_byte_stores"] == 19133 * 960

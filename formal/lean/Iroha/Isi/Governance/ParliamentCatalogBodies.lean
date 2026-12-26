@@ -133,7 +133,7 @@ theorem seated {who : AccountId} {id i k : Nat} {valid : Bool} {w w' : World Sta
     exact ⟨a, x, ha, hx, s, hs, hb.1, hb.2⟩
 
 isi "iroha.governance.parliament.transition.submit.v1" / "RecordAttemptAbsence" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::SubmitParliamentLifecycleTransitionV1", "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub fn record_attempt_absence("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::SubmitParliamentLifecycleTransitionV1", "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub fn record_attempt_absence(", "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub(crate) fn check_attempt_absence("]
   model := exec
   characterization := [ok_iff]
   effects := [within]
@@ -181,7 +181,7 @@ theorem seated {who : AccountId} {id i root : Nat} {valid : Bool} {w w' : World 
       (by simp [submitChecks, dispatch, lift, endorse, withBody, hx])
 
 isi "iroha.governance.parliament.transition.submit.v1" / "EndorsePublicFinding" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::SubmitParliamentLifecycleTransitionV1", "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub fn endorse_public_finding(", "crates/iroha_core/src/governance/parliament.rs::fn public_finding_quorum_is_unreachable("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::SubmitParliamentLifecycleTransitionV1", "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub fn endorse_public_finding(", "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub(crate) fn check_public_finding_endorsement(", "crates/iroha_core/src/governance/parliament.rs::fn public_finding_quorum_is_unreachable("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

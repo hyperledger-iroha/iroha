@@ -850,6 +850,12 @@ pub const PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1: usize = 16_384;
 pub const QUOTA_TRACKER_MAX_ENTRIES_V1: usize = 65_536;
 /// Maximum first-release number of simultaneously active relay circuits.
 pub const CONGESTION_MAX_ACTIVE_CIRCUITS_V1: usize = 65_536;
+/// Longest accepted lifetime of a puzzle ticket, in seconds.
+const MAX_TICKET_LIFETIME_SECS: u64 = 900;
+/// Longest time between two reads of a file that an operator changes to refuse clients, in seconds.
+const MAX_REFRESH_SECS: u64 = 3_600;
+/// Room that the relay's own GREASE must leave for the client's, which the reply repeats.
+const CLIENT_GREASE_BYTES: usize = 1_024;
 const DEFAULT_VPN_CELL_SIZE_BYTES: u16 = 1_024;
 /// 100 Mbit/s of cells for one circuit.
 const DEFAULT_VPN_EGRESS_RATE_BYTES_PER_SEC: u64 = 12_500_000;
@@ -1281,7 +1287,8 @@ pub struct VpnConfig {
     /// Local backend endpoint used to bridge helper-authenticated VPN traffic.
     ///
     /// The endpoint must use `unix:/absolute/path` so filesystem custody and
-    /// peer credentials form the local authentication boundary.
+    /// peer credentials form the local authentication boundary. Without a value
+    /// it is the default of the backend, `unix:/run/sora-vpn-backend.sock`.
     #[norito(default)]
     pub backend_endpoint: Option<String>,
     /// Effective UID required for both the backend process and its Unix socket.
@@ -1499,7 +1506,7 @@ impl VpnConfig {
                     .to_string(),
             ));
         }
-        self.backend_endpoint = backend_endpoint;
+        self.backend_endpoint = Some(backend_endpoint);
         if self.receipt_spool_dir.is_none() {
             return Err(ConfigError::Vpn(
                 "vpn.receipt_spool_dir must be set to a secure durable directory when vpn.enabled is true"
@@ -1517,7 +1524,7 @@ impl VpnConfig {
         }
         Ok(())
     }
-    pub(crate) fn parse_backend_endpoint(&self) -> Result<Option<String>, ConfigError> {
+    pub(crate) fn parse_backend_endpoint(&self) -> Result<String, ConfigError> {
         let trimmed = self
             .backend_endpoint
             .as_deref()
@@ -1540,7 +1547,7 @@ impl VpnConfig {
                     ))
                 })?;
         }
-        Ok(Some(endpoint.to_string()))
+        Ok(endpoint.to_string())
     }
     pub(crate) fn parse_receipt_spool_dir(&self) -> Result<Option<PathBuf>, ConfigError> {
         let Some(path) = self
@@ -1572,15 +1579,13 @@ impl VpnConfig {
                 ))
             })
     }
-    pub fn try_backend_endpoint(&self) -> Result<Option<VpnBackendEndpoint>, ConfigError> {
-        self.parse_backend_endpoint()?
-            .as_deref()
-            .map(parse_vpn_backend_endpoint)
-            .transpose()
-    }
-    pub fn backend_endpoint(&self) -> Option<VpnBackendEndpoint> {
-        self.try_backend_endpoint()
-            .expect("validated vpn.backend_endpoint to parse")
+    /// Check the socket's folder and return the endpoint.
+    ///
+    /// # Errors
+    ///
+    /// The folder can disappear at any time, so this can fail on a running relay.
+    pub fn try_backend_endpoint(&self) -> Result<VpnBackendEndpoint, ConfigError> {
+        parse_vpn_backend_endpoint(&self.parse_backend_endpoint()?)
     }
     /// Return the explicitly pinned backend process UID and GID.
     pub const fn backend_expected_peer_ids(&self) -> Option<(u32, u32)> {
@@ -1843,11 +1848,13 @@ impl PowConfig {
     const fn default_difficulty() -> u32 {
         puzzle::DEFAULT_DIFFICULTY as u32
     }
+    /// Every ticket stays recorded until it expires, and a full store refuses all clients. So
+    /// `capacity / max_future_skew_secs` is the ticket rate that an attacker must pay for.
     const fn default_revocation_store_capacity() -> u64 {
-        8_192
+        pow::TICKET_REVOCATION_STORE_MAX_ENTRIES_V1 as u64
     }
     const fn default_revocation_store_ttl() -> u64 {
-        900
+        MAX_TICKET_LIFETIME_SECS
     }
     fn default_revocation_store_path() -> PathBuf {
         PathBuf::from("./storage/soranet/ticket_revocations.norito")
@@ -1867,6 +1874,12 @@ impl PowConfig {
         }
         if self.max_future_skew_secs == 0 {
             self.max_future_skew_secs = 300;
+        }
+        if self.max_future_skew_secs > MAX_TICKET_LIFETIME_SECS {
+            return Err(ConfigError::Puzzle(format!(
+                "pow.max_future_skew_secs ({}) must not exceed {MAX_TICKET_LIFETIME_SECS}",
+                self.max_future_skew_secs
+            )));
         }
         if self.min_ticket_ttl_secs == 0 {
             self.min_ticket_ttl_secs = 30;
@@ -2059,7 +2072,7 @@ impl PuzzleConfig {
             max_future_skew,
             min_ticket_ttl,
         )
-        .map_err(|err| ConfigError::Puzzle(format!("invalid pow.puzzle timing parameters: {err}")))
+        .map_err(|err| ConfigError::Puzzle(format!("invalid pow puzzle parameters: {err}")))
     }
 }
 /// Admission token configuration for bypassing puzzles.
@@ -2128,6 +2141,14 @@ impl TokenConfig {
         }
     }
     fn validate(&self) -> Result<(), ConfigError> {
+        if self
+            .revocation_refresh_secs
+            .is_some_and(|refresh| refresh > MAX_REFRESH_SECS)
+        {
+            return Err(ConfigError::Token(format!(
+                "pow.token.revocation_refresh_secs must not exceed {MAX_REFRESH_SECS}"
+            )));
+        }
         validate_config_list_len(
             "pow.token.revocation_list_hex",
             self.revocation_list_hex.len(),
@@ -2330,6 +2351,11 @@ impl EmergencyThrottleConfig {
         if self.refresh_secs == 0 {
             self.refresh_secs = Self::default_refresh_secs();
         }
+        if self.refresh_secs > MAX_REFRESH_SECS {
+            return Err(ConfigError::EmergencyThrottle(format!(
+                "refresh_secs must not exceed {MAX_REFRESH_SECS}"
+            )));
+        }
         validate_config_list_len(
             "pow.emergency.descriptor_commit_hex",
             self.descriptor_commit_hex.len(),
@@ -2419,7 +2445,7 @@ impl GuardDirectoryConfig {
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 #[norito(deny_unknown_fields)]
 pub struct QuotaConfig {
-    /// Burst of circuits permitted from a single remote before throttling.
+    /// Circuits permitted from a single remote within the window. 0 turns this quota off.
     #[norito(default = "QuotaConfig::default_per_remote_burst")]
     pub per_remote_burst: u32,
     /// Window (seconds) over which `per_remote_burst` is measured.
@@ -2603,13 +2629,14 @@ impl SlowlorisConfig {
 pub struct PaddingConfig {
     /// Size of each padding cell in bytes.
     pub cell_size: u16,
-    /// Time between two padding cells of a circuit without a constant-rate profile. It does not
-    /// depend on what the circuit carries.
+    /// Time between two padding cells of a circuit without a constant-rate profile, from 1 to
+    /// 60,000 ms. It does not depend on what the circuit carries.
     pub max_idle_millis: u64,
-    /// Optional global egress rate limit for padding bytes per second.
+    /// Padding bytes per second that all circuits share. A circuit skips its cell when nothing is
+    /// left. 0 means no limit.
     #[norito(default = "PaddingConfig::default_global_rate_limit_bytes_per_sec")]
     pub global_rate_limit_bytes_per_sec: u64,
-    /// Token bucket burst allowance for padding traffic.
+    /// Bytes that unused budget can grow to. It is never less than the budget of one second.
     #[norito(default = "PaddingConfig::default_burst_bytes")]
     pub burst_bytes: u64,
 }
@@ -2617,6 +2644,7 @@ impl PaddingConfig {
     const IPV6_MIN_MTU_BYTES: u16 = 1_280;
     const UDP_IPV6_OVERHEAD_BYTES: u16 = 48;
     const MIN_NOISE_FRAMING_BYTES: u16 = 96;
+    const MAX_IDLE_MILLIS: u64 = 60_000;
     const fn default_global_rate_limit_bytes_per_sec() -> u64 {
         0
     }
@@ -2653,7 +2681,22 @@ impl PaddingConfig {
                 Self::mtu_guard_bytes(),
             )));
         }
+        if !(1..=Self::MAX_IDLE_MILLIS).contains(&self.max_idle_millis) {
+            return Err(ConfigError::Padding(format!(
+                "padding.max_idle_millis ({}) must be between 1 and {}",
+                self.max_idle_millis,
+                Self::MAX_IDLE_MILLIS
+            )));
+        }
         Ok(())
+    }
+    /// Circuits that always find budget for their next cell. `None` means no limit.
+    #[must_use]
+    pub fn covered_circuits(&self) -> Option<u64> {
+        let budget = self.global_rate_limit_bytes_per_sec;
+        (budget != 0).then(|| {
+            budget.saturating_mul(self.max_idle_millis) / (u64::from(self.cell_size).max(1) * 1_000)
+        })
     }
 }
 impl Default for PaddingConfig {
@@ -2691,6 +2734,11 @@ impl ConstantRateCapabilityConfig {
         false
     }
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.strict && !self.enabled {
+            return Err(ConfigError::ConstantRateCapability(
+                "`strict` has no effect without `enabled`".to_owned(),
+            ));
+        }
         if self.enabled && self.version != 1 {
             return Err(ConfigError::ConstantRateCapability(format!(
                 "constant-rate version {} is not supported",
@@ -2815,6 +2863,7 @@ impl Default for ComplianceConfig {
     }
 }
 impl ComplianceConfig {
+    const MIN_LOG_BYTES: u64 = 64 * 1024;
     const fn default_max_log_bytes() -> u64 {
         64 * 1024 * 1024
     }
@@ -2840,6 +2889,14 @@ impl ComplianceConfig {
         }
         if self.max_log_bytes == 0 {
             self.max_log_bytes = Self::default_max_log_bytes();
+        }
+        // No client is served before its record is written, so every record must fit.
+        if self.max_log_bytes < Self::MIN_LOG_BYTES {
+            return Err(ConfigError::Compliance(format!(
+                "compliance.max_log_bytes ({}) must be at least {}",
+                self.max_log_bytes,
+                Self::MIN_LOG_BYTES
+            )));
         }
         if self.max_backup_files == 0 {
             self.max_backup_files = Self::default_max_backup_files();
@@ -3291,11 +3348,11 @@ impl HandshakePolicy {
                 "failed to encode the worst-case relay handshake suite list: {error}"
             ))
         })?;
-        if relay_capabilities.len() > capability::MAX_CAP_VECTOR_LEN {
+        let maximum = capability::MAX_CAP_VECTOR_LEN - CLIENT_GREASE_BYTES;
+        if relay_capabilities.len() > maximum {
             return Err(ConfigError::Handshake(format!(
-                "worst-case relay capability vector is {} bytes; first-release maximum is {} bytes",
+                "worst-case relay capability vector is {} bytes; first-release maximum is {maximum} bytes",
                 relay_capabilities.len(),
-                capability::MAX_CAP_VECTOR_LEN
             )));
         }
         if let Some(certificate) = &self.certificate {

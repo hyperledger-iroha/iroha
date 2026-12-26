@@ -10,6 +10,7 @@
 //! Notes
 //! - JSON parsing uses Norito's serde wrappers via the `NoritoJson` extractor.
 //! - Keep responses stable and explicit; map input errors to 400.
+pub(crate) mod account_reads;
 pub(crate) mod anonymous_drafts;
 pub(crate) mod sorafs_authority;
 
@@ -760,6 +761,12 @@ pub async fn handle_gov_capabilities(
             "/v1/validation-fee/proposals".to_owned(),
             "/v1/validation-fee/proposals/{proposal_id}".to_owned(),
             "/v1/validation-fee/proposals/draft".to_owned(),
+            "/v1/gov/referenda".to_owned(),
+            "/v1/gov/parliament/attempts".to_owned(),
+            "/v1/gov/citizenship/release".to_owned(),
+            "/v1/gov/escrows".to_owned(),
+            "/v1/gov/escrows/{escrow_id}".to_owned(),
+            "/v1/gov/court/disputes".to_owned(),
         ],
     }))
 }
@@ -1548,29 +1555,8 @@ fn governance_tally_from_view(
         .validate_context()
         .map_err(crate::routing::conversion_error)?;
     // Project the current standalone referendum tally without mutating state.
-    let mut approve: u128 = 0;
-    let mut reject: u128 = 0;
-    let mut abstain: u128 = 0;
-    match referendum.mode {
-        iroha_core::state::GovernanceReferendumMode::Plain => {
-            [approve, reject, abstain] = iroha_core::state::plain_governance_tally(
-                &referendum,
-                world.governance_locks().get(&rid),
-                evaluated_block_height,
-            )
-            .map_err(crate::routing::conversion_error)?;
-        }
-        iroha_core::state::GovernanceReferendumMode::Zk => {
-            if let Some(e) = world.elections().get(&rid)
-                && e.finalized
-                && e.tally.len() >= 2
-            {
-                approve = e.tally[0];
-                reject = e.tally[1];
-                abstain = e.tally.get(2).copied().unwrap_or(0);
-            }
-        }
-    }
+    let [approve, reject, abstain] =
+        account_reads::referendum_weights(world, &rid, &referendum, evaluated_block_height)?;
     Ok(TallyGetResponse {
         referendum_id: rid,
         evaluated_block_height,

@@ -216,6 +216,8 @@ struct ServiceObservation {
     /// Every desired replica slot at the last read, with its state, the reason why it does
     /// not serve and the egress it has left.
     slots: Vec<InrouSlotReadiness>,
+    /// Process generation of a later release or rollback that the service runs instead.
+    replaced_by_generation: Option<u64>,
     /// Torii's reason for leaving the service out of its status.
     status_error: Option<String>,
 }
@@ -230,6 +232,8 @@ pub(super) struct WaitOutput {
     /// State of the submitted transaction on the network, read until its release is visible.
     /// `Rejected` and `Expired` end the wait: that transaction can no longer commit.
     transaction_state: Option<String>,
+    /// The release committed, but a later change replaced it, so it can no longer become ready.
+    replaced: bool,
     /// The last failed status read, present only when the wait timed out after one.
     last_read_error: Option<String>,
 }
@@ -258,8 +262,12 @@ impl WaitOutput {
                 .into_iter()
                 .flat_map(|state| &state.services)
                 .filter(|entry| entry.service_name == target.service_name);
+            let current = entries.next();
+            let replaced_by_generation = current
+                .and_then(|entry| entry.latest_revision.as_ref())
+                .and_then(|revision| target.replaced_by(revision));
             // Before the release commits, status still describes the previous revision.
-            let entry = entries.next().filter(|entry| {
+            let entry = current.filter(|entry| {
                 entry
                     .inrou_readiness
                     .as_ref()
@@ -285,6 +293,7 @@ impl WaitOutput {
                 remaining_runtime_balance: lease
                     .map(|lease| lease.remaining_runtime_balance.clone()),
                 slots: report.map_or_else(Vec::new, |report| report.slots.clone()),
+                replaced_by_generation,
                 status_error: snapshot
                     .into_iter()
                     .flat_map(|state| &state.service_errors)
@@ -380,9 +389,18 @@ impl WaitArgs {
         if let Some(status) = status {
             // Only the committed state is final. One node's queue can reject and still see a commit.
             let refused = matches!(status.status.kind.as_str(), "Rejected" | "Expired");
+            let committed = status.status.kind == "Applied"
+                && (status.scope.as_str(), status.resolved_from.as_str()) == ("global", "state");
             if !refused || soracloud_status_is_final_failure(&status) {
                 output.transaction_state = Some(status.status.kind);
             }
+            // The generation of a service only grows. Without the commit, the later revision
+            // could also be the change that made this transaction fail.
+            output.replaced = committed
+                && output
+                    .services
+                    .iter()
+                    .any(|service| service.replaced_by_generation.is_some());
         }
         Ok(())
     }
@@ -418,6 +436,7 @@ impl WaitArgs {
             ready: false,
             timed_out: false,
             transaction_state: None,
+            replaced: false,
             last_read_error: None,
         };
         output.observe(None, output.release.app.as_ref().map(|_| false))?;
@@ -428,7 +447,7 @@ impl WaitArgs {
                     if output.ready && Instant::now() < deadline {
                         return Ok(output);
                     }
-                    if output.refusal().is_some() {
+                    if output.refusal().is_some() || output.replaced {
                         output.ready = false;
                         return Ok(output);
                     }
@@ -459,6 +478,12 @@ impl WaitArgs {
         if let Some(state) = output.refusal() {
             return Err(eyre!(
                 "transaction `{}` is {state}, so this release never took effect. Run the original command again with a new --receipt-out file",
+                output.release.submission.submitted_tx_hash
+            ));
+        }
+        if output.replaced {
+            return Err(eyre!(
+                "transaction `{}` committed, and a later change replaced its release. That release can no longer become ready. Use the receipt of the later change, or check service status",
                 output.release.submission.submitted_tx_hash
             ));
         }

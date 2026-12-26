@@ -22,7 +22,7 @@ fn word(raw: u32) -> Checked<u32> {
         LDLIT | LDI64 if regs(a) => pack::encode_literal(op, a, u16::from_be_bytes([b, c])),
         BEQ | BNE | BLT if ab => pack::encode_branch(op, a, b, imm),
         JAL if a <= 1 => pack::encode_jump(op, a, i32::from(i16::from_be_bytes([b, c]))),
-        JMP | JALS => pack::encode_offset24(op, (raw << 8).cast_signed() >> 8),
+        JMP | JALS => pack::encode_offset24(op, isa::imm24(raw)),
         HALT => pack::encode_halt(),
         SCALL if syscall <= 255 => pack::encode_scall(syscall),
         EXTENDED_SYSCALL if (256..=isa::SYSCALL_NUMBER_MAX).contains(&syscall) => {
@@ -43,7 +43,12 @@ fn word(raw: u32) -> Checked<u32> {
                 BEQ | BNE | BLT => pack::decode_branch(new),
                 _ => pack::decode_ri(new),
             };
-            [op, a, b, i8::try_from(imm).map_err(|_| 1503u32)? as u8]
+            [
+                op,
+                a,
+                b,
+                i8::try_from(imm).map_err(|_| 1503u32)?.cast_unsigned(),
+            ]
         }
         LDLIT | LDI64 => {
             let (op, a, idx) = pack::decode_literal(new);
@@ -75,11 +80,12 @@ fn word(raw: u32) -> Checked<u32> {
 }
 
 pub(super) fn project(input: &[u8], baseline: bool) -> Checked<Vec<u8>> {
-    if input.is_empty() || !input.len().is_multiple_of(4) {
+    let (words, remainder) = input.as_chunks::<4>();
+    if words.is_empty() || !remainder.is_empty() {
         return Err(1500);
     }
     let mut bytes = Vec::with_capacity(input.len());
-    for (i, chunk) in input.as_chunks::<4>().0.iter().enumerate() {
+    for (i, chunk) in words.iter().enumerate() {
         let raw = u32::from_le_bytes(*chunk);
         let new = if baseline {
             word(raw)?
@@ -88,11 +94,9 @@ pub(super) fn project(input: &[u8], baseline: bool) -> Checked<Vec<u8>> {
             raw
         };
         if let Some(delta) = isa::direct_transfer_offset(new) {
-            let dest = i64::try_from(i)
-                .ok()
-                .and_then(|i| i.checked_add(delta))
-                .ok_or(1504u32)?;
-            if !usize::try_from(dest).is_ok_and(|dest| dest < input.len() / 4) {
+            let delta = isize::try_from(delta).map_err(|_| 1504u32)?;
+            let dest = i.checked_add_signed(delta).ok_or(1504u32)?;
+            if dest >= words.len() {
                 return Err(1504);
             }
         }
@@ -122,6 +126,43 @@ mod tests {
             assert_eq!(word(u32::from_be_bytes(old)), Ok(new));
         }
     }
+    #[test]
+    fn sign_extends_source_immediates_and_full_width_offsets() {
+        for (byte, expected) in [(0x7f, 127), (0x80, -128), (0xff, -1)] {
+            let raw = u32::from_be_bytes([ADDI, 2, 1, byte]);
+            assert_eq!(word(raw), Ok(pack::encode_ri(ADDI, 2, 1, expected)));
+        }
+        for op in [JMP, JALS] {
+            for (operand, offset) in [
+                ([0x7f, 0xff, 0xff], isa::OFFSET24_MAX),
+                ([0x80, 0, 0], isa::OFFSET24_MIN),
+                ([0xff; 3], -1),
+            ] {
+                let [a, b, c] = operand;
+                let raw = u32::from_be_bytes([op, a, b, c]);
+                assert_eq!(word(raw), Ok(pack::encode_offset24(op, offset)));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_transfers_must_land_within_the_word_stream() {
+        let stream = |forward, back| {
+            [
+                pack::encode_offset24(JMP, forward),
+                pack::encode_offset24(JALS, back),
+            ]
+            .map(u32::to_le_bytes)
+            .concat()
+        };
+        for baseline in [true, false] {
+            let valid = stream(1, -1);
+            assert_eq!(project(&valid, baseline), Ok(valid));
+            assert_eq!(project(&stream(2, -1), baseline), Err(1504));
+            assert_eq!(project(&stream(1, -2), baseline), Err(1504));
+        }
+    }
+
     #[test]
     fn rejects_unreviewed_or_ambiguous_forms_and_jumps() {
         for form in [

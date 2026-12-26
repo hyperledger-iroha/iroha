@@ -761,25 +761,26 @@ fn handshake_validation_enforces_producer_collection_limit() {
 fn handshake_validation_bounds_worst_case_relay_capability_vector() {
     // The canonical worst-case v1 response occupies 73 bytes before GREASE:
     // KEM, signature, descriptor, role, padding, constant-rate, and two suites.
-    // One GREASE TLV adds a four-byte header, leaving 4,019 value bytes.
+    // The reply also repeats the client's GREASE, for which 1,024 bytes stay free.
+    // One GREASE TLV adds a four-byte header, leaving 2,995 value bytes.
     let mut policy = HandshakePolicy {
         grease: vec![GreasePolicyEntry {
             typ: 0x7F10,
-            value_hex: "aa".repeat(4_019),
+            value_hex: "aa".repeat(2_995),
         }],
         ..HandshakePolicy::default()
     };
     policy
         .validate()
-        .expect("capability vector at the exact wire limit must validate");
+        .expect("capability vector at the exact limit must validate");
 
     policy.grease[0].value_hex.push_str("aa");
     let error = policy
         .validate()
-        .expect_err("capability vector one byte above the wire limit must fail");
+        .expect_err("capability vector one byte above the limit must fail");
     assert!(
         matches!(error, ConfigError::Handshake(ref message)
-            if message.contains("4097 bytes") && message.contains("4096 bytes")),
+            if message.contains("3073 bytes") && message.contains("3072 bytes")),
         "unexpected error: {error:?}"
     );
 }
@@ -1288,6 +1289,67 @@ fn constant_rate_capability_returns_none_when_disabled() {
     assert!(cfg.constant_rate_capability().is_none());
 }
 #[test]
+fn strict_constant_rate_is_never_ignored() {
+    let error = ConstantRateCapabilityConfig {
+        enabled: false,
+        version: 1,
+        strict: true,
+    }
+    .validate()
+    .expect_err("the operator asked for a guarantee");
+    assert!(error.to_string().contains("enabled"), "{error}");
+}
+#[test]
+fn cover_cannot_be_turned_off_by_its_interval() {
+    let padding = |max_idle_millis| PaddingConfig {
+        max_idle_millis,
+        ..PaddingConfig::default()
+    };
+    for accepted in [1, PaddingConfig::MAX_IDLE_MILLIS] {
+        padding(accepted).validate().expect("cover is sent");
+    }
+    for refused in [0, PaddingConfig::MAX_IDLE_MILLIS + 1, u64::MAX] {
+        let error = padding(refused).validate().expect_err("no cover");
+        assert!(error.to_string().contains("max_idle_millis"), "{error}");
+    }
+}
+#[test]
+fn the_padding_budget_of_the_samples_covers_every_circuit() {
+    let entry = include_str!("../deploy/config/relay.entry.json");
+    let kubernetes = include_str!("../deploy/kubernetes/soranet-relay.yaml")
+        .split_once("  relay.json: |\n")
+        .expect("relay configuration")
+        .1
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with("    "))
+        .collect::<String>();
+    for json in [entry, &kubernetes] {
+        let mut config: RelayConfig = norito::json::from_str(json).expect("parse the sample");
+        config.validate().expect("the sample is valid");
+        let circuits = config.congestion_config().max_active_circuits;
+        assert_eq!(
+            config.padding_config().covered_circuits(),
+            Some(u64::try_from(circuits).expect("circuit limit"))
+        );
+    }
+    let unlimited = PaddingConfig::default();
+    assert_eq!(unlimited.covered_circuits(), None);
+}
+#[test]
+fn a_compliance_log_has_room_for_every_record() {
+    let compliance = |max_log_bytes| ComplianceConfig {
+        max_log_bytes,
+        ..ComplianceConfig::default()
+    };
+    compliance(ComplianceConfig::MIN_LOG_BYTES)
+        .apply_defaults()
+        .expect("smallest log");
+    let error = compliance(ComplianceConfig::MIN_LOG_BYTES - 1)
+        .apply_defaults()
+        .expect_err("a record might not fit");
+    assert!(error.to_string().contains("max_log_bytes"), "{error}");
+}
+#[test]
 fn incentive_log_defaults_when_enabled() {
     let verifier = KeyPair::try_from_seed(vec![0x91; 32], Algorithm::Ed25519)
         .expect("derive trusted incentive verifier");
@@ -1582,8 +1644,8 @@ fn pow_revocation_store_capacity_enforces_first_release_ceiling() {
 #[test]
 fn a_ticket_that_the_replay_store_could_not_keep_is_a_configuration_error() {
     let mut pow = PowConfig {
-        max_future_skew_secs: 901,
-        revocation_store_ttl_secs: 900,
+        max_future_skew_secs: 600,
+        revocation_store_ttl_secs: 599,
         ..PowConfig::default()
     };
     assert!(matches!(
@@ -1592,8 +1654,49 @@ fn a_ticket_that_the_replay_store_could_not_keep_is_a_configuration_error() {
             if message.contains("revocation_store_ttl_secs")
                 && message.contains("max_future_skew_secs")
     ));
-    pow.max_future_skew_secs = 900;
+    pow.revocation_store_ttl_secs = 600;
     pow.apply_defaults().expect("equal lifetimes");
+}
+#[test]
+fn tickets_that_live_long_cannot_fill_the_replay_store() {
+    let mut pow = PowConfig {
+        max_future_skew_secs: MAX_TICKET_LIFETIME_SECS,
+        ..PowConfig::default()
+    };
+    pow.apply_defaults().expect("longest ticket lifetime");
+    pow.max_future_skew_secs += 1;
+    pow.revocation_store_ttl_secs = u64::MAX;
+    assert!(matches!(
+        pow.apply_defaults(),
+        Err(ConfigError::Puzzle(message)) if message.contains("max_future_skew_secs")
+    ));
+}
+#[test]
+fn a_file_that_refuses_clients_is_read_at_least_every_hour() {
+    let config = |token: u64, emergency: u64| {
+        let mut pow = PowConfig {
+            token: Some(TokenConfig {
+                revocation_refresh_secs: Some(token),
+                ..TokenConfig::default()
+            }),
+            emergency: Some(EmergencyThrottleConfig {
+                descriptor_commit_hex: Vec::new(),
+                file_path: None,
+                cooldown_secs: 1,
+                refresh_secs: emergency,
+            }),
+            ..PowConfig::default()
+        };
+        pow.apply_defaults()
+    };
+    config(MAX_REFRESH_SECS, MAX_REFRESH_SECS).expect("one hour");
+    for (token, emergency) in [
+        (MAX_REFRESH_SECS + 1, MAX_REFRESH_SECS),
+        (MAX_REFRESH_SECS, MAX_REFRESH_SECS + 1),
+    ] {
+        let error = config(token, emergency).expect_err("too long");
+        assert!(error.to_string().contains("refresh_secs"), "{error}");
+    }
 }
 #[test]
 fn omitted_pow_policy_fields_use_secure_first_release_defaults() {
@@ -1830,9 +1933,10 @@ fn puzzle_parameters_reject_inverted_ticket_timing_without_panic() {
         min_ticket_ttl_secs: 30,
         ..PowConfig::default()
     };
+    let expected = "max_future_skew 10s must exceed min_ticket_ttl 30s";
     match pow.puzzle_parameters() {
         Err(ConfigError::Puzzle(message)) => assert!(
-            message.contains("invalid pow.puzzle timing parameters"),
+            message.contains(expected),
             "unexpected puzzle timing error: {message}"
         ),
         other => panic!("expected puzzle timing error, got {other:?}"),
@@ -1840,7 +1944,7 @@ fn puzzle_parameters_reject_inverted_ticket_timing_without_panic() {
     let mut pow = pow;
     match pow.apply_defaults() {
         Err(ConfigError::Puzzle(message)) => assert!(
-            message.contains("invalid pow.puzzle timing parameters"),
+            message.contains(expected),
             "unexpected puzzle defaults error: {message}"
         ),
         other => panic!("expected puzzle defaults error, got {other:?}"),
@@ -2959,10 +3063,16 @@ fn vpn_backend_endpoint_normalizes_unix_endpoint() {
         Some(format!("unix:{}", canonical_socket.display()))
     );
     assert_eq!(
-        cfg.backend_endpoint()
-            .map(|endpoint| endpoint.path().to_path_buf()),
-        Some(canonical_socket)
+        cfg.try_backend_endpoint().expect("secure folder").path(),
+        canonical_socket
     );
+}
+#[test]
+fn vpn_backend_endpoint_defaults_to_the_socket_of_the_backend() {
+    let endpoint = VpnConfig::default()
+        .try_backend_endpoint()
+        .expect("default endpoint");
+    assert_eq!(endpoint.to_string(), "unix:/run/sora-vpn-backend.sock");
 }
 #[cfg(unix)]
 #[test]
@@ -3000,8 +3110,10 @@ fn vpn_backend_endpoint_requires_secret_for_unix_socket() {
     cfg.backend_bootstrap_secret_path = Some(bootstrap_secret.path().to_path_buf());
     cfg.validate().expect("Unix endpoint with secret");
     assert!(
-        cfg.backend_endpoint()
-            .is_some_and(|endpoint| endpoint.path().is_absolute())
+        cfg.try_backend_endpoint()
+            .expect("secure folder")
+            .path()
+            .is_absolute()
     );
     assert_eq!(
         cfg.try_backend_bootstrap_secret_bytes()
@@ -3077,7 +3189,8 @@ fn vpn_fallible_accessors_decode_valid_private_files() {
     assert!(
         cfg.try_backend_endpoint()
             .expect("backend endpoint")
-            .is_some_and(|endpoint| endpoint.path().is_absolute())
+            .path()
+            .is_absolute()
     );
     assert_eq!(cfg.backend_expected_peer_ids(), Some((0, 0)));
     assert_eq!(

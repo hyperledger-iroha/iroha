@@ -39,10 +39,14 @@ def PrepareArgs.id (ctx : PCtx A) (a : PrepareArgs) : Nat := ctx.crypto.txId a.t
 must stop Prepare, whereas a denied incoming transfer yields an unfunded `No`. -/
 def legAdmission (ctx : PCtx A) (w : World (PState A)) (p : Participant) (a : PrepareArgs)
     (l : TransferLeg) : Option Bool :=
-  if (p.heldFor (a.id ctx)).isNone && (w.ledger.bal l.source).any (fun q => decide (l.amount ≤ q)) &&
-      ctx.kernel.supported w.fam.asset l.source l.destination then
-    ctx.kernel.delivery w.fam.asset w.ledger l
-  else some false
+  match ctx.kernel.supported w.fam.asset w.ledger l with
+  | none => none
+  | some supported =>
+    if (p.heldFor (a.id ctx)).isNone && (w.ledger.bal l.source).any (fun q => decide (l.amount ≤ q)) &&
+        l.assessmentMatches && supported && (l.assessment.isNone ||
+          (ctx.kernel.projected w.fam.asset w.ledger l.source).any (fun q => decide (l.funded ≤ q))) then
+      ctx.kernel.delivery w.fam.asset w.ledger l
+    else some false
 
 /-- The vote selected after `legGuards` has excluded a failed check. -/
 def pays (ctx : PCtx A) (w : World (PState A)) (p : Participant) (a : PrepareArgs)
@@ -53,6 +57,8 @@ theorem pays_requires_delivery {ctx : PCtx A} {w : World (PState A)} {p : Partic
     {a : PrepareArgs} {l : TransferLeg} (yes : pays ctx w p a l = true) :
     ctx.kernel.delivery w.fam.asset w.ledger l = some true := by
   unfold pays legAdmission at yes
+  split at yes
+  · cases yes
   split at yes
   · exact beq_iff_eq.mp yes
   · cases yes
@@ -121,7 +127,7 @@ def preparedState (ctx : PCtx A) (f : PState A) (p : Participant) (a : PrepareAr
       (f.closureFor.map fun c => ⟨ctx.opening q
         (preparedEntry ctx p a (some (ctx.effects l))) (newEscrow ctx p a l), c⟩) else f.captures }
 
-def fundingMove (p : Participant) (l : TransferLeg) : Move := (l.source, custodyOf p.custody l, l.amount)
+def fundingMove (p : Participant) (l : TransferLeg) : Move := (l.source, custodyOf p.custody l, l.funded)
 
 /-- The debit of a `Yes` vote. -/
 def fundEscrow (ctx : PCtx A) (f : PState A) (p : Participant) (a : PrepareArgs) (l : TransferLeg)
@@ -250,6 +256,13 @@ isi "iroha.sumeragi.amx.prepare.v1" where
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer",
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn has_exact_debit_approval",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn prepare",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_leg_supported(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_funding_amount(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn admit_native_amx_fee(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn payment_asset(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn pending_native_amx_fees(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(super) fn pending_assessments(",
+    "crates/iroha_core/src/retail_fee.rs::fn credit_treasury(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_verified_amx_movement"]

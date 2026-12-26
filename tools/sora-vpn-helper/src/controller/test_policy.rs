@@ -31,7 +31,7 @@ fn issuer_key() -> KeyPair {
     key(0xaa, Algorithm::Ed25519)
 }
 
-/// Text form of [`issuer`], as its file holds it.
+/// The key of the issuer as its file has it.
 pub(crate) fn issuer_text() -> String {
     hex::encode(key_bytes(issuer_key().public_key()))
 }

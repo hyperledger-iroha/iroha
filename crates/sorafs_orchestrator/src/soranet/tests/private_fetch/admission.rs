@@ -304,8 +304,9 @@ async fn a_multi_role_relay_serves_only_the_role_the_client_named() {
     assert!(offer(&nodes[0], &ticket, &hello).await);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn private_read_stale_plan_is_refused_before_dial_and_the_new_one_reads() {
+    let _stopped = stop_clock();
     let mut native = native();
     let (mut head, bytes, keys) = publication(now() - 120);
     let first = Approved::certify(&mut native, &mut head);
@@ -427,7 +428,9 @@ async fn private_read_admission_limits_waiting_streams_and_returns_capacity_on_c
     assert!(offer(&entry, &ticket, &hello).await);
 }
 
-#[tokio::test]
+// The clock stands still while puzzles are solved. On a busy machine that work would otherwise
+// outlast the time that a guard gives to a silent client.
+#[tokio::test(start_paused = true)]
 async fn silent_clients_of_one_guard_occupy_nothing_at_the_middle_relay() {
     const SHARE: usize = 8;
     let (head, bytes, keys) = publication(now() - 60);
@@ -441,6 +444,7 @@ async fn silent_clients_of_one_guard_occupy_nothing_at_the_middle_relay() {
     let share = tokio::sync::Semaphore::new(SHARE);
     let route = route(&chain);
 
+    let stopped = stop_clock();
     // Some name only the next relay, others stop inside the flight for it.
     let mut silent = futures::stream::FuturesUnordered::new();
     let mut clients = Vec::new();
@@ -473,6 +477,7 @@ async fn silent_clients_of_one_guard_occupy_nothing_at_the_middle_relay() {
     let (bc, exit) = duplex(4096);
     let read = async {
         // Let the guard act on everything that the silent clients have sent.
+        drop(stopped);
         let short = std::time::Duration::from_millis(200);
         tokio::time::sleep(short).await;
         assert_eq!(
@@ -480,6 +485,7 @@ async fn silent_clients_of_one_guard_occupy_nothing_at_the_middle_relay() {
             SHARE,
             "a silent client was dialed"
         );
+        let _stopped = stop_clock();
         route
             .establish(|_| async { Ok(client) })
             .await?
@@ -503,8 +509,9 @@ async fn silent_clients_of_one_guard_occupy_nothing_at_the_middle_relay() {
     assert_eq!(clients.len(), SHARE);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_paid_ticket_is_reported_before_the_client_sends_more() {
+    let _stopped = stop_clock();
     let (head, bytes, keys) = publication(now() - 60);
     let chain = install(head, &bytes);
     let (_root, nodes) = relays(&keys, &chain);

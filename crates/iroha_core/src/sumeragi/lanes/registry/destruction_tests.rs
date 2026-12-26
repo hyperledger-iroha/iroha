@@ -21,7 +21,10 @@ impl AvailabilitySchedule for DestructionSchedule {
         self.original.instance()
     }
 
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
         self.original.height_config(height)
     }
 }

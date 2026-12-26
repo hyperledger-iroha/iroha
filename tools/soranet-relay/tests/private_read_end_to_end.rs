@@ -95,7 +95,7 @@ struct Relay {
     name: &'static str,
     id: [u8; 32],
     port: u16,
-    config: RelayConfig,
+    config: PathBuf,
     metrics: Arc<PrivateReadMetrics>,
     service: Option<PrivateReads>,
 }
@@ -105,6 +105,8 @@ struct Site {
     root: PathBuf,
     files: PrivateDirectory,
     relays: Vec<Relay>,
+    /// Snapshot of the first ceremony, which certifies every relay.
+    first: String,
     object: PinnedObject,
     _tmp: tempfile::TempDir,
 }
@@ -119,6 +121,7 @@ impl Site {
             root,
             files,
             relays: Vec::new(),
+            first: String::new(),
             object: PinnedObject::new(&[0x42; 300_000]),
             _tmp: tmp,
         };
@@ -149,8 +152,13 @@ impl Site {
             .collect();
         for ((name, _), socket) in RELAYS.iter().zip(&ports) {
             let port = socket.local_addr().unwrap().port();
-            let relay = site.configure(name, port);
+            let relay = site.register(name, port);
             site.relays.push(relay);
+        }
+        // A relay starts only with its certificate and a directory that lists it.
+        site.first = site.issue("first", "issuer", &RELAYS.map(|(name, _)| name));
+        for relay in &site.relays {
+            site.configure(relay);
         }
         site
     }
@@ -173,15 +181,35 @@ impl Site {
         self.write(name, &json::to_vec(value).unwrap());
     }
 
-    /// The configuration file of one relay host, as its operator writes it.
-    fn configure(&self, name: &'static str, port: u16) -> Relay {
-        let public: Value = json::from_slice(&self.read(&format!("{name}.public.json"))).unwrap();
+    fn public_identity(&self, name: &str) -> Value {
+        json::from_slice(&self.read(&format!("{name}.public.json"))).unwrap()
+    }
+
+    fn register(&self, name: &'static str, port: u16) -> Relay {
         let mut id = [0; 32];
+        let public = self.public_identity(name);
         hex::decode_to_slice(public["ed25519_hex"].as_str().unwrap(), &mut id).unwrap();
+        Relay {
+            name,
+            id,
+            port,
+            config: self.root.join(format!("{name}.config.json")),
+            metrics: Arc::default(),
+            service: None,
+        }
+    }
+
+    /// Write the configuration file of one relay host, as its operator does.
+    fn configure(&self, relay: &Relay) {
+        let (name, port) = (relay.name, relay.port);
         self.object.store(&self.root.join(format!("{name}.pins")));
-        let file = format!("{name}.config.json");
+        let issuer = |key: &str| {
+            let key = self.read(&format!("issuer/issuer_{key}_public.hex"));
+            String::from_utf8(key).unwrap().trim().to_owned()
+        };
+        let digest = hex::encode(compute_snapshot_digest(&self.read(&self.first)));
         self.write_json(
-            &file,
+            &format!("{name}.config.json"),
             &json!({
                 "mode": "Middle",
                 "listen": "127.0.0.1:0",
@@ -191,7 +219,17 @@ impl Site {
                 },
                 "handshake": {
                     "descriptor_manifest_path": (self.path(&format!("{name}.json"))),
-                    "descriptor_commit_hex": (public["descriptor_commit_hex"].clone())
+                    "descriptor_commit_hex":
+                        (self.public_identity(name)["descriptor_commit_hex"].clone()),
+                    "certificate": {
+                        "bundle_path": (self.path(&format!("first.certificates/{name}.src.cbor"))),
+                        "issuer_ed25519_hex": (issuer("ed25519")),
+                        "issuer_mldsa_hex": (issuer("mldsa"))
+                    }
+                },
+                "guard_directory": {
+                    "snapshot_path": (self.path(&self.first)),
+                    "expected_snapshot_digest_hex": digest
                 },
                 "private_read": {
                     "listen": (format!("127.0.0.1:{port}")),
@@ -207,14 +245,6 @@ impl Site {
                 }
             }),
         );
-        Relay {
-            name,
-            id,
-            port,
-            config: RelayConfig::load(self.root.join(file)).unwrap(),
-            metrics: Arc::default(),
-            service: None,
-        }
     }
 
     fn relay(&mut self, id: [u8; 32]) -> &mut Relay {
@@ -426,7 +456,8 @@ impl Site {
 
 impl Relay {
     fn start(&mut self) -> Result<(), String> {
-        let service = loopback::start(&self.config, Arc::clone(&self.metrics));
+        let config = RelayConfig::load(&self.config).map_err(|error| error.to_string())?;
+        let service = loopback::start(&config, Arc::clone(&self.metrics));
         self.service = Some(service.map_err(|error| error.to_string())?);
         Ok(())
     }
@@ -501,8 +532,7 @@ async fn later_than(second: u64) {
 async fn reads_survive_a_rotation_a_revocation_and_a_restart() {
     let names: Vec<_> = RELAYS.iter().map(|(name, _)| *name).collect();
     let mut site = Site::new();
-    let snapshot = site.issue("first", "issuer", &names);
-    let first = site.publish("first", snapshot, &names, None);
+    let first = site.publish("first", site.first.clone(), &names, None);
     site.record_for_relays(&first);
     for relay in &mut site.relays {
         relay.start().unwrap();
@@ -532,7 +562,8 @@ async fn reads_survive_a_rotation_a_revocation_and_a_restart() {
     site.record("canary", &second);
     let mut canary = site.reader("canary");
     canary.until(&site.object, true, "second directory").await;
-    // The first circuit still uses the old directory, the next one the new.
+    // The rotation withdraws the old issuer, so the relays end the first circuit. The reader
+    // repeats it under the new directory, and the next one follows. All use the same guard.
     alice
         .read(&site.object, |count| {
             if count == 1 {
@@ -541,7 +572,7 @@ async fn reads_survive_a_rotation_a_revocation_and_a_restart() {
         })
         .await
         .unwrap();
-    assert_eq!(alice.guards(), [guard; 2]);
+    assert_eq!(alice.guards(), [guard; 3]);
 
     // The third publication withdraws the reader's guard. A reader that has not heard of
     // it fails at that guard and goes nowhere else.
@@ -672,7 +703,9 @@ async fn the_listener_has_its_own_protocol_bounds_silence_and_explains_no_refusa
         connect(PRIVATE_READ_ALPN).await,
         Err(ConnectionError::ConnectionClosed(_))
     ));
-    assert_eq!(refused(), before + 1);
+    // The first message of a client takes two packets. The relay forgets a client that it has
+    // refused, so it refuses and counts a late second packet again.
+    assert!(refused() > before);
     // Their time is limited, and it ends without help from them.
     for connection in &silent {
         let closed = tokio::time::timeout(PATIENCE, connection.closed()).await;

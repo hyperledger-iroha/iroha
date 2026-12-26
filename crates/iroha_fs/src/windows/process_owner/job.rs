@@ -9,10 +9,11 @@ use std::{
 use windows_sys::Win32::{
     Foundation::HANDLE,
     System::JobObjects::{
-        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOB_OBJECT_LIMIT_PROCESS_TIME, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
     },
 };
 
@@ -21,8 +22,34 @@ pub(super) struct Job {
     handle: OwnedHandle,
 }
 
+#[derive(Debug)]
+pub(super) struct Limits {
+    cpu_ticks: i64,
+    memory_bytes: usize,
+}
+
+impl Limits {
+    pub(super) fn new(cpu_seconds: u64, memory_bytes: u64) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid native worker limit");
+        // The Job measures user CPU time in 100 ns ticks.
+        let cpu_ticks = i64::try_from(cpu_seconds)
+            .ok()
+            .and_then(|s| s.checked_mul(10_000_000))
+            .filter(|v| *v > 0)
+            .ok_or_else(invalid)?;
+        let memory_bytes = usize::try_from(memory_bytes)
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(invalid)?;
+        Ok(Self {
+            cpu_ticks,
+            memory_bytes,
+        })
+    }
+}
+
 impl Job {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(super) fn new(worker: Option<Limits>) -> io::Result<Self> {
         // SAFETY: no name or inheritable security attributes; success returns one new original.
         let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if handle.is_null() {
@@ -35,6 +62,12 @@ impl Job {
         // SAFETY: the documented native limits structure accepts zero reserved fields.
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(worker) = worker {
+            limits.BasicLimitInformation.LimitFlags |=
+                JOB_OBJECT_LIMIT_PROCESS_TIME | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            limits.BasicLimitInformation.PerProcessUserTimeLimit = worker.cpu_ticks;
+            limits.ProcessMemoryLimit = worker.memory_bytes;
+        }
         // SAFETY: the original Job and exact initialized native structure remain alive.
         if unsafe {
             SetInformationJobObject(

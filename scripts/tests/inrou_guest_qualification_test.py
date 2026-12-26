@@ -59,6 +59,7 @@ class FakeKernel:
             (self.worker / name).write_text(f"{value}\n")
         self.io_max = "8:0 rbps=67108864 wbps=67108864 riops=1024 wiops=1024\n"
         (self.worker / "io.max").write_text(self.io_max)
+        (self.worker / "pids.events").write_text("max 0\n")
         (self.worker / "cgroup.procs").write_text("910\n911\n912\n913\n")
         self.process(SUPERVISOR, 1, "iroha3d_taira", namespace="1", cgroup="/system.slice")
         self.process(WATCHDOG, SUPERVISOR, "iroha3d_taira", namespace="1")
@@ -151,7 +152,8 @@ WORKER = f"iroha-inrou-v1/worker-{SLOT}-{'ab' * 32}"
         (f"{WORKER}/memory.max", "805306368", "max", "host limits"),
         (f"{WORKER}/memory.swap.max", "0", "max", "host limits"),
         (f"{WORKER}/cpu.max", "75000", "max", "host limits"),
-        (f"{WORKER}/pids.max", "64", "max", "host limits"),
+        (f"{WORKER}/pids.max", "96", "max", "host limits"),
+        (f"{WORKER}/pids.events", "max 0", "max 3", "threads that the kernel refused"),
         (f"{WORKER}/io.max", "wbps=67108864", "wbps=max", "io.max"),
         (f"{WORKER}/io.max", "8:0 rbps=67108864 wbps=67108864 riops=1024 wiops=1024\n", "",
          "no backing device"),
@@ -290,6 +292,7 @@ def test_every_worker_is_examined_with_its_own_chain_and_listener(
     monkeypatch.setattr(module, "guest_port", lambda _stage: 8787)
     monkeypatch.setattr(module, "observe_worker", observe)
     monkeypatch.setattr(module, "worker_listener", lambda _target, peer: ("127.0.0.1", 41_000 + peer))
+    monkeypatch.setattr(module, "launch_id", lambda _target, _peer: LAUNCH)
     monkeypatch.setattr(module, "require_isolated_paths", lambda *_arguments: None)
     monkeypatch.setattr(module, "guest_json", lambda address, _route: health(address[1] - 40_999))
     monkeypatch.setattr(module, "require_guest_attestation", lambda *_arguments: None)
@@ -353,6 +356,10 @@ def test_a_guest_that_outlives_its_validator_fails(
     assert signals == [(77, module.signal.SIGKILL)] * 2
 
 
+LAUNCH = "0a" * 16
+NEXT_LAUNCH = "0b" * 16
+
+
 def health(slot: int, boot: int = 2, guest: str = "a") -> dict:
     return {
         "replica_slot": slot,
@@ -363,10 +370,34 @@ def health(slot: int, boot: int = 2, guest: str = "a") -> dict:
 
 
 def rows(crashed: dict | None = None) -> list[dict]:
-    result = [{"peer": peer, "members": [peer], "health": health(peer + 1)} for peer in range(4)]
+    """Four running guests after the graceful restart of peer1."""
+
+    result = [
+        {
+            "peer": peer,
+            "members": [peer],
+            "health": health(peer + 1, 2 if peer == 1 else 1),
+            "attestation": {"launch_id": LAUNCH},
+        }
+        for peer in range(4)
+    ]
     if crashed is not None:
-        result[1] = {"peer": 1, "members": [99], "health": crashed}
+        result[1] = {
+            "peer": 1,
+            "members": [99],
+            "health": crashed,
+            "attestation": {"launch_id": NEXT_LAUNCH},
+        }
     return result
+
+
+def test_a_guest_that_booted_more_often_than_planned_fails_the_run() -> None:
+    module.require_planned_boots(rows(), 1)
+    for peer, boot in ((0, 2), (1, 1), (1, 3), (3, 2)):
+        replaced = rows()
+        replaced[peer]["health"] = health(peer + 1, boot)
+        with pytest.raises(devnet.DevnetError, match=f"guest boots on peer{peer}"):
+            module.require_planned_boots(replaced, 1)
 
 
 def test_crash_recovery_requires_one_durable_reboot_and_no_other_change() -> None:
@@ -377,6 +408,10 @@ def test_crash_recovery_requires_one_durable_reboot_and_no_other_change() -> Non
     lost = health(2, 3, "b") | {"app_data_marker_sha256": "f" * 64}
     with pytest.raises(devnet.DevnetError, match="app_data_marker"):
         module.require_crash_recovery(rows(), rows(lost), 1)
+    repeated = rows(health(2, 3, "b"))
+    repeated[1]["attestation"] = {"launch_id": LAUNCH}
+    with pytest.raises(devnet.DevnetError, match="identity of an earlier launch"):
+        module.require_crash_recovery(rows(), repeated, 1)
     changed = rows(health(2, 3, "b"))
     changed[3]["members"] = [1234]
     with pytest.raises(devnet.DevnetError, match="surviving peer3"):
@@ -387,6 +422,7 @@ def attestation() -> dict:
     return {
         "schema_version": 1,
         "replica_slot": 3,
+        "launch_id": LAUNCH,
         "process": {
             "uid": 1000,
             "gid": 1000,
@@ -425,7 +461,7 @@ def attestation() -> dict:
 
 
 def test_the_guest_attestation_must_match_the_admitted_manifest() -> None:
-    module.require_guest_attestation(attestation(), health(3), RESOURCES, 8787)
+    module.require_guest_attestation(attestation(), health(3), RESOURCES, 8787, LAUNCH)
     changes = (
         ("process", "uid", 0),
         ("process", "no_new_privileges", False),
@@ -439,14 +475,36 @@ def test_the_guest_attestation_must_match_the_admitted_manifest() -> None:
         changed = attestation()
         changed[group][name] = value
         with pytest.raises(devnet.DevnetError, match=f"guest {group}"):
-            module.require_guest_attestation(changed, health(3), RESOURCES, 8787)
+            module.require_guest_attestation(changed, health(3), RESOURCES, 8787, LAUNCH)
     for ports in ([22, 8787], [], None):
         with pytest.raises(devnet.DevnetError, match="listens on"):
             module.require_guest_attestation(
-                attestation() | {"listening_tcp_ports": ports}, health(3), RESOURCES, 8787
+                attestation() | {"listening_tcp_ports": ports}, health(3), RESOURCES, 8787, LAUNCH
             )
     with pytest.raises(devnet.DevnetError, match="replica_slot"):
-        module.require_guest_attestation(attestation(), health(1), RESOURCES, 8787)
+        module.require_guest_attestation(attestation(), health(1), RESOURCES, 8787, LAUNCH)
+    # The guest still runs with the files of an earlier launch.
+    with pytest.raises(devnet.DevnetError, match="launch_id"):
+        module.require_guest_attestation(attestation(), health(3), RESOURCES, 8787, NEXT_LAUNCH)
+
+
+def test_the_launch_identity_comes_from_the_validators_only_launch_record(tmp_path: Path) -> None:
+    (tmp_path / "peer2.toml").write_text('[soracloud_runtime]\nstate_dir = "./runtime/peer2"\n')
+    root = tmp_path / "runtime/peer2/services/canary/v1/replica-3"
+    record = root / module.LAUNCH_METADATA
+    with pytest.raises(devnet.DevnetError, match="0 guest launch records"):
+        module.launch_id(tmp_path, 2)
+    record.parent.mkdir(parents=True)
+    record.write_text(f"instance-id: inrou-{LAUNCH}\nlocal-hostname: inrou-canary-3\n")
+    assert module.launch_id(tmp_path, 2) == LAUNCH
+    record.write_text(f"instance-id: {LAUNCH}\nlocal-hostname: inrou-canary-3\n")
+    with pytest.raises(devnet.DevnetError, match="names no launch identity"):
+        module.launch_id(tmp_path, 2)
+    second = root.with_name("replica-4") / module.LAUNCH_METADATA
+    second.parent.mkdir(parents=True)
+    second.write_text(f"instance-id: inrou-{LAUNCH}\n")
+    with pytest.raises(devnet.DevnetError, match="2 guest launch records"):
+        module.launch_id(tmp_path, 2)
 
 
 def test_isolation_probes_need_a_working_control_connection() -> None:
@@ -660,7 +718,7 @@ class FakeNetwork:
         self.calls: list[str] = []
         self.root = root
         self.target = devnet.network_dir(root)
-        self.recovered = health(3, 3, "b")
+        self.recovered = health(3, 2, "b")
         self.remains: dict[int, str] = {}
         self.alive: set[int] = set()
         self.commands: list[list[str]] = []
@@ -724,7 +782,11 @@ class FakeNetwork:
         self.observed += 1
         result = rows()
         if self.observed == 2:
-            result[2] = {"peer": 2, "members": [99], "health": self.recovered}
+            result[2] = result[2] | {
+                "members": [99],
+                "health": self.recovered,
+                "attestation": {"launch_id": NEXT_LAUNCH},
+            }
         return result
 
     def run(self, command: list[str], **_options: object) -> None:
@@ -771,13 +833,17 @@ def test_a_complete_pass_runs_every_step_in_order(
     assert evidence["guest_kernel_altered_after_crash"] == {"offset": 1}
 
 
-@pytest.mark.parametrize("failure", ["recovery", "image", "vacancy"])
+@pytest.mark.parametrize("failure", ["replacement", "recovery", "image", "vacancy"])
 def test_a_failed_step_stops_the_network_and_yields_no_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     network = FakeNetwork(tmp_path, monkeypatch)
-    if failure == "recovery":
-        network.recovered = health(3, 2, "a")
+    if failure == "replacement":
+        replaced = rows()
+        replaced[3]["health"] = health(4, 2)
+        monkeypatch.setattr(module, "observe_network", network.step("observe", lambda: replaced))
+    elif failure == "recovery":
+        network.recovered = health(3, 1, "a")
     elif failure == "image":
         refuse = lambda: devnet.fail("guest kernel after the restart")
         monkeypatch.setattr(module, "require_signed_kernel", network.step("signed", refuse))
@@ -785,6 +851,7 @@ def test_a_failed_step_stops_the_network_and_yields_no_evidence(
         leave = lambda: network.remains.update({1: "filter rules of slot 1"})
         monkeypatch.setattr(devnet, "down", network.step("down", leave))
     reason = {
+        "replacement": "guest boots on peer3",
         "recovery": "durable boot sequence",
         "image": "guest kernel after the restart",
         "vacancy": "still has filter rules of slot 1",
@@ -818,7 +885,7 @@ def test_the_first_signal_during_a_teardown_does_not_cut_it_short(
     try:
         devnet.stop_peers_when_terminated()
         if failed:
-            network.recovered = health(3, 2, "a")
+            network.recovered = health(3, 1, "a")
             network.remains = {}
             observe = network.observe
 
@@ -867,7 +934,7 @@ def test_a_slot_that_cannot_be_released_is_reported_with_the_command_that_does_i
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     network = FakeNetwork(tmp_path, monkeypatch)
-    network.recovered = health(3, 2, "a")
+    network.recovered = health(3, 1, "a")
     network.alive = {3}
     observe = network.observe
 

@@ -240,7 +240,24 @@ in both parents. Each recipient checks an additional signed WHIR opening
 natively. The [rotated FRI profile](mobile/fold/README.md) checks the
 terminal in both parent circuits through the original commitments and two
 linear expressions. Even its most favorable query layout exceeds 5,120
-bytes. Neither profile is qualified for deployment.
+bytes. The [wire mask study](mobile/mask/README.md) checks an independent
+linear model at the challenges of verified rotated FRI proofs. Adaptive
+zero knowledge remains open. Neither profile is qualified for deployment.
+
+The [four-lane study](mobile/packed/README.md) checks two packed Send
+openings inside a separate return Receive. A single opening occupies
+126,253 bytes. The Receive cannot serve as the next wallet parent.
+
+The [cyclic study](mobile/cycle/README.md) restores a common 155-word
+interface, checks both parents and spends the return credit. The
+[padded study](mobile/padded/README.md) checks an additional masked
+evaluation in both parents. The [functional opening](mobile/functional/README.md)
+measures a direct two-point residue proof alongside the first Send.
+The [joint parent commitment](mobile/sealed/README.md) binds both ordered
+sets of ten checked evaluations in a 216-byte child commitment. It adds
+83 gates before finalization and still authenticates the source tables
+with the padded opening. All four studies exceed the byte budget.
+None authorizes deployment.
 
 ## Authorization inside recursion
 

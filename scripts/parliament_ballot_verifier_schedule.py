@@ -12,7 +12,6 @@ import ast
 import hashlib
 import json
 from pathlib import Path
-import tomllib
 
 if __package__:
     from . import (check_parliament_ballot_resource_accounting as model,
@@ -29,7 +28,7 @@ FRONT = "scripts/parliament_ballot_frontend_accounting.py"
 BALLOT = "crates/iroha_parliament_ballot/src/"
 DATA = "crates/iroha_data_model/src/"
 DEPENDENCIES = (
-    FRONT, DATA + "account.rs", DATA + "id.rs", DATA + "governance/types.rs",
+    FRONT, "scripts/parliament_ballot_field_products.py", DATA + "account.rs", DATA + "id.rs", DATA + "governance/types.rs",
     DATA + "governance/anonymous_ballot.rs", DATA + "parameter/parliament_ballot.rs",
     *(BALLOT + name + ".rs" for name in (
         "lib", "registration", "ballot", "ballot/block", "inputs", "context")),
@@ -63,34 +62,9 @@ SHARED = {
     "ROWS", "ROLES", "REVIEWED_RUST_SOURCE_SHA256", "SOURCE_DIRECTORIES", "SOURCE_MANIFESTS",
     "LOCKED_ROOTS", "locked_dependency_closure", "source_inventory", "reviewed_source_inventory",
     "sponge_permutations", "parse_rust_array", "matrix_weight", "table_inventory",
-    "relation_operations", "backend_schedule", "proof_layout",
+    "field_products", "backend_schedule", "proof_layout",
 }
-REVIEWED = "dca4ee161d369f498019066a61c45800a0c0ff89b0f6eb3ff07f5f2952f568ae"
-
-
-def _provider_inputs(repo: Path) -> dict:
-    """Join the eight compile-only layout probes to the workspace dependency graph.
-
-    Extra unified features and dependencies are possible in the workspace.
-    Every dependency edge used by the probe must still select that package.
-    """
-    layout = model.provider_layout_inventory(repo)
-    lock = Path(layout["receipt"]).with_name("provider-layout-Cargo.lock.template")
-    probe = {p["name"]: p for p in tomllib.loads((repo / lock).read_text())["package"]
-             if p["name"] != "parliament-b6-provider-layout"}
-    current = tomllib.loads((repo / "Cargo.lock").read_text())["package"]
-    for name, package in probe.items():
-        matches = [p for p in current if all(p.get(key) == package.get(key)
-                   for key in ("name", "version", "source", "checksum"))]
-        if len(matches) != 1:
-            raise ValueError(f"provider layout package changed: {name}")
-        for dep in package.get("dependencies", ()):
-            version = probe[dep]["version"]
-            edge = dep if sum(p["name"] == dep for p in current) == 1 else f"{dep} {version}"
-            if edge not in matches[0].get("dependencies", ()):
-                raise ValueError(f"provider layout dependency changed: {name} -> {edge}")
-    return {**layout, "probe_packages": {key: p["version"] for key, p in probe.items()},
-            "additional_workspace_features_excluded": True, "compiled_call_graph_verified": False}
+REVIEWED = "9c0540710489a9e674610a6119d5aee1cb3e1bca50f787260db32adaf6031322"
 
 
 def _source(repo: Path) -> dict:
@@ -118,217 +92,30 @@ def _source(repo: Path) -> dict:
         raise ValueError("worker control or allocation trace changed")
     workspace.backend.source_inventory(repo)
     return {"proof_and_provider_sha256": inventory["aggregate_sha256"],
-            "provider_layout": _provider_inputs(repo), "worker_and_trace_sha256": workspace.REVIEWED,
+            "worker_and_trace_sha256": workspace.REVIEWED,
             "adapter_and_formulas_sha256": digest.hexdigest(),
             "adapter_paths": list(DEPENDENCIES), "shared_definitions": sorted(SHARED)}
 
 
-def _field_costs(backend: dict, ell: int, constraints: int) -> dict:
-    """Expand field.rs, universal_hash.rs and quicksilver/verifier.rs by phase."""
-    relation = backend["relation"]
-    revealed = backend["arithmetic"]["gf256_times_gf768"]
-    fetches = ell + relation["witness_fetches"]
-    products = {
-        "leaf_affine": revealed, "vole_hash_rows_and_head_masks": 4 * (ell + 6),
-        "vole_finalize": 4, "d_tilde": 4, "delta_powers": 7, "booleanity": ell,
-        "relation": relation["multiplications"], "alignment": relation["degree_alignment_multiplications"],
-        "stream_lifts": constraints, "zk_hash": constraints, "mask_keys": 6,
-        "zk_finalize": 2, "coefficients": 6,
-    }
-    full = sum(products.values())
-    scalar = ell + 6 + constraints
-    adds = (5 * (ell + 6) + 8 + 4 + fetches + ell + relation["constraint_system_additions"]
-            + 2 * constraints + 6 + 2 + 6)
-    bits = fetches + relation["public_bit_constructions"]
-    limbs = 16 * full + 4 * scalar + 48 * revealed
-    checks = {"gf256_full_multiply_upper_bound": full, "gf256_mul_u64": scalar, "gf256_mul_bit": bits,
-              "gf256_add_upper_bound": adds, "clmul64_calls_upper_bound": limbs}
-    if constraints != ell + relation["constraints"] or any(
-            backend["arithmetic"][key] != value for key, value in checks.items()):
-        raise ValueError("inconsistent verifier arithmetic")
-    # LeafHash + affine check. Remaining decodes are delta twice, ten masks,
-    # two hash seeds, Q, u_tilde, every coordinate and six masks/coefficients.
-    decoded256 = 3 * revealed + 2 + 10 + (8 + 3) + ell + 4 + fetches + 6 + 6
-    decoded_words = 4 * decoded256 + 12 * 2 * revealed
-    encoded_words = 4 * (revealed + 4 + 1) + 12 * revealed
-    product_words = 8 * full + 5 * scalar + 16 * revealed
-    high = 4 * full + scalar + 4 * revealed
-    return {
-        "full_products_by_phase": products,
-        "coordinate_checked_multiply_and_add_pairs": fetches,
-        "coordinate_masked_bit_reads": fetches,
-        "degree_sum_checks": relation["constraint_system_additions"],
-        "degree_product_checks": relation["multiplications"],
-        # Each Degree operation returns its mark and optional operands in
-        # one call. A marked value skips field work. The first stream error
-        # suppresses further lifts but does not stop relation evaluation.
-        "degree_operand_option_tests": relation["constraint_system_additions"] + relation["multiplications"],
-        "degree_alignment_comparisons": relation["constraint_system_additions"],
-        "stream_error_checks": constraints + 1, "stream_first_error_writes": 1,
-        "constraint_admissions": constraints, "stream_finishes": 1,
-        "addition_word_xors": 4 * adds + 12 * revealed, "bit_mask_word_ands": 4 * bits,
-        "field_decode_le_words": decoded_words, "field_encode_le_words": encoded_words,
-        "decode_limb_array_init_bytes": 8 * decoded_words,
-        "decode_word_scratch_zero_init_copy_and_zeroize_bytes_each": 8 * decoded_words,
-        "encoded_array_init_and_copy_bytes_each": 8 * encoded_words,
-        "product_buffer_init_and_zeroize_bytes_each": 8 * product_words,
-        "reduced_output_init_and_copy_bytes_each": 8 * (product_words - high),
-        "reduction_high_word_clears": high, "reduction_tap_visits": 4 * high,
-        "reduction_shift_xor_pairs": 7 * high, "accumulation_word_xors": 2 * limbs,
-        "field_products": full + scalar + revealed,
-        "alternative_word_product_paths": {
-            "hardware_carryless_products": limbs,
-            "portable": {"bmul64": 2 * limbs, "wrapping_mul": 32 * limbs, "reverse_bits": 3 * limbs,
-                         "ands": 24 * limbs, "xors": 24 * limbs, "ors": 6 * limbs, "shifts": limbs},
-        },
-    }
-
-
-def _key_expansion(provider: str, keys: int) -> dict:
-    """Charge the pinned AES-256 constructor once per key, independent of slice count.
-
-    Aes256 builds both directions on hardware. The inverse consumes the
-    forward schedule in reverse order, mixing only the 13 interior blocks.
-    Fixslice shares one schedule across directions. Its two representation
-    adjustments are alternatives. Counts are source operations and array
-    widths, independent of optimization or actual stack placement.
-    """
-    if type(keys) is not int or keys < 0:
-        raise ValueError("invalid AES key count")
-    if provider == "soft_u64":
-        # Seven first halves and six second halves. One extra correction
-        # for each round from 1 through 14 follows the representation shift.
-        return {
-            "round_key_array_bytes": 120 * 8 * keys,
-            "broadcasts": 2 * keys, "bitslices": 2 * keys,
-            "memshift32": 13 * keys, "sub_bytes": 13 * keys,
-            "sub_bytes_nots": (13 + 14) * keys, "xor_columns": 13 * keys,
-            "add_round_constant_bit": 7 * keys,
-            "inverse_row_shifts_default": (3 * 3 + 1) * keys,
-            "inverse_row_shifts_compact": 7 * keys,
-        }
-    hardware = {
-        "forward_array_bytes": 15 * 16 * keys,
-        "inverse_array_bytes": 15 * 16 * keys,
-        "inverse_mix_columns": 13 * keys,
-    }
-    if provider == "aarch64_aes":
-        # Words 8..60. Every fourth uses one AESE, every eighth
-        # additionally rotates and adds the round constant.
-        return {**hardware, "le_u32_loads": 8 * keys, "generated_words": 52 * keys,
-                "column_xors": 52 * keys, "sub_word_aese": 13 * keys,
-                "rotate_right": 7 * keys, "round_constant_xors": 7 * keys}
-    if provider in ("x86_aes", "x86_vaes256", "x86_vaes512"):
-        # Six double steps and one final single step. VAES selects
-        # encryption after construction and uses the same round keys.
-        return {**hardware, "block_loads": 2 * keys, "keygen_assists": 13 * keys,
-                "shuffles": 13 * keys, "byte_shifts": 39 * keys, "vector_xors": 52 * keys}
-    raise ValueError("unknown AES provider")
-
-
-def _provider_dispatch(batches: list[int], constructions: int) -> dict:
-    """Expand cipher 0.5.2 BlocksCtx and default encrypt_tail_blocks.
-
-    Each slice independently calls the tail method, even with an empty tail.
-    The portable single-block method runs a four-block fixslice operation.
-    VAES builds its broadcast key array per slice, but its parallel entry is
-    unreachable for slices of at most eight blocks. These are source units.
-    """
-    if (len(batches) != 8 or any(type(n) is not int or n < 0 for n in batches)
-            or type(constructions) is not int or not 0 <= constructions <= sum(batches)):
-        raise ValueError("invalid provider workload")
-    modes = {}
-    for name, width, broadcast in (("soft_u64", 4, 0), ("aarch64_aes", 8, 0), ("x86_aes", 8, 0),
-                                    ("x86_vaes256", 30, 32), ("x86_vaes512", 64, 64)):
-        parallel = sum(n * (size // width) for size, n in enumerate(batches, 1))
-        singles = sum(n * (size % width) for size, n in enumerate(batches, 1))
-        soft = name == "soft_u64"
-        modes[name] = {
-            "parallel_width": width, "parallel_calls": parallel,
-            "tail_calls": sum(batches), "tail_single_calls": singles,
-            "tail_scratch_init_bytes": 64 * singles if soft else 0,
-            "lane_rounds": 14 * (parallel * width + singles * (4 if soft else 1)),
-            "forward_key_schedule_calls": constructions,
-            "inverse_key_schedule_calls": 0 if soft else constructions,
-            "key_expansion": _key_expansion(name, constructions),
-            "key_broadcast_output_bytes": 15 * broadcast * sum(batches),
-        }
-    return modes
-
-
-def _arena_costs(row: str, role: str, constructions: int, box_bytes: int) -> dict:
-    """Charge the backend tree operations, including every first refusal prefix.
+def _arena_costs(row: str, role: str) -> dict:
+    """Charge the backend tree operations of the buddy arena in the standalone worker.
 
     A smaller allocation descends farther. Three seats bound the only variable
     allocation (relation.products). A failed allocation visits at most the root
     and does not edit the tree. Charging its full allocate/release pair covers
     the prefix without assuming any cleanup after a fatal exit.
     """
-    totals = []
-    for accel in (False, True):
-        events = workspace.backend.backend_trace(row, role, seats=3, accel=accel)
-        placement = workspace.placement(events, 0)
-        if placement["provider_constructions_upper_bound"] != constructions:
-            raise ValueError("provider and allocator counts disagree")
-        count = depth_sum = 0
-        for event in events:
-            if event["op"] == "free":
-                continue
-            repeats = 1
-            if event["op"] == "repeat_restoring":
-                repeats, event = event["max"], event["body"][0]
-                if event["size"] != box_bytes or event["align"] != (16 if accel else 8):
-                    raise ValueError("provider trace differs from probed layout")
-            block = workspace.block_bytes(event["size"], event["align"])
-            count += repeats
-            depth_sum += repeats * ((workspace.HEAP_BYTES // block).bit_length() - 1)
-        totals.append((count, depth_sum))
-    if totals[0] != totals[1]:
-        raise ValueError("backend allocator modes have different tree work")
+    blocks = [workspace.block_bytes(event["size"], event["align"])
+              for event in workspace.backend.backend_trace(row, role, seats=3) if event["op"] == "alloc"]
+    count = len(blocks)
+    depth_sum = sum((workspace.HEAP_BYTES // block).bit_length() - 1 for block in blocks)
     # One root read, one left-child test per descent, then two sibling
     # reads per ascent on both allocation and release. Write the node and
     # all its ancestors in each direction. Routed free also calls contains.
     return {
         "allocation_attempts": count, "releases": count, "tree_descent_edges": depth_sum,
         "tree_byte_reads": count + 5 * depth_sum, "tree_byte_writes": 2 * (count + depth_sum),
-        "arena_lock_acquisitions": 3 * count, "provider_box_drop_zeroize_bytes": constructions * box_bytes,
-    }
-
-
-def _prg_costs(backend: dict, leaves: int, revealed: int, width: int) -> dict:
-    """Prg::fill encrypts complete 128-byte batches directly into the output."""
-    batches = [0] * 8
-    direct = tails = copied = 0
-    for count, size in ((leaves - 1, 64), (revealed, 144), (revealed, width)):
-        groups, tail = divmod(size, 128)
-        direct += count * groups
-        batches[7] += count * groups
-        if tail:
-            # 113..127 bytes still encrypt eight blocks, but use scratch.
-            batches[(tail - 1) // 16] += count
-            tails += count
-            copied += count * tail
-    calls = leaves - 1 + 2 * revealed
-    blocks = sum(index * count for index, count in enumerate(batches, 1))
-    prg = backend["prg"]
-    if (blocks != prg["aes256_input_blocks_upper_bound"]
-            or sum(batches) != prg["encrypt_slice_calls_upper_bound"]
-            or 128 * direct + copied != prg["expanded_output_bytes_upper_bound"]
-            or calls != prg["aes256_provider_constructions_upper_bound"]):
-        raise ValueError("inconsistent AES schedule")
-    providers = _provider_dispatch(batches, calls)
-    return {
-        "encrypt_calls_by_slice_length_1_to_8": batches,
-        "alternative_provider_paths": providers,
-        "aes256_key_inputs_bytes": 32 * calls,
-        "provider_drops": calls, "length_checks_fill_and_fill_bits": calls + revealed,
-        "iv_le_u32_decodes": 2 * calls, "tweak_and_counter_u32_adds": calls + 2 * blocks,
-        "block_setup_copy_bytes": 16 * blocks, "fill_bits_last_byte_masks": revealed,
-        "full_batches_in_place": direct, "in_place_output_bytes": 128 * direct,
-        "block_array_init_and_zeroize_bytes_each": 128 * tails,
-        "output_piece_copies": tails, "output_copy_bytes": copied,
-        "logical_aes256_encryption_rounds": 14 * blocks,
-        "fixslice_soft_lane_rounds_upper_bound": providers["soft_u64"]["lane_rounds"],
+        "arena_lock_acquisitions": 3 * count,
     }
 
 
@@ -373,13 +160,9 @@ def _backend(row: str, role: str, seats: int, tables: dict) -> dict:
     """One proof::verify, including fixed field decode and reconstruction."""
     work = model.backend_schedule(row, role, seats, tables)
     tau, grind, opening, gates = model.ROWS[row]
-    ell, constraints = model.ROLES[role]
-    delta = 256 - grind
-    depth, longer = divmod(delta, tau)
+    depth, longer = divmod(256 - grind, tau)
     leaves = (tau + longer) << depth
     revealed = leaves - tau
-    width = (ell + 10 * (depth + bool(longer)) + 7) // 8
-    gate_words = (gates + 63) // 64
     nodes = 2 * leaves - 1
     # raw codec slices decommitment as one field, then checks both parts.
     layout = model.proof_layout(row, role)
@@ -411,62 +194,7 @@ def _backend(row: str, role: str, seats: int, tables: dict) -> dict:
         "leaf_hash_key_vector_hash_and_commitment_scratch_init_bytes": 128 + 64 + 112,
         "commitment_scratch_zeroize_bytes": 112,
     }
-    # Layout::new calls tree_degree(i), residue_offset(i), tree_modulus(i).
-    # residue_offset sums each earlier degree, it is not a constant lookup.
-    prefixes = tau * (tau - 1) // 2
-    # Layout::lift reads one group of eight columns per output byte.
-    # Each tile transports 64 payload bits in three word-level swaps.
-    tiles = (ell // 8) * 32
-    work["crt_and_vole"] = {
-        "transpose_tiles": tiles, "transpose_byte_reads_and_writes_each": 8 * tiles,
-        "transpose_le_u64_decodes_and_encodes_each": tiles,
-        "transpose_u64_shifts": 6 * tiles, "transpose_u64_xors": 9 * tiles,
-        "transpose_u64_masks": 3 * tiles, "transpose_input_index_products_and_sums_each": 8 * tiles,
-        "runtime_embedded_table_lookups": 1, "layout_dimension_and_tree_checks": 4 + 2 * tau,
-        "modulus_reads": 2 * tau + prefixes, "modulus_degree_calls": tau + prefixes,
-        "residue_prefix_additions": prefixes, "tree_pushes": tau,
-        "matrix_vector_calls": 2 + 2 * 10, "matrix_column_calls": 2,
-        "matrix_length_checks": 2 * (2 + 2 * 10 + 2),
-        "matrix_vector_output_zero_words": 4 + gate_words + 2 * 10 * 4,
-        "matrix_column_output_zero_bytes": gates * 32 + 256 * width,
-        "instance_seed_and_column_length_checks": 2 * tau, "hidden_checks": tau,
-        "conversion_fold_while_tests": leaves + revealed, "correction_index_bit_tests": delta - depth - bool(longer),
-        "fold_stack_current_init_and_zeroize_bytes_each": (delta + tau) * width,
-        "hidden_current_fill_bytes": tau * width,
-        "column_init_and_fold_fill_bytes_each": delta * width, "column_zeroize_bytes": delta * width,
-        "packed_load_word_decodes": 4 + 10 * gate_words, "packed_store_word_encodes": 4 * 11,
-        "packed_load_word_and_scratch_init_bytes_each": 8 * (4 + 10 * gate_words),
-        "packed_load_copy_bytes": 32 + 10 * ((gates + 7) // 8),
-        "packed_store_fill_and_copy_bytes_each": 32 * 11,
-        "delta_init_bytes": 32, "h5_output_init_bytes": 2 * gates,
-        "head_copy_bytes": 32 * delta, "head_label_init_and_zeroize_bytes_each": 32 * (delta + gates),
-        "h5_level_label_and_bit_count_checks": 3 * gates, "h5_output_zeroize_bytes": 2 * gates,
-        "mask_product_init_and_zeroize_bytes_each": 2 * 32, "lifted_init_and_zeroize_bytes_each": 256 * width,
-        "row_and_mask_output_init_bytes": 32 * (ell + 10), "commitment_copy_bytes": 64,
-        "selector_share_delta_gate_init_words": 4 + 10 * 4 + 4 + 12 * gate_words,
-    }
-    permutations = 2 if role == "registration" else 3
-    selectors = 0 if role == "registration" else seats
-    work["relation_control"] = {
-        "linear_source_init_and_assignment_entries_each": 1600,
-        "scratch_and_selector_key_init_and_zeroize_each": 3840 + selectors,
-        "selector_temporary_key_zeroize": 6 if selectors else 0,
-        "transition_input_wires": 1600 * permutations, "committed_state_coordinates": 17600 * permutations,
-        "theta_parity_entries": 320 * 24 * permutations, "theta_column_entries": 320 * 24 * permutations,
-        "theta_output_entries": 1600 * 24 * permutations,
-        "nonlinear_output_entries": 23 * 1600 * permutations + (2560 if selectors else 1536),
-        "iota_bit_tests": 64 * 24 * permutations,
-        "selector_prefix_entries": 64 if selectors else 0, "selector_products": selectors,
-        "public_list_bit_tests": 1024 * selectors,
-        "booleanity_coordinates": ell, "quicksilver_input_length_checks": 5,
-        "hash_seed_decode_elements": 8 + 3, "hash_seed_point_u64_decodes": 2,
-        "hash_and_seed_zeroize_bytes": 32 * (8 + 13 + 5) + 4 * 8,
-        "decoded_and_tail_mask_zeroize_bytes": 32 * (10 + 4),
-        "d_tilde_and_coefficient_copy_bytes": 128 + 224,
-    }
     work["codec_refusal_prefixes"] = _codec_refusal_prefixes(row, work)
-    work["field"] = _field_costs(work, ell, constraints)
-    work["prg_detail"] = _prg_costs(work, leaves, revealed, width)
     return work
 
 
@@ -785,6 +513,14 @@ def _path(row: str, role: str, seats: int, path: str, backend: dict) -> dict:
     }
 
 
+def canonical_vote_permutations(repo: Path, seats: int) -> dict[str, int]:
+    """Keccak permutations of the canonical worker for each outcome at one list size."""
+    _source(repo)
+    backend = _backend("candidate", "vote", seats, model.table_inventory(repo, "candidate"))
+    outcomes = _path("candidate", "vote", seats, "canonical_v1", backend)["diagnostic_worker"]["outcome_bounds"]
+    return {stage: bound["keccak_f1600"] for stage, bound in outcomes.items()}
+
+
 def report(repo: Path = ROOT) -> dict:
     """Return the reviewed source schedule, refusing drift before and after."""
     source = _source(repo)
@@ -796,8 +532,7 @@ def report(repo: Path = ROOT) -> dict:
         for role in model.ROLES:
             seats = 1000 if role == "vote" else 3
             backend = _backend(row, role, seats, tables)
-            backend["diagnostic_arena"] = _arena_costs(
-                row, role, backend["prg_detail"]["provider_drops"], source["provider_layout"]["bytes_per_box"])
+            backend["diagnostic_arena"] = _arena_costs(row, role)
             entries = ["standalone_test_record"]
             if row == "candidate":
                 entries.append("canonical_v1")
@@ -818,7 +553,7 @@ def report(repo: Path = ROOT) -> dict:
         ],
         "boundary": [
             "Use one path and one backend. Every count is an upper bound in the named source units. "
-            "Breakdowns overlap their totals. Never sum unlike units or alternative provider paths.",
+            "Breakdowns overlap their totals. Never sum unlike units, such as the vector and scalar field kernels.",
             "One full reservation covers early refusal and late challenge mismatch. The largest list "
             "and opaque fields bound shorter paths. Roster order tests in public_preparation concern "
             "statement validation only and are included in the canonical adapter total.",
@@ -835,13 +570,9 @@ def report(repo: Path = ROOT) -> dict:
             "identity requests and CRC checks are separate from the SHA3/SHAKE totals.",
             "The vote starts with externally authenticated context and trusted body/network. "
             "It excludes history authentication, stamp mining, execution and nullifier lookup.",
-            "Norito calls, provider construction, encryption, permutations, typed validation, drops and "
-            "buffer operations are source interfaces. Logical zeroization covers named payloads only. "
-            "Compiled evidence covers provider layout only. Source batching assumes the pinned cipher "
-            "and vendor backends on 64-bit targets. A hardware-capable build can also select software. "
-            "Key expansion counts source operations per construction. Default and compact fixslice "
-            "row shifts are alternatives. Array bytes are cumulative logical widths. Actual dispatch, "
-            "compiler lowering, helper internals and CPU detection remain open.",
+            "Norito calls, cipher keys and blocks, permutations, typed validation, drops and buffer "
+            "operations are source interfaces. parliament_ballot_worker_obligations.py compares the "
+            "cipher, hash and field work with the instructions that a finished worker executed.",
             "Arena counts cover the backend trace only. Smallest lists bound tree depth. Charge one "
             "prefix through refusal including its failed request, then fatal publication once. State "
             "3 and exit 73 require an intact shared page. Refusal does not guarantee cleanup.",

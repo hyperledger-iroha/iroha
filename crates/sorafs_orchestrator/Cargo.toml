@@ -81,6 +81,7 @@ rustix = { version = "1.1.4", features = ["fs"] }
 quinn = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "test-fixtures", "transparent_api"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
 iroha_logger = { workspace = true }
 futures = "0.3.31"

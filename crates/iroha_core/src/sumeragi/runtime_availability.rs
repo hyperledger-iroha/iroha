@@ -15,7 +15,7 @@ use iroha_data_model::{
     sumeragi_finality::{ScheduledConfig, ScheduledSlot},
 };
 use iroha_model_base::topology::LaneId;
-use iroha_sumeragi::types::{Hash32, HeightConfig};
+use iroha_sumeragi::{availability::SourceConfig, types::Hash32};
 
 use super::{
     availability_schedule::AvailabilitySchedule,
@@ -378,7 +378,7 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
         }
         Ok(Some(headers))
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(&self, height: u64) -> Result<Option<SourceConfig>, Attempt<io::Error>> {
         let Some(scheduled) = self.resolve(height)? else {
             return Ok(None);
         };
@@ -393,7 +393,7 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
             .map_err(|(index, error)| {
                 invalid(format!("historical global member {index}: {error}"))
             })?;
-        Ok(Some(config))
+        Ok(Some(config.into()))
     }
 }
 
@@ -506,13 +506,15 @@ impl AvailabilitySchedule for PinnedLaneAvailability {
     fn instance(&self) -> Hash32 {
         self.instance
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
-        Ok(self
-            .authority
-            .config()
-            .epoch
-            .contains(height)
-            .then(|| self.authority.config().clone()))
+    fn height_config(&self, height: u64) -> Result<Option<SourceConfig>, Attempt<io::Error>> {
+        if !self.authority.config().epoch.contains(height) {
+            return Ok(None);
+        }
+        #[cfg(not(all(test, sumeragi_core_mutation = "HC1049")))]
+        let config = self.authority.shared_config();
+        #[cfg(all(test, sumeragi_core_mutation = "HC1049"))]
+        let config = (*self.authority.shared_config()).clone();
+        Ok(Some(config.into()))
     }
 }
 impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
@@ -542,7 +544,7 @@ impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
         if authority.lane() != lane {
             return Err(invalid("selected original authority names another lane").into());
         }
-        admit_lane_authority(&self.crypto, &authority)?;
+        admit_lane_authority(&self.crypto, &authority, &self.state.ivm_execution_budget())?;
         Ok(Some(LaneStoreAuthority {
             schedule: Arc::new(PinnedLaneAvailability {
                 instance,
@@ -552,21 +554,37 @@ impl LaneStoreAuthorities for NativeLaneStoreAuthorities {
     }
 }
 
-// The fixed native geometry bounds this borrowed credential view. Original PoPs stay in
-// the creation frame. TODO(S8): fund validator key parsing/cache and schedule-returned config clones;
-// the source/config owner here does not account for those independent allocations.
+// The fixed native geometry bounds this credential view. Original PoPs stay in the creation
+// frame, and each parsed member key keeps its exact charge from the caller's original pool
+// until admission ends. A pool refusal admits no member. TODO(S8): fund the admitted-key cache;
+// this owner does not account for its allocations.
 pub(crate) fn admit_lane_authority(
     crypto: &BlsCrypto,
     authority: &LaneAuthority,
+    budget: &iroha_allocation::AllocationBudget,
 ) -> Result<(), Attempt<io::Error>> {
-    let mut members: [Option<(iroha_crypto::PublicKey, &[u8])>;
+    #[cfg(all(test, sumeragi_core_mutation = "HC1048"))]
+    let substituted = iroha_allocation::AllocationBudget::new(budget.limit_bytes());
+    #[cfg(all(test, sumeragi_core_mutation = "HC1048"))]
+    let budget = &substituted;
+    let mut members: [Option<(iroha_crypto::ChargedPublicKey, &[u8])>;
         iroha_model_base::topology::MAX_VALIDATORS_PER_HEIGHT] = std::array::from_fn(|_| None);
     let mut count = 0;
     authority
         .visit_members(|algorithm, key, proof| {
             let slot = members.get_mut(count).ok_or(LanePayloadError::Source)?;
-            let key = iroha_crypto::PublicKey::from_bytes(algorithm, key)
-                .map_err(|_| LanePayloadError::Source)?;
+            let key =
+                iroha_crypto::PreparedPublicKeyDecode::try_from_material(algorithm, key, budget)
+                    .map_err(|error| match error {
+                        iroha_crypto::PublicKeyDecodeAdmissionError::Allocation(error) => {
+                            LanePayloadError::Materialization(
+                                iroha_allocation::PrepaidBufferError::Allocation(error),
+                            )
+                        }
+                        iroha_crypto::PublicKeyDecodeAdmissionError::Codec(_) => {
+                            LanePayloadError::Source
+                        }
+                    })?;
             *slot = Some((key, proof));
             count += 1;
             Ok(())
@@ -577,7 +595,7 @@ pub(crate) fn admit_lane_authority(
             members[..count]
                 .iter()
                 .flatten()
-                .map(|(key, proof)| (key, *proof)),
+                .map(|(key, proof)| (key.get(), *proof)),
         )
         .map_err(|(index, error)| invalid(format!("historical lane member {index}: {error}")))?;
     Ok(())

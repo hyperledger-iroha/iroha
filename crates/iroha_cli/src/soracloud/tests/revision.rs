@@ -2,9 +2,17 @@
 //! deployed guest platform. Rollback and unconfirmed submissions leave a receipt for `wait`.
 use super::publisher_tests::{PublisherContext, parse, sponsor};
 use super::*;
+#[cfg(unix)]
+use iroha_data_model::soracloud::{
+    SORA_INROU_MIN_MEMORY_BYTES_V1, SORA_INROU_VMM_MEMORY_OVERHEAD_BYTES_V1,
+};
 
 const SERVICE: &str = "echo_console";
 const STATUS: &str = "/v1/soracloud/status";
+const SECRET_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/soracloud/secret_envelope_v1.json"
+);
 /// Epoch of a release that follows the one at `test_sorafs_retention_epoch()`.
 #[cfg(unix)]
 const LATER_EPOCH: &str = "2100000000";
@@ -191,11 +199,7 @@ fn upgrade_keeps_the_deployed_guest_for_a_later_epoch_and_another_publisher() {
         &workspace.dir,
         Some(&deployer),
         "/v1/soracloud/upgrade",
-        &mock_soracloud_draft_response(
-            "/v1/soracloud/upgrade",
-            &AccountId::new(publisher.public_key().clone()),
-            &publisher,
-        ),
+        &mock_soracloud_draft_response(&AccountId::new(publisher.public_key().clone()), &publisher),
         &mock_control_plane_status_payload(&[SERVICE]),
         "encode pin response",
         "encode draft response",
@@ -299,48 +303,10 @@ fn a_reused_version_is_refused_before_the_first_pin() {
     let workspace = Workspace::http("revision_reused_version");
     let key = soracloud_fixture_key_pair(0x64);
     let mut status = deployed_status(&workspace.dir, &key);
-    // `1.0.0` ran before the service was rolled back to `0.9.0`.
-    let revision = status
-        .pointer("/control_plane/services/0/latest_revision")
-        .unwrap()
-        .clone();
-    let field = |name: &str| revision.get(name).unwrap().clone();
-    let event = norito::json!({
-        "sequence": 2,
-        "action": {"action": "Rollback", "value": null},
-        "service_name": SERVICE,
-        "from_version": "1.0.0",
-        "to_version": "0.9.0",
-        "service_manifest_hash": (field("service_manifest_hash")),
-        "container_manifest_hash": (field("container_manifest_hash")),
-        "process_generation": 3,
-        "config_generation": 0,
-        "secret_generation": 0,
-        "config_snapshot_hash": (Hash::new(b"configs")),
-        "secret_snapshot_hash": (Hash::new(b"secrets")),
-        "binding_name": null,
-        "state_key": null,
-        "config_mutations": [],
-        "secret_mutations": [],
-        "governance_tx_hash": null,
-        "rollout_state": null,
-        "policy_name": null,
-        "policy_snapshot_hash": null,
-        "jurisdiction_tag": null,
-        "consent_evidence_hash": null,
-        "break_glass": null,
-        "break_glass_reason": null,
-        "lease_usage": null,
-        "service_lease_commitment": null,
-        "lease_reporting_epoch_rollover": null,
-        "signed_by": (key.public_key().to_string())
-    });
+    // `1.0.0` ran before the service was rolled back to `0.9.0`. No audit event names it any more.
     *status
-        .pointer_mut("/control_plane/recent_audit_events")
-        .unwrap() = Value::Array(vec![event]);
-    *status
-        .pointer_mut("/control_plane/audit_event_count")
-        .unwrap() = Value::from(1_u64);
+        .pointer_mut("/control_plane/services/0/admitted_versions")
+        .unwrap() = norito::json!(["0.9.0", "1.0.0"]);
     let server = status_server(&status);
     let (_, snapshot) = decode_network_control_plane_snapshot(&status).unwrap();
     let bundle = UnpublishedDeploymentBundleV1 {
@@ -361,6 +327,117 @@ fn a_reused_version_is_refused_before_the_first_pin() {
         assert_only_reads(&server);
     }
     drop(server);
+
+    // The release command stops for the same reason, whatever the runtime.
+    let (workspace, mut status) = ivm_workspace("revision_reused_ivm_version");
+    let version = load_json::<SoraServiceManifestV1>(&workspace.service)
+        .unwrap()
+        .service_version;
+    *status
+        .pointer_mut("/control_plane/services/0/admitted_versions")
+        .unwrap() = norito::json!(["0.9.0", (version.clone())]);
+    let server = status_server(&status);
+    let error = workspace
+        .release("upgrade", &key, "2000000000", &server.base_url, &[])
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(&format!("already has a revision `{version}`")),
+        "{error:#}"
+    );
+    assert_only_reads(&server);
+}
+
+fn secret_envelope(encryption: SecretEnvelopeEncryptionV1) -> SecretEnvelopeV1 {
+    SecretEnvelopeV1 {
+        schema_version: SECRET_ENVELOPE_VERSION_V1,
+        encryption,
+        key_id: "kms/test".to_owned(),
+        key_version: NonZeroU32::new(1).unwrap(),
+        nonce: vec![1],
+        ciphertext: vec![2],
+        commitment: Hash::new(b"secret"),
+        aad_digest: None,
+    }
+}
+
+/// Core admits FHE state and secrets on Taira only, so a release elsewhere would lose its pins.
+#[test]
+fn an_encryption_that_the_network_does_not_admit_is_refused_before_the_first_pin() {
+    let (workspace, status) = ivm_workspace("revision_unsupported_encryption");
+    let key = soracloud_fixture_key_pair(0x66);
+    workspace.edit_service(|service| {
+        let mut binding = fixture_service().state_bindings[0].clone();
+        binding.binding_name = "sealed_state".parse().unwrap();
+        binding.key_prefix = "/sealed".to_owned();
+        binding.encryption = SoraStateEncryptionV1::FheCiphertext;
+        service.state_bindings.push(binding);
+    });
+    let server = status_server(&status);
+    let refused = |result: Result<()>, name: &str| {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("does not admit the encryption"), "{error}");
+        assert!(error.contains(name), "{error}");
+        assert!(error.contains("use `ClientCiphertext`"), "{error}");
+    };
+    for command in ["deploy", "upgrade"] {
+        let release = workspace.release(command, &key, "2000000000", &server.base_url, &[]);
+        refused(release.map(|_| ()), "sealed_state");
+    }
+    assert_only_reads(&server);
+
+    let service: SoraServiceManifestV1 = load_json(&workspace.service).unwrap();
+    let secrets = BTreeMap::from([(
+        "sealed".to_owned(),
+        secret_envelope(SecretEnvelopeEncryptionV1::FheCiphertext),
+    )]);
+    let materials = revision::Materials {
+        configs: &BTreeMap::new(),
+        secrets: &secrets,
+    };
+    let taira = iroha_primitives::chain_id::TAIRA_CHAIN_ID.into();
+    materials.check_encryption(&taira, &service).unwrap();
+    let mut plain = service;
+    plain.state_bindings.clear();
+    refused(
+        materials.check_encryption(&"other".into(), &plain),
+        "sealed",
+    );
+    let supported = secret_envelope(SecretEnvelopeEncryptionV1::ClientCiphertext);
+    revision::check_secret_encryption(&"other".into(), "sealed", &supported).unwrap();
+}
+
+/// A template that only Taira admits could not be released anywhere else.
+#[test]
+fn every_template_declares_encryption_that_every_network_admits() {
+    let admitted = |dir: &Path| {
+        let service: SoraServiceManifestV1 = load_json(&dir.join("service_manifest.json")).unwrap();
+        for binding in &service.state_bindings {
+            let name = (&service.service_name, &binding.binding_name);
+            assert_eq!(
+                binding.encryption.require_production_support(),
+                Ok(()),
+                "{name:?}"
+            );
+        }
+    };
+    for (template, name) in [
+        (InitTemplate::Baseline, "baseline"),
+        (InitTemplate::HttpService, "http"),
+        (InitTemplate::Site, "site"),
+        (InitTemplate::Webapp, "webapp"),
+        (InitTemplate::PiiApp, "pii"),
+        (InitTemplate::HayahiApp, "hayahi"),
+    ] {
+        admitted(&service_fixture(&format!("encryption_{name}"), template).0);
+    }
+    admitted(
+        &single_api_fixture("encryption_single_api")
+            .0
+            .join("services/api"),
+    );
+    let (split, _) = split_app_fixture("encryption_split_app");
+    admitted(&split.join("services/live"));
+    admitted(&split.join("services/vault"));
 }
 
 /// An IVM workspace whose deployed revision is its own manifest pair as `0.9.0`.
@@ -616,7 +693,7 @@ fn an_unanswered_pin_registration_names_its_transaction() {
     let key = soracloud_fixture_key_pair(0x73);
     let absent = mock_control_plane_status_payload(&[]);
     let pin = "/v1/sorafs/pin/register";
-    let fail = |status: &'static str| {
+    let fail = |status: &'static str, body: &[u8]| {
         let server = MockHttpServer::start(BTreeMap::from([
             (STATUS.to_owned(), page(&absent)),
             (
@@ -624,7 +701,7 @@ fn an_unanswered_pin_registration_names_its_transaction() {
                 MockHttpResponse {
                     status,
                     content_type: "text/plain",
-                    body: b"the gateway has no answer".to_vec(),
+                    body: body.to_vec(),
                 },
             ),
         ]));
@@ -643,10 +720,25 @@ fn an_unanswered_pin_registration_names_its_transaction() {
         assert_eq!(sent.len(), 1, "a registration is never sent twice");
         (format!("{error:#}"), sent[0].clone())
     };
-    let (error, sent) = fail("504 Gateway Timeout");
-    assert!(error.contains(&sent), "{error}");
-    assert!(error.contains("may still commit"), "{error}");
-    let (error, _) = fail("400 Bad Request");
+    // The last two nodes admit the transaction, but one names none and the other a foreign one,
+    // whose outcome says nothing about this registration.
+    let foreign = format!(
+        r#"{{"tx_hash_hex":"{}"}}"#,
+        Hash::new(b"foreign transaction")
+    );
+    for (status, body) in [
+        ("504 Gateway Timeout", "the gateway has no answer"),
+        ("202 Accepted", "{}"),
+        ("202 Accepted", foreign.as_str()),
+    ] {
+        let (error, sent) = fail(status, body.as_bytes());
+        assert!(error.contains(&sent), "{status} {body}: {error}");
+        assert!(
+            error.contains("may still commit"),
+            "{status} {body}: {error}"
+        );
+    }
+    let (error, _) = fail("400 Bad Request", b"the gateway has no answer");
     assert!(!error.contains("may still commit"), "{error}");
 }
 
@@ -712,11 +804,8 @@ fn a_release_needs_the_platform_permission_or_every_grant_of_its_upgrade() {
     };
     let empty = (BTreeMap::new(), BTreeMap::new());
     let configs = BTreeMap::from([("mode".to_owned(), Json::from(norito::json!(true)))]);
-    let envelope = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/soracloud/secret_envelope_v1.json"
-    );
-    let secrets = BTreeMap::from([("token".to_owned(), load_json(Path::new(envelope)).unwrap())]);
+    let envelope = load_json(Path::new(SECRET_FILE)).unwrap();
+    let secrets = BTreeMap::from([("token".to_owned(), envelope)]);
     let none = revision::Materials {
         configs: &empty.0,
         secrets: &empty.1,
@@ -765,11 +854,9 @@ fn preseed_checks_the_selected_hosts_of_the_running_network() {
         .as_array_mut()
         .unwrap()
     {
-        // The smallest host the ledger admits. The workspace's guest needs more.
-        *host.pointer_mut("/max_memory_bytes").unwrap() = Value::from(
-            iroha::data_model::soracloud::SORA_INROU_MIN_MEMORY_BYTES_V1
-                + iroha::data_model::soracloud::SORA_INROU_VMM_MEMORY_OVERHEAD_BYTES_V1,
-        );
+        // The smallest host that can advertise itself. The guest of this release is larger.
+        *host.pointer_mut("/max_memory_bytes").unwrap() =
+            Value::from(SORA_INROU_MIN_MEMORY_BYTES_V1 + SORA_INROU_VMM_MEMORY_OVERHEAD_BYTES_V1);
     }
     let server = status_server(&status);
     let error = workspace
@@ -907,8 +994,7 @@ fn rollback_leaves_a_receipt_that_wait_accepts_for_the_next_generation() {
     let route = "/v1/soracloud/rollback".to_owned();
     let current = deployed_status(&workspace.dir, &key);
     let restored = next_revision(&current, "0.8.0");
-    let draft =
-        mock_soracloud_draft_response(&route, &AccountId::new(key.public_key().clone()), &key);
+    let draft = mock_soracloud_draft_response(&AccountId::new(key.public_key().clone()), &key);
     let server = MockHttpServer::start_with_mutation_transition(
         BTreeMap::from([
             (STATUS.to_owned(), page(&restored)),
@@ -979,8 +1065,7 @@ fn an_unconfirmed_submission_still_leaves_its_receipt() {
     let key = soracloud_fixture_key_pair(0x6E);
     let route = "/v1/soracloud/rollback".to_owned();
     let current = deployed_status(&workspace.dir, &key);
-    let draft =
-        mock_soracloud_draft_response(&route, &AccountId::new(key.public_key().clone()), &key);
+    let draft = mock_soracloud_draft_response(&AccountId::new(key.public_key().clone()), &key);
     let server = MockHttpServer::start_with_mutation_transition(
         BTreeMap::from([
             (STATUS.to_owned(), page(&next_revision(&current, "0.8.0"))),
@@ -1015,10 +1100,8 @@ fn an_unconfirmed_submission_still_leaves_its_receipt() {
     install_mock_submission_config(&AccountId::new(key.public_key().clone()), &key);
     let observed = wait_tests::observe_release(&server, &receipt, true);
     assert_eq!(
-        observed
-            .pointer("/release/submission/submitted_tx_hash")
-            .map(|hash| json::from_value::<Hash>(hash.clone()).unwrap()),
-        Some(transaction)
+        observed.pointer("/release/submission/submitted_tx_hash"),
+        Some(&json::to_value(&transaction).unwrap())
     );
 }
 
@@ -1069,7 +1152,7 @@ fn config_set_hides_its_value_but_names_an_unknown_transaction() {
         format!("{error:#}\n{error:?}")
     };
     let sent = Hash::new(b"dispatched without an answer");
-    let draft = mock_soracloud_draft_response(route, &authority, &key);
+    let draft = mock_soracloud_draft_response(&authority, &key);
     let unknown = failure(page(&draft), Err(sent));
     assert!(unknown.contains(&sent.to_string()), "{unknown}");
     assert!(unknown.contains("may still commit"), "{unknown}");
@@ -1207,4 +1290,291 @@ fn preseed_checks_its_output_path_before_any_work() {
         assert!(error.contains(message), "{}: {error}", path.display());
     }
     assert_eq!(fs::read(&occupied).unwrap(), b"not a receipt");
+}
+
+#[test]
+fn an_accepted_rollout_that_status_cannot_confirm_names_its_transaction() {
+    let (_workspace, mut current) = ivm_workspace("revision_rollout_unconfirmed");
+    let key = soracloud_fixture_key_pair(0x72);
+    let authority = AccountId::new(key.public_key().clone());
+    let service = current.pointer_mut("/control_plane/services/0").unwrap();
+    *service.pointer_mut("/active_rollout").unwrap() = json::to_value(&RolloutRuntimeState {
+        rollout_handle: "echo_console:rollout:2".to_owned(),
+        baseline_version: "0.8.0".to_owned(),
+        candidate_version: "0.9.0".to_owned(),
+        canary_percent: 10,
+        traffic_percent: 10,
+        stage: RolloutStage::Canary,
+        health_failures: 0,
+        max_health_failures: 1,
+        health_window_secs: 60,
+        created_sequence: 1,
+        updated_sequence: 2,
+    })
+    .unwrap();
+    let route = "/v1/soracloud/rollout".to_owned();
+    let unavailable = MockHttpResponse {
+        status: "503 Service Unavailable",
+        content_type: "text/plain",
+        body: b"catching up".to_vec(),
+    };
+    let server = MockHttpServer::start_with_mutation_transition(
+        BTreeMap::from([
+            (STATUS.to_owned(), unavailable),
+            (
+                route.clone(),
+                page(&mock_soracloud_draft_response(&authority, &key)),
+            ),
+        ]),
+        BTreeMap::from([(STATUS.to_owned(), page(&current))]),
+        Some(route.clone()),
+    );
+    let sent = Hash::new(b"accepted rollout transaction");
+    install_mock_submission_config(&authority, &key);
+    SORACLOUD_TEST_SUBMISSION.with(|slot| *slot.borrow_mut() = Some(Ok(sent)));
+    let error = parse(&[
+        "service",
+        "rollout",
+        "--service-name",
+        SERVICE,
+        "--rollout-handle",
+        "echo_console:rollout:2",
+        "--promote-to-percent",
+        "50",
+        "--governance-tx-hash",
+        &Hash::new(b"rollout governance").to_string(),
+        "--torii-url",
+        &server.base_url,
+        "--timeout-secs",
+        "5",
+    ])
+    .run(&mut PublisherContext::new(&key, Some(sponsor())))
+    .unwrap_err();
+    install_mock_submission_config(&authority, &key);
+    let error = format!("{error:#}");
+    assert!(error.contains(&sent.to_string()), "{error}");
+    assert!(
+        error.contains("Check status before you run the command again"),
+        "{error}"
+    );
+    let posts = server.requests();
+    let posts = posts.iter().filter(|request| request.path == route);
+    assert_eq!(posts.count(), 1);
+}
+
+/// The renewal below was paid for. A repeat would pay for another window.
+#[test]
+fn a_paid_renewal_that_status_cannot_show_names_its_transaction() {
+    let key = soracloud_fixture_key_pair(0x7A);
+    let authority = AccountId::new(key.public_key().clone());
+    let route = "/v1/soracloud/hf/lease/renew";
+    // The node has no status route, so the read after the renewal fails.
+    let server = MockHttpServer::start(BTreeMap::from([(
+        route.to_owned(),
+        page(&mock_soracloud_draft_response(&authority, &key)),
+    )]));
+    let asset = hf_shared_lease_asset_definition().to_string();
+    let error = run(
+        &key,
+        &[
+            "hf",
+            "lease-renew",
+            "--repo-id",
+            "openai/gpt-oss",
+            "--revision",
+            TEST_HF_COMMIT_OID,
+            "--service-name",
+            SERVICE,
+            "--storage-class",
+            "warm",
+            "--lease-term-ms",
+            "604800000",
+            "--lease-asset-definition",
+            &asset,
+            "--base-fee",
+            "0.00001",
+            "--torii-url",
+            &server.base_url,
+            "--timeout-secs",
+            "5",
+        ],
+    )
+    .unwrap_err();
+    let error = format!("{error:#}");
+    let sent = Hash::new(b"soracloud-cli-test-submission").to_string();
+    assert!(error.contains(&sent), "{error}");
+    assert!(error.contains("was applied"), "{error}");
+    assert!(
+        error.contains("Check status before you run the command again"),
+        "{error}"
+    );
+    let posts = server.requests();
+    let posts = posts.iter().filter(|request| request.path == route);
+    assert_eq!(posts.count(), 1);
+}
+
+/// The node that answers the read after a release may not have applied its block yet.
+#[test]
+fn an_ivm_release_that_status_does_not_show_yet_is_reported_as_unconfirmed() {
+    let (workspace, deployed) = ivm_workspace("revision_ivm_unconfirmed");
+    let key = soracloud_fixture_key_pair(0x7B);
+    let authority = AccountId::new(key.public_key().clone());
+    let absent = mock_control_plane_status_payload(&[]);
+    for (command, status, shown) in [
+        ("deploy", &absent, None),
+        ("upgrade", &deployed, Some("0.9.0")),
+    ] {
+        let server = MockHttpServer::start(BTreeMap::from([
+            (STATUS.to_owned(), page(status)),
+            (
+                "/v1/sorafs/pin/register".to_owned(),
+                MockHttpResponse::json(b"{}".to_vec()),
+            ),
+            (
+                format!("/v1/soracloud/{command}"),
+                page(&mock_soracloud_draft_response(&authority, &key)),
+            ),
+        ]));
+        let output = workspace
+            .release(command, &key, "2000000000", &server.base_url, &[])
+            .unwrap();
+        let field = |path: &str| output.pointer(path).cloned();
+        assert_eq!(
+            field("/response/deployment_status"),
+            Some(Value::from("revision_unconfirmed")),
+            "{command}"
+        );
+        assert_eq!(
+            field("/response/current_version"),
+            shown.map(Value::from),
+            "{command}"
+        );
+        let submitted = field("/response/submission/submitted_tx_hash").expect("transaction");
+        assert_eq!(
+            json::from_value::<Hash>(submitted).unwrap(),
+            Hash::new(b"soracloud-cli-test-submission"),
+            "{command}"
+        );
+    }
+}
+
+/// Every command that reads or changes a service or an app, without its Torii options.
+fn token_commands(workspace: &Workspace) -> Vec<Vec<String>> {
+    let hash = Hash::new(b"rollout governance").to_string();
+    let app = workspace.dir.join("app/app_manifest.json");
+    let secret = workspace.dir.join("secret.json");
+    [
+        vec!["service", "status"],
+        vec!["service", "config-status"],
+        vec!["service", "secret-status"],
+        vec!["service", "config-delete", "--config-name", "setting"],
+        vec!["service", "secret-delete", "--secret-name", "key"],
+        vec![
+            "service",
+            "secret-set",
+            "--secret-name",
+            "key",
+            "--secret-file",
+            text(&secret),
+        ],
+        vec![
+            "service",
+            "rollout",
+            "--rollout-handle",
+            "echo_console:rollout:2",
+            "--promote-to-percent",
+            "50",
+            "--governance-tx-hash",
+            &hash,
+        ],
+        vec!["app", "status", "--manifest", text(&app)],
+    ]
+    .into_iter()
+    .map(|command| {
+        let mut command = command.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        if command[0] == "service" {
+            command.extend(["--service-name".to_owned(), SERVICE.to_owned()]);
+        }
+        command
+    })
+    .collect()
+}
+
+#[test]
+fn every_command_reads_its_token_from_a_file_and_never_prints_it() {
+    use iroha_fs::{PrivateDirectory, PublishMode};
+
+    let (workspace, _) = ivm_workspace("revision_token_file");
+    app_scaffold_args(
+        workspace.dir.join("app"),
+        "travel_ops",
+        AppInitTemplate::SingleApi,
+    )
+    .run()
+    .unwrap();
+    write_json(
+        &workspace.dir.join("secret.json"),
+        &secret_envelope(SecretEnvelopeEncryptionV1::ClientCiphertext),
+    )
+    .unwrap();
+    let key = soracloud_fixture_key_pair(0x73);
+    install_mock_submission_config(&AccountId::new(key.public_key().clone()), &key);
+    let root = tempfile::tempdir().unwrap();
+    let private = PrivateDirectory::open_or_create(root.path().join("private")).unwrap();
+    private
+        .write_atomic("token", b"fixture-token\n", PublishMode::CreateNew)
+        .unwrap();
+    let token = private.path().join("token");
+    let echo = |path: &str| {
+        (
+            path.to_owned(),
+            MockHttpResponse {
+                status: "401 Unauthorized",
+                content_type: "text/plain",
+                body: b"refused fixture-token".to_vec(),
+            },
+        )
+    };
+    for command in token_commands(&workspace) {
+        for option in [
+            ["--api-token-file", text(&token)],
+            ["--api-token", "fixture-token"],
+        ] {
+            let server = MockHttpServer::start(BTreeMap::from([
+                echo(STATUS),
+                echo("/v1/soracloud/apps/status"),
+                echo("/v1/soracloud/apps/travel_ops/status"),
+                echo("/v1/soracloud/service/config/delete"),
+                echo("/v1/soracloud/service/secret/delete"),
+                echo("/v1/soracloud/service/secret/set"),
+            ]));
+            let mut arguments = command.iter().map(String::as_str).collect::<Vec<_>>();
+            arguments.extend(["--torii-url", &server.base_url]);
+            arguments.extend(option);
+            let error = parse(&arguments)
+                .run(&mut PublisherContext::new(&key, Some(sponsor())))
+                .unwrap_err();
+            let error = format!("{error:#}\n{error:?}");
+            assert!(!error.contains("fixture-token"), "{command:?}: {error}");
+            let requests = server.requests();
+            assert!(!requests.is_empty(), "{command:?} sent nothing: {error}");
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.api_token.as_deref() == Some("fixture-token")),
+                "{command:?}"
+            );
+        }
+        // One credential source only.
+        let mut both = command.iter().map(String::as_str).collect::<Vec<_>>();
+        both.extend(["--torii-url", "http://127.0.0.1:1", "--api-token", "x"]);
+        both.extend(["--api-token-file", text(&token)]);
+        assert!(
+            <crate::Args as clap::Parser>::try_parse_from(
+                ["iroha", "soracloud"].into_iter().chain(both)
+            )
+            .is_err(),
+            "{command:?}"
+        );
+    }
 }

@@ -1238,6 +1238,7 @@ mod tests {
             iroha_primitives::json::Json::try_new(prepared.service_profile).unwrap();
         });
         let profile_debit = reference.consumed_allocated_bytes();
+        // I105 conversion reserves scratch before the JSON constructor runs.
         assert!(identity_debit > 0 && profile_debit > identity_debit);
         // The already authenticated metadata must consume no additional allowance;
         // normal identity and expected-profile validation still execute in full.
@@ -1248,6 +1249,20 @@ mod tests {
             service_authorities::validate_signed_profile(&prepared, &signed, &metadata)
         }).expect("original private-root signed profile must reuse completed authenticated metadata without another codec decode");
         assert_eq!(profile_context.consumed_allocated_bytes(), profile_debit);
+        let mut malformed = prepared.clone();
+        malformed.context.account_id.push(' ');
+        let invalid_identity = norito::core::DecodeBudgetContext::new(profile_limits(
+            usize::try_from(profile_debit).unwrap(),
+        ));
+        assert!(
+            invalid_identity
+                .with(|| service_authorities::validate_signed_profile(
+                    &malformed, &signed, &metadata
+                ))
+                .is_err(),
+            "a malformed identity must fail before expected-profile construction"
+        );
+        assert_eq!(invalid_identity.consumed_allocated_bytes(), 0);
         let empty = norito::core::DecodeBudgetContext::new(profile_limits(0));
         assert!(
             empty
@@ -1257,6 +1272,7 @@ mod tests {
                 .is_err(),
             "an empty allowance must still refuse the original account validation"
         );
+        assert_eq!(empty.consumed_allocated_bytes(), 0);
         // Complete the same required identity read, then refuse the actual JSON
         // constructor. The production validator must return its error, not unwind.
         let partial = norito::core::DecodeBudgetContext::new(profile_limits(

@@ -1534,24 +1534,98 @@ fn draft_with_instructions(
         ok: true,
         authority: authority.clone(),
         signed_by: key_pair.public_key().clone(),
-        tx_instructions: instructions
-            .iter()
-            .map(|instruction| {
-                let (wire_id, framed) =
-                    iroha::data_model::isi::framed_instruction_payload(instruction)
-                        .expect("frame one registered instruction");
-                SoracloudTxInstruction {
-                    wire_id: wire_id.to_owned(),
-                    payload_hex: hex::encode(framed),
-                }
-            })
-            .collect(),
+        tx_instructions: instructions.iter().map(framed_draft_instruction).collect(),
     }
 }
-/// The instructions that Torii drafts at `path`, with contents that no test inspects.
-fn mock_soracloud_instructions(path: &str, key_pair: &KeyPair) -> Vec<InstructionBox> {
+fn framed_draft_instruction(instruction: &InstructionBox) -> SoracloudTxInstruction {
+    let (wire_id, framed) = iroha::data_model::isi::framed_instruction_payload(instruction)
+        .expect("frame one registered instruction");
+    SoracloudTxInstruction {
+        wire_id: wire_id.to_owned(),
+        payload_hex: hex::encode(framed),
+    }
+}
+/// The signatures of one mutation request, in the order in which Torii drafts their instructions.
+fn mock_request_signatures(request: &CapturedHttpRequest) -> Option<Vec<ManifestProvenance>> {
+    if request.method != "POST" || !request.path.starts_with("/v1/soracloud/") {
+        return None;
+    }
+    let request: Value = json::from_slice(&request.body).ok()?;
+    let services = ["deploy_services", "upgrade_services"]
+        .into_iter()
+        .filter_map(|services| request.get(services).and_then(Value::as_array))
+        .flatten()
+        .map(|service| service.get("provenance"));
+    let own = ["provenance", "bundle_provenance", "finalize_provenance"]
+        .into_iter()
+        .filter_map(|name| request.get(name));
+    // Every listed service must have provenance. The request itself may omit a field.
+    services
+        .chain(own.map(Some))
+        .map(|signature| json::from_value(signature?.clone()).ok())
+        .collect()
+}
+#[test]
+fn mock_request_signatures_preserves_service_order_and_requires_each_service_signature() {
+    let key = soracloud_fixture_key_pair(0x32);
+    let sign =
+        |payload: &[u8]| signed_manifest_provenance(&key, payload).expect("sign mock change");
+    let web = sign(b"web");
+    let api = sign(b"api");
+    let bundle = sign(b"bundle");
+    let signatures = |body: Value| {
+        mock_request_signatures(&CapturedHttpRequest {
+            method: "POST".to_owned(),
+            path: "/v1/soracloud/apps/upgrade".to_owned(),
+            api_token: None,
+            body: json::to_vec(&body).expect("encode mock request"),
+        })
+    };
+    let request = norito::json!({
+        "upgrade_services": [{"provenance": web}, {"provenance": api}],
+        "bundle_provenance": bundle,
+    });
+    let incomplete = norito::json!({
+        "deploy_services": [{"provenance": web}, {"name": "api"}],
+        "bundle_provenance": bundle,
+    });
+    assert_eq!(signatures(request), Some(vec![web, api, bundle]));
+    assert_eq!(signatures(incomplete), None);
+    assert_eq!(signatures(norito::json!({"provenance": null})), None);
+}
+/// Add the instructions that Torii drafts for `request` to a draft that has none.
+fn mock_complete_draft(
+    path: &str,
+    signatures: Option<Vec<ManifestProvenance>>,
+    response: &mut MockHttpResponse,
+) {
+    let Some(signatures) = signatures.filter(|_| response.status.starts_with('2')) else {
+        return;
+    };
+    let Ok(mut draft) = json::from_slice::<SoracloudMutationDraftResponse>(&response.body) else {
+        return;
+    };
+    if draft.tx_instructions.is_empty() {
+        draft.tx_instructions = mock_soracloud_instructions(path, signatures)
+            .iter()
+            .map(framed_draft_instruction)
+            .collect();
+        response.body = json::to_vec(&draft).expect("encode completed mock draft");
+    }
+}
+/// The instructions that Torii drafts at `path`, one for each signature of the request. No test
+/// inspects their other contents.
+fn mock_soracloud_instructions(
+    path: &str,
+    signatures: Vec<ManifestProvenance>,
+) -> Vec<InstructionBox> {
     use iroha::data_model::isi::soracloud as isi;
-    let provenance = || signed_manifest_provenance(key_pair, b"mock").expect("sign mock payload");
+    let services = signatures.len().saturating_sub(1);
+    let signatures = std::cell::RefCell::new(signatures.into_iter());
+    let provenance = || {
+        let next = signatures.borrow_mut().next();
+        next.expect("one signature for each instruction")
+    };
     let service_name = || "echo_console".parse::<Name>().expect("service name");
     let text = || "mock".to_owned();
     let hash = Hash::new(b"mock");
@@ -1590,20 +1664,28 @@ fn mock_soracloud_instructions(path: &str, key_pair: &KeyPair) -> Vec<Instructio
         "/v1/soracloud/deploy" => deploy(),
         "/v1/soracloud/upgrade" => upgrade(),
         "/v1/soracloud/apps/deploy" => {
-            let app = isi::DeploySoracloudAppInfra {
-                manifest: app(),
-                precondition: SoraAppInfraMutationPreconditionV1::AppAbsent,
-                provenance: provenance(),
-            };
-            return vec![deploy(), app.into()];
+            let mut drafted = (0..services).map(|_| deploy()).collect::<Vec<_>>();
+            drafted.push(
+                isi::DeploySoracloudAppInfra {
+                    manifest: app(),
+                    precondition: SoraAppInfraMutationPreconditionV1::AppAbsent,
+                    provenance: provenance(),
+                }
+                .into(),
+            );
+            return drafted;
         }
         "/v1/soracloud/apps/upgrade" => {
-            let app = isi::UpgradeSoracloudAppInfra {
-                manifest: app(),
-                precondition: SoraAppInfraMutationPreconditionV1::AppAbsent,
-                provenance: provenance(),
-            };
-            return vec![upgrade(), app.into()];
+            let mut drafted = (0..services).map(|_| upgrade()).collect::<Vec<_>>();
+            drafted.push(
+                isi::UpgradeSoracloudAppInfra {
+                    manifest: app(),
+                    precondition: SoraAppInfraMutationPreconditionV1::AppAbsent,
+                    provenance: provenance(),
+                }
+                .into(),
+            );
+            return drafted;
         }
         "/v1/soracloud/rollback" => isi::RollbackSoracloudService {
             service_name: service_name(),
@@ -1756,13 +1838,15 @@ fn decode_soracloud_tx_instructions_rejects_instructions_of_other_endpoints() {
     let foreign = InstructionBox::from(Register::domain(Domain::new(
         iroha_model_base::domain::DomainId::try_new("wonderland", "universal").expect("domain id"),
     )));
-    let mock = |path| mock_soracloud_instructions(path, &key_pair).remove(0);
+    let signature = signed_manifest_provenance(&key_pair, b"mock").expect("sign mock payload");
+    let mock = |path| mock_soracloud_instructions(path, vec![signature.clone()]).remove(0);
     let deploy = mock("/v1/soracloud/deploy");
     let rollback = mock("/v1/soracloud/rollback");
     let decode = |instructions: &[InstructionBox]| {
         decode_soracloud_tx_instructions(
             &draft_with_instructions(instructions, &authority, &key_pair),
             endpoints::DEPLOY,
+            &[&signature],
         )
     };
     assert_eq!(decode(std::slice::from_ref(&deploy)).unwrap().len(), 1);
@@ -1776,18 +1860,65 @@ fn decode_soracloud_tx_instructions_rejects_instructions_of_other_endpoints() {
         assert!(error.to_string().contains("never drafts"), "{error}");
     }
 }
+/// Torii could otherwise repeat a step, drop one, or replay one that the account signed earlier.
+#[test]
+fn a_draft_holds_exactly_the_changes_that_the_request_signed() {
+    let key_pair = soracloud_fixture_key_pair(0x34);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let sign = |change: &str| {
+        signed_manifest_provenance(&key_pair, change.as_bytes()).expect("sign mock change")
+    };
+    let signed = [sign("web"), sign("api"), sign("app")];
+    let draft = |signatures: &[&ManifestProvenance]| {
+        let signatures = signatures.iter().copied().cloned().collect();
+        mock_soracloud_instructions("/v1/soracloud/apps/upgrade", signatures)
+    };
+    let decode = |instructions: &[InstructionBox]| {
+        decode_soracloud_tx_instructions(
+            &draft_with_instructions(instructions, &authority, &key_pair),
+            endpoints::APP_UPGRADE,
+            &signed.iter().collect::<Vec<_>>(),
+        )
+    };
+    let [web, api, app] = &signed;
+    assert_eq!(decode(&draft(&[web, api, app])).unwrap().len(), 3);
+    let (older, foreign_key) = (sign("older app"), soracloud_fixture_key_pair(0x35));
+    let foreign = signed_manifest_provenance(&foreign_key, b"app").expect("sign foreign change");
+    for refused in [
+        vec![web, app],
+        vec![web, api, api, app],
+        vec![api, web, app],
+        vec![web, api, &older],
+        vec![web, api, &foreign],
+    ] {
+        let error = decode(&draft(&refused))
+            .expect_err("another change")
+            .to_string();
+        assert!(error.contains("other changes"), "{error}");
+        assert!(error.contains("No transaction was signed"), "{error}");
+    }
+    let mut repeated = draft(&[web, api, app]);
+    repeated.push(repeated[2].clone());
+    let error = decode(&repeated)
+        .expect_err("a second app mutation")
+        .to_string();
+    assert!(error.contains("other changes"), "{error}");
+}
 #[test]
 fn decode_soracloud_tx_instructions_accepts_framed_payloads() {
     use iroha::data_model::isi::framed_instruction_payload;
     let key_pair = soracloud_fixture_key_pair(0x31);
+    let signature = signed_manifest_provenance(&key_pair, b"mock").expect("sign mock payload");
     let instruction =
-        mock_soracloud_instructions("/v1/soracloud/agent/restart", &key_pair).remove(0);
+        mock_soracloud_instructions("/v1/soracloud/agent/restart", vec![signature.clone()])
+            .remove(0);
     let authority = AccountId::new(key_pair.public_key().clone());
     let response =
         draft_with_instructions(std::slice::from_ref(&instruction), &authority, &key_pair);
     let wire_id = response.tx_instructions[0].wire_id.as_str();
-    let decoded = decode_soracloud_tx_instructions(&response, endpoints::AGENT_RESTART)
-        .expect("decode framed instructions");
+    let decoded =
+        decode_soracloud_tx_instructions(&response, endpoints::AGENT_RESTART, &[&signature])
+            .expect("decode framed instructions");
     let decoded_instruction = decoded.first().expect("single instruction");
     assert_eq!(decoded.len(), 1);
     let (decoded_wire_id, _) = framed_instruction_payload(decoded_instruction)
@@ -1815,7 +1946,7 @@ fn decode_soracloud_tx_instructions_rejects_raw_wire_payloads() {
             payload_hex: hex::encode(&framed),
         }],
     };
-    let error = decode_soracloud_tx_instructions(&response, endpoints::UPGRADE)
+    let error = decode_soracloud_tx_instructions(&response, endpoints::UPGRADE, &[])
         .expect_err("raw draft rejected");
     assert!(
         error
@@ -1832,7 +1963,7 @@ fn decode_soracloud_tx_instructions_rejects_empty_draft() {
         signed_by: key_pair.public_key().clone(),
         tx_instructions: Vec::new(),
     };
-    let error = decode_soracloud_tx_instructions(&response, endpoints::UPGRADE)
+    let error = decode_soracloud_tx_instructions(&response, endpoints::UPGRADE, &[])
         .expect_err("empty mutation drafts must be rejected");
     assert!(error.to_string().contains("at least one"));
 }
@@ -2876,6 +3007,14 @@ fn write_test_inrou_guest_images(inrou_dir: &Path, label: &str) {
         .expect("write test inrou rootfs");
     }
 }
+/// Packs `payload` as the only member of an Inrou bundle, at `archive_path`.
+fn pack_test_inrou_bundle(archive_path: &str, mode: u32, payload: &[u8]) -> Vec<u8> {
+    write_gzip_ustar(
+        Vec::new(),
+        &[BundleArchiveFile::new(archive_path, mode, payload)],
+    )
+    .expect("pack test Inrou bundle")
+}
 fn prepare_http_service_bundle(dir: &Path, label: &str) -> PathBuf {
     write_test_inrou_guest_images(&dir.join("http-service/inrou"), label);
     let bundle_file = dir.join("http-service/build/http-service.tgz");
@@ -2957,6 +3096,7 @@ impl MockHttpServer {
         let captured_requests = Arc::clone(&requests);
         let handle = thread::spawn(move || {
             let mut registered_pin_manifests = BTreeMap::<String, Vec<u8>>::new();
+            let mut pin_transaction = None::<String>;
             let mut mutation_requested = false;
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -2968,8 +3108,17 @@ impl MockHttpServer {
                         }
                         // The path names the account, so tests configure this read by its suffix.
                         let reads_permissions = request.path.ends_with(MOCK_PERMISSIONS_ROUTE);
+                        // Only the node learns the hash of a registration that the CLI signs.
+                        let reads_pin_transaction = pin_transaction.as_ref().is_some_and(|hash| {
+                            request.path
+                                == format!(
+                                    "/v1/pipeline/transactions/status?hash={hash}&scope=global"
+                                )
+                        });
                         let path = if reads_permissions {
                             MOCK_PERMISSIONS_ROUTE.to_owned()
+                        } else if reads_pin_transaction {
+                            MOCK_PIN_TRANSACTION_ROUTE.to_owned()
                         } else {
                             request.path.clone()
                         };
@@ -2986,6 +3135,7 @@ impl MockHttpServer {
                         }
                         let fee_quote_response = mock_fee_quote_response(&request);
                         let pin_registration = mock_sorafs_pin_registration(&request);
+                        let signatures = mock_request_signatures(&request);
                         let is_pin_registration =
                             request.method == "POST" && request.path == "/v1/sorafs/pin/register";
                         captured_requests
@@ -3002,12 +3152,23 @@ impl MockHttpServer {
                         if mutation_route.is_none() {
                             initial_routes.remove(&path);
                         }
-                        // A route with an error status stands for a failing node.
+                        let configured_response = configured_response.map(|mut response| {
+                            if let Some(hash) =
+                                pin_transaction.as_ref().filter(|_| reads_pin_transaction)
+                            {
+                                response.body = String::from_utf8(response.body)
+                                    .expect("mock transaction state is UTF-8")
+                                    .replace(MOCK_PIN_TRANSACTION_ROUTE, hash)
+                                    .into_bytes();
+                            }
+                            mock_complete_draft(&path, signatures, &mut response);
+                            response
+                        });
+                        // A route with an error status stands for a failing node. One with `202`
+                        // stands for a node that admits the transaction and answers wrongly.
                         let pin_registration_response = configured_response
                             .as_ref()
-                            .filter(|response| {
-                                is_pin_registration && response.status.starts_with('2')
-                            })
+                            .filter(|response| is_pin_registration && response.status == "200 OK")
                             .and(pin_registration.as_ref())
                             .map(mock_sorafs_pin_registration_response);
                         let pin_registry_response = if configured_response.is_none()
@@ -3060,6 +3221,7 @@ impl MockHttpServer {
                         if status == "202 Accepted" {
                             let registration =
                                 pin_registration.expect("accepted pin registration was decoded");
+                            pin_transaction = Some(registration.tx_hash_hex);
                             registered_pin_manifests.insert(
                                 registration.manifest_digest_hex,
                                 registration.manifest_payload,
@@ -3112,6 +3274,9 @@ impl MockHttpServer {
 }
 /// End of the path that reads the effective permissions of one account.
 const MOCK_PERMISSIONS_ROUTE: &str = "/permissions/query";
+/// Route key for the state of the last pin registration that the mock node admitted. A configured
+/// body names the transaction with this same text.
+const MOCK_PIN_TRANSACTION_ROUTE: &str = "mock-pin-transaction";
 /// The permission of the platform operator, which the mock node grants to every account.
 fn mock_platform_permission() -> Permission {
     Permission::new("CanManageSoracloud".into(), Json::new(()))

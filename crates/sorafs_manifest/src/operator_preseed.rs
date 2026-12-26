@@ -220,6 +220,14 @@ fn validate_digest_hex(value: &str, label: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn store_root(name: &str) -> String {
+        std::path::absolute(name)
+            .expect("resolve the fixture store root")
+            .into_os_string()
+            .into_string()
+            .expect("UTF-8 store root")
+    }
+
     #[test]
     fn release_acknowledgement_is_one_exact_v1_json_line() {
         assert_eq!(
@@ -248,12 +256,12 @@ mod tests {
                 OperatorPreseedTargetReceiptV1 {
                     validator_account_id: "validator-a".to_owned(),
                     peer_id: "peer-a".to_owned(),
-                    store_root: "/tmp/store-a".to_owned(),
+                    store_root: store_root("store-a"),
                 },
                 OperatorPreseedTargetReceiptV1 {
                     validator_account_id: "validator-b".to_owned(),
                     peer_id: "peer-b".to_owned(),
-                    store_root: "/tmp/store-b".to_owned(),
+                    store_root: store_root("store-b"),
                 },
             ],
             artifacts: vec![OperatorPreseedArtifactReceiptV1 {
@@ -285,7 +293,7 @@ mod tests {
             targets: vec![OperatorPreseedTargetReceiptV1 {
                 validator_account_id: "validator-a".to_owned(),
                 peer_id: "peer-a".to_owned(),
-                store_root: "/tmp/store-a".to_owned(),
+                store_root: store_root("store-a"),
             }],
             artifacts: vec![artifact.clone(), artifact],
         };
@@ -308,12 +316,12 @@ mod tests {
                 OperatorPreseedTargetReceiptV1 {
                     validator_account_id: "validator-a".to_owned(),
                     peer_id: "peer-a".to_owned(),
-                    store_root: "/tmp/store-a".to_owned(),
+                    store_root: store_root("store-a"),
                 },
                 OperatorPreseedTargetReceiptV1 {
                     validator_account_id: "validator-b".to_owned(),
                     peer_id: "peer-b".to_owned(),
-                    store_root: "/tmp/store-b".to_owned(),
+                    store_root: store_root("store-b"),
                 },
             ],
             artifacts: vec![OperatorPreseedArtifactReceiptV1 {
@@ -342,7 +350,7 @@ mod tests {
             targets: vec![OperatorPreseedTargetReceiptV1 {
                 validator_account_id: "validator-a".to_owned(),
                 peer_id: "peer-a".to_owned(),
-                store_root: "/tmp/store-a".to_owned(),
+                store_root: store_root("store-a"),
             }],
             artifacts: vec![
                 OperatorPreseedArtifactReceiptV1 {

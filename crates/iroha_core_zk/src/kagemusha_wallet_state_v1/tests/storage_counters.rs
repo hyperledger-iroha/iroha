@@ -412,6 +412,9 @@ fn coordinator_storage_counts_are_deterministic_and_filesystem_independent() {
     // marker adoption and capsule/completion settlement (five file and three directory syncs).
     // Every publication first reads the selected checkpoint again to keep its suffix
     // envelope (`publish_manifest`): one more reconcile and closing probe per publication.
+    // The wallet vector's operation IDs determine the Patricia paths. Send, Load and
+    // Unload save four, four and three operation-locator nodes respectively. Each
+    // additional node costs one archive put, four syncs and four storage probes.
     const BASELINE: [(&str, u64, u64, u64); 21] = [
         ("coordinator_open", 8, 0, 63),
         ("bootstrap_commit", 38, 8, 168),

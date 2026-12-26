@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use iroha_config::parameters::actual::SumeragiLocalOverrides;
+use iroha_config::parameters::actual::{NodeRole, SumeragiLocalOverrides};
 
 use iroha_crypto::{Hash, KeyPair};
 use iroha_data_model::{
@@ -74,6 +74,8 @@ use crate::kura::Kura;
 /// Where the instance keeps its files, and the operator's startup choices.
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
+    /// Local signing policy. Only the authenticated committee can authorize a voter.
+    pub role: NodeRole,
     /// Safety records (one file per instance and key; never backed up or restored).
     pub records_dir: PathBuf,
     /// The installation log, outside `records_dir`.
@@ -1420,6 +1422,12 @@ impl Prepared {
             observer,
             driver,
         } = inputs;
+        let signing = config.role == NodeRole::Validator;
+        if !signing && (config.assert_fresh_key || beacon_signer.is_some()) {
+            return Err(NodeError::Input(
+                "an observer cannot assert a fresh signing key or provide a beacon signer".into(),
+            ));
+        }
         let queue_reservation = queue
             .reserve_sumeragi_start(&state.ivm_execution_budget())
             .map_err(|error| NodeError::Input(error.into()))?;
@@ -1435,7 +1443,13 @@ impl Prepared {
         let key =
             core_key(key_pair.public_key()).map_err(|error| NodeError::Key(error.to_string()))?;
         let budget = state.ivm_execution_budget();
-        let mut keys: Vec<(PublicKey, bool)> = vec![(key.clone(), false)];
+        // The transport still authenticates the observer. Keep that identity out of Core's
+        // signing set, even when an election seats it while the observer is running.
+        // Installation still discovers and restores historical records as retired keys.
+        let mut keys = Vec::new();
+        if signing {
+            keys.push((key.clone(), false));
+        }
         for retired in &config.retired_keys {
             keys.push((
                 core_key(retired).map_err(|error| NodeError::Key(error.to_string()))?,
@@ -1523,12 +1537,14 @@ impl Prepared {
             )
             .map_err(|error| NodeError::Input(error.to_string()))?,
         );
-        let signer =
-            KeyPairSigner::new(&key_pair).map_err(|error| NodeError::Key(error.to_string()))?;
-        let beacon_key = super::crypto::core_key(key_pair.public_key())
-            .map_err(|error| NodeError::Key(error.to_string()))?;
+        let mut signers: Vec<Arc<dyn iroha_sumeragi::crypto::Signer>> = Vec::new();
+        if signing {
+            let signer =
+                KeyPairSigner::new(&key_pair).map_err(|error| NodeError::Key(error.to_string()))?;
+            signers.push(Arc::new(signer));
+        }
         let beacon_readiness = executor
-            .attach_beacon(instance, Some(beacon_key), beacon_signer)
+            .attach_beacon(instance, signing.then_some(key), beacon_signer)
             .map_err(NodeError::from)?;
         // Inbound frames reach the driver of their instance: the global one and each lane's.
         let ingress = Arc::new(SumeragiIngress::new(FrameCaps::TRANSPORT));
@@ -1536,6 +1552,7 @@ impl Prepared {
         // records, key and limits.
         let lanes =
             super::lanes::runner::LaneRunner::spawn(super::lanes::runner::LaneRunnerInputs {
+                role: config.role,
                 state: Arc::clone(&state),
                 queue: Arc::clone(&queue),
                 watch: applied_watch,
@@ -1585,7 +1602,7 @@ impl Prepared {
                     allocation_budget: budget,
                     local: local_params(n, &config.local),
                     init,
-                    signers: vec![Arc::new(signer)],
+                    signers,
                     crypto: shared,
                 },
             )
@@ -2444,6 +2461,26 @@ mod tests {
         state: Arc<State>,
         registry: &Arc<Registry>,
     ) -> Validator {
+        start_peer(
+            chain,
+            index,
+            disk,
+            fresh,
+            state,
+            registry,
+            NodeRole::Validator,
+        )
+    }
+
+    fn start_peer(
+        chain: &NodeTestChain,
+        index: usize,
+        disk: &Disk,
+        fresh: bool,
+        state: Arc<State>,
+        registry: &Arc<Registry>,
+        role: NodeRole,
+    ) -> Validator {
         let key_pair = chain.keys[index].clone();
         let (_, time_source) = TimeSource::new_mock(Duration::ZERO);
         let queue = Arc::new(Queue::test(
@@ -2468,6 +2505,7 @@ mod tests {
                 .mode
                 .into(),
             config: NodeConfig {
+                role,
                 records_dir: disk.dir.path().join("records"),
                 installation_log: disk.dir.path().join("keys").join("installation.log"),
                 bodies_dir: disk.dir.path().join("bodies"),
@@ -2494,6 +2532,105 @@ mod tests {
                 "orderly shutdown retains completed recovery"
             );
         }
+    }
+
+    #[test]
+    fn observer_syncs_certified_history_without_installing_global_or_lane_signers() {
+        let _scenario = real_node_scenario_guard();
+        if crate::unit_test_support::run_in_isolated_harness(
+            "sumeragi::node::tests::observer_syncs_certified_history_without_installing_global_or_lane_signers",
+        ) {
+            return;
+        }
+        let mut chain = chain_with(4, 200, fixed_lane_policy);
+        // The fifth identity is absent from both signed rosters. It connects only once
+        // the four founders have committed traffic and activated a lane.
+        chain
+            .keys
+            .push(KeyPair::from_seed(vec![0xa5; 32], Algorithm::BlsNormal));
+        let disks = disks(&chain);
+        let registry = Arc::new(Registry::default());
+        let connect = |index: usize, role| {
+            let disk = &disks[index];
+            let state = empty_state(&chain.chain_id, &chain.genesis, &disk.kura);
+            let peer = start_peer(
+                &chain,
+                index,
+                disk,
+                role == NodeRole::Validator,
+                state,
+                &registry,
+                role,
+            );
+            registry.0.lock().insert(
+                core_key(chain.keys[index].public_key()).unwrap(),
+                Arc::clone(&peer.node.ingress),
+            );
+            peer
+        };
+        let mut peers: Vec<_> = (0..4)
+            .map(|index| connect(index, NodeRole::Validator))
+            .collect();
+        for message in ["warmup one", "warmup two"] {
+            let hash = submit(&chain, &peers, message);
+            wait_until(&peers, Duration::from_secs(60), message, || {
+                committed_everywhere(&peers, hash)
+            });
+        }
+        peers.push(connect(4, NodeRole::Observer));
+        let observer = &peers[4].node;
+        wait_until(&peers, Duration::from_secs(60), "observer catch-up", || {
+            observer
+                .handle()
+                .status()
+                .is_some_and(|status| status.applied_height >= 3)
+                && observer
+                    .lanes
+                    .handle()
+                    .statuses()
+                    .iter()
+                    .any(|lane| lane.instance.is_some())
+        });
+        let hash = submit(&chain, &peers[..4], "after observer catch-up");
+        wait_until(
+            &peers,
+            Duration::from_secs(60),
+            "certified successor",
+            || committed_everywhere(&peers, hash),
+        );
+        assert_same_certified_blocks(&disks, peers[0].state.view().height());
+        let status = observer.handle().status().unwrap();
+        assert!(status.abstaining && !status.unanchored && status.signer.is_none());
+        assert!(observer.handle().ready());
+        let lanes = observer.lanes.handle().statuses();
+        let lane = lanes[0].instance.as_ref().expect("observer lane");
+        assert!(lane.abstaining && !lane.unanchored && lane.signer.is_none());
+        shutdown(peers);
+    }
+
+    #[test]
+    fn observer_does_not_install_a_signer_even_for_a_seated_peer() {
+        let _scenario = real_node_scenario_guard();
+        let chain = chain(4, 200);
+        let disks = disks(&chain);
+        let state = empty_state(&chain.chain_id, &chain.genesis, &disks[0].kura);
+        let peer = start_peer(
+            &chain,
+            0,
+            &disks[0],
+            false,
+            state,
+            &Arc::new(Registry::default()),
+            NodeRole::Observer,
+        );
+        let handle = peer.node.handle();
+        let peers = vec![peer];
+        wait_until(&peers, Duration::from_secs(30), "observer ready", || {
+            handle.ready()
+        });
+        let status = handle.status().unwrap();
+        assert!(status.abstaining && !status.unanchored && status.signer.is_none());
+        shutdown(peers);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3025,8 +3162,45 @@ mod tests {
             || committed_everywhere(&validators, hash),
         );
         assert_eq!(merged_everywhere(&validators, &disks), vec![2; 4]);
-        assert!(frontier(&validators)[0].height > merged[0].height);
+        let latest = frontier(&validators)[0];
+        assert!(latest.height > merged[0].height);
         shutdown(validators);
+
+        // The same key is seated in both committees and has real records on
+        // disk. Recovering them in a sync-only role must not reinstall a signer.
+        let disk = &disks[0];
+        let observers = vec![start_peer(
+            &chain,
+            0,
+            disk,
+            false,
+            empty_state(&chain.chain_id, &chain.genesis, &disk.kura),
+            &Arc::new(Registry::default()),
+            NodeRole::Observer,
+        )];
+        let node = &observers[0].node;
+        wait_until(
+            &observers,
+            Duration::from_secs(30),
+            "seated observer replay",
+            || {
+                committed_everywhere(&observers, hash)
+                    && node
+                        .lanes
+                        .handle()
+                        .statuses()
+                        .iter()
+                        .any(|status| status.record.lane == lane && status.instance.is_some())
+            },
+        );
+        assert_eq!(frontier(&observers), [latest]);
+        let global = node.handle().status().unwrap();
+        assert!(global.abstaining && global.signer.is_none());
+        let lanes = node.lanes.handle().statuses();
+        let native = lanes[0].instance.as_ref().unwrap();
+        assert!(native.applied_height >= latest.height);
+        assert!(native.abstaining && native.signer.is_none());
+        shutdown(observers);
     }
 
     // At the unchanged sixty-second burst deadline, 32 admitted inputs supply

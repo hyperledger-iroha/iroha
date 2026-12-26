@@ -15,8 +15,11 @@ impl AvailabilitySchedule for Schedule {
     fn instance(&self) -> Hash32 {
         self.instance
     }
-    fn height_config(&self, _height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
-        Ok(self.config.lock().clone())
+    fn height_config(
+        &self,
+        _height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
+        Ok(self.config.lock().clone().map(Into::into))
     }
 }
 struct Fixture {

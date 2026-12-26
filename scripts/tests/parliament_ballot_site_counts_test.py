@@ -1,0 +1,295 @@
+"""Kernel inventory, exact schedules and refusals of the breakpoint campaign."""
+
+from dataclasses import replace
+from pathlib import Path
+import random
+import struct
+from types import SimpleNamespace
+
+import pytest
+
+from check_parliament_ballot_canonical_resources_test import case as child_case, observed
+from parliament_ballot_image_double import Image
+import parliament_ballot_site_counts as counts
+
+VERIFY = "iroha_zkp_vole::proof::verify::<Relation>"
+# One Keccak round in a loop, one AES block and key, one field product and one checksum product.
+ROUND = ["bcax.16b v0, v1, v2, v3"] * 25 + ["rax1.2d v0, v1, v2"] * 5
+ACCEL = {
+    VERIFY: ["ret"],
+    "keccak::armv8::p1600": ["mov x0, #24", *ROUND, "cbnz x0, {keccak+1}", "ret"],
+    "aes::armv8::encrypt": ["aese.16b v0, v1", "aesmc.16b v0, v0", "cbz x0, {aes+4}", "aese.16b v0, v1", "ret"],
+    "field::mul": ["pmull.1q v0, v1, v2", "pmull2.1q v3, v1, v2", "bl {other}", "pmull.1q v0, v1, v2", "ret"],
+    "crc64_nvme::fold": ["pmull.1q v0, v1, v2", "ret"],
+    "sha2::compress": ["sha256h.4s q0, q1, v2", "ret"],
+    "other": ["ret"],
+}
+
+
+def image(functions=None, **replaced):
+    """Assemble the program. Branch targets use the first word of the function name."""
+    functions = {**(functions or ACCEL), **replaced}
+    short = {name.split("::")[0].split("_")[0]: name for name in functions}
+    result = Image({key: body for key, body in ((key, functions[name]) for key, name in short.items())})
+    for start, key in list(result.names.items()):
+        result.functions[start].name = result.names[start] = short[key]
+    return result
+
+
+def by_function(sites):
+    found = {}
+    for site in sites:
+        found.setdefault(site.function, []).append((site.depth, site.units))
+    return found
+
+
+def test_inventory_names_every_kernel_block_and_its_loop():
+    found = by_function(counts.inventory(image(), "accel"))
+    # A function whose first block is the verifier or a kernel keeps both units at one address.
+    assert found[VERIFY] == [(0, {"proof_verifications": 1})]
+    assert found["keccak::armv8::p1600"] == [
+        (0, {"keccak_f1600": 1}), (1, {"keccak_round_bcax": 25, "keccak_round_rax1": 5})]
+    assert found["aes::armv8::encrypt"] == [(0, {"aese": 1, "aesmc": 1}), (0, {"aese": 1})]
+    # The call can unwind, so the product after it has its own count.
+    assert found["field::mul"] == [(0, {"clmul64": 2}), (0, {"clmul64": 1})]
+    assert found["crc64_nvme::fold"] == [(0, {"checksum_clmul64": 1})]
+    assert found["sha2::compress"] == [(0, {"sha256": 1})]
+    assert "other" not in found
+
+
+SOFT = {
+    VERIFY: ["ret"], "keccak::armv8::p1600": ACCEL["keccak::armv8::p1600"],
+    "aes::soft::fixslice::aes256::encrypt": ["ret"],
+}
+
+
+def test_portable_inventory_counts_software_cipher_calls():
+    found = by_function(counts.inventory(image(SOFT), "portable"))
+    assert found["aes::soft::fixslice::aes256::encrypt"] == [(0, {"soft_aes256_encrypt": 1})]
+    with pytest.raises(ValueError, match="AES provider is absent"):
+        counts.inventory(image({name: body for name, body in SOFT.items() if "aes" not in name}), "portable")
+
+
+@pytest.mark.parametrize("change,mode,message", [
+    ({"aes::armv8::encrypt": ["ret"]}, "accel", "AES provider is absent"),
+    ({"other": ["aesd.16b v0, v1", "ret"]}, "accel", "unexpected AES"),
+    ({}, "portable", "unexpected AES"),
+    ({"other": ROUND + ["ret"]}, "accel", "one compiled Keccak"),
+    ({"keccak::armv8::p1600": ["ret"]}, "accel", "one compiled Keccak"),
+    ({"keccak::armv8::p1600": [*ROUND, "pmull.1q v0, v1, v2", "ret"]}, "accel", "mixed Keccak"),
+    ({VERIFY: None}, "accel", "one compiled verifier"),
+    ({"second::p": ["ret"]}, "accel", "one compiled verifier"),
+    ({"soft::keccak": ["ret"]}, "accel", "software Keccak"),
+    ({}, "debug", "unknown build mode"),
+])
+def test_another_program_is_refused(change, mode, message):
+    functions = {name: body for name, body in {**ACCEL, **change}.items() if body is not None}
+    program = image(functions)
+    for function in program.functions.values():
+        if function.name == "second::p":
+            function.name = VERIFY.replace("Relation", "Other")
+        if function.name == "soft::keccak":
+            function.name = "keccak::soft::f1600"
+    with pytest.raises(ValueError, match=message):
+        counts.inventory(program, mode)
+
+
+def test_control_page_round_trip_and_refusals():
+    addresses = [0x100004000, 0x100004010]
+    raw = bytearray(counts.page(addresses))
+    armed = 16 + 16 * counts.SLOTS
+    with pytest.raises(ValueError, match="not armed"):
+        counts.read_page(bytes(raw), addresses)
+    struct.pack_into("<Q", raw, armed, 1)
+    struct.pack_into("<Q", raw, 24, 5)
+    assert counts.read_page(bytes(raw), addresses) == {0x100004000: 5, 0x100004010: 0}
+    with pytest.raises(ValueError, match="differs from its request"):
+        counts.read_page(bytes(raw), addresses[::-1])
+    for wrong in ([], [4, 4], [0], [False], [-4], [5], [1 << 64], list(range(4, 32, 4))):
+        with pytest.raises(ValueError, match="invalid breakpoint set"):
+            counts.page(wrong)
+        with pytest.raises(ValueError, match="invalid breakpoint set"):
+            counts.read_page(bytes(raw), wrong)
+
+
+def armed_page(addresses):
+    raw = bytearray(counts.page(addresses))
+    for index, address in enumerate(addresses):
+        struct.pack_into("<Q", raw, 24 + 16 * index, address % 7)
+    struct.pack_into("<Q", raw, 16 + 16 * counts.SLOTS, 1)
+    return bytes(raw)
+
+
+def test_every_site_needs_a_count():
+    sites = [counts.Site(16, "f", 0, {"aese": 2, "aesmc": 1}), counts.Site(32, "g", 1, {"aese": 1})]
+    assert counts.totals(sites, {16: 3, 32: 4}) == {"aese": 10, "aesmc": 3}
+    for partial in ({16: 3}, {16: 3, 32: 4, 48: 1}):
+        with pytest.raises(ValueError, match="was not counted"):
+            counts.totals(sites, partial)
+
+
+def challenge(seed):
+    """A random third challenge with cleared grinding bits."""
+    grind = counts.model.ROWS["candidate"][1]
+    return random.Random(seed).getrandbits(256 - grind).to_bytes(32, "little")
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_exact_cipher_work_matches_a_walk_of_the_whole_tree(seed):
+    tau, grind, _, _ = counts.model.ROWS["candidate"]
+    layout = counts.model.proof_layout("candidate", "vote")
+    assert list(layout).index("challenge") > 0
+    before = sum(list(layout.values())[:list(layout).index("challenge")])
+    raw = challenge(seed)
+    found = counts.expected(bytes(counts.PROOF_START + before) + raw + bytes(64))
+    parts = counts.model.work_components("candidate", "vote")
+    leaves, hidden = parts["leaf_slots"], set(counts.hidden_leaves(raw, tau, grind))
+    assert len(hidden) == tau and all(leaves - 1 <= node < 2 * leaves - 1 for node in hidden)
+    # Walk down from the root. A node is known unless a hidden leaf is below it.
+    blind = [node in hidden for node in range(2 * leaves - 1)]
+    for node in range(leaves - 2, -1, -1):
+        blind[node] = blind[2 * node + 1] or blind[2 * node + 2]
+    nodes = sum(not blind[node] for node in range(leaves - 1))
+    revealed = sum(not blind[node] for node in range(leaves - 1, 2 * leaves - 1))
+    width = parts["column_bytes"]
+    assert found["internal_nodes_expanded"] == nodes and found["leaves_revealed"] == revealed == leaves - tau
+    assert found["aes256_keys"] == nodes + 2 * revealed
+    assert found["aes256_blocks"] == 4 * nodes + 9 * revealed + -(-width // 16) * revealed
+    bound = counts.maximum()
+    assert all(found[name] <= bound[name] for name in ("aes256_keys", "aes256_blocks"))
+
+
+def test_hidden_leaves_follow_the_interleaved_vector_order():
+    tau, grind, _, _ = counts.model.ROWS["candidate"]
+    first = counts.hidden_leaves(bytes(32), tau, grind)
+    leaves = counts.model.work_components("candidate", "vote")["leaf_slots"]
+    assert first == list(range(leaves - 1, leaves - 1 + tau))
+    with pytest.raises(ValueError, match="grinding bits"):
+        counts.hidden_leaves(b"\xff" * 32, tau, grind)
+
+
+WANTED = {"proof_verifications": 1, "keccak_f1600": 7, "aes256_keys": 5, "aes256_blocks": 40,
+          "soft_aes256_encrypt": 11, "field_word_products": 100}
+MEASURED = {"proof_verifications": 1, "keccak_f1600": 7, "keccak_round_bcax": 7 * 600, "keccak_round_rax1": 7 * 120,
+            "aesmc": 40 * 13, "aese": 40 * 14 + 5 * 13, "clmul64": 100, "checksum_clmul64": 9, "sha256": 3,
+            "soft_aes256_encrypt": 0}
+SOFT_MEASURED = {**{name: value for name, value in MEASURED.items() if name not in ("aesmc", "aese", "clmul64")},
+                 "soft_aes256_encrypt": 11, "soft_aes256_key_schedule": 5}
+
+
+def test_compare_accepts_exact_work_only():
+    wanted = {"aes256_keys": 5, "aes256_blocks": 40, "keccak_f1600": 7, "checksum_clmul64": 9, "sha256": 3}
+    assert counts.compare("accel", MEASURED, WANTED) == {**wanted, "field_word_products": 100}
+    assert counts.compare("portable", SOFT_MEASURED, WANTED) == {**wanted, "field_word_products": 0}
+
+
+UNITS = {
+    "accel": ("proof_verifications", "keccak_f1600", "keccak_round_bcax", "keccak_round_rax1", "aesmc", "aese", "clmul64",
+              "soft_aes256_encrypt", "soft_aes128_encrypt", "aesimc"),
+    "portable": ("soft_aes256_encrypt", "soft_aes256_key_schedule", "clmul64", "aese"),
+}
+
+
+@pytest.mark.parametrize("mode,unit,change", [
+    (mode, unit, change) for mode, units in UNITS.items() for unit in units for change in (-1, 1)
+    if (MEASURED if mode == "accel" else SOFT_MEASURED).get(unit, 0) + change >= 0])
+def test_one_operation_more_or_less_is_refused(mode, unit, change):
+    measured = dict(MEASURED if mode == "accel" else SOFT_MEASURED)
+    measured[unit] = measured.get(unit, 0) + change
+    with pytest.raises(ValueError):
+        counts.compare(mode, measured, WANTED)
+
+
+def test_schedule_of_a_case_depends_on_the_stage(monkeypatch):
+    permutations = {"complete": 30, "proof": 20, "envelope_decode": 0, "stamp": 10}
+    monkeypatch.setattr(counts.worker_shapes.Context, "read",
+                        lambda raw: SimpleNamespace(commitments=(b"\xff" * 128,) * 3))
+    monkeypatch.setattr(counts, "expected", lambda envelope: {"aes256_keys": 1, "aes256_blocks": 2, "soft_aes256_encrypt": 3})
+    products = counts.field_products
+    whole = products.word_products(products.verification("candidate", "vote", 3))
+
+    def case(stage):
+        return counts.probe.Case("x", b"e", b"c", (), 0, "accepted", stage)
+
+    assert counts.required(case("complete"), permutations) == {
+        "aes256_keys": 1, "aes256_blocks": 2, "soft_aes256_encrypt": 3, "field_word_products": whole,
+        "proof_verifications": 1, "keccak_f1600": 30}
+    assert counts.required(case("proof"), permutations)["keccak_f1600"] == 20
+    nothing = {"aes256_keys": 0, "aes256_blocks": 0, "soft_aes256_encrypt": 0, "field_word_products": 0,
+               "proof_verifications": 0}
+    assert counts.required(case("envelope_decode"), permutations) == {**nothing, "keccak_f1600": 0}
+    assert counts.required(case("stamp"), permutations) == {**nothing, "keccak_f1600": 10}
+    # Exhaustion at the first request has no stage and does no work.
+    assert counts.required(case(None), permutations) == {**nothing, "keccak_f1600": 0}
+    with pytest.raises(KeyError):
+        counts.required(case("unknown"), permutations)
+
+
+def test_campaign_counts_all_blocks_in_groups_of_six(monkeypatch, tmp_path):
+    worker, library = tmp_path / "worker", tmp_path / "library"
+    worker.write_bytes(b"program")
+    library.write_bytes(b"library")
+    program = image()
+    program.sha256 = counts.probe.digest(b"program")
+    monkeypatch.setattr(counts.worker_image.Image, "load", lambda path: program)
+    cases = [counts.probe.Case("one", b"e", None, (), 2, "admission_rejected", "context_size"),
+             counts.probe.Case("two", b"e", b"c", (), 0, "accepted", "complete")]
+    monkeypatch.setattr(counts, "fixture", lambda directory: ("s3-valid", {"seats": 3}, cases))
+    asked = []
+
+    def run(executable, counter, manifest, case, addresses, timeout):
+        asked.append((case.name, len(addresses)))
+        return armed_page(addresses), observed(case).supervisor_evidence
+
+    monkeypatch.setattr(counts, "run", run)
+    result = counts.campaign(worker, "accel", library, [Path("fixture")], 1)
+    total = len(counts.inventory(program, "accel"))
+    assert total > counts.SLOTS
+    assert [size for name, size in asked if name == "one"] == [counts.SLOTS, total - counts.SLOTS]
+    assert [len(row["counts"]) for row in result["cases"]] == [total, total]
+    assert result["cases"][0]["context_sha256"] is None and result["worker_sha256"] == program.sha256
+    assert result["schema"] == "parliament-ballot-site-counts-v2"
+    sites = counts.inventory(program, "accel")
+    for row, case in zip(result["cases"], cases, strict=True):
+        assert counts.verify_pages(row, sites, case) == {site.address: site.address % 7 for site in sites}
+    with pytest.raises(ValueError, match="duplicate campaign"):
+        counts.campaign(worker, "accel", library, [Path("fixture")] * 2, 1)
+    with pytest.raises(ValueError, match="missing fixtures"):
+        counts.campaign(worker, "accel", library, [], 1)
+    monkeypatch.setattr(counts, "fixture", lambda directory: ("s3-valid", {"seats": 3}, []))
+    with pytest.raises(ValueError, match="missing or duplicate"):
+        counts.campaign(worker, "accel", library, [Path("fixture")], 1)
+    monkeypatch.setattr(counts, "fixture", lambda directory: ("s3-valid", {"seats": 3}, cases))
+    program.sha256 = "another"
+    with pytest.raises(ValueError, match="worker changed"):
+        counts.campaign(worker, "accel", library, [Path("fixture")], 1)
+
+
+def test_run_refuses_a_second_observer_and_clears_its_environment(monkeypatch, tmp_path):
+    worker, library = tmp_path / "worker", tmp_path / "library"
+    worker.write_bytes(b"")
+    library.write_bytes(b"")
+    case = counts.probe.Case("one", b"envelope", b"context", ("--units", "0"), 0, "accepted", "complete")
+    manifest = {"network_id": "n", "body_instance_id": "b"}
+    seen = {}
+
+    def supervise(command, input_bytes, timeout):
+        seen.update(command=command, library=counts.os.environ["DYLD_INSERT_LIBRARIES"], length=input_bytes)
+        control = Path(counts.os.environ["SITE_COUNTER_FILE"])
+        raw = bytearray(control.read_bytes())
+        struct.pack_into("<Q", raw, 24, 9)
+        struct.pack_into("<Q", raw, 16 + 16 * counts.SLOTS, 1)
+        control.write_bytes(raw)
+        return observed(case)
+
+    monkeypatch.setattr(counts.probe, "supervisor", SimpleNamespace(run=supervise))
+    monkeypatch.delenv("DYLD_INSERT_LIBRARIES", raising=False)
+    monkeypatch.delenv("SITE_COUNTER_FILE", raising=False)
+    raw, child = counts.run(worker, library, manifest, case, [64], 1)
+    assert counts.read_page(raw, [64]) == {64: 9} and child == observed(case).supervisor_evidence
+    assert seen["command"][3:] == ["--network", "n", "--body", "b", "--units", "0"]
+    assert seen["length"] == 15 and seen["library"] == str(library.resolve())
+    assert "DYLD_INSERT_LIBRARIES" not in counts.os.environ and "SITE_COUNTER_FILE" not in counts.os.environ
+    monkeypatch.setenv("DYLD_INSERT_LIBRARIES", "other")
+    with pytest.raises(ValueError, match="another observer"):
+        counts.run(worker, library, manifest, case, [64], 1)

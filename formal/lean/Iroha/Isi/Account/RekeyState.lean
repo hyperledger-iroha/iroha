@@ -138,7 +138,7 @@ def membersLens : Lens State Members.State where
 def preflightView (w : World State) : World Preflight.State :=
   let s := w.fam
   ⟨w.ledger,w.authz,⟨s.sorafs,s.day,s.custody,s.bonds,s.historyKeys,s.dir.bindings,s.parliament,
-    s.receipts,s.privacy,s.dir.kaigi,s.leases,s.assetKeys,s.refs.lane,s.retained.monetary,
+    s.refs.referenda,s.receipts,s.privacy,s.dir.kaigi,s.leases,s.assetKeys,s.refs.lane,s.retained.monetary,
     s.typedCalls⟩⟩
 
 def spaceKey (k : Nat × String) : Alias.ScopeKey := (⟨k.1⟩,k.2)

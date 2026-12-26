@@ -1,0 +1,124 @@
+--- a/src/fri/mod.rs
++++ b/src/fri/mod.rs
+@@ -20,7 +20,7 @@
+ pub mod recursive_verifier;
+ pub mod structure;
+ pub(crate) mod leaf;
+-mod striped;
++pub mod striped;
+ pub(crate) mod validate_shape;
+ pub mod verifier;
+ pub mod witness_util;
+--- a/src/fri/recursive_verifier.rs
++++ b/src/fri/recursive_verifier.rs
+@@ -30,7 +30,7 @@
+ impl<F: RichField + Extendable<D>, const D: usize> CircuitBuilder<F, D> {
+     /// Computes P'(x^arity) from {P(x*g^i)}_(i=0..arity), where g is a `arity`-th root of unity
+     /// and P' is the FRI reduced polynomial.
+-    pub(crate) fn compute_evaluation(
++    pub fn compute_evaluation(
+         &mut self,
+         x: Target,
+         x_index_within_coset_bits: &[BoolTarget],
+@@ -99,7 +99,7 @@
+         );
+     }
+
+-    pub(crate) fn fri_verify_proof_of_work(
++    pub fn fri_verify_proof_of_work(
+         &mut self,
+         fri_pow_response: Target,
+         config: &FriConfig,
+--- a/src/fri/striped.rs
++++ b/src/fri/striped.rs
+@@ -173,7 +173,7 @@
+ // multiplier is x^(m/2) for the even half of its coset and its negative
+ // for the odd half. Both children's multipliers square to opposite values,
+ // so only the left child is used to recover the parent's multiplier.
+-fn coset_twiddles<F: RichField>(degree_log: usize, shift: F) -> Vec<F> {
++pub fn coset_twiddles<F: RichField>(degree_log: usize, shift: F) -> Vec<F> {
+     let n = 1usize << degree_log;
+     let mut roots = vec![F::ZERO; n];
+     if n > 1 {
+@@ -194,7 +194,7 @@
+ // Evaluate a(x) + x^(m/2) b(x) on the two child cosets. Splitting the
+ // exponent by its least significant bit first produces Merkle order.
+ // The shift is already in the multipliers shared by every column.
+-fn coset_fft_in_leaf_order<F: RichField>(values: &mut [F], roots: &[F]) {
++pub fn coset_fft_in_leaf_order<F: RichField>(values: &mut [F], roots: &[F]) {
+     debug_assert_eq!(values.len(), roots.len());
+     let mut len = values.len();
+     while len > 4 || len == 2 {
+--- a/src/plonk/mod.rs
++++ b/src/plonk/mod.rs
+@@ -15,7 +15,7 @@
+ pub mod prover;
+ pub mod tensor;
+ mod validate_shape;
+-pub(crate) mod vanishing_poly;
++pub mod vanishing_poly;
+ pub mod vars;
+ pub mod verifier;
+
+--- a/src/plonk/prover.rs
++++ b/src/plonk/prover.rs
+@@ -397,7 +397,7 @@
+ }
+
+ /// Compute the partial products used in the `Z` polynomials.
+-fn all_wires_permutation_partial_products<
++pub fn all_wires_permutation_partial_products<
+     F: RichField + Extendable<D>,
+     C: GenericConfig<D, F = F>,
+     const D: usize,
+@@ -641,7 +641,7 @@
+
+ const BATCH_SIZE: usize = 32;
+
+-fn compute_quotient_polys<
++pub fn compute_quotient_polys<
+     'a,
+     F: RichField + Extendable<D>,
+     C: GenericConfig<D, F = F>,
+--- a/src/plonk/tensor/circuit.rs
++++ b/src/plonk/tensor/circuit.rs
+@@ -21,7 +21,7 @@
+
+ type Ext<const D: usize> = ExtensionTarget<D>;
+
+-pub(crate) fn bind<F: RichField + Extendable<D>, H: AlgebraicHasher<F>, const D: usize>(
++pub fn bind<F: RichField + Extendable<D>, H: AlgebraicHasher<F>, const D: usize>(
+     b: &mut CircuitBuilder<F, D>,
+     transcript: &mut RecursiveChallenger<F, H, D>,
+     common: &CommonCircuitData<F, D>,
+--- a/src/plonk/tensor/mod.rs
++++ b/src/plonk/tensor/mod.rs
+@@ -23,7 +23,7 @@
+ };
+ use anyhow::{ensure, Result};
+
+-pub(crate) mod circuit;
++pub mod circuit;
+
+ const DOMAIN: &[u8] = b"KP/TENSOR/BASIS/1";
+ const BLOCKS: usize = 5;
+--- a/src/plonk/vanishing_poly.rs
++++ b/src/plonk/vanishing_poly.rs
+@@ -54,7 +54,7 @@
+ /// Evaluate the vanishing polynomial at `x`. In this context, the vanishing polynomial is a random
+ /// linear combination of gate constraints, plus some other terms relating to the permutation
+ /// argument. All such terms should vanish on `H`.
+-pub(crate) fn eval_vanishing_poly<F: RichField + Extendable<D>, const D: usize>(
++pub fn eval_vanishing_poly<F: RichField + Extendable<D>, const D: usize>(
+     common_data: &CommonCircuitData<F, D>,
+     x: F::Extension,
+     vars: EvaluationVars<F, D>,
+@@ -797,7 +797,7 @@
+ ///
+ /// Assumes `x != 1`; if `x` could be 1 then this is unsound. This is fine if `x` is a random
+ /// variable drawn from a sufficiently large domain.
+-pub(crate) fn eval_vanishing_poly_circuit<F: RichField + Extendable<D>, const D: usize>(
++pub fn eval_vanishing_poly_circuit<F: RichField + Extendable<D>, const D: usize>(
+     builder: &mut CircuitBuilder<F, D>,
+     common_data: &CommonCircuitData<F, D>,
+     x: ExtensionTarget<D>,

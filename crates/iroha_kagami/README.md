@@ -396,6 +396,13 @@ into the output directory.
   scripts emit only exact mode-`0600` process records and reject legacy
   pidfiles; `kagami sora-network validate-beacon-launch` validates one isolated
   post-DKG Taira peer launch for them
+- For a fresh Taira rehearsal, `--peers 4 --taira-max-validators 7` signs a
+  seven-seat global election ceiling while generating four founding validators.
+  The ceiling defaults to four and accepts 4, 7, 10, …, 31. Three additional
+  operators must still register, bond XOR and complete committee preparation.
+  The existing committee must certify activation before the new seats vote.
+  The flag applies only at genesis. Never regenerate an occupied network to
+  change its election ceiling.
 - Names its files like `kagami localnet generate` (`peerN.toml` beside the
   signed genesis artifacts), so `kagami docker` accepts either. Its validator
   configs are flat: they keep inline identities and explicit state paths
@@ -561,7 +568,7 @@ is appended and the private genesis is staged and signed. Existing transactions
 remain intact; duplicate participant registration and outputs that alias either
 source are rejected. Managed private preparation acquires and retains the selected
 parent's original G1/H2 under its authenticated release; reopening uses the same
-complete capsule and signed generation. Durable validator relaying remains open. `--config` uses the node configuration
+complete capsule and signed generation. `--config` uses the node configuration
 loader, including compiled profiles and the generated `data_dir` layout; its
 claimed genesis identity must still pass runtime validation.
 
@@ -578,7 +585,9 @@ original is terminal and never re-signed after a grant. Authorizing a distinct n
 attempt needs a separate owner/API that is not implemented here. Only the certified successful result is
 registration evidence; status alone is insufficient. Ordinary `kagami localnet up
 NAME` restarts the retained generation. Signing material stays runtime-only.
-This action does not implement Prepared/Decision relaying or qualify full H2.
+Configure the daemon's [native AMX relay](../../specs/native_amx_relay.md)
+separately for funded delivery in both directions and Global expiry.
+Registration alone does not qualify full H2.
 
 The one-line `genesis.expected_hash` output is the deployment trust root. It
 carries the exact signed header hash as one canonical checked NetworkId literal.

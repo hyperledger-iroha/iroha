@@ -59,17 +59,33 @@ fn qualify_test_inrou_service(
                 .expect("prepare modelled public discovery artifact");
         prepared.artifacts.push(discovery);
     }
-    let artifacts = distinct_prepared_sorafs_artifacts(prepared.artifacts.iter());
-    let receipt = expected_inrou_preseed_receipt(&config, &artifacts)
+    let output = test_inrou_preseed_receipt_output(root, label);
+    publish_test_inrou_qualification(&output, &config, &prepared.artifacts);
+    output
+}
+
+fn test_inrou_preseed_receipt_output(root: &Path, label: &str) -> PathBuf {
+    let directory = root.join(format!("{label}-inrou-qualification"));
+    iroha_fs::PrivateDirectory::open_or_create(&directory)
+        .expect("create private output directory before checking the preseed plan");
+    directory.join("qualification.json")
+}
+
+fn publish_test_inrou_qualification(
+    output: &Path,
+    config: &ValidatedInrouOperatorPreseed,
+    artifacts: &[PreparedSorafsArtifact],
+) {
+    let artifacts = distinct_prepared_sorafs_artifacts(artifacts.iter());
+    let receipt = expected_inrou_preseed_receipt(config, &artifacts)
         .expect("construct canonical modelled qualification");
     receipt.validate().expect("valid modelled qualification");
-    let directory_path = root.join(format!("{label}-inrou-qualification"));
-    let directory = iroha_fs::PrivateDirectory::open_or_create(&directory_path)
-        .expect("create native private qualification fixture directory");
+    let directory = iroha_fs::PrivateDirectory::open(output.parent().unwrap())
+        .expect("open native private qualification fixture directory");
     let bytes = json::to_vec(&receipt).expect("encode modelled qualification");
     directory
         .write_atomic(
-            "qualification.json",
+            output.file_name().unwrap(),
             &bytes,
             iroha_fs::PublishMode::CreateNew,
         )
@@ -77,7 +93,12 @@ fn qualify_test_inrou_service(
     directory
         .revalidate()
         .expect("qualification directory custody");
-    directory_path.join("qualification.json")
+    let stored =
+        read_inrou_preseed_qualification_file(output).expect("read exact private qualification");
+    assert!(
+        stored == bytes,
+        "modelled receipt changed during publication"
+    );
 }
 
 fn native_inrou_qualification_fixture()

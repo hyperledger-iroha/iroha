@@ -43,8 +43,10 @@ The authority is not a caller-selected set of four keys. At the manifest's
 ordered roster and proofs of possession pinned by the committed
 `SumeragiLaneRecord`. The record must bind the exact dataspace and incarnation,
 admit that global anchor (`active_from <= height < closing`, when closing),
-and contain exactly the V1 `f = 1` four-validator committee. Each supplied BLS
-proof of possession is verified and must equal its pinned native record.
+and contain exactly the V1 `f = 1` four-validator committee. A BLS-normal
+roster carries one proof of possession per validator; each is verified and must
+equal its pinned native record. An ML-DSA-65 roster carries none (see
+[Committee signature suites](#committee-signature-suites)).
 Physical lane catalogs and manifest registries grant no participant authority.
 Pool bootstrap, governance rotation and Prepare registration start new work, so
 they also require the same native incarnation to admit the committed global
@@ -270,13 +272,57 @@ V1 explicitly and are encoded with canonical Norito.
 
 The Prepare barrier, commit bundle, and receipt share the same two-level
 `PrivateSettlementAuthorityCatalogV1`. Its `rosters` contain route-free
-validator identities and aligned BLS proofs of possession, deduplicated in
+validator identities and, for a BLS-normal roster, aligned proofs of possession, deduplicated in
 canonical first-use order. `leg_roster_indices[i]` selects the roster for
 manifest leg `i`. A phase certificate's `authority_catalog_index` remains the
 logical manifest-leg ordinal, not the roster index. Before authority-digest or
 QC verification, validators combine that manifest leg's exact route and active
 lane incarnation with the selected roster to reconstruct the route-bound
 `PrivateSettlementCommitteeAuthorityV1`.
+
+### Committee signature suites
+
+A committee signs in the suite of its validators' consensus keys, and every
+roster is uniform: four BLS-normal keys or four ML-DSA-65 keys. A mixed roster,
+or any other algorithm, is refused. `PrivateSettlementMemberSignatureV1` and
+`PrivateSettlementQuorumSignatureV1` carry the suite as a tag, and a signature in
+a suite other than its roster's fails verification.
+
+| Suite | Member signature | Quorum signature | Roster proofs of possession |
+| --- | --- | --- | --- |
+| `bls_normal` | 96-byte G2 point | same-message aggregate of the three, 96 bytes | one per validator, verified |
+| `ml_dsa65` | 3,309-byte FIPS 204 ML-DSA-65 signature | the three signatures in ascending committee order, 9,927 bytes | none |
+
+ML-DSA-65 members sign `ML-DSA.Sign` deterministically (no hedging randomness)
+with the context string `iroha/private-settlement`, so a restarted member
+reproduces a recorded vote byte for byte
+(`iroha_crypto::mldsa_settlement`). The signed message is the same framed
+preimage as for BLS, `domain || le64(len) || canonical(body)`, where the domain
+ends in one zero byte. Signing and verification refuse a message unless its
+domain is one of the six purposes a committee member signs (ordinary and priced
+availability shares, ordinary and priced phase votes, and the two responder
+attestations) and `len` is exactly the length of a non-empty rest. An ML-DSA-65
+quorum verifies each of its three signatures against the member the signer
+bitmap selects; ML-DSA has no aggregation and no rogue-key attack, so the roster
+carries no proof of possession. Both suites refuse a roster that repeats a key.
+Lane committees are uniform by construction
+(`validate_autoscale_lane_committee_shape`), so a lane on ML-DSA validators
+settles with ML-DSA certificates and needs no separate key.
+
+The byte ceilings, not the 255-leg maximum, bound an ML-DSA-65 bundle. A 255-leg
+receipt of BLS committees is at most 1,725,407 bytes. An ML-DSA-65 receipt
+reaches the 4 MiB receipt ceiling after 101 legs when each leg has its own
+committee and after 163 when all legs share one; the Register reservation for
+sixteen signatures lowers both slightly. The SDK's 1 MiB round transcript holds
+102 ML-DSA-65 certificates, so a larger bundle fails in the availability round,
+before anything is registered on chain.
+
+Signature bytes, and the ML-KEM-768 half of a hybrid view key, are Norito byte
+vectors written raw (one wire byte per key or signature byte) of one exact
+width. The binary decoder and the JSON decoder (base64) refuse every other
+width, and so does every in-process constructor: the Rust fields are private, so
+no value of another width exists to be signed, hashed or sent. A fixed Norito
+array would frame each byte separately and roughly double these sizes.
 
 Reserved all-zero values, duplicate routes or state keys, noncanonical order,
 wrong ordinals, wrong participant bounds, expiry before/at authority context,
@@ -389,8 +435,25 @@ When honestly generated, one-time recipient/view keys reduce on-ledger account
 linkability. A proof is accepted only after native verification of the exact
 public statement.
 
+Settlement outputs are encrypted with the hybrid `IPH1` codec
+(`ivm_private_note::hybrid_wallet`). A one-time view key is an X25519 public
+key and an ML-KEM-768 encapsulation key (1,216 bytes); the recipient keeps a
+64-byte view secret, the X25519 secret followed by the seed of the ML-KEM key
+pair. The sender encapsulates to both halves through the `iroha_crypto::hybrid`
+combiner (HKDF-SHA3-256 over both shared secrets and the transcript), derives
+the note key from the combined secret, and seals the fixed-width note with
+XChaCha20-Poly1305. The ciphertext is `IPH1 || ML-KEM-768 ciphertext (1,088) ||
+nonce (24) || sealed note (196)`, 1,312 bytes; the envelope's ephemeral key is
+the X25519 half. Reading a note therefore requires breaking both X25519 and
+ML-KEM-768. The audit capsule keeps the ephemeral X25519 secret and the 32-byte
+ML-KEM encapsulation seed, so an auditor recomputes the exact encapsulation and
+authenticates the published bytes. Ordinary private-IVM notes (`IPS1`) keep the
+224-byte X25519 `IPNE` codec. The proved relation and the validators check only
+the public shape of a settlement ciphertext; authentication is recipient- and
+auditor-local.
+
 Every fixed encrypted output's public `recipient` identifier is derived from
-its authorized one-time output view key. The statement and delta require all
+its authorized one-time hybrid view key. The statement and delta require all
 three identifiers in one leg to be distinct. The complete Prepare barrier and
 receipt reject an identifier reused by any other leg. Before voting Prepare,
 each committee validator also rejects an identifier already present in
@@ -510,7 +573,7 @@ stride between the quotient blocks; the preceding paragraphs use `h` and `s` for
 the native trace root and its stride on the evaluation coset.
 The sole settlement profile is `IvmPrivateNoteFixed2In3OutMaskedQuotient`.
 Its public marked SHA-256 descriptor digest is
-`0d2a0fafe8ca7c5368fc146b56160386a7b618f24812c1f33514ce462fda8695`.
+`904cb6442b06e364d1881c89222e1ebec8177baadd6e65df8672a59d3c3da07b`.
 APZ1 retains four extension-field quotient openings per position and its
 2,527,280-byte frame. The relation-specific transcript profile binds the
 following decomposition before the first challenge.
@@ -661,9 +724,13 @@ class from its supplied policy; no caller argument, request field, node
 setting or default selects it. The single-key fixtures encode seven fixed-width
 account commitments and four signature entries. With one Ed25519 auditor the
 canonical capsules for `KiB16`, `KiB64` and `KiB256` occupy 18,004, 67,156
-and 263,764 bytes respectively. The ML-DSA-65 fixture fits `KiB64` and still
-seals to `KiB256` when its policy requires that class. Preflight sizes each
-actual authorized plaintext. Shared capsule validation,
+and 263,764 bytes respectively. Each of the three outputs carries its
+1,216-byte hybrid view key twice, in the output and in its authorization body,
+so the canonical Ed25519 leg is 11,450 bytes and fits `KiB16`. An ML-DSA-65
+payer, recipient or sponsor needs `KiB64` (52,775 bytes when all three are
+ML-DSA-65), and an all-ML-DSA-87 leg (68,442 bytes) needs `KiB256`; each still
+seals to a larger class when its policy requires that class. Preflight sizes
+each actual authorized plaintext. Shared capsule validation,
 `PrivateSettlementAuditCapsuleV1::validate_against(policy)`, checks in this
 order: the policy itself (its recomputed body digest), the version, the AAD
 binding (`AuditCapsuleBindingMismatch`), the class, which must equal
@@ -810,7 +877,7 @@ admission.
 The Rust production transport accepts a separately governed
 `PrivateSettlementCommitteeAuthorityV1` and contacts exactly four distinct
 endpoints in that authority's canonical validator order. Every auditor response
-carries a purpose-separated BLS attestation by the validator at its endpoint's
+carries a purpose-separated attestation, in the committee's suite, by the validator at its endpoint's
 roster index. The signed body binds the network, payload digest, authority
 digest (including route/incarnation and roster), complete restricted-view
 digest, exact lifecycle, node-authoritative height, and responder peer ID.
@@ -829,7 +896,7 @@ height advance permits a fresh local authorization pass, at most twice,
 before the single durable approval write. A rollback, rejection or continued
 movement fails closed. This never repeats the POST, write or signature.
 Each durable
-acknowledgement carries a separate purpose-separated BLS responder attestation
+acknowledgement carries a separate purpose-separated responder attestation in the committee's suite
 binding the network, exact signed approval digest, payload, authority/roster,
 complete acknowledgement view, lifecycle, node-authoritative height, and
 responder peer ID. The production client accepts only three unique
@@ -3583,10 +3650,10 @@ planted amount or asset. The carrier itself carries values of these kinds: each
 `PrivateSettlementDeltaV1` with `anchor_root`, `anchor_epoch`, `nullifiers`,
 `output_commitments` and `encrypted_outputs` (recipient, ephemeral key,
 commitment and ciphertext), and its Prepare and Commit
-`PrivateSettlementPhaseCertificateV1` with `aggregate_signature`
-(`crates/iroha_data_model/src/nexus/private_settlement.rs`, lines 580-616,
-4851-4859, 5060-5066 and 5092-5100, and
-`crates/iroha_data_model/src/privacy/credentials.rs:487-501`). These runs do not
+`PrivateSettlementPhaseCertificateV1` with its `quorum_signature` (a 96-byte
+BLS aggregate on these BLS committees; see `PrivateSettlementPhaseCertificateV1`
+in `crates/iroha_data_model/src/nexus/private_settlement.rs` and
+`crates/iroha_data_model/src/privacy/credentials.rs`). These runs do not
 establish that each snapshot leaf equals a carrier value.
 
 Open limitation of the product representation, which predates the harness and
@@ -3927,21 +3994,20 @@ original quorum and signed transport observations. The private wallet return tim
 the same origin. These exploratory observations are excluded from registered
 latency percentiles, throughput and release qualification.
 
-Both registered profiles register the source and recipient accounts in genesis.
-Before timing, the sponsor transfers one signed fee maximum in XOR to each
-source for its consent, then registers the asset and mints the scoped balance.
-Each step is a separate paid transaction. The reimbursement uses the first
-source's original consent. This keeps per-attempt fee mints out of genesis.
-With three participants, five generated network inputs, three universal
-entries and three domain batches fit the eleven-input bootstrap limit.
-This only addresses the input count. The mixed topology still requires
-restricted-home registration on a global root, which the
-[root scope rules](sumeragi.md) currently refuse. An all-public run cannot
-establish the registered result.
-Four and eight participants still require too many separate routes. At sixteen
-participants even the universal validator funding and stake entries exceed
-the remaining bootstrap capacity. These profiles need a bounded setup that
-preserves routing, funding, visibility and validator independence.
+Both matched profiles keep domain creation, domain transfers and the session's
+read permissions in genesis. Each attempt uses fresh accounts. Before timing,
+the sponsor registers each source and recipient, transfers one signed fee
+maximum in XOR to each source, registers its asset and mints its scoped balance.
+Each instruction uses a separate paid transaction. The reimbursement uses the
+first source's original consent. This keeps the account-registration gas for
+all attempts out of the same genesis block. The single-route control also
+registers both ends before funding.
+
+The builder checks signed bootstrap for two, three, four and eight participants,
+including eight attempts per session. Sixteen participants still exceed the
+eleven-input limit for validator funding and stake. The matched definitions
+have public homes in `universal` with balances in the participant data spaces.
+These cases do not qualify a restricted home on a global root.
 
 Each registered private attempt runs the public wallet operation once for all matched
 legs, including the three legs in the primary profile. It stages the funded wallet authorizations before the ready boundary.

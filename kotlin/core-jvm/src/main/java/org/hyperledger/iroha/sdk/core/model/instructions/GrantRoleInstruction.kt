@@ -37,15 +37,9 @@ class GrantRoleInstruction(
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): GrantRoleInstruction {
             return GrantRoleInstruction(
-                destinationAccountId = requireArg(arguments, "destination"),
-                roleId = requireArg(arguments, "role"),
+                destinationAccountId = arguments.requiredArgument("destination"),
+                roleId = arguments.requiredArgument("role"),
             )
-        }
-
-        private fun requireArg(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

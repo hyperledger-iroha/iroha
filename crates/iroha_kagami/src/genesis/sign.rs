@@ -2002,8 +2002,9 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
             static CONFIG_DIRECTORIES: RefCell<Vec<tempfile::TempDir>> = const { RefCell::new(Vec::new()) };
         }
         let directory = tempfile::tempdir().expect("create complete private config fixture");
-        let canonical = crate::secure_fs::prepare_empty_private_directory(directory.path())
-            .expect("prepare owner-only config fixture root");
+        let canonical =
+            crate::secure_fs::prepare_empty_private_directory(&directory.path().join("config"))
+                .expect("prepare owner-only config fixture root");
         table.insert("chain".to_owned(), manifest.chain_id().to_string().into());
         table.insert(
             "chain_discriminant".to_owned(),
@@ -5062,14 +5063,18 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         let configured_asset_id: AssetDefinitionId = crate::genesis::TAIRA_XOR_ASSET_DEFINITION_ID
             .parse()
             .expect("valid canonical asset id");
-        let bound_manifest = tempfile::NamedTempFile::new().expect("create bound manifest file");
+        // Keep the destination name without a writable handle that can block
+        // replacement of the staged manifest on Windows.
+        let bound_manifest = tempfile::NamedTempFile::new()
+            .expect("create bound manifest file")
+            .into_temp_path();
         let args = Args {
             genesis_file: with_test_authority_for_topology(
                 public_taira_alias_backed_npos_genesis_file(),
                 &peers,
             ),
             out_file: None,
-            bound_manifest_out: Some(bound_manifest.path().to_path_buf()),
+            bound_manifest_out: Some(bound_manifest.to_path_buf()),
             expected_hash_out: None,
             nexus_context_output: None,
             sccp_reset_history: None,
@@ -5088,7 +5093,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         writer.flush().expect("flush output");
         let bytes = writer.into_inner().expect("extract buffer");
         let block = decode_framed_signed_block(&bytes).expect("decode signed block");
-        let rebound = RawGenesisTransaction::from_path(bound_manifest.path())
+        let rebound = RawGenesisTransaction::from_path(&bound_manifest)
             .expect("parse config-bound Taira manifest");
         assert_eq!(
             rebound.chain_id(),
@@ -5560,24 +5565,8 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         // Deployment templates contain operator-owned secret paths. Materialize the exact
         // checked-in consensus policy with disposable fixture credentials and private custody.
         let key_pair = checked_genesis_sign_keypair();
-        let mut table = checked_in_consensus_config_table(&nexus_profile_config_path());
-        table["genesis"]
-            .as_table_mut()
-            .expect("fixture genesis config")
-            .insert(
-                "public_key".to_owned(),
-                toml::Value::String(key_pair.public_key().to_string()),
-            );
-        let mut config_file = tempfile::NamedTempFile::new().expect("private peer config fixture");
-        write!(
-            config_file,
-            "{}",
-            toml::to_string(&table).expect("encode policy fixture")
-        )
-        .expect("write private peer config fixture");
-        let config_path =
-            fs::canonicalize(config_file.path()).expect("canonical private config path");
-        let config = load_peer_config(&config_path).expect("load private policy fixture");
+        let profile = nexus_profile_config_path();
+        let config = checked_in_config(&profile);
         let _author_context =
             ChainDiscriminantGuard::enter(*config.common.chain_discriminant.value());
         let manifest = GenesisBuilder::new_without_executor(
@@ -5599,14 +5588,24 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         .with_consensus_mode(SumeragiConsensusMode::Permissioned)
         .with_consensus_meta()
         .expect("valid fixture consensus parameters");
-        let genesis_file = tempfile::NamedTempFile::new().expect("policy fixture genesis");
+        let config_path = runtime_test_peer_config(
+            checked_in_consensus_config_table(&profile),
+            &manifest,
+            &key_pair,
+        );
+        let private_config = load_peer_config(&config_path).expect("load private policy fixture");
+        ensure_peer_config_matches_manifest(&private_config, &manifest)
+            .expect("policy fixture matches the signing network");
+        let genesis_file = tempfile::NamedTempFile::new()
+            .expect("policy fixture genesis")
+            .into_temp_path();
         fs::write(
-            genesis_file.path(),
+            &genesis_file,
             norito::json::to_json_pretty(&manifest).unwrap(),
         )
         .expect("write policy fixture genesis");
         let args = Args {
-            genesis_file: genesis_file.path().to_path_buf(),
+            genesis_file: genesis_file.to_path_buf(),
             out_file: None,
             bound_manifest_out: None,
             expected_hash_out: None,

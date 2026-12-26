@@ -569,16 +569,19 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
     let profile_hash = SccpLcProfileCatalogV1::compiled()
         .profile_hash(network, 2)
         .unwrap();
-    for founded in [false, true] {
+    for foundation in [
+        None,
+        Some(crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap()),
+        Some(crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()),
+    ] {
+        let founded = foundation.is_some();
         let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
             config.genesis_parameters.push(Parameter::Custom(
                 sccp_operator::custom_parameter(&operator).unwrap(),
             ));
-            if founded {
-                config.genesis_parameters.push(Parameter::Custom(
-                    crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
-                ));
-            }
+            config
+                .genesis_parameters
+                .extend(foundation.map(Parameter::Custom));
         });
         let (chain, header) = with_successor_header(chain);
         let mut block = chain.state().block(header);

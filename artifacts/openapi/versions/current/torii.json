@@ -16451,6 +16451,265 @@
         ],
         "type": "object"
       },
+      "GovernanceAssetEscrowReadV1": {
+        "additionalProperties": false,
+        "description": "One escrow that the caller may read.",
+        "properties": {
+          "clock": {
+            "$ref": "#/components/schemas/GovernanceLedgerClockV1"
+          },
+          "escrow": {
+            "$ref": "#/components/schemas/GovernanceAssetEscrowRowV1"
+          },
+          "version": {
+            "const": 1,
+            "format": "uint16",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "clock",
+          "escrow"
+        ],
+        "type": "object"
+      },
+      "GovernanceAssetEscrowRowV1": {
+        "additionalProperties": false,
+        "description": "One asset escrow and what the next block accepts from the caller.",
+        "properties": {
+          "accepted_at_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "actions": {
+            "items": {
+              "enum": [
+                "ACCEPT_ASSET_ESCROW",
+                "MARK_ESCROW_PAYMENT_SENT",
+                "RELEASE_ASSET_ESCROW",
+                "CANCEL_ASSET_ESCROW",
+                "OPEN_ESCROW_DISPUTE",
+                "RESOLVE_ESCROW_DISPUTE"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "amount": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "asset_definition_id": {
+            "description": "Canonical Base58 asset definition ID.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "buyer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "caller_role": {
+            "anyOf": [
+              {
+                "enum": [
+                  "SELLER",
+                  "BUYER"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "closed_at_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "condition_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_at_ms": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "custody": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "disputed_at_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "escrow_id": {
+            "$ref": "#/components/schemas/Hash"
+          },
+          "evidence_hashes": {
+            "items": {
+              "$ref": "#/components/schemas/Hash"
+            },
+            "type": "array"
+          },
+          "expires_at_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "enum": [
+              "MARKETPLACE",
+              "LOCK",
+              "CONDITIONAL"
+            ],
+            "type": "string"
+          },
+          "payment_sent_at_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "release_authority": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "remaining_amount": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "resolution": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceEscrowResolutionV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seller": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "status": {
+            "enum": [
+              "OPEN",
+              "ACCEPTED",
+              "PAYMENT_SENT",
+              "DISPUTED",
+              "RELEASED",
+              "CANCELLED",
+              "RESOLVED",
+              "LOCKED",
+              "DRAWN_DOWN",
+              "EXPIRED"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "escrow_id",
+          "kind",
+          "status",
+          "seller",
+          "buyer",
+          "asset_definition_id",
+          "amount",
+          "remaining_amount",
+          "custody",
+          "release_authority",
+          "expires_at_ms",
+          "condition_count",
+          "evidence_hashes",
+          "created_at_ms",
+          "accepted_at_ms",
+          "payment_sent_at_ms",
+          "disputed_at_ms",
+          "closed_at_ms",
+          "resolution",
+          "caller_role",
+          "actions"
+        ],
+        "type": "object"
+      },
+      "GovernanceAssetEscrowsPageV1": {
+        "additionalProperties": false,
+        "description": "One page of the caller's escrows in ascending ID order.",
+        "properties": {
+          "clock": {
+            "$ref": "#/components/schemas/GovernanceLedgerClockV1"
+          },
+          "escrows": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceAssetEscrowRowV1"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "description": "Opaque continuation token of the same list, or null on the last page.",
+                "maxLength": 272,
+                "minLength": 18,
+                "pattern": "^(?:[0-9a-f]{2})+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "const": 1,
+            "format": "uint16",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "clock",
+          "escrows",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
       "GovernanceAtWindowV1": {
         "additionalProperties": false,
         "description": "Inclusive governance block-height window. The lower bound must not exceed the upper bound.",
@@ -16471,6 +16730,59 @@
         "required": [
           "lower",
           "upper"
+        ],
+        "type": "object"
+      },
+      "GovernanceBallotAdviceV1": {
+        "additionalProperties": false,
+        "description": "What the next block accepts from the caller. Exactly one of action and refusal is non-null.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "CAST_PLAIN_BALLOT",
+                  "UPDATE_PLAIN_CONVICTION"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "minimum_amount": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "minimum_duration_blocks": {
+            "description": "Shortest lock that the next block accepts. It can fall from block to block, and nothing is accepted before the opening. In a CITIZEN referendum the longest lock is the largest of conviction_step_blocks, (max_conviction - 1) * conviction_step_blocks, end_height - start_height and, for an update, the duration of the replaced ballot. It is the same in every block.",
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "refusal": {
+            "anyOf": [
+              {
+                "enum": [
+                  "PLAIN_VOTING_DISABLED",
+                  "NOT_OPEN_YET",
+                  "CLOSED",
+                  "CITIZENSHIP_REQUIRED",
+                  "BALLOT_PERMISSION_REQUIRED",
+                  "BALLOT_SLASHED",
+                  "BALLOT_CAPACITY_REACHED"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "refusal",
+          "minimum_amount",
+          "minimum_duration_blocks"
         ],
         "type": "object"
       },
@@ -16600,6 +16912,50 @@
         ],
         "type": "object"
       },
+      "GovernanceBondBlockerV1": {
+        "additionalProperties": false,
+        "description": "One reason why the citizenship bond stays in custody. OPEN_REFERENDUM_PROPOSAL: the caller's own citizen referendum has not closed. OPEN_REFERENDUM_BALLOT: the caller has a ballot in a referendum that has not closed. These two name the referendum, and the others name the attempt that refers to the caller.",
+        "properties": {
+          "code": {
+            "enum": [
+              "OPEN_REFERENDUM_PROPOSAL",
+              "OPEN_REFERENDUM_BALLOT",
+              "PARLIAMENT_ATTEMPT",
+              "ANONYMOUS_PARLIAMENT_ATTEMPT"
+            ],
+            "type": "string"
+          },
+          "governance_attempt_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "referendum_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_~-][A-Za-z0-9._~-]{0,127}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "referendum_id",
+          "governance_attempt_id"
+        ],
+        "type": "object"
+      },
       "GovernanceCanonicalAccountIdV1": {
         "description": "Exact canonical domainless I105 AccountId. Runtime admission verifies the complete I105 alphabet, checksum, controller encoding, and byte-for-byte canonical re-rendering; aliases and noncanonical spellings are rejected.",
         "minLength": 1,
@@ -16725,6 +17081,163 @@
         ],
         "type": "object"
       },
+      "GovernanceCitizenshipReleaseV1": {
+        "additionalProperties": false,
+        "description": "Whether the next block releases the caller's citizenship bond.",
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "blockers": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceBondBlockerV1"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "blockers_truncated": {
+            "type": "boolean"
+          },
+          "bonded_amount": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Quantity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "clock": {
+            "$ref": "#/components/schemas/GovernanceLedgerClockV1"
+          },
+          "is_citizen": {
+            "type": "boolean"
+          },
+          "releasable": {
+            "type": "boolean"
+          },
+          "version": {
+            "const": 1,
+            "format": "uint16",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "clock",
+          "account_id",
+          "is_citizen",
+          "bonded_amount",
+          "releasable",
+          "blockers",
+          "blockers_truncated"
+        ],
+        "type": "object"
+      },
+      "GovernanceCourtDocketPageV1": {
+        "additionalProperties": false,
+        "description": "One page of the court docket in ascending escrow ID order.",
+        "properties": {
+          "clock": {
+            "$ref": "#/components/schemas/GovernanceLedgerClockV1"
+          },
+          "disputes": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceAssetEscrowRowV1"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "description": "Opaque continuation token of the same list, or null on the last page.",
+                "maxLength": 272,
+                "minLength": 18,
+                "pattern": "^(?:[0-9a-f]{2})+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "DISPUTED",
+              "RESOLVED"
+            ],
+            "type": "string"
+          },
+          "version": {
+            "const": 1,
+            "format": "uint16",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "clock",
+          "status",
+          "disputes",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "GovernanceEscrowResolutionV1": {
+        "additionalProperties": false,
+        "description": "Decision of the court in one escrow.",
+        "properties": {
+          "buyer_amount": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "evidence_hashes": {
+            "items": {
+              "$ref": "#/components/schemas/Hash"
+            },
+            "type": "array"
+          },
+          "resolved_at_ms": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "resolver": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "seller_amount": {
+            "$ref": "#/components/schemas/Quantity"
+          }
+        },
+        "required": [
+          "resolver",
+          "buyer_amount",
+          "seller_amount",
+          "evidence_hashes",
+          "resolved_at_ms"
+        ],
+        "type": "object"
+      },
+      "GovernanceLedgerClockV1": {
+        "additionalProperties": false,
+        "description": "Committed ledger time behind one answer. The target block time is a parameter, not a promise.",
+        "properties": {
+          "current_block_timestamp_ms": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "current_height": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "target_block_time_ms": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          }
+        },
+        "required": [
+          "current_height",
+          "current_block_timestamp_ms",
+          "target_block_time_ms"
+        ],
+        "type": "object"
+      },
       "GovernanceManifestProvenanceV1": {
         "additionalProperties": false,
         "description": "Public signature metadata binding the proposed contract manifest to its signer.",
@@ -16741,6 +17254,44 @@
         "required": [
           "signer",
           "signature"
+        ],
+        "type": "object"
+      },
+      "GovernanceOwnBallotV1": {
+        "additionalProperties": false,
+        "description": "The caller's retained ballot.",
+        "properties": {
+          "amount": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "direction": {
+            "enum": [
+              "AYE",
+              "NAY",
+              "ABSTAIN"
+            ],
+            "type": "string"
+          },
+          "duration_blocks": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "expiry_height": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "slashed": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "weight": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          }
+        },
+        "required": [
+          "direction",
+          "amount",
+          "slashed",
+          "duration_blocks",
+          "expiry_height",
+          "weight"
         ],
         "type": "object"
       },
@@ -17119,6 +17670,131 @@
         ],
         "type": "object"
       },
+      "GovernanceParliamentAttemptRowV1": {
+        "additionalProperties": false,
+        "description": "One Parliament attempt and the caller's place in it. It never names another member.",
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceParliamentMemberActionV1"
+            },
+            "type": "array"
+          },
+          "bodies": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceParliamentBodyRowV1"
+            },
+            "type": "array"
+          },
+          "governance_attempt_id": {
+            "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+          },
+          "own_invitations": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceParliamentOwnInvitationV1"
+            },
+            "type": "array"
+          },
+          "own_seats": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceParliamentOwnSeatV1"
+            },
+            "type": "array"
+          },
+          "proposal_content_id": {
+            "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+          },
+          "proposal_kind": {
+            "enum": [
+              "DEPLOY_CONTRACT",
+              "RUNTIME_UPGRADE",
+              "SCCP_ROUTE_GOVERNANCE",
+              "VALIDATION_FEE_POLICY",
+              "VALIDATION_FEE_PAYOUT_LIFECYCLE",
+              "MUSUBI_REGISTRY_GOVERNANCE",
+              "SORAFS_PROVIDER_GOVERNANCE",
+              "CONTRACT_LIFECYCLE_GOVERNANCE",
+              "CONTRACT_EMERGENCY_HOLD",
+              "GLOBAL_DATA_TRIGGER_PERMISSION_GOVERNANCE",
+              "SORAFS_AUTHORITY"
+            ],
+            "type": "string"
+          },
+          "proposer": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "risk_tier": {
+            "enum": [
+              "ROUTINE",
+              "STANDARD",
+              "CONSTITUTIONAL",
+              "EMERGENCY"
+            ],
+            "type": "string"
+          },
+          "sequence": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stage": {
+            "enum": [
+              "QUALIFICATION",
+              "RULES",
+              "AGENDA",
+              "INTEREST",
+              "REVIEW",
+              "COORDINATION",
+              "MPC",
+              "FMA",
+              "OVERSIGHT",
+              "POLICY_JURY",
+              "CONFIRMATION_JURY",
+              "CERTIFICATION",
+              "ENACTMENT"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "ACTIVE",
+              "CERTIFIED",
+              "REJECTED",
+              "ENACTED",
+              "SUPERSEDED",
+              "EXECUTION_FAILED"
+            ],
+            "type": "string"
+          },
+          "terminal_height": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "governance_attempt_id",
+          "proposal_content_id",
+          "proposal_kind",
+          "proposer",
+          "sequence",
+          "risk_tier",
+          "stage",
+          "status",
+          "terminal_height",
+          "bodies",
+          "own_seats",
+          "own_invitations",
+          "actions"
+        ],
+        "type": "object"
+      },
       "GovernanceParliamentAttemptStatusV1": {
         "oneOf": [
           {
@@ -17200,6 +17876,48 @@
             "type": "object"
           }
         ]
+      },
+      "GovernanceParliamentAttemptsPageV1": {
+        "additionalProperties": false,
+        "description": "One page of Parliament attempts in ascending ID order.",
+        "properties": {
+          "attempts": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceParliamentAttemptRowV1"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "clock": {
+            "$ref": "#/components/schemas/GovernanceLedgerClockV1"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "description": "Opaque continuation token of the same list, or null on the last page.",
+                "maxLength": 272,
+                "minLength": 18,
+                "pattern": "^(?:[0-9a-f]{2})+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "const": 1,
+            "format": "uint16",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "clock",
+          "attempts",
+          "next_cursor"
+        ],
+        "type": "object"
       },
       "GovernanceParliamentBallotAttemptPayloadV1": {
         "additionalProperties": false,
@@ -17640,6 +18358,70 @@
             "type": "object"
           }
         ]
+      },
+      "GovernanceParliamentBodyRowV1": {
+        "additionalProperties": false,
+        "description": "One required body. body_status is null before a body is seated.",
+        "properties": {
+          "body": {
+            "$ref": "#/components/schemas/GovernanceParliamentBodyV1"
+          },
+          "body_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "AWAITING_SORTITION",
+                  "ACCEPTING_INVITATIONS",
+                  "ROSTER_SEALED",
+                  "DELIBERATING",
+                  "BALLOTING",
+                  "APPROVED",
+                  "REJECTED",
+                  "NO_QUORUM",
+                  "NO_RESULT",
+                  "SUPERSEDED"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision_mode": {
+            "enum": [
+              "PUBLIC_FINDING",
+              "HIDDEN_BINDING_BALLOT"
+            ],
+            "type": "string"
+          },
+          "deliberation_phase": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ORIENTATION",
+                  "EVIDENCE",
+                  "QUESTIONS",
+                  "RESPONSES",
+                  "DELIBERATION",
+                  "REFLECTION",
+                  "VOTE"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "body",
+          "decision_mode",
+          "body_status",
+          "deliberation_phase"
+        ],
+        "type": "object"
       },
       "GovernanceParliamentBodyStateProjectionV1": {
         "additionalProperties": false,
@@ -18584,6 +19366,85 @@
           }
         ]
       },
+      "GovernanceParliamentMemberActionV1": {
+        "additionalProperties": false,
+        "description": "A transition that the next block accepts from the caller, with the IDs that it needs.",
+        "properties": {
+          "assignment_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ballot_attempt_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "body": {
+            "$ref": "#/components/schemas/GovernanceParliamentBodyV1"
+          },
+          "body_instance_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "deadline_height": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "election_attempt_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "enum": [
+              "RECORD_INVITATION_RESPONSE",
+              "RECORD_ATTEMPT_ABSENCE",
+              "ENDORSE_PUBLIC_FINDING",
+              "REGISTER_BALLOT_PARTICIPANT",
+              "RECORD_BALLOT_DROPOUT"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "body",
+          "election_attempt_id",
+          "body_instance_id",
+          "assignment_id",
+          "ballot_attempt_id",
+          "deadline_height"
+        ],
+        "type": "object"
+      },
       "GovernanceParliamentNoResultKindV1": {
         "oneOf": [
           {
@@ -18717,6 +19578,93 @@
             "type": "object"
           }
         ]
+      },
+      "GovernanceParliamentOwnInvitationV1": {
+        "additionalProperties": false,
+        "description": "An invitation of the caller.",
+        "properties": {
+          "body": {
+            "$ref": "#/components/schemas/GovernanceParliamentBodyV1"
+          },
+          "close_height": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "election_attempt_id": {
+            "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+          },
+          "rank": {
+            "enum": [
+              "PRIMARY",
+              "ALTERNATE"
+            ],
+            "type": "string"
+          },
+          "response": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ACCEPTED",
+                  "DECLINED"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "body",
+          "election_attempt_id",
+          "rank",
+          "response",
+          "close_height"
+        ],
+        "type": "object"
+      },
+      "GovernanceParliamentOwnSeatV1": {
+        "additionalProperties": false,
+        "description": "A seat of the caller.",
+        "properties": {
+          "absent": {
+            "type": "boolean"
+          },
+          "assignment_id": {
+            "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+          },
+          "body": {
+            "$ref": "#/components/schemas/GovernanceParliamentBodyV1"
+          },
+          "body_instance_id": {
+            "$ref": "#/components/schemas/GovernanceParliamentIdentifier32V1"
+          },
+          "endorsed_result_root": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceParliamentDigest32V1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "body",
+          "body_instance_id",
+          "assignment_id",
+          "absent",
+          "endorsed_result_root"
+        ],
+        "type": "object"
       },
       "GovernanceParliamentProposalKindV1": {
         "description": "Closed first-release Parliament proposal union. Each payload is decoded by the named canonical Norito proposal type.",
@@ -21085,6 +22033,371 @@
         },
         "required": [
           "namespaces"
+        ],
+        "type": "object"
+      },
+      "GovernanceReferendaPageV1": {
+        "additionalProperties": false,
+        "description": "One page of standalone referenda in ascending ID order.",
+        "properties": {
+          "clock": {
+            "$ref": "#/components/schemas/GovernanceLedgerClockV1"
+          },
+          "creation": {
+            "$ref": "#/components/schemas/GovernanceReferendumCreationV1"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "description": "Opaque continuation token of the same list, or null on the last page.",
+                "maxLength": 272,
+                "minLength": 18,
+                "pattern": "^(?:[0-9a-f]{2})+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "referenda": {
+            "items": {
+              "$ref": "#/components/schemas/GovernanceReferendumRowV1"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "version": {
+            "const": 1,
+            "format": "uint16",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "clock",
+          "creation",
+          "referenda",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "GovernanceReferendumCreationV1": {
+        "additionalProperties": false,
+        "description": "Limits for a citizen referendum created in the next block. refusal is null exactly when available is true.",
+        "properties": {
+          "active_referendum_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_~-][A-Za-z0-9._~-]{0,127}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "earliest_start_height": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "latest_start_height": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "maximum_window_blocks": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "minimum_window_blocks": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "question_max_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refusal": {
+            "anyOf": [
+              {
+                "enum": [
+                  "FEATURE_NOT_ACTIVE",
+                  "PLAIN_VOTING_DISABLED",
+                  "CITIZENSHIP_REQUIRED",
+                  "ACTIVE_REFERENDUM_EXISTS"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title_max_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "available",
+          "refusal",
+          "active_referendum_id",
+          "earliest_start_height",
+          "latest_start_height",
+          "minimum_window_blocks",
+          "maximum_window_blocks",
+          "title_max_bytes",
+          "question_max_bytes"
+        ],
+        "type": "object"
+      },
+      "GovernanceReferendumDecisionV1": {
+        "additionalProperties": false,
+        "description": "Decision recorded when the referendum closed. It executes nothing by itself.",
+        "properties": {
+          "abstain": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "approve": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "approved": {
+            "type": "boolean"
+          },
+          "reject": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          }
+        },
+        "required": [
+          "approve",
+          "reject",
+          "abstain",
+          "approved"
+        ],
+        "type": "object"
+      },
+      "GovernanceReferendumPolicyV1": {
+        "additionalProperties": false,
+        "description": "Public voting policy frozen when the referendum was created.",
+        "properties": {
+          "approval_threshold_denominator": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "approval_threshold_numerator": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "asset_definition_id": {
+            "description": "Canonical Base58 asset definition ID.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "asset_scale": {
+            "maximum": 28,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bond_escrow_account": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "conviction_step_blocks": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "max_conviction": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "minimum_bond": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "minimum_turnout": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "slash_receiver_account": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          }
+        },
+        "required": [
+          "asset_definition_id",
+          "asset_scale",
+          "conviction_step_blocks",
+          "max_conviction",
+          "approval_threshold_numerator",
+          "approval_threshold_denominator",
+          "minimum_turnout",
+          "minimum_bond",
+          "bond_escrow_account",
+          "slash_receiver_account"
+        ],
+        "type": "object"
+      },
+      "GovernanceReferendumProposalV1": {
+        "additionalProperties": false,
+        "description": "Author and words of a citizen referendum.",
+        "properties": {
+          "created_at_height": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "details_digest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proposer": {
+            "$ref": "#/components/schemas/GovernanceCanonicalAccountIdV1"
+          },
+          "question": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposer",
+          "title",
+          "question",
+          "details_digest",
+          "created_at_height"
+        ],
+        "type": "object"
+      },
+      "GovernanceReferendumRowV1": {
+        "additionalProperties": false,
+        "description": "One standalone referendum and the caller's place in it.",
+        "properties": {
+          "ballot": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceBallotAdviceV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceReferendumDecisionV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "end_height": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "mode": {
+            "enum": [
+              "PLAIN",
+              "ZK"
+            ],
+            "type": "string"
+          },
+          "origin": {
+            "enum": [
+              "CITIZEN",
+              "STANDALONE"
+            ],
+            "type": "string"
+          },
+          "own_ballot": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceOwnBallotV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceReferendumPolicyV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GovernanceReferendumProposalV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "referendum_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_~-][A-Za-z0-9._~-]{0,127}$",
+            "type": "string"
+          },
+          "start_height": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "status": {
+            "enum": [
+              "PROPOSED",
+              "OPEN",
+              "CLOSED"
+            ],
+            "type": "string"
+          },
+          "tally": {
+            "$ref": "#/components/schemas/GovernanceReferendumTallyV1"
+          }
+        },
+        "required": [
+          "referendum_id",
+          "origin",
+          "mode",
+          "status",
+          "start_height",
+          "end_height",
+          "proposal",
+          "policy",
+          "tally",
+          "decision",
+          "own_ballot",
+          "ballot"
+        ],
+        "type": "object"
+      },
+      "GovernanceReferendumTallyV1": {
+        "additionalProperties": false,
+        "description": "Weights so far, or the final ones after closing.",
+        "properties": {
+          "abstain": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "approve": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "ballots": {
+            "$ref": "#/components/schemas/ValidationFeeDecimalU64StringV1"
+          },
+          "reject": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          }
+        },
+        "required": [
+          "approve",
+          "reject",
+          "abstain",
+          "ballots"
         ],
         "type": "object"
       },
@@ -39276,7 +40589,7 @@
             "type": "array"
           },
           "metadata": {
-            "description": "A third-party stake share records the same delegation_limit_xor_minor and operator_commission_bps signed at registration. Self-stake metadata does not change the validator's terms.",
+            "description": "Each nominator signs the operator_commission_bps fixed at registration. Self-stake metadata does not change the registered commission.",
             "type": "object"
           },
           "pending_unbonds": {
@@ -39452,26 +40765,11 @@
             "type": "integer"
           },
           "metadata": {
-            "dependentRequired": {
-              "delegation_limit_xor_minor": [
-                "operator_commission_bps"
-              ],
-              "operator_commission_bps": [
-                "delegation_limit_xor_minor"
-              ]
-            },
-            "description": "Omitting both delegation terms permits self-stake only. Both terms are fixed for this registration. Each nominator must sign the exact pair as unsigned JSON integers.",
+            "description": "Omit operator_commission_bps for self-stake only. An explicit rate, including zero, accepts nominations without an amount limit. Each nominator must sign the registered rate.",
             "properties": {
-              "delegation_limit_xor_minor": {
-                "description": "Maximum third-party principal including pending withdrawals, in billionths of XOR. Preserve the exact integer when signing.",
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 1,
-                "type": "integer"
-              },
               "operator_commission_bps": {
-                "description": "Basis points of each historical cohort's gross reward paid to the operator before dividing the remainder by stake.",
-                "maximum": 9999,
+                "description": "Commission in basis points. At 10000 the operator receives the entire service reward and nominators receive zero.",
+                "maximum": 10000,
                 "minimum": 0,
                 "type": "integer"
               }
@@ -68734,6 +70032,7 @@
                 "schema": {
                   "enum": [
                     "alias_auth_invalid",
+                    "canonical_account_not_registered",
                     "canonical_authentication_invalid",
                     "canonical_authentication_required"
                   ],
@@ -68924,6 +70223,7 @@
                 "description": "Stable code returned when canonical request authentication is absent or invalid.",
                 "schema": {
                   "enum": [
+                    "canonical_account_not_registered",
                     "canonical_authentication_invalid",
                     "canonical_authentication_required"
                   ],
@@ -86720,6 +88020,184 @@
         "x-iroha-tool-effect": "read"
       }
     },
+    "/v1/gov/citizenship/release": {
+      "get": {
+        "description": "Read the caller's bond and every reason, up to 50, why the next block would refuse to release it.",
+        "operationId": "governanceCitizenshipReleaseV1",
+        "parameters": [
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce/public-key proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GovernanceCitizenshipReleaseV1"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "An unknown query parameter.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Read whether the caller's citizenship bond can be released.",
+        "tags": [
+          "Governance"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "governance.citizenship.release"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
     "/v1/gov/contracts/{contract_address}": {
       "get": {
         "description": "Read the active address binding only after independently verifying the stored artifact, signed manifest, ABI hash, consensus-persisted subject, and sorted unique public entrypoints. Canonical account request signing is required. Incomplete or substituted active state fails closed.",
@@ -87036,6 +88514,670 @@
         "x-iroha-tool-effect": "read"
       }
     },
+    "/v1/gov/court/disputes": {
+      "get": {
+        "description": "List disputed or resolved escrows, with evidence hashes and resolution, for holders of CanResolveEscrowDispute.",
+        "operationId": "governanceCourtDisputesListV1",
+        "parameters": [
+          {
+            "description": "Status to list (default DISPUTED).",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "default": "DISPUTED",
+              "enum": [
+                "DISPUTED",
+                "RESOLVED"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "next_cursor of the preceding page of the same list.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 272,
+              "minLength": 18,
+              "pattern": "^(?:[0-9a-f]{2})+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows to return (default 25; maximum 50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce/public-key proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GovernanceCourtDocketPageV1"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "invalid_status, invalid_limit, invalid_cursor, or an unknown query parameter.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "court_permission_required.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "List the court docket.",
+        "tags": [
+          "Governance"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "governance.court.dispute.list"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/gov/escrows": {
+      "get": {
+        "description": "List the escrows in which the caller is the seller or the buyer.",
+        "operationId": "governanceAssetEscrowsListV1",
+        "parameters": [
+          {
+            "description": "next_cursor of the preceding page of the same list.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 272,
+              "minLength": 18,
+              "pattern": "^(?:[0-9a-f]{2})+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows to return (default 25; maximum 50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce/public-key proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GovernanceAssetEscrowsPageV1"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "invalid_limit, invalid_cursor, or an unknown query parameter.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "List the caller's asset escrows.",
+        "tags": [
+          "Governance"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "governance.escrow.list"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/gov/escrows/{escrow_id}": {
+      "get": {
+        "description": "Read an escrow as its seller or buyer, a disputed or resolved one as a holder of CanResolveEscrowDispute, or an open marketplace offer as any account.",
+        "operationId": "governanceAssetEscrowReadV1",
+        "parameters": [
+          {
+            "description": "The 64 hexadecimal characters of the escrow hash, in lowercase.",
+            "in": "path",
+            "name": "escrow_id",
+            "required": true,
+            "schema": {
+              "maxLength": 64,
+              "minLength": 64,
+              "pattern": "^[0-9a-f]{63}[13579bdf]$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce/public-key proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GovernanceAssetEscrowReadV1"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "invalid_escrow_id, or an unknown query parameter.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "escrow_not_found: no such escrow, or one that the caller may not read.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "Read one asset escrow.",
+        "tags": [
+          "Governance"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "governance.escrow.read"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
     "/v1/gov/locks/{rid}": {
       "get": {
         "description": "Fetch governance lock records by referendum id.",
@@ -87193,6 +89335,208 @@
           "authentication": "canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "governance.lock.list"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/gov/parliament/attempts": {
+      "get": {
+        "description": "List Parliament attempts with the caller's own seats, invitations and currently legal member actions. No field names another member.",
+        "operationId": "governanceParliamentAttemptsListV1",
+        "parameters": [
+          {
+            "description": "next_cursor of the preceding page of the same list.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 272,
+              "minLength": 18,
+              "pattern": "^(?:[0-9a-f]{2})+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows to return (default 25; maximum 50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce/public-key proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GovernanceParliamentAttemptsPageV1"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "invalid_limit, invalid_cursor, or an unknown query parameter.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "List Parliament attempts.",
+        "tags": [
+          "Governance"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "governance.parliament.attempt.list"
         },
         "x-iroha-tool-effect": "read"
       }
@@ -88578,6 +90922,208 @@
           "stableRouteId": "operator.governance.protected_namespaces.update"
         },
         "x-iroha-tool-effect": "operator"
+      }
+    },
+    "/v1/gov/referenda": {
+      "get": {
+        "description": "List standalone referenda with their frozen policy, tally and decision, the caller's own ballot, and what the next block accepts from the caller. Typed Parliament proposals are not listed.",
+        "operationId": "governanceReferendaListV1",
+        "parameters": [
+          {
+            "description": "next_cursor of the preceding page of the same list.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 272,
+              "minLength": 18,
+              "pattern": "^(?:[0-9a-f]{2})+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows to return (default 25; maximum 50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
+            "in": "header",
+            "name": "X-Iroha-Account",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 signature over the canonical method, path, sorted query, body hash, timestamp, and nonce. Must be supplied together with X-Iroha-Account, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key; mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Signature",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Unix timestamp in milliseconds bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Timestamp-Ms",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Fresh caller-chosen nonce bound into X-Iroha-Signature. Required for signature authentication and mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Nonce",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Base64 canonical Norito multisig witness. This is an alternative to the signature/timestamp/nonce/public-key proof set and may identify its subject when X-Iroha-Account is omitted.",
+            "in": "header",
+            "name": "X-Iroha-Witness",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Canonical padded-base64 public-key bytes of the signer, without an algorithm tag. Required with X-Iroha-Signature; Torii refuses the request unless it is the key that authenticates X-Iroha-Account. Mutually exclusive with X-Iroha-Witness.",
+            "in": "header",
+            "name": "X-Iroha-Public-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GovernanceReferendaPageV1"
+                }
+              }
+            },
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "invalid_limit, invalid_cursor, or an unknown query parameter.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Canonical authentication headers selecting the private response.",
+                "required": true,
+                "schema": {
+                  "const": "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, X-Iroha-Witness, X-Iroha-Public-Key",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          }
+        ],
+        "summary": "List standalone referenda.",
+        "tags": [
+          "Governance"
+        ],
+        "x-iroha-canonical-auth-v1": {
+          "body_hash_bound": true,
+          "exact_request_target": true,
+          "modes": [
+            {
+              "forbidden_headers": [
+                "X-Iroha-Witness"
+              ],
+              "kind": "single_signature",
+              "optional_headers": [],
+              "required_headers": [
+                "X-Iroha-Account",
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ]
+            },
+            {
+              "forbidden_headers": [
+                "X-Iroha-Signature",
+                "X-Iroha-Timestamp-Ms",
+                "X-Iroha-Nonce",
+                "X-Iroha-Public-Key"
+              ],
+              "kind": "multisig_witness",
+              "optional_headers": [
+                "X-Iroha-Account"
+              ],
+              "required_headers": [
+                "X-Iroha-Witness"
+              ]
+            }
+          ]
+        },
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "governance.referendum.list"
+        },
+        "x-iroha-tool-effect": "read"
       }
     },
     "/v1/gov/referenda/{id}": {
@@ -108941,6 +111487,7 @@
                 "schema": {
                   "enum": [
                     "alias_auth_invalid",
+                    "canonical_account_not_registered",
                     "canonical_authentication_invalid",
                     "canonical_authentication_required"
                   ],
@@ -109121,6 +111668,7 @@
                 "description": "Stable code returned when canonical request authentication is absent or invalid.",
                 "schema": {
                   "enum": [
+                    "canonical_account_not_registered",
                     "canonical_authentication_invalid",
                     "canonical_authentication_required"
                   ],

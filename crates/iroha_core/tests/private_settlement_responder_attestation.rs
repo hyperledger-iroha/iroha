@@ -5,7 +5,7 @@ use iroha_core::private_settlement::{
     verify_private_settlement_audit_approval_acknowledgement_attestation_v1,
     verify_private_settlement_auditor_view_attestation_v1,
 };
-use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, Signature};
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId,
     block::BlockHeader,
@@ -13,7 +13,8 @@ use iroha_data_model::{
         ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PRIVATE_SETTLEMENT_LIFECYCLE_COLLECTING_V1,
         PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1,
         PrivateSettlementAuditorViewAttestationBodyV1, PrivateSettlementCommitteeAuthorityV1,
-        PrivateSettlementRouteV1,
+        PrivateSettlementMemberSignatureV1, PrivateSettlementRouteV1,
+        validate_private_settlement_authority_cryptography_v1,
     },
 };
 use iroha_model_base::peer::PeerId;
@@ -26,9 +27,10 @@ struct ResponderAttestationFixture {
     payload_digest: Hash,
 }
 
-fn responder_attestation_fixture() -> ResponderAttestationFixture {
+/// A four-validator committee of one suite; only a BLS roster carries proofs of possession.
+fn responder_attestation_fixture(algorithm: Algorithm) -> ResponderAttestationFixture {
     let mut validator_keys = (0_u8..4)
-        .map(|index| KeyPair::from_seed(vec![0xA0 + index; 32], Algorithm::BlsNormal))
+        .map(|index| KeyPair::from_seed(vec![0xA0 + index; 32], algorithm))
         .collect::<Vec<_>>();
     validator_keys.sort_by(|left, right| {
         PeerId::from(left.public_key().clone()).cmp(&PeerId::from(right.public_key().clone()))
@@ -47,6 +49,7 @@ fn responder_attestation_fixture() -> ResponderAttestationFixture {
         validators,
         validator_pops: validator_keys
             .iter()
+            .filter(|_| algorithm == Algorithm::BlsNormal)
             .map(|key| {
                 iroha_crypto::bls_normal_pop_prove(key.private_key())
                     .expect("derive validator proof of possession")
@@ -56,10 +59,8 @@ fn responder_attestation_fixture() -> ResponderAttestationFixture {
     authority
         .validate()
         .expect("canonical four-validator authority shape");
-    for (validator, pop) in authority.validators.iter().zip(&authority.validator_pops) {
-        iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop)
-            .expect("canonical authority proof of possession");
-    }
+    validate_private_settlement_authority_cryptography_v1(&authority)
+        .expect("canonical authority cryptography");
 
     ResponderAttestationFixture {
         authority,
@@ -73,7 +74,13 @@ fn responder_attestation_fixture() -> ResponderAttestationFixture {
 
 #[test]
 fn public_auditor_view_response_attestation_is_exact_responder_and_signer_bound() {
-    let fixture = responder_attestation_fixture();
+    for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+        check_auditor_view_response_attestation(algorithm);
+    }
+}
+
+fn check_auditor_view_response_attestation(algorithm: Algorithm) {
+    let fixture = responder_attestation_fixture(algorithm);
     let signer = PrivateSettlementAvailabilitySignerV1::new(fixture.validator_keys[0].clone())
         .expect("canonical roster signer");
     let body = PrivateSettlementAuditorViewAttestationBodyV1 {
@@ -131,15 +138,13 @@ fn public_auditor_view_response_attestation_is_exact_responder_and_signer_bound(
     );
 
     let mut wrong_signer_attestation = attestation;
-    wrong_signer_attestation.signature = Signature::try_new(
-        fixture.validator_keys[1].private_key(),
+    wrong_signer_attestation.signature = PrivateSettlementMemberSignatureV1::sign(
+        &fixture.validator_keys[1],
         &body
             .signature_preimage()
             .expect("auditor response preimage"),
     )
-    .expect("sign auditor response with wrong roster key")
-    .payload()
-    .to_vec();
+    .expect("sign auditor response with wrong roster key");
     assert_eq!(
         verify_private_settlement_auditor_view_attestation_v1(
             &wrong_signer_attestation,
@@ -152,7 +157,13 @@ fn public_auditor_view_response_attestation_is_exact_responder_and_signer_bound(
 
 #[test]
 fn public_approval_acknowledgement_response_attestation_is_exact_responder_and_signer_bound() {
-    let fixture = responder_attestation_fixture();
+    for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+        check_approval_acknowledgement_response_attestation(algorithm);
+    }
+}
+
+fn check_approval_acknowledgement_response_attestation(algorithm: Algorithm) {
+    let fixture = responder_attestation_fixture(algorithm);
     let signer = PrivateSettlementAvailabilitySignerV1::new(fixture.validator_keys[0].clone())
         .expect("canonical roster signer");
     let body = PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1 {
@@ -218,15 +229,13 @@ fn public_approval_acknowledgement_response_attestation_is_exact_responder_and_s
     );
 
     let mut wrong_signer_attestation = attestation;
-    wrong_signer_attestation.signature = Signature::try_new(
-        fixture.validator_keys[1].private_key(),
+    wrong_signer_attestation.signature = PrivateSettlementMemberSignatureV1::sign(
+        &fixture.validator_keys[1],
         &body
             .signature_preimage()
             .expect("approval acknowledgement response preimage"),
     )
-    .expect("sign approval acknowledgement response with wrong roster key")
-    .payload()
-    .to_vec();
+    .expect("sign approval acknowledgement response with wrong roster key");
     assert_eq!(
         verify_private_settlement_audit_approval_acknowledgement_attestation_v1(
             &wrong_signer_attestation,

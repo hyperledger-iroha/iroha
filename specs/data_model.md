@@ -312,7 +312,7 @@ assert_eq!(decoded.get(&key), Some(&Json::from(1_u32)));
 ```
 
 Ledger builders and typed query expressions are exercised in the maintained
-[transaction tests](../crates/iroha_data_model/src/transaction.rs) and
+[transaction tests](../crates/iroha_data_model/src/transaction/mod.rs) and
 [query DSL tests](../crates/iroha_data_model/src/query/dsl_fast.rs).
 The [Rust SDK](../crates/iroha/README.md) owns network operations and signing
 contexts.

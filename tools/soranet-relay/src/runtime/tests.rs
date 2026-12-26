@@ -40,6 +40,7 @@ mod tests {
     #[cfg(windows)]
     use crate::tests::PrivateTestDir as TempDir;
     use rand::{SeedableRng, rngs::StdRng};
+    use sorafs_orchestrator::soranet::circuit::{PRIVATE_READ_ALPN, quic::ReadIdentity};
     use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
     use std::{
         io::ErrorKind,
@@ -1005,20 +1006,40 @@ mod tests {
         test_quic_pair(client, true, RelayRuntime::quic_transport_config(true)).await
     }
 
-    /// A relay endpoint, and `client` with the trust and the transport to reach it.
-    fn test_quic_endpoints(
-        mut client: Endpoint,
-        strict_relay: bool,
-        client_transport: Arc<TransportConfig>,
-    ) -> (Endpoint, Endpoint) {
+    fn test_certificate() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()])
                 .expect("generate test certificate");
         let key =
             PrivateKeyDer::try_from(signing_key.serialize_der()).expect("encode test private key");
-        let server_config =
-            RelayRuntime::server_config(vec![cert.der().clone()], key, strict_relay)
-                .expect("build relay QUIC configuration");
+        (cert.der().clone(), key)
+    }
+
+    /// A relay endpoint, and `client` with the trust and the transport to reach it.
+    pub(super) fn test_quic_endpoints(
+        client: Endpoint,
+        strict_relay: bool,
+        client_transport: Arc<TransportConfig>,
+    ) -> (Endpoint, Endpoint) {
+        let (certificate, key) = test_certificate();
+        let config = RelayRuntime::server_config(vec![certificate.clone()], key, strict_relay)
+            .expect("build relay QUIC configuration");
+        listener_and_client(
+            config,
+            certificate,
+            SORANET_QUIC_ALPN,
+            client,
+            client_transport,
+        )
+    }
+
+    fn listener_and_client(
+        server_config: quinn::ServerConfig,
+        certificate: CertificateDer<'static>,
+        alpn: &[u8],
+        mut client: Endpoint,
+        client_transport: Arc<TransportConfig>,
+    ) -> (Endpoint, Endpoint) {
         let server = Endpoint::server(
             server_config,
             "127.0.0.1:0".parse().expect("parse loopback address"),
@@ -1027,7 +1048,7 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots
-            .add(cert.der().clone())
+            .add(certificate)
             .expect("trust test relay certificate");
         let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -1036,7 +1057,7 @@ mod tests {
         .expect("test TLS 1.3 provider")
         .with_root_certificates(roots)
         .with_no_client_auth();
-        client_tls.alpn_protocols = vec![SORANET_QUIC_ALPN.to_vec()];
+        client_tls.alpn_protocols = vec![alpn.to_vec()];
         let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
             .expect("build QUIC client crypto");
         let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
@@ -1048,7 +1069,7 @@ mod tests {
     /// The first attempt from a validated address. The relay answers every other one with a retry.
     /// A client causes more than one of them if it repeats its first packet before the retry
     /// arrives, so the second attempt is not always the validated one.
-    async fn validated_attempt(server: &Endpoint) -> Incoming {
+    pub(super) async fn validated_attempt(server: &Endpoint) -> Incoming {
         let validated = async {
             loop {
                 let incoming = server.accept().await.expect("open relay endpoint");
@@ -1069,6 +1090,13 @@ mod tests {
         client_transport: Arc<TransportConfig>,
     ) -> (Endpoint, Endpoint, Connection, Connection) {
         let (server, client) = test_quic_endpoints(client, strict_relay, client_transport);
+        validated_pair(server, client).await
+    }
+
+    async fn validated_pair(
+        server: Endpoint,
+        client: Endpoint,
+    ) -> (Endpoint, Endpoint, Connection, Connection) {
         let connecting = client
             .connect(server.local_addr().expect("relay address"), "relay.test")
             .expect("start QUIC connection");
@@ -1089,6 +1117,46 @@ mod tests {
         .await
         .expect("validated QUIC handshake timed out");
         (server, client, server_connection, client_connection)
+    }
+
+    /// The holder of a reusable token passes the address check without a retry.
+    #[tokio::test]
+    async fn no_listener_gives_out_a_token_that_replaces_the_retry() {
+        let (certificate, key) = test_certificate();
+        let chain = vec![certificate.clone()];
+        let general = RelayRuntime::server_config(chain.clone(), key.clone_key(), false)
+            .expect("build relay QUIC configuration");
+        let private = ReadIdentity::new(chain, key)
+            .expect("private-read identity")
+            .server_config();
+        for (config, alpn) in [(general, SORANET_QUIC_ALPN), (private, PRIVATE_READ_ALPN)] {
+            let client = Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .expect("bind QUIC client endpoint");
+            let transport = Arc::new(TransportConfig::default());
+            let (server, client) =
+                listener_and_client(config, certificate.clone(), alpn, client, transport);
+            let (_server, _client, relay, connection) = validated_pair(server, client).await;
+            // Quinn sends its tokens ahead of all stream data, so the answer comes after them.
+            let ask = async {
+                let (mut question, mut answer) = connection.open_bi().await.expect("stream");
+                question.write_all(b"?").await.expect("question");
+                answer.read_to_end(1).await.expect("answer")
+            };
+            let reply = async {
+                let (mut answer, question) = relay.accept_bi().await.expect("stream");
+                answer.write_all(b"!").await.expect("answer");
+                answer.finish().expect("end of the answer");
+                question
+            };
+            let (answer, _question) =
+                timeout(Duration::from_secs(10), async { tokio::join!(ask, reply) })
+                    .await
+                    .expect("exchange timed out");
+            assert_eq!(answer, b"!");
+            let received = connection.stats().frame_rx;
+            assert_ne!(received.handshake_done, 0);
+            assert_eq!(received.new_token, 0);
+        }
     }
 
     #[tokio::test]
@@ -1854,7 +1922,10 @@ mod tests {
         let context = runtime.circuit_context();
         assert_eq!(context.dos.current_puzzle_parameters().difficulty(), 6);
         let replay_state = context.ticket_replays.lock().expect("ticket replay lock");
-        assert_eq!(replay_state.capacity, 8_192);
+        assert_eq!(
+            replay_state.capacity,
+            pow::TICKET_REVOCATION_STORE_MAX_ENTRIES_V1
+        );
     }
     #[cfg(unix)]
     #[test]
@@ -1903,11 +1974,19 @@ mod tests {
         };
         pow.apply_defaults().expect("defaults");
         let now = SystemTime::now();
-        drop(TicketReplayState::load(&pow, now + Duration::from_secs(20)).expect("a clock ahead"));
+        let work_with_a_lead_of = |seconds| {
+            let then = now + Duration::from_secs(seconds);
+            let mut state = TicketReplayState::load(&pow, then).expect("a clock ahead");
+            state
+                .persisted
+                .purge_expired(then)
+                .expect("work at that time");
+        };
+        work_with_a_lead_of(20);
         drop(TicketReplayState::load(&pow, now).expect("an ordinary correction"));
-        drop(
-            TicketReplayState::load(&pow, now + Duration::from_secs(86_400)).expect("a day ahead"),
-        );
+        drop(TicketReplayState::load(&pow, now + Duration::from_secs(86_400)).expect("a start"));
+        drop(TicketReplayState::load(&pow, now).expect("a start alone spends no ticket"));
+        work_with_a_lead_of(86_400);
         match TicketReplayState::load(&pow, now) {
             Err(ConfigError::TicketReplayStore(message)) => {
                 assert!(message.contains("After a wrong clock"), "{message}");

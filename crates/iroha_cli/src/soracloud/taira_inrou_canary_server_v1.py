@@ -418,6 +418,8 @@ def guest_attestation(replica_slot):
     return {
         "schema_version": 1,
         "replica_slot": replica_slot,
+        # Only the environment of this launch holds its identity.
+        "launch_id": require_nonblank_environment("SORACLOUD_LAUNCH_ID"),
         "process": {
             "uid": os.geteuid(),
             "gid": os.getegid(),

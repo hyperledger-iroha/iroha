@@ -810,7 +810,8 @@ and buffered responses at 8 MiB.
 
 ### Native Sumeragi status
 
-`HttpClientTransport.getSumeragiStatus()` reads `GET /v1/sumeragi/status` into
+`HttpClientTransport.getSumeragiStatus()` signs an operator request for
+`GET /v1/sumeragi/status` and decodes the result into
 the closed protocol-1 `SumeragiStatus` model. Its current-round, footprint and
 same-applied-cut beacon observations do not confer finality authority.
 
@@ -1715,43 +1716,55 @@ finish with `norito-rpc-verify`.
 
 ## Build Instructions
 
-Rust/Kotlin parity tests require a freshly built `kotlin-fixture-gen`
-executable supplied explicitly through `IROHA_KOTLIN_FIXTURE_GEN_BIN`. Relative
-paths are resolved from the repository root. The test runner rejects an unset,
-blank, missing, non-file, or non-executable value and never invokes Cargo:
+The full `:core-jvm:test` suite needs both a same-source ABI-34 host bridge
+and the Rust `kotlin-fixture-gen` executable. Gradle does not build these
+inputs. From the repository root, using Cargo's default host target directory
+on macOS or Linux, run
 
 ```bash
-export IROHA_KOTLIN_FIXTURE_GEN_BIN=/absolute/path/to/kotlin-fixture-gen
+cargo build -p connect_norito_bridge --lib --no-default-features --features privacy-production-enabled
+cargo build -p kotlin-fixture-gen --features dev-tools
+export IROHA_NATIVE_LIBRARY_PATH="$PWD/target/debug"
+export IROHA_KOTLIN_FIXTURE_GEN_BIN="$PWD/target/debug/kotlin-fixture-gen"
+cd kotlin
 ./gradlew :core-jvm:test --console=plain
 ```
+
+If your target directory differs, use the directory containing the host
+library and the path to the executable from that build. The fixture runner
+resolves relative paths from the repository root and rejects a missing or
+non-executable file. Run subsequent Gradle commands from `kotlin/`.
 
 ### Prerequisites
 
 | Tool | Version | Required For |
 |------|---------|-------------|
 | JDK | 21 | All modules |
-| Android SDK | compileSdk 37 | `client-android` |
-| Rust | exactly 1.99.1 | Native `.so` build |
+| Android SDK | compileSdk 37 | `client-android` and `kagemusha-wallet-android` |
+| Rust | exactly 1.99.1 | Host test inputs and Android native libraries |
+| Python | 3.12 | Android native build and source checks |
 | Android NDK | exactly 30.0.16248370 (r30) | Native `.so` build |
 | `cargo-ndk` | exactly 4.1.2 | Native `.so` build |
 
 ### Step 1: Build core-jvm
 
-The pure JVM module has no native dependency and builds immediately. Android
-variant assembly is covered in the next step because AGP is causally wired to
-the generated native bridge task.
+Use `:core-jvm:assemble` to compile and package the JVM library without running
+tests. Both `:core-jvm:build` and `:core-jvm:test` need the host inputs above.
 
 ```bash
-# Build and run tests
-./gradlew :core-jvm:build --quiet
+# Package the JVM library
+./gradlew :core-jvm:assemble --quiet
 
-# Run core-jvm unit tests
-./gradlew :core-jvm:test --console=plain
+# Build and run checks, including the JVM tests
+./gradlew :core-jvm:build --quiet
 ```
 
 ### Step 2: Build native libraries (for `client-android`)
 
-The `libconnect_norito_bridge.so` files are **not tracked in git** — they are built from the Rust crate at `crates/connect_norito_bridge` in the same iroha repository. The Gradle task now lives on `client-android`, which owns the shared native bridge used for ML-DSA-65 signing. It defaults to `../..` as the iroha root (override via `iroha.dir` in `local.properties` if needed).
+`client-android` builds `libconnect_norito_bridge.so` from
+`crates/connect_norito_bridge`. The default Iroha root is the parent of the
+Gradle root (`kotlin/..`). Override it with `iroha.dir` in `kotlin/local.properties`
+if needed. Generated libraries stay outside version control.
 
 **One-time setup:**
 
@@ -1770,14 +1783,14 @@ mkdir -p "$MOBILE_SDK_ANDROID_ARTIFACT_DIR"
 # Select the product's wallet runtime authority and its public signer key. Both are
 # required: boi-taira-v1, boi-taira-v2, cbsi-release-v1 or application-release-v1, and
 # 64 lowercase hex digits of the nonzero Ed25519 public key.
-export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY=<authority>
-export MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX=<public-key-hex>
+export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY="<authority>"
+export MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX="<public-key-hex>"
 ```
 
 **Build the .so files:**
 
 ```bash
-# Build the capability-only native bridge.
+# Build and strip the native bridge for all three Android ABIs.
 ./gradlew :client-android:buildNativeLibs
 ```
 
@@ -1790,7 +1803,7 @@ Kotlin path takes precedence over caller properties; normal developer builds
 without the artifact directory retain their existing Kotlin cache selection.
 
 This Gradle task (and every `client-android` release assembly):
-1. Reads `iroha.dir` from `local.properties`
+1. Resolves the repository root using the optional `iroha.dir` override
 2. Captures the exact Android-target dependency-closure source seal, then runs
    locked `cargo ndk` separately for `arm64-v8a`, `armeabi-v7a` and `x86_64`, checking that
    seal after every ABI build. Each cargo-ndk destination is transient because
@@ -2157,18 +2170,18 @@ cursor. It is intentionally independent of dependency resolution.
 the response to the requested identities and optional finalized snapshot before
 returning any prune classification.
 
-`MusubiInstructionsV1` supplies typed field-to-Norito constructors for immutable
-namespace registration; package-maintainer invitation, acceptance, revocation,
-role replacement, and removal; archive registration, signed pin-outbox inventory
-advance, location addition or renewal, and location retirement; release publication,
-yank, and unyank;
-permanent alias registration; exact release-digest assertion; package metadata
-replacement; and Parliament-enacted package ownership recovery,
-permanent-alias retargeting, artifact takedown, and registry-policy replacement.
-Each builder exposes `barePayload()`, `concreteFrame()`, and
-`toInstructionBox()`; transaction encoding preserves the dynamic pair inline,
-while standalone boxes use Rust's exact tuple schema. All twenty cases and
-their four wire layers are checked against
+`MusubiInstructionsV1` provides typed Norito builders for registry mutations.
+They cover namespace and alias registration, maintainer invitations and roles,
+package metadata, archive locations, provider bundle attestations, and signed
+pin-outbox inventory updates and checks. Release builders support publication,
+yanking, unyanking, and exact digest assertions. Parliament can enact ownership
+recovery, permanent alias retargeting, artifact takedown, and policy replacement.
+
+Each builder extends `MusubiInstructionsV1.Mutation` and supplies its own
+`barePayload()`. The shared `concreteFrame()` and `toInstructionBox()` methods
+use the builder's schema name and wire ID. Transaction encoding preserves the
+dynamic pair inline, while standalone boxes use Rust's exact tuple schema.
+The fixture tests check each case at all four wire layers against
 [`fixtures/musubi/instructions_v1.json`](../fixtures/musubi/instructions_v1.json).
 
 ## Motivation

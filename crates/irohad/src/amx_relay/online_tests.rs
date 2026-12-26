@@ -10,7 +10,7 @@ use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
 use iroha_service_model::soranet::{AnonymityPolicy, RolloutPhase};
 use iroha_torii_shared::{
     ErrorDetails, ErrorEnvelope, PIPELINE_TRANSACTION_STATUS_NOT_FOUND_CODE,
-    PipelineTransactionStatusNotFoundV1, route_catalog, status::Status,
+    PipelineTransactionStatusNotFoundV1, route_catalog,
 };
 use std::time::Duration;
 
@@ -45,14 +45,16 @@ impl HttpTransport for AsyncSourceTransport {
                     "application/x-norito",
                     norito::encode_canonical(&self.proof)?,
                 )
-            } else if path.ends_with(route_catalog::diagnostic::STATUS.path())
-                && !path.contains("/pipeline/")
-            {
-                let status = Status {
-                    blocks: 9,
-                    ..Status::default()
-                };
-                (200, "application/json", norito::json::to_vec(&status)?)
+            } else if path.ends_with(route_catalog::core::LEDGER_HEADERS.path()) {
+                assert_eq!(request.url.query(), Some("limit=1"));
+                let tip = iroha_data_model::block::BlockHeader::new(
+                    NonZeroU64::new(9).unwrap(),
+                    None,
+                    None,
+                    1_000,
+                    0,
+                );
+                (200, "application/json", norito::json::to_vec(&vec![tip])?)
             } else if path.ends_with("/v1/pipeline/transactions/status") {
                 let query = request.url.query_pairs().collect::<BTreeMap<_, _>>();
                 let hash = query

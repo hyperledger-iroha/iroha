@@ -817,6 +817,7 @@ fn native_transfer_effects_stream_exact_monetary_fields_without_heap_allocations
                     AssetBalanceScope::Dataspace(DataSpaceId::new(u64::MAX)),
                 ),
                 destination: monetary_account(2, destination_members),
+                retail_assessment: None,
                 amount,
             };
             let (expected, frame) = monetary_reference(&leg);
@@ -851,6 +852,7 @@ fn native_transfer_effects_stream_exact_monetary_fields_without_heap_allocations
                 leg.clone(),
                 leg.clone(),
                 leg.clone(),
+                leg.clone(),
             ];
             substitutions[0].source = AssetId::with_scope(
                 definition.clone(),
@@ -873,6 +875,19 @@ fn native_transfer_effects_stream_exact_monetary_fields_without_heap_allocations
             } else {
                 Quantity::zero()
             };
+            substitutions[5].retail_assessment =
+                Some(iroha_data_model::validation_fee::RetailFeeAssessmentV1 {
+                    account_id: leg.source.account().clone(),
+                    retail_enrolled: true,
+                    billing_month_start_ms: 1_793_451_600_000,
+                    policy_revision: 5,
+                    payments_used_before: 50,
+                    qualifying_payments: 1,
+                    fee_minor: 10,
+                    state_commitment: [0xDA; 32],
+                    intent_hash: [0x1B; 32],
+                    expires_at_ms: 1_793_451_630_000,
+                });
             for changed in substitutions {
                 let (changed_hash, changed_frame) = monetary_reference(&changed);
                 assert_ne!(changed_hash, expected);

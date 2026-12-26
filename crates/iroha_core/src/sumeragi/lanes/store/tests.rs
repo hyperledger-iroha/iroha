@@ -205,8 +205,11 @@ impl AvailabilitySchedule for Schedule {
     fn instance(&self) -> Hash32 {
         self.instance
     }
-    fn height_config(&self, _: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
-        Ok(Some(self.config.clone()))
+    fn height_config(
+        &self,
+        _: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
+        Ok(Some(self.config.clone().into()))
     }
 }
 pub(super) fn schedule(source: &AvailabilitySource) -> Arc<dyn AvailabilitySchedule> {

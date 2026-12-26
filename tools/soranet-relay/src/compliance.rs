@@ -612,7 +612,7 @@ fn timestamp_string() -> String {
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 impl ComplianceLogger {
     /// A log whose disk refuses every record.
     pub(crate) fn on_a_broken_disk() -> Self {
@@ -933,12 +933,8 @@ mod tests {
         let link = temp.path().join("compliance.jsonl");
         symlink(&target, &link).expect("create log symlink");
         let mut config = ComplianceConfig {
-            enable: true,
             log_path: Some(link),
-            hash_salt_path: Some(write_hash_key(temp.path())),
-            max_log_bytes: 1_024,
-            max_backup_files: 1,
-            pipeline_spool_dir: None,
+            ..private_config(temp.path())
         };
         config.apply_defaults().expect("defaults");
         assert!(open(&config).is_err());
@@ -960,14 +956,13 @@ mod tests {
         let temp = private_tempdir();
         let log_path = temp.path().join("compliance.jsonl");
         let config = ComplianceConfig {
-            enable: true,
-            log_path: Some(log_path.clone()),
             hash_salt_path: None,
-            max_log_bytes: 1_024,
-            max_backup_files: 1,
-            pipeline_spool_dir: None,
+            ..private_config(temp.path())
         };
-        assert!(matches!(open(&config), Err(ComplianceError::Config(_))));
+        assert!(matches!(
+            open(&config),
+            Err(ComplianceError::Config(message)) if message.contains("anonymisation key")
+        ));
         assert!(!log_path.exists());
     }
 

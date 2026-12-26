@@ -497,11 +497,13 @@ fn child_model_boundary_preserves_resource_owner_and_still_rejects_invalid_shape
 }
 
 /// Every optional universal foundation, by the marker its release tool signs.
-fn markers() -> [CustomParameter; 3] {
+fn markers() -> [CustomParameter; 5] {
     [
         crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sorafs_reliability_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
     ]
 }
 
@@ -520,7 +522,8 @@ fn global_foundation_requires_one_exact_signed_global_selection() {
                 iroha_primitives::json::Json::new("other selection"),
             )],
         );
-        // Two recipes cannot be combined, and neither name accepts the other's selection.
+        // A genesis signs one recipe, also where another recipe combines the two, and neither
+        // name accepts the other's selection.
         for (_, other) in markers.iter().enumerate().filter(|(at, _)| *at != index) {
             assert_refused(
                 global,
@@ -558,11 +561,12 @@ fn a_foundation_name_that_this_release_does_not_publish_is_refused() {
     let named = |name: &str, payload: &CustomParameter| {
         CustomParameter::new(name.parse().unwrap(), payload.payload().clone())
     };
-    let [_, _, reliability] = markers();
+    let [_, _, reliability, ..] = markers();
     for name in [
         "runtime_sorafs_reliabillity_foundation_v1",
         "runtime_sorafs_reliability_foundation_v2",
         "runtime_sccp_foundation_v2",
+        "runtime_citizen_referenda_sccp_foundation_v1",
         "runtime_from_a_later_release_foundation_v1",
     ] {
         for root in [SumeragiRootScope::Global, scope()] {
@@ -600,7 +604,7 @@ fn assert_refused(root: SumeragiRootScope, parameters: &[CustomParameter]) {
 
 #[test]
 fn private_swap_installation_is_pristine_scoped_and_rollback_safe() {
-    let [parameter, _, _] = markers();
+    let [parameter, ..] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     assert_eq!(
@@ -618,7 +622,7 @@ fn an_sccp_foundation_adds_only_accounting_and_the_second_ton_testnet_verifier()
         SCCP_LC_PROFILE_NETWORKS_V1, SccpLcProfileCatalogV1, SccpLcProfileRefV1,
     };
     let catalog = crate::runtime::release_catalog().unwrap();
-    let [_, marker, _] = markers();
+    let [_, marker, ..] = markers();
     let found = catalog.global_foundation(marker.id()).unwrap();
     assert!(!risk::selected(&catalog.baseline));
     assert!(risk::selected(&found.selection));
@@ -649,7 +653,7 @@ fn an_sccp_foundation_adds_only_accounting_and_the_second_ton_testnet_verifier()
 
 #[test]
 fn sorafs_reliability_installation_is_pristine_scoped_and_rollback_safe() {
-    let [_, _, parameter] = markers();
+    let [_, _, parameter, ..] = markers();
     let catalog = crate::runtime::release_catalog().unwrap();
     let found = catalog.global_foundation(parameter.id()).unwrap();
     // The bundle rebinds existing instructions and adds no interface.
@@ -657,7 +661,7 @@ fn sorafs_reliability_installation_is_pristine_scoped_and_rollback_safe() {
         selection
             .bindings
             .iter()
-            .filter(|binding| binding.implementation == found.implementation)
+            .filter(|binding| found.implementations.contains(&binding.implementation))
             .count()
     };
     assert_eq!(
@@ -673,6 +677,63 @@ fn sorafs_reliability_installation_is_pristine_scoped_and_rollback_safe() {
     );
     assert!(!crate::runtime::sorafs_reliability_enabled(&catalog.baseline).unwrap());
     assert!(crate::runtime::sorafs_reliability_enabled(&found.selection).unwrap());
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn citizen_referenda_installation_is_pristine_scoped_and_rollback_safe() {
+    let [_, _, _, parameter, _] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    // One new instruction and two empty tables. The two ballot instructions are rebound.
+    assert_eq!(
+        found.selection.bindings.len(),
+        catalog.baseline.bindings.len() + 1
+    );
+    assert_eq!(
+        found.selection.installed_storage.len(),
+        catalog.baseline.installed_storage.len() + 2
+    );
+    assert_eq!(
+        found
+            .selection
+            .bindings
+            .iter()
+            .filter(|binding| found.implementations.contains(&binding.implementation))
+            .count(),
+        3
+    );
+    assert!(!crate::runtime::citizen_referenda_enabled(&catalog.baseline).unwrap());
+    assert!(crate::runtime::citizen_referenda_enabled(&found.selection).unwrap());
+    global_installation_is_pristine_scoped_and_rollback_safe(parameter);
+}
+
+#[test]
+fn an_sccp_network_can_also_be_founded_with_citizen_referenda() {
+    use crate::{runtime::citizen_referenda_enabled, smartcontracts::isi::sccp::risk};
+    let [_, sccp, _, referenda, parameter] = markers();
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let found = catalog.global_foundation(parameter.id()).unwrap();
+    let selected = |marker: &CustomParameter| {
+        let part = catalog.global_foundation(marker.id()).unwrap();
+        (
+            risk::selected(&part.selection),
+            citizen_referenda_enabled(&part.selection).unwrap(),
+        )
+    };
+    assert_eq!(selected(&sccp), (true, false));
+    assert_eq!(selected(&referenda), (false, true));
+    assert_eq!(selected(&parameter), (true, true));
+    // The five accounting rebinds and two proofs of SCCP, and the three ballot instructions.
+    assert_eq!(
+        found
+            .selection
+            .bindings
+            .iter()
+            .filter(|binding| found.implementations.contains(&binding.implementation))
+            .count(),
+        10
+    );
     global_installation_is_pristine_scoped_and_rollback_safe(parameter);
 }
 

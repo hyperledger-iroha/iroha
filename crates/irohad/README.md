@@ -129,13 +129,16 @@ pass startup. Fresh-network bootstrap can start before installation; height-boun
 production readiness remains unavailable until the committed key and exact
 runtime custody are present.
 
+#### Pending beacon custody
+
 `iroha3d beacon-prepare-custody` (also available in `iroha3d_taira`) consumes
 canonical [`iroha app staking committee export-custody-evidence` output](BEACON_BOOTSTRAP.md#export-rotation-evidence)
 plus independent `--network-id`, `--chain-id`, `--target-epoch` and
 `--transition-id` pins. It requires the incumbent quorum's exact
 `FinalizeGlobalBeaconKey` certificate and the selecting/current finality chain.
-Its output proves pending custody preparation only; it does not prove certificate
-inclusion, refresh the supplied chain tip, submit an instruction or activate a session.
+It prepares a restart credential and a public proof of possession for one
+target seat. It cannot refresh the supplied chain tip, submit a transaction
+or activate a session.
 
 The pending share arrives as three canonical 32-byte scalar components on
 owner-only disposable inherited FD 198, which is consumed and scrubbed. Existing
@@ -146,9 +149,14 @@ share into the new credential alongside the exact frozen target. A previous
 attempt can be left in the old generation only after the certified selecting
 boundary resolves it. The command rejects foreign seats, inconsistent current
 bindings and any other session finalized after that boundary. `--handle`, `--revision`, `--chain-id` and `--output`
-produce a strictly advanced catalog, private credential and public receipt in a
-new fsynced generation directory through a no-replace atomic rename. The output's
-parent must already exist under non-writable, non-symlink ancestors. The command
+produce a strictly advanced catalog, private credential, public receipt and
+`admit-seat.json` in a new fsynced generation directory through a no-replace
+atomic rename. The exact pending share used in the credential proves custody
+against the authenticated target generation and transcript. The receipt
+includes the hash of this public operation. The
+[seat owner submits it separately](BEACON_BOOTSTRAP.md#prove-each-target-seat).
+The output parent must already exist under non-writable, non-symlink
+ancestors. The command
 never replaces an existing generation or changes a running provider. Deployment
 must retain the other configured roles' credentials when assembling a complete
 broker generation; the output catalog preserves their public qualifications.
@@ -604,6 +612,14 @@ Both forms are read through
 `iroha_config::node_config`; a profile node file is layered over its compiled
 profile, may set only the per-node keys, and must not be combined with `--sora`.
 `--config-blake3` binds the exact bytes of either kind of file.
+
+An observer authenticates with its own peer key and synchronizes certified
+blocks. It supplies no voting key to the global or lane drivers, even if the
+network later elects that identity. Start it without a beacon credential or
+`--sumeragi-assert-fresh-key`. Before assuming an elected seat, stop the
+observer and start the validator with the same identity and data directory.
+Keep all safety records. A validator joining a running chain anchors through
+peer probes and can sign only for a committee that includes its key.
 
 ### Node secrets
 

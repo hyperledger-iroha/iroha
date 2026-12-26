@@ -3703,10 +3703,35 @@ impl LeakageStorageStatV2 {
             nlink: u64::from(stat.st_nlink),
             mode: u32::from(stat.st_mode),
             size: u64::try_from(stat.st_size)?,
-            mtime: (i64::from(stat.st_mtime), i64::from(stat.st_mtime_nsec)),
-            ctime: (i64::from(stat.st_ctime), i64::from(stat.st_ctime_nsec)),
+            mtime: (
+                leakage_storage_time_v2(stat.st_mtime)?,
+                leakage_storage_time_v2(stat.st_mtime_nsec)?,
+            ),
+            ctime: (
+                leakage_storage_time_v2(stat.st_ctime)?,
+                leakage_storage_time_v2(stat.st_ctime_nsec)?,
+            ),
         })
     }
+}
+
+/// The nanosecond fields of a file's times are signed on Darwin and unsigned on Linux.
+#[cfg(unix)]
+fn leakage_storage_time_v2(value: impl TryInto<i64>) -> Result<i64> {
+    value
+        .try_into()
+        .map_err(|_| eyre!("storage time does not fit a signed 64-bit integer"))
+}
+
+#[cfg(unix)]
+#[test]
+fn leakage_storage_time_accepts_the_field_types_of_both_platforms() {
+    assert_eq!(leakage_storage_time_v2(-1_i64).expect("signed field"), -1);
+    assert_eq!(
+        leakage_storage_time_v2(999_999_999_u64).expect("unsigned field"),
+        999_999_999
+    );
+    assert!(leakage_storage_time_v2(u64::MAX).is_err());
 }
 
 /// One file found below a storage root.
@@ -11784,17 +11809,19 @@ fn aggregate_fault_phase_votes(
     );
     let signatures = signer_subset
         .iter()
-        .map(|index| votes[*index].signature.as_slice())
-        .collect::<Vec<_>>();
-    let signers_bitmap = signer_subset
-        .iter()
-        .fold(0_u8, |bitmap, index| bitmap | (1_u8 << index));
+        .map(|index| (*index, votes[*index].signature.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let (signers_bitmap, quorum_signature) =
+        iroha::data_model::nexus::PrivateSettlementQuorumSignatureV1::from_indexed_members(
+            &signatures,
+        )
+        .map_err(|_| eyre!("fault votes do not form one quorum signature"))?;
     Ok(
         iroha::data_model::nexus::PrivateSettlementPhaseCertificateV1 {
             body,
             authority_catalog_index,
             signers_bitmap,
-            aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&signatures)?,
+            quorum_signature,
         },
     )
 }

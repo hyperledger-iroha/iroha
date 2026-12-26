@@ -11,7 +11,7 @@ use super::sidecar_store::{
 };
 use crate::privacy_engines::atomic_private_settlement::validate_audit_openings_v1;
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::audit::open_private_settlement_audit_capsule_v1;
-use iroha_crypto::{Algorithm, HybridPublicKey, HybridSecretKey, KeyPair, PublicKey, Signature};
+use iroha_crypto::{HybridPublicKey, HybridSecretKey, KeyPair, PublicKey, Signature};
 use iroha_data_model::{
     account::AccountId,
     nexus::{
@@ -606,15 +606,10 @@ fn validate_auditor_view_v1(
     }
     verify_private_settlement_availability_certificate_v1(&view.availability, &view.authority)
         .map_err(|_| PrivateSettlementAuditorApprovalErrorV1::InvalidView)?;
-    if view
-        .authority
-        .validators
-        .iter()
-        .zip(&view.authority.validator_pops)
-        .any(|(validator, pop)| {
-            validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
-                || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-        })
+    if iroha_data_model::nexus::validate_private_settlement_authority_cryptography_v1(
+        &view.authority,
+    )
+    .is_err()
         || !view.policy.signing_keys_are_disjoint_from(&view.authority)
     {
         return Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView);
@@ -629,6 +624,7 @@ mod tests {
         PrivateSettlementFileSidecarStoreV1, PrivateSettlementSidecarStoreConfigV1,
         sidecar_store::tests::sidecar_fixture,
     };
+    use iroha_crypto::Algorithm;
 
     struct TestCredentialProviderV1<'a> {
         software: SoftwarePrivateSettlementAuditorCredentialsV1<'a>,
@@ -1379,20 +1375,16 @@ mod tests {
             .availability
             .signature_preimage()
             .expect("availability preimage");
-        let signatures = fixture.validator_keys[1..]
-            .iter()
-            .map(|key| {
-                Signature::try_new(key.private_key(), &preimage)
-                    .expect("alternate availability signature")
-                    .payload()
-                    .to_vec()
-            })
-            .collect::<Vec<_>>();
-        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
         alternate.availability.signers_bitmap = 0b1110;
-        alternate.availability.aggregate_signature =
-            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
-                .expect("alternate availability aggregate");
+        alternate.availability.quorum_signature =
+            crate::private_settlement::protocol::quorum_signature_for_tests_v1(
+                fixture.validator_keys[1..]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, key)| (index + 1, key)),
+                &preimage,
+            )
+            .1;
         assert_ne!(alternate.availability, view.availability);
         verify_private_settlement_availability_certificate_v1(
             &alternate.availability,

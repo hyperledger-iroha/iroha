@@ -319,7 +319,7 @@ impl AttemptContext {
         let micros = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
         self.relay_work_micros.fetch_add(micros, Ordering::Relaxed);
     }
-    fn relay_work_time(&self) -> Duration {
+    pub(crate) fn relay_work_time(&self) -> Duration {
         Duration::from_micros(self.relay_work_micros.load(Ordering::Relaxed))
     }
     /// The part of `elapsed` that this relay spent waiting for the client.
@@ -555,8 +555,8 @@ impl EmergencyThrottle {
     }
     /// Read the document again once `refresh` has passed since the last read.
     ///
-    /// A document that cannot be read keeps the last policy in force, so a
-    /// broken file cannot lift an emergency.
+    /// A document that cannot be read, or that has one invalid entry, keeps the
+    /// last policy in force. So a broken file cannot lift an emergency.
     fn reload_if_due(&self, now: Instant) {
         let Some(path) = &self.file_path else {
             return;
@@ -598,29 +598,18 @@ impl EmergencyThrottle {
         let mut set = HashSet::new();
         set.try_reserve(descriptor_count)
             .map_err(|_| "failed to reserve the bounded emergency descriptor set".to_owned())?;
-        for value in hex_values {
-            if let Some(key) = Self::decode_descriptor(value.as_ref()) {
-                set.insert(key);
-            }
+        for (index, value) in hex_values.enumerate() {
+            let key = capability::parse_descriptor_commit_hex(value.as_ref())
+                .ok()
+                .and_then(|commit| descriptor_key(&commit))
+                .ok_or_else(|| {
+                    format!(
+                        "emergency throttle descriptor_commit_hex[{index}] is not 32 bytes in hex"
+                    )
+                })?;
+            set.insert(key);
         }
         Ok(set)
-    }
-    fn decode_descriptor(hex_value: &str) -> Option<[u8; 16]> {
-        match capability::parse_descriptor_commit_hex(hex_value) {
-            Ok(bytes) => match descriptor_key(&bytes) {
-                Some(key) => Some(key),
-                None => {
-                    warn!(
-                        "failed to derive descriptor key for `{hex_value}` in emergency throttle config"
-                    );
-                    None
-                }
-            },
-            Err(_) => {
-                warn!("invalid descriptor commit `{hex_value}` in emergency throttle config");
-                None
-            }
-        }
     }
     fn load_document(path: &Path) -> Result<LoadedEmergencyThrottle, String> {
         let bytes = read_bounded_direct_regular_file(
@@ -1713,9 +1702,16 @@ mod tests {
             emergency_cooldown(&controls, now + 2 * EMERGENCY_TEST_REFRESH),
             listed
         );
-        write_emergency_file(&path, false, None);
+        // One digit is missing in the only entry.
+        let typo = format!(r#"{{"descriptor_commit_hex":["{}"]}}"#, "a".repeat(63));
+        fs::write(&path, typo).expect("write document with an invalid entry");
         assert_eq!(
             emergency_cooldown(&controls, now + 3 * EMERGENCY_TEST_REFRESH),
+            listed
+        );
+        write_emergency_file(&path, false, None);
+        assert_eq!(
+            emergency_cooldown(&controls, now + 4 * EMERGENCY_TEST_REFRESH),
             None
         );
     }

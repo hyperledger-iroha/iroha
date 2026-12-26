@@ -15,6 +15,8 @@ This crate hosts cross-component tests for Iroha.
   - `sccp_lanes`
   - `sumeragi_npos_committee_transition`
   - `nexus_and_streaming`
+- One harness holds a whole user story: `civic_lifecycle`
+  ([below](#citizens-referenda-and-the-escrow-court)).
 - Sumeragi on real peers: `cargo test -p integration_tests --test sumeragi` and
   `--test sumeragi_lanes`; message loss, partitions, crashes and Byzantine
   behavior are covered by the deterministic simulator
@@ -125,7 +127,7 @@ This crate hosts cross-component tests for Iroha.
 - Feature flags: `telemetry` (default), `fault_injection`, `js_host_parity`, `stark-network-tests` (the opt-in STARK and ZK-ACE network suites; it adds their prover and conformance-fixture dependencies and no daemon feature, because native STARK/FRI verification is compiled into every build), and the non-shipping `privacy-release-evidence` gate. Enable with `cargo test -p integration_tests --features "<feature list>"`.
 - The `js_host_parity` local test runs the Rust fetch owner, the actual Node module through the SDK's authenticated native loader, and the actual C ABI through `ctypes`. Build the current JavaScript native artifact first, then select the rebuilt host bridge directory with `IROHA_NATIVE_LIBRARY_PATH=/absolute/bridge/directory cargo test -p integration_tests --features js_host_parity --test nexus_and_streaming orchestrator_parity_across_runtimes`. `IROHA_PARITY_NODE` and `IROHA_PARITY_PYTHON` can select installed runtimes; absent or stale native artifacts fail the test. Comparisons cover payload bytes, scoreboard weights/eligibility, provider reports, receipts and native-call timing, excluding process startup.
 - Norito FEC parity, missing-chunk recovery and corruption tests run in the ordinary `nexus_and_streaming` harness using its local GF(256) helpers; no optional external Reed–Solomon dependency is needed.
-- Ignored/long cases (e.g., adversarial network, flaky trigger paths): `IROHA_RUN_IGNORED=1 cargo test -p integration_tests -- --ignored --nocapture`.
+- Use `cargo test -p integration_tests -- --ignored --nocapture` for ignored tests in the default feature set. Check each test’s prerequisites before running it.
 - Plain `cargo test` now uses Cargo's native jobserver and libtest's native thread selection; the workspace no longer serializes every developer build or test globally. Memory-constrained and release-evidence wrappers set scoped `--jobs`, `RUST_TEST_THREADS`, debug, and incremental limits only for their own runs.
 - High-count integration-test suites in workspace crates use explicit grouped harnesses instead of Cargo's automatic one-file-one-binary discovery, reducing duplicate test binary linking in default workspace runs.
 - Test networks run one-at-a-time by default so plain `cargo test` stays stable on WSL and memory-constrained VMs. Increase concurrency with `IROHA_TEST_NETWORK_PARALLELISM=<N>` on high-memory hosts; set `IROHA_TEST_SERIALIZE_NETWORKS=1` to force one-at-a-time startup explicitly.
@@ -139,8 +141,23 @@ This crate hosts cross-component tests for Iroha.
 
 ### Autonomous two-bank AMX acceptance
 
-The ignored `core_api` tests in `native_amx_network` require twelve actual
-validators: one Global root and two independently signed bank roots. They use
+Run `python3 scripts/native_amx_network.py` from the repository root on Linux
+or macOS with Python 3.11+. The nightly Sumeragi workflow runs the same command.
+It builds the ordinary validator and ceremony launcher separately from the
+disposable broker and crash probe. It discovers both compiled test targets,
+requires all named paid scenarios and runs each AMX test individually with
+`--include-ignored`. A missing case, skipped network or absent pass verdict
+fails the run. The runner uses three isolated network permits and a private
+temporary directory under the current user's home. Only test verdicts are
+archived by CI. The local-release executables exercise the current source and
+do not qualify shipping binaries.
+
+For local runs, `python3.12 scripts/native_amx_network.py --local-release --jobs 4`
+also builds the test harnesses in the daemons' profile so they can reuse warm
+dependencies. The job limit applies to Cargo. The scenarios still run one at a time.
+
+The paid `core_api` tests in `native_amx_network` require twelve actual
+validators across one Global root and two independently signed bank roots. They use
 distinct USD/EUR asset definitions, debit keys, and funded relay keys. Setup
 submits explicit owner consent and one final Begin; the supervised daemon owns
 all Prepare, Prepared, Expire and Settle carriers. Exact successful carriers,
@@ -176,31 +193,7 @@ role name in the other independent bank still grants that bank's own service
 read. A role administrator can delete any local role; this is existing broad
 role-management authority, not recipient-scoped administration. Deleting the
 last administrative role is irreversible through ordinary genesis-only issuance.
-Run this ignored case with the same three-root permit settings below, replacing
-the test filter. It requires the current full-World disclosure containment gate.
-
-Build the ordinary validator and the disposable crash probe from the same
-source. Run with three network slots and an isolated permit directory. The
-Unix crash cases require the probe. Failed startup fails the test.
-
-```sh
-scripts/cargo_fast.sh --stable-local-metadata --incremental -- build --locked -p irohad --bin iroha3d
-scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
-  build --locked -p irohad --bin iroha_test_amx_crash --features test-network-disposable-broker
-umask 077
-amx_run=$(mktemp -d "$HOME/.amx.XXXXXXXX")
-mkdir "$amx_run/permits" "$amx_run/networks"
-env -u IROHA_TEST_SERIALIZE_NETWORKS \
-  IROHA_TEST_NETWORK_PARALLELISM=3 \
-  IROHA_TEST_NETWORK_PERMIT_DIR="$amx_run/permits" \
-  TEST_NETWORK_TMP_DIR="$amx_run/networks" \
-  TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" \
-  TEST_NETWORK_BIN_IROHAD_AMX_CRASH="$PWD/target/debug/iroha_test_amx_crash" \
-  IROHA_TEST_SKIP_BUILD=1 IROHA_TEST_REQUIRE_NETWORK=1 \
-  scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
-  test --locked -p integration_tests --test core_api native_amx_network:: \
-  -- --ignored --test-threads=1 --nocapture
-```
+The suite includes this case under the current full-World disclosure containment gate.
 
 Each `native_amx_network::crashes::` case commits Begin before the first Global
 relay launch. Only the bank relays run during setup. One disposable Global
@@ -233,7 +226,7 @@ certified cut and wait one second before signing a fresh read. The rotation
 audit shares one 60-second deadline across both definitions on each root.
 Size refusals, other errors and mismatched preimages fail the audit.
 
-Cases decided by votes (paid PvP, the ten crash cuts and both refusal cases)
+Cases decided by votes (paid PvP, the ten crash cuts and the refusal cases)
 sign `VOTED_DECISION_EXPIRY_SECS`, which outlasts every phase deadline before
 Global consumes the deciding vote. A slow host then fails at the phase that
 overran instead of letting signed time pass and turning the expected Commit or
@@ -245,6 +238,16 @@ Bank A replaces its grant with changed terms after Yes. Its escrow survives
 the lost quorum, the local permission change and a restart with delivery of
 the certified Abort withheld. The test compares the recovered No to its
 original journal bytes, then checks the bank refund, fees and final tips.
+
+The combined case `signed_vote_survives_queue_refusal_partition_and_first_prepare_lag`
+limits the Global ingress queue to one byte. It requires more complete
+dispatch and non-admission journal pairs than the ambiguous dispatch limit,
+all on the original signed No. It stops the ingress and one other voter,
+restarts the sending bank without its route and observes the two remaining
+Global voters through the signed genesis lag interval. Restoring the ordinary
+validators and relay must produce a fresh certified Global block containing
+only the retained vote. The test checks the exact finalized journal and Abort
+before allowing the banks to receive the decision.
 
 The silent-bank case stops all four bank B validators after
 owner consent while leaving its delivery route configured. It verifies bank A's Yes on Global before
@@ -261,9 +264,9 @@ signed transaction bytes, execution output hash and fee receipt. No unrelated
 transaction or empty block advances either test. Epoch handoff network
 qualification remains separate.
 
-The ignored `sumeragi_npos_committee_transition` case
+The suite also runs the `sumeragi_npos_committee_transition` case
 `amx_rotation::original_epoch_zero_commit_releases_paid_escrow_after_real_four_seven_four_rotation_and_restart`
-uses sixteen processes: four original Global voters, four candidate processes,
+with sixteen processes, four original Global voters, four candidate processes,
 and two four-validator bank roots. It retains the exact fee-blocked epoch-zero
 Settle bytes while authenticating three sequential boundaries at H64, H128 and
 H192 (four retained seats, then seven, then four). Existing DKG custody owners
@@ -272,6 +275,9 @@ required workload. Global ends at H193; no log padding, empty blocks or unrelate
 successor traffic is submitted. The bank restarts before explicitly funded
 recovery. A separately paid replay must reject; another bank restart must retain
 the original successful carrier, execution-output hash, fee receipt and Decision.
+The cold audit also requires exactly one rejection with the replay's original
+signed wire. The 240-second settlement deadline covers both banks. Failure
+diagnostics report their certified heights, carriers and balance checks separately.
 This P0 isolation deliberately pauses the Global relay and is separate from the
 autonomous healthy/idle-finality cases above.
 
@@ -294,22 +300,6 @@ Use a short absolute path under a trusted home directory for the Unix broker.
 Every ancestor must be owned by the current user or root and must exclude
 group and other writes. A private child of a shared temporary directory still
 fails this check. The full socket path must fit the platform limit.
-
-The rotation case uses the same isolated three-root permit settings, replacing
-`--test core_api native_amx_network::` above with
-`--test sumeragi_npos_committee_transition amx_rotation::original_epoch_zero_commit_releases_paid_escrow_after_real_four_seven_four_rotation_and_restart`.
-Build its local DKG/custody and disposable-broker executables from the same source
-before starting that test:
-
-```bash
-scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
-  build --locked -p irohad --bin iroha3d_taira
-scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
-  build --locked -p irohad --bin iroha_test_runtime_provider_broker \
-  --features test-network-disposable-broker
-export TEST_NETWORK_BIN_IROHAD_TAIRA="$PWD/target/debug/iroha3d_taira"
-export TEST_NETWORK_BIN_IROHAD_DISPOSABLE_BROKER="$PWD/target/debug/iroha_test_runtime_provider_broker"
-```
 
 A same-source daemon, the full-World disclosure containment gate and privileged
 bank roles are prerequisites. This source candidate is not network qualification
@@ -338,6 +328,15 @@ genesis before the fixture proceeds. No daemon has a fault control.
   only the same-source `iroha3d` daemon. It requires the committed evidence
   record, the exact escrow, stake-reserve, sink and supply movement, continued
   exact-quorum finality and no second penalty.
+- `three_new_stakers_expand_four_to_seven_and_certify_the_successor` runs
+  four founders to height five. Three unlisted observers then start from
+  signed genesis and serve the same height through Torii. They restart
+  with validator capability and register their XOR bonds using signed peer
+  consent. The harness checks the ceremony's `prepare-credentials.json`
+  against the certified session and verifies each `admit-seat.json` proof
+  before its owner submits the command. The test requires
+  all seven readiness records, three votes through the activation boundary
+  and five votes on the paid successor served by a new validator.
 - `complete_real_xor_committee_rotates_four_to_seven_to_four` uses eight
   processes and the DKG/custody executables above. A departing seven-seat voter
   schedules its full bond for release, its operator double-signs, the pending
@@ -345,7 +344,7 @@ genesis before the fixture proceeds. No daemon has a fault control.
   certified replacement and liability expiry, followed by all-seat restarts and
   consumed-plan rejection.
 
-Run all eight staking scenarios on Unix from the workspace root with
+Run all nine staking scenarios on Unix from the workspace root with
 
 ```bash
 python3 scripts/validator_staking_network.py
@@ -356,7 +355,7 @@ and debug test harness in sequence with one Cargo job. It checks the identity
 of all four executables before and after the scenarios and rejects a changed
 binary. Each scenario uses its own network seed. The runner disables tracing
 on the test process and uses libtest output capture so network warnings cannot
-split a test name from its verdict. It runs the two cases above, retention
+split a test name from its verdict. It runs the three cases above, retention
 with five and eleven candidates, missing incumbent custody with eight candidates,
 and missing target custody after successful DKG, separate pipeline gas, and
 Parliament enactment of the payout lifecycle and the retail price. The runner
@@ -369,7 +368,7 @@ For a candidate run, use a dedicated clean checkout and pass
 Use `--target-dir` to select a private Cargo output directory. The runner
 checks HEAD and Git status before the first build, after each build and
 after the scenarios. It checks Cargo's source and output paths and reports
-the four executable SHA-256 digests only after all eight scenarios pass.
+the four executable SHA-256 digests only after all nine scenarios pass.
 Keep the checkout isolated throughout the run. Boundary checks cannot detect
 an edit reverted between checks.
 
@@ -1269,6 +1268,42 @@ The independent-root test stays ignored until both roots can activate game parti
 through governance and the scenario and daemon delivery worker use certified reservations.
 The draft route refuses `iroha.game_partition.v1` on its own. The draftable
 `iroha.runtime.native_game_capture.v1` rejects the unreserved export and import used here.
+
+### Citizens, referenda and the escrow court
+
+`civic_lifecycle` founds four NPoS validators whose signed genesis selects
+`iroha.governance.referenda.v1` (`citizen_referenda_genesis_parameter_v1`), with TAIRA's chain ID,
+address prefix, XOR definition, citizenship bond and ballot minimum. Only the notice, the voting
+window and the conviction step are shorter. Neither scenario needs a Cargo feature.
+
+`citizens_decide_and_a_court_rules_on_four_validators` sends every step as a signed transaction
+and compares the six signed account reads (`/v1/gov/referenda`, `/v1/gov/parliament/attempts`,
+`/v1/gov/citizenship/release`, `/v1/gov/escrows`, `/v1/gov/escrows/{escrow_id}`,
+`/v1/gov/court/disputes`) of all four validators with the whole answer that the rules require:
+three citizens bond and join, one asks a question, they vote, one raises her ballot, the referendum
+closes, she takes her bond back, and the ballot bonds return when their locks end. Meanwhile a
+sale goes to court and the escrow is split as ruled. It also covers the refusals: outsiders cannot
+ask or vote, a second open question, a change of sides (and its slash), leaving while the own
+question or a ballot is open, ruling without the permission, and the 401, 403 and 404 answers, also
+to a key that has no account. At every stage the release read must say what the next block does
+with `UnregisterCitizen`. Only the scenario's own transactions make blocks, so its heights do not
+depend on the speed of the host.
+
+```bash
+IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test civic_lifecycle -- --nocapture
+```
+
+`wallet_localnet` keeps the same network up for the wallet's end-to-end script when
+`IROHA_CIVIC_LOCALNET_DIR` names a private directory. It reads the account IDs to fund and the court
+account from `accounts.json`, writes `network.json` when every validator serves them, makes a block
+per second, and stops when a file named `stop` appears or after `IROHA_CIVIC_LOCALNET_MAX_SECS`
+(two hours by default). It refuses anything but account IDs, so no wallet key can enter it. Without
+the variable the test plays the script's part against itself.
+
+```bash
+IROHA_CIVIC_LOCALNET_DIR=<directory> IROHA_TEST_REQUIRE_NETWORK=1 \
+  cargo test --locked -p integration_tests --test civic_lifecycle wallet_localnet -- --exact --nocapture
+```
 
 ### Governed runtime activation
 

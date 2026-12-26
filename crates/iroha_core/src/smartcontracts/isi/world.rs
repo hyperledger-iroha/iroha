@@ -5265,12 +5265,7 @@ pub mod isi {
         let new_expiry = now_h
             .checked_add(ballot.duration_blocks)
             .ok_or_else(|| Error::from(MathError::Overflow))?;
-        let custody = crate::state::GovernanceLockCustody {
-            escrowed: true,
-            asset_definition_id: policy.asset_definition_id.clone(),
-            bond_escrow_account: policy.bond_escrow_account.clone(),
-            slash_receiver_account: policy.slash_receiver_account.clone(),
-        };
+        let custody = crate::state::GovernanceLockCustody::of_plain_ballots(policy);
         state_transaction
             .validate_fastpq_governance_lock(&rid, authority, &custody)
             .map_err(|error| state_transaction.mandatory_source_instruction_error(error))?;
@@ -5344,19 +5339,42 @@ pub mod isi {
             ),
         ));
     }
+    /// What lets an account vote in one public referendum.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::smartcontracts::isi) enum PlainBallotRight {
+        /// A permission that names the selector exactly.
+        ExactPermission,
+        /// A citizenship record at the configured bond
+        /// (`crate::smartcontracts::isi::citizen_referendum`).
+        Citizenship,
+    }
     fn execute_plain_ballot_position(
         ballot: &PlainBallotPosition,
         action: PlainBallotAction,
+        right: PlainBallotRight,
         signed_instruction: InstructionBox,
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         consume_signed_standalone_governance_ballot_v1(signed_instruction, state_transaction)?;
-        ensure_exact_governance_ballot_permission(
-            authority,
-            &ballot.referendum_id,
-            state_transaction,
-        )?;
+        match right {
+            PlainBallotRight::ExactPermission => ensure_exact_governance_ballot_permission(
+                authority,
+                &ballot.referendum_id,
+                state_transaction,
+            )?,
+            PlainBallotRight::Citizenship => {
+                if !crate::smartcontracts::isi::citizen_referendum::is_citizen(
+                    &state_transaction.world,
+                    &state_transaction.gov,
+                    authority,
+                ) {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        "citizenship bond required".into(),
+                    ));
+                }
+            }
+        }
         if !state_transaction.gov.plain_voting_enabled {
             return Err(invalid_smart_contract_parameter(
                 "plain voting mode disabled by policy",
@@ -5395,6 +5413,14 @@ pub mod isi {
             &policy,
             state_transaction,
         )?;
+        if right == PlainBallotRight::Citizenship {
+            crate::smartcontracts::isi::citizen_referendum::ensure_lock_is_not_too_long(
+                &ballot.referendum_id,
+                ballot.duration_blocks,
+                authority,
+                state_transaction,
+            )?;
+        }
         // Validate all economic arithmetic before opening the referendum,
         // sweeping locks, moving the bond, or emitting acceptance events.
         let weight = plain_ballot_weight(&ballot.amount, ballot.duration_blocks, &policy)?;
@@ -5411,24 +5437,79 @@ pub mod isi {
         apply_plain_ballot_lock(ballot, authority, weight, &policy, state_transaction)?;
         Ok(())
     }
+    /// Cast a public ballot under `right`.
+    pub(in crate::smartcontracts::isi) fn cast_plain_ballot(
+        cast: gov::CastPlainBallot,
+        right: PlainBallotRight,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        let signed_instruction = InstructionBox::from(cast.clone());
+        let ballot = PlainBallotPosition {
+            referendum_id: cast.referendum_id,
+            owner: cast.owner,
+            amount: cast.amount,
+            duration_blocks: cast.duration_blocks,
+            direction: cast.direction,
+        };
+        execute_plain_ballot_position(
+            &(ballot),
+            PlainBallotAction::Cast,
+            right,
+            signed_instruction,
+            authority,
+            state_transaction,
+        )
+    }
+    /// Raise an existing public ballot under `right`. The choice is read from the retained lock.
+    pub(in crate::smartcontracts::isi) fn update_plain_conviction(
+        update: gov::UpdatePlainConviction,
+        right: PlainBallotRight,
+        authority: &AccountId,
+        state_transaction: &mut StateTransaction<'_, '_>,
+    ) -> Result<(), Error> {
+        if update.owner != *authority {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "owner must equal authority".into(),
+            ));
+        }
+        let direction = state_transaction
+            .world
+            .governance_locks
+            .get(&update.referendum_id)
+            .and_then(|locks| locks.locks.get(authority))
+            .ok_or_else(|| {
+                InstructionExecutionError::InvariantViolation(
+                    "conviction update requires an existing plain ballot".into(),
+                )
+            })?
+            .direction;
+        let signed_instruction = InstructionBox::from(update.clone());
+        let ballot = PlainBallotPosition {
+            referendum_id: update.referendum_id,
+            owner: update.owner,
+            amount: update.amount,
+            duration_blocks: update.duration_blocks,
+            direction,
+        };
+        execute_plain_ballot_position(
+            &(ballot),
+            PlainBallotAction::UpdateConviction,
+            right,
+            signed_instruction,
+            authority,
+            state_transaction,
+        )
+    }
     impl Execute for gov::CastPlainBallot {
         fn execute(
             self,
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
-            let signed_instruction = InstructionBox::from(self.clone());
-            let ballot = PlainBallotPosition {
-                referendum_id: self.referendum_id,
-                owner: self.owner,
-                amount: self.amount,
-                duration_blocks: self.duration_blocks,
-                direction: self.direction,
-            };
-            execute_plain_ballot_position(
-                &(ballot),
-                PlainBallotAction::Cast,
-                signed_instruction,
+            cast_plain_ballot(
+                self,
+                PlainBallotRight::ExactPermission,
                 authority,
                 state_transaction,
             )
@@ -5440,34 +5521,9 @@ pub mod isi {
             authority: &AccountId,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<(), Error> {
-            if self.owner != *authority {
-                return Err(InstructionExecutionError::InvariantViolation(
-                    "owner must equal authority".into(),
-                ));
-            }
-            let direction = state_transaction
-                .world
-                .governance_locks
-                .get(&self.referendum_id)
-                .and_then(|locks| locks.locks.get(authority))
-                .ok_or_else(|| {
-                    InstructionExecutionError::InvariantViolation(
-                        "conviction update requires an existing plain ballot".into(),
-                    )
-                })?
-                .direction;
-            let signed_instruction = InstructionBox::from(self.clone());
-            let ballot = PlainBallotPosition {
-                referendum_id: self.referendum_id,
-                owner: self.owner,
-                amount: self.amount,
-                duration_blocks: self.duration_blocks,
-                direction,
-            };
-            execute_plain_ballot_position(
-                &(ballot),
-                PlainBallotAction::UpdateConviction,
-                signed_instruction,
+            update_plain_conviction(
+                self,
+                PlainBallotRight::ExactPermission,
                 authority,
                 state_transaction,
             )
@@ -10844,6 +10900,20 @@ pub mod isi {
         if has_active_ballot {
             return Err(InstructionExecutionError::InvariantViolation(
                 "citizenship bond cannot be released while a governance ballot is active".into(),
+            ));
+        }
+        // One bond backs one open citizen referendum. A released bond could make another account
+        // a citizen, which could then create a second one.
+        if let Some(referendum_id) = super::super::citizen_referendum::open_referendum_of(
+            &state_transaction.world,
+            owner,
+            state_transaction._curr_block.height().get(),
+        ) {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!(
+                    "citizenship bond cannot be released while the citizen's referendum `{referendum_id}` has not closed"
+                )
+                .into(),
             ));
         }
         Ok(())

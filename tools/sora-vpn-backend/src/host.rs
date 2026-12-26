@@ -36,12 +36,21 @@ use std::{
 const IP: &str = "ip";
 const SYSCTL: &str = "sysctl";
 const CONNTRACK: &str = "conntrack";
+/// Whether the host follows ICMP redirects. The kernel sets this to the opposite of the forwarding
+/// setting whenever that changes, so a host that refused them would accept them after a stop.
+const IPV4_REDIRECTS: &str = "net.ipv4.conf.all.accept_redirects";
 /// Connections of one client address that may be open at the same time.
 ///
 /// The kernel cannot evict an established connection from its table, so without a limit one client
-/// could lock out everybody else. All sessions together, each with an address of both families,
-/// stay within half of a table of 262,144 entries. The deployment guide requires that size.
+/// could lock out everybody else.
 const MAX_CLIENT_CONNECTIONS: usize = 512;
+/// Connections that one client address may open at once after a pause, and per second after that.
+///
+/// The limit of open connections does not count closed ones, but the kernel keeps each for two
+/// minutes and does not free it early when the table is full. The deployment guide requires a
+/// table that has room for the open and closed connections of all sessions.
+const NEW_CONNECTION_BURST: usize = 512;
+const NEW_CONNECTIONS_PER_SECOND: usize = 16;
 /// Follows the number of deleted flows in the last message of `conntrack -D`.
 const FLOWS_DELETED: &str = " flow entries have been deleted";
 /// `conntrack -D` gives up when a listed flow ends before it is deleted.
@@ -78,6 +87,8 @@ struct ForwardingRecord {
     boot_id: String,
     ipv4: Option<String>,
     ipv6: Option<String>,
+    /// Value of [`IPV4_REDIRECTS`], recorded together with `ipv4`.
+    ipv4_redirects: Option<String>,
 }
 impl ForwardingRecord {
     fn slot(&mut self, family: IpFamily) -> &mut Option<String> {
@@ -187,6 +198,51 @@ impl<C: HostCommands> HostNetwork<C> {
             }
         }
         aggregate("VPN host network removal", &failures)
+    }
+    /// Describes what another program has changed since the start, if anything.
+    ///
+    /// A program that loads a complete firewall removes the chains without a word, and a new
+    /// default route leaves them on the old interface. Clients then stay connected and reach
+    /// nothing. `exits` is `None` while the host has no default route, which a short interruption
+    /// of its link also causes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a command fails, which says nothing about the host.
+    pub fn change(&self, exits: Option<&ExitInterfaces>) -> Result<Option<String>, BackendError> {
+        if let Some(exits) = exits.filter(|exits| **exits != self.exits) {
+            return Ok(Some(format!(
+                "the public interfaces were {:?} and are {exits:?}",
+                self.exits
+            )));
+        }
+        for family in IpFamily::ALL {
+            let program = family.firewall_program();
+            let is_served = self.exits.get(family).is_some();
+            for chain in self.owned_chains() {
+                if chain.table == "nat" && !is_served {
+                    continue;
+                }
+                // The check of a jump fails in another way when its target does not exist.
+                let mut checks = vec![firewall(chain.table, "-L", &chain.name, &["-n"])];
+                if let Some(hook) = chain.hook {
+                    checks.push(firewall(chain.table, "-C", hook, &["-j", &chain.name]));
+                }
+                for check in checks {
+                    if !rule_exists(self.commands.run(program, &check))? {
+                        return Ok(Some(format!(
+                            "{program} has lost {} or its use",
+                            chain.name
+                        )));
+                    }
+                }
+            }
+            let key = family.forwarding_key();
+            if is_served && self.read_setting(key)? != "1" {
+                return Ok(Some(format!("{key} is off")));
+            }
+        }
+        Ok(None)
     }
 
     fn chain(&self, suffix: &str) -> String {
@@ -313,8 +369,17 @@ impl<C: HostCommands> HostNetwork<C> {
         if family == IpFamily::V6 {
             self.check_router_advertisements(egress)?;
         }
+        let redirects = match family {
+            IpFamily::V4 => Some(self.read_setting(IPV4_REDIRECTS)?),
+            IpFamily::V6 => None,
+        };
         let mut record = self.lock_record()?;
-        record.slot(family).get_or_insert(current);
+        if record.slot(family).is_none() {
+            *record.slot(family) = Some(current);
+            if redirects.is_some() {
+                record.ipv4_redirects = redirects;
+            }
+        }
         write_forwarding_record(&self.record_path, &record)?;
         self.commands
             .run(SYSCTL, &["-w".to_owned(), format!("{key}=1")])?;
@@ -325,14 +390,19 @@ impl<C: HostCommands> HostNetwork<C> {
         let Some(original) = record.slot(family).clone() else {
             return Ok(());
         };
-        self.commands.run(
-            SYSCTL,
-            &[
-                "-w".to_owned(),
-                format!("{}={original}", family.forwarding_key()),
-            ],
-        )?;
+        let mut settings = vec![format!("{}={original}", family.forwarding_key())];
+        if family == IpFamily::V4
+            && let Some(redirects) = &record.ipv4_redirects
+        {
+            settings.push(format!("{IPV4_REDIRECTS}={redirects}"));
+        }
+        for setting in settings {
+            self.commands.run(SYSCTL, &["-w".to_owned(), setting])?;
+        }
         *record.slot(family) = None;
+        if family == IpFamily::V4 {
+            record.ipv4_redirects = None;
+        }
         write_forwarding_record(&self.record_path, &record)
     }
     /// Refuses a setup in which enabling forwarding would remove this host's own
@@ -374,13 +444,17 @@ impl<C: HostCommands> HostNetwork<C> {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
+        // Undoing runs backwards, so this ends the session. Closing the descriptor would remove the
+        // interface too, but only with its last copy: a command that starts for another session
+        // holds one until it runs, and a client that reconnects would find its name in use.
+        let delete = ["link", "delete", "dev", interface].map(str::to_owned);
         // Without a link-local address the kernel has fewer packets of its own to
         // send into the tunnel. The firewall and packet filter drop the rest.
         let mut steps = vec![
             Step {
                 program: IP,
                 apply: link(&["addrgenmode", "none"]),
-                undo: None,
+                undo: Some(delete.to_vec()),
             },
             Step {
                 program: IP,
@@ -428,18 +502,26 @@ impl<C: HostCommands> HostNetwork<C> {
             let Some(egress) = self.exits.get(family) else {
                 continue;
             };
-            let state = ["-m", "conntrack", "--ctstate"];
             let sessions = self.chain("sess");
+            let sent = ["-i", interface, "-o", egress, "-s", &client];
+            // The kernel confirms a connection when it forwards the first packet. The rate below
+            // must not slow down later packets, which stay `NEW` until the first answer.
+            let known = ["-m", "conntrack", "--ctstatus", "CONFIRMED"];
             rule(
                 "filter",
                 sessions.clone(),
                 &[],
-                &[
-                    &["-i", interface, "-o", egress, "-s", &client][..],
-                    &state,
-                    &["NEW,ESTABLISHED,RELATED", "-j", "ACCEPT"],
-                ]
-                .concat(),
+                &[&sent[..], &known, &["-j", "ACCEPT"]].concat(),
+            );
+            let new = ["-m", "conntrack", "--ctstate", "NEW"];
+            let rate = format!("{NEW_CONNECTIONS_PER_SECOND}/second");
+            let burst = NEW_CONNECTION_BURST.to_string();
+            let limit = ["-m", "limit", "--limit", &rate, "--limit-burst", &burst];
+            rule(
+                "filter",
+                sessions.clone(),
+                &[],
+                &[&sent[..], &new, &limit, &["-j", "ACCEPT"]].concat(),
             );
             rule(
                 "filter",
@@ -447,8 +529,8 @@ impl<C: HostCommands> HostNetwork<C> {
                 &[],
                 &[
                     &["-i", egress, "-o", interface, "-d", &client][..],
-                    &state,
-                    &["ESTABLISHED,RELATED", "-j", "ACCEPT"],
+                    &["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"],
+                    &["-j", "ACCEPT"],
                 ]
                 .concat(),
             );
@@ -541,8 +623,9 @@ impl<C: HostCommands + 'static> TunnelHost for HostNetwork<C> {
         Ok((device, attachment))
     }
     fn detach(&self, device: TunDevice, attachment: SessionAttachment) -> Result<(), BackendError> {
+        // This deletes the interface with its addresses and routes. If that fails, the kernel still
+        // does it when the descriptor is closed.
         let result = self.detach_interface(attachment);
-        // Closing the descriptor removes the interface with its addresses and routes.
         drop(device);
         result
     }
@@ -708,7 +791,10 @@ fn read_forwarding_record(path: &Path) -> Result<Option<ForwardingRecord>, Backe
                 ))
             })?;
     // These values reach `sysctl -w`.
-    for value in [&record.ipv4, &record.ipv6].into_iter().flatten() {
+    for value in [&record.ipv4, &record.ipv6, &record.ipv4_redirects]
+        .into_iter()
+        .flatten()
+    {
         if value.len() != 1 || !value.as_bytes()[0].is_ascii_digit() {
             return Err(BackendError::State(format!(
                 "forwarding record {} holds an invalid setting",
@@ -759,9 +845,13 @@ mod tests {
         settings: BTreeMap<String, String>,
         /// Rules by program, table and chain, in evaluation order.
         chains: BTreeMap<(String, String, String), Vec<String>>,
+        interfaces: BTreeSet<String>,
         links_up: BTreeSet<String>,
-        /// Tracked connections as client and remote address.
+        /// Open connections as client and remote address.
         flows: BTreeSet<(String, String)>,
+        /// Connections that each client has opened since its rate limit was set. No time passes
+        /// here, so the limit allows its burst and nothing more.
+        opened: BTreeMap<String, usize>,
     }
     /// Addresses and routes, which the kernel removes together with their interface.
     #[derive(Default)]
@@ -813,6 +903,12 @@ mod tests {
         deletion_failure: &'static str,
     }
     impl FakeHost {
+        /// The kernel removes the interfaces of a process that dies, and leaves the rest.
+        fn crash(&self) {
+            let mut state = self.state.lock().expect("state");
+            state.interfaces.clear();
+            state.links_up.clear();
+        }
         /// A host with forwarding off and one firewall rule of its own.
         fn new() -> Self {
             let mut state = HostState::default();
@@ -836,9 +932,9 @@ mod tests {
                     );
                 }
             }
-            state
-                .settings
-                .insert("net/ipv6/conf/wan0/accept_ra".to_owned(), "0".to_owned());
+            for refused in ["net/ipv6/conf/wan0/accept_ra", IPV4_REDIRECTS] {
+                state.settings.insert(refused.to_owned(), "0".to_owned());
+            }
             Self {
                 state: Mutex::new(state),
                 deletion_failure: "such conntrack doesn't exist",
@@ -858,10 +954,15 @@ mod tests {
                 .links_up
                 .iter()
                 .any(|tunnel| forwards(&state, tunnel, "wan0", client, remote));
-            if forwarded {
-                state.flows.insert((client.to_owned(), remote.to_owned()));
+            if forwarded && state.flows.insert((client.to_owned(), remote.to_owned())) {
+                *state.opened.entry(client.to_owned()).or_default() += 1;
             }
             forwarded
+        }
+        /// The limit of open connections does not count a closed one any more.
+        fn close(&self, client: &str, remote: &str) {
+            let flow = (client.to_owned(), remote.to_owned());
+            assert!(self.state.lock().expect("state").flows.remove(&flow));
         }
         /// Whether a packet from the Internet reaches the interface of the session.
         fn delivers(&self, remote: &str, client: &str) -> bool {
@@ -927,10 +1028,17 @@ mod tests {
                 }
                 (SYSCTL, ["-w", assignment]) => {
                     let (key, value) = assignment.split_once('=').expect("assignment");
-                    state.settings.insert(key.to_owned(), value.to_owned());
+                    let former = state.settings.insert(key.to_owned(), value.to_owned());
+                    if key == IpFamily::V4.forwarding_key() && former.as_deref() != Some(value) {
+                        let redirects = if value == "0" { "1" } else { "0" };
+                        state
+                            .settings
+                            .insert(IPV4_REDIRECTS.to_owned(), redirects.to_owned());
+                    }
                 }
                 // The first command for a tunnel, which has just been created.
                 (IP, ["link", "set", "dev", name, "addrgenmode", "none"]) => {
+                    state.interfaces.insert((*name).to_owned());
                     network.remove_routes(name);
                     network.addresses.retain(|(owner, ..)| owner != name);
                 }
@@ -942,6 +1050,11 @@ mod tests {
                 (IP, ["link", "set", "dev", name, "down"]) => {
                     state.links_up.remove(*name);
                     network.remove_routes(name);
+                }
+                (IP, ["link", "delete", "dev", name]) => {
+                    assert!(!state.links_up.contains(*name), "the link goes down first");
+                    assert!(state.interfaces.remove(*name), "nobody else deletes it");
+                    network.addresses.retain(|(owner, ..)| owner != name);
                 }
                 (IP, [_, "address", "add", cidr, "dev", name, flags @ ..]) => {
                     assert!(
@@ -1013,6 +1126,11 @@ mod tests {
                     let rules = state.chains.get_mut(&key(chain)).expect("known chain");
                     match *action {
                         "-L" => {}
+                        "-C" => {
+                            if !rules.contains(&rest.join(" ")) {
+                                return Err(refused(1));
+                            }
+                        }
                         "-A" => rules.push(rest.join(" ")),
                         "-I" => {
                             assert_eq!(rest[0], "1");
@@ -1030,6 +1148,15 @@ mod tests {
                         }
                         other => panic!("unexpected firewall action {other}"),
                     }
+                    // The kernel keeps the count of a rate limit in its rule.
+                    let HostState { chains, opened, .. } = &mut *state;
+                    opened.retain(|client, _| {
+                        let source = format!("-s {client}/");
+                        chains
+                            .values()
+                            .flatten()
+                            .any(|rule| rule.contains(&source) && rule.contains("--limit-burst"))
+                    });
                 }
                 other => panic!("unexpected command {other:?}"),
             }
@@ -1080,6 +1207,14 @@ mod tests {
                     "-s" => cidr_matches(pair[1], packet[2]),
                     "-d" => cidr_matches(pair[1], packet[3]),
                     "--ctstate" => pair[1].contains(connection),
+                    "--ctstatus" => {
+                        assert_eq!(pair[1], "CONFIRMED");
+                        open
+                    }
+                    "--limit-burst" => {
+                        let opened = state.opened.get(source).copied().unwrap_or(0);
+                        opened < pair[1].parse().expect("burst")
+                    }
                     "--connlimit-above" => {
                         let open = state.flows.iter().filter(|(client, _)| client == source);
                         open.count() + 1 > pair[1].parse().expect("connection limit")
@@ -1209,7 +1344,7 @@ mod tests {
             assert!(host.send(client, remote));
         }
         // The daemon dies with connections open. The next one gives the address away again.
-        host.state.lock().expect("state").links_up.clear();
+        host.crash();
         drop(network);
         let network = install(&host, &directory, "boot").expect("reinstall");
         drop(attach(&network));
@@ -1243,8 +1378,43 @@ mod tests {
         for (client, remote) in FLOWS {
             assert!(host.send(client, remote), "the next session starts empty");
         }
-        let all = crate::daemon::MAX_CONCURRENT_SESSIONS_V1 * FLOWS.len() * MAX_CLIENT_CONNECTIONS;
-        assert!(all <= 262_144 / 2, "{all}");
+    }
+    #[test]
+    fn closed_connections_of_one_client_leave_room_for_the_others() {
+        /// Seconds for which Linux keeps a closed TCP connection by default.
+        const KEPT_SECONDS: usize = 120;
+        /// Size of the connection table that the deployment guide requires.
+        const TABLE: usize = 1_048_576;
+        let host = FakeHost::new();
+        let directory = TestDirectory::new("host-connection-rate");
+        let network = install(&host, &directory, "boot").expect("install");
+        let attach = || {
+            network
+                .attach_interface(&session(), &|| true)
+                .expect("attach")
+        };
+        let attachment = attach();
+        for (client, remote) in FLOWS {
+            for index in 0..NEW_CONNECTION_BURST {
+                assert!(host.send(client, remote), "{index}");
+                assert!(host.send(client, remote), "later packets are not counted");
+                host.close(client, remote);
+            }
+            assert!(!host.send(client, remote), "{client}");
+        }
+        network.detach_interface(attachment).expect("detach");
+        drop(attach());
+        for (client, remote) in FLOWS {
+            assert!(host.send(client, remote), "the next session starts empty");
+        }
+
+        let guide = include_str!("../../soranet-relay/deploy/README.md");
+        assert!(guide.contains("`net.netfilter.nf_conntrack_max` to at least 1,048,576"));
+        assert!(guide.contains("`net.netfilter.nf_conntrack_buckets` to at least 262,144"));
+        let closed = NEW_CONNECTION_BURST + NEW_CONNECTIONS_PER_SECOND * KEPT_SECONDS;
+        let addresses = crate::daemon::MAX_CONCURRENT_SESSIONS_V1 * FLOWS.len();
+        let all = addresses * (MAX_CLIENT_CONNECTIONS + closed);
+        assert!(all <= TABLE / 4 * 3, "{all}");
     }
     #[test]
     fn an_address_stays_unusable_until_its_old_connections_are_deleted() {
@@ -1330,6 +1500,88 @@ mod tests {
         assert!(!directory.path().join(HOST_FORWARDING_FILE).exists());
     }
     #[test]
+    fn the_end_of_a_session_deletes_its_interface_last() {
+        let host = FakeHost::new();
+        let directory = TestDirectory::new("host-interface");
+        let network = install(&host, &directory, "boot").expect("install");
+        let attachment = network
+            .attach_interface(&session(), &|| true)
+            .expect("attach");
+        assert_eq!(host.state().interfaces.len(), 1);
+        network.detach_interface(attachment).expect("detach");
+        assert!(host.state().interfaces.is_empty());
+        // Until then, no other interface can take the name while rules for it remain.
+        let log = host.log.lock().expect("log");
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("ip link delete dev svpnaabbccddaab")
+        );
+    }
+    /// Clients would stay connected and reach nothing.
+    #[test]
+    fn a_change_by_another_program_is_noticed() {
+        type Change = fn(&mut HostState);
+        let changes: [(&str, Change); 4] = [
+            // Debian's default `nftables.conf` starts with `flush ruleset`.
+            ("svpn-in", |state| {
+                state
+                    .chains
+                    .retain(|(_, _, chain), _| !chain.starts_with("svpn"));
+                state.chains.values_mut().for_each(Vec::clear);
+            }),
+            ("svpn-fwd", |state| {
+                let forward = |rules: &mut Vec<String>| rules.retain(|rule| rule != "-j svpn-fwd");
+                state.chains.values_mut().for_each(forward);
+            }),
+            ("svpn-nat", |state| {
+                for ((_, table, _), rules) in &mut state.chains {
+                    if table == "nat" {
+                        rules.clear();
+                    }
+                }
+            }),
+            (IpFamily::V6.forwarding_key(), |state| {
+                let key = IpFamily::V6.forwarding_key().to_owned();
+                state.settings.insert(key, "0".to_owned());
+            }),
+        ];
+        for (named, change) in changes {
+            let (host, directory) = (FakeHost::new(), TestDirectory::new("changed-host"));
+            let network = install(&host, &directory, "boot").expect("install");
+            network
+                .attach_interface(&session(), &|| true)
+                .expect("attach");
+            for exits in [None, Some(&exits())] {
+                assert_eq!(network.change(exits).expect("check"), None);
+            }
+            let other = ExitInterfaces {
+                ipv6: Some("wan1".to_owned()),
+                ..exits()
+            };
+            let found = network.change(Some(&other)).expect("check");
+            assert!(found.is_some_and(|found| found.contains("wan1")));
+
+            change(&mut host.state.lock().expect("state"));
+            let found = network.change(None).expect("check").expect("a change");
+            assert!(found.contains(named), "{found}");
+        }
+        let failing = FakeHost {
+            fail_at: Some(1),
+            ..FakeHost::new()
+        };
+        let network = HostNetwork {
+            commands: &failing,
+            interface_prefix: "svpn".to_owned(),
+            exits: exits(),
+            record_path: PathBuf::new(),
+            record: Mutex::default(),
+        };
+        assert!(
+            network.change(None).is_err(),
+            "a failed command is no change"
+        );
+    }
+    #[test]
     fn a_restart_after_a_crash_still_restores_the_original_host() {
         let host = FakeHost::new();
         let before = host.state();
@@ -1338,8 +1590,7 @@ mod tests {
         crashed
             .attach_interface(&session(), &|| true)
             .expect("attach");
-        // The kernel removes the interface with its process; the rest stays.
-        host.state.lock().expect("state").links_up.clear();
+        host.crash();
         drop(crashed);
         let restarted = install(&host, &directory, "boot").expect("reinstall");
         restarted.remove().expect("remove");
@@ -1514,13 +1765,17 @@ mod tests {
         let path = directory.path().join(HOST_FORWARDING_FILE);
         fs::write(&path, b"\xFFnot a record").expect("damage record");
         assert!(install(&host, &directory, "boot").is_err());
-        let hostile = ForwardingRecord {
-            boot_id: "boot".to_owned(),
-            ipv4: Some("1 kernel.panic=1".to_owned()),
-            ipv6: None,
-        };
-        write_forwarding_record(&path, &hostile).expect("write record");
-        assert!(install(&host, &directory, "boot").is_err());
+        let hostile = Some("1 kernel.panic=1".to_owned());
+        for (ipv4, ipv4_redirects) in [(hostile.clone(), None), (Some("0".to_owned()), hostile)] {
+            let record = ForwardingRecord {
+                boot_id: "boot".to_owned(),
+                ipv4,
+                ipv6: None,
+                ipv4_redirects,
+            };
+            write_forwarding_record(&path, &record).expect("write record");
+            assert!(install(&host, &directory, "boot").is_err());
+        }
     }
     #[test]
     fn default_route_interface_is_found_or_the_remedy_is_named() {
@@ -1551,7 +1806,7 @@ mod tests {
     async fn a_late_answer_to_one_client_never_reaches_the_next_one() {
         use crate::{
             command::SystemCommands,
-            test_support::{ipv4_packet, set_ipv4_checksum},
+            test_support::{REAL_HOST, ipv4_packet, set_ipv4_checksum},
             tun::PacketDevice as _,
         };
         use std::{net::SocketAddrV4, time::Duration};
@@ -1581,6 +1836,7 @@ mod tests {
             .ok()
         }
 
+        let _alone = REAL_HOST.lock().await;
         // The test plays the Internet on a second interface.
         let internet = TunDevice::create("wan0").expect("egress interface");
         for arguments in [
@@ -1647,16 +1903,18 @@ mod tests {
     // TODO: Linux with CAP_NET_ADMIN and conntrack-tools; run
     // `sudo -E unshare --net cargo test -p sora-vpn-backend --lib host_restores -- --ignored`.
     #[cfg(target_os = "linux")]
-    #[test]
+    #[tokio::test]
     #[ignore = "changes firewall and sysctl state; needs CAP_NET_ADMIN in a private network namespace"]
-    fn host_restores_firewall_and_forwarding_after_a_crash() {
-        use crate::command::SystemCommands;
+    async fn host_restores_firewall_and_forwarding_after_a_crash() {
+        use crate::{command::SystemCommands, test_support::REAL_HOST};
+        let _alone = REAL_HOST.lock().await;
         let snapshot = || {
             [
                 ("iptables", vec!["-w", "-S"]),
                 ("ip6tables", vec!["-w", "-S"]),
                 (SYSCTL, vec!["-n", IpFamily::V4.forwarding_key()]),
                 (SYSCTL, vec!["-n", IpFamily::V6.forwarding_key()]),
+                (SYSCTL, vec!["-n", IPV4_REDIRECTS]),
             ]
             .map(|(program, arguments)| {
                 let arguments = arguments.into_iter().map(str::to_owned).collect::<Vec<_>>();
@@ -1668,6 +1926,10 @@ mod tests {
             ipv6: Some("lo".to_owned()),
         };
         let directory = TestDirectory::new("host-linux");
+        // A hardened host. The kernel would turn this on when forwarding goes off.
+        SystemCommands
+            .run(SYSCTL, &["-w".to_owned(), format!("{IPV4_REDIRECTS}=0")])
+            .expect("refuse redirects");
         let before = snapshot();
         let install =
             || HostNetwork::install(SystemCommands, "svpnt", exits(), directory.path(), "boot");
@@ -1675,10 +1937,42 @@ mod tests {
         let session =
             SessionRuntimeConfig::from_bootstrap("svpnt", 1280, &bootstrap()).expect("session");
         let attached = crashed.attach(&session, &|| true).expect("attach");
+        assert_eq!(crashed.change(None).expect("check"), None);
+        let flush = ["-w", "-F", "FORWARD"].map(str::to_owned);
+        SystemCommands.run("iptables", &flush).expect("flush");
+        let found = crashed.change(None).expect("check").expect("a change");
+        assert!(found.contains("svpnt-fwd"), "{found}");
         // Dropping without `detach` or `remove` is what `kill -9` leaves behind.
         drop(attached);
         drop(crashed);
         install().expect("reinstall").remove().expect("remove");
         assert_eq!(snapshot(), before);
+    }
+    // TODO: Linux with CAP_NET_ADMIN; run
+    // `sudo -E unshare --net cargo test -p sora-vpn-backend --lib a_client_reconnects -- --ignored`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "changes the network; needs CAP_NET_ADMIN in a private network namespace"]
+    async fn a_client_reconnects_while_a_command_holds_its_old_interface() {
+        use crate::{command::SystemCommands, test_support::REAL_HOST};
+        let _alone = REAL_HOST.lock().await;
+        let exits = ExitInterfaces {
+            ipv4: Some("lo".to_owned()),
+            ipv6: Some("lo".to_owned()),
+        };
+        let directory = TestDirectory::new("host-reconnect");
+        let network =
+            HostNetwork::install(SystemCommands, "svpnr", exits, directory.path(), "boot")
+                .expect("install");
+        let session =
+            SessionRuntimeConfig::from_bootstrap("svpnr", 1280, &bootstrap()).expect("session");
+        let (device, attachment) = network.attach(&session, &|| true).expect("attach");
+        // Every command that starts for another session has such a copy until it runs.
+        let copy = device.copy().expect("copy");
+        network.detach(device, attachment).expect("detach");
+        let (device, attachment) = network.attach(&session, &|| true).expect("attach again");
+        drop(copy);
+        network.detach(device, attachment).expect("detach again");
+        network.remove().expect("remove");
     }
 }

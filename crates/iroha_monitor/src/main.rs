@@ -1,6 +1,7 @@
 //! Animated Iroha monitor with torii ASCII art and festival metrics.
 //!
 //! The intro and interactive UI require both stdin and stdout to be terminals.
+//! Interactive updates share a short redraw window independent of polling.
 //! Redirecting either stream selects headless summaries with the same frame cap
 //! as a terminal setup failure.
 mod ascii;
@@ -15,8 +16,8 @@ mod synth;
 mod theme;
 use crate::{
     fetch::{
-        NoticeLevel, PeerFetcher, PeerNotice, PeerSnapshot, PeerUpdate, STATUS_BODY_LIMIT,
-        StatusPayload, spawn_stub_cluster,
+        NoticeLevel, PeerFetcher, PeerSnapshot, PeerUpdate, STATUS_BODY_LIMIT, StatusPayload,
+        spawn_stub_cluster,
     },
     theme::{ThemeIntro, ThemeOptions},
 };
@@ -398,50 +399,63 @@ async fn run_monitor_loop(
     let (tx_input, mut rx_input) = mpsc::channel::<InputEvent>(16);
     spawn_input_listener(tx_input);
     loop {
-        tokio::select! {
-            update = fetcher.recv() => {
-                if let Some(update) = update {
-                    app.update_peer(update);
-                } else {
-                    break;
-                }
-            }
-            Some(input) = rx_input.recv() => {
-                match input {
-                    InputEvent::Key(code, modifiers) => {
-                        if app.handle_key(code, modifiers) {
-                            break;
-                        }
-                        if let Err(err) = terminal.draw(|frame| render_ui(frame, &app)) {
-                            return Err(err.into());
-                        }
-                    }
-                    InputEvent::Resize => {
-                        terminal.clear()?;
-                        if let Err(err) = terminal.draw(|frame| render_ui(frame, &app)) {
-                            return Err(err.into());
-                        }
-                    }
-                }
-            }
-            _ = ticker.tick() => {
-                app.advance_animation();
-                if let Err(err) = terminal.draw(|frame| render_ui(frame, &app)) {
-                    return Err(err.into());
-                }
-            }
-            _ = signal::ctrl_c() => {
-                break;
-            }
+        match next_frame(&mut app, &mut fetcher, &mut rx_input, &mut ticker).await {
+            FrameAction::Quit => break,
+            FrameAction::Resize => terminal.clear()?,
+            FrameAction::Draw => {}
         }
+        terminal.draw(|frame| render_ui(frame, &app))?;
     }
     Ok(())
+}
+
+enum FrameAction {
+    Draw,
+    Resize,
+    Quit,
+}
+
+/// Batch updates from the same poll, including the animation tick, into one
+/// frame. The first event sets the deadline so later updates cannot postpone
+/// it. Input always draws immediately and includes any pending updates.
+async fn next_frame(
+    app: &mut AppState,
+    fetcher: &mut PeerFetcher,
+    input: &mut mpsc::Receiver<InputEvent>,
+    ticker: &mut time::Interval,
+) -> FrameAction {
+    const FRAME_WINDOW: Duration = Duration::from_millis(33);
+    let mut pending = false;
+    let mut redraw = std::pin::pin!(time::sleep(Duration::ZERO));
+    loop {
+        tokio::select! {
+            update = fetcher.recv() => {
+                let Some(update) = update else { return FrameAction::Quit };
+                app.update_peer(update);
+            }
+            Some(event) = input.recv() => {
+                return match event {
+                    InputEvent::Key(code, modifiers) if app.handle_key(code, modifiers) => FrameAction::Quit,
+                    InputEvent::Key(..) => FrameAction::Draw,
+                    InputEvent::Resize => FrameAction::Resize,
+                };
+            }
+            _ = ticker.tick() => app.advance_animation(),
+            _ = &mut redraw, if pending => return FrameAction::Draw,
+            _ = signal::ctrl_c() => return FrameAction::Quit,
+        }
+        if !pending {
+            redraw.as_mut().reset(time::Instant::now() + FRAME_WINDOW);
+            pending = true;
+        }
+    }
 }
 const MAX_GAS_HISTORY: usize = 180;
 struct AppState {
     refresh: Duration,
     ascii: ascii::AsciiAnimator,
     peers: Vec<PeerSlot>,
+    // Always a visible peer, or None when the current filters hide every peer.
     focus: Option<usize>,
     events: VecDeque<EventEntry>,
     show_gas_trend: bool,
@@ -467,8 +481,8 @@ impl AppState {
         Self {
             refresh,
             ascii: ascii::AsciiAnimator::with_config(ascii_config),
+            focus: (!peers.is_empty()).then_some(0),
             peers,
-            focus: (!events.is_empty()).then_some(0),
             events,
             show_gas_trend,
             gas_history: VecDeque::with_capacity(MAX_GAS_HISTORY),
@@ -500,18 +514,24 @@ impl AppState {
         }
     }
     fn update_peer(&mut self, update: PeerUpdate) {
-        if let Some(slot) = self.peers.get_mut(update.index) {
-            slot.update(update.snapshot, &mut self.events);
+        let Some(slot) = self.peers.get_mut(update.index) else {
+            return;
+        };
+        slot.update(update.snapshot, &mut self.events);
+        // Only this peer can have entered or left the visible set.
+        if self.focus == Some(update.index) {
+            self.normalize_focus();
+        } else if self.focus.is_none() && self.is_visible(update.index) {
+            self.focus = Some(update.index);
         }
-        self.normalize_focus();
     }
     fn focus_next(&mut self) {
         let visible = self.visible_peer_indices();
         if visible.is_empty() {
             return;
         }
-        let current = self.selected_index();
-        let pos = current
+        let pos = self
+            .focus
             .and_then(|index| visible.iter().position(|&candidate| candidate == index))
             .unwrap_or(0);
         self.focus = Some(visible[(pos + 1) % visible.len()]);
@@ -521,8 +541,8 @@ impl AppState {
         if visible.is_empty() {
             return;
         }
-        let current = self.selected_index();
-        let pos = current
+        let pos = self
+            .focus
             .and_then(|index| visible.iter().position(|&candidate| candidate == index))
             .unwrap_or(0);
         let prev = if pos == 0 { visible.len() - 1 } else { pos - 1 };
@@ -540,22 +560,26 @@ impl AppState {
     }
     fn visible_peer_indices(&self) -> Vec<usize> {
         let mut visible = (0..self.peers.len())
-            .filter(|&index| {
-                let slot = &self.peers[index];
-                (!self.filter_issues_only || !matches!(peer_health(slot), PeerHealth::Healthy))
-                    && self.matches_search(slot)
-            })
+            .filter(|&index| self.is_visible(index))
             .collect::<Vec<_>>();
         visible.sort_by(|&left, &right| self.compare_peers(left, right));
         visible
     }
-    fn matches_search(&self, slot: &PeerSlot) -> bool {
+    fn is_visible(&self, index: usize) -> bool {
+        let slot = &self.peers[index];
+        if self.filter_issues_only && matches!(peer_health(slot), PeerHealth::Healthy) {
+            return false;
+        }
         if self.search_query.is_empty() {
             return true;
         }
-        let needle = self.search_query.to_ascii_lowercase();
-        slot.display_name().to_ascii_lowercase().contains(&needle)
-            || slot.endpoint.to_ascii_lowercase().contains(&needle)
+        let needle = self.search_query.as_bytes();
+        let matches = |text: &str| {
+            text.as_bytes()
+                .windows(needle.len())
+                .any(|part| part.eq_ignore_ascii_case(needle))
+        };
+        matches(&slot.endpoint) || slot.alias().is_some_and(matches)
     }
     fn compare_peers(&self, left: usize, right: usize) -> std::cmp::Ordering {
         let left_slot = &self.peers[left];
@@ -564,34 +588,25 @@ impl AppState {
             PeerSort::Health => peer_health_rank(right_slot)
                 .cmp(&peer_health_rank(left_slot))
                 .then_with(|| right_slot.latest_height().cmp(&left_slot.latest_height()))
-                .then_with(|| left_slot.display_name().cmp(&right_slot.display_name())),
+                .then_with(|| left_slot.display_name().cmp(right_slot.display_name())),
             PeerSort::Height => right_slot
                 .latest_height()
                 .cmp(&left_slot.latest_height())
                 .then_with(|| peer_health_rank(right_slot).cmp(&peer_health_rank(left_slot)))
-                .then_with(|| left_slot.display_name().cmp(&right_slot.display_name())),
+                .then_with(|| left_slot.display_name().cmp(right_slot.display_name())),
             PeerSort::Latency => right_slot
                 .latency_millis()
                 .cmp(&left_slot.latency_millis())
                 .then_with(|| peer_health_rank(right_slot).cmp(&peer_health_rank(left_slot)))
-                .then_with(|| left_slot.display_name().cmp(&right_slot.display_name())),
+                .then_with(|| left_slot.display_name().cmp(right_slot.display_name())),
             PeerSort::Name => left_slot
                 .display_name()
-                .cmp(&right_slot.display_name())
+                .cmp(right_slot.display_name())
                 .then_with(|| right_slot.latest_height().cmp(&left_slot.latest_height())),
         }
     }
-    fn selected_index(&self) -> Option<usize> {
-        let visible = self.visible_peer_indices();
-        if visible.is_empty() {
-            return None;
-        }
-        self.focus
-            .filter(|idx| visible.iter().any(|candidate| candidate == idx))
-            .or_else(|| visible.first().copied())
-    }
     fn selected_peer(&self) -> Option<(usize, &PeerSlot)> {
-        let idx = self.selected_index()?;
+        let idx = self.focus?;
         Some((idx, &self.peers[idx]))
     }
     fn latest_event(&self) -> Option<&str> {
@@ -671,7 +686,12 @@ impl AppState {
         }
     }
     fn normalize_focus(&mut self) {
-        self.focus = self.selected_index();
+        if !self.focus.is_some_and(|index| self.is_visible(index)) {
+            // min_by preserves the first equal peer, like the stable table sort.
+            self.focus = (0..self.peers.len())
+                .filter(|&index| self.is_visible(index))
+                .min_by(|&left, &right| self.compare_peers(left, right));
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -753,22 +773,20 @@ impl PeerHealth {
 struct PeerSlot {
     endpoint: String,
     latest: Option<PeerSnapshot>,
-    current_alert: Option<PeerNotice>,
 }
 impl PeerSlot {
     fn new(endpoint: String) -> Self {
         Self {
             endpoint,
             latest: None,
-            current_alert: None,
         }
     }
     fn update(&mut self, snapshot: PeerSnapshot, events: &mut VecDeque<EventEntry>) {
         let name = snapshot
             .status
             .as_ref()
-            .and_then(|s| s.alias.clone())
-            .unwrap_or_else(|| self.endpoint.clone());
+            .and_then(|s| s.alias.as_deref())
+            .unwrap_or(&self.endpoint);
         let was_online = self
             .latest
             .as_ref()
@@ -793,9 +811,10 @@ impl PeerSlot {
                 format!("{name}: telemetry restored"),
             );
         }
-        let next_alert = snapshot.primary_notice().cloned();
-        if next_alert != self.current_alert {
-            match (&self.current_alert, &next_alert) {
+        let current_alert = self.latest.as_ref().and_then(PeerSnapshot::primary_notice);
+        let next_alert = snapshot.primary_notice();
+        if next_alert != current_alert {
+            match (current_alert, next_alert) {
                 (_, Some(alert)) => {
                     push_event(
                         events,
@@ -813,14 +832,13 @@ impl PeerSlot {
                 _ => {}
             }
         }
-        self.current_alert = next_alert;
         self.latest = Some(snapshot);
     }
-    fn display_name(&self) -> String {
-        self.latest
-            .as_ref()
-            .and_then(|snap| snap.status.as_ref()?.alias.clone())
-            .unwrap_or_else(|| self.endpoint.clone())
+    fn alias(&self) -> Option<&str> {
+        self.latest.as_ref()?.status.as_ref()?.alias.as_deref()
+    }
+    fn display_name(&self) -> &str {
+        self.alias().unwrap_or(&self.endpoint)
     }
     fn latest_height(&self) -> u64 {
         self.latest
@@ -1358,7 +1376,7 @@ fn render_gas_trend(frame: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect,
 fn peer_row_data(
     slot: &PeerSlot,
 ) -> (
-    String,
+    &str,
     String,
     String,
     String,
@@ -1578,7 +1596,7 @@ fn selected_peer_header_line(app: &AppState, index: usize, slot: &PeerSlot) -> L
         label_span("PEER"),
         Span::raw(" "),
         Span::styled(
-            slot.display_name(),
+            slot.display_name().to_owned(),
             Style::default()
                 .fg(MONITOR_THEME.title)
                 .add_modifier(Modifier::BOLD),
@@ -1821,7 +1839,7 @@ fn visible_peer_window(
         return (0, total.min(capacity), capacity);
     }
     let selected = app
-        .selected_index()
+        .focus
         .and_then(|index| visible.iter().position(|&candidate| candidate == index))
         .unwrap_or(0)
         .min(total - 1);
@@ -2201,7 +2219,7 @@ mod tests {
         app.search_query = "beta".to_string();
         app.normalize_focus();
         assert_eq!(app.visible_peer_indices(), vec![1]);
-        assert_eq!(app.selected_index(), Some(1));
+        assert_eq!(app.focus, Some(1));
         app.search_query = "peer-c".to_string();
         app.normalize_focus();
         assert_eq!(app.visible_peer_indices(), vec![2]);
@@ -2209,6 +2227,86 @@ mod tests {
         app.sort = PeerSort::Name;
         app.normalize_focus();
         assert_eq!(app.visible_peer_indices(), vec![1, 2]);
+    }
+    #[tokio::test]
+    async fn interactive_frame_renders_a_response_before_the_next_poll() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let refresh = Duration::from_secs(60);
+        let endpoints = vec!["stub://peer/1/1".to_owned()];
+        let mut fetcher = PeerFetcher::new(endpoints.clone(), refresh).unwrap();
+        let mut app = AppState::new(endpoints, refresh, ascii::AsciiConfig::default(), true);
+        let (tx, mut input) = mpsc::channel(2);
+        let mut ticker = time::interval_at(time::Instant::now() + refresh, refresh);
+        let action = time::timeout(
+            Duration::from_secs(10),
+            next_frame(&mut app, &mut fetcher, &mut input, &mut ticker),
+        )
+        .await
+        .expect("the first response should trigger a redraw without an animation tick");
+        assert!(matches!(action, FrameAction::Draw));
+        assert_eq!(app.peers[0].latest_height(), 43);
+        assert!(app.gas_history.is_empty(), "only ticks should add samples");
+
+        tx.try_send(InputEvent::Resize).unwrap();
+        tx.try_send(InputEvent::Key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(matches!(
+            next_frame(&mut app, &mut fetcher, &mut input, &mut ticker).await,
+            FrameAction::Resize
+        ));
+        assert!(matches!(
+            next_frame(&mut app, &mut fetcher, &mut input, &mut ticker).await,
+            FrameAction::Quit
+        ));
+    }
+    #[test]
+    fn focus_tracks_visibility_across_updates_and_navigation() {
+        let mut app = AppState::new(
+            vec!["peer-0".into(), "peer-1".into(), "peer-2".into()],
+            Duration::from_millis(500),
+            ascii::AsciiConfig::default(),
+            false,
+        );
+        let update = |index, alias: &str, blocks| PeerUpdate {
+            index,
+            snapshot: PeerSnapshot {
+                status: Some(StatusPayload {
+                    alias: Some(alias.into()),
+                    blocks: Some(blocks),
+                    ..Default::default()
+                }),
+                metrics: MetricsSnapshot::default(),
+                latency: None,
+                notices: Vec::new(),
+            },
+        };
+        app.search_query = "祭A".into();
+        app.normalize_focus();
+        assert!(app.selected_peer().is_none());
+        app.update_peer(update(2, "祭a", 5));
+        assert_eq!(app.focus, Some(2));
+        app.update_peer(update(0, "祭a", 9));
+        app.update_peer(update(1, "祭a", 9));
+        // A newly higher peer must not steal focus. The one-row window follows it.
+        let visible = app.visible_peer_indices();
+        assert_eq!(visible, [0, 1, 2]);
+        assert_eq!(visible_peer_window(&app, &visible, 4), (2, 3, 1));
+        app.focus_next();
+        assert_eq!(app.focus, Some(0));
+        app.focus_prev();
+        assert_eq!(app.focus, Some(2));
+
+        app.update_peer(update(2, "hidden", 10));
+        let (index, slot) = app.selected_peer().expect("first peer among equal ranks");
+        assert_eq!(index, 0);
+        assert_eq!(peer_row_data(slot).0, "祭a");
+        assert!(line_text(&selected_peer_header_line(&app, index, slot)).contains("祭a"));
+        app.toggle_issue_filter();
+        assert!(app.selected_peer().is_none());
+        app.update_peer(update(1, "祭a", 12));
+        assert!(app.selected_peer().is_none());
+        app.toggle_issue_filter();
+        assert_eq!(app.focus, Some(1));
     }
     #[test]
     fn peer_table_title_tracks_window_filter_and_search() {

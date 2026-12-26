@@ -3,7 +3,7 @@
 use super::{
     AttachmentHashes, AttachmentMeta, AttachmentProvenance, AttachmentSanitizerMode,
     AttachmentSanitizerVerdict, SanitizeRejectReason, SanitizerConfig, ZK1_MAX_TLV_COUNT, json,
-    parse_zk1_tags, sanitize_attachment_id, sanitize_attachment_sync,
+    parse_zk1_tags, sanitize_attachment_id, sanitize_attachment_sync, write_storage_fixture,
 };
 use axum::http::HeaderMap;
 use axum::{http::StatusCode, response::IntoResponse};
@@ -132,19 +132,19 @@ fn persistence_preflight_removes_crash_temps_and_unaccounted_orphan_bodies() {
     super::ensure_dirs(&tenant).expect("create tenant directory");
     let orphan_id = "a".repeat(super::ATTACHMENT_ID_HEX_LEN);
     let tenant_temp = super::attachments_dir(&tenant).join(".tmpABC123");
-    fs::write(&tenant_temp, b"partial attachment").expect("write attachment temp");
+    write_storage_fixture(&tenant_temp, b"partial attachment").expect("write attachment temp");
     let orphan_body = super::bin_path(&tenant, &orphan_id);
-    fs::write(&orphan_body, b"unaccounted body").expect("write orphan body");
+    write_storage_fixture(&orphan_body, b"unaccounted body").expect("write orphan body");
     super::ensure_attachment_mutation_transaction_dir_durable()
         .expect("create transaction directory");
     let transaction_temp = super::attachment_mutation_transaction_dir().join(".tmpXYZ789");
-    fs::write(&transaction_temp, b"partial journal").expect("write journal temp");
+    write_storage_fixture(&transaction_temp, b"partial journal").expect("write journal temp");
     let processing_temp = super::prover_processing_state_dir()
         .join(&orphan_id)
         .join(".tmpRST456");
-    fs::create_dir_all(processing_temp.parent().expect("processing temp parent"))
+    super::ensure_direct_directory(processing_temp.parent().expect("processing temp parent"))
         .expect("create processing state directory");
-    fs::write(&processing_temp, b"partial receipt").expect("write processing temp");
+    write_storage_fixture(&processing_temp, b"partial receipt").expect("write processing temp");
 
     super::init_persistence().expect("recover attachment persistence");
 
@@ -161,7 +161,7 @@ fn persistence_preflight_rejects_metadata_without_a_body() {
     let body = br#"{"missing":"body"}"#;
     let meta = canonical_test_meta(&tenant, body);
     super::ensure_dirs(&tenant).expect("create tenant directory");
-    fs::write(
+    write_storage_fixture(
         super::meta_path(&tenant, &meta.id),
         json::to_json_pretty(&meta).expect("encode metadata"),
     )
@@ -178,7 +178,7 @@ fn persistence_preflight_rejects_unknown_mutation_namespace_entries() {
     super::ensure_root_dir().expect("create attachment root");
     super::ensure_attachment_mutation_transaction_dir_durable()
         .expect("create mutation transaction directory");
-    fs::write(
+    write_storage_fixture(
         super::attachment_mutation_transaction_dir().join("unexpected.json"),
         b"{}",
     )
@@ -194,7 +194,7 @@ fn persistence_preflight_rejects_corrupt_processing_receipts() {
     let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
     let tenant = super::AttachmentTenant::anonymous();
     let meta = persist_canonical_test_attachment(&tenant, br#"{"processing":true}"#, 1);
-    fs::write(
+    write_storage_fixture(
         super::prover_processing_receipt_path(&meta.id),
         b"{not json",
     )
@@ -287,7 +287,7 @@ async fn gc_worker_reports_shutdown_and_storage_failure() {
     fs::remove_file(invalid_tenant).expect("remove tenant blocker");
     let tenant_dir = super::attachments_root_dir().join("b".repeat(super::TENANT_KEY_HEX_LEN));
     fs::create_dir(&tenant_dir).expect("create tenant directory");
-    fs::write(
+    write_storage_fixture(
         tenant_dir.join(format!("{}.json", "c".repeat(super::ATTACHMENT_ID_HEX_LEN))),
         b"{not valid metadata",
     )
@@ -327,7 +327,7 @@ async fn ttl_collection_reconciles_unaccounted_body_only_entries() {
     super::ensure_dirs(&tenant).expect("create tenant directory");
     let id = "a".repeat(super::ATTACHMENT_ID_HEX_LEN);
     let body_path = super::bin_path(&tenant, &id);
-    fs::write(&body_path, b"unaccounted body").expect("write body-only entry");
+    write_storage_fixture(&body_path, b"unaccounted body").expect("write body-only entry");
 
     super::collect_expired_attachments_once(&super::ShutdownSignal::new(), Duration::MAX)
         .await
@@ -363,6 +363,51 @@ fn quota_scan_entry_bound_counts_every_raw_entry() {
     assert!(super::quota_scan_entry_within_limit(&mut scanned, 2));
     assert!(!super::quota_scan_entry_within_limit(&mut scanned, 2));
     assert_eq!(scanned, 3);
+}
+#[cfg(windows)]
+#[tokio::test]
+async fn attachment_sanitizer_stdin_timeout_retains_admission_until_writer_finishes() {
+    struct BlockingWriter {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl io::Write for BlockingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.entered.send(()).expect("signal blocked write");
+            self.release
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release blocked write");
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = semaphore.clone().try_acquire_owned().unwrap();
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let err = super::sanitizer::write_sanitizer_stdin_by_deadline(
+        BlockingWriter {
+            entered,
+            release: resume,
+        },
+        vec![1],
+        Instant::now() + Duration::from_millis(10),
+        Some(crate::ProofBodyAdmissionLease::new(permit)),
+    )
+    .expect_err("a stalled child must not block the Job owner");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    blocked
+        .recv_timeout(Duration::from_secs(2))
+        .expect("stdin writer must reach the blocked pipe");
+    assert_eq!(semaphore.available_permits(), 0);
+    release.send(()).unwrap();
+    let _permit = tokio::time::timeout(Duration::from_secs(2), semaphore.acquire())
+        .await
+        .expect("completed writer must return admission")
+        .unwrap();
 }
 #[test]
 fn attachment_sanitizer_stdout_reader_retains_admission_until_eof() {
@@ -484,7 +529,7 @@ fn quota_child_entry_budget_is_aggregate_across_tenants() {
     super::ensure_dirs(&second).expect("create second tenant directory");
     for (tenant, prefix) in [(&first, "first"), (&second, "second")] {
         for index in 0..2 {
-            fs::write(
+            write_storage_fixture(
                 super::attachments_dir(tenant).join(format!("{prefix}-{index}.noise")),
                 b"noise",
             )
@@ -732,7 +777,7 @@ fn load_meta_rejects_oversized_persisted_metadata() {
     let tenant = super::AttachmentTenant::anonymous();
     super::ensure_dirs(&tenant).expect("create tenant directory");
     let id = "a".repeat(super::ATTACHMENT_ID_HEX_LEN);
-    fs::write(
+    write_storage_fixture(
         super::meta_path(&tenant, &id),
         vec![
             b' ';
@@ -909,7 +954,7 @@ fn corrupt_prover_processing_receipt_is_not_treated_as_missing() {
     let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
     let tenant = super::AttachmentTenant::anonymous();
     let meta = persist_canonical_test_attachment(&tenant, br#"{"receipt":true}"#, 1);
-    fs::write(
+    write_storage_fixture(
         super::prover_processing_receipt_path(&meta.id),
         b"{not json",
     )
@@ -937,8 +982,9 @@ fn prover_processing_receipt_lives_until_the_last_attachment_reference_is_delete
     let id = "a".repeat(super::ATTACHMENT_ID_HEX_LEN);
     for tenant in [&first, &second] {
         super::ensure_dirs(tenant).expect("create tenant directory");
-        fs::write(super::meta_path(tenant, &id), b"metadata").expect("write metadata marker");
-        fs::write(super::bin_path(tenant, &id), b"body").expect("write body marker");
+        write_storage_fixture(super::meta_path(tenant, &id), b"metadata")
+            .expect("write metadata marker");
+        write_storage_fixture(super::bin_path(tenant, &id), b"body").expect("write body marker");
         super::ensure_prover_processing_reference(tenant.as_str(), &id)
             .expect("register live attachment reference");
     }
@@ -1074,7 +1120,8 @@ fn delete_replay_recovers_after_a_malformed_sibling_reference_is_repaired() {
     super::persist_attachment_delete_transaction(&delete_transaction(&first, &first_meta.id))
         .expect("persist delete intent");
     let malformed = super::prover_processing_reference_dir(&first_meta.id).join("malformed");
-    fs::write(&malformed, b"not a reference").expect("write malformed sibling reference");
+    write_storage_fixture(&malformed, b"not a reference")
+        .expect("write malformed sibling reference");
 
     super::recover_attachment_mutation_transaction()
         .expect_err("malformed sibling must keep delete recovery fail-closed");
@@ -1342,8 +1389,8 @@ fn attachment_deletion_preserves_files_when_reference_unlink_fails() {
     super::ensure_dirs(&tenant).expect("create tenant directory");
     let meta_path = super::meta_path(&tenant, &id);
     let body_path = super::bin_path(&tenant, &id);
-    fs::write(&meta_path, b"metadata").expect("write metadata marker");
-    fs::write(&body_path, b"body").expect("write body marker");
+    write_storage_fixture(&meta_path, b"metadata").expect("write metadata marker");
+    write_storage_fixture(&body_path, b"body").expect("write body marker");
     super::ensure_prover_processing_reference(tenant.as_str(), &id)
         .expect("register live attachment reference");
     let receipt = super::ProverProcessingReceipt {
@@ -1383,8 +1430,8 @@ fn attachment_deletion_preserves_files_when_reference_enumeration_fails() {
     super::ensure_dirs(&tenant).expect("create tenant directory");
     let meta_path = super::meta_path(&tenant, &id);
     let body_path = super::bin_path(&tenant, &id);
-    fs::write(&meta_path, b"metadata").expect("write metadata marker");
-    fs::write(&body_path, b"body").expect("write body marker");
+    write_storage_fixture(&meta_path, b"metadata").expect("write metadata marker");
+    write_storage_fixture(&body_path, b"body").expect("write body marker");
     super::ensure_prover_processing_reference(tenant.as_str(), &id)
         .expect("register live attachment reference");
     let receipt = super::ProverProcessingReceipt {
@@ -1428,8 +1475,8 @@ fn attachment_deletion_cleans_crash_left_processing_temp_files() {
     super::ensure_dirs(&tenant).expect("create tenant directory");
     let meta_path = super::meta_path(&tenant, &id);
     let body_path = super::bin_path(&tenant, &id);
-    fs::write(&meta_path, b"metadata").expect("write metadata marker");
-    fs::write(&body_path, b"body").expect("write body marker");
+    write_storage_fixture(&meta_path, b"metadata").expect("write metadata marker");
+    write_storage_fixture(&body_path, b"body").expect("write body marker");
     super::ensure_prover_processing_reference(tenant.as_str(), &id)
         .expect("register live attachment reference");
     let receipt = super::ProverProcessingReceipt {
@@ -1448,12 +1495,12 @@ fn attachment_deletion_cleans_crash_left_processing_temp_files() {
     );
     let state_entry_dir = super::prover_processing_state_dir().join(&id);
     let reference_dir = super::prover_processing_reference_dir(&id);
-    fs::write(
+    write_storage_fixture(
         reference_dir.join(format!("{}ABC123", super::ZK_PROVER_PROCESSING_TEMP_PREFIX)),
         b"partial reference",
     )
     .expect("write crash-left reference temporary file");
-    fs::write(
+    write_storage_fixture(
         state_entry_dir.join(format!("{}DEF456", super::ZK_PROVER_PROCESSING_TEMP_PREFIX)),
         b"partial receipt",
     )
@@ -1476,8 +1523,9 @@ fn prover_processing_retry_receipt_suppresses_until_its_deadline() {
     let tenant = super::AttachmentTenant("3".repeat(super::TENANT_KEY_HEX_LEN));
     let id = "b".repeat(super::ATTACHMENT_ID_HEX_LEN);
     super::ensure_dirs(&tenant).expect("create tenant directory");
-    fs::write(super::meta_path(&tenant, &id), b"metadata").expect("write metadata marker");
-    fs::write(super::bin_path(&tenant, &id), b"body").expect("write body marker");
+    write_storage_fixture(super::meta_path(&tenant, &id), b"metadata")
+        .expect("write metadata marker");
+    write_storage_fixture(super::bin_path(&tenant, &id), b"body").expect("write body marker");
     super::ensure_prover_processing_reference(tenant.as_str(), &id)
         .expect("register live attachment reference");
     let receipt = super::ProverProcessingReceipt {
@@ -1531,7 +1579,7 @@ async fn attachment_read_apis_report_corrupt_metadata_as_storage_failure() {
     let tenant = super::AttachmentTenant::anonymous();
     super::ensure_dirs(&tenant).expect("create tenant directory");
     let id = "a".repeat(super::ATTACHMENT_ID_HEX_LEN);
-    fs::write(super::meta_path(&tenant, &id), b"{not valid metadata")
+    write_storage_fixture(super::meta_path(&tenant, &id), b"{not valid metadata")
         .expect("write corrupt metadata");
 
     let list = super::handle_list_attachments(tenant.clone())
@@ -1564,7 +1612,8 @@ async fn get_attachment_rejects_same_size_body_substitution() {
     let meta = canonical_test_meta(&tenant, body);
     super::persist_body(&tenant, &meta.id, body).expect("persist canonical body");
     super::save_meta(&tenant, &meta).expect("persist canonical metadata");
-    fs::write(super::bin_path(&tenant, &meta.id), substituted).expect("substitute same-size body");
+    write_storage_fixture(super::bin_path(&tenant, &meta.id), substituted)
+        .expect("substitute same-size body");
     let response = super::handle_get_attachment(tenant, axum::extract::Path(meta.id))
         .await
         .into_response();
@@ -2333,7 +2382,7 @@ fn quota_recovery_rejects_oversized_journal_without_mutating_attachments() {
     let victim = persist_canonical_test_attachment(&tenant, br#"{"victim":"untouched"}"#, 1);
     super::ensure_attachment_mutation_transaction_dir_durable()
         .expect("create durable transaction directory");
-    fs::write(
+    write_storage_fixture(
         super::attachment_mutation_transaction_path(),
         vec![
             b'x';
@@ -2379,6 +2428,7 @@ fn quota_recovery_rolls_back_partial_incoming_and_preserves_victims() {
 #[test]
 fn write_recovery_removes_partial_body_without_eviction_victims() {
     let tmp = tempfile::tempdir().expect("temp dir");
+    super::ensure_direct_directory(tmp.path()).expect("prepare attachment data directory");
     let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
     let tenant = super::AttachmentTenant::anonymous();
     let body = br#"{"ordinary":"partial-write"}"#;
@@ -2460,7 +2510,7 @@ fn write_recovery_retains_intent_when_committed_body_is_corrupt() {
     super::save_meta(&tenant, &incoming).expect("persist metadata");
     let mut corrupt = body.to_vec();
     corrupt[0] ^= 1;
-    fs::write(super::bin_path(&tenant, &incoming.id), corrupt).expect("corrupt body");
+    write_storage_fixture(super::bin_path(&tenant, &incoming.id), corrupt).expect("corrupt body");
 
     assert!(super::recover_attachment_quota_transaction().is_err());
     assert!(

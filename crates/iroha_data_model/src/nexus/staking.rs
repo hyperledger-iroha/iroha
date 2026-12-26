@@ -359,7 +359,7 @@ pub struct PublicLaneValidatorRecord {
     /// Portion of stake supplied by the validator.
     pub self_stake: Quantity,
     /// Immutable signed nomination terms (see [`DelegationTerms`]) and descriptive metadata.
-    /// Without both reserved fields the validator accepts only self-stake.
+    /// Omitting the commission permits self-stake only.
     pub metadata: Metadata,
     /// Current lifecycle state of the validator.
     pub status: PublicLaneValidatorStatus,

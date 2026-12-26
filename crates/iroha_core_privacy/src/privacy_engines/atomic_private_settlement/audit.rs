@@ -1080,7 +1080,7 @@ mod tests {
                 .len(),
             classes.map(private_settlement_capsule_plaintext_capacity_v1)
         );
-        assert_eq!(canonical.len(), 45_500);
+        assert_eq!(canonical.len(), 52_775);
         assert_eq!(smallest_class(canonical.len()), Some(KiB64));
 
         let mut rng = iroha_crypto::rng_from_seed_slice(b"ML-DSA private settlement capsule");
@@ -1144,7 +1144,9 @@ mod tests {
     /// sponsor twice each) and four signature entries (the payer authorization and the
     /// recipient, payer-change and sponsor view-key authorizations). Account commitments
     /// have a fixed width. Only the signature entries carry algorithm-specific signer keys
-    /// and signatures.
+    /// and signatures. Independently of the algorithms, each of the three outputs carries its
+    /// 1,216-byte hybrid view key twice (in the output and in its authorization body) as raw
+    /// bytes.
     ///
     /// Every length below is pinned: this test fails if the plaintext layout, the encoding, or a
     /// key or signature width changes. Under a policy revision fixing a class below the smallest
@@ -1173,7 +1175,7 @@ mod tests {
             norito::encode_canonical(&canonical_fixture.plaintext)
                 .expect("canonical Ed25519 leg")
                 .len(),
-            4_175
+            11_450
         );
         let canonical_capsule = &canonical_fixture.sidecar.payload.audit_capsule;
         assert_eq!(canonical_capsule.padding, KiB16);
@@ -1329,12 +1331,12 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ([Ed25519, Ed25519, Ed25519], 4_175, KiB16, 18_004),
-                ([MlDsa, MlDsa, MlDsa], 45_500, KiB64, 67_156),
-                ([MlDsa87, MlDsa87, MlDsa87], 61_164, KiB64, 67_156),
-                ([MlDsa, Ed25519, Ed25519], 24_837, KiB64, 67_156),
-                ([Ed25519, MlDsa, Ed25519], 14_506, KiB16, 18_004),
-                ([Ed25519, Ed25519, MlDsa], 14_506, KiB16, 18_004),
+                ([Ed25519, Ed25519, Ed25519], 11_450, KiB16, 18_004),
+                ([MlDsa, MlDsa, MlDsa], 52_775, KiB64, 67_156),
+                ([MlDsa87, MlDsa87, MlDsa87], 68_442, KiB256, 263_764),
+                ([MlDsa, Ed25519, Ed25519], 32_113, KiB64, 67_156),
+                ([Ed25519, MlDsa, Ed25519], 21_782, KiB64, 67_156),
+                ([Ed25519, Ed25519, MlDsa], 21_782, KiB64, 67_156),
             ]
         );
     }

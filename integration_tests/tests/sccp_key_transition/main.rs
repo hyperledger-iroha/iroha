@@ -574,7 +574,7 @@ async fn run_key_change() -> Result<()> {
             let escrow = escrow.clone();
             let candidates = candidates.into_iter().cloned().collect::<Vec<_>>();
             move || -> Result<u64> {
-                admit_candidates(&admin, &candidates, network_id, &xor, &escrow)?;
+                admit_candidates(&admin, &candidates, false, network_id, &xor, &escrow)?;
                 committee_status::height_until_blocking(&admin, Instant::now() + WAIT)
             }
         })
@@ -623,9 +623,9 @@ async fn run_key_change() -> Result<()> {
                 && preparation.last_height == TARGET_LAST
                 && preparation.authority_generation == 1
                 && target.len() == seats
-                && target == ranked_target(&preparation, &pool, seats)
+                && target == ranked_target(&preparation, &pool, &genesis_voters, seats)
                 && target.is_subset(&pool),
-            "selection must freeze the exact public rank and 3f+1 size for the full candidate pool"
+            "selection must freeze the exact stake-backed committee and 3f+1 size for the full candidate pool"
         );
         ensure!(
             target.intersection(&genesis_voters).count() >= seats.saturating_sub(supplementary),

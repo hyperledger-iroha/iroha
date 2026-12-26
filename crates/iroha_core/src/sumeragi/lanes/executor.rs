@@ -306,6 +306,12 @@ struct LanePayloadBuild<L> {
     proposal_admission: Option<ProposalAdmission>,
 }
 
+fn measure_batch(batch: &LaneBatch) -> Result<usize, norito::Error> {
+    #[cfg(test)]
+    tests::BATCH_MEASUREMENTS.with(|count| count.set(count.get() + 1));
+    norito::codec::encode_adaptive_into(batch, &mut io::sink())
+}
+
 /// Retained lane startup. A local refusal returns this exact prefix/read/restoration owner.
 /// Only verified available bodies supply the recovered deduplication facts.
 pub struct LaneRecovery<A, C, T: LaneTransactions> {
@@ -393,8 +399,11 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
-    fn finish_payload(&mut self) -> Result<Option<PayloadBytes>, PublicationError> {
-        self.finish_payload_with_encoder(|batch, mut writer| {
+    fn finish_payload(
+        &mut self,
+        fresh_len: Option<usize>,
+    ) -> Result<(PayloadBytes, Duration), PublicationError> {
+        self.finish_payload_with_encoder(fresh_len, |batch, mut writer| {
             norito::codec::encode_adaptive_into(batch, &mut writer).map(|_| ())
         })
     }
@@ -403,22 +412,21 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
-    fn finish_built_payload(&mut self) -> Result<Option<BuiltPayload>, PublicationError> {
-        let Some(payload) = self.finish_payload()? else {
-            return Ok(None);
-        };
+    fn finish_built_payload(
+        &mut self,
+        fresh_len: Option<usize>,
+    ) -> Result<BuiltPayload, PublicationError> {
+        let (payload, time) = self.finish_payload(fresh_len)?;
         let original = self
             .payload_build
             .as_ref()
             .expect("original completed lane source");
         if let Some(admission) = original.proposal_admission.as_ref() {
-            return Ok(Some(BuiltPayload {
+            return Ok(BuiltPayload {
                 payload,
                 admission: admission.clone(),
-            }));
+            });
         }
-        let batch = original.job.source();
-        let time = self.proposal_batch_time(batch)?;
         // Reserve the entire shared control before moving any selected rows. Both
         // allocation refusal and a later receipt refusal leave this exact build live.
         if matches!(original.lease, LaneLeaseStorage::Selected(_)) {
@@ -470,7 +478,23 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             .as_mut()
             .expect("original completed lane source")
             .proposal_admission = Some(admission.clone());
-        Ok(Some(BuiltPayload { payload, admission }))
+        Ok(BuiltPayload { payload, admission })
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
+    )]
+    fn check_proposal_anchor(&self, batch: &LaneBatch) -> Result<(), PublicationError> {
+        match self.anchors.applied_hash(batch.anchor_height) {
+            Some(hash) if hash == batch.anchor_hash => Ok(()),
+            None => Err(PublicationError::Retryable(
+                "proposal anchor unavailable".into(),
+            )),
+            Some(_) => Err(PublicationError::RecoveryRequired(
+                "proposal anchor changed".into(),
+            )),
+        }
     }
 
     #[expect(
@@ -478,19 +502,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     fn proposal_batch_time(&self, batch: &LaneBatch) -> Result<Duration, PublicationError> {
-        match self.anchors.applied_hash(batch.anchor_height) {
-            Some(hash) if hash == batch.anchor_hash => {}
-            None => {
-                return Err(PublicationError::Retryable(
-                    "proposal anchor unavailable".into(),
-                ));
-            }
-            Some(_) => {
-                return Err(PublicationError::RecoveryRequired(
-                    "proposal anchor changed".into(),
-                ));
-            }
-        }
+        self.check_proposal_anchor(batch)?;
         let time = self
             .anchors
             .creation_time_ms(batch.anchor_height)
@@ -607,50 +619,43 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
     )]
     fn finish_payload_with_encoder(
         &mut self,
+        fresh_len: Option<usize>,
         encode: impl FnOnce(&LaneBatch, &mut dyn io::Write) -> Result<(), norito::Error>,
-    ) -> Result<Option<PayloadBytes>, PublicationError> {
+    ) -> Result<(PayloadBytes, Duration), PublicationError> {
         if !self.retained_payload_is_current()? {
             self.payload_build = None;
             return Err(PublicationError::Retryable(
                 "lane Queue admission retired".into(),
             ));
         }
-        let build = self
+        let batch = self
             .payload_build
-            .as_mut()
-            .expect("retained lane payload source");
-        let batch = build.job.source();
-        match self.anchors.applied_hash(batch.anchor_height) {
-            Some(hash) if hash == batch.anchor_hash => {}
-            None => {
-                return Err(PublicationError::Retryable(
-                    "lane payload anchor is unavailable".into(),
-                ));
-            }
-            Some(_) => {
-                return Err(PublicationError::RecoveryRequired(
-                    "lane payload anchor changed its original identity".into(),
-                ));
-            }
-        }
-        let anchor_time = self
-            .anchors
-            .creation_time_ms(batch.anchor_height)
-            .map_err(|error| match error {
-                Attempt::Deferred(original) => PublicationError::Deferred(original.into()),
-                Attempt::Rejected(error) => PublicationError::RecoveryRequired(error.to_string()),
-            })?
-            .ok_or_else(|| {
-                PublicationError::Retryable("lane payload anchor is unavailable".into())
-            })?;
-        let effective_time = batch.effective_time(anchor_time);
+            .as_ref()
+            .expect("retained lane payload source")
+            .job
+            .source();
+        let effective_time = self.proposal_batch_time(batch)?;
         if !cfg!(all(test, sumeragi_core_mutation = "HC269"))
             && effective_time > self.time_source.now()
         {
             return Err(PublicationError::Retryable("ClockAhead".into()));
         }
+        let build = self
+            .payload_build
+            .as_mut()
+            .expect("retained lane payload source");
         let encoded = build.job.finish_retained(
-            |batch| norito::codec::encode_adaptive_into(batch, &mut io::sink()),
+            |batch| {
+                // Only the original call has the exact bare Norito count of this
+                // immutable prefix. Preserve every traversal under codec budgets.
+                if let Some(len) = fresh_len
+                    && norito::core::unmetered_encode_root()
+                    && len as u64 <= norito::core::max_archive_len()
+                {
+                    return Ok(len);
+                }
+                measure_batch(batch)
+            },
             encode,
         );
         // Queue removal, expiry or publication can occur during encoding too. Recheck
@@ -670,7 +675,21 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
                 // original output and withhold publication until its clock boundary returns.
                 Err(PublicationError::Retryable("ClockAhead".into()))
             }
-            Ok(payload) => Ok(Some(payload)),
+            Ok(payload) => {
+                // The authenticated anchor's time is immutable (§3.2). Rejoin
+                // its hash after encoding before creating signing custody, and
+                // read canonical history afresh on each retry or recovery. A
+                // metered caller still pays for both full history traversals.
+                let build = self.payload_build.as_ref().expect("retained lane payload");
+                if build.proposal_admission.is_none() {
+                    if !norito::core::unmetered_encode_root() {
+                        let time = self.proposal_batch_time(build.job.source())?;
+                        return Ok((payload, time));
+                    }
+                    self.check_proposal_anchor(build.job.source())?;
+                }
+                Ok((payload, effective_time))
+            }
             Err(error) if error.is_local_refusal() => Err(PublicationError::Retryable(format!(
                 "lane payload admission: {error:?}"
             ))),
@@ -1154,7 +1173,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
             .is_some_and(|p| p.height == height && p.view == view && p.max_bytes == max_bytes)
             && self.retained_payload_is_current()?
         {
-            return self.finish_built_payload();
+            return self.finish_built_payload(None).map(Some);
         }
         self.payload_build = None;
         let Some(transactions) = self.transactions.as_ref() else {
@@ -1228,19 +1247,18 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
             anchor_hash,
             transactions: selected,
         };
-        loop {
-            let length =
-                norito::codec::encode_adaptive_into(&batch, &mut io::sink()).map_err(|error| {
-                    PublicationError::RecoveryRequired(format!("lane payload length: {error}"))
-                })?;
+        let length = loop {
+            let length = measure_batch(&batch).map_err(|error| {
+                PublicationError::RecoveryRequired(format!("lane payload length: {error}"))
+            })?;
             if length <= max_bytes as usize {
-                break;
+                break length;
             }
             batch.transactions.pop();
             if batch.transactions.is_empty() {
                 return Ok(None);
             }
-        }
+        };
         transactions.retain_prefix(&mut lease, batch.transactions.len());
         self.payload_build = Some(LanePayloadBuild {
             height,
@@ -1250,7 +1268,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
             lease: LaneLeaseStorage::Selected(lease),
             proposal_admission: None,
         });
-        self.finish_built_payload()
+        self.finish_built_payload(Some(length)).map(Some)
     }
 
     fn recover_proposal_admission(
@@ -1307,6 +1325,11 @@ mod tests {
         HashOf::from_untyped_unchecked(Hash::prehashed([u8::try_from(height).unwrap(); 32]))
     }
 
+    thread_local! {
+        pub(super) static BATCH_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static ANCHOR_TIME_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// The global chain: applied up to `applied`.
     pub(super) struct Global {
         pub(super) applied: AtomicU64,
@@ -1317,6 +1340,7 @@ mod tests {
             (height <= self.applied.load(Ordering::SeqCst)).then(|| anchor_hash(height))
         }
         fn creation_time_ms(&self, height: u64) -> Result<Option<u64>, Attempt<io::Error>> {
+            ANCHOR_TIME_READS.set(ANCHOR_TIME_READS.get() + 1);
             Ok((height <= self.applied.load(Ordering::SeqCst)).then_some(height * 1000))
         }
     }
@@ -1601,6 +1625,102 @@ mod tests {
     }
 
     #[test]
+    fn lane_authoring_measures_once_and_rechecks_history_on_each_lend() {
+        let global = Arc::new(Global {
+            applied: AtomicU64::new(5),
+        });
+        let input = tx(24);
+        let expected = LaneBatch {
+            anchor_height: 5,
+            anchor_hash: anchor_hash(5),
+            transactions: vec![TransactionEntrypoint::External(input.clone())],
+        }
+        .to_payload();
+        let queue = Arc::new(Queue(Mutex::new(vec![input])));
+        let mut lane = executor(&global, Some(queue));
+        BATCH_MEASUREMENTS.set(0);
+        ANCHOR_TIME_READS.set(0);
+        let built = lane.build(1, 0, 1 << 20, 100).unwrap().unwrap();
+        assert_eq!(built.payload.as_slice(), expected.as_slice());
+        assert_eq!(
+            (BATCH_MEASUREMENTS.take(), ANCHOR_TIME_READS.take()),
+            (1, 1),
+            "one packing count and one authenticated clock read"
+        );
+        let held = lane.budget.reserved_bytes();
+        let retry = lane.build(1, 0, 1 << 20, 100).unwrap().unwrap();
+        assert_eq!(BATCH_MEASUREMENTS.take(), 0, "completed bytes stay funded");
+        assert_eq!(
+            ANCHOR_TIME_READS.take(),
+            1,
+            "retry authenticates the anchor"
+        );
+        assert_eq!(retry.admission, built.admission);
+        assert!(std::ptr::eq(
+            retry.payload.as_slice(),
+            built.payload.as_slice()
+        ));
+        assert_eq!(lane.budget.reserved_bytes(), held);
+
+        // The metered path still pays for both traversals before publication.
+        let metered =
+            norito::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), || {
+                lane.build(1, 1, 1 << 20, 100).unwrap().unwrap()
+            });
+        assert_eq!(metered.payload.as_slice(), expected.as_slice());
+        assert_eq!(BATCH_MEASUREMENTS.take(), 2);
+        assert_eq!(ANCHOR_TIME_READS.take(), 2);
+        drop((built, retry, metered));
+        lane.payload_build = None;
+        assert_eq!(lane.budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn lane_authoring_rechecks_the_original_anchor_after_encoding_and_refusal() {
+        let global = Arc::new(Global {
+            applied: AtomicU64::new(5),
+        });
+        let queue = Arc::new(Queue(Mutex::new(vec![tx(24)])));
+        let mut lane = executor(&global, Some(queue));
+        lane.budget.set_limit_bytes(0);
+        BATCH_MEASUREMENTS.set(0);
+        ANCHOR_TIME_READS.set(0);
+        assert!(matches!(
+            lane.build(1, 0, 1 << 20, 100),
+            Err(PublicationError::Retryable(_))
+        ));
+        assert_eq!(BATCH_MEASUREMENTS.take(), 1);
+        assert_eq!(ANCHOR_TIME_READS.take(), 1);
+        lane.budget.set_limit_bytes(1 << 20);
+        let refused = lane.finish_payload_with_encoder(None, |batch, mut writer| {
+            norito::codec::encode_adaptive_into(batch, &mut writer)?;
+            global.applied.store(4, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(matches!(refused, Err(PublicationError::Retryable(_))));
+        assert_eq!(
+            BATCH_MEASUREMENTS.take(),
+            1,
+            "no length hint across a refusal"
+        );
+        assert_eq!(ANCHOR_TIME_READS.take(), 1);
+        let retained = lane.payload_build.as_ref().unwrap();
+        assert!(retained.job.is_completed());
+        assert!(retained.proposal_admission.is_none());
+        global.applied.store(5, Ordering::SeqCst);
+        let built = lane.build(1, 0, 1 << 20, 100).unwrap().unwrap();
+        assert_eq!(ANCHOR_TIME_READS.take(), 1);
+        assert_eq!(BATCH_MEASUREMENTS.take(), 0);
+        assert!(
+            lane.payload_build
+                .as_ref()
+                .unwrap()
+                .job
+                .owns_output(&built.payload)
+        );
+    }
+
+    #[test]
     fn lane_builder_effective_clock_retains_original_payload_across_clock_rewind() {
         for created_ms in [1_000, 6_500] {
             let global = Arc::new(Global {
@@ -1632,7 +1752,7 @@ mod tests {
             assert_eq!(queue.0.lock().len(), 1);
             clock.set(effective);
             assert!(
-                matches!(lane.finish_payload_with_encoder(|batch, mut writer| {
+                matches!(lane.finish_payload_with_encoder(None, |batch, mut writer| {
                 norito::codec::encode_adaptive_into(batch, &mut writer)?;
                 clock.rewind(Duration::from_millis(1));
                 Ok(())

@@ -16,9 +16,12 @@ impl AvailabilitySchedule for FixedSchedule {
     fn instance(&self) -> Hash32 {
         self.instance
     }
-    fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+    fn height_config(
+        &self,
+        height: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
         assert_eq!(height, 10, "the retained source must never change height");
-        Ok(Some(self.config.clone()))
+        Ok(Some(self.config.clone().into()))
     }
 }
 
@@ -318,9 +321,13 @@ fn committed_certificate_allocator_refusal_retains_original_slot_and_retries() {
         fn instance(&self) -> Hash32 {
             self.instance
         }
-        fn height_config(&self, height: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
+        fn height_config(
+            &self,
+            height: u64,
+        ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>>
+        {
             assert_eq!(height, 2);
-            Ok(Some(self.config.clone()))
+            Ok(Some(self.config.clone().into()))
         }
     }
 

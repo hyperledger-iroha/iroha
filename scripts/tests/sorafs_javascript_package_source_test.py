@@ -49,7 +49,9 @@ def test_actual_candidate_sources_have_the_complete_reviewed_projection(captured
                  "src/accountControllerRead.js", "src/authorityWitness.js", "src/multisigSpecResponse.js",
                  "src/nativePayment.js", "src/paymentQr.js", "src/stockAdmission.js", "src/stockReplay.js",
                  "src/stockSession.js", "src/stockSettlement.js", "src/stockSettlementNative.js",
-                 "src/stockSettlementPrompt.js"):
+                 "src/stockSettlementPrompt.js", "src/anonymousBallotWallet.js",
+                 "src/petal/kanaBinary.js", "src/petal/kanaWeights.js", "src/pipelineTransactionStatus.js",
+                 "src/subscriptionInstructions.js", "src/transactionSubmissionReceipt.js", "src/transportGuards.js"):
         member = "dist/" + name[4:] if name.startswith("src/") else name
         assert rows[member].source == name and rows[member].content is sources[name]
     ordinary = rows["dist/crc64Xz.js"]
@@ -69,6 +71,21 @@ def test_actual_candidate_sources_have_the_complete_reviewed_projection(captured
     assert not any(row.name.endswith(".node") or row.name.startswith(("src/", "scripts/")) for row in projected.members)
     with pytest.raises(FrozenInstanceError): projected.version = "forged"
     with pytest.raises(FrozenInstanceError): projected.members[0].source = "forged"
+
+
+def test_connect_browser_export_selects_the_public_transport_and_journal_facade(captured):
+    sources, lock, _ = captured
+    rows = {row.name: row for row in project(sources, lock).members}
+    export = json.loads(rows["package.json"].content)["exports"]["./connect-browser"]
+    assert export == {"import": "./dist/public/connect.browser.js", "types": "./connect.browser.d.ts"}
+    assert rows["connect.browser.d.ts"].content is sources["connect.browser.d.ts"]
+    for module in ("public/connect.browser.js", "connect.browser.js", "connectQueueJournal.js", "connectJournalRecord.js"):
+        assert rows["dist/" + module].content is sources["src/" + module]
+    changed = dict(sources)
+    changed["package.json"] = sources["package.json"].replace(
+        b'"./dist/public/connect.browser.js"', b'"./dist/connect.browser.js"')
+    with pytest.raises(package.ArchiveError, match="recipe differs"):
+        project(changed, lock)
 
 
 def test_original_tar_bytes_and_every_member_join_to_frozen_source(captured):
@@ -131,7 +148,9 @@ def test_duplicate_alias_or_ancestor_tar_cannot_hide_in_equal_file_map(captured,
 
 @pytest.mark.parametrize("name", ("package.json", "scripts/build-dist.mjs", "scripts/check-node-engine.mjs",
                                    "scripts/node-engine-contract.mjs", "package-lock.json", "index.d.ts",
-                                   "recipes/README.md", "src/index.js", "src/toriiTestHooks.js", "src/public/sorafs.js"))
+                                   "recipes/README.md", "src/index.js", "src/toriiTestHooks.js", "src/public/sorafs.js",
+                                   "src/public/connect.browser.js", "src/connect.browser.js",
+                                   "src/connectQueueJournal.js", "src/connectJournalRecord.js"))
 def test_missing_fixed_source_input_rejects(captured, name):
     sources, lock, _ = captured
     changed = dict(sources); changed.pop(name)

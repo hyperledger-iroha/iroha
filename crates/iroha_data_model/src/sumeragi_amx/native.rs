@@ -40,6 +40,7 @@ fn streamed_native_transfer_effects_hash(
     // This closed schema borrows AssetId's UUID, scope and account controller. Single compact
     // keys and MultisigPolicy member/key sequences stream borrowed fields under COMPACT_LEN;
     // Quantity borrows Numeric/BigInt digits and writes its bounded two's-complement stack array.
+    // A reviewed assessment contains only an inline account, scalars and fixed digests.
     // None of these concrete serializers needs an offset table or heap scratch. The canonical
     // writer's two frame passes and Hash writer have fixed stack state. This audit does not
     // extend to ordinary owning leg decode, its alignment copies, or witness publication.
@@ -188,6 +189,7 @@ mod tests {
                 AssetBalanceScope::Dataspace(ds),
             ),
             destination: id(2),
+            retail_assessment: None,
             amount: 17_u32.into(),
         };
         let effects_hash = native_transfer_effects_hash(&leg).unwrap();
@@ -267,6 +269,7 @@ mod tests {
         let leg = AmxTransferLegV1 {
             source,
             destination: id(2),
+            retail_assessment: None,
             amount: 17_u32.into(),
         };
         assert_eq!(
@@ -334,6 +337,11 @@ pub struct AmxTransferLegV1 {
     pub source: AssetId,
     /// Registered receiving account in the same restricted balance partition.
     pub destination: AccountId,
+    /// Exact quote reviewed by the debit owner, including a zero fee. The owner grants
+    /// `CanPrepareAmx` for the ID of the entire transaction containing this value.
+    /// Required for the governed payment asset and absent for other assets.
+    #[norito(required)]
+    pub retail_assessment: Option<crate::validation_fee::RetailFeeAssessmentV1>,
     /// Positive quantity retained by this transfer.
     pub amount: Quantity,
 }
@@ -482,6 +490,14 @@ impl NativeAmxParticipantStateV1 {
                 || record.custody != self.custody
                 || record.custody == *record.leg.source.account()
                 || record.custody == record.leg.destination
+                || record
+                    .leg
+                    .retail_assessment
+                    .as_ref()
+                    .is_some_and(|assessment| {
+                        assessment.account_id != *record.leg.source.account()
+                            || assessment.qualifying_payments != 1
+                    })
             {
                 return Err(AmxError::State(
                     "native AMX escrow has invalid local monetary scope",

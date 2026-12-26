@@ -7,8 +7,9 @@ criteria from `specs/soranet/transport_qualification.md` and writes one JSON
 report.
 
 `--tier quick` finishes in about a minute and only finds defects. Only
-`--tier full` on a quiet host produces evidence for a gate. The script never
-opens a gate itself.
+`--tier full` on a quiet host produces evidence for a gate, and only with a
+program that this script built itself from an unmodified commit. The script
+never opens a gate itself.
 
 Exit status: 0 when every criterion passes, 1 when one fails, 2 when the run
 cannot be judged.
@@ -55,9 +56,35 @@ DELIVERY = (
 # The complete relay. Each scenario loads the processor with puzzles, so they
 # run one at a time, after everything that measures packet timing.
 RELAY = ("relay-flood", "relay-crowd", "relay-churn", "relay-shutdown")
+# Reasons with which a strict circuit ends itself. The end of a session causes none of them.
+LIMITS = {
+    "connection_lost",
+    "path_overloaded",
+    "peer_silent",
+    "peer_too_fast",
+    "protocol",
+    "repair_deadline",
+    "send_stalled",
+}
 # A receiver judges loss over 2,048 ticks, so an overloaded circuit may need
-# two such windows to end. The flood needs time for the relay's penalties.
-MINIMUM_SECONDS = {"overloaded-link": 25, "relay-flood": 40}
+# two such windows to end, and a circuit near the limit must outlast as many.
+# The flood needs time for the relay's penalties.
+MINIMUM_SECONDS = {"acknowledgement-loss": 25, "overloaded-link": 25, "relay-flood": 40}
+# Two such windows, and one second for the end itself.
+OVERLOAD_SECONDS = 2 * 2_048 * TICK_US / 1_000_000 + 1
+# Two idle circuits that differ more than this say that the host, not the payload, shapes the
+# packets. Then a difference between idle and busy circuits proves nothing either way.
+CONTROL_DISTANCE = 0.05
+# What the criteria demand and no scenario measures. Evidence for a gate needs it from elsewhere.
+NOT_MEASURED = {
+    "T6": "a shipping client",
+    "T7": "a real network between two hosts",
+    "Q2": "slow readers and partial writes",
+    "Q3": "cancellation, reset and disconnection at any point, and receipts and settlements",
+    "Q4": "a paid VPN session",
+    "Q5": "a VPN session on Linux with a real TUN device, routes and DNS",
+    "Q6": "a real network between separate hosts",
+}
 
 
 @dataclass(frozen=True)
@@ -125,16 +152,28 @@ def judge_visibility(report: dict[str, Any], quiet: bool, samples: int) -> list[
     for name in ("to_relay", "to_client"):
         loaded = report["idle_against_saturated"][name]
         idle = report["idle_against_idle"][name]
-        enough = min(loaded["samples"], idle["samples"]) >= samples
-        for measure in ("interval_distance", "size_distance"):
-            passed = loaded[measure] <= idle[measure] + 0.02
+        enough = report["survived"] and min(loaded["samples"], idle["samples"]) >= samples
+        distances = {
+            measure: (loaded[measure], idle[measure])
+            for measure in ("interval_distance", "size_distance")
+        }
+        # An observer also counts the small packets that carry only acknowledgements.
+        distances["acknowledgements_per_cell"] = tuple(
+            abs(left - right)
+            for left, right in (
+                side["acknowledgements_per_cell"] for side in (loaded, idle)
+            )
+        )
+        for measure, (with_payload, control) in distances.items():
+            passed = with_payload <= control + 0.02
+            decided = quiet and enough and control <= CONTROL_DISTANCE
             checks.append(
                 Check(
                     "T2 payload independence",
                     report["scenario"],
-                    passed if quiet and enough else None,
-                    f"{name}: {measure} {loaded[measure]:.4f} with payload, "
-                    f"{idle[measure]:.4f} between idle circuits",
+                    passed if decided else None,
+                    f"{name}: {measure} differs by {with_payload:.4f} with payload, "
+                    f"by {control:.4f} between idle circuits",
                 )
             )
     return checks
@@ -142,7 +181,8 @@ def judge_visibility(report: dict[str, Any], quiet: bool, samples: int) -> list[
 
 def judge_delivery(report: dict[str, Any]) -> Check:
     """T3: the circuit survives and delivers. The harness checks the order."""
-    passed = report["survived"] and report["echoed_messages"] > 0
+    limits = {reason for _, side in directions(report) for reason in side["closures"]} & LIMITS
+    passed = report["survived"] and not limits and report["echoed_messages"] > 0
     detail = (
         f"{report['echoed_messages']} messages echoed in "
         f"{report['observed_seconds']:.1f} s, close reason "
@@ -158,7 +198,11 @@ def judge_delivery(report: dict[str, Any]) -> Check:
 def judge_overload(report: dict[str, Any]) -> Check:
     """T4: a path that cannot carry the rate ends the circuit."""
     reasons = [side["closures"] for _, side in directions(report)]
-    passed = not report["survived"] and any("path_overloaded" in r for r in reasons)
+    passed = (
+        not report["survived"]
+        and any("path_overloaded" in r for r in reasons)
+        and report["observed_seconds"] <= OVERLOAD_SECONDS
+    )
     return Check(
         "T4 overload fails closed",
         report["scenario"],
@@ -177,10 +221,12 @@ def judge_churn(report: dict[str, Any]) -> Check:
     tasks, memory = report["tasks"], report["resident_kib"]
     growth = memory["end"] - memory["before"]
     allowed = 8 * 1_024 + 4 * report["circuits"]
+    # A process always has memory. Zero means that nobody measured it.
+    measured = min(memory["before"], memory["end"]) > 0
     return Check(
         "T5 resource release",
         report["scenario"],
-        report["tasks_released"] and report["circuits"] > 0 and growth <= allowed,
+        report["tasks_released"] and report["circuits"] > 0 and measured and growth <= allowed,
         f"{report['circuits']} circuits, tasks {tasks['before']} to {tasks['end']}, "
         f"resident {growth:+} KiB of {allowed} allowed",
     )
@@ -344,6 +390,45 @@ def revision() -> dict[str, Any]:
     return {"commit": git("rev-parse", "HEAD"), "modified": bool(git("status", "--porcelain"))}
 
 
+def test_program(messages: str) -> Path:
+    """The test program among the messages of `cargo test --message-format json`."""
+    for line in messages.splitlines():
+        message = json.loads(line) if line.startswith("{") else {}
+        if message.get("executable") and message.get("profile", {}).get("test"):
+            return Path(message["executable"])
+    raise RuntimeError("cargo built no test program")
+
+
+def build() -> Path:
+    """Compile the relay's library tests with the profile of a release."""
+    command = "cargo test --release --locked --no-run --message-format json -p soranet-relay --lib"
+    messages = subprocess.run(
+        command.split(), cwd=REPO_ROOT, check=True, stdout=subprocess.PIPE, text=True
+    ).stdout
+    return test_program(messages)
+
+
+def evidence_problems(
+    tier: str,
+    status: int,
+    built_here: bool,
+    revisions: tuple[dict[str, Any], dict[str, Any]],
+    timer: dict[str, Any] | None,
+) -> list[str]:
+    """Why a run is no evidence for a gate."""
+    before, after = revisions
+    buffer = (timer or {}).get("receive_buffer_bytes", {"granted": 0, "wanted": 1})
+    problems = {
+        "only a full run is evidence": tier != "full",
+        "not every criterion passed": status != 0,
+        "the program was given, so its commit and profile are unknown": not built_here,
+        "the checkout is modified": before["modified"] or after["modified"],
+        "the commit changed during the run": before["commit"] != after["commit"],
+        "the system limits the receive buffer of the relay": buffer["granted"] < buffer["wanted"],
+    }
+    return [problem for problem, present in problems.items() if present]
+
+
 def positive(text: str) -> int:
     value = int(text)
     if value <= 0:
@@ -353,14 +438,21 @@ def positive(text: str) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("binary", type=Path, help="compiled soranet-relay library test binary")
+    parser.add_argument(
+        "binary",
+        type=Path,
+        nargs="?",
+        help="compiled soranet-relay library test binary; built with cargo if it is left out",
+    )
     parser.add_argument("--tier", choices=TIERS, default="quick")
     parser.add_argument("--seed", type=positive, default=1)
     parser.add_argument("--output", type=Path, required=True, help="JSON report to write")
     arguments = parser.parse_args()
-    if not arguments.binary.is_file():
+    before = revision()
+    built_here = arguments.binary is None
+    if not built_here and not arguments.binary.is_file():
         parser.error(f"no such binary: {arguments.binary}")
-    binary = arguments.binary.resolve()
+    binary = build() if built_here else arguments.binary.resolve()
     tier = TIERS[arguments.tier]
     load = os.getloadavg()[0]
     cpus = os.cpu_count() or 1
@@ -387,14 +479,18 @@ def main() -> int:
         quiet, host = host_is_quiet(timer, load, cpus)
     checks = judge(reports, quiet, tier.minimum_samples)
     status = exit_status(checks)
-    source = revision()
+    problems = evidence_problems(
+        arguments.tier, status, built_here, (before, revision()), timer
+    )
     summary = {
         "schema": "soranet.transport_qualification.v1",
         "tier": arguments.tier,
-        "gate_evidence": arguments.tier == "full" and status == 0 and not source["modified"],
+        "gate_evidence": not problems,
+        "evidence_problems": problems,
+        "not_measured": NOT_MEASURED,
         "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "seed": arguments.seed,
-        "source": source,
+        "source": before,
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "host": {
             "system": platform.system(),
@@ -413,6 +509,7 @@ def main() -> int:
     for check in checks:
         verdict = {True: "pass", False: "FAIL", None: "undecided"}[check.passed]
         print(f"{verdict:9} {check.criterion:26} {check.scenario:22} {check.detail}")
+    print(f"evidence for a gate: {'; '.join(problems) or 'yes, for the criteria above'}")
     return status
 
 

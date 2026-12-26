@@ -1,8 +1,9 @@
 //! # Sumeragi
 //!
-//! Sumeragi is the Byzantine-fault-tolerant consensus protocol of Iroha. One core instance runs
-//! per chain — the global (Nexus) chain and every dataspace or lane chain run the *same* core
-//! with their own committee and 32-byte instance id — and instances never wait on each other.
+//! Sumeragi is the Byzantine-fault-tolerant consensus protocol of Iroha. The global chain,
+//! each independently signed data space root and each routing lane run separate instances
+//! of the same core, each with its own committee and 32-byte instance ID. Public lanes
+//! certify batches for global execution. Independent roots execute and finalize locally.
 //! There is one version of the protocol; it is called Sumeragi. The normative protocol
 //! specification is the workspace file `specs/sumeragi.md`; section numbers (§) and the
 //! `// SPEC:` markers (its Appendix E) in this crate refer to it, and `tests/spec.rs` checks
@@ -17,16 +18,17 @@
 //! committee for every round `(height, view)` instead of treating validators as an unordered
 //! set ([`topology`]):
 //!
-//! - a per-committee permutation (seeded from the committee and instance, so nobody can grind
-//!   it) anchors view 0 of height `h` at permutation slot `h mod n`; views rotate over the
-//!   non-demoted members, so any `f + 1` consecutive views have `f + 1` distinct leaders;
+//! - the instance, epoch, leader seed and committee determine the permutation. View 0
+//!   starts at the first non-demoted member at or after slot `h mod n`, wrapping at the
+//!   end. Views rotate over non-demoted members, giving `f + 1` distinct leaders in any
+//!   `f + 1` consecutive views;
 //! - position 0 is the **leader**, the first `q = n − f` positions are **set A** with the
 //!   **proxy tail** as its last member, and the remaining `f` positions are **set B**;
 //! - in the normal case only set A votes and the proxy tail aggregates (`O(n)` messages, five
 //!   one-way hops to finality); a graded fallback lets set B join through the proxy tail and
 //!   then switches to broadcast voting where every member aggregates;
-//! - leaders of failed views are recorded in committed headers and demoted to the tail for a
-//!   window of heights (their slots pass to their successors).
+//! - committed headers naming at most `f` skipped leaders supply demotion evidence.
+//!   At most `f` members from the demotion window move to the tail ([`topology::demoted_set`]).
 //!
 //! Topology only affects liveness and routing; no safety rule depends on positions.
 //!
@@ -36,9 +38,12 @@
 //! rule: a TC-justified proposal must re-propose the block of the TC's highest `PrepareQC`.
 //! Execution happens **before** the Prepare vote: votes and certificates bind
 //! `(instance, height, view, block_hash, R)` where `R` is the execution commitment, so a
-//! `CommitQC` finalizes order and result. The only reason not to vote is deterministic
-//! invalidity; slowness is absorbed by the pacemaker ([`pacemaker`]). Quorums are always
-//! `q = n − f` with `f = floor((n − 1) / 3)` ([`types::quorum`]).
+//! `CommitQC` finalizes order and result. A Prepare vote requires a valid local execution
+//! matching any certified result. A local execution failure delays that vote and triggers a
+//! retry while the block is needed. A Commit vote requires a current-view `PrepareQC` and
+//! can precede local execution. Both phases enforce the timeout, sign-once and voting-stage
+//! rules. Certificates require exactly `q = n − f` votes with `f = floor((n − 1) / 3)`
+//! ([`types::quorum`]). The production global committee has `n = 3f + 1`, `1 ≤ f ≤ 10`.
 //!
 //! ## Sans-IO contract
 //!
@@ -54,6 +59,7 @@
 //! - [`preimage`]: every signing and hash preimage as a fixed byte layout (§3).
 //! - [`message`]: blocks, votes, certificates, service messages, evidence (Norito encodings),
 //!   the wire version and the traffic classes of encoded and decoded frames (§3.5).
+//! - [`availability`]: signed RS16 payload manifests, row verification and reconstruction.
 //! - [`crypto`]: the `Signer`/`Crypto` traits and pure certificate verification and formation.
 //! - [`pq`]: the ML-DSA half of the hybrid signature suite (`specs/sumeragi_pq_finality.md`):
 //!   seat-aligned ML-DSA rosters, position-bound certificate lists and their digest framing. No
@@ -84,10 +90,9 @@
 //! request's crate tests and the mutation gate nightly (`.github/workflows/nightly_sumeragi.yml`,
 //! `--strict`).
 //!
-//! TODO: add the §13.5 multi-process soak (the conformance runs of the production driver kernel
-//! in this simulator live in `iroha_core::sumeragi::driver`) and the O-AMX oracle with the AMX
-//! application; narrow the public API to what the §12 driver in `iroha_core` needs (`Core`,
-//! `api`, the wire types, the safety record, the §11 exports).
+//! Scenario F31 exercises the simulator's AMX application and O-AMX oracle. The production
+//! driver kernel has separate conformance tests in `iroha_core::sumeragi::driver`.
+//! See `specs/sumeragi_goals.md` for remaining multi-process qualification (§13.5).
 
 // The workspace denies `clippy::redundant_feature_names`, and clippy attributes a violation in
 // the workspace member `vendor/concread` (feature `simd_support`) to every crate it checks. This

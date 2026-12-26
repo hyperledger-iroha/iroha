@@ -23,7 +23,7 @@ data space roots, not through lanes:
 - Data spaces (DS): the environments for institutional data, authority and policy. A data space that exists
   only in the catalog executes on the global chain. One with an independently signed root executes its own
   State with local finality and composes through authenticated AMX records (`sumeragi.md` §11).
-- The Asset Exchange Toolkit (AXT) for atomic, cross-space value transfers and contract-controlled swaps.
+- The Asset Exchange Toolkit (AXT) for declaring contract access to data spaces and checking proofs.
 - One deterministic consensus protocol (Sumeragi, execute before vote) for the global chain and every lane.
 
 Refer to `nexus.md`, `sumeragi.md`, `sumeragi_lanes.md`, and `new_pipeline.md` for
@@ -46,8 +46,9 @@ engineering-level detail.
   (`sumeragi.md` §11). A catalog-only data space, with or without lanes, shares the global World and execution.
 - **Anchors:** Regular commits produce anchor artifacts that summarise the DS state (Merkle roots, proofs,
   commitments) and publish them to the global lane for auditability.
-- **Lane groups and composability:** Data spaces may declare composability groups that permit atomic AXT
-  transactions across approved participants. Governance controls membership changes and activation epochs.
+- **Settlement across roots:** With native AMX each participating root reserves its own funds and applies
+  the common certified decision. The [SORA Nexus whitepaper](whitepaper/sora_nexus_whitepaper.tex)
+  illustrates this process in “Independent Roots and Escrow”.
 - **Erasure-coded storage:** Kura and WSV snapshots adopt erasure coding parameters `(k, m)` to scale data
   availability without sacrificing determinism. Recovery routines restore missing fragments deterministically.
 
@@ -56,8 +57,9 @@ engineering-level detail.
 - **Descriptor and binding:** Clients construct deterministic AXT descriptors. The `axt_binding` hash anchors
   descriptors to individual envelopes, preventing replay and ensuring consensus participants validate byte-for-
   byte Norito payloads.
-- **Syscalls:** The IVM exposes `AXT_BEGIN`, `AXT_TOUCH`, and `AXT_COMMIT` syscalls. Contracts declare their
-  read/write sets per data space, allowing the host to enforce atomicity across lanes.
+- **Syscalls:** Contracts declare the data spaces and keys they will access through `AXT_BEGIN` and
+  `AXT_TOUCH`. The host checks the declaration and required proofs at `AXT_COMMIT`. It rejects
+  [nonempty remote spends](amx.md#remote-spend-availability) before applying any changes.
 - **Handles and epochs:** Wallets obtain capability handles bound to `(dataspace_id, epoch_id, sub_nonce)`.
   Concurrent uses conflict deterministically, returning canonical `AxtTrap` codes when constraints are
   violated.

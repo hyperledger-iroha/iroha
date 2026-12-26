@@ -176,6 +176,8 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(crate::isi::kaigi_session::ClaimKaigiUsageV1 => "iroha.kaigi.usage.claim.v1", register, tolerant),
     built_in_wire_id!(crate::isi::kaigi_session::RefundKaigiUsageV1 => "iroha.kaigi.usage.refund.v1", register, tolerant),
     built_in_wire_id!(crate::isi::kaigi_session::PruneKaigiV1 => "iroha.kaigi.prune.v1", register, tolerant),
+    // Added after the frozen baseline by the `iroha.governance.referenda.v1` addition.
+    built_in_wire_id!(crate::isi::citizen_referendum::CreateCitizenReferendumV1 => "iroha.governance.citizen_referendum.create.v1", register, tolerant),
     // Added after the frozen baseline by the `iroha.private_swap.v1` addition.
     built_in_wire_id!(crate::isi::private_swap::RegisterPrivateSwapPoolV1 => "iroha.private_swap.register_pool.v1", register, tolerant),
     built_in_wire_id!(crate::isi::private_swap::UpdatePrivateSwapPoolV1 => "iroha.private_swap.update_pool.v1", register, tolerant),
@@ -338,6 +340,7 @@ pub(super) const ALL: &[BuiltInWireId] = &[
     built_in_wire_id!(soracloud::RegisterSoracloudUploadedModelBundle => "soracloud::RegisterSoracloudUploadedModelBundle"),
     built_in_wire_id!(soracloud::FinalizeSoracloudUploadedModelBundle => "soracloud::FinalizeSoracloudUploadedModelBundle"),
     built_in_wire_id!(soracloud::AdvanceSoracloudRollout => "soracloud::AdvanceSoracloudRollout"),
+    built_in_wire_id!(soracloud::SetSoracloudRuntimeState => "soracloud::SetSoracloudRuntimeState"),
     built_in_wire_id!(soracloud::SetSoracloudInrouReplicaRuntimeState => "soracloud::SetSoracloudInrouReplicaRuntimeState"),
     built_in_wire_id!(soracloud::ClearSoracloudInrouReplicaRuntimeState => "soracloud::ClearSoracloudInrouReplicaRuntimeState"),
     built_in_wire_id!(soracloud::ReportSoracloudServiceLeaseUsage => "soracloud::ReportSoracloudServiceLeaseUsage"),

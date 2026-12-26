@@ -27,10 +27,10 @@ use iroha::{
     workflow::{
         AttemptEvidenceKindV1, BuiltStepPayload, CommittedOutcome, DriverIdentityV1,
         FileWorkflowStorage, StepContext, StepDescriptorV1, StepFailure, SystemWorkflowClock,
-        WorkflowClock, WorkflowDriver, WorkflowEngine, WorkflowError, WorkflowErrorCode,
-        WorkflowFuture, WorkflowHandle, WorkflowKindV1, WorkflowLedger, WorkflowPlanV1,
-        WorkflowProgressV1, WorkflowRunOptions, WorkflowStage, WorkflowStatusV1, WorkflowStorage,
-        domain_digest,
+        TransactionIdentityV1, TransactionStateV1, WorkflowClock, WorkflowDriver, WorkflowEngine,
+        WorkflowError, WorkflowErrorCode, WorkflowFuture, WorkflowHandle, WorkflowKindV1,
+        WorkflowLedger, WorkflowPlanV1, WorkflowProgressV1, WorkflowRunOptions, WorkflowStage,
+        WorkflowStatusV1, WorkflowStorage, contract::MAX_DISPATCHES_PER_IDENTITY_V1, domain_digest,
     },
 };
 use iroha_config::parameters::actual::{AmxRelay, AmxRelayRoute};
@@ -676,13 +676,23 @@ impl Route {
         let digest = plan.request_context_digest;
         let handle = self.engine.workflow(plan)?;
         let (_, instruction) = intent.into_parts();
+        let delivery = if boundary {
+            Delivery::Boundary
+        } else if instruction
+            .as_any()
+            .is::<iroha_data_model::isi::sumeragi_amx::SettleAmxV1>()
+        {
+            Delivery::Settle
+        } else {
+            Delivery::Ordinary
+        };
         let driver = RelayDriver {
             account: self.account.clone(),
             instruction: Mutex::new(Some(instruction)),
             fee_payment: self.config.fee_payment.clone(),
             digest,
         };
-        let progress = run_delivery(&handle, &driver, boundary, cadence, clock).await?;
+        let progress = run_delivery(&handle, &driver, delivery, cadence, clock).await?;
         // A decoded completed journal never substitutes for fresh destination authentication.
         let identity = progress
             .steps
@@ -698,18 +708,50 @@ impl Route {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Boundary,
+    Settle,
+    Ordinary,
+}
+
+// A scheduling hint only. A new signature, a confirmed admission and an
+// exhausted attempt are never candidates for an early retransmission.
+fn uncertain_settlement(progress: &WorkflowProgressV1) -> Option<(TransactionIdentityV1, u8)> {
+    let [step] = progress.steps.as_slice() else {
+        return None;
+    };
+    let attempt = step.identities.last()?;
+    if progress.status != WorkflowStatusV1::InProgress
+        || !matches!(
+            TransactionStateV1::from_id(step.state),
+            Some(TransactionStateV1::Submitting | TransactionStateV1::OutcomeUnknown)
+        )
+        || attempt.evidence.is_some()
+        || !(1..MAX_DISPATCHES_PER_IDENTITY_V1).contains(&attempt.dispatch_ordinal)
+    {
+        return None;
+    }
+    Some((attempt.identity?, attempt.dispatch_ordinal))
+}
+
 // A nonzero first status-read latency leaves less than one full polling interval.
-// A pending boundary would then block its successors until ordinary discovery
-// reaches it again. Spend only the remainder of this visit's cadence on one
-// read-only check, under the same observation lease and proof-read allowance.
+// A pending boundary or a refused lookup of an ambiguous old settlement can
+// then wait for an entire source sweep. Reuse only the remaining cadence,
+// original observation lease, source and proof allowance.
 async fn run_delivery(
     handle: &WorkflowHandle,
     driver: &dyn WorkflowDriver,
-    boundary: bool,
+    delivery: Delivery,
     cadence: Duration,
     clock: &dyn WorkflowClock,
 ) -> Result<WorkflowProgressV1> {
     let started = clock.now_unix_ms();
+    let reopened = if delivery == Delivery::Settle {
+        handle.progress()?.as_ref().and_then(uncertain_settlement)
+    } else {
+        None
+    };
     let pending = match handle
         .run(
             driver,
@@ -724,19 +766,49 @@ async fn run_delivery(
     {
         Ok(progress) => return Ok(progress),
         Err(error)
-            if boundary
+            if delivery == Delivery::Boundary
                 && error.code == WorkflowErrorCode::FinalityPending
                 && error.transaction.is_some() =>
+        {
+            error
+        }
+        Err(error)
+            if error.code == WorkflowErrorCode::SubmissionOutcomeUnknown
+                && reopened.is_some_and(|(id, _)| error.transaction.as_deref() == Some(&id))
+                && error.progress.as_deref().and_then(uncertain_settlement) == reopened =>
         {
             error
         }
         Err(error) => return Err(error.into()),
     };
     let elapsed = Duration::from_millis(clock.now_unix_ms().saturating_sub(started));
-    if elapsed >= cadence || cfg!(all(test, sumeragi_daemon_mutation = "DAMX105")) {
+    if elapsed >= cadence
+        || (delivery == Delivery::Boundary && cfg!(all(test, sumeragi_daemon_mutation = "DAMX105")))
+        || (delivery == Delivery::Settle && cfg!(all(test, sumeragi_daemon_mutation = "DAMX109")))
+    {
         return Err(pending.into());
     }
     clock.sleep(cadence.saturating_sub(elapsed)).await;
+    if delivery == Delivery::Settle {
+        // Only an unchanged dispatch ordinal gets here. The first lookup
+        // consumed no send. Reopen the same journal, with no replacement or
+        // further wait. The engine requires fresh exact absence, durable
+        // dispatch intent and a new preflight before sending identical bytes.
+        if handle.progress()?.as_ref() != pending.progress.as_deref() {
+            return Err(pending.into());
+        }
+        return Ok(handle
+            .run(
+                driver,
+                &WorkflowRunOptions {
+                    observation_timeout: Duration::ZERO,
+                    poll_interval: cadence,
+                    retransmit_identical_bytes: true,
+                    retry_rejected_step: false,
+                },
+            )
+            .await?);
+    }
     // No driver or dispatch permission. Recovery may return unfinished progress.
     // Only the same completed identity can proceed to the fresh ledger check.
     let progress = handle
@@ -1215,7 +1287,10 @@ impl RouteWorker {
                 .observed(position, route.ledger.handoff_applied(&lease, &result));
         }
         if let Err(error) = result {
-            iroha_logger::warn!(height, %error, "AMX workflow remains resumable");
+            iroha_logger::warn!(
+                height, target = %position.target, boundary = position.boundary,
+                pending, permitted, %error, "AMX workflow remains resumable"
+            );
         }
         false
     }

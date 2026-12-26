@@ -12674,6 +12674,10 @@
     {"path": "IrohaSwift/Sources/IrohaSwift/IrohaPeerNearbyV1.swift", "purpose": "Peer-nearby session transcript keys."},
     {"path": "crates/iroha_cli/bins/tests/taikai_policy.rs", "purpose": "Taikai content-encryption-key rotation salt."},
     {"path": "crates/iroha_cli/src/commands/taikai.rs", "purpose": "Taikai content-encryption-key rotation salt."},
+    {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/hybrid_wallet.rs",
+     "purpose": "Names the hybrid KEM combiner that encrypts atomic settlement outputs."
+    },
     {"path": "crates/iroha_core_privacy/src/privacy_engines/pq_masp/wire.rs", "purpose": "PQ-MASP labeled key derivation."},
     {
      "path": "crates/iroha_crypto/Cargo.toml",
@@ -12700,6 +12704,10 @@
     {"path": "crates/iroha_crypto/src/threshold_bls/checkpoint.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
     {"path": "crates/iroha_crypto/src/threshold_bls/tests/message_borrow.rs", "purpose": "Threshold BLS beacon seed and checkpoint keys."},
     {"path": "crates/iroha_crypto/src/tle.rs", "purpose": "Timelock encryption data-encapsulation key."},
+    {
+     "path": "crates/iroha_data_model/src/nexus/private_settlement.rs",
+     "purpose": "The settlement proof-profile descriptor names the hybrid note-encryption combiner."
+    },
     {"path": "crates/iroha_data_model/src/taikai.rs", "purpose": "Taikai content-encryption-key rotation salt."},
     {"path": "crates/iroha_torii_shared/Cargo.toml", "purpose": "Connect session direction keys and their dependency."},
     {"path": "crates/iroha_torii_shared/src/connect_sdk.rs", "purpose": "Connect session direction keys and their dependency."},
@@ -13409,6 +13417,7 @@
     {"path": "IrohaSwift/Sources/IrohaSwift/IrohaPeerNearbyV1.swift", "patterns": ["hkdf"]},
     {"path": "crates/iroha_cli/bins/tests/taikai_policy.rs", "patterns": ["hkdf"], "test_only": true},
     {"path": "crates/iroha_cli/src/commands/taikai.rs", "patterns": ["hkdf"]},
+    {"path": "crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/hybrid_wallet.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_core_privacy/src/privacy_engines/pq_masp/wire.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_crypto/src/confidential.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_crypto/src/confidential_memo.rs", "patterns": ["hkdf"], "cfg": ["feature = \"pqc\""]},
@@ -13435,6 +13444,7 @@
      "test_only": true
     },
     {"path": "crates/iroha_crypto/src/tle.rs", "patterns": ["hkdf"], "cfg": ["feature = \"bls\""]},
+    {"path": "crates/iroha_data_model/src/nexus/private_settlement.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_data_model/src/taikai.rs", "patterns": ["hkdf"]},
     {"path": "crates/iroha_torii_shared/Cargo.toml", "patterns": ["hkdf"]},
     {"path": "crates/iroha_torii_shared/src/connect_sdk.rs", "patterns": ["hkdf"]},
@@ -15974,7 +15984,8 @@
    "files": [
     {"path": "crates/connect_norito_bridge/src/bin/soracloud_request_signer.rs", "patterns": ["fhe"]},
     {"path": "crates/iroha_cli/src/soracloud.rs", "patterns": ["fhe"]},
-    {"path": "crates/iroha_cli/src/soracloud/tests/part_05.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_cli/src/soracloud/revision.rs", "patterns": ["fhe"]},
+    {"path": "crates/iroha_cli/src/soracloud/tests/revision.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/irohad/src/soracloud_runtime.rs", "patterns": ["fhe"]},
     {"path": "crates/irohad/src/soracloud_runtime/response_bounds_tests.rs", "patterns": ["bfv", "fhe"], "cfg": ["test"], "test_only": true},
     {"path": "crates/irohad/src/soracloud_runtime/tests/part_01.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},

@@ -298,7 +298,8 @@ impl IncentiveLogger {
     /// Circuits take their snapshots under the accumulator lock and write them later, in any
     /// order. A snapshot older than the one already written is skipped, so among the files that
     /// one run of the relay writes for an epoch, the newest holds the largest counters. A restart
-    /// begins again from zero, and its files can hold less than those of the run before.
+    /// begins again from zero, and its files can hold less than those of the run before. After an
+    /// error the same snapshot may be written twice, which is better than losing it.
     pub fn write_snapshot(&self, metrics: &RelayEpochMetricsV1) -> Result<(), IncentiveLogError> {
         if metrics.measurement_ids.len() > self.max_measurements_per_epoch {
             return Err(IncentiveLogError::Capacity(format!(

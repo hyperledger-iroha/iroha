@@ -27,7 +27,7 @@ theorem settle_moves {W : Record → Prop} {ctx : PCtx A} {a : SettleArgs} {w v 
     have := hw p _ _ hpart hver
     rwa [hrec] at this
   have hfr : m.fam.written = w.fam.written := by
-    rcases hr with ⟨_, rfl⟩ | ⟨_, _, _, _, ht⟩
+    rcases hr with ⟨_, rfl⟩ | ⟨_, _, _, _, _, ht, _, _, _, _, rfl⟩
     · rfl
     · exact (transferred_frame ht).2.1
   have hold : escrowsOf w.fam = p.escrows := by simp [escrowsOf, hpart]

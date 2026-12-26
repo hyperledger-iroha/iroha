@@ -48,6 +48,9 @@ mod doctor_accounts;
 #[cfg(unix)]
 #[path = "taira_guest_qualification.rs"]
 mod guest_qualification;
+#[cfg(unix)]
+#[path = "taira_join.rs"]
+pub mod join;
 #[path = "taira_onboarding.rs"]
 mod onboarding;
 #[path = "taira_parliament_seating.rs"]
@@ -202,6 +205,12 @@ const ROUTE_CHECKS: &[(&str, RouteCheckMethod, &str, &[u16])] = &[
 /// Taira public testnet helpers.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
+    /// Initialize a nonvoting public node from a signed Taira bootstrap bundle.
+    #[cfg(unix)]
+    Join(join::Join),
+    /// Sign a public Taira node bootstrap bundle for offline distribution.
+    #[cfg(unix)]
+    SignBootstrap(join::SignBootstrap),
     /// Prepare, submit, or recover ordinary account onboarding and faucet transactions.
     #[command(subcommand)]
     Account(onboarding::AccountCommand),
@@ -246,6 +255,10 @@ pub enum Command {
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            #[cfg(unix)]
+            Self::Join(_) | Self::SignBootstrap(_) => {
+                eyre::bail!("Taira node bootstrap must run before client configuration is loaded")
+            }
             Self::Account(cmd) => cmd.run(context),
             Self::Doctor(cmd) => cmd.run(context),
             Self::RamLfeAffine(cmd) => cmd.run(context),
@@ -7701,6 +7714,7 @@ fn validate_soracloud_service(value: &Value, index: usize) -> Result<(), String>
     const FIELDS: &[&str] = &[
         "service_name",
         "current_version",
+        "admitted_versions",
         "revision_count",
         "config_generation",
         "secret_generation",
@@ -7720,7 +7734,18 @@ fn validate_soracloud_service(value: &Value, index: usize) -> Result<(), String>
     let context = format!("/v1/soracloud/status.control_plane.services[{index}]");
     let object = exact_soracloud_status_object(value, &context, FIELDS)?;
     soracloud_status_string(object, "service_name", &context)?;
+    let current = soracloud_status_field(object, "current_version", &context)?;
     soracloud_status_string(object, "current_version", &context)?;
+    if !soracloud_status_field(object, "admitted_versions", &context)?
+        .as_array()
+        .is_some_and(|versions| {
+            versions.contains(current) && versions.iter().all(|version| version.as_str().is_some())
+        })
+    {
+        return Err(format!(
+            "{context}.admitted_versions must list strings and the current version"
+        ));
+    }
     for field in [
         "revision_count",
         "config_generation",
@@ -11599,6 +11624,7 @@ mod tests {
                 "services": [{
                     "service_name": "taira_inrou_canary",
                     "current_version": version,
+                    "admitted_versions": [version],
                     "revision_count": revision_count,
                     "config_generation": 0,
                     "secret_generation": 0,

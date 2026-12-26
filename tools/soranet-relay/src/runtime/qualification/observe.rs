@@ -110,14 +110,22 @@ pub(super) fn distribution_distance<T: Ord + Copy>(left: &[T], right: &[T]) -> f
 }
 
 /// Resident memory of this process in KiB, for comparisons within one run.
+///
+/// # Panics
+/// Panics on a system whose `ps` cannot tell. Without a value, no growth would be found either.
 pub(super) fn resident_kib() -> u64 {
-    std::process::Command::new("ps")
+    let output = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
-        .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0)
+        .expect("`ps` measures the memory of this process");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let resident = text.trim().parse().ok().filter(|resident| *resident > 0);
+    resident.unwrap_or_else(|| panic!("`ps` did not report the resident memory: {output:?}"))
+}
+
+#[test]
+fn the_memory_of_a_running_process_is_never_zero() {
+    assert!(resident_kib() > 0);
 }
 
 #[test]

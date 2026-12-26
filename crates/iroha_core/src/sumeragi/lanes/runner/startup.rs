@@ -353,7 +353,10 @@ impl Inner {
         node_gate
             .bind_signing_key(&inputs.records, &key, inputs.driver.backoff)
             .map_err(StartupPreparationError::Io)?;
-        let keys = [(key, false)];
+        // Like the global driver, restore old records but do not install a new active
+        // signing key for a sync-only node.
+        let signing = inputs.role == NodeRole::Validator;
+        let keys = signing.then_some((key, false));
         let Some(found) = retry_preparation(
             context,
             || {
@@ -362,7 +365,7 @@ impl Inner {
                     &*shared,
                     &instance,
                     config.epoch.id,
-                    &keys,
+                    keys.as_slice(),
                     0,
                     |log, key, _generated| {
                         may_seed_lane(
@@ -423,10 +426,11 @@ impl Inner {
             configs,
             recent_headers: history.recent_headers,
         };
-        let member = record
-            .committee
-            .iter()
-            .any(|member| member.peer.public_key() == inputs.key_pair.public_key());
+        let member = signing
+            && record
+                .committee
+                .iter()
+                .any(|member| member.peer.public_key() == inputs.key_pair.public_key());
         let transactions = member.then(|| {
             Arc::new(QueueLaneTransactions::new(
                 record,
@@ -471,8 +475,12 @@ impl Inner {
         else {
             return Ok(None);
         };
-        let signer = KeyPairSigner::new(&inputs.key_pair)
-            .map_err(|error| StartupPreparationError::Message(error.to_string()))?;
+        let mut signers: Vec<Arc<dyn iroha_sumeragi::crypto::Signer>> = Vec::new();
+        if signing {
+            let signer = KeyPairSigner::new(&inputs.key_pair)
+                .map_err(|error| StartupPreparationError::Message(error.to_string()))?;
+            signers.push(Arc::new(signer));
+        }
         let observer =
             evidence_observer(Arc::clone(&inputs.state), record.lane, record.incarnation);
         let driver = Driver::new(
@@ -497,7 +505,7 @@ impl Inner {
                 allocation_budget: inputs.state.ivm_execution_budget(),
                 local: local_params(config.committee.n(), &inputs.local),
                 init,
-                signers: vec![Arc::new(signer)],
+                signers,
                 crypto: shared,
             },
         )))

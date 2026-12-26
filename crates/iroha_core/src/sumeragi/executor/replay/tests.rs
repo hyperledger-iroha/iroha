@@ -357,10 +357,7 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
         assert_eq!(worker.applied.0, 1);
         assert!(events.try_recv().is_err());
         let archive = chain.kura().store_root().join("native-contexts");
-        let hidden_archive = chain
-            .kura()
-            .store_root()
-            .join("replay-retirement-hidden-native-contexts");
+        let mut unavailable = None;
         let mut sources = None;
         let result = worker.commit_with(&block, &qc, |overlay, fees| {
             // Earlier validation is complete. These observations cover the
@@ -391,7 +388,9 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
                 ReplayRetirementCase::ArchiveFailure => {
                     // A real descriptor-relative archive namespace check will
                     // fail after State became visible. No fake effect result.
-                    std::fs::rename(&archive, &hidden_archive).unwrap();
+                    unavailable = Some(crate::unit_test_support::archive::UnavailableArchive::new(
+                        &archive,
+                    ));
                 }
                 ReplayRetirementCase::PublishedUnwind => {
                     panic!("historical replay failed after actual State visibility");
@@ -474,7 +473,7 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
                 );
                 assert!(worker.completed_replay.is_none());
                 assert!(events.try_recv().is_err());
-                std::fs::rename(&hidden_archive, &archive).unwrap();
+                unavailable.unwrap().restore();
                 worker
                     .replay(&block, &qc)
                     .expect("restore the original namespace and retry the same source");

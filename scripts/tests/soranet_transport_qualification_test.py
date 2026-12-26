@@ -37,8 +37,13 @@ def circuit(name: str, **changes: object) -> dict:
     }
 
 
-def difference(interval: float, size: float = 0.0) -> dict:
-    one = {"samples": 100_000, "interval_distance": interval, "size_distance": size}
+def difference(interval: float, size: float = 0.0, acknowledgements: float = 0.0) -> dict:
+    one = {
+        "samples": 100_000,
+        "interval_distance": interval,
+        "size_distance": size,
+        "acknowledgements_per_cell": [0.1, 0.1 + acknowledgements],
+    }
     return {"to_relay": one, "to_client": dict(one)}
 
 
@@ -97,9 +102,14 @@ def relay_reports() -> dict:
 
 def passing_reports() -> dict:
     reports = {name: circuit(name) for name in (*RUNNER.TIMING, *RUNNER.DELIVERY)}
-    reports["host-timer"] = {"missed_slots": 0, "interval": {"p99_us": 5_200}}
+    reports["host-timer"] = {
+        "missed_slots": 0,
+        "interval": {"p99_us": 5_200},
+        "receive_buffer_bytes": {"granted": 8_388_608, "wanted": 8_388_608},
+    }
     reports["payload-visibility"] = {
         "scenario": "payload-visibility",
+        "survived": True,
         "idle_against_saturated": difference(0.03),
         "idle_against_idle": difference(0.02),
     }
@@ -139,6 +149,21 @@ def test_too_few_samples_never_decide_payload_independence() -> None:
     assert RUNNER.exit_status(checks) == 2
 
 
+def test_circuits_that_ended_never_decide_payload_independence() -> None:
+    reports = passing_reports()
+    reports["payload-visibility"]["survived"] = False
+    assert RUNNER.exit_status(RUNNER.judge(reports, True, 100_000)) == 2
+
+
+def test_idle_circuits_that_differ_never_decide_payload_independence() -> None:
+    reports = passing_reports()
+    reports["payload-visibility"]["idle_against_idle"] = difference(0.3)
+    checks = RUNNER.judge(reports, True, 100_000)
+    undecided = [check for check in checks if check.passed is None]
+    assert len(undecided) == 2 and "interval_distance" in undecided[0].detail
+    assert RUNNER.exit_status(checks) == 2
+
+
 @pytest.mark.parametrize("name", [*RUNNER.TIMING, *RUNNER.DELIVERY, *RUNNER.RELAY])
 def test_a_missing_scenario_fails(name: str) -> None:
     reports = passing_reports()
@@ -152,13 +177,17 @@ def test_a_missing_scenario_fails(name: str) -> None:
         ("clear", {"to_client": side(cells=1_990)}, "T1 schedule"),
         ("clear", {"to_client": side(p99=6_001)}, "T1 schedule"),
         ("loss-5", {"survived": False}, "T3 delivery under faults"),
+        ("loss-5", {"to_relay": side(closures={"path_overloaded": 1})}, "T3 delivery under faults"),
         ("rtt-300ms", {"echoed_messages": 0}, "T3 delivery under faults"),
         ("overloaded-link", {"survived": True}, "T4 overload fails closed"),
         ("overloaded-link", {"to_relay": side(closures={"protocol": 1})}, "T4 overload fails closed"),
+        ("overloaded-link", {"observed_seconds": 21.6}, "T4 overload fails closed"),
         ("churn", {"tasks_released": False}, "T5 resource release"),
         ("churn", {"resident_kib": {"before": 10, "end": 8_363}}, "T5 resource release"),
+        ("churn", {"resident_kib": {"before": 0, "end": 0}}, "T5 resource release"),
         ("payload-visibility", {"idle_against_saturated": difference(0.05)}, "T2 payload independence"),
         ("payload-visibility", {"idle_against_saturated": difference(0.0, 0.05)}, "T2 payload independence"),
+        ("payload-visibility", {"idle_against_saturated": difference(0.0, 0.0, 0.05)}, "T2 payload independence"),
         ("relay-flood", {"flooded": clients(40, 39)}, "Q1 admission"),
         ("relay-flood", {"quiet": clients(0)}, "Q1 admission"),
         ("relay-flood", {"attack": {"attempts": 500, "answered": 1}}, "Q1 admission"),
@@ -169,6 +198,7 @@ def test_a_missing_scenario_fails(name: str) -> None:
         ("relay-crowd", {"crowds": [crowd(others=7)]}, "Q1 admission"),
         ("relay-churn", {"tasks_released": False}, "Q2 bounded resources"),
         ("relay-churn", {"share_after": 7}, "Q2 bounded resources"),
+        ("relay-churn", {"resident_kib": {"before": 0, "end": 0}}, "Q2 bounded resources"),
         ("relay-shutdown", {"told": 15}, "Q3 failure"),
         ("relay-shutdown", {"serves_again": False}, "Q3 failure"),
     ],
@@ -226,6 +256,44 @@ def test_the_host_control_needs_every_condition(
     assert RUNNER.host_is_quiet(timer, load, 10)[0] is quiet
 
 
+def test_only_a_complete_run_of_a_known_program_is_evidence() -> None:
+    clean = {"commit": "0" * 40, "modified": False}
+    timer = passing_reports()["host-timer"]
+    complete = {
+        "tier": "full",
+        "status": 0,
+        "built_here": True,
+        "revisions": (clean, clean),
+        "timer": timer,
+    }
+    assert RUNNER.evidence_problems(**complete) == []
+    small = {"granted": 212_992, "wanted": 8_388_608}
+    for change, problem in [
+        ({"tier": "quick"}, "only a full run"),
+        ({"status": 2}, "not every criterion"),
+        ({"built_here": False}, "the program was given"),
+        ({"revisions": (clean, clean | {"modified": True})}, "modified"),
+        ({"revisions": (clean, clean | {"commit": "1" * 40})}, "the commit changed"),
+        ({"timer": timer | {"receive_buffer_bytes": small}}, "receive buffer"),
+        ({"timer": None}, "receive buffer"),
+    ]:
+        problems = RUNNER.evidence_problems(**(complete | change))
+        assert len(problems) == 1 and problem in problems[0], problems
+
+
+def test_the_built_program_is_found_among_the_messages_of_cargo() -> None:
+    messages = [
+        {"reason": "compiler-artifact", "profile": {"test": False}, "executable": "/a/build-script"},
+        {"reason": "compiler-artifact", "profile": {"test": True}, "executable": None},
+        {"reason": "compiler-artifact", "profile": {"test": True}, "executable": "/a/relay-tests"},
+        {"reason": "build-finished", "success": True},
+    ]
+    lines = ["   Compiling", *map(json.dumps, messages)]
+    assert RUNNER.test_program("\n".join(lines)) == Path("/a/relay-tests")
+    with pytest.raises(RuntimeError, match="no test program"):
+        RUNNER.test_program(lines[1])
+
+
 def test_a_failing_binary_is_reported_and_never_becomes_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -242,4 +310,6 @@ def test_a_failing_binary_is_reported_and_never_becomes_evidence(
     assert "broken scenario" in capsys.readouterr().err
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["gate_evidence"] is False
+    assert len(report["evidence_problems"]) == 4
+    assert set(report["not_measured"]) == {"T6", "T7", "Q2", "Q3", "Q4", "Q5", "Q6"}
     assert not report["reports"]

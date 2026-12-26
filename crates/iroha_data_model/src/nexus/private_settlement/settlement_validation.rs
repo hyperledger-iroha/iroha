@@ -306,14 +306,7 @@ impl PrivateSettlementProofStatementV1 {
             if output.recipient.is_zero()
                 || output.ephemeral_public_key.is_zero()
                 || output.commitment != self.output_commitments[index]
-                || output.ciphertext.len() != PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1
-                || output.ciphertext.get(..4) != Some(b"IPNE".as_slice())
-                || output.ciphertext[4..4 + PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1]
-                    .iter()
-                    .all(|byte| *byte == 0)
-                || output.ciphertext[4 + PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1..]
-                    .iter()
-                    .all(|byte| *byte == 0)
+                || !private_settlement_encrypted_output_has_codec_shape_v1(output)
             {
                 return Err(PrivateSettlementValidationError::InvalidEncryptedOutput { index });
             }
@@ -412,14 +405,7 @@ impl PrivateSettlementDeltaV1 {
             if output.recipient.is_zero()
                 || output.ephemeral_public_key.is_zero()
                 || output.commitment != self.output_commitments[index]
-                || output.ciphertext.len() != PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1
-                || output.ciphertext.get(..4) != Some(b"IPNE".as_slice())
-                || output.ciphertext[4..4 + PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1]
-                    .iter()
-                    .all(|byte| *byte == 0)
-                || output.ciphertext[4 + PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1..]
-                    .iter()
-                    .all(|byte| *byte == 0)
+                || !private_settlement_encrypted_output_has_codec_shape_v1(output)
             {
                 return Err(PrivateSettlementValidationError::InvalidEncryptedOutput { index });
             }

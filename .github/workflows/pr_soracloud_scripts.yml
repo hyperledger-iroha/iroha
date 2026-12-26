@@ -20,6 +20,7 @@ on:
       - "scripts/tests/*soracloud*"
       - "scripts/tests/taira_devnet_test.py"
       - "configs/soranexus/taira/config.toml"
+      - "configs/soranexus/taira/README.md"
       - "dashboards/**/*soracloud*"
       - "fixtures/soracloud/**"
       # The readiness runner names tests in these packages.
@@ -35,9 +36,11 @@ on:
       - "integration_tests/**"
       # The tests compare names, limits and formats with these sources.
       - "crates/iroha_deploy/src/sora_network.rs"
+      - "crates/iroha_kagami/src/genesis/generate.rs"
       - "crates/iroha_telemetry/src/metrics/catalog_v2.tsv"
       - "crates/iroha_wallet/src/faucet_pow.rs"
       - "xtask/src/soracloud_inrou.rs"
+      - "specs/soracloud/cli_local_control_plane.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

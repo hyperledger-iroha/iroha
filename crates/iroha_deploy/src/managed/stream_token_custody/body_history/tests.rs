@@ -187,10 +187,27 @@ fn completed_body_and_high_water_loss_refuse_and_scope_rechecks_outer_names() {
         wire
     );
     let held_body = fixture.temporary.path().join("held-whole-body");
-    std::fs::rename(body.path(), &held_body).unwrap();
+    let body_path = body.path().to_owned();
+    let body_identity = body.identity().unwrap();
+    #[cfg(windows)]
+    {
+        // Windows prevents displacement while the retained history owns this body.
+        let error = std::fs::rename(&body_path, &held_body).unwrap_err();
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+        assert!(!held_body.exists());
+        assert!(history.read_current(&fixture.owner).is_ok());
+        drop(history);
+    }
+    std::fs::rename(&body_path, &held_body).unwrap();
     assert!(BodyHistory::open(&fixture.owner, CustodyPurpose::Renewal(2)).is_err());
-    assert!(!body.path().exists());
-    std::fs::rename(&held_body, body.path()).unwrap();
+    assert!(!body_path.exists());
+    std::fs::rename(&held_body, &body_path).unwrap();
+    #[cfg(windows)]
+    let history = reopen(&fixture);
+    assert_eq!(
+        history.dispatch().unwrap().0.identity().unwrap(),
+        body_identity
+    );
     let anchor_path = history.root.path().join("anchor.nrt");
     let held_anchor = fixture.temporary.path().join("held-anchor.nrt");
     std::fs::rename(&anchor_path, &held_anchor).unwrap();
@@ -1108,7 +1125,8 @@ fn expired_reserved_successor_keeps_one_claim_per_turn_and_later_fresh_turn_prog
         anchor
     );
     assert!(!root_path.join("bodies/0002/original.nrt").exists());
-    let reserved_body = PrivateDirectory::open_exact(root_path.join("bodies/0002")).unwrap();
+    let reserved_body =
+        PrivateDirectory::open_exact(root_path.join("bodies").join("0002")).unwrap();
     metadata::require_reserved(&reserved_body).unwrap();
     assert!(
         metadata::test_read_component(&reserved_body, None, "dispatch.nrt")

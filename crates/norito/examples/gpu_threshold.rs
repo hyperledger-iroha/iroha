@@ -1,6 +1,8 @@
-//! Quick-and-dirty benchmark to compare Norito GPU compression against the CPU fallback.
-//! Run with `cargo run --release -p norito --example gpu_threshold` on a host
-//! that has Metal (Apple Silicon) or CUDA kernels available.
+//! Compare automatic compression with GPU policy disabled and enabled.
+//! Run `cargo run --release -p norito --features gpu-compression --example gpu_threshold`
+//! on a host with a supported Metal or CUDA helper. The tested sizes stop at 8 MiB,
+//! below the default 16 MiB GPU threshold. A reported GPU time measures the enabled
+//! policy and does not establish that a GPU kernel ran.
 #[cfg(feature = "gpu-compression")]
 use norito::core::{gpu_zstd, heuristics::compress_auto, hw};
 #[cfg(not(feature = "gpu-compression"))]
@@ -70,7 +72,7 @@ fn bench_size(
     } else {
         None
     };
-    // Attempt GPU measurement (policy enabled) unless CPU-only.
+    // Time automatic selection with GPU use allowed unless the caller chose CPU-only.
     let gpu_time = if policy != Policy::CpuOnly {
         #[cfg(feature = "gpu-compression")]
         {

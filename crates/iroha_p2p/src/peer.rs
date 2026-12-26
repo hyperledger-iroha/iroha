@@ -517,6 +517,13 @@ impl SoranetHandshakeConfig {
                 TicketRevocationInsertStatus::Duplicate => {
                     return Err(ChallengeVerifyError::Replay);
                 }
+                TicketRevocationInsertStatus::Expired
+                    if store_guard.clock_lead(now) > MAX_REPLAY_CLOCK_LEAD =>
+                {
+                    return Err(Self::map_pow_verification_error(
+                        pow::Error::RevocationStore(REPLAY_CLOCK_LEAD.to_owned()),
+                    ));
+                }
                 TicketRevocationInsertStatus::Expired => {
                     let now_secs = now
                         .duration_since(UNIX_EPOCH)
@@ -695,6 +702,13 @@ pub enum ChallengeVerifyError {
     #[error("store_error")]
     RevocationStore(String),
 }
+/// A replay store that is further ahead of the clock than this has seen a wrong clock. Ordinary
+/// corrections of a synchronised clock are smaller.
+const MAX_REPLAY_CLOCK_LEAD: Duration = Duration::from_secs(30);
+/// Names the cause to the operator, because the refused peer is not at fault. The text is also a
+/// metric label, so it must stay constant.
+const REPLAY_CLOCK_LEAD: &str = "the replay store has seen a much later time than the clock shows, \
+     and refuses every peer until then; see \"After a wrong clock\" in specs/p2p.md";
 /// Admission policy snapshot returned alongside minted or verified tickets.
 #[derive(Debug, Clone, Copy)]
 pub struct ChallengeAdmission {
@@ -2553,13 +2567,27 @@ impl From<SharedByteLease> for OutboundPostOwnership {
         Self::new(byte_lease, None)
     }
 }
+/// The post queue charges the outer Data envelope, while the credit record
+/// carries the nested Norito frame. Both sizes come from the same count.
+struct DataMessageLengths {
+    post: usize,
+    payload_frame: usize,
+}
 struct RetainedPost<T> {
     message: Option<T>,
+    payload_frame_len: usize,
     ownership: OutboundPostOwnership,
 }
 impl<T> RetainedPost<T> {
-    fn new(message: T, ownership: OutboundPostOwnership) -> Self {
+    #[cfg(test)]
+    fn new(message: T, ownership: OutboundPostOwnership) -> Self
+    where
+        T: ncore::NoritoSerialize,
+    {
         Self {
+            payload_frame_len: run::checked_data_message_lengths(&message)
+                .expect("count synthetic outbound post")
+                .payload_frame,
             message: Some(message),
             ownership,
         }
@@ -2568,6 +2596,7 @@ impl<T> RetainedPost<T> {
         let Self {
             mut message,
             ownership,
+            ..
         } = self;
         (
             message
@@ -3590,23 +3619,22 @@ pub mod handles {
             let priority = msg.priority();
             let progress =
                 crate::network::is_reliable_progress_route(topic, msg.subscriber_route());
-            let sender = &self.senders.classes[msg.admission_class().index()];
-            let plaintext_frame_bytes = match checked_data_message_wire_len(&msg) {
-                Ok(bytes) => bytes,
+            let class = msg.admission_class();
+            let sender = &self.senders.classes[class.index()];
+            let lengths = match run::checked_data_message_lengths(&msg) {
+                Ok(lengths) => lengths,
                 Err(error) => {
                     iroha_logger::warn!(?topic, %error, "Failed to count outbound peer post");
                     disarm(notice);
                     return Err(RecoverPostError::Full(msg));
                 }
             };
-            let Some(mut ownership) =
-                self.post_admission
-                    .reserve(msg.admission_class(), plaintext_frame_bytes, progress)
+            let Some(mut ownership) = self.post_admission.reserve(class, lengths.post, progress)
             else {
                 iroha_logger::warn!(
                     ?topic,
                     ?priority,
-                    plaintext_frame_bytes,
+                    plaintext_frame_bytes = lengths.post,
                     "Semantic outbound post byte admission is full"
                 );
                 disarm(notice);
@@ -3614,7 +3642,11 @@ pub mod handles {
             };
             ownership.flush_ack = flush_ack;
             ownership.flush_notice = notice;
-            let retained = RetainedPost::new(msg, ownership);
+            let retained = RetainedPost {
+                message: Some(msg),
+                payload_frame_len: lengths.payload_frame,
+                ownership,
+            };
             sender.try_send(retained).map_err(|error| match error {
                 TrySendError::Full(retained) => {
                     let (message, ownership) = retained.into_parts();
@@ -3633,7 +3665,8 @@ pub mod handles {
     #[cfg(test)]
     pub(crate) struct TestPeerHandleReceivers<T: Pload> {
         termination_receiver: watch::Receiver<bool>,
-        classes: [post_channel::Receiver<RetainedPost<T>>; crate::TransportAdmissionClass::COUNT],
+        pub(super) classes:
+            [post_channel::Receiver<RetainedPost<T>>; crate::TransportAdmissionClass::COUNT],
     }
     #[cfg(test)]
     impl<T: Pload> TestPeerHandleReceivers<T> {
@@ -3970,24 +4003,6 @@ mod run {
     use iroha_model_base::peer::Peer;
     use norito::codec::Decode;
     use tokio::time::Instant;
-    fn frame_plaintext_cap_for<E: Enc>(max_frame_bytes: usize) -> usize {
-        max_frame_bytes
-            .min(crate::MAX_ENCRYPTED_FRAME_BYTES)
-            .saturating_sub(core::mem::size_of::<aead::Nonce<E>>())
-            .saturating_sub(core::mem::size_of::<aead::Tag<E>>())
-    }
-    fn checked_encoded_frame_len<T: Pload, E: Enc>(
-        message: &T,
-        max_frame_bytes: usize,
-    ) -> Result<usize, Error> {
-        let flags = ncore::default_encode_flags();
-        let _guard = ncore::DecodeFlagsGuard::enter(flags);
-        let encoded_len = ncore::encoded_frame_len(message)?;
-        if encoded_len > frame_plaintext_cap_for::<E>(max_frame_bytes) {
-            return Err(Error::FrameTooLarge);
-        }
-        Ok(encoded_len)
-    }
     const PEER_TERMINATION_NOTIFY_TIMEOUT: Duration = Duration::from_secs(1);
     #[derive(Clone, Copy, Debug)]
     #[cfg(test)]
@@ -4194,20 +4209,6 @@ mod run {
         LengthTooLarge,
         LengthOverflow,
         FrameTruncated,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct InboundTopicCapViolation {
-        topic: Topic,
-        framed_len: usize,
-        cap: usize,
-    }
-    #[derive(Debug, thiserror::Error)]
-    enum InboundDecodeError {
-        #[error("invalid peer frame codec: {0}")]
-        Codec(ncore::Error),
-        #[error("peer frame exceeds its topic cap: {0:?}")]
-        TopicCap(InboundTopicCapViolation),
     }
 
     const INBOUND_PING_BURST: u8 = 2;
@@ -4523,14 +4524,23 @@ mod run {
     pub fn checked_data_message_wire_len<T: ncore::NoritoSerialize>(
         payload: &T,
     ) -> Result<usize, ncore::Error> {
+        Ok(checked_data_message_lengths(payload)?.post)
+    }
+    pub(super) fn checked_data_message_lengths<T: ncore::NoritoSerialize>(
+        payload: &T,
+    ) -> Result<DataMessageLengths, ncore::Error> {
         let flags = ncore::default_encode_flags();
         let _guard = ncore::DecodeFlagsGuard::enter(flags);
         let payload_frame_len = ncore::encoded_frame_len(payload)?;
         let payload_len = payload_frame_len
             .checked_sub(norito_frame_prefix_len::<T>().ok_or(ncore::Error::LengthMismatch)?)
             .ok_or(ncore::Error::LengthMismatch)?;
-        checked_data_message_wire_len_from_payload_len::<T>(payload_len)
-            .ok_or(ncore::Error::LengthMismatch)
+        let post = checked_data_message_wire_len_from_payload_len::<T>(payload_len)
+            .ok_or(ncore::Error::LengthMismatch)?;
+        Ok(DataMessageLengths {
+            post,
+            payload_frame: payload_frame_len,
+        })
     }
     /// Return the complete Norito frame length of one P2P data envelope.
     ///
@@ -4577,12 +4587,15 @@ mod run {
         let _guard = ncore::DecodeFlagsGuard::enter(flags);
         ncore::to_bytes_in_with_prefix(msg, out, prefix).map_err(Error::NoritoCodec)
     }
-    pub(super) fn receive_credit_encoded_len<T: Pload, E: Enc>(
-        message: &T,
+    pub(super) fn check_receive_credit_len<E: Enc>(
+        length: usize,
         max_plaintext: usize,
-    ) -> Result<usize, Error> {
+    ) -> Result<(), Error> {
         let max_encrypted = super::receive_credit::record::encrypted_len::<E>(max_plaintext)?;
-        checked_encoded_frame_len::<T, E>(message, max_encrypted)
+        if length > crate::frame_plaintext_cap_for::<E>(max_encrypted) {
+            return Err(Error::FrameTooLarge);
+        }
+        Ok(())
     }
     #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn receive_credit_encode<T: Pload>(
@@ -4645,10 +4658,21 @@ mod run {
         if required_topic.is_some_and(|expected| expected != raw_topic) {
             return Err(Error::Format);
         }
-        let limits = inbound_frame_decode_limits::<T>(frame, padding, caps).map_err(|error| {
-            iroha_logger::debug!(%error, "Rejected grant-framed peer payload");
-            Error::Format
-        })?;
+        // The authenticated raw topic already selected the cap. Re-parsing
+        // it would walk every enclosing length-delimited field again.
+        let cap = caps.for_topic(raw_topic);
+        if frame.len() > cap {
+            iroha_logger::debug!(topic = ?raw_topic, framed_len = frame.len(), cap, "Rejected grant-framed peer payload above its topic cap");
+            return Err(Error::Format);
+        }
+        let limits = if T::HAS_INBOUND_DECODE_LIMITS {
+            T::inbound_decode_limits(payload, frame.len(), flags).map_err(|error| {
+                iroha_logger::debug!(%error, "Rejected grant-framed peer payload");
+                Error::Format
+            })?
+        } else {
+            None
+        };
         // The credit reader places every decrypted payload at an aligned
         // address, so the archive is decoded in place. Only an unaligned
         // caller pays for one aligned scratch copy.
@@ -4665,36 +4689,6 @@ mod run {
         }
         Ok(decoded)
     }
-    fn inbound_frame_decode_limits<T: Pload + ClassifyTopic>(
-        frame: &[u8],
-        padding: usize,
-        topic_frame_caps: crate::network::TopicFrameCaps,
-    ) -> Result<Option<norito::DecodeLimits>, InboundDecodeError> {
-        let payload_offset = ncore::Header::SIZE
-            .checked_add(padding)
-            .ok_or(InboundDecodeError::Codec(ncore::Error::LengthMismatch))?;
-        let payload = frame
-            .get(payload_offset..)
-            .ok_or(InboundDecodeError::Codec(ncore::Error::LengthMismatch))?;
-        let flags = *frame
-            .get(ncore::Header::SIZE - 1)
-            .ok_or(InboundDecodeError::Codec(ncore::Error::LengthMismatch))?;
-        if let Some(topic) = T::inbound_topic(payload, flags).map_err(InboundDecodeError::Codec)? {
-            let cap = topic_frame_caps.for_topic(topic);
-            if frame.len() > cap {
-                return Err(InboundDecodeError::TopicCap(InboundTopicCapViolation {
-                    topic,
-                    framed_len: frame.len(),
-                    cap,
-                }));
-            }
-        }
-        if T::HAS_INBOUND_DECODE_LIMITS {
-            T::inbound_decode_limits(payload, frame.len(), flags).map_err(InboundDecodeError::Codec)
-        } else {
-            Ok(None)
-        }
-    }
     fn decode_inbound_frame_with_limits<T: Pload>(
         frame: &[u8],
         limits: Option<norito::DecodeLimits>,
@@ -4703,15 +4697,6 @@ mod run {
             || ncore::decode_from_bytes::<T>(frame),
             |limits| ncore::decode_from_bytes_with_limits::<T>(frame, limits),
         )
-    }
-    #[cfg(test)]
-    fn decode_inbound_frame<T: Pload + ClassifyTopic>(
-        frame: &[u8],
-        padding: usize,
-        topic_frame_caps: crate::network::TopicFrameCaps,
-    ) -> Result<T, InboundDecodeError> {
-        let limits = inbound_frame_decode_limits::<T>(frame, padding, topic_frame_caps)?;
-        decode_inbound_frame_with_limits::<T>(frame, limits).map_err(InboundDecodeError::Codec)
     }
     fn framed_message_len(
         bytes: &[u8],
@@ -5464,7 +5449,11 @@ mod run {
         #[norito_schema(name = "iroha_p2p::peer::run::tests::Blob")]
         #[derive(Encode, Decode, Clone, Debug)]
         struct Blob(Vec<u8>);
-        impl ClassifyTopic for Blob {}
+        impl ClassifyTopic for Blob {
+            fn inbound_topic(_payload: &[u8], _flags: u8) -> Result<Option<Topic>, ncore::Error> {
+                Ok(Some(Topic::Other))
+            }
+        }
         impl<'a> ncore::DecodeFromSlice<'a> for Blob {
             fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), ncore::Error> {
                 ncore::decode_field_canonical::<Self>(bytes)
@@ -5475,6 +5464,9 @@ mod run {
         #[derive(Encode, Decode, Clone, Debug)]
         struct GuardedBlob(Vec<u8>);
         impl ClassifyTopic for GuardedBlob {
+            fn inbound_topic(_payload: &[u8], _flags: u8) -> Result<Option<Topic>, ncore::Error> {
+                Ok(Some(Topic::Other))
+            }
             const HAS_INBOUND_DECODE_LIMITS: bool = true;
             fn inbound_decode_limits(
                 _payload: &[u8],
@@ -5489,6 +5481,8 @@ mod run {
                 ncore::decode_field_canonical::<Self>(bytes)
             }
         }
+        static PREDECODE_TOPIC_CALLS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         static PREDECODE_POLICY_CALLS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         #[derive(norito::NoritoSchema)]
@@ -5504,6 +5498,7 @@ mod run {
                 if payload.is_empty() {
                     return Err(ncore::Error::LengthMismatch);
                 }
+                PREDECODE_TOPIC_CALLS.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(Topic::ConsensusSafety))
             }
             fn inbound_decode_limits(
@@ -5719,28 +5714,44 @@ mod run {
                 "the peer-reserve registry must fail closed at the configured connection bound"
             );
         }
-        fn framed_padding<T>() -> usize {
-            let align = ncore::archived_payload_align::<T>();
-            if align <= 1 {
-                return 0;
-            }
-            let remainder = ncore::Header::SIZE % align;
-            if remainder == 0 { 0 } else { align - remainder }
+        #[test]
+        fn grant_checks_topic_cap_before_policy_without_reclassifying() {
+            let message = PredecodeGuardedBlob(vec![7; 64]);
+            let mut frame = Vec::new();
+            receive_credit_encode(&message, &mut frame).unwrap();
+            let decode = |cap| {
+                receive_credit_decode::<PredecodeGuardedBlob>(
+                    &frame,
+                    crate::TransportAdmissionClass::Safety,
+                    crate::network::TopicFrameCaps::uniform(cap),
+                    Some(Topic::ConsensusSafety),
+                )
+            };
+            PREDECODE_TOPIC_CALLS.store(0, Ordering::SeqCst);
+            PREDECODE_POLICY_CALLS.store(0, Ordering::SeqCst);
+            assert!(matches!(decode(frame.len() - 1), Err(Error::Format)));
+            assert_eq!(PREDECODE_POLICY_CALLS.load(Ordering::SeqCst), 0);
+            assert_eq!(decode(frame.len()).unwrap(), message);
+            assert_eq!(PREDECODE_POLICY_CALLS.load(Ordering::SeqCst), 1);
+            // Each attempt reads the topic once for default admission and
+            // once for the independent raw/decoded topic comparison.
+            assert_eq!(PREDECODE_TOPIC_CALLS.load(Ordering::SeqCst), 4);
         }
         #[test]
         fn data_envelope_applies_nested_decode_limits_before_sequence_allocation() {
             let mut frame = Vec::new();
             receive_credit_encode(&Message::Data(GuardedBlob(vec![7; 64])), &mut frame)
                 .expect("encode guarded data envelope");
-            let error = decode_inbound_frame::<Message<GuardedBlob>>(
+            let error = receive_credit_decode::<Message<GuardedBlob>>(
                 &frame,
-                framed_padding::<Message<GuardedBlob>>(),
+                crate::TransportAdmissionClass::Low,
                 crate::network::TopicFrameCaps::uniform(usize::MAX),
+                None,
             )
             .expect_err("nested sequence above the policy must be rejected");
             assert!(matches!(
                 error,
-                InboundDecodeError::Codec(ncore::Error::SequenceLengthExceeded {
+                Error::NoritoCodec(ncore::Error::SequenceLengthExceeded {
                     length: 64,
                     limit: 8
                 })
@@ -5751,10 +5762,11 @@ mod run {
             let mut frame = Vec::new();
             receive_credit_encode(&Message::Data(Blob(vec![9; 64 * 1024])), &mut frame)
                 .expect("encode unrestricted data envelope");
-            let decoded = decode_inbound_frame::<Message<Blob>>(
+            let decoded = receive_credit_decode::<Message<Blob>>(
                 &frame,
-                framed_padding::<Message<Blob>>(),
+                crate::TransportAdmissionClass::Low,
                 crate::network::TopicFrameCaps::uniform(usize::MAX),
+                None,
             )
             .expect("payloads without a policy keep the ordinary decode path");
             let Message::Data(Blob(bytes)) = decoded else {

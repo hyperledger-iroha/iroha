@@ -20,7 +20,6 @@ use tokio::net::UnixStream;
 use zeroize::Zeroize as _;
 
 use super::super::unix_time_ms;
-#[cfg(unix)]
 use crate::config;
 
 const BOOTSTRAP_MAGIC: &[u8; 8] = b"SVPNBE1\0";
@@ -41,6 +40,8 @@ pub(super) enum BackendError {
     Io(#[from] io::Error),
     #[error("the VPN backend refused the session: {0}")]
     Refused(String),
+    #[error("the VPN backend endpoint is unusable: {0}")]
+    Endpoint(#[from] config::ConfigError),
 }
 
 /// Session parameters. `sora-vpn-backend` defines the same layout, and the shared vector in

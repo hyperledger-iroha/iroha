@@ -50,7 +50,8 @@ REQUIRED_OUTPUTS = frozenset((
     "kotodamaCompiler/nativeBridge.js", "kotodamaCompiler/normalize.js",
 ))
 CONSUMER_OUTPUTS = frozenset(("index.js", "native.js", "toriiTestHooks.js", "public/sorafs.js",
-                              "public/norito.js", "toriiClient.js"))
+                              "public/norito.js", "toriiClient.js", "public/connect.browser.js",
+                              "connect.browser.js", "connectQueueJournal.js", "connectJournalRecord.js"))
 
 
 @dataclass(frozen=True)

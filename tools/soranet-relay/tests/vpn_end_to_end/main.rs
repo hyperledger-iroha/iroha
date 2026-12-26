@@ -9,7 +9,12 @@
 
 mod network;
 
-use std::{future::Future, net::Ipv4Addr, pin::pin, time::Duration};
+use std::{
+    future::Future,
+    net::Ipv4Addr,
+    pin::pin,
+    time::{Duration, Instant},
+};
 
 use iroha_data_model::soranet::{vpn::VpnSessionReceiptV1, vpn_session::VpnCircuitEndV1};
 use iroha_primitives::numeric::Quantity;
@@ -27,6 +32,20 @@ use tokio::{sync::watch, time::sleep};
 
 /// A host on the Internet that the client talks to.
 const PEER: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 9);
+
+/// Least service time of a session whose receipt is checked. Without it a fast machine ends the
+/// session within its first millisecond, which is not charged.
+const SERVED: Duration = Duration::from_millis(20);
+
+/// Check that a receipt charges the service since `started`, and no other time.
+fn assert_charges_the_service_time(receipt: &VpnSessionReceiptV1, started: Instant) {
+    let charged = Duration::from_millis(active_ms(receipt));
+    let elapsed = started.elapsed();
+    assert!(
+        (SERVED..=elapsed).contains(&charged),
+        "{charged:?} of {elapsed:?}"
+    );
+}
 
 /// Carry the packets of `device` while `script` runs, and then abandon the session like a client
 /// whose process is killed.
@@ -68,7 +87,7 @@ fn traffic(receipt: &VpnSessionReceiptV1) -> (u64, u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_carries_packets_both_ways_and_is_settled_once() {
-    let started = now_ms();
+    let started = Instant::now();
     let mut site = Site::start().await;
     let ticket = site.ticket(LONG);
     let (device, mut computer) = tun();
@@ -86,6 +105,7 @@ async fn a_session_carries_packets_both_ways_and_is_settled_once() {
         exchange(&mut site, &mut computer, &ticket, 24, 2).await;
         site.internet.assert_silent();
         computer.assert_silent();
+        sleep(SERVED).await;
     })
     .await;
     let bytes = u64::from(MTU) + 24;
@@ -93,25 +113,33 @@ async fn a_session_carries_packets_both_ways_and_is_settled_once() {
 
     // The ticket paid for one session, which its owner has ended.
     site.settled().await;
-    let again = site.open(site.relay_address(), &ticket, caps).await;
+    // A stalled machine can lose the reason of a close. The client then tries again.
+    let refusal = soon("the refusal", async {
+        loop {
+            match site.open(site.relay_address(), &ticket, caps).await {
+                Err(CircuitError::Connect(_)) => {}
+                result => break result.err(),
+            }
+        }
+    })
+    .await;
     assert!(
         matches!(
-            again.as_ref().err(),
+            refusal,
             Some(CircuitError::Ended(VpnCircuitEndV1::TicketRefused))
         ),
-        "{:?}",
-        again.err()
+        "{refusal:?}"
     );
     assert_eq!(site.interfaces_created(), 1);
 
     let receipt = site.settlement(&ticket).await;
     assert_eq!(traffic(&receipt), (bytes, bytes));
-    assert!((1..=now_ms() - started).contains(&active_ms(&receipt)));
+    assert_charges_the_service_time(&receipt, started);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resumed_session_is_charged_once() {
-    let started = now_ms();
+    let started = Instant::now();
     let mut site = Site::start().await;
     let ticket = site.ticket(LONG);
     let (device, mut computer) = tun();
@@ -144,6 +172,7 @@ async fn a_resumed_session_is_charged_once() {
     carry_and_stop(session, &device, async {
         site.interface(3).await;
         exchange(&mut site, &mut computer, &ticket, 400, 3).await;
+        sleep(SERVED).await;
     })
     .await;
     assert_eq!(status.traffic(), (400, 400));
@@ -151,7 +180,7 @@ async fn a_resumed_session_is_charged_once() {
 
     let receipt = site.settlement(&ticket).await;
     assert_eq!(traffic(&receipt), (700, 700));
-    assert!((1..=now_ms() - started).contains(&active_ms(&receipt)));
+    assert_charges_the_service_time(&receipt, started);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

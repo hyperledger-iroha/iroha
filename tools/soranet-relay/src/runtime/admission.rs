@@ -461,7 +461,7 @@ impl RelayRuntime {
         attempt: &AttemptContext,
         signal: &ShutdownSignal,
     ) -> Option<Connection> {
-        let connecting = match incoming.accept() {
+        let mut connecting = match incoming.accept() {
             Ok(connecting) => connecting,
             Err(error) => {
                 context.transport_failed(&connection_failure(&error));
@@ -470,9 +470,15 @@ impl RelayRuntime {
         };
         let connected = tokio::select! {
             biased;
-            // Dropping the connection closes it.
-            () = signal.draining() => return None,
-            connected = timeout(QUIC_TLS_HANDSHAKE_TIMEOUT, connecting) => connected,
+            () = signal.draining() => {
+                // The client may have finished its side of the handshake. Only dropping the
+                // attempt would end its connection without a reason.
+                if let Ok((connection, _)) = connecting.into_0rtt() {
+                    connection.close(0u32.into(), STOPPING);
+                }
+                return None;
+            }
+            connected = timeout(QUIC_TLS_HANDSHAKE_TIMEOUT, &mut connecting) => connected,
         };
         match connected {
             Ok(Ok(connection)) => Some(connection),

@@ -164,6 +164,20 @@ impl ReadRelay {
         })
     }
 
+    /// How far the latest time that the ticket ledger has seen lies ahead of the clock. The ledger
+    /// refuses every ticket that expires before that time.
+    ///
+    /// # Errors
+    /// Fails without a usable clock or ledger.
+    pub fn ticket_clock_lead(&self) -> io::Result<Duration> {
+        self.tickets.clock_lead()
+    }
+
+    /// Tickets that were refused because the ledger is full or cannot be used.
+    pub fn ticket_faults(&self) -> u64 {
+        self.tickets.faults()
+    }
+
     /// Certified identity of this relay.
     pub fn id(&self) -> &RelayId {
         &self.id

@@ -495,7 +495,15 @@ pub(crate) fn enacted_validation_fee_payout_runtime_permission_owner(
         binding.ds_asset_id.clone(),
         binding.treasury_account_id.clone(),
     );
-    Ok((transfer.asset == wrapper_ds_asset).then(|| binding.pool_vault_account_id.clone()))
+    let custody = crate::retail_fee::payment_asset(
+        &state_transaction.world,
+        &binding.ds_asset_id,
+        &binding.treasury_account_id,
+    );
+    Ok(
+        (transfer.asset == wrapper_ds_asset || transfer.asset == custody)
+            .then(|| binding.pool_vault_account_id.clone()),
+    )
 }
 
 /// Decode only a recognized runtime permission, retaining its original local refusal.
@@ -1494,11 +1502,13 @@ pub(crate) fn enforce_opaque_deferred_instruction_views<'a>(
         .map_err(|error| admission_rejection(&error))?;
     crate::validation_fee_rewards::reserve_conversion(stx, binding, &offer, output_minor)
         .map_err(rewards_error)?;
+    let debit = crate::retail_fee::payment_asset(
+        &stx.world,
+        &binding.ds_asset_id,
+        &binding.treasury_account_id,
+    );
     stx.world.retail_fee_exempt_payments.push((
-        AssetId::new(
-            binding.ds_asset_id.clone(),
-            binding.treasury_account_id.clone(),
-        ),
+        debit,
         binding.pool_vault_account_id.clone(),
         terms.debit_ds,
     ));

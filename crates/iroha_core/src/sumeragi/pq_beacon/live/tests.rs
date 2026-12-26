@@ -647,10 +647,28 @@ fn exclusive_custody_survives_restart_and_refuses_missing_children() {
     assert!(Custody::acquire(home.retain().unwrap()).is_err());
     drop(first);
     let second = Custody::acquire(home.retain().unwrap()).unwrap();
+    #[cfg(windows)]
+    {
+        // The retained child prevents removal for the lifetime of this operator.
+        let original = second.keys.identity().unwrap();
+        let error = home.open_child("keys").unwrap().remove_empty().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32));
+        second.original().unwrap();
+        assert_eq!(
+            home.open_child("keys").unwrap().identity().unwrap(),
+            original
+        );
+        drop(second);
+    }
     home.open_child("keys").unwrap().remove_empty().unwrap();
-    assert!(second.original().is_err());
-    drop(second);
-    assert!(Custody::acquire(home).is_err());
+    #[cfg(not(windows))]
+    {
+        assert!(second.original().is_err());
+        drop(second);
+    }
+    assert!(!home.path().join("keys").try_exists().unwrap());
+    assert!(Custody::acquire(home.retain().unwrap()).is_err());
+    assert!(!home.path().join("keys").try_exists().unwrap());
 }
 
 #[test]

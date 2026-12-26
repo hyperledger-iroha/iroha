@@ -8,6 +8,7 @@
 //! belongs in this crate. Filesystem/media honesty remains an operating-system assumption.
 //! A separate read-only build-input owner retains Cargo's legitimate initial hardlink count;
 //! it supplies no private-file or installed-program authority and refuses later source changes.
+//! Windows snapshot readers likewise retain an initial link count for caller-verified aliases.
 
 use std::{
     ffi::OsStr,
@@ -25,6 +26,10 @@ mod private_durability;
 #[cfg(windows)]
 pub use private_durability::PrivateDurabilityFile;
 mod build_output;
+#[cfg(windows)]
+mod snapshot_input;
+#[cfg(windows)]
+pub use snapshot_input::RetainedSnapshotInput;
 mod snapshot_removal;
 use snapshot_removal::Removal;
 

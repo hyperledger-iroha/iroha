@@ -2400,6 +2400,7 @@ fn test_inrou_preseed_helper(root: &Path) -> (Option<PathBuf>, Option<String>) {
     );
     (Some(helper), Some(digest))
 }
+#[cfg(not(windows))]
 fn test_inrou_preseed_receipt_output(root: &Path, label: &str) -> PathBuf {
     let directory = root.join(format!("{label}-inrou-qualification"));
     fs::create_dir_all(&directory).expect("create test Inrou qualification directory");
@@ -2474,7 +2475,7 @@ fn qualify_test_inrou_app(
     sync_test_app_manifests(root);
     let receipt_out = test_inrou_preseed_receipt_output(root, label);
     let (inrou_preseed_helper, inrou_preseed_helper_sha256) = test_inrou_preseed_helper(root);
-    InrouAppPreseedArgs {
+    let preseed = InrouAppPreseedArgs {
         manifest: root.join("app_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_targets: test_inrou_preseed_targets(root),
@@ -2488,9 +2489,23 @@ fn qualify_test_inrou_app(
             api_token_file: None,
         },
         timeout_secs: 5,
+    };
+    #[cfg(not(windows))]
+    preseed
+        .run(key_pair)
+        .expect("offline app preseed must produce the exact qualification");
+    #[cfg(windows)]
+    {
+        // Prepare the complete production app artifact set, then supply the same
+        // offline receipt fixture used by Windows service publication tests.
+        let prepared = preseed
+            .prepare(key_pair)
+            .expect("prepare exact app artifacts");
+        let PreseedPreparation::Local(config) = prepared.config else {
+            panic!("fixture must validate the local Inrou operator roster");
+        };
+        publish_test_inrou_qualification(&receipt_out, &config, &prepared.artifacts);
     }
-    .run(key_pair)
-    .expect("offline app preseed must produce the exact qualification");
     receipt_out
 }
 fn test_inrou_preseed_config(
@@ -2581,6 +2596,9 @@ fn app_scaffold_args(
         static_site_dist_dir: None,
         overwrite: false,
     }
+}
+fn write_json<T: JsonSerialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    write_json_files(&[(path.to_path_buf(), json_file_bytes(value)?)])
 }
 fn single_api_fixture(temp_name: &str) -> (PathBuf, AppInitOutput) {
     app_fixture(temp_name, AppInitTemplate::SingleApi)

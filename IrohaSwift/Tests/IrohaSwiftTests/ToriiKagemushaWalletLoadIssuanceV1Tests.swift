@@ -390,7 +390,10 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
             (503, ["Content-Type": "application/x-norito"], Data([1])),
         ]
         for epoch in [false, true] {
-            let oversized = epoch ? 1_048_577 : 262_145
+            let maximum = epoch
+                ? ToriiKagemushaWalletLedgerSelectionV1.epochMaximumBytes
+                : ToriiKagemushaWalletLoadSelectionV1.finalityMaximumBytes
+            let oversized = maximum + 1
             for (status, headers, bytes) in variants + [
                 (200, ["Content-Type": "application/x-norito"], Data(repeating: 1, count: oversized)),
                 (200, ["Content-Type": "application/x-norito", "Content-Length": String(oversized)], Data([1])),

@@ -153,10 +153,7 @@ fn actions_match(
                 || plan.source_asset == plan.destination_asset
                 || plan.amount != bond.amount
                 || (bond.staker != bond.validator
-                    && !matches!(
-                        DelegationTerms::read(&bond.metadata),
-                        Ok(Some(terms)) if terms.covers(&bond.amount)
-                    ))
+                    && !matches!(DelegationTerms::read(&bond.metadata), Ok(Some(_))))
             {
                 return Ok(false);
             }

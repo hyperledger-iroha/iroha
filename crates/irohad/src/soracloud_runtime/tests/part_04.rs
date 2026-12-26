@@ -66,7 +66,7 @@ fn reconcile_once_prunes_cache_buckets_by_authoritative_sequence_and_refreshes_s
         )),
         &canary_asset_bytes,
     )?;
-    let mut config = test_runtime_manager_config(temp_dir.path().to_path_buf());
+    let mut config = test_reconciling_runtime_config(temp_dir.path().to_path_buf());
     config.cache_budgets.bundle_bytes = std::num::NonZeroU64::new(
         u64::try_from(active_bundle_bytes.len().max(canary_bundle_bytes.len()))
             .expect("bundle size fits in u64"),
@@ -214,7 +214,7 @@ fn reconcile_once_prunes_tied_cache_candidates_by_stable_key() -> Result<()> {
     let second_path = journals_root.join(&second_name);
     fs::write(&first_path, &payload)?;
     fs::write(&second_path, &payload)?;
-    let mut config = test_runtime_manager_config(temp_dir.path().to_path_buf());
+    let mut config = test_reconciling_runtime_config(temp_dir.path().to_path_buf());
     config.cache_budgets.journal_bytes =
         std::num::NonZeroU64::new(u64::try_from(payload.len()).expect("payload size fits"))
             .expect("nonzero journal budget");
@@ -250,7 +250,7 @@ fn reconcile_once_hydrates_missing_artifacts_from_committed_sorafs_store() -> Re
     }
     approve_sorafs_manifests(&state, &sorafs_node, &committed_manifests)?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     )
     .with_sorafs_node(sorafs_node);
@@ -491,6 +491,8 @@ fn locally_assigned_inrou_hydration_rejects_remote_only_and_shared_cache_fallbac
     let server = spawn_remote_hydration_fixture(std::slice::from_ref(&remote_fixture))?;
     let provider_cache = test_provider_cache(&server.base_url, provider_id)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
+    #[cfg(windows)]
+    prepare_inrou_projection_directory(temp_dir.path(), &bundle)?;
     let config = test_runtime_manager_config(temp_dir.path().to_path_buf())
         .with_local_host_identity(ALICE_ID.clone(), local_peer_id);
     let snapshot = {
@@ -562,7 +564,7 @@ fn reconcile_once_skips_remote_sorafs_payloads_that_do_not_match_expected_hash()
     let provider_cache = test_provider_cache(&server.base_url, provider_id)?;
     let temp_dir = canonical_runtime_fixture_tempdir()?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     )
     .with_test_remote_stream_token_operator(*state.network_id_ref())
@@ -605,7 +607,7 @@ fn reconcile_once_requires_completed_ingest_for_hash_matched_local_artifacts() -
         committed_manifests.push(ingest_sorafs_payload(&sorafs_node, payload)?);
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     )
     .with_sorafs_node(sorafs_node.clone());
@@ -687,7 +689,7 @@ fn restart_rehydrates_missing_artifacts_from_committed_sorafs_store() -> Result<
     }
     approve_sorafs_manifests(&state, &sorafs_node, &committed_manifests)?;
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     )
     .with_sorafs_node(sorafs_node.clone());
@@ -713,7 +715,7 @@ fn restart_rehydrates_missing_artifacts_from_committed_sorafs_store() -> Result<
     }
     let restarted_manager = Arc::new(
         SoracloudRuntimeManager::new(
-            test_runtime_manager_config(temp_dir.path().to_path_buf()),
+            test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
             Arc::clone(&state),
         )
         .with_sorafs_node(sorafs_node),
@@ -893,7 +895,7 @@ fn execute_local_read_serves_hydrated_asset_with_committed_binding() -> Result<(
         insert_service_runtime_fixture(world, &bundle, runtime);
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -967,7 +969,7 @@ fn execute_local_read_rejects_internal_service_route() -> Result<()> {
         insert_service_runtime_fixture(world, &bundle, runtime);
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -1050,7 +1052,7 @@ fn execute_local_read_runs_query_handler_from_admitted_ivm_bundle() -> Result<()
             );
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;
@@ -1131,7 +1133,7 @@ fn execute_local_read_passes_query_metadata_in_canonical_argument_table() -> Res
         insert_service_runtime_fixture(world, &bundle, runtime);
     }
     let manager = SoracloudRuntimeManager::new(
-        test_runtime_manager_config(temp_dir.path().to_path_buf()),
+        test_reconciling_runtime_config(temp_dir.path().to_path_buf()),
         Arc::clone(&state),
     );
     manager.reconcile_once()?;

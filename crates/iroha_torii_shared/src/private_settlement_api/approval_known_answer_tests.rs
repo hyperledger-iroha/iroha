@@ -396,8 +396,8 @@ fn frozen_audit_approval_known_answer_verifies_and_rejects_altered_and_retired_r
             request.approval.digest().expect("approval digest"),
             "{label}"
         );
-        Signature::try_from_bytes(&attestation.signature)
-            .expect("attestation signature decodes")
+        attestation
+            .signature
             .verify(
                 attestation.body.responder.public_key(),
                 &attestation

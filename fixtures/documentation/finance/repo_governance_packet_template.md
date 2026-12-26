@@ -91,7 +91,7 @@ After open, archive the accepted `RepoAgreement` and exact scoped balances:
 Attach the latest outputs from:
 
 - `cargo test -p iroha_core -- repo_deterministic_lifecycle_proof_matches_fixture`
-- `cargo test --package integration_tests --test repo`
+- `cargo test --package integration_tests --test core_api repo::`
 
 Record file paths + hashes for the log bundles or JUnit XML produced by your CI
 system.

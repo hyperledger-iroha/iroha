@@ -8,27 +8,24 @@ when available) and `crc64_fallback` (portable slicing-by-16 tables) return iden
 
 ## 1) Quick Parity Checks
 
-- Run unit/integration parity tests for Norito:
+- Run the CRC64 parity and property tests in the second Norito integration harness.
 
 ```bash
-cargo test -p norito --test crc64
-cargo test -p norito --test crc64_prop
+cargo test -p norito --test norito_group_02 crc64
 ```
 
-- Force acceleration on a capable CPU (build‑time toggles for maximum speed):
+- To compile for a capable local CPU, select the flags for that architecture.
 
 ```
 # x86_64 (developer build flag for local benches; not node runtime configuration)
-RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo test -p norito --test crc64
-RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo test -p norito --test crc64_prop
+RUSTFLAGS='-C target-feature=+sse4.2,+pclmulqdq' cargo test -p norito --test norito_group_02 crc64
 
 # aarch64 (developer build flag for local benches; not node runtime configuration)
-RUSTFLAGS='-C target-feature=+neon,+aes' cargo test -p norito --test crc64
-RUSTFLAGS='-C target-feature=+neon,+aes' cargo test -p norito --test crc64_prop
+RUSTFLAGS='-C target-feature=+neon,+aes' cargo test -p norito --test norito_group_02 crc64
 ```
 
 Notes:
-- To iterate faster, run a single test: `cargo test -p norito crc64_prop::random_lengths_parity_small -- --nocapture`
+- To iterate faster, run a single test: `cargo test -p norito --test norito_group_02 crc64_prop::random_lengths_parity_small -- --exact --nocapture`
 
 ## 2) Ad‑Hoc Parity (Script Snippet)
 
@@ -91,7 +88,7 @@ Interpreting results:
 
 ## 5) Troubleshooting & Tips
 
-- Long build times: iterate on a single crate/test: `cargo test -p norito --lib` or `--test crc64`.
+- Long build times: iterate on a single crate/test: `cargo test -p norito --lib` or `cargo test -p norito --test norito_group_02 crc64`.
 - Network/offline: use `--offline` to avoid pulling new dependencies.
 - Apple Silicon: ensure your target is `aarch64-apple-darwin`.
 - Determinism: the checksum implementation is stable across platforms; parity tests enforce this in CI.

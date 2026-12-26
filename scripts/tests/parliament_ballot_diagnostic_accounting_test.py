@@ -106,6 +106,26 @@ def test_refusal_is_separate_from_malformed_and_context_is_never_stringified_twi
         assert result[flag] is False
 
 
+def test_network_marker_borrows_static_text_until_the_codec_formats_it():
+    result = model.report()
+    for source in ("ballot.rs", "context.rs"):
+        assert "pub network_id: NetworkId," in (model.ROOT / model.BALLOT / source).read_text()
+    network = (model.ROOT / "crates/iroha_data_model/src/id.rs").read_text()
+    assert "<HashOf<BlockHeader> as norito::core::DeserializePayload<'a>>::try_deserialize(" in network
+    digest = (model.ROOT / "crates/iroha_crypto/src/hash.rs").read_text()
+    assert "<Hash as norito::core::DeserializePayload>::try_deserialize(" in digest
+    assert "Self::decode_archived(archived)" in digest
+    assert 'Error::InvalidValue {\n            context: "hash lsb",' in digest
+    core = (model.ROOT / "crates/norito/src/core.rs").read_text()
+    assert '#[error("invalid {context}")]\n    InvalidValue {' in core
+    assert model.NETWORK_MARKER_ERROR == "invalid hash lsb"
+    assert result["context"]["invalid_network_marker"] == model.storage("invalid hash lsb")
+    envelope = result["envelope"]["invalid_network_marker"]
+    assert envelope["formatted_bytes_in_order"] == [16, 47]
+    assert envelope["peak_requested_bytes_upper"] == 32 + 94 + 47
+    assert envelope["peak_buddy_bytes_upper"] == 64 + 128 + 64
+
+
 def test_numeric_fields_charge_both_strings_only_for_the_malformed_envelope():
     result = model.report()
     widths = {"UnsupportedVersion": 38, "UnsupportedMinorVersion": 52, "DecodeFlagsMismatch": 48,
@@ -130,7 +150,110 @@ def test_numeric_fields_charge_both_strings_only_for_the_malformed_envelope():
     assert result["envelope"]["decode_unavailable"]["peak_buffers_upper"] == 0
 
 
-@pytest.mark.parametrize("relative", model.SOURCES)
+def test_owned_diagnostics_follow_the_archived_choice_and_bond_paths():
+    core = (model.ROOT / "crates/norito/src/core.rs").read_text()
+    assert '#[error("{0}")]\n    Message(String),' in core
+    assert "T::try_deserialize(borrowed_archived_marker::<T>(field))?" in core
+    derive = (model.ROOT / "crates/norito_derive/src/binary_decode.rs").read_text()
+    assert "norito::core::decode_context_field_canonical::<#ty>" in derive
+    assert f'Error::Message("{model.LITERAL_MESSAGES[model.ENUM_MESSAGE]}".into())' in derive
+    ballot = model.ROOT / model.BALLOT
+    assert "pub vote: BallotChoiceV1," in (ballot / "ballot.rs").read_text()
+    assert "pub policy: FrozenBallotPolicyV1," in (ballot / "context.rs").read_text()
+    policy = (ballot / "policy.rs").read_text()
+    assert "pub sortition_policy: FrozenSortitionPolicyV1," in policy
+    assert "pub minimum_citizenship_bond: Quantity," in policy
+    bigint = (model.ROOT / "crates/iroha_primitives/src/bigint.rs").read_text()
+    for key, message in model.LITERAL_MESSAGES.items():
+        if key != model.ENUM_MESSAGE:
+            assert f'Error::Message("{message}".into())' in bigint
+    assert f'#[error("{model.BIGINT_NONCANONICAL}")]\n    NonCanonical,' in bigint
+    assert "Error::Message(BigIntError::NonCanonical.to_string())" in bigint
+    numeric = (model.ROOT / "crates/iroha_primitives/src/numeric.rs").read_text()
+    for variant, (prefix, detail) in model.FORMATTED_MESSAGES.items():
+        assert f'#[error("{detail}")]\n    {variant},' in numeric
+        if variant == "NegativeQuantity":
+            archived = numeric.split("DeserializePayload<'a> for Quantity {", 1)[1].split("impl<'a>", 1)[0]
+            assert f'Error::Message(format!("{prefix}{{error}}"))' in archived
+        else:
+            assert f'Error::Message(format!("{prefix}{{err}}"))' in numeric
+
+
+def test_enum_message_drops_before_the_block_checker_constructs_its_reason():
+    report = model.report()
+    envelope = report["envelope"]["owned_messages"]
+    assert envelope.keys() == {"InvalidEnumDiscriminant"}
+    assert envelope[model.ENUM_MESSAGE] == {
+        "formatted_bytes_in_order": [25, 25, 56],
+        # The first 25-byte allocation is retired before the last two
+        # buffers can overlap. Its allocation still counts cumulatively.
+        "peak_requested_bytes_upper": 50 + 112 + 56,
+        "peak_buddy_bytes_upper": 64 + 128 + 64,
+        "peak_buffers_upper": 3,
+        "allocation_requests_upper": 8,
+        "cumulative_requested_bytes_upper": 25 + (50 + 25 + 12) + (112 + 56 + 28 + 14),
+        "cumulative_buddy_bytes_upper": 7 * 64 + 128,
+    }
+    context = report["context"]["owned_messages"][model.ENUM_MESSAGE]
+    assert context["formatted_bytes_in_order"] == [25, 25]
+    assert context["peak_requested_bytes_upper"] == 25 + 50 + 25
+    assert context["allocation_requests_upper"] == 4
+    assert context["cumulative_buddy_bytes_upper"] == 4 * 64
+
+
+def test_bond_decode_accounts_for_the_owned_error_and_its_copy_only():
+    rows = model.report()["context"]["owned_messages"]
+    widths = {
+        "BigIntLengthOverflow": 15, "BigIntBufferTooShort": 16, "BigIntInvalid": 14,
+        "BigIntNonCanonical": 51, "MantissaTooLarge": 47, "ScaleTooLarge": 44,
+        "NonCanonical": 70, "NegativeQuantity": 45,
+    }
+    assert rows.keys() == {model.ENUM_MESSAGE, *widths}
+    for name, size in widths.items():
+        assert rows[name]["formatted_bytes_in_order"] == [size, size]
+        assert rows[name]["peak_buffers_upper"] == 3
+        with pytest.raises(ValueError, match="no numeric bond"):
+            model.message_storage(name, envelope=True)
+    assert rows["BigIntBufferTooShort"]["peak_requested_bytes_upper"] == 16 + 32 + 16
+    assert rows["BigIntNonCanonical"]["peak_requested_bytes_upper"] == 102 + 102 + 51
+    assert rows["NonCanonical"] == {
+        "formatted_bytes_in_order": [70, 70],
+        "peak_requested_bytes_upper": 140 + 140 + 70,
+        "peak_buddy_bytes_upper": 256 + 256 + 128,
+        "peak_buffers_upper": 3,
+        "allocation_requests_upper": 8,
+        "cumulative_requested_bytes_upper": (140 + 70 + 35) + (140 + 70 + 35 + 17 + 8),
+        "cumulative_buddy_bytes_upper": (256 + 128 + 64) + (256 + 128 + 64 * 3),
+    }
+
+
+def test_message_preallocation_covers_every_forward_growth_sequence(monkeypatch):
+    # The code in format_inner doubles the literal length to start.
+    # Any split can force a new capacity when the next write crosses it.
+    def possible(path, width):
+        if path[-1] >= width:
+            yield path
+        else:
+            for n in {max(path[-1] * 2, end) for end in range(path[-1] + 1, width + 1)}:
+                yield from possible([*path, n], width)
+
+    for name, (prefix, detail) in model.FORMATTED_MESSAGES.items():
+        size = len((prefix + detail).encode())
+        copy = model.storage("x" * size)
+        combined = model.message_storage(name, envelope=False)
+        for path in possible([2 * len(prefix)], size):
+            assert len(path) + copy["allocation_requests_upper"] <= combined["allocation_requests_upper"]
+            assert sum(path) + copy["cumulative_requested_bytes_upper"] <= combined["cumulative_requested_bytes_upper"]
+            assert path[-1] + copy["peak_requested_bytes_upper"] <= combined["peak_requested_bytes_upper"]
+    with pytest.raises(ValueError, match="unknown diagnostic"):
+        model.message_storage("unknown", envelope=False)
+    monkeypatch.setitem(model.FORMATTED_MESSAGES, "BadPrefix", ("unreviewed: ", "x"))
+    with pytest.raises(ValueError, match="format capacity"):
+        model.message_storage("BadPrefix", envelope=False)
+
+
+@pytest.mark.parametrize("relative", model.SOURCES + model.MESSAGE_SOURCES
+                         + tuple(model.NETWORK_INPUTS) + tuple(model.REFUSAL_INPUTS))
 def test_edited_sources_refuse_before_report(monkeypatch, relative):
     original = Path.read_bytes
     target = model.ROOT / relative
@@ -139,7 +262,8 @@ def test_edited_sources_refuse_before_report(monkeypatch, relative):
         model.report()
 
 
-@pytest.mark.parametrize("name", ["thiserror", "thiserror-impl", "iroha_data_model", "norito", "macro_edge"])
+@pytest.mark.parametrize("name", ["thiserror", "thiserror-impl", "iroha_data_model",
+                                  "iroha_primitives", "norito", "macro_edge"])
 def test_display_dependencies_are_bound(monkeypatch, name):
     read = model.tomllib.load
 
@@ -159,10 +283,68 @@ def test_display_dependencies_are_bound(monkeypatch, name):
         model.source_inventory(model.ROOT)
 
 
+def test_failure_placement_charges_one_decode_and_its_overlapping_buffers():
+    result = model.report()
+    placement = result["failure_placement"]
+    assert not placement["all_inputs_proved"]
+    assert placement["typed_local_refusal"]["additional_heap_requests"] == 0
+    assert placement["typed_local_refusal"]["existing_counter_owners_retained_upper"] == 1
+    assert placement["prefix_bytes"] == 20 << 20 and placement["bin_bytes"] == 256 << 10
+    assert placement["context_owners"]["count_pairs"] == 511_456
+    assert placement["including_ordinary_phases"] == {
+        "named_simultaneous_owners_upper": 17,
+        "additional_live_bins_available": 63,
+    }
+    assert placement["stages"] == {
+        "context": {
+            "alternatives": 30, "requested_upper_bytes": 586224 + 350,
+            "buddy_upper_bytes": 704960 + 640, "simultaneous_owner_count_upper": 10 + 3,
+            "additional_live_bins_available_at_failure": 67,
+        },
+        "envelope": {
+            "alternatives": 27, "requested_upper_bytes": 1015562 + 543,
+            "buddy_upper_bytes": 1052160 + 640, "simultaneous_owner_count_upper": 14 + 3,
+            "additional_live_bins_available_at_failure": 63,
+        },
+    }
+
+
+def test_failure_placement_rejects_an_oversized_owner_or_excessive_overlap():
+    result = model.report()
+    store = model.workspace
+    phases = store.canonical_phases(store.typed_retained(model.ROOT), store.wire.report(model.ROOT))
+    row = result["context"]["owned_messages"]["NonCanonical"]
+    row["peak_buffers_upper"] = 70
+    placement = model.decode_failure_placement(phases, result)
+    assert placement["including_ordinary_phases"]["additional_live_bins_available"] == 0
+    row["peak_buffers_upper"] += 1
+    with pytest.raises(ValueError, match="insufficient frontend bins"):
+        model.decode_failure_placement(phases, result)
+    row["peak_buffers_upper"] = 1
+    row["peak_buddy_bytes_upper"] = 1 << 19
+    with pytest.raises(ValueError, match="exceeds one frontend bin"):
+        model.decode_failure_placement(phases, result)
+    result["context"]["decode_unavailable"] = model.storage("local refusal")
+    with pytest.raises(ValueError, match="local refusal unexpectedly formatted"):
+        model.decode_failure_placement(phases, result)
+    result = model.report()
+    phases["phases"]["vote_message"]["including_prevalidation"]["simultaneous_owner_count_upper"] = 81
+    with pytest.raises(ValueError, match="ordinary path"):
+        model.decode_failure_placement(phases, result)
+
+
+def test_failure_placement_refuses_an_unreviewed_worker(monkeypatch):
+    monkeypatch.setattr(model.workspace, "REVIEWED", "0" * 64)
+    with pytest.raises(ValueError, match="context owner source changed"):
+        model.report()
+
+
 def test_cli_strict_failure_preserves_partial_report(tmp_path, capsys):
     assert model.main([]) == 0
     standard = capsys.readouterr().out
-    assert json.loads(standard) == model.report()
+    certificate = model.context_owners.workspace_certificate(None)
+    assert certificate["complete_workspace_certificate"] is False
+    assert json.loads(standard) == {**model.report(), **certificate}
     receipt = tmp_path / "receipt.json"
     assert model.main(["--output", str(receipt), "--require-complete"]) == 1
     assert receipt.read_text() == standard

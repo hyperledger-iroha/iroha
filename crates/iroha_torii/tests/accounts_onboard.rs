@@ -152,9 +152,7 @@ fn build_onboarding_test_context_at(
     onboarding_signer_seed: u8,
     anchor_time: Duration,
 ) -> OnboardingTestContext {
-    let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
-    let data_dir = tempfile::tempdir().expect("create isolated onboarding Torii data directory");
-    cfg.torii.sorafs_storage.data_dir = data_dir.path().join("sorafs");
+    let (mut cfg, data_dir) = crate::account_router_config();
     let _kura = Kura::blank_kura_for_testing();
     let _query = LiveQueryStore::start_test();
     let validator_keys: Vec<_> = (0xD2..=0xD5)

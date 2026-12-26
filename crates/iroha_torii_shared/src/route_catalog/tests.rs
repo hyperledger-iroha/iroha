@@ -120,12 +120,18 @@ mod tests {
             AuthenticationPolicy::CanonicalAccountSignature
         );
         assert!(route.requires_private_no_store());
-        assert_eq!(route.feature_gate(), FeatureGate::Feature("app_api"));
+        assert_eq!(route.feature_gate(), FeatureGate::Always);
         assert_eq!(route.projections(), RouteProjections::OPENAPI_AND_SDK);
         assert!(!route.projections().mcp());
         assert!(route.cors_options());
         assert!(contracts_and_verification_keys::ROUTES.contains(&route));
         assert!(CATALOGED_ROUTES.contains(&route));
+        let catalog = RouteCatalog::new(CATALOGED_ROUTES);
+        for projection in [CatalogProjection::Mounted, CatalogProjection::OpenApi] {
+            let minimal = catalog.project(projection, EnabledFeatures::none());
+            assert!(minimal.contains(&&route));
+            assert!(!minimal.contains(&&contracts_and_verification_keys::MULTISIG_SPEC_POST));
+        }
     }
     #[test]
     fn reserve_policy_proof_is_an_account_authenticated_private_read() {

@@ -20,8 +20,9 @@ describes the operation of an exit.
 **State.** Client and relay open no shipping QUIC connection until the
 [transport is qualified](soranet/transport_qualification.md). `install-check` and
 `connect` of the Linux controller report that before they do anything else. No
-shipping client uses the strict constant-rate transport. The tests that need a
-privileged Linux host, listed at the end, have not been run.
+shipping client uses the strict constant-rate transport. The tests that need Linux,
+listed at the end, have passed in a virtual machine. They have not been run on a host
+in service or between two hosts.
 
 ## What the parties learn
 
@@ -52,7 +53,10 @@ the VPN alone for them.
   software installs. A DHCP server of the local network can add such routes with
   option 121 and so redirect chosen destinations.
 - **Policy routing rules** of other software are consulted before the routes of
-  the VPN.
+  the VPN. `connect` refuses a full tunnel while such a rule leads to the relay, as
+  the one of another VPN such as `wg-quick` does: each of the two would carry the
+  packets of the other one, and nothing would arrive. The controller does not notice
+  another VPN that starts later.
 - **During `connect`** the host still uses its own routes until those of the VPN are
   in place. A `connect` that replaces a session first undoes the old one.
 - **After a crash of the supervisor** the routes keep blocking, but the interface
@@ -62,6 +66,13 @@ the VPN alone for them.
   to it. `connect` refuses a host whose `/etc/resolv.conf` names another server than
   its stub, but the file can change during a session, and a program can ask a server
   of its own choice. One in the local network is reachable.
+- **Search domains of another network.** systemd-resolved sends a name to the
+  interface with the most specific matching domain. If the local network announces the
+  search domain `com`, its name server gets every query below `com`, outside the
+  tunnel. Single-label names are also asked in the local network with LLMNR. A user who
+  does not trust the local network must ignore its domains and name servers, for
+  example with `UseDomains=no` in systemd-networkd or `ipv4.ignore-auto-dns` and
+  `ipv6.ignore-auto-dns` in NetworkManager.
 - **Removed routes.** If other software removes routes of the VPN, traffic can leave
   until the next [check](#changes-of-the-host), at most about 5 seconds later. After a
   session has failed, nothing checks the routes any more.
@@ -71,7 +82,10 @@ the VPN alone for them.
 1. The client asks Torii for a quote (`POST /v1/vpn/quotes`). The operator key signs
    the relay, its transport identities, the tariff, the routes, the name servers, the
    tunnel addresses, the metering key of the client and the expiry. Torii keeps no
-   state for a quote.
+   state for a quote. It refuses a quote while the client has a lease that the ledger
+   could not release yet, and it avoids address slots in use, because a refused opening
+   still costs the network fee. A quote is valid from five seconds before its
+   signature, since the time of a block can be behind the clock of Torii.
 2. The client submits the returned `OpenVpnLeaseEscrow` instruction. The ledger
    moves the lease fee in XOR into the custody account of that lease. A client has
    at most one active lease, and every active lease has its own address slot.
@@ -330,11 +344,18 @@ that is older than 60 seconds or was used before, also after a restart.
 - At the end of a session the backend deletes the connection-tracking entries of
   its addresses. A late answer cannot reach the next client with that address.
 - It changes the forwarding settings of the host once, records the previous values,
-  and restores them when it stops or after a crash at the next start. It does not
-  know whether another program has come to depend on forwarding in the meantime.
-- One client address can have 512 connections at a time. The kernel would otherwise
-  let one client fill the connection table of the host. New connections above the
-  limit are dropped.
+  and restores them when it stops or after a crash at the next start. The kernel
+  changes `net.ipv4.conf.all.accept_redirects` together with IPv4 forwarding, so that
+  value is restored too. The backend does not know whether another program has come to
+  depend on forwarding in the meantime.
+- Every minute it checks that its firewall chains, the forwarding settings and the default
+  interfaces are still those of its start. If another program has changed them, it ends with an
+  error that names the change, because only a new start sets up the host again.
+- One client address can have 512 connections at a time, and it can open 512 at once
+  and 16 per second after that. The kernel would otherwise let one client fill the
+  connection table of the host, also with closed connections, which stay there for two
+  minutes. The first packets of further connections are dropped. An answered UDP
+  exchange, for example a name query, counts as open for 30 seconds or longer.
 - It serves 128 sessions at once.
 
 ## Linux controller
@@ -400,7 +421,8 @@ status says so. The name servers belong to the interface and disappear with it.
 `/run/systemd/resolve/stub-resolv.conf`.
 
 An exempt route uses the router of the host as the host does. That includes a router
-outside the networks of its interface (`onlink`) and an IPv6 router for IPv4.
+outside the networks of its interface (`onlink`), an IPv6 router for IPv4, and the
+source address that the host's own route names (`src`).
 
 The controller checks its routes every 5 seconds, and at once when the circuit is lost
 or comes back:
@@ -409,8 +431,8 @@ or comes back:
   as failed.
 - Missing exempt routes are added again. While there is no circuit, they also follow
   the host to another network. The status names a problem, and the networks concerned
-  stay blocked until a later check succeeds. This does not work if another tunnel
-  reaches the relay through its own policy routing rules.
+  stay blocked until a later check succeeds. This does not work for a tunnel to some
+  networks only whose relay is reached through the policy routing rules of another one.
 
 ### State and repair
 
@@ -475,23 +497,20 @@ and the commands of the exit host are simulated. The Linux controller takes no p
 ## Linux checks
 
 The other tests run on every Unix, with a simulated host. The following ones need a
-Linux kernel and have not been run. Never run the privileged ones on a host whose
-network matters.
+Linux kernel. They have passed on Debian 13 (arm64) in a virtual machine, the privileged
+ones in a network namespace of their own. That is no evidence for a real network
+interface or a real path. Never run the privileged ones on a host whose network matters.
 
 | What | Command |
 |---|---|
 | Processes, messages between them, and the system-call filter | `cargo test -p sora-vpn-helper` |
 | Rights of the worker, also one that root has made inheritable, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored privilege` |
 | Children of system programs, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored command` |
-| Interface of the client, also a persistent one, as root | `unshare --net cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored tun` |
+| Interface of the client, also a persistent one, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored tun` in a network and mount namespace of its own, with `/sys` mounted there again |
+| Routes of a whole session with three kinds of router: preparation, `ip route flush`, roaming, a crash and the clean-up, as root | `cargo test -p sora-vpn-helper --bin sora-vpn-controller -- --ignored kernel` in the same way |
 | Interface, firewall, limit of connections and flows of the exit | `sudo -E unshare --net cargo test -p sora-vpn-backend --lib -- --ignored` |
 
 No test exists yet for a `connect` of the installed program, a complete session between
-two hosts, or the routes and name servers of a real host. The last one has to include:
+two hosts, or the name servers of a real host. Still to check there:
 
-- a router that is `onlink`, and an IPv6 router for IPv4: `ip route` must accept, list
-  and delete the exempt route as the controller writes it, with the protocol number 222;
-- `ip route flush` during a session, after which the routes must be back;
-- `install-check` with the `/etc/resolv.conf` of the common distributions; and
-- a client of the exit that opens and closes many short connections, which must not
-  reach the limit of 512.
+- `install-check` with the `/etc/resolv.conf` of the common distributions.
