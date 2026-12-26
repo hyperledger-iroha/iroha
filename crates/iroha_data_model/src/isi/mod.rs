@@ -488,6 +488,7 @@ impl_direct_instruction_box!(crate::isi::soracloud::RollbackSoracloudModelWeight
 impl_direct_instruction_box!(crate::isi::soracloud::RegisterSoracloudUploadedModelBundle);
 impl_direct_instruction_box!(crate::isi::soracloud::FinalizeSoracloudUploadedModelBundle);
 impl_direct_instruction_box!(crate::isi::soracloud::AdvanceSoracloudRollout);
+impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudRuntimeState);
 impl_direct_instruction_box!(crate::isi::soracloud::SetSoracloudInrouReplicaRuntimeState);
 impl_direct_instruction_box!(crate::isi::soracloud::ClearSoracloudInrouReplicaRuntimeState);
 impl_direct_instruction_box!(crate::isi::soracloud::ReportSoracloudServiceLeaseUsage);
@@ -3466,7 +3467,8 @@ pub mod prelude {
             MutateSoracloudState, RecordSoracloudAgentAutonomyExecution,
             RecordSoracloudDecryptionRequest, RecordSoracloudMailboxMessage,
             RecordSoracloudRuntimeReceipt, ReportSoracloudServiceLeaseUsage,
-            RollbackSoracloudService, RunSoracloudFheJob, UpgradeSoracloudService,
+            RollbackSoracloudService, RunSoracloudFheJob, SetSoracloudRuntimeState,
+            UpgradeSoracloudService,
         },
         soradns::{
             AddReleaseSigner, PublishDirectory, RemoveReleaseSigner, RevokeResolver,
