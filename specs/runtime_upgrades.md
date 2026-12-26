@@ -303,7 +303,7 @@ The [successor instruction](runtime_successor_instruction_layouts.tsv) and
 [storage](runtime_successor_storage_layouts.tsv) evidence files are test inputs.
 They neither change the frozen captures nor authorize transitions. The candidate
 covers 29 of the [36 storage positions changed for fresh genesis](runtime_pq_genesis_storage_layouts.md).
-The seven staking and epoch changes are outside this migration. Before declaring live
+The seven staking, epoch and AMX positions are outside this migration. Before declaring live
 support, bind the typed codecs to both the dispatch and State owners, including
 snapshot restoration and historical replay, and qualify the entire composition.
 

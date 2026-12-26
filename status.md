@@ -44,7 +44,7 @@ has distinct wire contracts for 19 instructions and bounded migration programs
 for 16 keys and 13 values across 27 tables. Live activation still requires
 selection-bound instruction dispatch, typed State owners, snapshots and replay.
 The live registry and storage guards still require qualification. The seven
-[staking and epoch changes](specs/runtime_pq_genesis_storage_layouts.tsv) apply
+[staking, epoch and AMX changes](specs/runtime_pq_genesis_storage_layouts.tsv) apply
 only to fresh genesis. Parliament activation on a disposable network does
 not qualify migration of retained State.
 
