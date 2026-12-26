@@ -1,0 +1,42 @@
+name: Swift simulator bridge
+
+# Checks the local Debug simulator tooling. It does not build the native bridge
+# or qualify an artifact; mobile_sdk_artifacts.yml owns both.
+on:
+  pull_request:
+    branches: [main, optimizations]
+    paths:
+      - ".github/workflows/swift_simulator_bridge.yml"
+      - "IrohaSwift/Package.swift"
+      - "IrohaSwift/Sources/IrohaSwift/NativeBridge.swift"
+      - "crates/connect_norito_bridge/include/**"
+      - "crates/connect_norito_bridge/module.modulemap.template"
+      - "scripts/build_norito_simulator.sh"
+      - "scripts/norito_simulator_common.sh"
+      - "scripts/norito_simulator_provenance.py"
+      - "scripts/with_norito_simulator.sh"
+      - "scripts/tests/swift_simulator_debug_test.py"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  simulator-bridge:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Shell syntax
+        run: |
+          bash -n scripts/build_norito_simulator.sh
+          bash -n scripts/norito_simulator_common.sh
+          bash -n scripts/with_norito_simulator.sh
+      - name: Provenance, package selector and platform guards
+        run: python3 -I -S -B scripts/tests/swift_simulator_debug_test.py

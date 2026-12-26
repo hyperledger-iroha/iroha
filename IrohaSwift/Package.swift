@@ -137,9 +137,21 @@ func canonicalExistingFilesystemPath(_ path: String) -> String? {
     }
 }
 
+// A local Debug simulator archive is never a release, device, or host input.
+let simulatorSetting = ProcessInfo.processInfo.environment["MOBILE_SDK_IOS_SIMULATOR_DEBUG"]
+guard simulatorSetting == nil || simulatorSetting == "0" || simulatorSetting == "1" else {
+    fatalError("error: MOBILE_SDK_IOS_SIMULATOR_DEBUG must be 0 or 1.")
+}
+let simulatorDebug = simulatorSetting == "1"
 let bridgeAbsolutePath: URL
 let bridgeTargetPath: String
-if let configuredArtifactDirectory = selectedArtifactDirectory {
+if simulatorDebug {
+    guard !requireExternalArtifact, selectedArtifactDirectory == nil else {
+        fatalError("error: simulator Debug cannot be combined with another bridge selector.")
+    }
+    bridgeTargetPath = "../target/norito-simulator/NoritoBridge.xcframework"
+    bridgeAbsolutePath = repositoryDirectory.appendingPathComponent("target/norito-simulator/NoritoBridge.xcframework")
+} else if let configuredArtifactDirectory = selectedArtifactDirectory {
     guard configuredArtifactDirectory.hasPrefix("/") else {
         fatalError("error: MOBILE_SDK_APPLE_ARTIFACT_DIR must be an absolute path.")
     }
@@ -450,6 +462,9 @@ func validateLocalUnitArtifact(
 
 func validateBridgeArtifact(at artifactRoot: URL) -> String? {
     guard FileManager.default.fileExists(atPath: artifactRoot.path) else {
+        if simulatorDebug {
+            return "error: run scripts/build_norito_simulator.sh before opting into the Debug simulator bridge."
+        }
         return """
         error: NoritoBridge.xcframework is required at \(artifactRoot.path). \
         Set MOBILE_SDK_APPLE_ARTIFACT_DIR to the external directory containing \
@@ -495,6 +510,41 @@ func validateBridgeArtifact(at artifactRoot: URL) -> String? {
         let bridgeAbiVersion = manifest["native_bridge_abi_version"] as? Int
     else {
         return "error: NoritoBridge.xcframework is missing readable ABI-bound artifact metadata."
+    }
+    if simulatorDebug {
+        #if os(macOS)
+        let slice = artifactRoot.appendingPathComponent("ios-arm64-simulator")
+        let headers = slice.appendingPathComponent("Headers")
+        let source = repositoryDirectory.appendingPathComponent("crates/connect_norito_bridge/include")
+        let moduleMap = repositoryDirectory
+            .appendingPathComponent("crates/connect_norito_bridge/module.modulemap.template")
+        guard let expectedMap = localUnitSHA256(moduleMap),
+            localUnitSHA256(headers.appendingPathComponent("module.modulemap")) == expectedMap
+        else { return "error: missing or mismatched simulator module map. Run scripts/build_norito_simulator.sh." }
+        guard bridgeAbiVersion == requiredBridgeAbiVersion,
+            manifest["artifact_scope"] as? String == "local-ios-simulator-debug",
+            let commit = deviceDemoSourceCommit(), manifest["source_commit"] as? String == commit,
+            dictionary["CFBundlePackageType"] as? String == "XFWK",
+            dictionary["XCFrameworkFormatVersion"] as? String == "1.0",
+            libraries.count == 1, let library = libraries.first,
+            library["LibraryIdentifier"] as? String == "ios-arm64-simulator",
+            library["SupportedPlatform"] as? String == "ios",
+            library["SupportedPlatformVariant"] as? String == "simulator",
+            library["SupportedArchitectures"] as? [String] == ["arm64"],
+            library["LibraryPath"] as? String == "libNoritoBridge.a",
+            library["BinaryPath"] as? String == "libNoritoBridge.a",
+            library["HeadersPath"] as? String == "Headers",
+            let digest = localUnitSHA256(slice.appendingPathComponent("libNoritoBridge.a")),
+            manifest["archive_sha256"] as? String == digest,
+            ["NoritoBridge.h", "connect_norito_bridge.h"].allSatisfy({ name in
+                guard let expected = localUnitSHA256(source.appendingPathComponent(name)) else { return false }
+                return localUnitSHA256(headers.appendingPathComponent(name)) == expected
+            })
+        else { return "error: rebuild the matching Debug simulator bridge with scripts/build_norito_simulator.sh." }
+        return nil
+        #else
+        return "error: simulator builds require a macOS host."
+        #endif
     }
     if configuredDeviceDemoArtifactDirectory != nil {
         #if os(macOS)
@@ -587,6 +637,10 @@ var swiftSettings: [SwiftSetting] = [
     .define("IROHASWIFT_BRIDGE_REQUIRED"),
     .define("IROHASWIFT_BRIDGE_PRESENT")
 ]
+if simulatorDebug {
+    swiftSettings.append(.define("IROHASWIFT_SIMULATOR_ARTIFACT"))
+    swiftSettings.append(.define("IROHASWIFT_SIMULATOR_DEBUG", .when(configuration: .debug)))
+}
 if configuredDeviceDemoArtifactDirectory != nil {
     swiftSettings.append(.define("IROHASWIFT_DEVICE_DEMO_ARTIFACT"))
     swiftSettings.append(.define("IROHASWIFT_DEVICE_DEMO_DEBUG", .when(configuration: .debug)))

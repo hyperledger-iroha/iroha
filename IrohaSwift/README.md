@@ -608,6 +608,44 @@ package them. The validator, Swift pin projector, and archive owner require the
 same explicit `--lockfile-path`; omitted, symbolic, source-contained alternate,
 and unreviewed external selections are rejected.
 
+For local Debug tests on an Apple Silicon iOS Simulator, select the application's
+public wallet runtime authority and signer as described below. Install the pinned
+Rust toolchain with the `aarch64-apple-ios-sim` target and populate the offline
+Cargo cache. Run from the Iroha repository root.
+
+```bash
+scripts/build_norito_simulator.sh
+scripts/with_norito_simulator.sh  # recheck the existing artifact without building
+```
+
+Run each local simulator build through the wrapper. It preserves the caller's
+working directory and passes all arguments through to the command. For example,
+from a sibling application checkout, run
+
+```bash
+../iroha/scripts/with_norito_simulator.sh xcodebuild test -workspace App.xcworkspace \
+    -scheme App -destination 'platform=iOS Simulator,name=iPhone 16e'
+```
+
+Several wrapper commands can use the same bridge at once. A rebuild takes
+exclusive access before Cargo starts and keeps it through the final checks.
+If another command holds an incompatible lock, retry when it finishes. A
+failed preflight restores the previous framework, or removes the rejected
+framework on a first build.
+
+The wrapper sets `MOBILE_SDK_IOS_SIMULATOR_DEBUG=1` and evaluates the ordinary
+manifest with `--manifest-cache none` before starting the command. Setting the
+variable alone can reuse a cached manifest after the checkout or files change.
+The manifest checks the source commit, ABI, simulator slice, module map, headers
+and archive checksum under `target/norito-simulator`. The wrapper then compares
+every native source, the lockfile and the wallet selection with those recorded
+when the bridge was built, including uncommitted edits, and names what changed.
+Run `scripts/build_norito_simulator.sh` again if the wrapper rejects the bridge.
+Rebuild after switching commits, even if only Swift files changed. Uncommitted
+Swift-only edits can reuse the archive. If a wallet variable is unset, the wrapper prints
+the value compiled into the bridge. Keep the selector unset for device, macOS,
+Release and external artifact builds. This path does not qualify release artifacts.
+
 For integration inside this checkout, set the application's independently selected
 `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
 `MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` public signer configuration.
