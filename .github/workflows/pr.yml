@@ -3,7 +3,7 @@ name: Pull Request CI
 on:
   pull_request:
     branches: [main]
-    paths_ignore:
+    paths-ignore:
       - ".github/workflows/publish*"
       - ".github/workflows/ci_image.yml"
       - "Dockerfile*"
@@ -14,45 +14,29 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  IROHA_CLI_DIR: "/__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}/test"
-  DEFAULTS_DIR: defaults
-  WASM_TARGET_DIR: wasm/target/prebuilt
   TEST_NETWORK_TMP_DIR: /tmp
   NEXTEST_PROFILE: ci
 
 jobs:
   pre_build:
     runs-on: ubuntu-latest
-    container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      # FIXME: it caches well for binaries build, but seems to ignore wasm32 target
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
-          workspaces: ".\n./wasm -> wasm32-unknown-unknown"
-      - name: Build binaries (irohad, iroha, kagami) (release)
+      - name: Build release binaries
         run: |
-          cargo build --release --bin irohad --bin iroha --bin kagami
-          mkdir target/release/pre_build
-          mv target/release/irohad target/release/iroha target/release/kagami target/release/pre_build
+          cargo build --release -p irohad -p iroha_cli -p iroha_kagami --bin iroha3d --bin iroha --bin kagami
+          mkdir -p target/release/pre_build
+          cp Cargo.lock target/release/pre_build/
+          mv target/release/{iroha3d,iroha,kagami} target/release/pre_build/
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
           name: bins
           path: target/release/pre_build
-          retention-days: 1
-      - name: Build WASMs
-        env:
-          BIN_KAGAMI: target/release/pre_build/kagami
-        run: ./scripts/build_wasm.sh
-      - name: Upload WASMs
-        uses: actions/upload-artifact@v4
-        with:
-          name: wasm
-          path: ${{ env.WASM_TARGET_DIR }}
           retention-days: 1
 
   consistency:
@@ -82,19 +66,12 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache: "false"
-          toolchain: "nightly-2025-05-08"
-          target: "wasm32-unknown-unknown"
           components: "rustfmt"
       - name: Format
-        run: cargo fmt --all -- --check
-      - name: Format (wasm)
-        working-directory: wasm
         run: cargo fmt --all -- --check
 
   norito_rpc_verify:
     runs-on: ubuntu-latest
-    container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -155,7 +132,7 @@ jobs:
     needs: pre_build
     env:
       LLVM_PROFILE_FILE_NAME: "iroha-%p-%m.profraw"
-      TEST_NETWORK_BIN_IROHAD: bins/irohad
+      TEST_NETWORK_BIN_IROHAD: bins/iroha3d
       TEST_NETWORK_BIN_IROHA: bins/iroha
     steps:
       - uses: actions/checkout@v4
@@ -164,22 +141,15 @@ jobs:
           cache-on-failure: "true"
       - uses: taiki-e/install-action@nextest
       - uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Download WASMs
-        uses: actions/download-artifact@v4
-        with:
-          name: wasm
-          path: ${{ env.WASM_TARGET_DIR }}
-      - name: Move WASM libs
-        run: |
-          mv ${{ env.WASM_TARGET_DIR }}/libs ${{ env.DEFAULTS_DIR }}/libs
-          mv ${{ env.DEFAULTS_DIR }}/libs/default_executor.wasm ${{ env.DEFAULTS_DIR }}/executor.wasm
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
           name: bins
           path: bins
-      - name: Make binaries executable
-        run: chmod +x -R bins
+      - name: Use the prebuilt binaries and their dependency resolution
+        run: |
+          chmod +x bins/iroha3d bins/iroha bins/kagami
+          cp bins/Cargo.lock Cargo.lock
       - name: Test (full)
         id: test
         run: >
@@ -216,36 +186,27 @@ jobs:
     needs: pre_build
     runs-on: ubuntu-latest
     env:
-      IROHA_CONTAINER: "defaults-irohad0-1"
-      BIN_IROHAD: bins/irohad
-      BIN_IROHA: bins/iroha
-      BIN_KAGAMI: bins/kagami
+      IROHAD_BIN: ${{ github.workspace }}/bins/iroha3d
+      IROHA_CLI_BIN: ${{ github.workspace }}/bins/iroha
+      KAGAMI_BIN: ${{ github.workspace }}/bins/kagami
+      PYTHONPATH: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: 3.11.12
       - uses: abatilo/actions-poetry@v4
-      - name: Download WAMSs
-        uses: actions/download-artifact@v4
-        with:
-          name: wasm
-          path: ${{ env.WASM_TARGET_DIR }}
-      - name: Move wasm libs
-        run: |
-          mv ${{ env.WASM_TARGET_DIR }}/libs ${{ env.DEFAULTS_DIR }}/libs
-          mv ${{ env.DEFAULTS_DIR }}/libs/default_executor.wasm ${{ env.DEFAULTS_DIR }}/executor.wasm
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
           name: bins
           path: bins
-      - name: Make binaries executable
-        run: chmod +x -R bins
-      - name: Install test_env deps globally
-        run: pip install tomli-w
-      - name: Run test env
-        run: ./scripts/test_env.py setup
+      - name: Start four peers for the Torii and CLI suites
+        run: |
+          chmod +x "$IROHAD_BIN" "$IROHA_CLI_BIN" "$KAGAMI_BIN"
+          echo "TMP_DIR=$RUNNER_TEMP/iroha-cli" >> "$GITHUB_ENV"
+          ./scripts/deploy_localnet.sh --no-build --release --peers 4 --base-api-port 8080 --out-dir "$RUNNER_TEMP/iroha-cli"
+          mkdir -p "$RUNNER_TEMP/iroha-cli/isi"
       - name: Install Torii pytest dependencies
         working-directory: pytests/iroha_torii_tests
         run: poetry install --no-root
@@ -258,9 +219,7 @@ jobs:
       - name: Run client pytests
         uses: nick-fields/retry@v3
         env:
-          # created by test_env.py
-          TMP_DIR: ../../test
-          IROHA_CLI_BINARY: iroha
+          IROHA_CLI_BINARY: ${{ github.workspace }}/bins/iroha
           IROHA_CLI_CONFIG: client.toml
         with:
           timeout_minutes: 10
@@ -269,10 +228,15 @@ jobs:
             cd pytests/iroha_cli_tests
             poetry run pytest
           on_retry_command: |
-            ./scripts/test_env.py cleanup
-            ./scripts/test_env.py setup
+            ./scripts/deploy_localnet.sh --no-build --release --peers 4 --base-api-port 8080 --out-dir "$RUNNER_TEMP/iroha-cli" --force
+            mkdir -p "$RUNNER_TEMP/iroha-cli/isi"
       - name: Terminate test network
-        run: ./scripts/test_env.py cleanup
+        if: always()
+        run: |
+          if [[ -x "$RUNNER_TEMP/iroha-cli/stop.sh" ]]; then
+            cd "$RUNNER_TEMP/iroha-cli"
+            ./stop.sh
+          fi
 
   check_title:
     runs-on: ubuntu-latest
@@ -356,26 +320,13 @@ jobs:
             -Dcommunity.rust.lcov.reportPaths=lints/lcov.info
             -Dcommunity.rust.clippy.reportPaths=lints/clippy.json
 
-  test_wasm:
+  test_smart_contracts:
     runs-on: ubuntu-latest
-    container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
-    needs: pre_build
     steps:
       - uses: actions/checkout@v4
-      - name: Download wasm
-        uses: actions/download-artifact@v4
-        with:
-          name: wasm
-          path: ${{ env.WASM_TARGET_DIR }}
-      - name: Move executor.wasm
-        run: |
-          mv ${{ env.WASM_TARGET_DIR }}/libs/default_executor.wasm ${{ env.DEFAULTS_DIR }}/executor.wasm
-      - name: Install iroha_wasm_test_runner
-        run: which iroha_wasm_test_runner || cargo install --path crates/iroha_wasm_test_runner --locked
-      - name: Run smart contract tests on WebAssembly VM
-        working-directory: crates/iroha_smart_contract
-        run: mold --run cargo test -p iroha_smart_contract -p iroha_smart_contract_utils --release --tests --target wasm32-unknown-unknown --no-fail-fast --quiet
+      - uses: Swatinem/rust-cache@v2
+      - name: Test the native smart contract crates
+        run: cargo test -p iroha_smart_contract -p iroha_smart_contract_utils --features iroha_smart_contract/trybuild-tests --release --tests --no-fail-fast
 
   sumeragi_formal:
     runs-on: ubuntu-latest
@@ -388,8 +339,10 @@ jobs:
           java-version: '17'
       - name: Install pinned Apalache
         run: bash scripts/formal/install_apalache.sh 0.52.2
-      - name: Apalache version
-        run: target/apalache/toolchains/v0.52.2/bin/apalache-mc --version
+      - name: Typecheck both Sumeragi models with pinned Apalache
+        run: |
+          target/apalache/toolchains/v0.52.2/bin/apalache-mc typecheck docs/formal/sumeragi/Sumeragi.tla
+          target/apalache/toolchains/v0.52.2/bin/apalache-mc typecheck docs/formal/sumeragi/SumeragiFrontierRecovery.tla
       - name: Sumeragi formal model checks (fast + deep)
         run: bash ci/check_sumeragi_formal.sh
 
