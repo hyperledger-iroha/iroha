@@ -203,8 +203,39 @@ pub fn verify_payment(
         Quantity::zero()
     };
     let account = if intent.sponsor_program().is_some() {
-        if scope.is_some() {
-            return Err("private fee sponsor custody is unsupported");
+        if scope.is_some() && !charge.is_zero() {
+            super::check_private_fee_payer(before, policy, tx.authority(), intent, height)
+                .map_err(|_| "private fee sponsorship unavailable")?;
+            let (program, revision) = intent.sponsor_program().expect("selected sponsor");
+            let resolved = super::resolve_fee_sponsor_at_height(
+                before,
+                None,
+                (program, revision),
+                tx.authority(),
+                tx.payload(),
+                height,
+                super::fee_sponsor_multisig::RuleContext::admission(
+                    block
+                        .header()
+                        .creation_time()
+                        .as_millis()
+                        .try_into()
+                        .map_err(|_| "invalid block time")?,
+                ),
+            )
+            .map_err(|_| "ineligible private sponsor or operation")?;
+            super::evaluate_fee_sponsor_capacity(
+                before,
+                &resolved,
+                tx.authority(),
+                height,
+                &[super::FeeChargeBound {
+                    kind: FeeChargeKind::Nexus,
+                    asset_definition_id: currency.clone(),
+                    max_bound: charge.clone(),
+                }],
+            )
+            .map_err(|_| "private sponsor capacity differs from the charge")?;
         }
         &policy.sponsor_vault_custody_account_id
     } else {
@@ -380,6 +411,7 @@ fn check_sponsor(
     payer: &AssetId,
     charge: &Quantity,
 ) -> Result<(), &'static str> {
+    let mut retired = arrayvec::ArrayVec::<FeeSponsorBudgetCounterKey, 3>::new();
     let charged = if let Some((program, revision)) = tx
         .fee_payment_intent()
         .sponsor_program()
@@ -415,6 +447,21 @@ fn check_sponsor(
             })
             .ok_or("missing signed sponsor budget")?;
         let epoch = (height - 1) / budget.epoch_length_blocks.get();
+        if super::private_sponsorship_enabled(before) {
+            retired = super::expired_private_sponsor_counters(
+                before,
+                program,
+                payer.definition(),
+                height,
+                epoch,
+            );
+            if retired
+                .iter()
+                .any(|key| after.fee_sponsor_budget_counters().get(key).is_some())
+            {
+                return Err("private sponsor retained an expired budget counter");
+            }
+        }
         let windows = [
             FeeSponsorBudgetWindow::Block(FeeSponsorBlockBudgetWindow { height }),
             FeeSponsorBudgetWindow::ProgramEpoch(FeeSponsorProgramEpochBudgetWindow { epoch }),
@@ -454,9 +501,10 @@ fn check_sponsor(
     let untouched_vault =
         |key: &FeeSponsorVaultKey| charged.as_ref().is_none_or(|(selected, _)| selected != key);
     let untouched_counter = |key: &FeeSponsorBudgetCounterKey| {
-        charged
-            .as_ref()
-            .is_none_or(|(_, windows)| !windows.contains(key))
+        !retired.contains(key)
+            && charged
+                .as_ref()
+                .is_none_or(|(_, windows)| !windows.contains(key))
     };
     if before
         .fee_sponsor_vaults()

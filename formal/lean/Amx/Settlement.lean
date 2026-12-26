@@ -14,6 +14,7 @@ checked custody transfer are explicit inputs to progress. -/
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn entry(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer(
 -- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_leg_supported(
+-- Rust: crates/iroha_core/src/retail_fee/amx.rs::fn disjoint_from_private_sponsor_custody(
 -- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_funding_amount(
 -- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn admit_native_amx_fee(
 -- Rust: crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn payment_asset(

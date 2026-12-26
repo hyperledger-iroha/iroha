@@ -280,8 +280,7 @@ pub(crate) fn repair_account_alias_setup_state(
     if matches!(intent.role, AccountAliasRoleV1::Primary) && current_primary.is_none() {
         state_transaction
             .world
-            .account_mut(&intent.target_account)?
-            .set_label(Some(alias));
+            .set_account_primary_label(&intent.target_account, Some(alias))?;
     }
     Ok(())
 }
@@ -1155,6 +1154,28 @@ fn ensure_account_not_retained_by_monetary_policy(
     Ok(())
 }
 
+/// Keep the sponsor's immutable return account reachable until permanent close.
+fn ensure_account_not_retained_by_private_sponsorship(
+    transaction: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> Result<(), Error> {
+    if crate::executor::root_fees::private_sponsorship_enabled(&transaction.world)
+        && transaction
+            .world
+            .fee_sponsor_programs
+            .iter()
+            .any(|(id, program)| {
+                program.lifecycle != iroha_data_model::nexus::FeeSponsorProgramLifecycle::Closed
+                    && &id.sponsor == account
+            })
+    {
+        return Err(InstructionExecutionError::InvariantViolation(
+            "cannot rekey a private fee sponsor before program closure".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A rekey retires the old account ID, but committed policies keep naming it. A due consensus
 /// slash whose sink is gone fails on every proposer, and no fee can reach a missing sink, so the
 /// policy must name another account before this one is rekeyed. Both cuts are bound: a pending
@@ -1163,6 +1184,7 @@ pub(crate) fn ensure_account_rekey_preserves_monetary_policy(
     transaction: &StateTransaction<'_, '_>,
     account: &AccountId,
 ) -> Result<(), Error> {
+    ensure_account_not_retained_by_private_sponsorship(transaction, account)?;
     let cuts = &transaction.world.parameters;
     for (cut, parameters) in [
         ("original", cuts.get_before_block()),

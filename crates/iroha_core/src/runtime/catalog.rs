@@ -56,6 +56,7 @@ mod native_game_capture;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
 pub(crate) mod private_settlement_padding;
+pub(crate) mod private_sponsorship;
 mod retirement;
 pub(crate) mod sccp;
 mod service_addition;
@@ -204,7 +205,7 @@ pub struct ReleaseCatalog {
     sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Typed Kaigi call owners keyed by the predecessor bundle that answers the call instructions.
     kaigi_session_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
-    /// Single-interface successors by native module and predecessor bundle.
+    /// Single-owner successors by native module and predecessor bundle.
     single_rebinds: BTreeMap<(&'static str, DefinitionId), AdditionDefinitions>,
     /// Citizen referendum owners keyed by the predecessor bundle that answers the public ballots.
     citizen_referendum_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
@@ -936,6 +937,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::NPOS_ELECTION.module
                 || addition.module == additions::INROU_WATERMARKS.module
                 || addition.module == additions::STAKING_COMMISSION.module
+                || addition.module == additions::PRIVATE_SPONSORSHIP.module
                 || addition.module == additions::CITIZEN_REFERENDA.module
                 || addition.module == additions::PRIVATE_SWAP.module
                 || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
@@ -1020,6 +1022,7 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
+        catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
@@ -1080,6 +1083,7 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
+        catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
         catalog.compile_citizen_referenda()?;
         catalog.compile_private_settlement_padding()?;
         // A signed child starts with its own administrator service. Index AMX
@@ -1731,6 +1735,8 @@ impl ReleaseCatalog {
             self.single_rebind_for(current, additions::INROU_WATERMARKS)?
         } else if module == additions::STAKING_COMMISSION.module {
             self.single_rebind_for(current, additions::STAKING_COMMISSION)?
+        } else if module == additions::PRIVATE_SPONSORSHIP.module {
+            self.single_rebind_for(current, additions::PRIVATE_SPONSORSHIP)?
         } else if module == additions::CITIZEN_REFERENDA.module {
             self.citizen_referenda_for(current)?
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
@@ -1817,6 +1823,8 @@ impl ReleaseCatalog {
             Some(additions::INROU_WATERMARKS.rebinds[0])
         } else if module == additions::STAKING_COMMISSION.module {
             Some(additions::STAKING_COMMISSION.rebinds[0])
+        } else if module == additions::PRIVATE_SPONSORSHIP.module {
+            Some(additions::PRIVATE_SPONSORSHIP.rebinds[0])
         } else if module == additions::CITIZEN_REFERENDA.module {
             Some(additions::CITIZEN_REFERENDA.rebinds[0])
         } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {

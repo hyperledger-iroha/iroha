@@ -679,6 +679,7 @@ mod tests {
             P::SorafsReserveCustody,
             P::KagemushaReserveCustody,
             P::FxEscrowRelease,
+            P::FeeSponsorFunding,
             P::FeeSponsorCustody,
             P::OracleReward,
             P::OraclePenalty,

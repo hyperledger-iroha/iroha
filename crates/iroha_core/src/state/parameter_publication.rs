@@ -382,6 +382,13 @@ impl StateTransaction<'_, '_> {
                             "root fee successor is absent",
                         ))?;
                 proposed.validate_for_scope(&scope)?;
+                if proposed.fee_sink_account_id == proposed.sponsor_vault_custody_account_id
+                    && crate::executor::private_sponsorship_enabled(&self.world)
+                {
+                    return Err(ParameterChangeError::Invalid(
+                        "private sponsor custody cannot receive fee sink credits",
+                    ));
+                }
                 if !crate::executor::is_initial_genesis_context(self)
                     && !cfg!(all(test, sumeragi_core_mutation = "HC399"))
                     && let Some(original) = current.root_fees()

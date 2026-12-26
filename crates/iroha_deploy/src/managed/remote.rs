@@ -574,6 +574,13 @@ impl ManagedStore {
         request: &DataspaceRequest,
     ) -> Result<ManagedDataspaceStatus> {
         validate_name(&request.name)?;
+        if let Some(policy) = &request.child_admin_policy
+            && (policy.revision != 1 || policy.validate().is_err())
+        {
+            return Err(Error::Invalid(
+                "invalid initial child administrator policy".into(),
+            ));
+        }
         if request.timeout.is_zero() || request.timeout > MAX_ATTACH {
             return Err(Error::Invalid(
                 "dataspace startup budget must be positive and at most sixty seconds".into(),
@@ -610,6 +617,7 @@ impl ManagedStore {
                 parent_network_id: bootstrap.metadata().network_id,
                 dataspace_id: DataSpaceId::from_hash(&selector.name_hash()),
                 dataspace_alias: request.alias.clone(),
+                child_admin_policy: request.child_admin_policy.clone(),
             };
             spec.validate().map_err(|_| {
                 Error::Invalid("invalid private scope derived from installed parent".into())
@@ -630,6 +638,13 @@ impl ManagedStore {
         gate.try_lock()
             .map_err(|_| Error::Busy(request.name.clone()))?;
         let mut binding = read_binding(&directory)?;
+        if request.child_admin_policy.is_some()
+            && request.child_admin_policy != binding.spec.child_admin_policy
+        {
+            return Err(Error::Invalid(
+                "the original child administrator policy cannot be changed on restart".into(),
+            ));
+        }
         if binding.spec.dataspace_alias != request.alias
             || binding.account_alias != request.account_alias
         {

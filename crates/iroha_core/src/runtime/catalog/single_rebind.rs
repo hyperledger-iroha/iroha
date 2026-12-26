@@ -1,4 +1,4 @@
-//! Native additions that replace one handler and its rules without changing
+//! Native additions that replace one owner and its rules without changing
 //! the selected interface, custody records or access declarations.
 
 use super::*;
@@ -16,9 +16,9 @@ impl ReleaseCatalog {
     /// activation order retains the predecessor's exact access and services.
     pub(super) fn compile_single_rebind(&mut self, rule: Addition) -> Result<(), CatalogError> {
         let module = rule.module;
-        let [wire] = rule.rebinds else {
-            return Err(failure(module, "expected one rebound interface"));
-        };
+        if rule.rebinds.is_empty() {
+            return Err(failure(module, "expected at least one rebound interface"));
+        }
         if !rule.instructions.is_empty() || !rule.storage.is_empty() {
             return Err(failure(module, "unexpected new interfaces or storage"));
         }
@@ -36,7 +36,7 @@ impl ReleaseCatalog {
             return Err(failure(module, "missing declared implementation"));
         };
         let mut composed = Vec::new();
-        for (id, descriptor) in &self.definitions {
+        'owners: for (id, descriptor) in &self.definitions {
             if self.single_rebinds.contains_key(&(module, *id))
                 || !matches!(
                     self.native_module(id),
@@ -51,22 +51,25 @@ impl ReleaseCatalog {
             let EntrypointV1::Instructions(interfaces) = &owner.entrypoint else {
                 continue;
             };
-            let Some(&interface) = interfaces.iter().find(|id| {
-                matches!(
-                    self.definitions.get(*id),
-                    Some(DefinitionDescriptorV1::Interface(entry)) if entry.wire_id == *wire
-                )
-            }) else {
-                continue;
-            };
+            let mut addition = base.clone();
+            for (wire, binding) in &mut addition.rebinds {
+                let Some(&interface) = interfaces.iter().find(|id| {
+                    matches!(
+                        self.definitions.get(*id),
+                        Some(DefinitionDescriptorV1::Interface(entry)) if entry.wire_id == *wire
+                    )
+                }) else {
+                    continue 'owners;
+                };
+                *binding = interface;
+            }
             let mut successor = owner.clone();
             successor.code = declared.code.clone();
-            successor.entrypoint = EntrypointV1::Instructions(vec![interface].into());
-            composed.push((*id, interface, successor));
+            successor.entrypoint =
+                EntrypointV1::Instructions(sorted(addition.rebinds.values().copied().collect()));
+            composed.push((*id, addition, successor));
         }
-        for (predecessor, interface, successor) in composed {
-            let mut addition = base.clone();
-            addition.rebinds.insert(*wire, interface);
+        for (predecessor, mut addition, successor) in composed {
             addition.implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(successor))?;
             self.single_rebinds.insert((module, predecessor), addition);
@@ -120,7 +123,17 @@ impl ReleaseCatalog {
         let binding = self.checked_binding(current, rule)?;
         self.single_rebinds
             .get(&(rule.module, binding.implementation))
-            .filter(|addition| addition.rebinds.get(rule.rebinds[0]) == Some(&binding.interface))
+            .filter(|addition| {
+                addition.rebinds.iter().all(|(wire, interface)| {
+                    current
+                        .bindings
+                        .binary_search_by(|b| b.wire_id.as_str().cmp(wire))
+                        .is_ok_and(|at| {
+                            current.bindings[at].implementation == binding.implementation
+                                && current.bindings[at].interface == *interface
+                        })
+                })
+            })
             .ok_or_else(|| failure(rule.module, "unsupported or already selected owner"))
     }
 }

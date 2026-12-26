@@ -44,6 +44,47 @@ It also requires the previous guards on z, b, u, v, τ and 1−τ.
 The private audit propagates failures to the experimental prover.
 It never supplies the dense table to a recipient or emits its contents.
 
+## Private check against all three roots
+
+[The prover](anchor.rs) reconstructs the first 2¹⁷ leaves of each
+depth-23 tree, including every blind, padding group and four-word salt.
+It hashes the whole aligned subtree and folds six right siblings to the
+original root. The checker takes these private blocks in sequence. It
+uses no FRI values or coefficient arrays to compute the three answers.
+The prover separately evaluates the original coefficients and checks
+each contribution and the joint sum. Only the existing FRI proof is sent.
+
+Let L = 2¹⁷. [Prefix](Prefix.lean) establishes that the first L points
+form a complete coset with step ω = ω₂₃⁶⁴. At leaf j put
+xⱼ = shift · ω^rev₁₇(j), uⱼ = 1/xⱼ. For row coordinates t and lane
+ℓ in {1, 2, 3}, multiply each packed evaluation by
+
+    Kℓ(j) = uⱼ^ℓ / L · ∏_{k=0}^{14} (1 − tₖ + tₖ uⱼ^(4·2^k)).
+
+Sum over j, then apply the global column weights. Lane zero has weight
+zero. The remaining 63 cosets have no role in this definition of the
+coefficients. Agreement outside the first block does not follow.
+
+[Orthogonal](Orthogonal.lean) proves interpolation and uniqueness in both
+directions given distinct root powers, the period and inverse constants.
+[Transpose](Transpose.lean) and [Chunks](Chunks.lean) derive the formula
+and the shared fourth power for four adjacent leaves. [Aggregate](Aggregate.lean)
+checks the sum across the three phases. [The phase model](../phases/README.md)
+covers the algebraic messages under explicit uniformity and pivot hypotheses.
+The three separate answers stay private. The model does not justify
+revealing a block, salt stream, coefficient array or individual answer.
+
+This relation still has **88,080,960 private input bytes** across the
+three blocks, counting 2¹⁷ rows of 40, 11 and 33 words and 18 sibling
+digests. This is neither a wire size nor a peak memory measurement.
+[Frontier](Frontier.lean) rules out one shortcut with the current trees.
+Even granting just one eight-byte word per common opened index across
+all three phases combined, any nonempty common index set plus its three
+ordinary binary Merkle frontiers needs at least 1,952 bytes. This bound
+allows sharing within each tree. It says nothing about a different
+proof of membership. TODO: prove the private relation succinctly and
+in zero knowledge, including binding to the public verification context.
+
 ## Limits and byte accounting
 
 The control prefix contains the pair seal (216), setup claim (368),

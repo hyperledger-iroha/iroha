@@ -40,6 +40,27 @@ These structural checks do not replace certified-history authentication.
 This foundation applies only to new signed genesis sources. There is no live
 initializer, reset-based upgrade or inferred adoption path for existing children.
 
+### Private deployment
+
+`kagami dataspace up ALIAS --network PROFILE --child-admin-policy FILE`
+accepts a public `ChildRuntimeAdminPolicyV1` JSON document for a fresh data space.
+The caller specifies revision 1, sorted distinct administrator public keys,
+threshold, notice and optional provenance policy. Neither the operator nor the
+validators become administrators implicitly. The deployment library exposes
+the same choice as `PrivateRootSpec.child_admin_policy`. Without a policy,
+a new data space keeps the baseline. A managed restart may omit the file or
+repeat the original policy. A different policy is refused. Later rotations
+use the governed certificate path.
+
+The governed recipe also signs and registers a separate empty sponsor account.
+Its keyless ID uses the deployment gas custody domain with three framed fields,
+`private-fee-sponsor-vault-v1`, the fee sink's account ID bytes, and the
+big-endian 64-bit data space ID. The fee sink uses one field. No program or
+beneficiary is created. To enable local sponsorship, draft
+`iroha ops runtime upgrade draft --addition iroha.dataspace.fee_sponsorship.v1`
+with the chosen effective height and qualification digest, then obtain the
+child administrator certificate and validator support described below.
+
 ## Administrative actions
 
 `AuthorizeChildRuntimeActionV1` carries the complete exact action plan and

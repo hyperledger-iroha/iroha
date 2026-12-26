@@ -30849,7 +30849,12 @@
    "model": "Iroha.Isi.Nexus.Fee.Create.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::CreateFeeSponsorProgram",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_fee_sponsor_program_owner("
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_fee_sponsor_program_owner(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn check_transition(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn private_fee_sponsor_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn manages_fee_sponsor_program(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_account_not_retained_by_private_sponsorship("
    ],
    "obligations": [
     {
@@ -31016,7 +31021,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::FundFeeSponsorProgram",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_initial_genesis_fee_sponsor_funding_transfer(",
-    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn ensure_user_numeric_asset_source_authority("
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn ensure_user_numeric_asset_source_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn fee_sponsor_asset_scope(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(in crate::smartcontracts::isi) fn execute_private_fee_sponsor_funding(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_not_private_fee_custody("
    ],
    "obligations": [
     {
@@ -31480,7 +31488,10 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for nexus::StageFeeSponsorProgramRevision",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_fee_sponsor_revision(",
-    "crates/iroha_data_model/src/nexus/fee_sponsor_program.rs::impl FeeSponsorProgramRevision {"
+    "crates/iroha_data_model/src/nexus/fee_sponsor_program.rs::impl FeeSponsorProgramRevision {",
+    "crates/iroha_core/src/runtime/catalog/private_sponsorship.rs::pub(crate) fn local_asset(",
+    "crates/iroha_core/src/executor.rs::fn private_payment_sponsor_asset(",
+    "crates/iroha_core/src/executor.rs::fn validate_fee_sponsor_rules("
    ],
    "obligations": [
     {

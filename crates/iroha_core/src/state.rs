@@ -28058,6 +28058,18 @@ impl WorldTransaction<'_, '_> {
             .get_mut(id)
             .ok_or_else(|| FindError::Account(id.clone()))
     }
+    /// Update the primary label and its materialized routing scope together.
+    /// Binding an alias alone must preserve the universal fallback of an
+    /// unlabeled account. Promoting it to primary changes that fallback.
+    pub(crate) fn set_account_primary_label(
+        &mut self,
+        id: &AccountId,
+        label: Option<AccountAlias>,
+    ) -> Result<(), FindError> {
+        self.account_mut(id)?.set_label(label);
+        self.refresh_account_scope_directory_entry(id);
+        Ok(())
+    }
     /// Write `controller` to the controller record of `id`
     /// (`specs/account_id_commitment.md` section 7.1). A record is never
     /// overwritten or removed: an equal record is kept, a different one refused.

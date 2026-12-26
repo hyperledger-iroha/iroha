@@ -15257,6 +15257,44 @@ impl AccountClient {
         })
     }
 
+    /// Select the observed active revision of a caller-pinned program for a new draft.
+    ///
+    /// This signs one lookup request using this account's configured Torii endpoint.
+    /// Private roots limit lookup to the sponsor, its managers and enrolled beneficiaries.
+    /// The observation is not a finality proof. Use the result in a new draft, then
+    /// call [`Self::quote_fees`] and review its exact limits before signing. A revision
+    /// change requires a new selection. This helper never signs a transaction, retries
+    /// another payer or changes an existing draft.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable direct signer, failed lookup, mismatched
+    /// program, inactive lifecycle or missing active revision.
+    pub async fn active_fee_sponsor_intent(
+        &self,
+        program_id: &FeeSponsorProgramId,
+        gas_limit: Option<NonZeroU64>,
+    ) -> Result<FeePaymentIntent> {
+        self.ensure_direct_signing_capability()?;
+        let client = self.client();
+        let request = client.fee_sponsor_program_request(program_id)?.build()?;
+        let response = client.dispatch_request(request).await?;
+        Client::check_fee_sponsor_program_response_size(&response)?;
+        let program = Client::decode_fee_sponsor_program(program_id, &response)?
+            .ok_or_else(|| eyre!("selected fee sponsor program was not found"))?;
+        if program.lifecycle != iroha_data_model::nexus::FeeSponsorProgramLifecycle::Active {
+            return Err(eyre!("selected fee sponsor program is not active"));
+        }
+        let revision = program
+            .active_revision
+            .ok_or_else(|| eyre!("selected fee sponsor program has no active revision"))?;
+        Ok(FeePaymentIntent::sponsor(
+            program.id,
+            revision,
+            Vec::new(),
+            gas_limit,
+        ))
+    }
+
     /// Quote the exact fee intent for one unsigned transaction payload.
     ///
     /// The request variant explicitly selects direct account authentication or
@@ -17840,6 +17878,22 @@ impl Client {
             "effective permissions did not reach exhaustion within the fixed traversal bound"
         ))
     }
+    fn fee_sponsor_program_request(
+        &self,
+        program_id: &FeeSponsorProgramId,
+    ) -> Result<DefaultRequestBuilder> {
+        let url = join_torii_url(
+            &self.torii_url,
+            torii_routes::fees::SPONSOR_PROGRAM_BY_ID_PATH.trim_start_matches('/'),
+        );
+        let body = norito::json::to_vec(&FeeSponsorProgramByIdRequest::new(program_id))?;
+        Ok(self
+            .account_signed_request(HttpMethod::POST, url, body)?
+            .header("Content-Type", APPLICATION_JSON)
+            .header("Accept", APPLICATION_JSON)
+            .max_response_bytes(FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES))
+    }
+
     /// Account-signed POST `/v1/fee-sponsor-programs/by-id` retaining the exact response.
     ///
     /// # Errors
@@ -17849,24 +17903,18 @@ impl Client {
         &self,
         program_id: &FeeSponsorProgramId,
     ) -> Result<Response<Vec<u8>>> {
-        let url = join_torii_url(
-            &self.torii_url,
-            torii_routes::fees::SPONSOR_PROGRAM_BY_ID_PATH.trim_start_matches('/'),
-        );
-        let body = norito::json::to_vec(&FeeSponsorProgramByIdRequest::new(program_id))?;
-        let response = self.send_builder(
-            self.account_signed_request(HttpMethod::POST, url, body)?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON)
-                .max_response_bytes(FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES),
-        )?;
+        let response = self.send_builder(self.fee_sponsor_program_request(program_id)?)?;
+        Self::check_fee_sponsor_program_response_size(&response)?;
+        Ok(response)
+    }
+    fn check_fee_sponsor_program_response_size(response: &Response<Vec<u8>>) -> Result<()> {
         if response.body().len() > FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES {
             return Err(eyre!(
                 "fee sponsor program response exceeds the {} byte limit",
                 FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES
             ));
         }
-        Ok(response)
+        Ok(())
     }
     /// Fetch one exact on-chain sponsor-program lifecycle record.
     ///
@@ -17882,10 +17930,17 @@ impl Client {
         program_id: &FeeSponsorProgramId,
     ) -> Result<Option<FeeSponsorProgram>> {
         let response = self.post_fee_sponsor_program_by_id(program_id)?;
+        Self::decode_fee_sponsor_program(program_id, &response)
+    }
+
+    fn decode_fee_sponsor_program(
+        program_id: &FeeSponsorProgramId,
+        response: &Response<Vec<u8>>,
+    ) -> Result<Option<FeeSponsorProgram>> {
         match response.status() {
             StatusCode::NOT_FOUND => Ok(None),
             StatusCode::OK => {
-                let content_type = exact_single_response_header_bytes(&response, "content-type")
+                let content_type = exact_single_response_header_bytes(response, "content-type")
                     .wrap_err("fee sponsor program response has ambiguous content-type")?;
                 if !Self::is_exact_json_content_type_bytes(content_type) {
                     return Err(eyre!(
@@ -17916,7 +17971,7 @@ impl Client {
                 Ok(Some(program))
             }
             _ => Err(
-                ResponseReport::with_msg("failed to fetch fee sponsor program", &response)
+                ResponseReport::with_msg("failed to fetch fee sponsor program", response)
                     .unwrap_or_else(core::convert::identity)
                     .into(),
             ),
@@ -28277,6 +28332,77 @@ mod tests {
         );
         assert_canonical_account_signed_json_request(&client, snapshot);
     }
+    #[test]
+    fn active_fee_sponsor_intent_pins_only_the_active_revision_without_submission() {
+        let client = client_with_base_url(base_url());
+        let program_id = FeeSponsorProgramId::new(client.account.clone(), "bank".parse().unwrap());
+        let mut program = FeeSponsorProgram::new(program_id.clone(), client.account.clone());
+        program.lifecycle = iroha_data_model::nexus::FeeSponsorProgramLifecycle::Active;
+        program.active_revision = Some(3);
+        program.staged_revision = Some(4);
+        program.scheduled_activation = Some(iroha_data_model::nexus::FeeSponsorProgramActivation {
+            revision: 4,
+            activate_at_height: 77,
+        });
+        let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let response = json_response(StatusCode::OK, &norito::json::to_json(&program).unwrap());
+        let transport = DefaultHttpTransport::mock(Arc::new(respond_with(&store, response)));
+        let blocking = crate::blocking::Client::from_client(
+            client.clone().with_test_http_transport(transport),
+        )
+        .unwrap();
+        let gas_limit = NonZeroU64::new(100);
+        let intent = blocking
+            .active_fee_sponsor_intent(&program_id, gas_limit)
+            .unwrap();
+        assert_eq!(
+            intent,
+            FeePaymentIntent::sponsor(program_id, 3, vec![], gas_limit)
+        );
+        let snapshots = store.lock().unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].url.path(), "/v1/fee-sponsor-programs/by-id");
+        assert_canonical_account_signed_json_request(&client, &snapshots[0]);
+    }
+
+    #[tokio::test]
+    async fn active_fee_sponsor_intent_never_falls_back_on_missing_or_inactive_programs() {
+        use iroha_data_model::nexus::FeeSponsorProgramLifecycle;
+
+        let client = client_with_base_url(base_url());
+        let program_id = FeeSponsorProgramId::new(client.account.clone(), "bank".parse().unwrap());
+        for (status, lifecycle, revision) in [
+            (
+                StatusCode::FORBIDDEN,
+                FeeSponsorProgramLifecycle::Active,
+                Some(1),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                FeeSponsorProgramLifecycle::Active,
+                Some(1),
+            ),
+            (StatusCode::OK, FeeSponsorProgramLifecycle::Paused, Some(1)),
+            (StatusCode::OK, FeeSponsorProgramLifecycle::Active, None),
+            (StatusCode::OK, FeeSponsorProgramLifecycle::Active, Some(0)),
+        ] {
+            let mut program = FeeSponsorProgram::new(program_id.clone(), client.account.clone());
+            program.lifecycle = lifecycle;
+            program.active_revision = revision;
+            let store: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let response = json_response(status, &norito::json::to_json(&program).unwrap());
+            let transport = DefaultHttpTransport::mock(Arc::new(respond_with(&store, response)));
+            let account = account_context(&client.clone().with_test_http_transport(transport));
+            assert!(
+                account
+                    .active_fee_sponsor_intent(&program_id, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(store.lock().unwrap().len(), 1);
+        }
+    }
+
     #[test]
     fn fee_sponsor_program_lookup_rejects_a_substituted_record_id() {
         let client = client_with_base_url(base_url());

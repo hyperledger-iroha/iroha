@@ -64,6 +64,16 @@ pub(super) fn public_event_labels(
     })
 }
 
+/// Whether this World has activated the governed private sponsorship owner.
+/// Only authenticated child roots may install it. Fee admission independently
+/// checks the immutable scope, exact route, currency and containment at height.
+pub fn private_sponsorship_enabled(world: &impl WorldReadOnly) -> bool {
+    crate::runtime::catalog::private_sponsorship::selected(world.runtime_selection())
+}
+
+#[cfg(test)]
+pub(crate) use tests::{private_sponsor_before_selection, private_sponsor_fixture};
+
 fn invalid(reason: impl Into<String>) -> NexusFeeAdmissionError {
     NexusFeeAdmissionError::ConfigInvalid(reason.into())
 }
@@ -617,7 +627,96 @@ mod tests {
         ));
     }
 
+    pub(crate) fn private_sponsor_before_selection() -> (
+        State,
+        DataSpaceId,
+        AssetDefinitionId,
+        Vec<iroha_crypto::KeyPair>,
+    ) {
+        let (state, ds, asset) = make_fixture(true, true, true);
+        let scope = scope(&state.world_view()).unwrap();
+        let keys = crate::runtime::child_admin::tests::install_foundation(&state, scope, true);
+        (state, ds, asset, keys)
+    }
+
+    pub(crate) fn private_sponsor_fixture() -> (State, DataSpaceId, AssetDefinitionId) {
+        let (state, ds, asset, _) = private_sponsor_before_selection();
+        let change = crate::runtime::draft_addition(
+            &state.world_view(),
+            state.network_id,
+            crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP.module,
+            4,
+            [6; 32],
+        )
+        .expect("a signed child with clean custody can propose private sponsorship");
+        assert_eq!(
+            change.root,
+            iroha_data_model::runtime::lifecycle::RootScopeV1::DataSpace(ds)
+        );
+        let catalog = state.world_view().dataspace_catalog().clone();
+        let mut block = state.world.block();
+        block.dataspace_catalog = catalog;
+        let current = block.runtime_selection.get();
+        let published =
+            crate::runtime::change_set::PublishedDefinitions(&block.runtime_definitions);
+        let applied = change.apply(current, &published).unwrap();
+        crate::runtime::catalog::private_sponsorship::check_transition(
+            &block,
+            current,
+            &applied.selection,
+        )
+        .unwrap();
+        for (id, definition) in applied.published {
+            block.runtime_definitions.insert(id, definition);
+        }
+        *block.runtime_selection.get_mut() = applied.selection;
+        block.commit();
+        (state, ds, asset)
+    }
+
+    #[test]
+    fn private_fee_sponsor_cutover_requires_empty_separate_custody() {
+        use iroha_test_samples::CARPENTER_ID;
+        let (state, _, _) = make_fixture(true, true, true);
+        let scope = scope(&state.world_view()).unwrap();
+        crate::runtime::child_admin::tests::install_foundation(&state, scope, true);
+        let module = crate::runtime::catalog::additions::PRIVATE_SPONSORSHIP.module;
+        let catalog = state.world_view().dataspace_catalog().clone();
+        let mut block = state.world.block();
+        block.dataspace_catalog = catalog;
+        let fees = block.parameters().root_fees().unwrap().clone();
+        assert!(
+            crate::runtime::draft_addition(&block, state.network_id, module, 4, [6; 32]).is_ok()
+        );
+        for (account, sink) in [
+            (ALICE_ID.clone(), CARPENTER_ID.clone()),
+            (CARPENTER_ID.clone(), CARPENTER_ID.clone()),
+        ] {
+            let next = RootFeePolicy {
+                sponsor_vault_custody_account_id: account,
+                fee_sink_account_id: sink,
+                ..fees.clone()
+            };
+            block
+                .set_parameter_for_testing(Parameter::Custom(next.into_custom_parameter().unwrap()))
+                .unwrap();
+            assert!(
+                crate::runtime::draft_addition(&block, state.network_id, module, 4, [6; 32])
+                    .is_err()
+            );
+        }
+    }
+
     fn fixture(with_policy: bool, restricted: bool) -> (State, DataSpaceId, AssetDefinitionId) {
+        make_fixture(with_policy, restricted, false)
+    }
+
+    fn make_fixture(
+        with_policy: bool,
+        restricted: bool,
+        sponsored: bool,
+    ) -> (State, DataSpaceId, AssetDefinitionId) {
+        use iroha_test_samples::{BOB_ID, CARPENTER_ID};
         let ds = DataSpaceId::new(u64::MAX - 19);
         let domain = DomainId::parse_fully_qualified("app.privatefees").unwrap();
         let asset =
@@ -634,9 +733,15 @@ mod tests {
         )
         .build(&ALICE_ID);
         definition.total_quantity = Quantity::from(1000_u32);
+        let mut accounts = vec![Account::new(ALICE_ID.clone()).build(&ALICE_ID)];
+        if sponsored {
+            for id in [&*BOB_ID, &*CARPENTER_ID] {
+                accounts.push(Account::new(id.clone()).build(&ALICE_ID));
+            }
+        }
         let world = World::with_assets(
             [Domain::new(domain).build(&ALICE_ID)],
-            [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
+            accounts,
             [definition],
             [Asset::new(
                 AssetId::with_scope(
@@ -671,6 +776,12 @@ mod tests {
                 Parameter::Custom(
                     RootFeePolicy {
                         fee_asset_id: asset.clone(),
+                        sponsor_vault_custody_account_id: if sponsored {
+                            CARPENTER_ID.clone()
+                        } else {
+                            iroha_config::parameters::defaults::nexus::fees::genesis_policy()
+                                .sponsor_vault_custody_account_id
+                        },
                         base_fee: 2_u32.into(),
                         per_byte_fee: Quantity::zero(),
                         per_instruction_fee: 3_u32.into(),
@@ -1680,8 +1791,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             crate::execution_attempt::expect_completed_rejection(error),
-            NexusFeeAdmissionError::ConfigInvalid(
-                "private-root fee sponsors require a scoped vault owner".into()
+            NexusFeeAdmissionError::rejected(
+                FeeRejectionCode::InvalidFeeIntent,
+                "private fee sponsorship is not active on this root",
             )
         );
     }

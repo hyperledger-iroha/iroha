@@ -4200,11 +4200,20 @@ fn fee_sponsor_enrollment_dataspace_target<W: WorldReadOnly>(
         reason: reason.to_owned(),
     };
     let world = world.ok_or_else(|| unavailable("fee enrollment requires original World state"))?;
-    if world.accounts().get(&program.sponsor).is_none() {
-        return Err(unavailable(
-            "fee enrollment program owner account is absent",
-        ));
-    }
+    let owner = world
+        .accounts()
+        .get(&program.sponsor)
+        .ok_or_else(|| unavailable("fee enrollment program owner account is absent"))?;
+    // Preserve explicit placements, including Universal. Ordinary routing
+    // folds a sole Universal entry and an unplaced account into the same value.
+    let child = if crate::executor::private_sponsorship_enabled(world) {
+        let admin = world.runtime_child_admin_state().as_ref().ok_or_else(|| {
+            unavailable("private enrollment requires the signed child foundation")
+        })?;
+        Some(admin.root.dataspace)
+    } else {
+        None
+    };
     if world
         .account_scope_directory()
         .get(&program.sponsor)
@@ -4216,6 +4225,53 @@ fn fee_sponsor_enrollment_dataspace_target<W: WorldReadOnly>(
         if hierarchy.is_empty() {
             return Err(unavailable("fee enrollment program owner scope is empty"));
         }
+        if let Some(ds) = child {
+            // account_scope_restore::entry adds a bare Universal key to every
+            // unlabelled account, even one with solely local secondary aliases.
+            // Only the source bindings can distinguish that key from a real
+            // Universal placement. Other directory entries remain authoritative.
+            let universal = DataSpaceId::UNIVERSAL;
+            let explicit_universal = hierarchy.get(&universal).is_some_and(|domains| {
+                !domains.is_empty()
+                    || owner.as_ref().label().is_some()
+                    || world
+                        .account_aliases_by_account()
+                        .get(&program.sponsor)
+                        .is_some_and(|aliases| {
+                            aliases.iter().any(|alias| alias.dataspace == universal)
+                        })
+                    || owner
+                        .as_ref()
+                        .uaid()
+                        .and_then(|uaid| world.uaid_dataspaces().get(uaid))
+                        .is_some_and(|bindings| {
+                            bindings.iter().any(|(id, accounts)| {
+                                *id == universal && accounts.contains(&program.sponsor)
+                            })
+                        })
+            });
+            if explicit_universal
+                || hierarchy
+                    .keys()
+                    .any(|target| *target != ds && *target != universal)
+            {
+                return Err(unavailable(
+                    "fee enrollment program owner has a foreign scope",
+                ));
+            }
+            return Ok(Some(ds));
+        }
+    } else if let Some(ds) = child {
+        // An unlabelled owner may have only a secondary alias or UAID in
+        // this child. Do not invent a Universal placement for that owner.
+        let (_, placements) =
+            account_alias_and_uaid_targets(world, &program.sponsor, ledger_time_ms)?;
+        if placements.iter().any(|target| *target != ds) {
+            return Err(unavailable(
+                "fee enrollment program owner has a foreign scope",
+            ));
+        }
+        return Ok(Some(ds));
     }
     // For a known existing owner with valid scope material, None is the ordinary
     // Universal placement. Make it concrete so issuer placement cannot relocate it.
@@ -7267,10 +7323,35 @@ fn account_dataspace_target<W: WorldReadOnly>(
         }
         return Ok((dataspace_id != DataSpaceId::UNIVERSAL).then_some(dataspace_id));
     }
-    let Some(account) = world.accounts().get(account_id) else {
+    let (primary_dataspace, mut dataspaces) =
+        account_alias_and_uaid_targets(world, account_id, ledger_time_ms)?;
+    if dataspaces.is_empty() {
         return Ok(None);
-    };
+    }
+    if primary_dataspace.is_none_or(|dataspace| dataspace == DataSpaceId::UNIVERSAL) {
+        dataspaces.insert(DataSpaceId::UNIVERSAL);
+    }
+    if dataspaces.len() > 1 {
+        return Ok(Some(DataSpaceId::UNIVERSAL));
+    }
+    Ok(dataspaces
+        .iter()
+        .next()
+        .copied()
+        .filter(|dataspace| *dataspace != DataSpaceId::UNIVERSAL))
+}
+
+/// Collect only actual placements when the owner has no authoritative directory.
+/// Each caller applies its own default for accounts without a primary label.
+fn account_alias_and_uaid_targets(
+    world: &impl WorldReadOnly,
+    account_id: &AccountId,
+    ledger_time_ms: Option<u64>,
+) -> Result<(Option<DataSpaceId>, BTreeSet<DataSpaceId>), ExecutionDeferred> {
     let mut dataspaces = BTreeSet::new();
+    let Some(account) = world.accounts().get(account_id) else {
+        return Ok((None, dataspaces));
+    };
     let mut primary_dataspace = None;
     if let Some(now_ms) = ledger_time_ms {
         if let Some(label) = account.as_ref().label()
@@ -7304,17 +7385,7 @@ fn account_dataspace_target<W: WorldReadOnly>(
             accounts.contains(account_id).then_some(*dataspace)
         }));
     }
-    if primary_dataspace.is_none_or(|dataspace| dataspace == DataSpaceId::UNIVERSAL) {
-        dataspaces.insert(DataSpaceId::UNIVERSAL);
-    }
-    if dataspaces.len() > 1 {
-        return Ok(Some(DataSpaceId::UNIVERSAL));
-    }
-    Ok(dataspaces
-        .iter()
-        .next()
-        .copied()
-        .filter(|dataspace| *dataspace != DataSpaceId::UNIVERSAL))
+    Ok((primary_dataspace, dataspaces))
 }
 fn authority_dataspace_target_with_world<W: WorldReadOnly>(
     world: Option<&W>,
