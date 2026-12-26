@@ -92,17 +92,22 @@ fn nomination_requires_bilateral_consent_and_minimum_and_allows_top_ups_during_w
         assert!(withdraw(900, u64::MAX).execute(&staker, &mut tx).is_err());
         assert!(withdraw(900, release).execute(&owner, &mut tx).is_err());
         withdraw(900, release).execute(&staker, &mut tx).unwrap();
-        bond(&mut tx, 1_500, delegation_fixture_terms()).unwrap();
+        // This single top-up exceeds u64::MAX in XOR minor units.
+        let top_up = 20_000_000_000_u64;
+        Mint::asset_quantity(top_up, source.clone())
+            .execute(&ALICE_ID, &mut tx)
+            .unwrap();
+        bond(&mut tx, top_up, delegation_fixture_terms()).unwrap();
         assert_eq!(
             tx.world.assets.get(&source).unwrap().as_ref(),
-            &Quantity::from(7_500_u64)
+            &Quantity::from(9_000_u64)
         );
         let share = tx
             .world
             .public_lane_stake_shares
             .get(&stake_key(lane, &owner, &staker))
             .unwrap();
-        assert_eq!(share.bonded, Quantity::from(1_600_u64));
+        assert_eq!(share.bonded, Quantity::from(top_up + 100));
         assert_eq!(
             share.pending_unbonds[&Hash::new("partial withdrawal")].amount,
             Quantity::from(900_u64)

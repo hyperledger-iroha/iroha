@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 473,
-  "covered": 473
+  "registered": 474,
+  "covered": 474
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3962,
+  "proved": 3967,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -14238,7 +14238,7 @@
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admit(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn registered_terms(",
-    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_capacity(",
+    "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn deposit(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::fn compact_mature_lots(",
     "crates/iroha_core/src/sumeragi/lanes/custody.rs::pub(crate) fn retained_stake_cuts(",
@@ -16335,7 +16335,7 @@
      "id": "Iroha.Isi.Witness.Staking.rebind_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, terms := __src.terms,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedSuites := __src.allowedSuites, deriveKeyId := __src.deriveKeyId, signatory := __src.signatory,\n        verifyRegistration := __src.verifyRegistration, addedPeers := __src.addedPeers,\n        transferBinding := __src.transferBinding, directTransferHash := __src.directTransferHash,\n        unbondHash := __src.unbondHash, globalDefinition := __src.globalDefinition, peers := __src.peers,\n        committed := __src.committed, boundarySeats := __src.boundarySeats, transitions := __src.transitions,\n        indexByPk := __src.indexByPk, consensusKeys := __src.consensusKeys, obligations := __src.obligations,\n        evidence := __src.evidence, sccp := __src.sccp, accountHash := __src.accountHash,\n        verifyRebind := __src.verifyRebind, readiness := __src.readiness, cutoffHash := __src.cutoffHash,\n        verifyRenewal := __src.verifyRenewal })) =\n  true",
+     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, commissionBps := __src.commissionBps,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedSuites := __src.allowedSuites, deriveKeyId := __src.deriveKeyId, signatory := __src.signatory,\n        verifyRegistration := __src.verifyRegistration, addedPeers := __src.addedPeers,\n        transferBinding := __src.transferBinding, directTransferHash := __src.directTransferHash,\n        unbondHash := __src.unbondHash, globalDefinition := __src.globalDefinition, peers := __src.peers,\n        committed := __src.committed, boundarySeats := __src.boundarySeats, transitions := __src.transitions,\n        indexByPk := __src.indexByPk, consensusKeys := __src.consensusKeys, obligations := __src.obligations,\n        evidence := __src.evidence, sccp := __src.sccp, accountHash := __src.accountHash,\n        verifyRebind := __src.verifyRebind, readiness := __src.readiness, cutoffHash := __src.cutoffHash,\n        verifyRenewal := __src.verifyRenewal })) =\n  true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -53538,6 +53538,83 @@
      "location": null,
      "axioms": [
       "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "soracloud::SetSoracloudRuntimeState",
+   "kind": "Soracloud",
+   "model": "Iroha.Isi.Soracloud.Receipts.SetRuntime.exec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudRuntimeState {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_runtime_state(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_service_runtime_authority(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn resolve_inrou_assignments_with_reservations("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Soracloud.Receipts.Authorized a x.state.service x.state.version w ∧\n      x.fmtOk = true ∧\n        x.state.loadBps ≤ 10000 ∧\n          ∃ d,\n            w.fam.deployment x.state.service = some d ∧\n              d.version = x.state.version ∧\n                ∃ b,\n                  w.fam.svc.revisions x.state.service x.state.version = some b ∧\n                    x.state.bundleHash = b.bundleHash ∧\n                      w' =\n                        { ledger := w.ledger, authz := w.authz,\n                          fam := Iroha.Isi.Soracloud.Receipts.SetRuntime.after w.fam x.state }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.Receipts.Authorized a x.state.service x.state.version w",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Receipts.SetRuntime.current",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Receipts.SetRuntime.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Receipts.SetRuntime.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.RuntimeCurrent w.fam → Iroha.Isi.Soracloud.RuntimeCurrent w'.fam ∧ w'.fam.seq = w.fam.seq",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.Soracloud.setRuntime_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Soracloud.Receipts.SetRuntime.exec Iroha.Isi.Soracloud.Witness.alice\n        { state := { service := 7, version := 1, health := 0, loadBps := 100, bundleHash := 1 },\n          fmtOk := true }).succeeds\n    Iroha.Isi.Witness.Soracloud.richWorld =\n  true",
+     "location": null,
+     "axioms": [
       "propext"
      ],
      "counterexample": null,

@@ -788,11 +788,11 @@ class BeaconGateTests(unittest.TestCase):
     def test_validator_staking_controls_are_required_once_in_both_scopes(self):
         controls = {
             "core": (
-                "smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_minimum_and_capacity_including_pending",
+                "smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_and_minimum_and_allows_top_ups_during_withdrawal",
                 "smartcontracts::isi::staking::tests::bond_preparation_respects_self_only_registration_and_closed_status",
                 "smartcontracts::isi::staking::tests::bond_preparation_checks_the_deposit_lane_for_registration_and_top_ups",
                 "smartcontracts::isi::staking::tests::bond_preparation_reserves_the_operator_slot_and_allows_top_ups_at_capacity",
-                "smartcontracts::isi::staking::tests::bond_preparation_counts_pending_nominations_only_toward_capacity",
+                "smartcontracts::isi::staking::tests::pending_only_nomination_keeps_its_slot_but_does_not_meet_the_floor",
                 "smartcontracts::isi::staking::tests::bond_rejects_new_share_at_validator_cap_without_moving_funds",
                 "smartcontracts::isi::staking::tests::schedule_unbond_rejects_request_at_share_cap_atomically",
                 "smartcontracts::isi::staking::tests::staking_successor_share_cap_rejects_overbooked_positions",
@@ -804,6 +804,7 @@ class BeaconGateTests(unittest.TestCase):
                 "sumeragi::evidence::admission::tests::due_penalty_retires_obsolete_admission_before_funding_parent_snapshot",
                 "state::tests::public_lane_staking_roundtrip_through_state_json",
                 "state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window",
+                "state::stake_reserves::tests::restored_nominations_require_matching_commission_and_exact_lots",
                 "state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block",
                 "state::validator_committee::tests::committee_progress_authenticates_every_seat_and_rejects_cross_attempt_proofs",
                 "state::validator_committee::tests::committee_bls_consent_and_beacon_readiness_reject_network_generation_replay",
@@ -823,12 +824,14 @@ class BeaconGateTests(unittest.TestCase):
                 "state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights",
             ),
             "cli": (
-                "staking::tests::delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides",
+                "staking::tests::commission_flag_accepts_zero_and_refuses_metadata_overrides",
                 "staking::tests::bond_rejects_matching_data_space_balances_before_submission",
             ),
             "torii-unit": ("routing::withdrawal_readback_preserves_the_original_lots_and_commitment",
                            "openapi::tests::registration_metadata_requires_the_complete_delegation_contract"),
             "data-model": (
+                "nexus::staking::delegation::tests::commission_alone_opts_in_and_survives_wire_roundtrip",
+                "nexus::staking::delegation::tests::rejects_invalid_commission_and_obsolete_limits",
                 "nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution",
                 "nexus::staking::monetary_codec_tests::monetary_plan_requires_global_balances_for_every_operation",
                 "nexus::staking::monetary_codec_tests::staking_plans_require_whole_xor_minor_units",

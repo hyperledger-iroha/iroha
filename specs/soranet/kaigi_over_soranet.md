@@ -208,6 +208,10 @@ channel, and passes revocations to the hub after each certified read.
 The relay reads `exit_routing.kaigi_stream` ([configuration](../references/configuration.md)).
 Without a hub in the list it opens no store and refuses every route.
 
+Build the operator command with
+`cargo build --release -p iroha_kaigi_route --features hub-cli --bin kaigi-hub`.
+The hub library remains available in the default build.
+
 The hub's operator runs `kaigi-hub identity`, `kaigi-hub serve --config hub.json` and, for each
 call, `kaigi-hub grant`. Give the grant more sessions than members, because a session whose
 relay vanished keeps its place for a while. Let only relays reach the hub's port.
@@ -233,7 +237,7 @@ relay vanished keeps its place for a while. Let only relays reach the hub's port
 | Every binding, bound and signature of the credentials | `cargo test -p iroha_data_model --lib kaigi_route` |
 | Handshakes, group keys, rooms, ticket issue and revocation | `cargo test -p iroha --lib kaigi` |
 | Relay order, replay and revocation across a crash, limits | `cargo test -p soranet-relay kaigi` |
-| Hub, client, failover, and the whole path with a real relay | `cargo test -p iroha_kaigi_route` |
+| Hub, client, failover, and the whole path with a real relay | `cargo test -p iroha_kaigi_route --features hub-cli` |
 
 ## Outstanding work
 

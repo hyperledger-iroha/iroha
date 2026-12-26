@@ -193,6 +193,17 @@ cannot provide that terminal value intentionally stalls rollover until the
 missing usage is recovered; the protocol chooses accounting safety over an
 administrative data-loss escape hatch.
 
+## Service runtime reports
+
+The baseline `soracloud::SetSoracloudRuntimeState` interface writes the service
+health and load for its active revision. The caller must hold
+`CanManageSoracloud` or be an active public-lane validator assigned to that
+revision. The reported bundle hash must match the admitted bundle and the load
+must be at most 10,000 basis points. The write affects only the service report.
+It cannot update a replica observation, assign a host or apply a mailbox result.
+A root must select the interface to execute it. Retirement follows the
+[governed runtime lifecycle](../runtime_upgrades.md).
+
 ## Authoritative Inrou placement
 
 Every admitted Inrou HTTP bundle signs a non-empty `placement_targets`

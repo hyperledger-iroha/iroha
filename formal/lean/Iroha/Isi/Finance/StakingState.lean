@@ -182,8 +182,9 @@ structure State where
   /-- Original committed parameters before any same-block change. -/
   parentNpos : Except Err (Option Npos)
   cadenceMs : Nat
-  /-- Canonical metadata projection. A missing pair is closed to nominations. -/
-  terms : Nat → Except Err (Option (Nat × Nat))
+  /-- Canonical metadata projection. Malformed or obsolete fields fail decoding.
+  Missing commission closes nominations, while an explicit zero opens them. -/
+  commissionBps : Nat → Except Err (Option Nat)
   validators : List (VKey × Validator)
   shares : List (ShareKey × Share)
   custody : VKey → Option (AssetKey × Nat)
@@ -275,10 +276,10 @@ def admissionPolicy (s : State) : Except Err Npos := do
   check p.valid .malformed
   return p
 
-def delegationTerms (s : State) (metadata : Nat) : Except Err (Option (Nat × Nat)) := do
-  let terms ← s.terms metadata
-  check (terms.all fun (limit,rate) => limit > 0 && limit <= u64max && rate < 10000)
-  return terms
+def delegationTerms (s : State) (metadata : Nat) : Except Err (Option Nat) := do
+  let commission ← s.commissionBps metadata
+  check (commission.all fun rate => rate < 10000)
+  return commission
 
 def laneAllowed (s : State) (l : Lane) : Bool :=
   (s.catalogs.row l).any fun r => s.catalogs.active s.height r && s.catalogs.elected r

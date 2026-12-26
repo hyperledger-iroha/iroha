@@ -404,9 +404,14 @@ On `register`, `register-candidate` and `bond`, the CLI encodes
 `--operator-commission-bps 500` as a 5% commission. Supply the rate once,
 either via the flag or via metadata.
 
-Every nonzero nomination after a voluntary
-bond or withdrawal must meet `min_nomination_bond`. A full exit remains possible
-after a penalty or a floor increase.
+A signature over a bounded amount cannot authorize unlimited nominations.
+Restoration rejects registrations and nominations carrying obsolete limits.
+A network with such registrations needs a governed transition with renewed
+consent or settlement before adopting this contract.
+
+Every nonzero nomination after a voluntary bond or withdrawal must meet
+`min_nomination_bond`. A full exit remains possible after a penalty or a floor
+increase.
 New stake is accepted only for `PendingActivation` and `Active` validators;
 terminal or exiting records cannot reacquire custody.
 Preparation checks the observed status and whether a new position fits the

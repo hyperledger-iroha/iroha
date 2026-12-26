@@ -6,6 +6,7 @@
 //! may publish that preparation.
 
 mod owned;
+mod phragmen;
 mod upgrade_rehearsal;
 pub use upgrade_rehearsal::{
     UpgradeElectionRehearsal, UpgradeRotation, UpgradeSeatSupport, assess_upgrade_rotation,
@@ -135,6 +136,8 @@ pub(super) struct CheckedElectionView<'a> {
     policy: &'a ValidatorElectionPolicyV1,
     primary: ChargedBuffer<CheckedSeat<'a>>,
     keys: ChargedBuffer<&'a ConsensusKeyRecord>,
+    nominations: ChargedBuffer<&'a PublicLaneStakeShare>,
+    budget: AllocationBudget,
 }
 #[derive(Clone, Copy)]
 struct CheckedSeat<'a> {
@@ -250,7 +253,22 @@ impl<'a> CheckedElectionView<'a> {
         }
         keys.as_mut_slice()
             .sort_unstable_by(|a, b| a.public_key.cmp(&b.public_key));
+        let third_party = || {
+            world
+                .public_lane_stake_shares()
+                .iter()
+                .filter(|(key, _)| key.0 == LaneId::SINGLE && key.1 != key.2)
+        };
+        let mut nominations = ChargedBuffer::new(third_party().count(), budget)
+            .map_err(BoundaryCaptureError::from)?;
+        for (_, share) in third_party() {
+            nominations
+                .try_push(share)
+                .map_err(|_| "nomination source changed during capture")?;
+        }
         Ok(Self {
+            nominations,
+            budget: budget.clone(),
             policy,
             primary,
             keys,
@@ -371,7 +389,7 @@ impl<'a> CheckedElectionView<'a> {
         !backing.cmp_quantity(&policy.min_self_bond).is_lt()
     }
 
-    /// Rank every custody-eligible candidate without allocating a pool-sized ranking buffer.
+    /// Elect a bounded equal-vote committee from the charged, reconciled prestate.
     /// E+1 prepares the target beacon transcript after this E election; selection requires
     /// the exact consented validator identity and real `PoP`, never future beacon-share readiness.
     pub(super) fn select(
@@ -383,7 +401,7 @@ impl<'a> CheckedElectionView<'a> {
         first: u64,
         last: u64,
         cancelled: Option<CancelledPreparation<'_>>,
-    ) -> Result<SelectedCommittee<'a>, String> {
+    ) -> Result<SelectedCommittee<'a>, Attempt<BoundaryCaptureError>> {
         self.select_excluding(
             validator_algorithm,
             network,
@@ -408,7 +426,7 @@ impl<'a> CheckedElectionView<'a> {
         last: u64,
         cancelled: Option<CancelledPreparation<'_>>,
         excluded: &[iroha_crypto::PublicKey],
-    ) -> Result<SelectedCommittee<'a>, String> {
+    ) -> Result<SelectedCommittee<'a>, Attempt<BoundaryCaptureError>> {
         if last
             .checked_sub(first)
             .and_then(|distance| distance.checked_add(1))
@@ -424,7 +442,8 @@ impl<'a> CheckedElectionView<'a> {
         let target_epoch = selection_epoch
             .checked_add(preparation_delay)
             .ok_or("target epoch overflows")?;
-        let mut selected = SelectedCommittee::empty();
+        let mut candidates = ChargedBuffer::new(self.primary.as_slice().len(), &self.budget)
+            .map_err(BoundaryCaptureError::from)?;
         for seat in self.primary.as_slice() {
             let record = seat.record;
             // Filter before ranking and truncation. Foreign seats must never displace a
@@ -458,17 +477,28 @@ impl<'a> CheckedElectionView<'a> {
                 election_seed,
                 &record.peer_id,
             )?;
-            selected.insert(
-                RankedSeat {
-                    record,
-                    proof,
-                    rank,
-                },
-                self.policy.max_validators as usize,
-            );
+            let share = seat
+                .self_share
+                .ok_or("eligible candidate lacks self custody")?;
+            candidates
+                .try_push(phragmen::Candidate::new(
+                    RankedSeat {
+                        record,
+                        proof,
+                        rank,
+                    },
+                    share,
+                    first,
+                )?)
+                .map_err(|_| "candidate source changed during selection")?;
         }
-        selected.finish();
-        Ok(selected)
+        phragmen::elect(
+            candidates.as_mut_slice(),
+            self.nominations.as_slice(),
+            self.policy,
+            first,
+            &self.budget,
+        )
     }
 }
 
@@ -480,7 +510,7 @@ pub(super) struct RankedSeat<'a> {
     rank: [u8; 32],
 }
 
-/// At most31 seats, all equal votes; no selected peer or proof is cloned here.
+/// At most 31 seats, all equal votes; no selected peer or proof is cloned here.
 pub(super) struct SelectedCommittee<'a> {
     seats: [Option<RankedSeat<'a>>; MAX_VALIDATORS],
     count: usize,
@@ -492,33 +522,8 @@ impl<'a> SelectedCommittee<'a> {
             count: 0,
         }
     }
-    fn insert(&mut self, seat: RankedSeat<'a>, cap: usize) {
-        let position = (0..self.count)
-            .find(|index| {
-                let current = self.seats[*index]
-                    .as_ref()
-                    .expect("initialized rank prefix");
-                (seat.rank, &seat.record.peer_id) < (current.rank, &current.record.peer_id)
-            })
-            .unwrap_or(self.count);
-        if position >= cap {
-            return;
-        }
-        let count = (self.count + 1).min(cap);
-        for index in (position + 1..count).rev() {
-            self.seats[index] = self.seats[index - 1];
-        }
-        self.seats[position] = Some(seat);
-        self.count = count;
-    }
     fn finish(&mut self) {
-        let count = if self.count < 4 {
-            0
-        } else {
-            1 + 3 * ((self.count - 1) / 3)
-        };
-        self.seats[count..].fill(None);
-        self.count = count;
+        let count = self.count;
         self.seats[..count].sort_unstable_by(|left, right| {
             left.as_ref()
                 .expect("initialized selected prefix")

@@ -1317,12 +1317,50 @@ class CoordinatorTests(unittest.TestCase):
         self.assertNotIn('cohort-observation-intent.json', failed)
         self.assertIn('failure.json', failed)
 
+    def test_completed_cohort_reauthenticates_an_intervening_restart(self):
+        plan = plan_for(value=current_deployment())
+        props = {'ActiveState': 'active', 'SubState': 'running', 'ControlPID': '0',
+                 'MainPID': '42', 'InvocationID': 'a' * 32, 'NRestarts': '0'}
+        recorded = [dict(role=role, public=dict(height=201), systemd=dict(props),
+                         unit_stamp=[1], config_stamp=[2], executable=str(guest.PREVIOUS_DAEMON),
+                         state_root_identity=[3, 4], current_target='installed') for role in guest.ROLES]
+        fresh = copy.deepcopy(recorded[0])
+        fresh['public']['height'] = 220
+        recorded[0]['systemd'].update(MainPID='13', InvocationID='b' * 32)
+        checkpoints = [dict(role=role, kura_tip=dict(height=200, hash='d' * 64))
+                       for role in guest.ROLES]
+        args = (plan['units'], recorded, checkpoints, dict(artifacts=plan['artifacts']))
+        with patch.object(guest, 'systemd', return_value=props), \
+             patch.object(guest, 'observe', return_value=fresh) as observe, \
+             patch.object(guest, 'stamp', return_value=[0] * 6 + [2_000_000]), \
+             patch.object(guest, 'native_digest', return_value='b' * 64) as digest, \
+             patch.object(guest, 'require_retained_tip') as prefix, \
+             patch.object(guest, 'checkpoint_barrier') as barrier:
+            bound = guest.bind_completed_cohort(*args)
+            self.assertEqual(bound, [fresh, *recorded[1:]])
+            self.assertEqual(recorded[0]['systemd']['MainPID'], '13')
+            observe.assert_called_once_with(plan['units'][0], expected_commit=guest.OLD, minimum_height=201)
+            prefix.assert_called_once_with(guest.ROLES[0], checkpoints[0]['kura_tip'])
+            barrier.assert_called_once_with(fresh, prior=checkpoints[0])
+            for wrong in (dict(config_stamp=[3]), dict(unit_stamp=[2]), dict(executable='/other'),
+                          dict(systemd=dict(props, InvocationID='c' * 32))):
+                observe.return_value = dict(fresh, **wrong)
+                with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
+                    guest.bind_completed_cohort(*args)
+            observe.return_value = fresh
+            digest.return_value = 'c' * 64
+            with self.assertRaisesRegex(RuntimeError, 'daemon differs'):
+                guest.bind_completed_cohort(*args)
+
     def test_retained_attempt_binds_exact_completed_predecessor(self):
         value = current_deployment()
         build, old_plan = fixture(value)
         plan = plan_for(build, old_plan, value)
         self.assertEqual(plan['schema'], 'taira.daemon-update.plan.v2')
+        props = {'ActiveState': 'active', 'SubState': 'running', 'ControlPID': '0',
+                 'MainPID': '42', 'InvocationID': 'a' * 32, 'NRestarts': '0'}
         with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(guest, 'systemd', return_value=props), \
              patch.object(guest, 'BASE', Path(temporary)), \
              patch.object(guest, 'stamp', return_value=[0] * 6 + [100]):
             prior = Path(temporary) / deployment()['current']['attempt_name']
@@ -1335,7 +1373,7 @@ class CoordinatorTests(unittest.TestCase):
                                        'native_recovery_modes': ['native_strict_restore'] * 4,
                                        'historical_genesis_replay_supported': False,
                                        'commit': guest.OLD, 'network_id': guest.NETWORK},
-                       'after.json': [{'role': role, 'public': {'commit': guest.OLD, 'network_id': guest.NETWORK}} for role in guest.ROLES],
+                       'after.json': [{'role': role, 'systemd': props, 'public': {'commit': guest.OLD, 'network_id': guest.NETWORK}} for role in guest.ROLES],
                        'checkpoint-stopped.json': [
                            {'role': role, 'proof_kind': 'native_strict_restore',
                             'checkpoint_height': 199, 'kura_tip': {'height': 200, 'hash': 'c' * 64}}

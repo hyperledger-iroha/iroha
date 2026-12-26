@@ -399,9 +399,10 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   `integration_tests/tests/sumeragi_npos_committee_transition.rs` define pools of
   five, seven, eight and eleven candidates, missing incumbent keys, missing target
   custody, real-XOR 4→7 and 4→7→4 transitions and a four-seat self-bond with a
-  separate gas asset. The 4→7 case starts three observers after height five,
-  omits their addresses from the founders’ trusted peers and authenticates
-  the first paid seven-seat block through a newly admitted voter. Run all nine with
+  separate gas asset. The 4→7 cases start three or four observers after height five,
+  omit their addresses from the founders’ trusted peers and authenticate
+  the first paid seven-seat block through a newly admitted voter. The eight-candidate
+  test requires overlapping funded nominations to decide the winners. Run all ten with
   `python3 scripts/validator_staking_network.py` from the chosen checkout.
   The runner builds the daemon, ceremony, broker and harness with the locked
   dependencies and requires an exact passing result for every named case.
@@ -869,11 +870,11 @@ maximum committee size and target epoch length. Later configuration changes
 govern subsequent selections. Current custody and complete credentials still
 must satisfy the frozen attempt at activation. Mandatory finality-authorized
 slashing remains executable; voluntary withdrawals and rebinding cannot release
-the boundary's retained obligations. The native selector ranks already eligible
-candidates uniformly using network, selection epoch, target epoch, authenticated
-seed and canonical peer identity, then freezes the largest allowed exact `3f+1`
-committee. Stake gates eligibility and does not multiply votes. Target BLS
-credentials and beacon shares are prepared during E+1.
+the boundary's retained obligations. The native selector uses
+[sequential Phragmén](npos_election.md) on self-bonds and nomination lots to
+freeze the largest allowed exact `3f+1` committee. The authenticated seed breaks
+equal scores. Every elected validator has one vote. Target BLS credentials and
+beacon shares are prepared during E+1.
 
 If credentials were available, a target missing its proof at certified cancellation
 must renew with the same peer and the certified cutoff hash. If no credentials
@@ -884,8 +885,10 @@ Fresh global registrations require the greater of the registration and self-bond
 floors. Review a proposed floor against independently estimated operator control
 with `python3 scripts/validator_staking_concentration.py --committee-size 4 --eligible-identities 8 --operator-identities 2 --registration-floor 1 --self-bond-floor 1.000000001`.
 In this example two identities cost at least 2.000000002 XOR in fresh principal
-and exceed one seat with probability 3/14 on one uniform draw. The pool includes
-those two identities after eligibility and deferral. Peer keys alone cannot
+and exceed one seat with probability 3/14 **only under a uniform tie** such as
+eight identical self-bonds and no nominations. A weighted election needs the
+actual approval graph. The pool includes those two identities after eligibility
+and deferral. Peer keys alone cannot
 establish independence. This calculation does not change governed network policy.
 
 The unimplemented concentration, seat-band and entity-correlation settings have

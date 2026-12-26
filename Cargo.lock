@@ -4481,6 +4481,7 @@ dependencies = [
  "concread",
  "criterion",
  "crossbeam-epoch",
+ "crypto-bigint",
  "dashmap",
  "displaydoc",
  "expect-test",

@@ -2381,7 +2381,7 @@ fn public_lane_reward_claim_schema_requires_exact_fee_consent() {
 }
 
 #[test]
-fn registration_metadata_allows_optional_commission() {
+fn registration_metadata_requires_the_complete_delegation_contract() {
     use iroha_data_model::nexus::DelegationTerms;
 
     let document = canonical_document();
