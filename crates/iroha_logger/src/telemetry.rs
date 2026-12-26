@@ -443,20 +443,15 @@ fn classify_sensitive_field(field_name: &str) -> Option<RedactionReason> {
     if normalized.is_empty() {
         return None;
     }
-    let segments: Vec<&str> = normalized
-        .split('_')
-        .filter(|seg| !seg.is_empty())
-        .collect();
-
-    if let Some(first) = segments.first()
-        && EXPLICIT_REDACTION_PREFIXES.contains(first)
+    if let Some(first) = normalized.split('_').find(|segment| !segment.is_empty())
+        && EXPLICIT_REDACTION_PREFIXES.contains(&first)
     {
         return Some(RedactionReason::Explicit);
     }
 
     if SENSITIVE_FIELD_KEYWORDS
         .iter()
-        .any(|keyword| keyword_matches_segments(keyword, &segments))
+        .any(|keyword| contains_delimited_keyword(&normalized, keyword))
     {
         return Some(RedactionReason::Keyword);
     }
@@ -469,14 +464,13 @@ fn classify_sensitive_field(field_name: &str) -> Option<RedactionReason> {
 /// Single-word keywords match any segment, and multi-word keywords such as
 /// `api_key` match wherever their segment sequence appears, which keeps
 /// compound names like `operator_api_key` in the sensitive taxonomy.
-fn keyword_matches_segments(keyword: &str, segments: &[&str]) -> bool {
-    let keyword_segments: Vec<&str> = keyword.split('_').filter(|seg| !seg.is_empty()).collect();
-    if keyword_segments.is_empty() || keyword_segments.len() > segments.len() {
-        return false;
-    }
-    segments
-        .windows(keyword_segments.len())
-        .any(|window| window == keyword_segments.as_slice())
+fn contains_delimited_keyword(normalized: &str, keyword: &str) -> bool {
+    !keyword.is_empty()
+        && normalized.match_indices(keyword).any(|(start, matched)| {
+            let end = start + matched.len();
+            (start == 0 || normalized.as_bytes()[start - 1] == b'_')
+                && (end == normalized.len() || normalized.as_bytes()[end] == b'_')
+        })
 }
 
 #[cfg(test)]
@@ -622,6 +616,25 @@ mod tests {
                 "expected keyword classification for {field}",
             );
         }
+    }
+
+    #[test]
+    fn compound_keywords_require_complete_adjacent_segments() {
+        for field in ["api_key", "api_key_id", "user_api_key", "user_api_key_id"] {
+            assert!(contains_delimited_keyword(field, "api_key"));
+        }
+        for field in ["myapi_key", "api_keyboard", "api_public_key", "api__key"] {
+            assert!(!contains_delimited_keyword(field, "api_key"));
+        }
+        assert!(!contains_delimited_keyword("api_key", ""));
+        assert_eq!(
+            classify_sensitive_field("..redact.api-key"),
+            Some(RedactionReason::Explicit)
+        );
+        assert_eq!(
+            classify_sensitive_field("user.api--key"),
+            Some(RedactionReason::Keyword)
+        );
     }
 
     #[test]
