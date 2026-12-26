@@ -146,6 +146,16 @@ witness "iroha.instruction.v1::staking::SlashPublicLaneValidator" := slash_succe
 theorem missing_terms_refused : (bond ⟨7⟩ ⟨shareKey, 10 * Q, 0, bondPlan⟩).succeeds w0 = false := by
   decide +kernel
 
+/-- Zero commission opts in. The nominator must sign the exact registered rate. -/
+theorem nomination_commission :
+    let accepts := fun registered signed =>
+      let s := {state0 with commissionBps := fun m => .ok (if m == 1 then registered else signed)}
+      (admitNomination s validator5 2).isOk
+    accepts (some 0) (some 0) = true ∧ accepts (some 9999) (some 9999) = true ∧
+      accepts none none = false ∧ accepts (some 0) (some 1) = false ∧
+      accepts (some 10000) (some 10000) = true ∧ accepts (some 10001) (some 10001) = false := by
+  decide +kernel
+
 /-- Only the surviving lots liable at the original height can absorb a debit. -/
 theorem slash_ignores_later_deposits :
     (match debitLots 10 (4 * Q) [(10, 2 * Q),(11, 7 * Q)] with

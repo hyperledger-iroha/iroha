@@ -59,7 +59,7 @@ isi! {
         /// Amount of stake bonded during registration.
         pub initial_stake: Quantity,
         /// Signed immutable delegation terms and optional descriptive metadata.
-        /// Omitting both reserved fields authorizes self-staking only.
+        /// Omitting the operator commission authorizes self-staking only.
         pub metadata: Metadata,
         /// Signed exact transfer, custody effect, and current-state precondition.
         pub monetary_plan: PublicLaneMonetaryPlanV1,
@@ -271,7 +271,7 @@ isi! {
         pub staker: AccountId,
         /// Stake amount to lock.
         pub amount: Quantity,
-        /// A nominator must sign the validator’s exact reserved delegation terms.
+        /// A nominator must sign the validator’s exact registered commission.
         pub metadata: Metadata,
         /// Signed exact transfer, custody effect, and current-state precondition.
         pub monetary_plan: PublicLaneMonetaryPlanV1,

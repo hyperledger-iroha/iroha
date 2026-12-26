@@ -353,6 +353,7 @@ impl_direct_instruction_box!(
     crate::isi::kaigi_session::RefundKaigiUsageV1,
     crate::isi::kaigi_session::PruneKaigiV1,
 );
+impl_direct_instruction_box!(crate::isi::citizen_referendum::CreateCitizenReferendumV1);
 impl_direct_instruction_box!(
     crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1,
     crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1,
@@ -2494,6 +2495,7 @@ pub mod bond;
 pub mod bridge;
 /// Shared chain-level due-work maintenance.
 pub mod chain;
+pub mod citizen_referendum;
 /// Confidential registry management instructions.
 pub mod confidential;
 /// Content lane instructions.
@@ -2508,11 +2510,15 @@ pub mod escrow;
 pub mod escrow_control;
 /// Hidden-function-backed identifier policy instructions.
 pub mod identifier;
+pub mod installed_sccp;
+pub mod installed_settlement;
+pub mod installed_soracloud;
 /// KAGEMUSHA wallet ledger boundary.
 pub mod kagemusha_wallet;
 /// Kaigi collaboration instructions.
 pub mod kaigi;
 pub mod kaigi_session;
+pub mod layout_successors;
 /// Mint and burn instruction variants and helpers.
 pub mod mint_burn;
 /// Musubi package registry instructions.

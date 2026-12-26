@@ -201,8 +201,8 @@ administrative data-loss escape hatch.
 
 ## Service runtime reports
 
-The baseline `soracloud::SetSoracloudRuntimeState` interface writes the service
-health and load for its active revision. The caller must hold
+The foundation selection binds `soracloud::SetSoracloudRuntimeState`. Its handler
+records health and load for the active revision. The caller must hold
 `CanManageSoracloud` or be an active public-lane validator assigned to that
 revision. The reported bundle hash must match the admitted bundle and the load
 must be at most 10,000 basis points. The write affects only the service report.

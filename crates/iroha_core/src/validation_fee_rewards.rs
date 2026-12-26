@@ -337,7 +337,9 @@ fn collect_pending_fee_evidence_records(
                     .ok_or_else(|| "custody asset has no fixed scale".to_owned())?;
                 stx.world
                     .assets
-                    .get(&AssetId::new(definition.clone(), account.clone()))
+                    .get(&crate::retail_fee::payment_asset(
+                        &stx.world, definition, account,
+                    ))
                     .map(|a| minor_units(a.as_ref(), scale).map_err(|e| e.to_string()))
                     .transpose()
                     .map(|v| v.unwrap_or(0))
@@ -1115,7 +1117,7 @@ pub(crate) fn quantity(amount: u128, scale: u32) -> Result<Quantity, Error> {
     )
     .map_err(|e| fail(e.to_string()))
 }
-/// Read one exact global custody obligation from the immutable authenticated registry.
+/// Read one exact custody obligation from the immutable authenticated registry.
 /// Every lifecycle retains the same state key, so this counts the ledger once.
 pub(crate) fn reserved_fee_custody(
     world: &impl WorldReadOnly,
@@ -1132,9 +1134,10 @@ pub(crate) fn reserved_fee_custody(
             binding.reward_pool_account_id.clone(),
         );
     let treasury = asset
-        == &AssetId::new(
-            binding.ds_asset_id.clone(),
-            binding.treasury_account_id.clone(),
+        == &crate::retail_fee::payment_asset(
+            world,
+            &binding.ds_asset_id,
+            &binding.treasury_account_id,
         );
     if !reward && !treasury {
         return Ok(Quantity::zero());
@@ -1222,7 +1225,7 @@ pub(crate) fn validate_fee_custody_backing(
     };
     for asset in [
         AssetId::new(binding.xor_asset_id, binding.reward_pool_account_id),
-        AssetId::new(binding.ds_asset_id, binding.treasury_account_id),
+        crate::retail_fee::payment_asset(world, &binding.ds_asset_id, &binding.treasury_account_id),
     ] {
         let balance = world
             .assets()

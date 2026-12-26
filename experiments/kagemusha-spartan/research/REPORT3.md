@@ -1,3 +1,5 @@
+> The [historical output index](../LOCAL_ARTIFACTS.md) identifies the original local files cited here. The checkout excludes those files.
+
 **I would replace per-operation proof recursion with local accumulation, and move ZK to export. But I withdraw the round-2 three-second cold-Send claim.** The revised design makes a three-second **local Receive** plausible; a three-second **Send including finalization** still needs a new, measured terminal prover.
 
 Historical research record. See [the experiment README](../README.md) for current implementation status and production gaps.
@@ -28,7 +30,7 @@ Using your calibration:
 - ZK aggregation at blowup 3: \(66.8/15.5 \approx 4.31\) seconds.
 - ZK aggregation at blowup 4: \(137/15.5 \approx 8.84\) seconds.
 
-These are **whole-run proxies**, not isolated recursive-verifier costs. The non-ZK example aggregates two approximately 57 KB proofs and includes construction, preprocessing and verification. Nevertheless, it decisively undermines my allocation of roughly 0.6 seconds to four embedded verifications. [Non-ZK log](../../../output/kagemusha-100x-20261108/spike/runs/agg-nozk-b3p20.log), [ZK instruction count](../../../output/kagemusha-100x-20261108/spike/runs/agg-b3p20.log).
+These are **whole-run proxies**, not isolated recursive-verifier costs. The non-ZK example aggregates two approximately 57 KB proofs and includes construction, preprocessing and verification. Nevertheless, it decisively undermines my allocation of roughly 0.6 seconds to four embedded verifications. [Non-ZK log](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-spike-runs-agg-nozk-b3p20-log), [ZK instruction count](../LOCAL_ARTIFACTS.md#run-kagemusha-100x-20261108-spike-runs-agg-b3p20-log).
 
 The 66-bit WHIR configuration is not an admissible shortcut. Neither are 124-bit defaults automatically evidence of the required composed security level.
 
@@ -69,7 +71,7 @@ I_{\rm commitments}\approx86.9\text{ G},
 \qquad T_{\rm commitments}\approx5.61\text{ s}.
 \]
 
-That explains much of the seven-second half-step. However, the measured genuine Q1 fold spends **15.91 G instructions outside commitments**, approximately 1.03 seconds under your calibration. Constraint evaluation, lookups and witness construction survive a commitment replacement. [MSM measurements](../../../output/kagemusha-nova-folding-20261106/RESULTS.md), [Q1 breakdown](../../../output/kagemusha-nova-folding-20261106/RESULTS.md).
+That explains much of the seven-second half-step. However, the measured genuine Q1 fold spends **15.91 G instructions outside commitments**, approximately 1.03 seconds under your calibration. Constraint evaluation, lookups and witness construction survive a commitment replacement. [MSM measurements](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md), [Q1 breakdown](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md).
 
 A useful sensitivity model is:
 
@@ -120,7 +122,7 @@ Scaling the existing k16 measurements to a **new k13 implementation** gives:
 - Three native claim folds: approximately **0.006 seconds**.
 - One restructuring IPA at export: approximately **0.203 seconds**.
 
-These are linear extrapolations; the current implementation fixes k16, and the proved update/binding work is additional. [Measurements](../../../output/kagemusha-nova-folding-20261106/RESULTS.md).
+These are linear extrapolations; the current implementation fixes k16, and the proved update/binding work is additional. [Measurements](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md).
 
 Consequently, Receive saves approximately the restructuring IPA, but **Send inherits that cost** whenever pending claims need restructuring. It is separate from the compact finalizer’s own IPA.
 
@@ -163,7 +165,7 @@ T_{\rm IPA}\approx0.203\text{ s}.
 
 Retaining an extra non-ZK recursion layer would add a **1.55-second benchmark proxy**. Together those three components consume approximately 2.29 seconds before the terminal ZK decider, operation update, preparation and durability. That version has no credible established three-second budget.
 
-Nor can we reuse the current Pasta decider unchanged: its measured Q+A proving and opening work totals approximately 157 G instructions, or **10.1 seconds** under this calibration, before wrappers. [Current decider measurements](../../../output/kagemusha-nova-folding-20261106/RESULTS.md).
+Nor can we reuse the current Pasta decider unchanged: its measured Q+A proving and opening work totals approximately 157 G instructions, or **10.1 seconds** under this calibration, before wrappers. [Current decider measurements](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md).
 
 **Receive can omit finalization only when it exports no new proof.**
 
@@ -206,7 +208,7 @@ Below is a concrete **acceptance budget**, not another claimed forecast.
 | Remaining compact proving work | \(U\) | — | \(U\) | — | Unmeasured |
 | **Total** | **\(1.94+D+U\)** | **2.06** | **\(1.69+D+U\)** | **1.66** | Conditional |
 
-The native-verification allowance has some grounding: scaling the measured 4.15 G k16 generator decision to k13 gives about **0.067 seconds for two decisions**. Parsing, matrix evaluation, sumchecks and other group equations must fit the remaining allowance. [Decision measurement](../../../output/kagemusha-nova-folding-20261106/RESULTS.md).
+The native-verification allowance has some grounding: scaling the measured 4.15 G k16 generator decision to k13 gives about **0.067 seconds for two decisions**. Parsing, matrix evaluation, sumchecks and other group equations must fit the remaining allowance. [Decision measurement](../LOCAL_ARTIFACTS.md#run-kagemusha-nova-folding-20261106-results-md).
 
 This table makes the conclusions testable:
 

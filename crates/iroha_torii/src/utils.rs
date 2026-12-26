@@ -566,6 +566,18 @@ fn has_supported_json_charset(parameters: &[MediaParameter]) -> bool {
 /// `None` and retain their exact media-type negotiation rules.
 #[must_use]
 pub fn typed_response_format_for_content_type(raw: &str) -> Option<ResponseFormat> {
+    // Torii emits these exact values. Other spellings and parameters still
+    // require the full grammar, including charset and duplicate checks.
+    match raw {
+        JSON_MIME_TYPE | "application/json; charset=utf-8" => return Some(ResponseFormat::Json),
+        NORITO_MIME_TYPE => return Some(ResponseFormat::Norito),
+        _ => {}
+    }
+    // Native responses are parsed separately against their exact media type.
+    let (type_name, _) = raw.split_once('/')?;
+    if !trim_optional_whitespace(type_name).eq_ignore_ascii_case("application") {
+        return None;
+    }
     let media_type = parse_media_type(raw).ok()?;
     if !media_type.has_concrete_type()
         || media_type
@@ -838,7 +850,8 @@ pub fn norito_request_content_type(headers: &axum::http::HeaderMap) -> Result<()
         format!("unsupported Content-Type; use {NORITO_MIME_TYPE}"),
     ))
 }
-fn not_acceptable(message: impl Into<String>) -> Response {
+/// Render a negotiation failure once the endpoint has ruled out native responses.
+pub(crate) fn not_acceptable(message: impl Into<String>) -> Response {
     // When no requested representation can be selected there is no negotiated
     // format to honor. The first-release contract uses a typed JSON envelope as
     // the deterministic fallback for the 406 itself.
@@ -970,20 +983,14 @@ fn parse_accept_ranges(raw: &str) -> Result<Vec<ParsedAcceptRange>, MediaParseEr
         })
         .collect()
 }
-#[allow(clippy::result_large_err)]
-fn parse_accept_header(header: &HeaderValue) -> Result<Vec<ParsedAcceptRange>, Response> {
-    let raw = header.to_str().map_err(|_| {
-        not_acceptable(
-            "invalid Accept header encoding; supported: application/json, application/x-norito",
-        )
-    })?;
-    parse_accept_ranges(raw).map_err(|error| {
-        let message = match error {
-            MediaParseError::InvalidQuality => "invalid q-value in Accept header",
-            MediaParseError::DuplicateParameter => "duplicate parameter in Accept header",
-            MediaParseError::InvalidSyntax => "malformed Accept header",
-        };
-        not_acceptable(message)
+fn parse_accept_header(header: &HeaderValue) -> Result<Vec<ParsedAcceptRange>, &'static str> {
+    let raw = header.to_str().map_err(
+        |_| "invalid Accept header encoding; supported: application/json, application/x-norito",
+    )?;
+    parse_accept_ranges(raw).map_err(|error| match error {
+        MediaParseError::InvalidQuality => "invalid q-value in Accept header",
+        MediaParseError::DuplicateParameter => "duplicate parameter in Accept header",
+        MediaParseError::InvalidSyntax => "malformed Accept header",
     })
 }
 fn typed_range_specificity(
@@ -1084,109 +1091,66 @@ pub(crate) fn prefers_c10_manifest(accept: Option<&HeaderValue>) -> bool {
 /// explicitly forbids both JSON and Norito or contains an invalid q-value.
 #[allow(clippy::result_large_err)] // callers expect to bubble the full HTTP response on negotiation failure
 pub fn negotiate_response_format(accept: Option<&HeaderValue>) -> Result<ResponseFormat, Response> {
-    negotiate_response_format_with_default(accept, ResponseFormat::Json)
+    select_response_format(accept).map_err(not_acceptable)
 }
-#[allow(clippy::result_large_err)] // callers expect to bubble the full HTTP response on negotiation failure
-fn negotiate_response_format_with_default(
+/// Select a typed representation without encoding a speculative 406 body.
+/// Diagnostic and protocol routes may still serve an exact native representation.
+pub(crate) fn select_response_format(
     accept: Option<&HeaderValue>,
-    default_format: ResponseFormat,
-) -> Result<ResponseFormat, Response> {
-    #[derive(Copy, Clone, Debug)]
-    struct MediaRange {
-        quality: u16,
-        specificity: MediaSpecificity,
-        index: usize,
-        matches_json: bool,
-        matches_norito: bool,
-    }
-
-    #[derive(Copy, Clone)]
-    struct EffectivePreference {
-        format: ResponseFormat,
+) -> Result<ResponseFormat, &'static str> {
+    // Once the most specific range for each representation is known, compare
+    // representations by quality first, then specificity.
+    #[derive(Copy, Clone, Eq, Ord, PartialEq, PartialOrd)]
+    struct Preference {
         quality: u16,
         specificity: MediaSpecificity,
     }
 
     let Some(header) = accept else {
-        return Ok(default_format);
+        return Ok(ResponseFormat::Json);
     };
-    let parsed_ranges = parse_accept_header(header)?;
-
-    let mut ranges = Vec::new();
-    for (index, range) in parsed_ranges.iter().enumerate() {
-        let json_specificity = typed_range_specificity(&range.media_type, ResponseFormat::Json);
-        let norito_specificity = typed_range_specificity(&range.media_type, ResponseFormat::Norito);
-        if let Some(specificity) = json_specificity {
-            ranges.push(MediaRange {
-                quality: range.quality,
-                specificity,
-                index,
-                matches_json: true,
-                matches_norito: false,
-            });
-        }
-        if let Some(specificity) = norito_specificity {
-            ranges.push(MediaRange {
-                quality: range.quality,
-                specificity,
-                index,
-                matches_json: false,
-                matches_norito: true,
-            });
-        }
+    // Only complete, parameter-free header values bypass the parser.
+    if matches!(header.as_bytes(), b"*/*" | b"application/*") || header == JSON_MIME_TYPE {
+        return Ok(ResponseFormat::Json);
     }
-    let effective = |format: ResponseFormat| {
-        ranges
-            .iter()
-            .filter(|range| match format {
-                ResponseFormat::Json => range.matches_json,
-                ResponseFormat::Norito => range.matches_norito,
-            })
-            // RFC-style precedence: the most-specific media range determines
-            // the quality for a representation. This is important for an
-            // explicit `q=0`, which must not be undone by a wildcard.
-            .max_by_key(|range| (range.specificity, core::cmp::Reverse(range.index)))
-            .map(|range| EffectivePreference {
-                format,
-                quality: range.quality,
-                specificity: range.specificity,
-            })
-    };
-    let json = effective(ResponseFormat::Json).filter(|candidate| candidate.quality > 0);
-    let norito = effective(ResponseFormat::Norito).filter(|candidate| candidate.quality > 0);
-    let selected = match (json, norito) {
-        (Some(json), Some(norito)) => {
-            if json.quality > norito.quality {
-                json
-            } else if norito.quality > json.quality {
-                norito
-            } else if json.specificity > norito.specificity {
-                json
-            } else if norito.specificity > json.specificity {
-                norito
-            } else if json.specificity.type_level == 3 {
-                // Equal explicit preferences use Torii's binary-first tie
-                // break. Wildcard-only ties use the interoperable JSON
-                // representation while an omitted header retains the
-                // endpoint's default.
-                norito
-            } else {
-                json
+    if header == NORITO_MIME_TYPE {
+        return Ok(ResponseFormat::Norito);
+    }
+
+    let mut json: Option<Preference> = None;
+    let mut norito: Option<Preference> = None;
+    for range in parse_accept_header(header)? {
+        for (format, best) in [
+            (ResponseFormat::Json, &mut json),
+            (ResponseFormat::Norito, &mut norito),
+        ] {
+            // First wins at equal specificity. Keep even q=0 until the end so
+            // a wildcard cannot override an explicit rejection.
+            if let Some(specificity) = typed_range_specificity(&range.media_type, format)
+                && best.is_none_or(|current| specificity > current.specificity)
+            {
+                *best = Some(Preference {
+                    quality: range.quality,
+                    specificity,
+                });
             }
         }
-        (Some(candidate), None) | (None, Some(candidate)) => candidate,
-        (None, None) => {
-            return Err(not_acceptable(
-                "unsupported Accept header; use application/json or application/x-norito",
-            ));
-        }
-    };
-    if selected.quality == 0 {
-        return Err(not_acceptable(
-            "unsupported Accept header; use application/json or application/x-norito",
-        ));
     }
-    Ok(selected.format)
+    let json = json.filter(|candidate| candidate.quality > 0);
+    let norito = norito.filter(|candidate| candidate.quality > 0);
+    match (json, norito) {
+        (None, None) => {
+            Err("unsupported Accept header; use application/json or application/x-norito")
+        }
+        (None, Some(_)) => Ok(ResponseFormat::Norito),
+        (Some(json), Some(norito))
+            if norito > json || (norito == json && json.specificity.type_level == 3) =>
+        {
+            // Only an explicit tie gets the binary-first tie-break.
+            Ok(ResponseFormat::Norito)
+        }
+        (Some(_), _) => Ok(ResponseFormat::Json),
+    }
 }
 /// Validate `Accept` for JSON-only dynamic endpoints.
 ///
@@ -1246,7 +1210,11 @@ pub fn ensure_response_media_type_acceptable(
     let Some(header) = accept else {
         return Ok(());
     };
-    let parsed_ranges = parse_accept_header(header)?;
+    // Validate the actual response even when the client accepts anything.
+    if header.as_bytes() == b"*/*" {
+        return Ok(());
+    }
+    let parsed_ranges = parse_accept_header(header).map_err(not_acceptable)?;
     let mut effective: Option<(MediaSpecificity, usize, u16)> = None;
     for (index, range) in parsed_ranges.iter().enumerate() {
         let Some(specificity) = native_range_specificity(&range.media_type, &actual) else {
@@ -1279,7 +1247,10 @@ fn negotiate_single_typed_response(
         ResponseFormat::Json => JSON_MIME_TYPE,
         ResponseFormat::Norito => NORITO_MIME_TYPE,
     };
-    let parsed_ranges = parse_accept_header(header)?;
+    if matches!(header.as_bytes(), b"*/*" | b"application/*") || header == supported {
+        return Ok(());
+    }
+    let parsed_ranges = parse_accept_header(header).map_err(not_acceptable)?;
     let mut effective: Option<(MediaSpecificity, usize, u16)> = None;
     for (index, range) in parsed_ranges.iter().enumerate() {
         let Some(specificity) = typed_range_specificity(&range.media_type, format) else {
@@ -3376,6 +3347,91 @@ pub mod extractors {
                     super::super::prefers_c10_manifest(Some(&media)),
                     expected,
                     "{header}"
+                );
+            }
+        }
+        #[test]
+        fn negotiate_common_accept_values_match_full_grammar() {
+            use super::super::{
+                ResponseFormat::{Json, Norito},
+                ensure_typed_response_format_acceptable, negotiate_response_format,
+            };
+            for (exact, equivalent, preferred, accepts_both) in [
+                ("application/json", " Application/JSON ;q=1 ", Json, false),
+                (
+                    "application/x-norito",
+                    " APPLICATION/X-NORITO ;q=1 ",
+                    Norito,
+                    false,
+                ),
+                ("*/*", " */* ;q=1 ", Json, true),
+                ("application/*", " Application/* ;q=1 ", Json, true),
+            ] {
+                for raw in [exact, equivalent] {
+                    let header = HeaderValue::from_static(raw);
+                    assert_eq!(
+                        negotiate_response_format(Some(&header)).unwrap(),
+                        preferred,
+                        "{raw}"
+                    );
+                    for format in [Json, Norito] {
+                        assert_eq!(
+                            ensure_typed_response_format_acceptable(Some(&header), format).is_ok(),
+                            accepts_both || format == preferred,
+                            "{raw} for {format:?}"
+                        );
+                    }
+                }
+            }
+        }
+        #[test]
+        fn negotiate_accept_preserves_first_exclusion_and_checks_trailing_ranges() {
+            use super::super::{ResponseFormat::Norito, negotiate_response_format};
+            for raw in [
+                "application/json, application/x-norito",
+                "application/x-norito, application/json",
+                "*/*, application/json;q=0, application/json",
+            ] {
+                let header = HeaderValue::from_static(raw);
+                assert_eq!(
+                    negotiate_response_format(Some(&header)).unwrap(),
+                    Norito,
+                    "{raw}"
+                );
+            }
+            for raw in [
+                "application/json;q=0, application/json, application/x-norito;q=0, */*",
+                "application/json, application/x-norito, text/plain;q=bad",
+                "*/*, application/json;q=0, application/x-norito;q=0",
+            ] {
+                let header = HeaderValue::from_static(raw);
+                assert_eq!(
+                    negotiate_response_format(Some(&header))
+                        .unwrap_err()
+                        .status(),
+                    StatusCode::NOT_ACCEPTABLE,
+                    "{raw}"
+                );
+            }
+        }
+        #[test]
+        fn typed_response_content_type_classifies_canonical_headers_and_variants() {
+            use super::super::{
+                ResponseFormat::{Json, Norito},
+                typed_response_format_for_content_type,
+            };
+            for (raw, expected) in [
+                ("application/json", Some(Json)),
+                ("application/json; charset=utf-8", Some(Json)),
+                ("application/x-norito", Some(Norito)),
+                (" Application/X-Norito ", Some(Norito)),
+                ("\tAPPLICATION/Json; charset=UTF-8", Some(Json)),
+                ("text/plain; charset=utf-8", None),
+            ] {
+                assert_eq!(
+                    typed_response_format_for_content_type(raw),
+                    expected,
+                    "{raw}"
                 );
             }
         }

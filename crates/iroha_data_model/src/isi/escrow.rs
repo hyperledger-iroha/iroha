@@ -1,6 +1,7 @@
 use super::*;
 isi! {
     /// Open a ledger-managed numeric asset escrow.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::OpenAssetEscrow")]
     pub struct OpenAssetEscrow {
         /// Caller-selected escrow identifier.
@@ -47,6 +48,7 @@ impl OpenAssetEscrow {
 }
 isi! {
     /// Accept an open asset escrow as its buyer.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::AcceptAssetEscrow")]
     pub struct AcceptAssetEscrow {
         /// Escrow to accept.
@@ -62,6 +64,7 @@ impl AcceptAssetEscrow {
 }
 isi! {
     /// Mark an accepted asset escrow as paid off-chain.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::MarkEscrowPaymentSent")]
     pub struct MarkEscrowPaymentSent {
         /// Escrow whose payment has been sent.
@@ -77,6 +80,7 @@ impl MarkEscrowPaymentSent {
 }
 isi! {
     /// Release a paid escrow to its accepted buyer.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::ReleaseAssetEscrow")]
     pub struct ReleaseAssetEscrow {
         /// Escrow to release.
@@ -92,6 +96,7 @@ impl ReleaseAssetEscrow {
 }
 isi! {
     /// Cancel an open or accepted escrow before payment is marked.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::CancelAssetEscrow")]
     pub struct CancelAssetEscrow {
         /// Escrow to cancel.
@@ -107,6 +112,7 @@ impl CancelAssetEscrow {
 }
 isi! {
     /// Open a dispute for court moderation.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::OpenEscrowDispute")]
     pub struct OpenEscrowDispute {
         /// Escrow to dispute.
@@ -139,6 +145,7 @@ impl OpenEscrowDispute {
 }
 isi! {
     /// Resolve a disputed escrow by splitting funds between buyer and seller.
+    #[derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::escrow::ResolveEscrowDispute")]
     pub struct ResolveEscrowDispute {
         /// Escrow to resolve.

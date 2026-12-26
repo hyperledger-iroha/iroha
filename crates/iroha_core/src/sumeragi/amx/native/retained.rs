@@ -581,6 +581,9 @@ impl Demand {
     fn escrow_input(&mut self, source: EscrowInput<'_>) -> Result<(), GraphError> {
         self.account(source.leg.source.account())?;
         self.account(&source.leg.destination)?;
+        if let Some(assessment) = &source.leg.retail_assessment {
+            self.account(&assessment.account_id)?;
+        }
         self.quantity(&source.leg.amount)?;
         self.account(source.custody)
     }
@@ -812,6 +815,15 @@ impl Construction {
                     *source.leg.source.scope(),
                 ),
                 destination: self.account(&source.leg.destination)?,
+                retail_assessment: match &source.leg.retail_assessment {
+                    Some(assessment) => {
+                        Some(iroha_data_model::validation_fee::RetailFeeAssessmentV1 {
+                            account_id: self.account(&assessment.account_id)?,
+                            ..*assessment
+                        })
+                    }
+                    None => None,
+                },
                 amount: self.quantity(&source.leg.amount)?,
             },
             custody: self.account(source.custody)?,

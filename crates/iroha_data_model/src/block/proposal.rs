@@ -1,6 +1,6 @@
 //! Borrowed projection of executed lane merges to their original signed proposal.
 
-use super::*;
+use super::{execution_context::ExternalRows, *};
 use crate::{
     consensus::{FinalizedGlobalThresholdBeaconPulseV1, NposConsensusEffects},
     da::pin_intent::DaPinIntentBundle,
@@ -151,7 +151,7 @@ impl<'a> From<&'a SumeragiLaneMergeSection> for Merge<'a> {
 #[derive(Encode, PartialEq, Eq)]
 struct Context<'a> {
     version: u8,
-    external: Elements<'a, ExternalExecutionContext>,
+    external: ExternalRows<'a>,
     lane_merge: Option<Merge<'a>>,
 }
 
@@ -194,7 +194,7 @@ impl<'a> Payload<'a> {
         let external = &source.external_entrypoints[..keep];
         let execution_context = source.execution_context.as_ref().map(|context| Context {
             version: context.version,
-            external: Elements(if count == 0 {
+            external: ExternalRows(if count == 0 {
                 &context.external
             } else {
                 &context.external[..keep]
@@ -235,5 +235,151 @@ impl<'a> Payload<'a> {
             global_beacon_pulse: OutputFieldRef(&source.global_beacon_pulse),
             execution_context,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_model_base::topology::{DataSpaceId, LaneId};
+    use norito::core as ncore;
+
+    /// Independent control using the same element sequence as the other proposal fields.
+    #[derive(Encode)]
+    struct OrdinaryContext<'a> {
+        version: u8,
+        external: Elements<'a, ExternalExecutionContext>,
+        lane_merge: Option<Merge<'a>>,
+    }
+
+    fn repeated_rows(count: usize) -> Vec<ExternalExecutionContext> {
+        (0..count)
+            .map(|index| {
+                ExternalExecutionContext::new(
+                    HashOf::from_untyped_unchecked(Hash::new(index.to_le_bytes())),
+                    LaneId::new(7),
+                    DataSpaceId::new(99),
+                )
+            })
+            .collect()
+    }
+
+    fn contexts(rows: &[ExternalExecutionContext]) -> (Context<'_>, OrdinaryContext<'_>) {
+        let version = BlockExecutionContextBundle::VERSION;
+        (
+            Context {
+                version,
+                external: ExternalRows(rows),
+                lane_merge: None,
+            },
+            OrdinaryContext {
+                version,
+                external: Elements(rows),
+                lane_merge: None,
+            },
+        )
+    }
+
+    #[test]
+    fn borrowed_proposal_context_reuses_only_the_common_prefix_route() {
+        #[derive(Default)]
+        struct Trace {
+            bytes: Vec<u8>,
+            writes: usize,
+        }
+        impl std::io::Write for Trace {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let stream = |value: &dyn ncore::SerializePayload| {
+            let mut trace = Trace::default();
+            value
+                .serialize(&mut ncore::Encoder::new(&mut trace))
+                .unwrap();
+            trace
+        };
+        let mut rows = repeated_rows(130);
+        rows[129].routing_plan_digest = Hash::new(b"merged suffix");
+        let _nested = ncore::EncodeValueDepthGuard::enter().unwrap();
+        for keep in [0, 1, 129, 130] {
+            let (projected, ordinary) = contexts(&rows[..keep]);
+            let actual = stream(&projected);
+            let expected = stream(&ordinary);
+            assert_eq!(actual.bytes, expected.bytes);
+            assert_eq!(
+                ncore::encoded_payload_len(&projected).unwrap(),
+                expected.bytes.len()
+            );
+            if keep == 129 {
+                // Stream whole encoded rows, including each distinct entrypoint hash.
+                assert!(actual.writes < expected.writes);
+            } else {
+                assert_eq!(actual.writes, expected.writes);
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_proposal_context_preserves_count_and_depth_refusals() {
+        let rows = repeated_rows(8);
+        let (projected, ordinary) = contexts(&rows);
+        let len = ncore::encoded_payload_len(&ordinary).unwrap();
+        for limit in [len, len - 1] {
+            let count = |value: &dyn ncore::SerializePayload| {
+                ncore::encoded_payload_len_bounded(value, limit)
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let expected = count(&ordinary);
+            assert_eq!(expected.is_ok(), limit == len);
+            assert_eq!(count(&projected), expected);
+        }
+        // Leave room for the context, but not a nested row. A scratch miss
+        // must retain the original depth error.
+        let mut guards: Vec<_> = (1..ncore::MAX_VALUE_NESTING_DEPTH)
+            .map(|_| ncore::EncodeValueDepthGuard::enter().unwrap())
+            .collect();
+        let values: [&dyn ncore::SerializePayload; 2] = [&projected, &ordinary];
+        for value in values {
+            assert!(matches!(
+                ncore::encoded_payload_len(value),
+                Err(ncore::Error::NestingDepthExceeded { .. })
+            ));
+        }
+        while guards.pop().is_some() {}
+    }
+
+    #[test]
+    #[ignore = "local timing diagnostic for the proposal context counting pass"]
+    fn benchmark_borrowed_proposal_context_20k() {
+        use std::{hint::black_box, time::Instant};
+
+        let rows = repeated_rows(20_000);
+        let (projected, ordinary) = contexts(&rows);
+        let expected = ordinary.encode();
+        assert_eq!(projected.encode(), expected);
+        let values: [&dyn ncore::SerializePayload; 2] = [&ordinary, &projected];
+        let mut timings = [[Duration::ZERO; 9]; 2];
+        for round in 0..9 {
+            for index in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                let len = ncore::encoded_payload_len(black_box(values[index])).unwrap();
+                timings[index][round] = start.elapsed();
+                assert_eq!(len, expected.len());
+            }
+        }
+        let [generic, shared] = timings.map(|mut samples| {
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        });
+        eprintln!(
+            "proposal context count, 20000 rows, {} bytes, median of 9: generic {generic:?}, shared {shared:?}",
+            expected.len()
+        );
     }
 }

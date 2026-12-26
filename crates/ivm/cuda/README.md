@@ -194,7 +194,7 @@ the WSL system directory); Windows restricts `nvcuda.dll` lookup to System32.
 Missing drivers and missing symbols return CUDA errors and preserve CPU fallback.
 The driverless CI job exercises real dynamic loading with a small test library,
 builds `cust`, and proves that public bindings start without a driver. See
-[`vendor/cust_raw/UPSTREAM.md`](../../../../vendor/cust_raw/UPSTREAM.md).
+[`vendor/cust_raw/UPSTREAM.md`](../../../vendor/cust_raw/UPSTREAM.md).
 
 TODO: qualify complete ordinary default-target packaging after the PTX and signed
 provenance gates pass. Do not enable default CUDA before those artifacts exist.

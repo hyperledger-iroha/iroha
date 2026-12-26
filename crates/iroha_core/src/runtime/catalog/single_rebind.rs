@@ -61,7 +61,7 @@ impl ReleaseCatalog {
             };
             let mut successor = owner.clone();
             successor.code = declared.code.clone();
-            successor.entrypoint = EntrypointV1::Instructions(vec![interface]);
+            successor.entrypoint = EntrypointV1::Instructions(vec![interface].into());
             composed.push((*id, interface, successor));
         }
         for (predecessor, interface, successor) in composed {
@@ -205,6 +205,25 @@ mod tests {
         assert_eq!(first, last);
         assert!(inrou_watermarks_enabled(&first).unwrap());
         assert!(nomination_weighted_election(&first).unwrap());
+    }
+
+    #[test]
+    fn citizen_referenda_preserve_the_selected_election_and_advert_rules() {
+        let catalog = release_catalog().unwrap();
+        let referenda = additions::CITIZEN_REFERENDA.module;
+        let election = NPOS_ELECTION.module;
+        let adverts = INROU_WATERMARKS.module;
+        let (first, published) = catalog
+            .build_foundation(&[referenda, election, adverts])
+            .unwrap();
+        let (last, _) = catalog
+            .build_foundation(&[adverts, election, referenda])
+            .unwrap();
+        assert_eq!(first, last);
+        first.check_closure(&published).unwrap();
+        assert!(crate::runtime::citizen_referenda_enabled(&first).unwrap());
+        assert!(nomination_weighted_election(&first).unwrap());
+        assert!(inrou_watermarks_enabled(&first).unwrap());
     }
 
     #[test]

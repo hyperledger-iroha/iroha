@@ -140,7 +140,7 @@ const pqCredential: StakingEpochAuthorizationV1 = { ...authorization, beacon: { 
 const pins: StakingInstructionPinsV1 = { networkId, networkPrefix: 753, xorAssetDefinitionId: pinnedXor, laneId: 0 };
 const registered = buildRegisterPublicLaneValidatorInstruction(prepared, {
   ...pins, validator: "account", peerId: "peer", initialStake: "1000",
-  delegation: { limitXorMinor: 18446744073709551615n, commissionBps: 525 }, metadata: { purpose: "nomination" },
+  delegation: { commissionBps: 525 }, metadata: { purpose: "nomination" },
 });
 const bonded = buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "account", staker: "account", amount: "1" });
 const finalized = buildFinalizePublicLaneUnbondInstruction(prepared, { ...pins, validator: "account", staker: "account", requestId: "hash" });
@@ -151,8 +151,11 @@ const stakeAccount: string = registered.RegisterPublicLaneValidator.stake_accoun
 buildClaimNorito(prepared, { laneId: 0, recipient: "account" });
 // @ts-expect-error a withdrawal names its exact request, not an amount
 buildFinalizePublicLaneUnbondInstruction(prepared, { ...pins, validator: "account", staker: "account", amount: "1" });
-// @ts-expect-error a delegation limit without its commission is not a delegation
-buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: { limitXorMinor: 1n } });
+buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: { commissionBps: 0n } });
+// @ts-expect-error nominations require an explicit commission
+buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: {} });
+// @ts-expect-error the retired cap cannot accompany the commission
+buildBondPublicLaneStakeInstruction(prepared, { ...pins, validator: "a", staker: "b", amount: "1", delegation: { limitXorMinor: 1n, commissionBps: 0 } });
 
 void [pqAuthorization, pqCredential, signable, stakeAccount];
 

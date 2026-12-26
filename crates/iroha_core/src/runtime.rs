@@ -21,6 +21,7 @@ pub(crate) mod execution;
 pub(crate) mod generic_carriers;
 pub mod ironwood;
 pub mod keyed_state;
+pub mod layout_upgrade;
 pub mod lifecycle_activation;
 pub mod lifecycle_preflight;
 pub(crate) mod lifecycle_support;
@@ -53,6 +54,7 @@ use iroha_data_model::runtime::{
 };
 use mv::storage::Storage;
 
+pub use catalog::citizen_referenda::citizen_referenda_enabled;
 pub use catalog::kaigi_sessions::kaigi_sessions_enabled;
 pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
 pub(crate) use catalog::single_rebind::{inrou_watermarks_enabled, nomination_weighted_election};
@@ -124,6 +126,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::KAIGI_SESSIONS.module
         || through == catalog::additions::NPOS_ELECTION.module
         || through == catalog::additions::INROU_WATERMARKS.module
+        || through == catalog::additions::CITIZEN_REFERENDA.module
         || through == catalog::additions::PRIVATE_SWAP.module
         || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
         || through == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
@@ -150,6 +153,7 @@ pub fn activate_additions_for_testing(
                 || addition.module == catalog::additions::KAIGI_SESSIONS.module
                 || addition.module == catalog::additions::NPOS_ELECTION.module
                 || addition.module == catalog::additions::INROU_WATERMARKS.module
+                || addition.module == catalog::additions::CITIZEN_REFERENDA.module
                 || addition.module == catalog::additions::MULTISIG_REGISTRATION.module
                 || addition.module == catalog::additions::SORAFS_RELIABILITY.module)
                 && addition.rebinds.keys().all(|wire| {

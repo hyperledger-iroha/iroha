@@ -822,6 +822,7 @@ Generate a Sora network bundle without starting validators
 * `-p`, `--peers <COUNT>` — Number of validators to generate (an exact `3f + 1` committee, minimum four)
 
   Default value: `4`
+* `--taira-max-validators <COUNT>` — Sign a future global election ceiling for fresh Taira genesis (4, 7, …, 31). Taira still starts with four validators. Defaults to four
 * `-s`, `--seed <SEED>` — Optional UTF-8 seed for deterministic keys.
 
    Omit this option to generate independent keys from operating-system entropy.
@@ -850,6 +851,8 @@ Generate a Sora network bundle without starting validators
     The baseline and the isolated private swap module
   - `sorafs-reliability`:
     The baseline and the complete SoraFS reliability rules
+  - `citizen-referenda`:
+    The baseline and public referenda that citizens create
 
 
 
@@ -984,6 +987,8 @@ Generate a genesis configuration and standard-output in JSON format
     The baseline and the isolated private swap module
   - `sorafs-reliability`:
     The baseline and the complete SoraFS reliability rules
+  - `citizen-referenda`:
+    The baseline and public referenda that citizens create
 
 * `--allowed-signing <ALGO>` — Explicit ordinary signing/controller algorithms in ascending canonical tag order. Repeat this flag for every selected member; duplicates and omissions are not filled in
 

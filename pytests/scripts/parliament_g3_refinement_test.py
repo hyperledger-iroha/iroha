@@ -34,6 +34,15 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
     changes = g3.lower({**source, "world": missing})
     assert "let world := { world with terminal := tx.terminal }" not in changes
 
+    # Neither a nonempty transfer nor a second commit hidden in a scratch branch
+    # is a permitted, unprojected effect after table publication.
+    for mutation in ("self.event_scratch.internal = self.external_event_buf;",
+                     "self.parliament_anonymous_runtime_enactments.apply();"):
+        recycling = "self.event_scratch.internal = self.internal_event_buf;"
+        assert source["world"].count(recycling) == 1
+        with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+            g3.lower({**source, "world": source["world"].replace(recycling, mutation)})
+
     missing_catalog = source["world"].replace("self.dataspace_catalog.apply();", "")
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
         g3.lower({**source, "world": missing_catalog})

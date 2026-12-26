@@ -50,16 +50,10 @@ class RegisterNftInstruction(
                 }
             }
             return RegisterNftInstruction(
-                nftId = requireArgument(arguments, "nft"),
+                nftId = arguments.requiredArgument("nft"),
                 metadata = metadata,
                 arguments = arguments,
             )
-        }
-
-        private fun requireArgument(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

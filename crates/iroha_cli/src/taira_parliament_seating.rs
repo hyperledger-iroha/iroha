@@ -11,7 +11,9 @@
 //!   account whose key it discards (core moves citizenship bonds itself), generates the citizen
 //!   keys as owner-only runtime secrets, and appends the escrow and each citizen's account, bond
 //!   plus fee float, and `RegisterCitizen` to the unsigned genesis manifest in batches that
-//!   fit the bootstrap quantity limit. Re-signing the
+//!   fit the bootstrap quantity limit. On request it also founds the network with referenda that
+//!   citizens create (`--citizen-referenda`) and with a court for marketplace escrow disputes
+//!   (`--escrow-court-public-key`). Re-signing the
 //!   manifest stays with `kagami genesis sign`;
 //! - the genesis citizen census that `iroha taira public-reset prepare-public-inputs` uses to
 //!   refuse an unseated network ([`require_seated_localnet`]).
@@ -32,16 +34,17 @@ use iroha::{
     data_model::{
         NetworkId,
         account::{Account, AccountId, address::ChainDiscriminantGuard},
-        asset::{AssetDefinitionId, AssetId},
+        asset::{AssetDefinition, AssetDefinitionId, AssetId, NewAssetDefinition},
         isi::{
             Grant, GrantBox, InstructionBox, Mint, Register, governance::RegisterCitizen,
             register::RegisterBox, sccp::InitializeSccpV1,
         },
-        parameter::{Parameter, sccp_operator},
+        parameter::{CustomParameter, Parameter, Parameters, sccp_operator},
         sccp::params::SccpParametersV1,
     },
     executor_data_model::permission::{
-        governance::CanManageParliament, sccp::CanProposeSccpRouteGovernance,
+        escrow::CanResolveEscrowDispute, governance::CanManageParliament,
+        sccp::CanProposeSccpRouteGovernance,
     },
 };
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
@@ -146,6 +149,22 @@ pub const GOV_SEATING_KEYS: [&str; 16] = [
     "confirmation_jury_size",
 ];
 
+/// `[gov]` keys that a seating with citizen referenda copies from the canonical profile as well.
+/// They decide who may vote, with which asset, for how long and what counts as a decision.
+pub const REFERENDUM_SEATING_KEYS: [&str; 5] = [
+    "plain_voting_enabled",
+    "voting_asset_id",
+    "min_bond_amount",
+    "window_span",
+    "min_turnout",
+];
+/// The `[gov]` account that holds every citizenship bond.
+const CITIZENSHIP_ESCROW_KEY: &str = "citizenship_escrow_account";
+/// The `[gov]` account that holds the stake of every public ballot.
+const BALLOT_ESCROW_KEY: &str = "bond_escrow_account";
+/// The `[gov]` account that receives the slashed part of a ballot's stake.
+const SLASH_RECEIVER_KEY: &str = "slash_receiver_account";
+
 /// `[torii.faucet]` keys copied from the canonical profile when a validator enables a faucet.
 pub const FAUCET_SEATING_KEYS: [&str; 4] = [
     "pow_max_anchor_age_blocks",
@@ -234,6 +253,15 @@ pub struct SeatingProfile {
     /// Explicit `gov.citizenship_escrow_account` literal; `None` falls back to the published
     /// default governance account.
     citizenship_escrow_account: Option<String>,
+    /// Whether anyone can cast a public ballot. This value and the next three matter only to a
+    /// network whose genesis selects citizen referenda.
+    plain_voting_enabled: bool,
+    /// Asset of ballot stakes.
+    voting_asset_id: String,
+    /// Explicit `gov.bond_escrow_account` literal, with the same default.
+    ballot_escrow_account: Option<String>,
+    /// Explicit `gov.slash_receiver_account` literal, with the same default.
+    slash_receiver_account: Option<String>,
     faucet: Option<FaucetReach>,
 }
 
@@ -268,6 +296,14 @@ fn table_quantity(table: Option<&toml::Table>, key: &str, default: Quantity) -> 
             .map(Quantity::from)
             .map_err(|_| eyre!("`{key}` must be non-negative")),
         Some(_) => Err(eyre!("`{key}` must be a decimal string")),
+    }
+}
+
+fn table_string(table: Option<&toml::Table>, key: &str) -> Result<Option<String>> {
+    match table.and_then(|table| table.get(key)) {
+        None => Ok(None),
+        Some(toml::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(eyre!("`{key}` must be a string")),
     }
 }
 
@@ -335,17 +371,11 @@ impl SeatingProfile {
         } else {
             None
         };
-        let citizenship_asset_id = match gov.and_then(|gov| gov.get("citizenship_asset_id")) {
-            None => d::citizenship_asset_id(),
-            Some(toml::Value::String(value)) => value.clone(),
-            Some(_) => return Err(eyre!("`citizenship_asset_id` must be a string")),
+        let plain_voting_enabled = match gov.and_then(|gov| gov.get("plain_voting_enabled")) {
+            None => d::PLAIN_VOTING_ENABLED,
+            Some(toml::Value::Boolean(enabled)) => *enabled,
+            Some(_) => return Err(eyre!("`plain_voting_enabled` must be a boolean")),
         };
-        let citizenship_escrow_account =
-            match gov.and_then(|gov| gov.get("citizenship_escrow_account")) {
-                None => None,
-                Some(toml::Value::String(value)) => Some(value.clone()),
-                Some(_) => return Err(eyre!("`citizenship_escrow_account` must be a string")),
-            };
         Ok(Self {
             public_bodies,
             coordination_explicit: gov
@@ -365,8 +395,14 @@ impl SeatingProfile {
                 "citizenship_bond_amount",
                 d::citizenship_bond_amount(),
             )?,
-            citizenship_asset_id,
-            citizenship_escrow_account,
+            citizenship_asset_id: table_string(gov, "citizenship_asset_id")?
+                .unwrap_or_else(d::citizenship_asset_id),
+            citizenship_escrow_account: table_string(gov, CITIZENSHIP_ESCROW_KEY)?,
+            plain_voting_enabled,
+            voting_asset_id: table_string(gov, "voting_asset_id")?
+                .unwrap_or_else(d::voting_asset_id),
+            ballot_escrow_account: table_string(gov, BALLOT_ESCROW_KEY)?,
+            slash_receiver_account: table_string(gov, SLASH_RECEIVER_KEY)?,
             faucet,
         })
     }
@@ -521,39 +557,39 @@ impl SeatingProfile {
     /// register fully bonded Sybil citizens for free, so a seated network uses a fresh escrow
     /// whose key was discarded; core moves citizenship bonds without the escrow's signature.
     pub(crate) fn citizenship_escrow_requirement(&self) -> SeatingRequirement {
-        const NAME: &str = "citizenship_escrow_is_custodial";
-        let Some(literal) = &self.citizenship_escrow_account else {
-            return SeatingRequirement {
-                name: NAME,
-                ok: false,
-                detail: "gov.citizenship_escrow_account is unset and its default names a key published in this repository".to_owned(),
-            };
-        };
-        let parsed = {
-            let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
-            parse_account(literal, "gov.citizenship_escrow_account")
-        };
-        match parsed {
-            Err(error) => SeatingRequirement {
-                name: NAME,
-                ok: false,
-                detail: format!("{error}"),
+        custodial_requirement(
+            "citizenship_escrow_is_custodial",
+            CITIZENSHIP_ESCROW_KEY,
+            "citizenship escrow",
+            self.citizenship_escrow_account.as_deref(),
+        )
+    }
+
+    /// What the voters of citizen referenda need from the profile.
+    ///
+    /// Every ballot moves its stake to the ballot escrow, and a slash moves a part of it on to
+    /// the slash receiver. As with the citizenship escrow, nobody may hold a key of either
+    /// account, and core moves the stakes without their signatures.
+    fn referendum_requirements(&self) -> [SeatingRequirement; 3] {
+        [
+            SeatingRequirement {
+                name: "plain_voting_enabled",
+                ok: self.plain_voting_enabled,
+                detail: format!("plain_voting_enabled={}", self.plain_voting_enabled),
             },
-            Ok(escrow) if published_accounts().contains(&escrow) => SeatingRequirement {
-                name: NAME,
-                ok: false,
-                detail: format!(
-                    "citizenship escrow {literal} is controlled by a key published in this repository, so anyone can drain the bonds"
-                ),
-            },
-            Ok(_) => SeatingRequirement {
-                name: NAME,
-                ok: true,
-                detail: format!(
-                    "citizenship escrow {literal} is not controlled by a published key"
-                ),
-            },
-        }
+            custodial_requirement(
+                "ballot_escrow_is_custodial",
+                BALLOT_ESCROW_KEY,
+                "ballot escrow",
+                self.ballot_escrow_account.as_deref(),
+            ),
+            custodial_requirement(
+                "slash_receiver_is_custodial",
+                SLASH_RECEIVER_KEY,
+                "slash receiver",
+                self.slash_receiver_account.as_deref(),
+            ),
+        ]
     }
 
     /// The parsed citizenship escrow account, when it is set and canonical.
@@ -584,6 +620,47 @@ impl SeatingProfile {
                     self.citizenship_bond
                 ),
             ))
+    }
+}
+
+/// Whether the `[gov]` account `key` names an account that no published key controls.
+fn custodial_requirement(
+    name: &'static str,
+    key: &str,
+    role: &str,
+    literal: Option<&str>,
+) -> SeatingRequirement {
+    let Some(literal) = literal else {
+        return SeatingRequirement {
+            name,
+            ok: false,
+            detail: format!(
+                "gov.{key} is unset and its default names a key published in this repository"
+            ),
+        };
+    };
+    let parsed = {
+        let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
+        parse_account(literal, &format!("gov.{key}"))
+    };
+    match parsed {
+        Err(error) => SeatingRequirement {
+            name,
+            ok: false,
+            detail: format!("{error}"),
+        },
+        Ok(account) if published_accounts().contains(&account) => SeatingRequirement {
+            name,
+            ok: false,
+            detail: format!(
+                "{role} {literal} is controlled by a key published in this repository, so anyone can drain the bonds"
+            ),
+        },
+        Ok(_) => SeatingRequirement {
+            name,
+            ok: true,
+            detail: format!("{role} {literal} is not controlled by a published key"),
+        },
     }
 }
 
@@ -635,24 +712,30 @@ pub fn published_accounts() -> BTreeSet<AccountId> {
     accounts
 }
 
+/// An account that nobody can sign for: its key is dropped here and never written.
+fn keyless_account(role: &str) -> Result<AccountId> {
+    Ok(AccountId::new(
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .map_err(|_| eyre!("{role} key generation failed"))?
+            .public_key()
+            .clone(),
+    ))
+}
+
 /// Point `gov.citizenship_escrow_account` of one validator configuration at `escrow`.
 ///
 /// # Errors
 /// Returns an error when the configuration has a non-table `[gov]`.
 pub fn set_citizenship_escrow(config: &mut toml::Table, escrow: &AccountId) -> Result<()> {
+    set_governance_account(config, CITIZENSHIP_ESCROW_KEY, escrow)
+}
+
+fn set_governance_account(config: &mut toml::Table, key: &str, account: &AccountId) -> Result<()> {
     let literal = {
         let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
-        escrow.to_string()
+        account.to_string()
     };
-    config
-        .entry("gov")
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-        .as_table_mut()
-        .ok_or_else(|| eyre!("validator [gov] must be a table"))?
-        .insert(
-            "citizenship_escrow_account".to_owned(),
-            toml::Value::String(literal),
-        );
+    validator_gov(config)?.insert(key.to_owned(), toml::Value::String(literal));
     Ok(())
 }
 
@@ -704,13 +787,13 @@ fn registered_account(instruction: &InstructionBox) -> Option<AccountId> {
     }
 }
 
-fn registered_asset_definition(instruction: &InstructionBox) -> Option<AssetDefinitionId> {
+fn registered_asset_definition(instruction: &InstructionBox) -> Option<&NewAssetDefinition> {
     match instruction.as_any().downcast_ref::<RegisterBox>() {
-        Some(RegisterBox::AssetDefinition(register)) => Some(register.object.id.clone()),
+        Some(RegisterBox::AssetDefinition(register)) => Some(&register.object),
         _ => instruction
             .as_any()
-            .downcast_ref::<Register<iroha::data_model::asset::AssetDefinition>>()
-            .map(|register| register.object.id.clone()),
+            .downcast_ref::<Register<AssetDefinition>>()
+            .map(|register| &register.object),
     }
 }
 
@@ -750,7 +833,9 @@ pub fn genesis_citizen_census<'a>(
             census.registered_accounts.insert(account);
         }
         if let Some(definition) = registered_asset_definition(instruction) {
-            census.registered_asset_definitions.insert(definition);
+            census
+                .registered_asset_definitions
+                .insert(definition.id.clone());
         }
     }
     census
@@ -780,6 +865,85 @@ pub fn require_seated_genesis<'a>(
         ));
     }
     Ok(census)
+}
+
+/// Whether a genesis with these parameters founds citizen referenda, alone or with SCCP.
+fn founds_citizen_referenda(parameters: &Parameters) -> Result<bool> {
+    for operator in [false, true] {
+        if let Some(selection) = founding_selection(operator, true)?
+            && parameters.custom().contains_key(selection.id())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse a genesis that founds citizen referenda under a profile their voters cannot use.
+///
+/// The three accounts and the voting asset have to be right in genesis. Citizens cannot repair
+/// them, and a creation would fail or a stake would be lost while reads still offer the action.
+/// Other networks keep their profile as it is.
+///
+/// # Errors
+/// Lists every failed requirement.
+fn require_referendum_founding(
+    profile: &SeatingProfile,
+    manifest: &iroha_genesis::RawGenesisTransaction,
+) -> Result<()> {
+    if !founds_citizen_referenda(&manifest.effective_parameters()?)? {
+        return Ok(());
+    }
+    let mut failed = profile
+        .referendum_requirements()
+        .into_iter()
+        .filter(|requirement| !requirement.ok)
+        .map(|requirement| format!("{}: {}", requirement.name, requirement.detail))
+        .collect::<Vec<_>>();
+    let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
+    let registered = manifest
+        .instructions()
+        .filter_map(registered_account)
+        .collect::<BTreeSet<_>>();
+    for (role, literal) in [
+        ("ballot escrow", &profile.ballot_escrow_account),
+        ("slash receiver", &profile.slash_receiver_account),
+    ] {
+        // An unset or malformed literal has already failed above.
+        if let Some(literal) = literal
+            && let Ok(account) = parse_account(literal, role)
+            && !registered.contains(&account)
+        {
+            failed.push(format!("genesis does not register the {role} {literal}"));
+        }
+    }
+    let voting_asset = &profile.voting_asset_id;
+    let scale = AssetDefinitionId::parse_address_literal(voting_asset)
+        .ok()
+        .and_then(|asset| {
+            manifest
+                .instructions()
+                .filter_map(registered_asset_definition)
+                .find(|definition| definition.id == asset)
+        })
+        .map(|definition| definition.spec.scale());
+    match scale {
+        None => failed.push(format!(
+            "genesis does not register the voting asset {voting_asset}"
+        )),
+        Some(None) => failed.push(format!(
+            "the voting asset {voting_asset} has no fixed decimal scale, so no referendum can be created"
+        )),
+        Some(Some(_)) => {}
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(eyre!(
+            "refusing a Taira network whose citizens cannot use the referenda that its genesis selects (`iroha taira seat-parliament --citizen-referenda` prepares them): {}",
+            failed.join("; ")
+        ))
+    }
 }
 
 fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>> {
@@ -847,7 +1011,62 @@ pub fn require_seated_localnet(
     manifest: &iroha_genesis::RawGenesisTransaction,
 ) -> Result<GenesisCitizenCensus> {
     let profile = localnet_seating_profile(localnet_dir)?;
-    require_seated_genesis(&profile, manifest.instructions())
+    let census = require_seated_genesis(&profile, manifest.instructions())?;
+    require_referendum_founding(&profile, manifest)?;
+    Ok(census)
+}
+
+/// Copy `keys` of the canonical profile's table `name` into the same table of a validator.
+fn copy_canonical_keys(
+    target: &mut toml::Table,
+    canonical: &toml::Table,
+    name: &str,
+    keys: &[&str],
+) -> Result<()> {
+    for key in keys {
+        let value = canonical
+            .get(*key)
+            .ok_or_else(|| eyre!("canonical profile [{name}] lacks `{key}`"))?;
+        target.insert((*key).to_owned(), value.clone());
+    }
+    Ok(())
+}
+
+/// The `[gov]` table of one validator configuration, created when it is absent.
+fn validator_gov(config: &mut toml::Table) -> Result<&mut toml::Table> {
+    config
+        .entry("gov")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| eyre!("validator [gov] must be a table"))
+}
+
+/// The `[gov]` keys of the accounts that hold the stakes of public ballots, with their accounts.
+pub type BallotCustody = [(&'static str, AccountId); 2];
+
+/// Give one validator configuration the canonical voting rules and this ballot custody, for a
+/// network that is founded with citizen referenda. The generated defaults name accounts with
+/// published keys and allow windows of 100 blocks only.
+///
+/// # Errors
+/// Returns an error when the configuration has a non-table `[gov]`.
+pub fn apply_referendum_profile(
+    config: &mut toml::Table,
+    canonical: &toml::Table,
+    custody: &BallotCustody,
+) -> Result<()> {
+    let canonical_gov = sub_table(Some(canonical), "gov")?
+        .ok_or_else(|| eyre!("canonical profile has no [gov] table"))?;
+    copy_canonical_keys(
+        validator_gov(config)?,
+        canonical_gov,
+        "gov",
+        &REFERENDUM_SEATING_KEYS,
+    )?;
+    for (key, account) in custody {
+        set_governance_account(config, key, account)?;
+    }
+    Ok(())
 }
 
 /// Copy the canonical seating keys into one validator configuration.
@@ -859,17 +1078,12 @@ pub fn apply_seating_keys(config: &mut toml::Table, canonical: &toml::Table) -> 
         .ok_or_else(|| eyre!("canonical profile has no [gov] table"))?;
     let canonical_faucet = sub_table(sub_table(Some(canonical), "torii")?, "faucet")?
         .ok_or_else(|| eyre!("canonical profile has no [torii.faucet] table"))?;
-    let gov = config
-        .entry("gov")
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-        .as_table_mut()
-        .ok_or_else(|| eyre!("validator [gov] must be a table"))?;
-    for key in GOV_SEATING_KEYS {
-        let value = canonical_gov
-            .get(key)
-            .ok_or_else(|| eyre!("canonical profile [gov] lacks `{key}`"))?;
-        gov.insert(key.to_owned(), value.clone());
-    }
+    copy_canonical_keys(
+        validator_gov(config)?,
+        canonical_gov,
+        "gov",
+        &GOV_SEATING_KEYS,
+    )?;
     let faucet = match config.get_mut("torii") {
         Some(toml::Value::Table(torii)) => match torii.get_mut("faucet") {
             Some(toml::Value::Table(faucet)) => Some(faucet),
@@ -880,12 +1094,12 @@ pub fn apply_seating_keys(config: &mut toml::Table, canonical: &toml::Table) -> 
         None => None,
     };
     if let Some(faucet) = faucet {
-        for key in FAUCET_SEATING_KEYS {
-            let value = canonical_faucet
-                .get(key)
-                .ok_or_else(|| eyre!("canonical profile [torii.faucet] lacks `{key}`"))?;
-            faucet.insert(key.to_owned(), value.clone());
-        }
+        copy_canonical_keys(
+            faucet,
+            canonical_faucet,
+            "torii.faucet",
+            &FAUCET_SEATING_KEYS,
+        )?;
     }
     Ok(())
 }
@@ -922,6 +1136,28 @@ pub fn canonical_seating_config_toml() -> String {
     apply_seating_keys(&mut config, &canonical).expect("canonical seating keys");
     set_citizenship_escrow(&mut config, &fixture_citizenship_escrow()).expect("fixture escrow");
     toml::to_string(&config).expect("render seating fixture")
+}
+
+/// Deterministic ballot custody outside every published key, for fixtures of networks that are
+/// founded with citizen referenda.
+#[cfg(test)]
+pub fn fixture_ballot_custody() -> BallotCustody {
+    [(BALLOT_ESCROW_KEY, 0xE6), (SLASH_RECEIVER_KEY, 0xE7)].map(|(key, seed)| {
+        let pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("fixture key");
+        (key, AccountId::new(pair.public_key().clone()))
+    })
+}
+
+/// [`canonical_seating_config_toml`] of a network that is founded with citizen referenda.
+#[cfg(test)]
+pub fn referendum_seating_config_toml() -> String {
+    let canonical: toml::Table =
+        toml::from_str(CANONICAL_TAIRA_PROFILE).expect("canonical Taira profile");
+    let mut config: toml::Table =
+        toml::from_str(&canonical_seating_config_toml()).expect("seating fixture");
+    apply_referendum_profile(&mut config, &canonical, &fixture_ballot_custody())
+        .expect("fixture referendum profile");
+    toml::to_string(&config).expect("render referendum fixture")
 }
 
 /// The genesis instructions that seat `citizens`.
@@ -970,9 +1206,30 @@ pub fn citizen_genesis_instructions(
     Ok(instructions)
 }
 
+/// The genesis instructions that register the ballot custody of citizen referenda, and register
+/// and appoint the first member of the escrow court. `known` tells which accounts genesis already
+/// registers. The instructions move no value, so they fit beside a full batch of citizens.
+pub fn civic_genesis_instructions(
+    custody: Option<&BallotCustody>,
+    court: Option<&AccountId>,
+    known: impl Fn(&AccountId) -> bool,
+) -> Vec<InstructionBox> {
+    let accounts = custody.into_iter().flatten().map(|(_, account)| account);
+    let mut instructions: Vec<InstructionBox> = accounts
+        .chain(court)
+        .filter(|account| !known(account))
+        .map(|account| Register::account(Account::new(account.clone())).into())
+        .collect();
+    if let Some(court) = court {
+        instructions.push(Grant::account_permission(CanResolveEscrowDispute, court.clone()).into());
+    }
+    instructions
+}
+
 /// The genesis instruction that creates SCCP with the Taira defaults under `reset_nonce`
-/// (`specs/sccp.md` §4.1, §4.18): its parameters, reset nonce, four route escrows and an empty
-/// registry. Native Sumeragi consensus certificates authenticate SCCP finality.
+/// (`specs/sccp.md` §4.1, §4.18). It installs the parameters and nonce, creates the route
+/// escrows selected by the signed foundation and initializes an empty registry.
+/// Native Sumeragi consensus certificates authenticate SCCP finality.
 ///
 /// # Errors
 /// Returns an error for a zero reset nonce.
@@ -987,9 +1244,40 @@ pub fn sccp_genesis_instruction(reset_nonce: [u8; 32]) -> Result<InstructionBox>
     .into())
 }
 
+/// The founding runtime selection of a network with or without an SCCP operator and citizen
+/// referenda. A genesis can sign only one recipe, so the combination has its own.
+fn founding_selection(operator: bool, referenda: bool) -> Result<Option<CustomParameter>> {
+    use iroha_core::runtime::catalog;
+    Ok(match (operator, referenda) {
+        (false, false) => None,
+        (true, false) => Some(catalog::sccp_genesis_parameter_v1()?),
+        (false, true) => Some(catalog::citizen_referenda_genesis_parameter_v1()?),
+        (true, true) => Some(catalog::sccp_citizen_referenda_genesis_parameter_v1()?),
+    })
+}
+
+/// Another founding recipe than `selected` that the generated genesis already signs.
+fn other_founding_recipe(
+    parameters: &Parameters,
+    selected: &CustomParameter,
+) -> Result<Option<CustomParameter>> {
+    use iroha_core::runtime::catalog;
+    Ok([
+        catalog::private_swap_genesis_parameter_v1()?,
+        catalog::sorafs_reliability_genesis_parameter_v1()?,
+        catalog::sccp_genesis_parameter_v1()?,
+        catalog::citizen_referenda_genesis_parameter_v1()?,
+        catalog::sccp_citizen_referenda_genesis_parameter_v1()?,
+        catalog::npos_election_genesis_parameter_v1()?,
+    ]
+    .into_iter()
+    .find(|recipe| recipe.id() != selected.id() && parameters.custom().contains_key(recipe.id())))
+}
+
 /// Seat the operator in the single structured genesis parameter block, together with the
-/// founding runtime selection its routes need. The manifest normalizer emits their signed
-/// `SetParameter` instructions alongside the other chain parameters.
+/// founding runtime selection that its routes and, with `referenda`, the citizens' referenda
+/// need. The manifest normalizer emits their signed `SetParameter` instructions alongside the
+/// other chain parameters.
 ///
 /// The operator cannot select a runtime itself. Without the founding selection, a network
 /// whose citizens cannot yet vote could never activate a route it registered.
@@ -997,6 +1285,7 @@ fn seat_sccp_operator(
     manifest: &iroha_genesis::RawGenesisTransaction,
     document: &mut Value,
     requested: Option<AccountId>,
+    referenda: bool,
 ) -> Result<Option<AccountId>> {
     let mut parameters = manifest.effective_parameters()?;
     let current = parameters
@@ -1009,14 +1298,25 @@ fn seat_sccp_operator(
     {
         return Err(eyre!("genesis already selects a different SCCP operator"));
     }
-    let Some(operator) = current.or(requested) else {
+    let operator = current.or(requested);
+    let Some(selection) = founding_selection(operator.is_some(), referenda)? else {
         return Ok(None);
     };
+    if let Some(other) = other_founding_recipe(&parameters, &selection)? {
+        return Err(eyre!(
+            "genesis already selects {}, but this seating needs {} and a genesis can sign only one founding recipe; generate the network again without it",
+            other.id(),
+            selection.id()
+        ));
+    }
     let mut changed = false;
-    for parameter in [
-        sccp_operator::custom_parameter(&operator)?,
-        iroha_core::runtime::catalog::sccp_genesis_parameter_v1()?,
-    ] {
+    for parameter in operator
+        .as_ref()
+        .map(sccp_operator::custom_parameter)
+        .transpose()?
+        .into_iter()
+        .chain([selection])
+    {
         match parameters.custom().get(parameter.id()) {
             Some(current) if current == &parameter => {}
             Some(_) => {
@@ -1043,7 +1343,7 @@ fn seat_sccp_operator(
             .ok_or_else(|| eyre!("generated Taira genesis lacks structured chain parameters"))?;
         *slot = json::to_value(&parameters)?;
     }
-    Ok(Some(operator))
+    Ok(operator)
 }
 
 /// Draw a fresh SCCP reset nonce from the OS CSPRNG, so every reset has a new identity (§4.18).
@@ -1183,6 +1483,19 @@ pub struct SeatParliament {
     /// omitted. New networks have no operator by default.
     #[arg(long, value_name = "PUBLIC_KEY", value_parser = parse_public_key)]
     pub sccp_operator_public_key: Option<iroha_crypto::PublicKey>,
+    /// Found the network with public referenda that its citizens create and vote in. Selects the
+    /// founding recipe with citizen referenda (with SCCP too when the network has an SCCP
+    /// operator), copies the canonical voting rules into every validator config, and points
+    /// `gov.bond_escrow_account` and `gov.slash_receiver_account` at fresh accounts whose keys
+    /// are discarded. Off unless given.
+    #[arg(long)]
+    pub citizen_referenda: bool,
+    /// Grant `CanResolveEscrowDispute` to the account of this public key, which then rules on
+    /// disputed marketplace escrows. Only a holder can grant the permission to others, so a
+    /// network founded without one has no court. Genesis registers the account, unfunded, if it
+    /// does not exist yet. Off unless given.
+    #[arg(long, value_name = "PUBLIC_KEY", value_parser = parse_public_key)]
+    pub escrow_court_public_key: Option<iroha_crypto::PublicKey>,
     /// Fresh owner-only directory for the citizen keys; defaults to
     /// `<localnet-dir>/runtime/taira-parliament-citizens`.
     #[arg(long, value_name = "DIR")]
@@ -1326,12 +1639,17 @@ impl SeatParliament {
         // A fresh citizenship escrow whose key is dropped here, never written: core moves
         // citizenship bonds into and out of it without the escrow's signature, so no one can
         // drain them. Kagami's default escrow is the published sample governance key.
-        let escrow = AccountId::new(
-            KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
-                .map_err(|_| eyre!("citizenship escrow key generation failed"))?
-                .public_key()
-                .clone(),
-        );
+        let escrow = keyless_account("citizenship escrow")?;
+        // Ballot stakes need the same protection once citizens can vote.
+        let ballot_custody = self
+            .citizen_referenda
+            .then(|| -> Result<BallotCustody> {
+                Ok([
+                    (BALLOT_ESCROW_KEY, keyless_account("ballot escrow")?),
+                    (SLASH_RECEIVER_KEY, keyless_account("slash receiver")?),
+                ])
+            })
+            .transpose()?;
         let mut rendered = Vec::new();
         let mut profile: Option<SeatingProfile> = None;
         for path in peer_configs(&self.localnet_dir)? {
@@ -1341,6 +1659,9 @@ impl SeatParliament {
                 .wrap_err_with(|| format!("validator config `{}`", path.display()))?;
             apply_seating_keys(&mut config, &canonical)?;
             set_citizenship_escrow(&mut config, &escrow)?;
+            if let Some(custody) = &ballot_custody {
+                apply_referendum_profile(&mut config, &canonical, custody)?;
+            }
             let seated = SeatingProfile::from_config(&config)?;
             if profile.as_ref().is_some_and(|shared| *shared != seated) {
                 return Err(eyre!(
@@ -1382,6 +1703,17 @@ impl SeatParliament {
                 "SCCP proposer {proposer} is not registered by the generated genesis"
             ));
         }
+        let escrow_court = self
+            .escrow_court_public_key
+            .as_ref()
+            .map(|key| AccountId::new(key.clone()));
+        if let Some(court) = &escrow_court
+            && published_accounts().contains(court)
+        {
+            return Err(eyre!(
+                "escrow court {court} is controlled by a key published in this repository, so anyone could rule on disputes"
+            ));
+        }
         let mut document: Value = json::from_slice(&genesis_bytes)?;
         let sccp_operator = seat_sccp_operator(
             &manifest,
@@ -1389,6 +1721,7 @@ impl SeatParliament {
             self.sccp_operator_public_key
                 .as_ref()
                 .map(|key| AccountId::new(key.clone())),
+            self.citizen_referenda,
         )?;
         let new_operator = sccp_operator
             .as_ref()
@@ -1414,6 +1747,7 @@ impl SeatParliament {
             census.registered_accounts.contains(account)
                 || *account == escrow
                 || Some(account) == sccp_operator.as_ref()
+                || Some(account) == escrow_court.as_ref()
         }) {
             return Err(eyre!("a generated citizen collides with a genesis account"));
         }
@@ -1435,6 +1769,16 @@ impl SeatParliament {
             {
                 instructions.push(Register::account(Account::new(operator.clone())).into());
             }
+            if index == 0 {
+                instructions.extend(civic_genesis_instructions(
+                    ballot_custody.as_ref(),
+                    escrow_court.as_ref(),
+                    |account| {
+                        census.registered_accounts.contains(account)
+                            || new_operator == Some(account)
+                    },
+                ));
+            }
             append_genesis_transaction(&mut document, &instructions)?;
         }
         if !manifest
@@ -1451,6 +1795,7 @@ impl SeatParliament {
         let reparsed: iroha_genesis::RawGenesisTransaction = json::from_str(&genesis_json)
             .wrap_err("seated genesis manifest does not round-trip")?;
         require_seated_genesis(&profile, reparsed.instructions())?;
+        require_referendum_founding(&profile, &reparsed)?;
         // Count the actual signing inputs, including generated metadata and SCCP,
         // before publishing any citizen keys or replacing the original files.
         reparsed
@@ -1556,10 +1901,26 @@ impl SeatParliament {
             "sccp_proposer".into(),
             sccp_proposer.map_or(Value::Null, |proposer| Value::from(proposer.to_string())),
         );
+        let has_operator = sccp_operator.is_some();
         report.insert(
             "sccp_operator".into(),
             sccp_operator.map_or(Value::Null, |operator| Value::from(operator.to_string())),
         );
+        // Facts of the optional features. The citizen manifest keeps its fixed fields.
+        if let Some(custody) = &ballot_custody {
+            for (key, account) in custody {
+                report.insert((*key).into(), Value::from(account.to_string()));
+            }
+            if let Some(selection) = founding_selection(has_operator, true)? {
+                report.insert(
+                    "founding_recipe".into(),
+                    Value::from(selection.id().to_string()),
+                );
+            }
+        }
+        if let Some(court) = &escrow_court {
+            report.insert("escrow_court".into(), Value::from(court.to_string()));
+        }
         report.insert(
             "previous_network_id".into(),
             Value::from(prior_network_id.to_string()),

@@ -4008,9 +4008,10 @@ omit this parameter. The ordinary genesis normalizer emits the existing
 snapshot. The Taira seating CLI authors it with
 `iroha taira seat-parliament --sccp-operator-public-key`. It registers the
 operator's account, without funds, if the generated genesis does not have it.
-The CLI also signs the `runtime_sccp_foundation_v1` founding selection
+The CLI also signs `runtime_sccp_foundation_v1` or, when the network includes
+citizen referenda, `runtime_sccp_citizen_referenda_foundation_v1`
 (`live_runtime_upgrades.md` §3.4). Route activation needs the risk accounting that
-it selects. The operator cannot select a runtime, so an operator network founded
+both select. The operator cannot select a runtime, so an operator network founded
 without it can register routes but never activate them.
 
 Core accepts this assignment once during authenticated Global genesis.
@@ -4051,7 +4052,7 @@ are operator-governed.
   route_id, asset_id)`, derived without the revision and non-signable. It holds
   only the route's asset (§2.3), and no route reads another route's balance.
   `InitializeSccpV1` creates the four XOR escrows in baseline genesis.
-  The [signed SCCP foundation](live_runtime_upgrades.md#34-optional-signed-global-foundations)
+  Either [signed SCCP recipe](live_runtime_upgrades.md#34-optional-signed-global-foundations)
   also creates the TON testnet KUSD escrow. Installing software that recognizes
   another profile leaves the original registrations and events unchanged.
   Core rejects every ordinary `Register<Account>` and

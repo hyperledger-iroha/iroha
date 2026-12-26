@@ -11,7 +11,7 @@
 //!   helpers use compact, ad-hoc AoS formats that honor runtime decode flags
 //!   (`COMPACT_LEN` varints when enabled; u64 otherwise).
 //!
-//! Checksum: payloads carry a CRC64-XZ checksum (ECMA polynomial `0x42F0E1EBA9EA3693`, reflected
+//! Framed payloads carry a CRC64-XZ checksum (ECMA polynomial `0x42F0E1EBA9EA3693`, reflected
 //! with init/xor all ones) computed by [`core::simd_crc64`].
 //! [`hardware_crc64`] enables the SIMD-accelerated path when available, while
 //! [`crc64_fallback`] forces the portable table implementation.
@@ -32,11 +32,9 @@
 //! - [`encode_canonical`], [`decode_canonical`], and
 //!   [`decode_canonical_with_limits`] provide exact uncompressed V1 boundaries
 //!   with payload-derived decode budgets and byte-for-byte re-encoding checks.
-//! - `norito::core::frame_bare_with_header_flags<T>(payload, flags)` prefixes a
-//!   headerless (“bare”) payload with a Norito header that exactly matches the
-//!   supplied layout flags. `norito::codec::encode_with_header_flags(value)`
-//!   returns both the bare payload and the recorded flags so callers can persist
-//!   the metadata alongside the bytes without relying on thread-local state.
+//! - [`codec::encode_with_header_flags`] returns the bare payload and its
+//!   layout code. Pass both to [`core::frame_bare_with_header_flags`] to write
+//!   the matching header. The dense code selects minor 1 with zero flags.
 #[cfg(any(
     feature = "metal-crc64",
     feature = "cuda-crc64",
@@ -194,7 +192,7 @@ pub mod codec {
         }
     }
     impl<T> Decode for T where T: for<'de> DeserializePayload<'de> + SerializePayload + Sized {}
-    /// Bare encode using the fixed v1 layout flags.
+    /// Bare encode using the default compact layout.
     pub fn encode_adaptive<T: SerializePayload>(value: &T) -> Vec<u8> {
         encode_adaptive_with_flags(value, core::default_encode_flags())
     }
@@ -213,7 +211,7 @@ pub mod codec {
         }
         payload
     }
-    /// Bare encode into the provided writer using the fixed v1 layout flags.
+    /// Bare encode into the provided writer using the default compact layout.
     ///
     /// Returns the number of payload bytes written.
     pub fn encode_adaptive_into<T: SerializePayload, W: Write>(
@@ -452,14 +450,14 @@ pub mod codec {
             assert!(out.is_empty());
         }
     }
-    /// Encode `value` and return both the bare payload and the exact header flags required
-    /// to frame it for header-based decoding.
+    /// Return the bare payload and its finalized layout code for
+    /// [`core::frame_bare_with_header_flags`]. Dense frames carry zero flags on the wire.
     pub fn encode_with_header_flags<T: SerializePayload>(value: &T) -> (Vec<u8>, u8) {
         let (payload, flags) =
             core::encode_bare_with_flags(value).expect("encode_with_header_flags should succeed");
         (payload, flags)
     }
-    /// Bare decode using the fixed v1 layout flags.
+    /// Bare decode using the default compact layout.
     pub fn decode_adaptive<T>(bytes: &[u8]) -> Result<T, Error>
     where
         T: for<'de> DeserializePayload<'de> + SerializePayload,
@@ -519,7 +517,7 @@ pub mod codec {
     /// in memory. The type's [`core::DecodeFromSlice`] implementation must prove that all bytes are
     /// consumed. Payload-derived resource limits are always active, so an encoded sequence length
     /// cannot request more elements or allocation than the complete input can justify.
-    /// The fixed-layout decode restores the caller's payload context and layout state;
+    /// The compact-layout decode restores the caller's payload context and layout state;
     /// enclosing resource scopes remain active throughout the attempt.
     pub fn decode_exact_from_slice<T>(bytes: &[u8]) -> Result<T, Error>
     where
@@ -1558,10 +1556,41 @@ pub mod json {
     mod value_drop;
     pub use value_drop::drop_json_value_iteratively;
     use value_drop::{ValueParseFrame, ValueParseState};
-    fn parse_value_internal(p: &mut Parser<'_>) -> Result<Value, Error> {
+
+    // The iterative Value decoder visits every container in opening order.
+    // Typed visitors can skip subtrees, so they keep their own preflight.
+    struct ContainerCounts {
+        slots: [usize; preflight::COUNT_SLOTS],
+        unread: std::ops::Range<usize>,
+    }
+
+    impl ContainerCounts {
+        fn scan(&mut self, p: &mut Parser<'_>) -> Result<JsonPreflightProfile, Error> {
+            let (profile, _) = p.preflight_value(1, &mut self.slots)?;
+            self.unread = 0..self.slots.len().min(profile.arrays() + profile.objects());
+            Ok(profile)
+        }
+
+        fn next_entries(&mut self, p: &mut Parser<'_>) -> Result<usize, Error> {
+            if self.unread.is_empty() {
+                // Beyond the window, scan only the next unrecorded subtree.
+                self.scan(p)?;
+            }
+            let slot = self.unread.next().ok_or_else(|| p.err_unexpected_char())?;
+            let entries = self.slots[slot];
+            charge_json_entries(entries)?;
+            Ok(entries)
+        }
+    }
+
+    fn parse_value_container(p: &mut Parser<'_>) -> Result<Value, Error> {
         use std::collections::btree_map::Entry;
 
-        let (profile, _) = p.preflight_value(1)?;
+        let mut counts = ContainerCounts {
+            slots: [0; preflight::COUNT_SLOTS],
+            unread: 0..0,
+        };
+        let profile = counts.scan(p)?;
         let frame_capacity = profile.max_nesting_depth().saturating_sub(1);
         let mut state = ValueParseState::with_frame_capacity(frame_capacity)?;
         let mut next_depth = 1;
@@ -1569,9 +1598,8 @@ pub mod json {
             ensure_json_value_depth(next_depth)?;
             p.skip_ws();
             state.completed = match p.peek() {
-                Some(b'"') => Value::String(p.parse_string()?),
                 Some(b'[') => {
-                    let entries = p.preflight_container_entries(b'[')?;
+                    let entries = counts.next_entries(p)?;
                     let values = try_decode_vec_with_capacity(entries)?;
                     p.bump();
                     if p.try_consume_char(b']')? {
@@ -1587,7 +1615,7 @@ pub mod json {
                     }
                 }
                 Some(b'{') => {
-                    let entries = p.preflight_container_entries(b'{')?;
+                    let entries = counts.next_entries(p)?;
                     crate::core::reserve_decode_btree_allocation::<String, Value>(entries)
                         .map_err(Error::from_decode_resource)?;
                     p.bump();
@@ -1605,7 +1633,7 @@ pub mod json {
                         continue 'parse;
                     }
                 }
-                _ => p.parse_primitive()?,
+                _ => p.parse_scalar_value()?,
             };
             loop {
                 let Some(frame) = state.frames.last_mut() else {
@@ -1660,6 +1688,83 @@ pub mod json {
     mod tests {
         use super::*;
         use crate::json;
+
+        #[test]
+        fn scalar_values_keep_prefix_boundaries_and_preflight_errors() {
+            for input in ["null", "true", "false", "-21", "2.5", r#""\u2603""#] {
+                let text = format!("  {input} ,next");
+                let mut parser = Parser::new(&text);
+                let value = Value::json_deserialize(&mut parser).unwrap();
+                assert_eq!(parser.input_from_pos(), " ,next");
+                assert_eq!(value, parse_value(&format!("[{input}]")).unwrap()[0]);
+            }
+            for input in [" 01", " 2e-", " tru", r#" "\uD800""#] {
+                let mut parser = Parser::new(input);
+                let error = Value::json_deserialize(&mut parser).unwrap_err();
+                assert_eq!(parser.position(), 1);
+                assert_eq!(
+                    error.to_string(),
+                    validate_json(input).unwrap_err().to_string()
+                );
+            }
+        }
+
+        #[test]
+        fn value_counts_refill_without_changing_element_or_allocation_charges() {
+            use crate::core::{DecodeLimits, DecodeResourceError, with_decode_limits_measured};
+
+            // Cross the window before, inside and after a mixed subtree.
+            for n in preflight::COUNT_SLOTS - 5..=preflight::COUNT_SLOTS + 1 {
+                let input = format!(r#"[{}{{"a":[1,2],"b":{{}}}},[3,4,5]]"#, "[],".repeat(n));
+                let elements = n + 9;
+                let bytes = elements
+                    + (n + 7) * size_of::<Value>()
+                    + 3 * size_of::<ValueParseFrame>()
+                    + crate::core::owned_btree_allocation_bytes::<String, Value>(2).unwrap()
+                    + 2; // object keys
+                let parse = |limit| {
+                    let limits = DecodeLimits::new(n + 2, 1, limit, bytes, 3);
+                    with_decode_limits_measured(limits, || parse_value(&input))
+                };
+                let (value, usage) = parse(elements);
+                assert_eq!(to_json(&value.unwrap()).unwrap(), input);
+                assert_eq!(usage.total_elements(), elements);
+                assert_eq!(usage.total_allocated_bytes(), bytes);
+
+                let (result, usage) = parse(elements - 1);
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .into_core_error()
+                        .decode_resource_error(),
+                    Some(DecodeResourceError::TotalElementsExceeded {
+                        attempted: elements as u64,
+                        limit: (elements - 1) as u64,
+                    })
+                );
+                assert_eq!(usage.total_elements(), elements - 3);
+            }
+        }
+
+        #[test]
+        fn value_count_refill_keeps_duplicate_and_lexical_errors() {
+            let prefix = "[],".repeat(preflight::COUNT_SLOTS);
+            let input = format!(r#"[{prefix}{{"a":1,"\u0061":[2]}}]"#);
+            assert!(
+                matches!(parse_value(&input), Err(Error::DuplicateField { field }) if field == "a")
+            );
+            let malformed = format!(r#"[{prefix}{{"a":1,"\u0061":[2,]}}]"#);
+            let mut parser = Parser::new(&malformed);
+            assert!(matches!(
+                Value::json_deserialize(&mut parser),
+                Err(Error::WithPos { .. })
+            ));
+            assert_eq!(
+                parser.position(),
+                0,
+                "lexical refusal precedes construction"
+            );
+        }
 
         #[test]
         fn duplicate_keys_are_reported_after_the_complete_child() {
@@ -3362,7 +3467,7 @@ pub mod json {
         /// intended for typed dispatch (notably tagged enums) that immediately parses the borrowed
         /// fragment and therefore must not copy an attacker-sized `content` subtree first.
         pub fn raw_value_slice(&mut self) -> Result<&'a str, Error> {
-            let (_, end) = self.preflight_value(1)?;
+            let (_, end) = self.preflight_value(1, &mut [])?;
             let start = self.i;
             self.i = end;
             Ok(&self.input()[start..end])
@@ -3426,6 +3531,7 @@ pub mod json {
         fn preflight_value(
             &mut self,
             root_depth: usize,
+            counts: &mut [usize],
         ) -> Result<(JsonPreflightProfile, usize), Error> {
             if root_depth == 0 {
                 return Err(Error::Message(
@@ -3434,7 +3540,7 @@ pub mod json {
             }
             self.skip_ws();
             let (profile, end) =
-                preflight::value_profile_at_depth(self.input(), self.i, root_depth)
+                preflight::value_profile_at_depth(self.input(), self.i, root_depth, counts)
                     .map_err(|error| self.lexical_preflight_error(error))?;
             ensure_json_value_depth(profile.max_nesting_depth())?;
             Ok((profile, end))
@@ -3472,6 +3578,14 @@ pub mod json {
                 col,
             }
         }
+        fn parse_scalar_value(&mut self) -> Result<Value, Error> {
+            if self.peek() == Some(b'"') {
+                self.parse_string().map(Value::String)
+            } else {
+                self.parse_primitive()
+            }
+        }
+
         // Parsing and semantic skipping apply the same numeric range checks.
         // Strings stay separate so skipping never allocates their contents.
         fn parse_primitive(&mut self) -> Result<Value, Error> {
@@ -3511,7 +3625,7 @@ pub mod json {
                 },
             }
 
-            let (profile, _) = self.preflight_value(root_depth)?;
+            let (profile, _) = self.preflight_value(root_depth, &mut [])?;
             let mut frames =
                 Vec::with_capacity(profile.max_nesting_depth().saturating_sub(root_depth));
             'parse: loop {
@@ -3941,7 +4055,15 @@ pub mod json {
 
     impl JsonDeserialize for Value {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            parse_value_internal(p)
+            p.skip_ws();
+            if matches!(p.peek(), Some(b'[' | b'{')) {
+                return parse_value_container(p);
+            }
+            // Scalars need the same lexical and depth checks, but no container storage.
+            p.preflight_value(1, &mut [])?;
+            // The empty frame reservation still checks for a shared budget overrun.
+            crate::core::reserve_decode_allocation(0).map_err(Error::from_decode_resource)?;
+            p.parse_scalar_value()
         }
         fn json_drop_after_error(self) {
             drop_json_value_iteratively(self);

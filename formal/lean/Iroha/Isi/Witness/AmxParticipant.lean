@@ -10,18 +10,20 @@ namespace Iroha.Isi.Witness.Amx
 open Iroha Iroha.Isi.Amx
 
 def kernelOk : PKernel Unit where
-  supported := fun _ _ _ => true
+  supported := fun _ _ _ => some true
+  projected := fun _ l k => l.bal k
   delivery := fun _ _ _ => some true
   charges := fun _ _ _ => ([], ())
   fundingAllowed := fun _ _ _ => true
   apply := fun _ _ _ => ()
   transcript := fun _ _ _ => true
+  collect := fun a _ => some a
 
 def custody : AccountId := ⟨50⟩
 def payee : AccountId := ⟨20⟩
 def payerKey : AssetKey := ⟨operator, ⟨1⟩, .dataspace ⟨1⟩⟩
 
-def leg : TransferLeg := ⟨payerKey, payee, 40⟩
+def leg : TransferLeg := ⟨payerKey, payee, none, 40⟩
 
 def pctx : PCtx Unit where
   crypto := crypto

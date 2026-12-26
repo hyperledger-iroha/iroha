@@ -317,6 +317,54 @@ pub(crate) fn pulse_awaiting_parliament_attempt_for_testing(
     )
 }
 
+/// Build a proposal-bound attempt whose bodies are all drawn from `candidates`.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+fn build_drawn_parliament_attempt_for_testing(
+    proposal: &ProposalKind,
+    candidates: Vec<AccountId>,
+    network_id: &NetworkId,
+) -> (ParliamentAttemptStateV1, Vec<RequiredParliamentBodyV1>) {
+    let (mut attempt, request_ids, _candidates, requirements) =
+        build_pulse_awaiting_parliament_attempt_for_testing(proposal, candidates);
+    let sortition_pulse_id = BeaconPulseId::new([0xB1; 32]);
+    attempt
+        .consume_sortition_pulse_batch(
+            attempt.attempt().id,
+            request_ids,
+            (
+                FIXTURE_SORTITION_SESSION,
+                FIXTURE_SORTITION_PULSE_HEIGHT,
+                sortition_pulse_id,
+                *sortition_pulse_id.as_bytes(),
+            ),
+            network_id,
+            &enacted_fixture_governance(&requirements),
+        )
+        .expect("consume enacted-attempt fixture sortition pulse");
+    (attempt, requirements)
+}
+
+/// Build one proposal-bound Parliament attempt whose first body answers its invitations from
+/// `open_height` for `response_blocks` blocks.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+#[doc(hidden)]
+pub fn inviting_parliament_attempt_for_testing(
+    proposal: &ProposalKind,
+    candidates: Vec<AccountId>,
+    network_id: &NetworkId,
+    open_height: u64,
+    response_blocks: u64,
+) -> ParliamentAttemptStateV1 {
+    let (mut attempt, requirements) =
+        build_drawn_parliament_attempt_for_testing(proposal, candidates, network_id);
+    let id = attempt.attempt().id;
+    let election = BodyElectionAttemptId::derive_v1(id, requirements[0].body, 0);
+    attempt
+        .begin_invitation_acceptance(id, election, open_height, response_blocks)
+        .expect("open the fixture invitations");
+    attempt
+}
+
 #[cfg(any(test, feature = "iroha-core-tests"))]
 fn build_certified_parliament_attempt_for_testing<F>(
     proposal: &ProposalKind,
@@ -328,25 +376,9 @@ fn build_certified_parliament_attempt_for_testing<F>(
 where
     F: FnMut(&mut ParliamentAttemptStateV1, RequiredParliamentBodyV1, BodyElectionAttemptId, u8),
 {
-    let (mut attempt, request_ids, _candidates, requirements) =
-        build_pulse_awaiting_parliament_attempt_for_testing(proposal, candidates);
+    let (mut attempt, requirements) =
+        build_drawn_parliament_attempt_for_testing(proposal, candidates, network_id);
     let governance_attempt_id = attempt.attempt().id;
-    let sortition_session = FIXTURE_SORTITION_SESSION;
-    let sortition_pulse_id = BeaconPulseId::new([0xB1; 32]);
-    attempt
-        .consume_sortition_pulse_batch(
-            governance_attempt_id,
-            request_ids,
-            (
-                sortition_session,
-                2,
-                sortition_pulse_id,
-                *sortition_pulse_id.as_bytes(),
-            ),
-            network_id,
-            &enacted_fixture_governance(&requirements),
-        )
-        .expect("consume enacted-attempt fixture sortition pulse");
     for (index, requirement) in requirements.iter().copied().enumerate() {
         complete_body(
             &mut attempt,

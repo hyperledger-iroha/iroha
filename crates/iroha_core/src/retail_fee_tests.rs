@@ -61,7 +61,7 @@ fn native_conversion_exemption_consumes_only_the_exact_leg_before_customer_prici
     }
 }
 
-fn account(seed: u8) -> AccountId {
+pub(crate) fn account(seed: u8) -> AccountId {
     AccountId::new(
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .unwrap()
@@ -154,7 +154,7 @@ pub(crate) fn install_retail_policy_fixture(
     policy
 }
 
-fn seed(
+pub(crate) fn seed(
     stx: &mut StateTransaction<'_, '_>,
     policy: &ValidationFeePolicyV1,
     owner: &AccountId,
@@ -173,7 +173,7 @@ fn seed(
         .parse()
         .unwrap();
 }
-fn request(
+pub(crate) fn request(
     policy: &ValidationFeePolicyV1,
     owner: &AccountId,
     count: usize,

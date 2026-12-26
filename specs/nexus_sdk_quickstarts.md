@@ -4,194 +4,69 @@
 
 # Nexus SDK Quickstarts
 
-**Roadmap link:** NX-14 — Nexus documentation & operator runbooks  
-**Status:** Drafted 2026-03-24  
-**Audience:** SDK teams and partner developers connecting to the Sora Nexus
-(Iroha 3) network.
+Use the SDK references below to configure a Torii client and check its response
+handling locally. For public integration guides, see the
+[Iroha documentation](https://docs.iroha.tech/).
 
-This guide captures the minimum steps required to point each first-party SDK at
-the Nexus public network. It complements the detailed SDK manuals under
-`specs/sdk/*` and the operator runbook (`specs/nexus_operations.md`).
+## Connection and identity
 
-## Shared prerequisites
+Use the selected deployment's Torii base URL. The clients construct request
+paths under that URL. For signed operations, bind the exact genesis-derived
+`NetworkId` and use the deployment's chain discriminant when handling I105
+account text. A display prefix alone cannot authenticate a network.
 
-- Install the toolchain versions pinned in `rust-toolchain.toml` and
-  `package.json`/`Package.swift` for the SDK you are testing.
-- Download the Nexus config bundle (see `specs/sora_nexus_operator_onboarding.md`)
-  to obtain the Torii endpoints, TLS certificates, and settlement lane catalog.
-- Export the following environment variables (adjust for your environment):
+A data space defines the environment for institutional data, policy and
+applications. Where routing matters, each lane references one data space and
+several lanes may reference the same one. A catalog entry alone does not give
+a data space independent finality. See [routing and certification](sumeragi_lanes.md)
+and [independent data spaces](sumeragi.md).
 
-```bash
-export NEXUS_TORII_URL="https://torii.nexus.sora.org"
-export NEXUS_PIPELINE_URL="https://torii.nexus.sora.org/v1/pipeline"
-export NEXUS_CHAIN_ID="iroha3"
-export NEXUS_TRUSTED_PUBKEY="<hex-peer-public-key>"
+## Status reads
+
+The Rust [client construction](../crates/iroha/README.md#client-construction)
+and [node diagnostics](../crates/iroha/README.md#node-diagnostics) sections
+cover public reads. `client.status().get().await?` reads the node status,
+while `client.status().latest_ledger_height().await?` reads the most recent
+ledger header's height. Treat that height as an untrusted scan bound.
+
+The separate `GET /v1/sumeragi/status` route requires operator authentication.
+Use a runtime operator key authorized by the node. These observations cannot
+establish transaction finality.
+
+| Client | Operator status entry point |
+| --- | --- |
+| [Rust](../crates/iroha/src/client.rs) | `Client::get_sumeragi_status_json` |
+| [JavaScript and TypeScript](../javascript/iroha_js/README.md#sumeragi-status) | `ToriiClient.getSumeragiStatusTyped()` |
+| [Swift](../IrohaSwift/Sources/IrohaSwift/ToriiClient.swift) | `try await client.getSumeragiStatus()` |
+| [Kotlin and Java](../kotlin/README.md#native-sumeragi-status) | `HttpClientTransport.getSumeragiStatus()` |
+| [Python Torii client](../python/iroha_torii_client/client.py) | `get_sumeragi_status()` |
+| [CLI](../crates/iroha_cli/README.md#sumeragi-consensus-helpers) | `iroha ops sumeragi status` with the documented operator key option |
+
+## Local checks
+
+These checks exercise client behavior and fixtures without a staging network.
+Run from the repository root. JavaScript key admission tests need the current
+[verified JavaScript binding](../javascript/iroha_js/README.md#quickstart).
+Use a Python 3.12
+environment with pytest and the [Torii client dependencies](../python/iroha_torii_client/pyproject.toml).
+Prepare the [Kotlin host test inputs](../kotlin/README.md#build-instructions)
+before invoking Gradle. The Swift script builds the matching native bridge
+and runs the package suite on macOS.
+
+```sh
+cargo test -p iroha --lib status_http_tests
+cargo test -p iroha_cli_lib --lib summarize_status_reports_the_round_and_heights
+node --test javascript/iroha_js/test/nativeSumeragiStatus.test.js
+PYTHONPATH=python python3.12 -m pytest python/iroha_torii_client/tests/test_native_sumeragi.py
+(cd kotlin && ./gradlew :core-jvm:test --tests '*SumeragiHttpTransportContractTest' --console=plain)
+python3.12 scripts/test_swift_local.py
 ```
 
-These values feed into the SDK-specific configuration blocks below.
+For the Rust DA manifest and Explorer QR helpers, see the
+[storage tests](../crates/iroha_storage_client/src/client/da_tests.rs)
+and [client tests](../crates/iroha/src/client.rs). Run them locally with
 
-## Rust SDK (`iroha_client`)
-
-```rust
-use iroha_client::client::{Client, ClientConfiguration};
-use iroha_core::crypto::KeyPair;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let keypair = KeyPair::from_hex("ed0120...")?;
-    let config = ClientConfiguration::with_url(NEXUS_TORII_URL.parse()?)
-        .with_chain_id(NEXUS_CHAIN_ID.parse()?)
-        .with_pipeline_url(NEXUS_PIPELINE_URL.parse()?)
-        .with_tls("nexus_ca.pem")
-        .with_trusted_peers(vec![NEXUS_TRUSTED_PUBKEY.parse()?]);
-    let client = Client::new(config, keypair)?;
-    let status = client.get_network_status()?;
-    println!("Latest block: {}", status.latest_block_height);
-    Ok(())
-}
+```sh
+cargo test -p iroha_storage_client --lib fetch_manifest_to_dir_persists_the_validated_artifact_and_projections
+cargo test -p iroha --lib get_explorer_account_qr
 ```
-
-- Build/test: `cargo test -p iroha_client -- --nocapture`
-- Demo script: `cargo run --bin nexus_quickstart --features sdk`
-- Docs: `specs/sdk/rust.md`
-
-### Data availability helper (DA-8)
-
-```rust
-use eyre::Result;
-use iroha::{client::Client, data_model::da::types::StorageTicketId};
-use iroha_storage_client::client::StorageClient;
-
-async fn persist_da_manifest(client: &Client, storage_ticket: &StorageTicketId) -> Result<()> {
-    let storage = StorageClient::new(client);
-    let persisted = storage.fetch_da_manifest_to_dir(storage_ticket, "artifacts/da").await?;
-    println!(
-        "manifest saved to {} / chunk plan {}",
-        persisted.manifest_raw.display(),
-        persisted.chunk_plan.display()
-    );
-    Ok(())
-}
-```
-
-- Docs: `specs/sdk/rust.md`
-
-### Explorer QR helper (ADDR-6b)
-
-```rust
-use iroha_client::client::{
-    Client,
-};
-
-fn share_wallet_qr(client: &Client) -> eyre::Result<()> {
-    let snapshot = client.get_explorer_account_qr(
-        "<i105-account-id>",
-    )?;
-    println!("i105 literal: {}", snapshot.literal);
-    std::fs::write("alice_qr.svg", snapshot.svg)?;
-    Ok(())
-}
-```
-
-The returned `ExplorerAccountQrSnapshot` includes the canonical I105 account id,
-canonical I105 literal, error-correction settings, and the inline SVG payload used by
-wallet/explorer share flows.
-
-## JavaScript / TypeScript (`@iroha/iroha-js`)
-
-```ts
-import { ToriiClient } from '@iroha/iroha-js';
-
-const client = new ToriiClient({
-  baseUrl: process.env.NEXUS_TORII_URL!,
-  pipelineUrl: process.env.NEXUS_PIPELINE_URL!,
-  chainId: process.env.NEXUS_CHAIN_ID!,
-  trustedPeers: [process.env.NEXUS_TRUSTED_PUBKEY!],
-});
-
-(async () => {
-  const status = await client.fetchStatus();
-  console.log(`Latest block: ${status.latestBlock.height}`);
-})();
-```
-
-- Install deps: `npm ci`
-- Run sample: `NEXUS_TORII_URL=... npm run demo:nexus`
-- Docs: `specs/sdk/js/quickstart.md` (pending rename to align with this doc)
-
-## Swift (`IrohaSwift`)
-
-```swift
-import IrohaSwift
-
-let config = Torii.Configuration(
-    toriiURL: URL(string: ProcessInfo.processInfo.environment["NEXUS_TORII_URL"]!)!,
-    pipelineURL: URL(string: ProcessInfo.processInfo.environment["NEXUS_PIPELINE_URL"]!)!,
-    chainId: ProcessInfo.processInfo.environment["NEXUS_CHAIN_ID"]!,
-    trustedPeers: [ProcessInfo.processInfo.environment["NEXUS_TRUSTED_PUBKEY"]!],
-    tls: .cafile(path: "nexus_ca.pem")
-)
-let client = try Torii.Client(configuration: config, keyPair: KeyPair.randomEd25519())
-let status = try client.getNetworkStatus().get()
-print("Latest block \(status.latestBlock.height)")
-```
-
-- Build/tests: `swift test`
-- Demo harness: `make swift-nexus-demo`
-- Docs: `specs/sdk/swift/index.md`
-
-## Android (`iroha-android`)
-
-```kotlin
-val config = ClientConfig(
-    toriiUrl = NEXUS_TORII_URL,
-    pipelineUrl = NEXUS_PIPELINE_URL,
-    chainId = NEXUS_CHAIN_ID,
-    trustedPeers = listOf(NEXUS_TRUSTED_PUBKEY),
-    tls = ClientConfig.Tls.CertFile("nexus_ca.pem")
-)
-val client = NoritoRpcClient(config, defaultDispatcher)
-runBlocking {
-    val status = client.fetchStatus()
-    println("Latest block ${status.latestBlock.height}")
-}
-```
-
-- Build/tests: `./gradlew :iroha-android:connectedDebugAndroidTest`
-- Demo app: `examples/android/retail-wallet` (update `.env` with Nexus values)
-- Docs: `specs/sdk/android/index.md`
-
-## CLI (`iroha_cli`)
-
-```bash
-iroha_cli app nexus quickstart \
-  --torii-url "${NEXUS_TORII_URL}" \
-  --pipeline-url "${NEXUS_PIPELINE_URL}" \
-  --chain-id "${NEXUS_CHAIN_ID}" \
-  --trusted-peer "${NEXUS_TRUSTED_PUBKEY}" \
-  --key "${HOME}/.iroha/keys/nexus_ed25519.key"
-```
-
-The command submits a `FindNetworkStatus` query and prints the result. For write
-paths, pass `--lane-id`/`--dataspace-id` arguments matching the lane catalog.
-
-## Testing matrix
-
-| Surface | Command | Expected |
-|---------|---------|----------|
-| Rust | `cargo test -p iroha_client -- --ignored nexus_quickstart` | Hits Nexus staging endpoint, prints block height. |
-| JS/TS | `npm run test:nexus` | Jest test ensuring Torii + pipeline URLs work. |
-| Swift | `swift test --filter NexusQuickstartTests` | iOS simulator fetches status. |
-| Android | `./gradlew :iroha-android:nexusQuickstartTest` | Managed device hits staging. |
-| CLI | `iroha_cli app nexus quickstart --dry-run` | Validates config before sending network calls. |
-
-## Troubleshooting
-
-- **TLS/CA errors** — verify the CA bundle shipped with the Nexus release and
-  confirm the `toriiUrl` uses HTTPS.
-- **`ERR_SETTLEMENT_PAUSED`** — lane-level governance pause; check
-  `specs/nexus_operations.md` for the incident process.
-- **`ERR_UNKNOWN_LANE`** — update your SDK to pass explicit `lane_id`/`dataspace_id`
-  once multi-lane admission is enforced.
-
-Report bugs via GitHub issues tagged `NX-14` and mention the SDK + command used
-so maintainers can reproduce quickly.

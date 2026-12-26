@@ -100,9 +100,9 @@ inventory; the token response is not its own trust anchor.
 
 ## Current Focused Validation
 
-- Run `cargo test -p sorafs_node --test gateway` for the local gateway range path: `Range` parsing, `dag-scope=block`, stream-token headers, quota, rate-limit, and `X-Sora-Chunk-Range` coverage.
+- Run `cargo test -p sorafs_node --lib node_handle_storage_ingest_and_fetch_range` to check local storage ingestion and range reads. The HTTP gateway needs separate conformance checks.
 - Run `cargo test -p integration_tests --test nexus_and_streaming sorafs_gateway_conformance -- --nocapture` for the fixture-backed gateway conformance path, including aligned ranges, misaligned-range refusal, and multi-range response parsing.
-- For orchestrator or provider-advert changes, run `cargo test -p sorafs_car --bin sorafs_fetch` or the narrower `cargo test -p sorafs_car --bin sorafs_fetch ensure_range_capability` lane so `chunk_range_fetch` capability validation stays covered.
+- For orchestrator or provider-advert changes, run `cargo test -p sorafs_car --features cli --bin sorafs_fetch` or the narrower `cargo test -p sorafs_car --features cli --bin sorafs_fetch ensure_range_capability` lane so `chunk_range_fetch` capability validation stays covered.
 - Archive the `iroha app sorafs fetch --json-out <path>` report as deployment evidence. A committed Buildkite merge gate is not present in this checkout; use `specs/sorafs_ci_templates.md` as the template when wiring one.
 
 ## Cold-Cache Thresholds

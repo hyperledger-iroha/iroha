@@ -47,6 +47,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures 0.3.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -668,7 +669,6 @@ dependencies = [
  "blake3",
  "cc",
  "hex",
- "iroha",
  "iroha_accel",
  "iroha_allocation",
  "iroha_core_privacy",
@@ -679,7 +679,9 @@ dependencies = [
  "iroha_fs",
  "iroha_genesis",
  "iroha_js_codec",
+ "iroha_mobile_payment",
  "iroha_model_base",
+ "iroha_parliament_ballot",
  "iroha_pasta",
  "iroha_plonk",
  "iroha_primitives",
@@ -693,7 +695,6 @@ dependencies = [
  "sorafs_car",
  "sorafs_manifest",
  "tempfile",
- "tokio",
  "tracing",
  "zeroize",
 ]
@@ -875,9 +876,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -934,12 +935,6 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
-
-[[package]]
-name = "data-encoding"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "der"
@@ -1003,6 +998,12 @@ dependencies = [
  "ctutils",
  "zeroize",
 ]
+
+[[package]]
+name = "dispatch"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd0c93bb4b0c6d9b77f4435b0ae98c24d17f1c45b2ff844c6151a07256ca923b"
 
 [[package]]
 name = "dispatch2"
@@ -1329,9 +1330,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -1411,17 +1412,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
-name = "futures-macro"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.9",
-]
-
-[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1448,7 +1438,6 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-io",
- "futures-macro",
  "futures-sink",
  "futures-task",
  "memchr",
@@ -1976,47 +1965,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
-name = "iroha"
-version = "2.0.0-rc.2.0"
-dependencies = [
- "base64 0.23.1",
- "blake3",
- "bytes",
- "error-stack",
- "eyre",
- "futures-util",
- "hex",
- "http",
- "hyper",
- "iroha_allocation",
- "iroha_config_base",
- "iroha_crypto",
- "iroha_data_model",
- "iroha_executor_data_model",
- "iroha_fs",
- "iroha_model_base",
- "iroha_primitives",
- "iroha_sccp",
- "iroha_service_model",
- "iroha_torii_shared",
- "iroha_version",
- "norito",
- "rand 0.10.3",
- "reqwest",
- "rustls",
- "sha2 0.11.1",
- "sorafs_manifest",
- "thiserror",
- "tokio",
- "tokio-tungstenite",
- "toml",
- "tracing",
- "tungstenite",
- "url",
- "zeroize",
-]
-
-[[package]]
 name = "iroha_accel"
 version = "2.0.0-rc.2.0"
 dependencies = [
@@ -2180,6 +2128,7 @@ dependencies = [
  "ctr",
  "curve25519-dalek",
  "digest 0.11.3",
+ "dispatch",
  "ed25519-dalek",
  "elliptic-curve",
  "fastpq_isi",
@@ -2193,6 +2142,7 @@ dependencies = [
  "iroha_aigis",
  "iroha_allocation",
  "iroha_fhe",
+ "iroha_fs",
  "iroha_primitives",
  "iroha_schema",
  "k256",
@@ -2415,18 +2365,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroha_mobile_payment"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "iroha_allocation",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_model_base",
+ "iroha_payment",
+ "norito",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "iroha_model_base"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "icu_normalizer",
  "idna",
- "iroha_allocation",
  "iroha_crypto",
  "iroha_data_model_derive",
  "iroha_primitives",
  "iroha_schema",
  "norito",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "iroha_parliament_ballot"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "iroha_data_model",
+ "iroha_fs",
+ "iroha_parliament_ballot_proof",
+ "norito",
+ "sha3 0.12.0",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "iroha_parliament_ballot_proof"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "iroha_zkp_vole",
+ "shake",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -2439,6 +2426,35 @@ dependencies = [
  "rand_core 0.10.1",
  "rayon",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "iroha_payment"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "eyre",
+ "hex",
+ "http",
+ "iroha_allocation",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_fs",
+ "iroha_model_base",
+ "iroha_primitives",
+ "iroha_service_model",
+ "iroha_torii_shared",
+ "iroha_version",
+ "norito",
+ "rand 0.10.3",
+ "reqwest",
+ "sorafs_manifest",
+ "thiserror",
+ "tokio",
+ "url",
+ "webpki-root-certs",
  "zeroize",
 ]
 
@@ -2514,22 +2530,6 @@ name = "iroha_private_swap_math"
 version = "2.0.0-rc.2.0"
 
 [[package]]
-name = "iroha_sccp"
-version = "2.0.0-rc.2.0"
-dependencies = [
- "blstrs",
- "group 0.13.0",
- "iroha_allocation",
- "iroha_crypto",
- "iroha_data_model",
- "iroha_model_base",
- "iroha_sumeragi",
- "norito",
- "sha2 0.11.1",
- "tiny-keccak",
-]
-
-[[package]]
 name = "iroha_schema"
 version = "2.0.0-rc.2.0"
 dependencies = [
@@ -2576,6 +2576,7 @@ dependencies = [
  "iroha_model_base",
  "iroha_primitives",
  "iroha_schema",
+ "ivm_abi",
  "norito",
  "sha2 0.11.1",
  "soranet_pq",
@@ -2613,6 +2614,17 @@ name = "iroha_zkp_poseidon"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "halo2curves",
+ "zeroize",
+]
+
+[[package]]
+name = "iroha_zkp_vole"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "aes",
+ "keccak 0.2.2",
+ "shake",
+ "thiserror",
  "zeroize",
 ]
 
@@ -2848,7 +2860,6 @@ checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
- "hybrid-array",
 ]
 
 [[package]]
@@ -4106,17 +4117,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.1",
- "digest 0.11.3",
-]
-
-[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4311,6 +4311,7 @@ dependencies = [
  "iroha_crypto",
  "iroha_data_model",
  "iroha_fs",
+ "iroha_model_base",
  "iroha_primitives",
  "iroha_service_model",
  "norito",
@@ -4373,6 +4374,7 @@ dependencies = [
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "rand_core 0.10.1",
+ "rayon",
  "sha3 0.12.0",
  "shake",
  "thiserror",
@@ -4652,22 +4654,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-tungstenite"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
-dependencies = [
- "futures-util",
- "log",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls",
- "tungstenite",
-]
-
-[[package]]
 name = "toml"
 version = "1.1.8+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4805,25 +4791,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
-name = "tungstenite"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
-dependencies = [
- "bytes",
- "data-encoding",
- "http",
- "httparse",
- "log",
- "rand 0.10.3",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "sha1",
- "thiserror",
-]
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4877,9 +4844,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

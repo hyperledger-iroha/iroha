@@ -1,7 +1,9 @@
-//! Pointer‑ABI Types (IDs and Policies)
+# Pointer‑ABI Types (IDs and Policies)
 
-This document lists the sole admitted IVM pointer-ABI V1 type table. IDs absent
-from this table are invalid, including the retired handle pointer ID 0x000C.
+The table lists pointer types for the ordinary and runtime lifecycle ABI V1
+[host profiles](../../../specs/runtime/ivm_host_profiles.md). The restricted
+generic carrier profile admits only `NoritoBytes` (0x0009). Unlisted IDs,
+including 0x000C, are invalid.
 
 - Validation and policy mapping are centralized in `ivm::pointer_abi`.
 - Unknown/forbidden types under a policy are rejected during TLV validation.
@@ -30,7 +32,6 @@ from this table are invalid, including the retired handle pointer ID 0x000C.
 <!-- END GENERATED POINTER TYPES -->
 
 Notes
-- Column denotes whether the type is accepted under ABI v1 (the only supported policy in this release).
 - ABI v1 now includes the Soracloud and AXT pointer types shown above; further additions require a deliberate ABI surface change rather than an in-place runtime upgrade.
 - TLV structure is enforced regardless of policy; type IDs gate which categories are accepted for host syscalls.
 - `DataSpaceId`, `AxtDescriptor`, `ProofBlob`, and `AxtAnchoredSpendV1` form the AXT pointer surface. B5 stages one canonical issuer-signed anchored spend. A handle is an internal field of that signed data-model value and has no standalone TLV type or reusable-handle syscall. Production State admission still rejects nonempty spends until finalized source authority and exact transfer occurrence are authenticated.

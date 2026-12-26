@@ -86,15 +86,14 @@ pub(super) const FOUNDATION_ROUTES: [SccpNetworkV1; 5] = SCCP_ROUTE_NETWORKS_V1;
 pub fn create_route_escrows(state_transaction: &mut StateTransaction<'_, '_>) -> Result<(), Error> {
     // The original signed foundation is installed before the first transaction.
     // Neither a copied custom parameter nor the operator account selects a recipe.
-    let foundation = crate::runtime::release_catalog()
-        .and_then(|catalog| catalog.sccp_foundation())
+    let founded = crate::runtime::release_catalog()
+        .and_then(|catalog| catalog.is_sccp_foundation(state_transaction.world.runtime_selection()))
         .map_err(|error| Error::InvariantViolation(format!("SCCP foundation: {error}").into()))?;
-    let routes: &[SccpNetworkV1] =
-        if state_transaction.world.runtime_selection() == &foundation.selection {
-            &FOUNDATION_ROUTES
-        } else {
-            &BASELINE_ROUTES
-        };
+    let routes: &[SccpNetworkV1] = if founded {
+        &FOUNDATION_ROUTES
+    } else {
+        &BASELINE_ROUTES
+    };
     create_escrows_for(state_transaction, routes)
 }
 

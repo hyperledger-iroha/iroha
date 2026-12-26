@@ -62,7 +62,7 @@ export function isStakingInstruction(instruction) {
 
 /**
  * Serialize a staking instruction object with exact u64 tokens, or return null for any
- * other instruction. Heights, revisions and delegation limits above 2^53 - 1 must be
+ * other instruction. Heights, revisions and integer metadata above 2^53 - 1 must be
  * bigint; native validates every field, range and signed term.
  */
 export function exactStakingInstructionJson(instruction) {

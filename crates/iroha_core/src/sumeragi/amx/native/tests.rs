@@ -279,6 +279,7 @@ impl Roots {
                             AssetBalanceScope::Dataspace(id),
                         ),
                         destination: account(&receiver()),
+                        retail_assessment: None,
                         amount: amount.into(),
                     })
                     .unwrap(),
@@ -1807,6 +1808,249 @@ fn roots_foreign_network() -> iroha_data_model::NetworkId {
 }
 
 #[test]
+fn native_amx_funds_reviewed_retail_payment_and_certified_abort_refunds_entire_debit() {
+    use crate::{retail_fee as fees, retail_fee_tests::START, validation_fee::tests as pricing};
+    use iroha_data_model::{
+        IntoKeyValue, Registrable,
+        block::BlockHeader,
+        isi::SetAssetHoldingLimit,
+        parameter::{Parameter, system::SumeragiNposParameters},
+        smart_contract::ContractAddress,
+        validation_fee::*,
+    };
+    use iroha_primitives::numeric::NumericSpec;
+
+    let mut roots = Roots::new();
+    let owner = account(&payer());
+    let merchant = account(&receiver());
+    let network = roots.participants[0].network_id();
+    let now = START + 1_000;
+    let contract = ContractAddress::derive(&network, &owner, 73, FIRST).unwrap();
+    let mut binding = pricing::treasury_payout_binding(contract, b"retail-approval-fixture");
+    binding.ds_asset_id = principal();
+    // This component has a separate bank gas asset. Give the payout policy
+    // its own exact scale-nine Global XOR definition in the disposable overlay.
+    let mut npos = SumeragiNposParameters::default();
+    npos.xor_asset_definition_id = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("amx", "private-amx").unwrap(),
+        "rewards".parse().unwrap(),
+    );
+    binding.xor_asset_id = npos.xor_asset_definition_id.clone();
+    let policy = ValidationFeePolicyV1 {
+        schema_version: VALIDATION_FEE_POLICY_SCHEMA_VERSION,
+        network_id: network,
+        policy_version: 1,
+        previous_policy_hash: None,
+        ds_asset_id: principal(),
+        ds_scale: 2,
+        fee: "0.10".parse().unwrap(),
+        treasury_account_id: binding.treasury_account_id.clone(),
+        charging_mode: ValidationFeeChargingMode::RetailMonthlyAllowance,
+        retail_schedule: RetailFeeScheduleV1::default(),
+        effective_from_ms: START,
+        notice_published_at_ms: START - RETAIL_FEE_NOTICE_MS,
+        exemption_classes: vec![VALIDATION_FEE_TREASURY_PAYOUT_EXEMPTION_CLASS.into()],
+        reward_custody: binding.custody(),
+    };
+    let registry = pricing::policy_registry(std::slice::from_ref(&policy), &[binding]);
+    registry.validate().unwrap();
+    let mut wallet = RetailFeeAccountStateV1::enroll(owner.clone(), START, 100_000).unwrap();
+    wallet.payments_used = 50;
+    let request = RetailFeeQuoteRequestV1 {
+        account_id: owner.clone(),
+        asset_definition_id: principal(),
+        transfers: vec![RetailFeePaymentLegV1 {
+            destination_account_id: merchant.clone(),
+            amount_minor_units: 100,
+        }],
+    };
+    let assessment = RetailFeeAssessmentV1 {
+        account_id: owner.clone(),
+        retail_enrolled: true,
+        billing_month_start_ms: START,
+        policy_revision: 1,
+        payments_used_before: 50,
+        qualifying_payments: 1,
+        fee_minor: 10,
+        state_commitment: wallet
+            .state_commitment(policy.policy_hash().unwrap(), true)
+            .unwrap(),
+        intent_hash: request.intent_hash().unwrap(),
+        expires_at_ms: now + RETAIL_FEE_QUOTE_TTL_MS,
+    };
+
+    // An actual owner grant and certified Begin bind this exact reviewed quote.
+    // The second participant cannot fund its leg and supplies a certified No.
+    let mut transaction = roots.transaction(2_000, 0x72);
+    let mut leg: AmxTransferLegV1 = norito::decode_canonical(&transaction.legs[0].payload).unwrap();
+    leg.amount = 1_u32.into();
+    leg.retail_assessment = Some(assessment.clone());
+    transaction.legs[0].payload = norito::encode_canonical(&leg).unwrap();
+    let begin = roots.begin(&transaction);
+    roots.approve(0, &transaction, merchant.clone(), 2_600);
+    let second = roots.prepare(1, &transaction, &begin);
+    assert!(
+        matches!(second.canonical().record, AmxRecordV1::Prepared(value) if value.vote == AmxVoteV1::No)
+    );
+    let decision = roots.decide([second], transaction.id().unwrap());
+    assert!(
+        matches!(decision.canonical().record, AmxRecordV1::Decision(value) if value.outcome == AmxOutcomeV1::Abort)
+    );
+    let budget = roots.global.state().ivm_execution_budget();
+    let prepare = begin
+        .into_prepare(FIRST, &transaction)
+        .complete(&budget)
+        .unwrap();
+    let settle = decision.into_settle(FIRST).complete(&budget).unwrap();
+
+    // Exercise the actual participant handlers on the authenticated bank and
+    // its original allocation pool. Only the customer policy and enrollment
+    // fixture are local to this component, after the test enactments at H20.
+    let chain = &roots.participants[0];
+    let mut block = chain.state().block(BlockHeader::new(
+        std::num::NonZeroU64::new(21).unwrap(),
+        Some(chain.committed(chain.height()).block().hash()),
+        None,
+        now,
+        0,
+    ));
+    let mut stx =
+        block.transaction_for_fastpq_testing(iroha_crypto::Hash::new(b"retail-amx-funding"));
+    stx.current_dataspace_id = Some(FIRST);
+    stx.world.current_dataspace_id = Some(FIRST);
+    stx.world.asset_definitions.insert(
+        npos.xor_asset_definition_id.clone(),
+        AssetDefinition::new(
+            npos.xor_asset_definition_id.clone(),
+            "rewards",
+            NumericSpec::fractional(9),
+            AssetBalancePolicy::Global,
+            None,
+        )
+        .build(&owner),
+    );
+    stx.world
+        .set_parameter_for_testing(Parameter::Custom(npos.into_custom_parameter()))
+        .unwrap();
+    let (id, value) = Account::new(policy.treasury_account_id.clone())
+        .build(&owner)
+        .into_key_value();
+    stx.world.accounts.insert(id, value);
+    pricing::install_policy_registry_fixture(&registry, &mut stx);
+    fees::write_account(&mut stx.world, &wallet).unwrap();
+    assert_eq!(
+        fees::quote(&stx.world, stx.block_height(), now, &request).unwrap(),
+        assessment
+    );
+    let treasury = fees::payment_asset(&stx.world, &principal(), &policy.treasury_account_id);
+    let bank = stx.world.sumeragi_amx_participant().canonical().unwrap();
+    let custody = fees::payment_asset(&stx.world, &principal(), &bank.custody);
+    let source = leg.source.clone();
+    assert_eq!(source.scope(), treasury.scope());
+    assert_eq!(source.scope(), custody.scope());
+    let issuer = stx
+        .world
+        .asset_definition(&principal())
+        .unwrap()
+        .owned_by()
+        .clone();
+    for (limit, permitted) in [("0.09", false), ("0.10", true)] {
+        SetAssetHoldingLimit::new(
+            policy.treasury_account_id.clone(),
+            principal(),
+            Some(limit.parse().unwrap()),
+        )
+        .execute(&issuer, &mut stx)
+        .unwrap();
+        assert_eq!(
+            fees::admit_native_amx_fee(&stx.world, &leg).unwrap(),
+            permitted
+        );
+    }
+
+    let executor = stx.world.executor.clone();
+    executor
+        .execute_instruction(&mut stx, &merchant, &prepare)
+        .expect("authorized third-party carrier");
+    let participant = stx.world.sumeragi_amx_participant().canonical().unwrap();
+    assert_eq!(participant.escrows.len(), 1);
+    assert_eq!(participant.escrows[0].leg, leg);
+    assert_eq!(participant.escrows[0].settled, None);
+    assert_eq!(
+        stx.world.assets.get(&source).unwrap().as_ref(),
+        &"998.90".parse::<Quantity>().unwrap()
+    );
+    assert_eq!(
+        stx.world.assets.get(&custody).unwrap().as_ref(),
+        &"1.10".parse::<Quantity>().unwrap()
+    );
+    assert!(fees::quote(&stx.world, stx.block_height(), now, &request).is_err());
+    assert!(fees::close_account(&mut stx, &owner).is_err());
+    assert!(fees::prepare_rekey(&mut stx, &owner, &merchant).is_err());
+    assert!(
+        stx.world
+            .precheck_numeric_asset_credit_exact(&treasury, &"0.01".parse().unwrap())
+            .is_err()
+    );
+    assert_eq!(
+        fees::pending_native_amx_fees(&stx.world, &source).unwrap(),
+        Some("0.10".parse().unwrap())
+    );
+    assert_eq!(
+        fees::pending_native_amx_fees(&stx.world, &treasury).unwrap(),
+        Some("0.10".parse().unwrap())
+    );
+    assert_eq!(
+        fees::pending_native_amx_fees(
+            &stx.world,
+            &AssetId::new(principal(), policy.treasury_account_id)
+        )
+        .unwrap(),
+        None
+    );
+    let next = honiara_month_bounds(START).unwrap().1;
+    assert_eq!(
+        fees::oldest_unsettled_policy_month(&stx.world, next).unwrap(),
+        START
+    );
+
+    executor
+        .execute_instruction(&mut stx, &owner, &settle)
+        .expect("certified Abort returns principal and fee");
+    assert_eq!(
+        stx.world
+            .sumeragi_amx_participant()
+            .canonical()
+            .unwrap()
+            .escrows[0]
+            .settled,
+        Some(AmxOutcomeV1::Abort)
+    );
+    assert_eq!(
+        stx.world.assets.get(&source).unwrap().as_ref(),
+        &Quantity::from(1_000_u32)
+    );
+    assert!(stx.world.assets.get(&custody).is_none());
+    assert!(stx.world.assets.get(&treasury).is_none());
+    assert_eq!(
+        fees::quote(&stx.world, stx.block_height(), now, &request).unwrap(),
+        assessment
+    );
+    assert!(
+        fees::receipts(&stx.world, &owner, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(stx.world.retail_fee_pending_credits.is_empty());
+    assert!(stx.world.retail_fee_observed_payments.is_empty());
+    assert!(
+        fees::pending_native_amx_fees(&stx.world, &treasury)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn native_amx_edited_snapshot_admission_cannot_settle_without_original_replay() {
     let mut roots = Roots::new();
     let transaction = roots.transaction(100, 0x76);
@@ -2276,6 +2520,7 @@ fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_
             AssetBalanceScope::Dataspace(FIRST),
         ),
         destination: account(&receiver()),
+        retail_assessment: None,
         amount: Quantity::from(17_u32),
     };
     let bytes = norito::encode_canonical(&transfer).unwrap();

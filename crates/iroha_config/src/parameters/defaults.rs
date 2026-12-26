@@ -200,6 +200,15 @@ pub mod lifecycle {
 }
 /// Canonical first-release Taira deployment policy shared by generators and launchers.
 pub mod taira {
+    /// Taira retains both source and producer records across validator restarts.
+    /// These are local storage quotas, independent of proof and wire admission.
+    pub const FASTPQ_ARTIFACT_POLICY: crate::parameters::actual::KuraFastpqArtifactPolicy =
+        crate::parameters::actual::KuraFastpqArtifactPolicy {
+            max_artifact_bytes: iroha_primitives::nonzero!(32_usize * 1024 * 1024),
+            max_artifacts: iroha_primitives::nonzero!(16_384_usize),
+            max_total_bytes: iroha_primitives::nonzero!(4_u64 * 1024 * 1024 * 1024),
+        };
+
     /// Canonical first-release Inrou canary guest CPU allocation.
     pub const INROU_CANARY_CPU_MILLIS: u32 = 750;
     /// Canonical first-release Inrou canary guest RAM.
@@ -1009,13 +1018,6 @@ pub mod kura {
         max_artifact_bytes: FASTPQ_ARTIFACT_MAX_BYTES,
         max_artifacts: FASTPQ_ARTIFACT_MAX_COUNT,
         max_total_bytes: FASTPQ_ARTIFACT_MAX_TOTAL_BYTES,
-    };
-    /// Taira retains proof, producer and source records in one bounded Kura namespace.
-    /// These local storage limits leave proof admission and verification unchanged.
-    pub const TAIRA_FASTPQ_ARTIFACT_POLICY: KuraFastpqArtifactPolicy = KuraFastpqArtifactPolicy {
-        max_artifact_bytes: nonzero!(32_usize * 1024 * 1024),
-        max_artifacts: nonzero!(16_384_usize),
-        max_total_bytes: nonzero!(4_u64 * 1024 * 1024 * 1024),
     };
     /// Default fsync policy for block persistence.
     pub const FSYNC_MODE: FsyncMode = FsyncMode::Batched;
@@ -3329,7 +3331,8 @@ pub mod torii {
             }
             /// Default rollout stage label for Norito-RPC.
             pub const STAGE: &str = "ga";
-            /// Default allowlist of clients permitted to use Norito-RPC (empty = unrestricted).
+            /// Default Norito-RPC canary allowlist. An empty list admits no canary tokens.
+            /// The `ga` stage ignores the allowlist.
             #[must_use]
             pub fn allowed_clients() -> Vec<String> {
                 Vec::new()

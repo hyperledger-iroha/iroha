@@ -674,6 +674,7 @@ mod tests {
             P::GameSessionFunding,
             P::FxEscrowDeposit,
             P::NativeEscrowCustody,
+            P::NativeAmxFunding,
             P::NativeAmxSettlement,
             P::SorafsReserveCustody,
             P::KagemushaReserveCustody,

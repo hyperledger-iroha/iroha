@@ -562,7 +562,12 @@ old head under a still-usable payment key through the retained authority/key
 boundary described above. These are implementation requirements, not an
 additional approval or deployment process.
 
+<a id="captured-component-checks-2026-10-1823"></a>
 ### Captured component checks (2026-10-18–24)
+
+The [deferred archive](../crates/iroha_core_zk/src/kagemusha_wallet_state_v1/deferred_archive/README.md)
+cites this section through October 23. The October 24 entries extend
+the reporting window.
 
 Source inventories, executable captures where available, and raw logs for these
 checks are retained under `target/qualification/`. They do not constitute the frozen shared

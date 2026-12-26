@@ -592,11 +592,6 @@ mod addition_tests {
             expected.extend(composition.replacements.values().copied());
             expected.extend(composition.addition.definitions());
         }
-        for composition in catalog.native_amx_capture_compositions.values() {
-            expected.insert(composition.services);
-            expected.extend(composition.replacements.values().copied());
-            expected.extend(composition.addition.definitions());
-        }
         for composition in catalog.native_game_capture_compositions.values() {
             expected.insert(composition.services);
             expected.extend(composition.replacements.values().copied());
@@ -608,6 +603,7 @@ mod addition_tests {
         for composition in catalog
             .retirement_compositions
             .values()
+            .chain(catalog.native_amx_capture_compositions.values())
             .chain(catalog.c10_compositions.values())
             .chain(catalog.parliament_anonymous_compositions.values())
             .chain(catalog.child_admin_compositions.values())
@@ -629,6 +625,9 @@ mod addition_tests {
             expected.extend(composition.definitions());
         }
         for composition in catalog.single_rebinds.values() {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.citizen_referendum_compositions.values() {
             expected.extend(composition.definitions());
         }
         for composition in catalog.padding_compositions.values() {
@@ -737,6 +736,31 @@ mod addition_tests {
     }
 
     #[test]
+    fn service_report_is_strict_and_bound_to_the_foundation_bundle() {
+        const REPORT: &str = "soracloud::SetSoracloudRuntimeState";
+        let catalog = release_catalog().expect("release catalog");
+        let registry = iroha_data_model::isi::registry::default();
+        assert!(registry.contains(REPORT));
+        assert!(!registry.is_tolerant(REPORT));
+        let report = catalog
+            .baseline
+            .bindings
+            .iter()
+            .find(|entry| entry.wire_id == REPORT)
+            .expect("the signed foundation binds service reports");
+        assert_eq!(
+            catalog.native_module(&report.implementation),
+            Some(BASELINE_MODULE)
+        );
+        assert!(
+            !catalog
+                .additions
+                .iter()
+                .any(|module| module.interfaces.contains_key(REPORT))
+        );
+    }
+
+    #[test]
     fn exactly_the_added_instructions_decode_tolerantly() {
         // A release that knows an added instruction must keep a frame its decoder refuses as
         // opaque, exactly as a release without it does (§5.2); baseline instructions, known to
@@ -823,7 +847,7 @@ mod addition_tests {
         };
         assert_eq!(
             implementation.entrypoint,
-            EntrypointV1::Instructions(vec![interface])
+            EntrypointV1::Instructions(vec![interface].into())
         );
         for storage in catalog
             .baseline

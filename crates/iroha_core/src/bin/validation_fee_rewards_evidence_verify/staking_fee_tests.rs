@@ -49,7 +49,6 @@ pub(super) fn payment_with_bond(
     };
     let mut terms = Metadata::default();
     if case != BondCase::MissingConsent {
-        terms.insert(DelegationTerms::LIMIT.parse().unwrap(), 2_000_000_000_u64);
         terms.insert(DelegationTerms::COMMISSION.parse().unwrap(), 100_u32);
     }
     let mut instructions = Vec::<InstructionBox>::new();

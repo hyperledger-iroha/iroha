@@ -1,9 +1,8 @@
-//! Core IVM struct implementing the complete Iroha VM v1.1 specification.
+//! Interpreter for IVM program version 1.1 and ABI V1.
 //!
-//! The VM handles instruction decoding, gas accounting, memory safety and
-//! optional zero-knowledge padding exactly as defined by the spec. Every admitted
-//! opcode is a scalar, memory, control-flow or syscall instruction, and `MAXCYCLES`
-//! is enforced when a cycle limit is set.
+//! The VM decodes instructions, meters gas and checks memory accesses.
+//! The caller supplies gas in all modes. In ZK mode, the program header's
+//! `max_cycles` also bounds the trace and sets its padding target.
 //!
 //! The machine has 32 tagged registers. Hardware feature detection selects only
 //! throughput implementations of host-side helpers, behind byte-identical fallbacks.
@@ -29,6 +28,7 @@ use crate::{
     prepared::PreparedContract,
     private_memory_ranges::PrivateMemoryRanges,
     registers::Registers,
+    runtime::AuthorizedSyscall,
     stack_policy::IvmStackPolicy,
     syscall_metering::{
         STAGED_SYSCALL_ENTRY_GAS, StagedSyscallContext, SyscallCompletion, SyscallMetering,
@@ -92,27 +92,21 @@ fn require_registered_syscall_metering(
 ) -> Result<SyscallMetering, VMError> {
     metering.ok_or(VMError::Trap(VmTrap::UnknownSyscall(number)))
 }
-fn host_allows_syscall_masked(host: &dyn IVMHost, policy: SyscallPolicy, number: u32) -> bool {
-    let _host_logger_mask = zk::RegLoggerGuard::mask();
-    host.allows_syscall(policy, number)
-}
 fn resolve_syscall_metering(
-    host: &dyn IVMHost,
     policy: SyscallPolicy,
     number: u32,
 ) -> Result<SyscallMetering, VMError> {
     let registered = host_syscall_metering_spec(policy, number).map(|spec| spec.metering);
-    if registered.is_some() || crate::syscalls::is_syscall_allowed(policy, number) {
+    // A host cannot reclassify a public syscall omitted by a narrower profile
+    // as a private tooling extension.
+    if registered.is_some()
+        || crate::syscalls::is_syscall_allowed(policy, number)
+        || crate::syscalls::is_syscall_allowed(SyscallPolicy::AbiV1, number)
+    {
         return require_registered_syscall_metering(number, registered);
     }
-    // Tooling hosts may explicitly opt in to host-private syscalls without
-    // publishing them in the consensus ABI registry. Keep those calls on the
-    // reserved path so the host must provide a deterministic quote before it
-    // can perform work. Public ABI calls still fail closed above when their
-    // mandatory registry entry is missing.
-    host_allows_syscall_masked(host, policy, number)
-        .then_some(SyscallMetering::Reserved)
-        .ok_or(VMError::Trap(VmTrap::UnknownSyscall(number)))
+    // Only a host-authorized private tooling call can reach this point.
+    Ok(SyscallMetering::Reserved)
 }
 const SYSCALL_ARGS_0: &[usize] = &[];
 const SYSCALL_ARGS_1: &[usize] = &[10];
@@ -1232,7 +1226,7 @@ pub struct IVM {
     strict_return_integrity: bool,
     /// Host-protected return PCs for direct contract calls.
     contract_return_stack: ContractReturnStack,
-    /// Aligned outer-return sentinel captured from r1 at invocation start.
+    /// End-of-code sentinel installed in r1 by the interpreter at root entry.
     contract_outer_return_pc: Option<u64>,
     /// Bounded optional native producer; only a fresh sealed component run installs it.
     native_packets: Option<native_packets::Recorder>,
@@ -1311,7 +1305,7 @@ impl IVM {
     ///
     /// Guest memory, registers and later program storage use the original `budget`,
     /// exactly as in [`Self::try_new_with_memory_budget`]. This constructor creates
-    /// no default host or owned syscall dispatcher. Execute through
+    /// no default host. Execute through
     /// [`Self::run_with_host`]; [`Self::run`] refuses with
     /// [`crate::error::VmDeferral::HostUnavailable`] unless the caller explicitly
     /// installs an owned host. No host is created on demand.
@@ -1500,9 +1494,7 @@ impl IVM {
             // Keep ordinary construction at its original point in the field order.
             // External-host VMs never construct, drop or lazily replace this graph.
             host: if install_default_host {
-                Some(Box::new(crate::runtime::SyscallDispatcher::new(
-                    DefaultHost::new(),
-                )))
+                Some(Box::new(DefaultHost::new()))
             } else {
                 None
             },
@@ -1623,7 +1615,7 @@ impl IVM {
     pub fn set_max_cycles(&mut self, max: u64) {
         self.max_cycles = max;
     }
-    /// Load raw code bytes under the default non-ZK, non-vector execution profile.
+    /// Load raw code bytes under the default non-ZK execution profile.
     ///
     /// Any profile and per-program execution state from a previously loaded artifact is discarded.
     /// Guest registers and the INPUT/STACK memory regions remain available to preload arguments.
@@ -1635,6 +1627,7 @@ impl IVM {
         }
         self.program_image_valid = false;
         self.scrub_private_state()?;
+        self.clear_invocation_metering();
         self.metadata = ProgramMetadata::default();
         self.profile = IvmProfileId::C10_ABI_V1;
         self.max_cycles = 0;
@@ -1667,10 +1660,7 @@ impl IVM {
         self.clear_zk_trace_logs();
         self.reset_trace_storage()?;
         self.cycles = 0;
-        self.memory.commit();
-        self.memory.mark_template_clean();
-        self.program_image_valid = true;
-        Ok(())
+        self.finish_program_load()
     }
     /// Validate the canonical program and its complete static execution policy.
     ///
@@ -1825,7 +1815,7 @@ impl IVM {
         self.program_image_valid = false;
         self.scrub_private_state()?;
         self.memory.call_frames.clear();
-        self.captured_root_tables = None;
+        self.clear_invocation_metering();
         self.call_layouts = call_layouts;
         self.metadata = image.metadata.clone();
         self.profile = image.profile;
@@ -1868,8 +1858,11 @@ impl IVM {
         self.reset_trace_storage()?;
         self.step_log.reset();
         self.cycles = 0;
-        // Recompute the INPUT bump allocator based on any preloaded TLVs so that
-        // host allocations append instead of overwriting existing entries.
+        self.finish_program_load()
+    }
+    /// Every loader preserves preloaded INPUT. Publish the new baseline only after
+    /// host allocations can safely append to the complete aligned TLV prefix.
+    fn finish_program_load(&mut self) -> Result<(), VMError> {
         self.recompute_input_bump_from_memory()?;
         self.memory.commit();
         self.memory.mark_template_clean();
@@ -1887,6 +1880,11 @@ impl IVM {
     pub fn set_gas_limit(&mut self, limit: u64) {
         self.gas_limit = limit;
         self.gas_remaining = limit;
+        self.clear_invocation_metering();
+    }
+    /// Retire one-shot call authorization and syscall accounting without refunding
+    /// the previous invocation's argument preparation or other completed work.
+    fn clear_invocation_metering(&mut self) {
         self.syscall_gas_reserve = 0;
         self.staged_syscall = None;
         self.last_staged_syscall = None;
@@ -2525,7 +2523,7 @@ impl IVM {
         }
         self.validate_tlv(ptr)
     }
-    /// Clone a validated TLV from any readable region into an owned buffer.
+    /// Clone a validated TLV from an owned public pointer region into an owned buffer.
     pub fn clone_tlv(&self, ptr: u64) -> Result<Vec<u8>, VMError> {
         let tlv = self.validate_tlv(ptr)?;
         let mut out = Vec::with_capacity(7 + tlv.payload.len() + iroha_crypto::Hash::LENGTH);
@@ -2608,11 +2606,7 @@ impl IVM {
         self.memory.call_frames.clear();
         // Gas remaining is not reset here; set_gas_limit should be called if needed.
         self.gas_remaining = self.remaining_gas();
-        self.syscall_gas_reserve = 0;
-        self.staged_syscall = None;
-        self.last_staged_syscall = None;
-        self.argument_decode_prepaid_gas = None;
-        self.captured_root_tables = None;
+        self.clear_invocation_metering();
         Ok(())
     }
     /// Capture the current post-load state as a reusable execution baseline.
@@ -2912,7 +2906,7 @@ impl IVM {
     }
     /// Replace the host environment used for syscalls.
     pub fn set_host<H: IVMHost + Send + Sync + 'static>(&mut self, host: H) {
-        self.host = Some(Box::new(crate::runtime::SyscallDispatcher::new(host)));
+        self.host = Some(Box::new(host));
     }
     /// Get the remaining gas after execution.
     pub fn remaining_gas(&self) -> u64 {
@@ -3370,16 +3364,18 @@ impl IVM {
         host: &mut dyn IVMHost,
         number: u32,
     ) -> Result<(), VMError> {
-        self.execute_syscall_with_register_log(host, number, None)
+        self.ensure_complete_program_image()?;
+        let call = AuthorizedSyscall::require(host, self.syscall_policy(), number)?;
+        self.execute_syscall_with_register_log(call, None)
     }
 
     pub(crate) fn execute_syscall_with_register_log(
         &mut self,
-        host: &mut dyn IVMHost,
-        number: u32,
+        call: AuthorizedSyscall<'_>,
         prepared_log: Option<&register_logging::PreparedHostRegisterLog>,
     ) -> Result<(), VMError> {
         self.ensure_complete_program_image()?;
+        let (host, number) = call.into_parts();
         if crate::syscalls::is_koto_test_syscall(number) && !self.allow_koto_test_syscalls {
             return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
@@ -3393,7 +3389,7 @@ impl IVM {
                 }));
             }
         }
-        let metering = resolve_syscall_metering(host, self.syscall_policy(), number)?;
+        let metering = resolve_syscall_metering(self.syscall_policy(), number)?;
         let _register_batch = self.prepare_syscall_register_events(number)?;
         let admitted_log;
         let prepared_log = match prepared_log {
@@ -3654,12 +3650,35 @@ impl IVM {
     pub fn run(&mut self) -> Result<(), VMError> {
         self.last_diagnostic = None;
         self.ensure_complete_program_image()?;
+        self.with_owned_host(None, |vm, host| engine::run(vm, host, None))
+    }
+    /// Return the same host on both ordinary errors and unwinds, including for
+    /// metered proof requests made outside an interpreter run.
+    fn with_owned_host(
+        &mut self,
+        temporary_args: Option<[u64; 4]>,
+        invoke: impl FnOnce(&mut Self, &mut dyn IVMHost) -> Result<(), VMError>,
+    ) -> Result<(), VMError> {
         let Some(mut host) = self.host.take() else {
             return Err(crate::error::VmDeferral::HostUnavailable.into());
         };
-        let outcome =
-            std::panic::catch_unwind(AssertUnwindSafe(|| engine::run(self, host.as_mut(), None)));
+        // Out-of-band proof requests borrow the argument registers. Leave an
+        // interpreter run's own register writes and rollback rules untouched.
+        let saved = temporary_args.map(|args| {
+            let saved = [10, 11, 12, 13].map(|i| (self.registers.get(i), self.registers.tag(i)));
+            for (i, value) in args.into_iter().enumerate() {
+                self.set_register(10 + i, value);
+            }
+            saved
+        });
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| invoke(self, host.as_mut())));
         self.host = Some(host);
+        if let Some(saved) = saved {
+            for (i, (value, tag)) in saved.into_iter().enumerate() {
+                self.set_register(10 + i, value);
+                self.registers.set_tag(10 + i, tag);
+            }
+        }
         match outcome {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -3811,9 +3830,8 @@ impl IVM {
                 if O::ENABLED {
                     self.publish_trace_cycles(&invocation_trace, &mut last_logged_cycle)?;
                 }
-                // Stop the loop if HALT was executed. When a cycle limit is set we
-                // continue executing even after a failed assertion so the trace
-                // length is independent of witness values.
+                // HALT always ends instruction execution. A failed assertion stops
+                // ordinary execution here. ZK mode continues to preserve trace length.
                 if unlikely(self.halted || (!self.zk_mode && self.constraint_failed)) {
                     break;
                 }
@@ -3883,14 +3901,12 @@ impl IVM {
                 match wide_op {
                     instruction::wide::system::SCALL => {
                         let number = instruction::wide::syscall_number(instr);
-                        if !host_allows_syscall_masked(host, self.syscall_policy(), number) {
+                        let Some(call) =
+                            AuthorizedSyscall::probe(host, self.syscall_policy(), number)
+                        else {
                             return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
-                        }
-                        self.execute_syscall_with_register_log(
-                            host,
-                            number,
-                            prepared_host_log.as_ref(),
-                        )?;
+                        };
+                        self.execute_syscall_with_register_log(call, prepared_host_log.as_ref())?;
                         self.pc = self.pc.wrapping_add(WIDE_INSTRUCTION_LEN);
                         self.cycles += 1;
                         continue;
@@ -5047,49 +5063,12 @@ impl IVM {
         addr: u64,
         depth_cap: Option<usize>,
     ) -> Result<crate::merkle_utils::CompactProofBundle, VMError> {
-        let out_ptr = Memory::OUTPUT_START;
-        let root_out = out_ptr + 8192;
-        // Set syscall arguments in registers
-        self.set_register(10, addr);
-        self.set_register(11, out_ptr);
-        self.set_register(12, depth_cap.unwrap_or(0) as u64);
-        self.set_register(13, root_out);
-        // Gate by policy and invoke host handler directly
-        let num = crate::syscalls::SYSCALL_GET_MERKLE_COMPACT;
-        if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), num) {
-            return Err(VMError::Trap(VmTrap::UnknownSyscall(num)));
-        }
-        let mut host = self
-            .host
-            .take()
-            .ok_or(VMError::Deferred(crate::error::VmDeferral::HostUnavailable))?;
-        let syscall_result = self.execute_syscall(host.as_mut(), num);
-        self.host = Some(host);
-        syscall_result?;
-        // Parse header and decode typed compact proof
-        let mut hdr = [0u8; 1 + 4 + 4];
-        self.memory.load_bytes(out_ptr, &mut hdr)?;
-        let depth = hdr[0] as usize;
-        let total = 1 + 4 + 4 + depth * 32;
-        let mut buf = vec![0u8; total];
-        self.memory.load_bytes(out_ptr, &mut buf)?;
-        let (cp, _) = crate::merkle_utils::decode_compact_proof_bytes(&buf)
-            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
-        // Read root
-        let mut root = [0u8; 32];
-        self.memory.load_bytes(root_out, &mut root)?;
-        // Build bundle
-        let siblings: Vec<[u8; 32]> = cp
-            .siblings()
-            .iter()
-            .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
-            .collect();
-        Ok(crate::merkle_utils::CompactProofBundle {
-            depth: cp.depth(),
-            dirs: cp.dirs(),
-            siblings,
-            root,
-        })
+        self.request_compact_bundle(
+            crate::syscalls::SYSCALL_GET_MERKLE_COMPACT,
+            addr,
+            depth_cap,
+            Memory::OUTPUT_START + 8192,
+        )
     }
     /// Produce a CompactProofBundle for the register leaf at `idx` by invoking
     /// the metered GET_REGISTER_MERKLE_COMPACT host path. This helper writes
@@ -5103,25 +5082,27 @@ impl IVM {
             return Err(VMError::Trap(VmTrap::RegisterOutOfBounds));
         }
         let idx = u64::try_from(idx).map_err(|_| VMError::Trap(VmTrap::RegisterOutOfBounds))?;
-        let out_ptr = Memory::OUTPUT_START;
-        let root_out = out_ptr + 12288;
-        // Set syscall arguments in registers
-        self.set_register(10, idx);
-        self.set_register(11, out_ptr);
-        self.set_register(12, depth_cap.unwrap_or(0) as u64);
-        self.set_register(13, root_out);
-        // Gate by policy and invoke host handler directly
-        let num = crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT;
-        if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), num) {
-            return Err(VMError::Trap(VmTrap::UnknownSyscall(num)));
+        self.request_compact_bundle(
+            crate::syscalls::SYSCALL_GET_REGISTER_MERKLE_COMPACT,
+            idx,
+            depth_cap,
+            Memory::OUTPUT_START + 12288,
+        )
+    }
+
+    fn request_compact_bundle(
+        &mut self,
+        number: u32,
+        key: u64,
+        depth_cap: Option<usize>,
+        root_out: u64,
+    ) -> Result<crate::merkle_utils::CompactProofBundle, VMError> {
+        if !crate::syscalls::is_syscall_allowed(self.syscall_policy(), number) {
+            return Err(VMError::Trap(VmTrap::UnknownSyscall(number)));
         }
-        let mut host = self
-            .host
-            .take()
-            .ok_or(VMError::Deferred(crate::error::VmDeferral::HostUnavailable))?;
-        let syscall_result = self.execute_syscall(host.as_mut(), num);
-        self.host = Some(host);
-        syscall_result?;
+        let out_ptr = Memory::OUTPUT_START;
+        let args = [key, out_ptr, depth_cap.unwrap_or(0) as u64, root_out];
+        self.with_owned_host(Some(args), |vm, host| vm.execute_syscall(host, number))?;
         // Parse header and decode typed compact proof
         let mut hdr = [0u8; 1 + 4 + 4];
         self.memory.load_bytes(out_ptr, &mut hdr)?;
@@ -5628,6 +5609,16 @@ mod tests {
         }
     }
     #[test]
+    fn query_name_keys_and_results_use_only_r10() {
+        for number in [
+            crate::syscalls::SYSCALL_QUERY_GET_PARAMETER,
+            crate::syscalls::SYSCALL_QUERY_GET_CONTRACT_INSTANCE,
+        ] {
+            assert_eq!(syscall_public_input_registers(number), &[10]);
+            assert_eq!(syscall_public_output_registers(number), &[10]);
+        }
+    }
+    #[test]
     fn transfer_availability_syscall_stays_inside_the_abi_v1_public_window() {
         let inputs = syscall_public_input_registers(
             crate::syscalls::SYSCALL_SET_ASSET_TRANSFER_AVAILABILITY,
@@ -5755,9 +5746,7 @@ mod tests {
         let mut first = IVM::new_with_config(config);
         first.load_program(&program).expect("first program loads");
         let mut second = first.try_clone_snapshot().expect("fund VM snapshot");
-        second.host = Some(Box::new(crate::runtime::SyscallDispatcher::new(
-            DefaultHost::new(),
-        )));
+        second.set_host(DefaultHost::new());
         first.run().expect("first program runs");
         let first_summary = first.execution_summary().unwrap();
         second.run().expect("second program runs");
@@ -6605,6 +6594,40 @@ mod tests {
             vm.validate_input_tlv(Memory::OUTPUT_START),
             Err(VMError::Trap(VmTrap::NoritoInvalid))
         ));
+    }
+    #[test]
+    fn program_replacement_retires_invocation_credit_without_refunding_spent_gas() {
+        let program = program_with_imm(1);
+        for raw in [false, true] {
+            let replace = |vm: &mut IVM| {
+                if raw {
+                    vm.load_code(&program[crate::HEADER_SIZE..])
+                } else {
+                    vm.load_program(&program)
+                }
+            };
+            let mut vm = quiet_vm(100);
+            vm.load_program(&program).unwrap();
+            vm.prepay_argument_decode(40).unwrap();
+            vm.staged_syscall = Some(StagedSyscallContext::new(
+                crate::syscalls::SYSCALL_GET_PUBLIC_INPUT,
+            ));
+            vm.finish_staged_syscall(SyscallCompletion::Success);
+            assert!(vm.last_staged_syscall_context().is_some());
+            replace(&mut vm).unwrap();
+            assert!(vm.last_staged_syscall_context().is_none());
+            assert!(!vm.has_prepaid_argument_decode());
+            assert_eq!(vm.remaining_gas(), 60);
+            vm.prepay_argument_decode(40).unwrap();
+            vm.consume_prepaid_argument_decode(40).unwrap();
+            assert_eq!(vm.remaining_gas(), 20);
+
+            vm.retain_captured_root_tables(0, 0, Memory::STACK_START, 1)
+                .unwrap();
+            replace(&mut vm).unwrap();
+            assert!(vm.captured_root_tables.is_none());
+            assert_eq!(vm.remaining_gas(), 20);
+        }
     }
     #[test]
     fn argument_decode_escrow_requires_the_exact_prepaid_cost() {

@@ -26,6 +26,7 @@ use iroha_data_model::governance::anonymous_ballot::{
     BallotScopeV1, ParliamentBallotBoardRecordV1, ParliamentCredentialRecordV1,
     RuntimeEnactmentReceiptV1,
 };
+use iroha_data_model::governance::citizen_referendum::CitizenReferendumV1;
 use iroha_data_model::governance::types::{
     AssignmentId, BeaconSessionId, GovernanceAttemptId, TleKeySessionId,
 };
@@ -162,6 +163,8 @@ world_tables! {
         kaigi_roster_pages: (KaigiRosterPageKeyV1, KaigiRosterPageV1),
         kaigi_seats: (KaigiSeatKeyV1, KaigiSeatV1),
         kaigi_deposits: (KaigiSeatKeyV1, KaigiDepositV1),
+        citizen_referenda: (String, CitizenReferendumV1),
+        citizen_referendum_proposers: (AccountId, String),
         sccp_risk: (u64, iroha_data_model::sccp::risk::SccpRiskV1),
         sccp_release_at: (String, u64),
         priced_settlement_bundles: (PricedBundleIdV1, PricedBundleStateV1),

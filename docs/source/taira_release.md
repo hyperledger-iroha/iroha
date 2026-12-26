@@ -900,6 +900,25 @@ command takes no private key and changes no services. Its
 signed source and release admission remain required. The implementation is
 `crates/iroha_cli/src/taira_public_reset_native_custody.rs`.
 
+## Local FASTPQ storage on Taira
+
+With `--sora`, the canonical Taira chain ID and discriminant 369 select the same
+default storage limits for validators and observers. Kura allows 32 MiB per
+stored record, 16,384 stable records and 4 GiB in total per node. The aggregate
+includes the temporary file used during publication. Both the replay copy and
+the live store need capacity for retained source and producer records. On
+2026-12-26 each validator already held over 3,600 records and 900 MB, with
+individual records above 15 MB.
+
+Setting any of `max_artifact_bytes`, `max_artifacts` or `max_total_bytes` under
+`[kura.fastpq_artifacts]` in the node file or an inherited file keeps the entire
+parsed policy, including the generic defaults for omitted fields. An empty
+table leaves the Taira defaults in effect. Set all three limits together when
+sizing storage. Check capacity before a rollout and monitor growth. Reaching
+a limit can prevent new records from being written or block a restart.
+Never remove records to fit a quota. Storage limits do not change proof
+verification, network admission or the separate Kura disk budget.
+
 ## Updating an initialized testnet
 
 Require matching native replay through the retained tip on all four stores.
@@ -908,12 +927,6 @@ zero. This re-executes existing blocks and retains the ledger. The original
 network instead requires commissioned history and a positive-height checkpoint
 under the [governed transition](../../specs/account_id_commitment.md#92-owner-decision-and-taira).
 Artifact preparation, a local plan and configuration checks cannot prove replay.
-
-For Taira (chain discriminant 369), the `--sora` profile allows Kura to retain
-16,384 FASTPQ artifacts, up to 32 MiB each and 4 GiB in total. Validators and
-observers use the same limits. An explicit or inherited `[kura.fastpq_artifacts]`
-table takes precedence as a unit. These limits govern local retention only.
-Proof validation and the runtime selection remain unchanged.
 
 A binary update changes the executable path while retaining the installed
 validator launcher. If the checked-out renderer differs, add

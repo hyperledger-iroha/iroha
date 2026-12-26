@@ -5,6 +5,7 @@ use super::super::finality_custody::{
     PendingFinalityPrefix,
 };
 use super::*;
+use crate::client::workflow_ledger::{identity_of, signed_hash};
 use iroha_data_model::{executor::ValidationFail, sumeragi_finality::SumeragiFinalityCheckpoint};
 
 type Error = NativePaymentObservationError;
@@ -106,13 +107,6 @@ fn equal_payment_pins_share_one_import_only_outside_enclosing_decoder_limits() {
     }
 }
 
-fn transaction_identity(transaction: &SignedTransaction) -> TransactionIdentityV1 {
-    TransactionIdentityV1 {
-        signed_transaction_hash: *Hash::from(transaction.hash()).as_ref(),
-        entrypoint_hash: *Hash::from(transaction.hash_as_entrypoint()).as_ref(),
-    }
-}
-
 fn carrier(
     request: &NativePaymentRequest,
     identity: &TransactionIdentityV1,
@@ -133,7 +127,7 @@ fn carrier(
             let TransactionEntrypoint::External(transaction) = entry else {
                 return None;
             };
-            (transaction_identity(transaction) == *identity).then_some(index)
+            (identity_of(transaction) == *identity).then_some(index)
         })
         .ok_or(Error::CandidateMismatch)?;
     let evidence = evidence(
@@ -148,12 +142,10 @@ fn carrier(
         .validate_payload(transaction.payload())
         .map_err(|_| Error::CandidateMismatch)?;
     if evidence.result().is_ok() {
-        let hash =
-            HashOf::from_untyped_unchecked(Hash::prehashed(identity.signed_transaction_hash));
         let receipt = VerifiedPaymentReceipt::verify(
             block,
             request.intent.network_id,
-            hash,
+            signed_hash(identity),
             &request.intent,
             evidence,
         )?;
@@ -281,7 +273,7 @@ impl Walk {
                 else {
                     return Err(Error::CandidateMismatch);
                 };
-                if transaction_identity(transaction) != pin.identity {
+                if identity_of(transaction) != pin.identity {
                     return Err(Error::CandidateMismatch);
                 }
                 Ok::<_, Error>(receipt)
@@ -372,7 +364,7 @@ impl Walk {
                 return Err(Error::CandidateMismatch);
             };
             self.saved.record.business = Some(PendingBusinessPin {
-                identity: transaction_identity(transaction),
+                identity: identity_of(transaction),
                 checkpoint: checkpoint.clone(),
             });
         }
@@ -476,10 +468,7 @@ impl NativePaymentLedger {
                 {
                     return Ok(Some(Answer::Carrier(outcome, receipt)));
                 }
-                let hash = HashOf::from_untyped_unchecked(Hash::prehashed(
-                    identity.signed_transaction_hash,
-                ));
-                match self.source.carrier(hash).await? {
+                match self.source.carrier(signed_hash(&identity)).await? {
                     CarrierLocation::Absent => {
                         return Ok(Some(Answer::Carrier(CommittedOutcome::ExactAbsence, None)));
                     }

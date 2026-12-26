@@ -25,7 +25,7 @@ theorem multisig_propose_succeeds :
 def msLiveFresh : Multisig.State := {msBase with live := [((100, "77"), [9])]}
 
 def feeTables : DeferredFee.Tables :=
-  ⟨⟨default, feeCodec, fun _ => false⟩, permSpecial, fun _ => none, fun _ => none, fun _ => none,
+  ⟨⟨default, feeCodec, ⟨none, fun _ => false, fun _ => 0⟩⟩, permSpecial, fun _ => none, fun _ => none, fun _ => none,
    default, none, false⟩
 
 def execState : MultisigExecute.State Unit :=

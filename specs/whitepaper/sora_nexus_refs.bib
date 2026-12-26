@@ -61,6 +61,17 @@
   doi       = {10.1007/3-540-47721-7_12}
 }
 
+@techreport{nistsha3,
+  author      = {{National Institute of Standards and Technology}},
+  title       = {{SHA-3} Standard: Permutation-Based Hash and Extendable-Output Functions},
+  institution = {National Institute of Standards and Technology},
+  type        = {Federal Information Processing Standards Publication},
+  number      = {202},
+  year        = {2015},
+  doi         = {10.6028/NIST.FIPS.202},
+  url         = {https://csrc.nist.gov/pubs/fips/202/final}
+}
+
 @techreport{nist2024mldsa,
   author      = {{National Institute of Standards and Technology}},
   title       = {Module-Lattice-Based Digital Signature Standard},
@@ -115,6 +126,15 @@
   url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/native_atomic_settlement.md}
 }
 
+@misc{laneanchortest,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Sumeragi Lane Merge and Anchor Freshness Tests}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/sumeragi/lanes/merge_tests.rs}
+}
+
 @misc{nexusmerge,
   author = {{Hyperledger Iroha Contributors}},
   title = {{Sumeragi Multilane and Autoscale Lanes}},
@@ -122,6 +142,15 @@
   year = {2026},
   note = {Revision c8466f0406e3},
   url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/sumeragi_lanes.md}
+}
+
+@misc{epochboundary,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Sumeragi Epoch Boundary and Application Tests}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_sumeragi/src/machine/tests/epochs.rs}
 }
 
 @misc{sumeragi,
@@ -153,20 +182,20 @@
 
 @misc{fastpqprofile,
   author = {{Hyperledger Iroha Contributors}},
-  title = {{FASTPQ: Transition Semantics and Verification}},
+  title = {{FASTPQ Quantity Artifacts and Expected Statements}},
   howpublished = {Source code},
   year = {2026},
   note = {Revision c8466f0406e3},
-  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/semantics.rs}
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/backend/offline_compact.rs}
 }
 
 @misc{fastpqparams,
   author = {{Hyperledger Iroha Contributors}},
-  title = {{FASTPQ V1: Frozen Parameter Profile}},
-  howpublished = {Source code},
+  title = {{FASTPQ Masked DEEP Protocol Contract}},
+  howpublished = {Protocol specification},
   year = {2026},
   note = {Revision c8466f0406e3},
-  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_isi/src/params.rs}
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/fastpq_deep_protocol_contract.md}
 }
 
 @misc{nexusfees,
@@ -212,6 +241,15 @@
   year = {2026},
   note = {Revision c8466f0406e3},
   url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/soranet/spec.md}
+}
+
+@misc{toriihttproutes,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Torii Public Route Resolution and HTTP Method Tests}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_torii/src/soracloud.rs}
 }
 
 @misc{soracloudcontrol,
@@ -349,6 +387,15 @@
   url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_payment/src/client/verified_payment.rs}
 }
 
+@misc{axttouch,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{IVM Host Checks for AXT Read and Write Prefixes}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/ivm_abi/src/axt.rs}
+}
+
 @misc{axtpolicy,
   author = {{Hyperledger Iroha Contributors}},
   title = {{AXT Policy and Remote Spend Availability}},
@@ -403,6 +450,24 @@
   url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/runtime/ivm_host_profiles.md}
 }
 
+@misc{ivmencoding,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{IVM Instruction Encoding and Decoding}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/ivm_abi/src/encoding.rs}
+}
+
+@misc{ivmcalls,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{IVM System Call Numbers}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/ivm_abi/src/syscalls.rs}
+}
+
 @misc{ivmopcodes,
   author = {{Hyperledger Iroha Contributors}},
   title = {{IVM Instruction Set}},
@@ -439,6 +504,24 @@
   url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/kagemusha_single_design_proposal.md}
 }
 
+@misc{unloadvectors,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{KAGEMUSHA Wallet Test Vectors and Unload Charge}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/vectors_tests.rs}
+}
+
+@misc{unloadrecovery,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{KAGEMUSHA Ledger Tests for Unload Recovery After Reply Loss}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/kagemusha_wallet_v1/tests.rs}
+}
+
 @misc{kagemushagoals,
   author = {{Hyperledger Iroha Contributors}},
   title = {{KAGEMUSHA First-Release Qualification Goals}},
@@ -446,4 +529,695 @@
   year = {2026},
   note = {Revision c8466f0406e3},
   url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/kagemusha_first_release_goals.md}
+}
+
+@misc{paymentprojection,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Native Payment Projection}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/isi/settlement/payment_projection.rs}
+}
+
+@misc{uaidportfolio,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Torii Portfolio API and Universal Account Identifiers}},
+  howpublished = {Project documentation},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/torii/portfolio_api.md}
+}
+
+@misc{rekeyreceipts,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Account Replacement and Settlement Receipt Checks}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/smartcontracts/isi/multisig.rs}
+}
+
+@misc{guardianrecovery,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Account Instructions and Guardian Recovery}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/smartcontracts/isi/account.rs}
+}
+
+@misc{privateupload,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Private Settlement Client and Restricted Uploads}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha/src/client/private_settlement.rs}
+}
+
+@misc{soranetqualification,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{SoraNet Transport Qualification}},
+  howpublished = {Project documentation},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/soranet/transport_qualification.md}
+}
+
+@misc{isoreturntest,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{ISO 20022 Reported Returns and Gateway Restart Tests}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_torii/src/iso20022_bridge/tests/reported_returns.rs}
+}
+
+@misc{isomapping,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{ISO 20022 Settlement Mapping}},
+  howpublished = {Project documentation},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/finance/settlement_iso_mapping.md}
+}
+
+@misc{feemeter,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Signed Transaction Fee Metering}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/transaction/signed.rs}
+}
+
+@misc{rs16recovery,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Signed RS16 Daemon Recovery on Apple M4 Max}},
+  howpublished = {Project documentation},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/docs/validation/sumeragi_rs16_daemon/README.md}
+}
+
+@misc{rs16layout,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Signed Payload Layout and Resource Limits}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_sumeragi/src/availability.rs}
+}
+
+@misc{atomicfunding,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Settlement Tests for Aggregate Debit Funding}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/smartcontracts/isi/settlement/tests/atomic_tests.rs}
+}
+
+@misc{privatenotes,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Private Settlement Note Values and Output Roles}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/test_fixtures.rs}
+}
+
+@misc{fastpqready,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Production Readiness}},
+  howpublished = {Project documentation},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/fastpq_production_readiness.md}
+}
+
+@misc{axttransfer,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{AXT Transfer Claims and Proof Verification}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/axt_binding.rs}
+}
+
+@misc{fastpqgeometry,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Evaluation Domains and Out-of-Domain Verification}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/backend/deep_geometry.rs}
+}
+
+@misc{feereserve,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Nexus Fee Reservation and Execution Charges}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/executor.rs}
+}
+
+@misc{ballottests,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Anonymous Ballot Decisions and Boundary Tests}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/governance/anonymous_ballot/outcome.rs}
+}
+
+@misc{paymentreturn,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Payment and Full Return After Restart}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/integration_tests/tests/native_payment_network/full_return.rs}
+}
+
+@misc{returnrules,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Linked Payment Returns and the Remaining Principal}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/smartcontracts/isi/settlement/atomic/returns.rs}
+}
+
+@misc{bodycustody,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Sumeragi Payload Custody and Interleaved Shard Delivery}},
+  howpublished = {Lean proofs},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/formal/lean/Sumeragi/AvailabilityBroadcast.lean}
+}
+
+@misc{rewardallocation,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Validation Fee Reward Allocation and Historical Commission}},
+  howpublished = {Source code and tests},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/validation_fee_rewards.rs}
+}
+
+@misc{rewardreserve,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Funding Validation Rewards from Conversion Proceeds}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/validation_fee_rewards.rs}
+}
+
+@misc{privatewire,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Private Settlement Receipt Fields and Size Checks}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/nexus/private_settlement.rs}
+}
+
+@misc{receiptsizes,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Canonical Private Settlement Receipt Size Tests}},
+  howpublished = {Source code and tests},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/nexus/private_settlement/tests.rs}
+}
+
+@misc{privaterounds,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Private Settlement Round Transcript Limits in the Rust SDK}},
+  howpublished = {Source code and tests},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha/src/client/private_settlement/operation/tests.rs}
+}
+
+@misc{leaseaccounting,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{SoraCloud Service Quota and Replica Traffic Accounting}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/soracloud/schema.rs}
+}
+
+@misc{leaseexamples,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{SoraCloud Storage and Replica Traffic Allocation Tests}},
+  howpublished = {Source code and tests},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/soracloud/tests/manifest_validation.rs}
+}
+
+@misc{oracleaggregation,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Soracles Aggregation Rules and Outlier Tests}},
+  howpublished = {Source code and tests},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/oracle/mod.rs}
+}
+
+@misc{oraclefeed,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Sample XOR/USD Price Feed Configuration}},
+  howpublished = {Test fixture},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/fixtures/oracle/feed_config_price_xor_usd.json}
+}
+
+@misc{upgradehandoff,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Runtime Support Across a Committee Handoff}},
+  howpublished = {Source code and tests},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/runtime/change_set/tests/height_committee.rs}
+}
+
+@misc{fastpqsmt,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Debit and Credit Paths in the Balance Tree}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/gadgets/compact_smt_air.rs}
+}
+
+@misc{fastpqhash,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Row Schedule for BLAKE2b-256}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/gadgets/compact_blake2b_air.rs}
+}
+
+@misc{fastpqcomposition,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Composition and Degree Shifts}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/backend/deep_composition.rs}
+}
+
+@misc{axtblock,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Block Validation and AXT Envelope Admission}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/block.rs}
+}
+
+@misc{isonative,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Native ISO 20022 Payment Identity and Terms}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_torii/src/iso20022_bridge/native_payment.rs}
+}
+
+@misc{monrouting,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Taira Mon Gateway Host Routing Tests}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_torii/src/tests/lib_runtime_handlers/part_6.rs}
+}
+
+@misc{sorafsalias,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{SoraFS Pin Registration and Alias Binding}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/smartcontracts/isi/sorafs.rs}
+}
+
+@misc{ivmadmit,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Contract Manifest and Host Profile Admission}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/smartcontracts/ivm.rs}
+}
+
+@misc{ivmhost,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{IVM Host Metering and Queued Instructions}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/smartcontracts/ivm/host.rs}
+}
+
+@misc{ivmtransfer,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Executor Transfer Permissions}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/executor_initial_permission_authority.rs}
+}
+
+@misc{sorafsleaves,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{SoraFS Retrieval Tree Segments and Leaf Size}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/sorafs_chunker/src/por.rs}
+}
+
+@misc{sorafstree,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Canonical SoraFS Retrieval Tree Construction}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/sorafs_car/src/lib.rs}
+}
+
+@misc{amxexpiry,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{AMX Vote Processing and End-of-Block Decisions}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/sumeragi_amx/state.rs}
+}
+
+@misc{portfoliotest,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Account Portfolio Grouping by Balance Scope}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/nexus/portfolio.rs}
+}
+
+@misc{fastpqdegrees,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Masked Quotient Degree Tests}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/backend/deep_masked_quotient/tests.rs}
+}
+
+@misc{fastpqengine,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Verification of Masked Queries and Folds}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/backend/deep_engine.rs}
+}
+
+@misc{iroharoadmap,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{SORA Nexus Payment Acceptance Targets}},
+  howpublished = {Project documentation},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/roadmap.md}
+}
+
+@misc{agreementproof,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Agreement for Sumeragi Certificates}},
+  howpublished = {Lean formalization},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/formal/lean/Sumeragi/Safety.lean}
+}
+
+@misc{rs16generator,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{RS16 Systematic Encoder and Interpolation Weights}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_primitives/src/erasure/rs16.rs}
+}
+
+@misc{upgradetimes,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Runtime Support Windows, Notice and Containment Times}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/runtime/lifecycle.rs}
+}
+
+@misc{mergebudget,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Global Input Slots and Lane Batch Charges}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/sumeragi/lanes/merge.rs}
+}
+
+@misc{sourcebudget,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Source Policy and Network Input Capacity}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/parameter/fastpq_source.rs}
+}
+
+@misc{directorybinding,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Space Directory Bindings and Lane Admission}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/nexus/space_directory.rs}
+}
+
+@misc{assetbinding,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Asset Policy Checks for Data Space Bindings}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/smartcontracts/isi/asset.rs}
+}
+
+@misc{manifestgrants,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Space Directory Grants and Denials}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/nexus/manifest.rs}
+}
+
+@misc{rs16reconstruct,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{RS16 Stripe Reconstruction and Verification}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_primitives/src/erasure/rs16/compact.rs}
+}
+
+@misc{keyedrows,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Certified Row and Schema Verification}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/sumeragi_finality/keyed_rows.rs}
+}
+
+@misc{keyedrestore,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Keyed State and Snapshot Restoration}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/state/keyed_state.rs}
+}
+
+@misc{receivednote,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Private Payment Output and Membership Checks}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/custody/received.rs}
+}
+
+@misc{ballotauthority,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Parliament Ballot Authority and Qualification}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs}
+}
+
+@misc{upgradeschedule,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Runtime Change Set Admission and Scheduling}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core/src/runtime/change_set.rs}
+}
+
+@misc{offlinecredit,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{KAGEMUSHA Credit Records and Payment Retries}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/iroha_core_zk/src/kagemusha_wallet_state_v1.rs}
+}
+
+@misc{rsproximity,
+  author = {Ben-Sasson, Eli and Carmon, Dan and Hab{\"o}ck, Ulrich and Kopparty, Swastik and Saraf, Shubhangi},
+  title = {On Proximity Gaps for {Reed--Solomon} Codes},
+  howpublished = {Cryptology ePrint Archive, Paper 2025/2055},
+  year = {2025},
+  note = {November 11 version, pp. 27--28},
+  url = {https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf}
+}
+
+@misc{starkhiding,
+  author = {Hab{\"o}ck, Ulrich and {Al Kindi}},
+  title = {A Note on Adding Zero-Knowledge to {STARKs}},
+  howpublished = {Cryptology ePrint Archive, Paper 2024/1037},
+  year = {2024},
+  url = {https://eprint.iacr.org/2024/1037}
+}
+
+@misc{qromreprogram,
+  author = {Grilo, Alex B. and H{\"o}velmanns, Kathrin and H{\"u}lsing, Andreas and Majenz, Christian},
+  title = {Tight Adaptive Reprogramming in the {QROM}},
+  howpublished = {arXiv:2010.15103},
+  year = {2020},
+  url = {https://arxiv.org/abs/2010.15103}
+}
+
+@misc{q77ledger,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ AIR Degree Ledger}},
+  howpublished = {Protocol analysis},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/fastpq_compact_air_degree_ledger.md}
+}
+
+@misc{q77hashslots,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Compiled Hash Constraints and Degree Checks}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/backend/compact_hash_quotient.rs}
+}
+
+@misc{q77smtslots,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Sparse Tree Constraints and Degree Checks}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/backend/compact_smt_quotient.rs}
+}
+
+@misc{q77paths,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Authenticated FASTPQ Query Paths}},
+  howpublished = {Lean proof},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/formal/lean/Fastpq/QueryPaths.lean}
+}
+
+@misc{q77binding,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Typed Commitments and Transcript Chain}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/backend/deep_binding.rs}
+}
+
+@misc{q77tapes,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Finite Challenge Tape Decoder}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_isi/src/compact_challenge.rs}
+}
+
+@misc{q77compiler,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Typed Whole-Tape Compiler and Conditional Quantum Bound}},
+  howpublished = {Protocol analysis},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/fastpq_compact_typed_compiler.md}
+}
+
+@misc{q77adaptive,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{Adaptive Contexts in the Typed Whole-Tape Compiler}},
+  howpublished = {Protocol analysis},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/fastpq_compact_adaptive_context.md}
+}
+
+@misc{q77hiding,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Masked DEEP Hiding Construction}},
+  howpublished = {Protocol analysis},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/specs/fastpq_deep_hiding_construction.md}
+}
+
+@misc{q77fixed,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Fixed-View Translation and Uniform Counts}},
+  howpublished = {Lean proof},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/formal/lean/Fastpq/FixedView.lean}
+}
+
+@misc{q77entropy,
+  author = {{Hyperledger Iroha Contributors}},
+  title = {{FASTPQ Mask Sampling and Trace Replay}},
+  howpublished = {Source code},
+  year = {2026},
+  note = {Revision c8466f0406e3},
+  url = {https://github.com/hyperledger-iroha/iroha/blob/c8466f0406e328f27a517b4e329128449e29cd38/crates/fastpq_prover/src/backend/deep_masked_replay.rs}
 }

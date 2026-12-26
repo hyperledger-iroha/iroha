@@ -139,10 +139,26 @@ pub(crate) fn owns_global_foundation(world: &impl WorldReadOnly, id: &CustomPara
         })
 }
 
+/// Whether the root was founded on exactly this recipe. A recipe can contain every addition of
+/// another one. Then a root founded on the larger recipe also published the additions of the
+/// smaller one originally, but it signed only the larger one.
+fn globally_founded(
+    world: &impl WorldReadOnly,
+    catalog: &ReleaseCatalog,
+    found: &GlobalFoundation,
+) -> bool {
+    originally_published(world, catalog, found)
+        && !catalog.global_foundations().iter().any(|larger| {
+            larger.implementations.len() > found.implementations.len()
+                && larger.implementations.is_superset(&found.implementations)
+                && originally_published(world, catalog, larger)
+        })
+}
+
 /// Distinguish original publication from a later governed activation, independently of the
 /// contents of any custom parameter. An executor on a baseline root can own an ordinary value
 /// with the same name. Even an exact copy cannot turn a live upgrade into a founding selection.
-fn globally_founded(
+fn originally_published(
     world: &impl WorldReadOnly,
     catalog: &ReleaseCatalog,
     found: &GlobalFoundation,
@@ -150,7 +166,12 @@ fn globally_founded(
     if world.runtime_child_admin_state().is_some() {
         return false;
     }
-    let Some(definition) = world.runtime_definitions().get(&found.implementation) else {
+    let Some(definitions) = found
+        .implementations
+        .iter()
+        .map(|id| world.runtime_definitions().get(id))
+        .collect::<Option<Vec<_>>>()
+    else {
         return false;
     };
     // Every live publication is retained in its activated change set. In particular, an
@@ -159,7 +180,9 @@ fn globally_founded(
         matches!(record.status, ChangeSetStatusV1::Activated(_))
             && (record.change_set.predecessor == catalog.baseline_id
                 || record.change_set.successor == found.identity
-                || record.change_set.publish.contains(definition))
+                || definitions
+                    .iter()
+                    .any(|definition| record.change_set.publish.contains(definition)))
     })
 }
 

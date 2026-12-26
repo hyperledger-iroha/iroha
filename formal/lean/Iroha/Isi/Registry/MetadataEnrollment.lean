@@ -1,3 +1,4 @@
+import Iroha.Isi.Amx.Balances
 import Iroha.Isi.Registry.MetadataAccount
 import Iroha.Isi.Registry.MetadataFeePolicy
 import Iroha.Isi.Registry.MetadataReceiptTree
@@ -58,6 +59,7 @@ structure Tables where
   walletOf : Nat → Cell AccountId
   heads : Nat → Cell Head
   headTree : Tree
+  amx : Amx.Balances
 
 structure State where
   base : Account.State
@@ -102,7 +104,7 @@ def selected (w : World State) : Option Policy := do
 def record (w : World State) (d : AccountId) (p : Policy) : Record :=
   let time := w.fam.retail.time
   let bounds := (monthBounds time.toNat).getD (0,0)
-  let q := w.ledger.amount ⟨d,p.asset,.global⟩
+  let q := w.ledger.amount (w.fam.retail.amx.paymentAsset d p.asset)
   ⟨d,bounds.1,bounds.2,time,time,0,0,q/10^26,0,time,none,none⟩
 
 def wallet (s : Tables) (d : AccountId) : AccountId :=
@@ -131,9 +133,10 @@ def enrollChecks (w : World State) (d : AccountId) : Guards :=
   (match selected w with
   | none => []
   | some p =>
-    let q := w.ledger.amount ⟨d,p.asset,.global⟩
+    let q := w.ledger.amount (w.fam.retail.amx.paymentAsset d p.asset)
     let r := record w d p
-    [(d != p.treasury, .policy), (decide (q % 10^26 = 0 ∧ q/10^26 ≤ u64Max), .arithmetic),
+    [(d != p.treasury, .policy), (!s.amx.retained d, .policy),
+     (decide (q % 10^26 = 0 ∧ q/10^26 ≤ u64Max), .arithmetic),
      ((monthBounds s.time.toNat).isSome, .arithmetic),
      (s.closedThrough.decodable, .malformed), (s.closedThrough.read.all (fun closed => closed.toNat < r.startMs), .policy),
      (!(s.frontier (r.startMs,s.codec.accountDigest d)).present, .alreadyExists),
@@ -210,14 +213,14 @@ theorem first_enrollment (a d v) {w w' : World State} (missing : saved w.fam.ret
       let r := record w d p
       let hash := w.fam.retail.codec.accountDigest d
       w'.fam.retail.records hash = .value r ∧ w'.fam.retail.frontier (r.startMs,hash) = .value 1 ∧
-      r.minor * 10^26 = w.ledger.amount ⟨d,p.asset,.global⟩ := by
+      r.minor * 10^26 = w.ledger.amount (w.fam.retail.amx.paymentAsset d p.asset) := by
   obtain ⟨g, rfl⟩ := (ok_iff _ _ _ _ _ _).1 h
   have selectedOK := g ((selected w).isSome,.policy) (by simp [guards, enrollChecks, missing, Cell.read])
   cases hs : selected w with
   | none => simp [hs] at selectedOK
   | some p =>
     refine ⟨p,rfl,?_⟩
-    let q := w.ledger.amount ⟨d,p.asset,.global⟩
+    let q := w.ledger.amount (w.fam.retail.amx.paymentAsset d p.asset)
     have amt := g (decide (q % 10^26 = 0 ∧ q/10^26 ≤ u64Max), .arithmetic)
       (by simp [guards, enrollChecks, missing, Cell.read, hs, q])
     have hd : q % 10^26 = 0 := (of_decide_eq_true amt).1

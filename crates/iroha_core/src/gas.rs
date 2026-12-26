@@ -878,6 +878,12 @@ fn meter_instruction_without_proof_attachment(
     >() {
         return parliament_encoded_input_gas(transition.encode().len());
     }
+    // A citizen referendum stores its title and question, so it pays for its encoded bytes.
+    if let Some(create) =
+        any.downcast_ref::<dm_isi::citizen_referendum::CreateCitizenReferendumV1>()
+    {
+        return parliament_encoded_input_gas(create.encode().len());
+    }
     if let Some(gas) = sccp_instruction_gas(any) {
         return gas;
     }
@@ -1619,6 +1625,30 @@ mod tests {
         if usize::BITS == u64::BITS {
             assert_eq!(maximum_host_length, u64::MAX);
         }
+    }
+    #[test]
+    fn a_citizen_referendum_pays_for_every_byte_it_stores() {
+        let gas = |question: String| {
+            let create = dm_isi::citizen_referendum::CreateCitizenReferendumV1 {
+                referendum_id: "park-hours".to_owned(),
+                title: "Park hours".to_owned(),
+                question,
+                details_digest: None,
+                start_height: 10,
+                end_height: 20,
+            };
+            let expected = parliament_encoded_input_gas(create.encode().len());
+            let instruction = InstructionBox::from(create);
+            assert_eq!(
+                meter_instruction(&instruction, &DEFAULT_ZK_GAS)
+                    .expect("gas attempt must complete in this fixture"),
+                expected
+            );
+            expected
+        };
+        let short = gas("Open the park at six?".to_owned());
+        assert!(short > BASE_CUSTOM);
+        assert!(gas("x".repeat(2_000)) > short);
     }
     #[test]
     fn anonymous_credential_registration_pays_for_its_bytes_and_proof() {

@@ -2,9 +2,10 @@
 
 Last updated: 2026-09-29
 
-The public roadmap lives in [`../roadmap.md`](../roadmap.md). Completed
-history lives in [`../status.md`](../status.md). This file should only
-track detailed unfinished engineering work.
+Use the [roadmap](../roadmap.md) for outstanding outcomes and
+[status](../status.md) for current health and blockers. Dated results below
+record the commands used on earlier revisions. For current test targets,
+check the owning crate's Cargo manifest, including its grouped harnesses.
 
 The 2026-07-05 BFV crypto production-readiness hardening tranche is complete:
 the remaining wrapper-order follow-up is closed, the targeted BFV regressions

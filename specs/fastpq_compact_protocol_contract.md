@@ -1,8 +1,10 @@
 # Compact FASTPQ V1 protocol contract
 
-Predecessor source contract: 2026-09-08. The 375-query shared-opening engine,
-its decoder and transcript constructors are now test-only. The normal-library
-Quantity facade selects the [DEEP offline contract](fastpq_deep_protocol_contract.md).
+This archive describes the predecessor as of 2026-09-08. Its 375-query
+shared-opening engine, decoder and transcript constructors have been removed.
+The [remaining module](../crates/fastpq_prover/src/backend/compact_protocol.rs)
+defines shared interfaces and checks. The current engine is described in the
+[DEEP offline contract](fastpq_deep_protocol_contract.md).
 The geometry, equations, size figures and conditional obligations below describe
 that predecessor; they are not the current offline wire contract. Production
 admission still uses replay and remains subject to the
@@ -150,7 +152,7 @@ the degree of the whole authenticated four-value terminal vector.
 
 ## Resources, evidence and remaining obligations
 
-The [codec](https://github.com/hyperledger-iroha/iroha/blob/3618455551ace739bc102694b6bb14306d5126e1/crates/fastpq_prover/src/backend/compact_protocol/shared_openings/codec.rs)
+The [predecessor codec](https://github.com/hyperledger-iroha/iroha/blob/3618455551ace739bc102694b6bb14306d5126e1/crates/fastpq_prover/src/backend/compact_protocol/shared_openings/codec.rs)
 checks the frame-byte ceiling before header/CRC work. Canonical header, schema,
 layout, checksum, exact consumption, geometry-derived sequence/element ceilings,
 depth and cumulative allocation charges are checked before the transcript.

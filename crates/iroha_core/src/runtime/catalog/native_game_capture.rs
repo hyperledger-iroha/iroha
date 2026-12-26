@@ -151,8 +151,7 @@ impl ReleaseCatalog {
                     &mut implementation.writes,
                     &mut implementation.scans,
                 ] {
-                    touched.push(storage);
-                    *touched = sorted(core::mem::take(touched));
+                    declare(touched, [storage]);
                 }
                 replacements.insert(
                     *id,
@@ -223,7 +222,7 @@ impl ReleaseCatalog {
             rebind_invokes(&original, &mut implementation.invokes, &bundle.invokes);
             implementation.invokes.extend(bundle.invokes);
             implementation.invokes.extend(interfaces.values().copied());
-            implementation.invokes = sorted(implementation.invokes);
+            implementation.invokes = sorted(implementation.invokes.into_vec());
             let implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
             self.native_game_capture_compositions.insert(

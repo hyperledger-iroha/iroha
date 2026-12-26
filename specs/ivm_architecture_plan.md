@@ -12,10 +12,11 @@ interfaces directly, with no compatibility engine, decoder or calling path.
   Lifecycle methods remain on concrete `IVM`; no facade trait or second engine is
   required. Hosts own transaction scheduling and publication; the VM has no
   second block scheduler.
-- `runtime::SyscallDispatcher` wraps ordinary and shared hosts. `IVM::set_host`,
-  default construction install that dispatcher. The interpreter's
-  syscall owner enforces admission, deterministic charging and privacy checks;
-  typed host adapters validate their pointer envelopes and semantic payloads.
+- The interpreter authorizes owned and borrowed hosts through
+  `runtime::AuthorizedSyscall` before quoting or dispatching a call. This
+  includes implicit entrypoint argument reads and compact proof requests.
+  The interpreter enforces the selected profile, gas and privacy rules.
+  Typed host adapters validate their pointer envelopes and semantic payloads.
   Custom instrumentation must preserve those checks.
 - Core hosts with a pinned query state validate contract registry bindings in
   place; only detached hosts retain bytecode snapshots. VRF configuration is

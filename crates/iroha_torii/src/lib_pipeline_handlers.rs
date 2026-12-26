@@ -1216,20 +1216,15 @@ fn canonical_transaction_anchor(
     hash: &HashOf<SignedTransaction>,
 ) -> Result<Option<CanonicalTransactionAnchor>, Error> {
     let entrypoint_hash = iroha_core::tx::external_entrypoint_hash_from_signed_hash(*hash);
-    let state_view = state.view();
-    let Some(height) = state_view.transactions.get(&entrypoint_hash) else {
+    let Some((height, block_hash)) = state.committed_entrypoint_binding(&entrypoint_hash) else {
         return Ok(None);
     };
-    let block_hash = state_view
-        .block_hashes()
-        .get(height.get().saturating_sub(1))
-        .copied()
-        .ok_or_else(|| {
-            pipeline_status_projection_error(format!(
-                "transaction {hash} is indexed beyond the committed block-hash journal at height {}",
-                height.get()
-            ))
-        })?;
+    let block_hash = block_hash.ok_or_else(|| {
+        pipeline_status_projection_error(format!(
+            "transaction {hash} is indexed beyond the committed block-hash journal at height {}",
+            height.get()
+        ))
+    })?;
     Ok(Some(CanonicalTransactionAnchor {
         entrypoint_hash,
         height,
@@ -1659,8 +1654,8 @@ impl PipelineStatusCache {
             *transaction,
             PipelineStatusEntry::at_time(kind, Some(height), rejection, observed_at),
         );
-        pending.remove();
         Self::decrement_live_count(&self.pending_count);
+        pending.remove();
         // Do not prune while holding the pending-map entry: pruning acquires that same map.
     }
 }
@@ -1719,11 +1714,10 @@ fn pipeline_status_cached_entry_without_canonical(
     }
     Ok(cached)
 }
-// A pending Queue lookup already acquires a complete State view and rules
-// out committed membership of this exact entrypoint. Avoid a second World
-// read for this nonterminal hint. Re-read the hint after waiting on the
-// Queue so an intervening transition or cache invalidation still takes
-// the authenticated path.
+// A live Queue hit already rules out committed membership of this exact
+// entrypoint. Avoid another index lookup for this nonterminal hint.
+// Re-read the hint after waiting on the Queue so an intervening transition
+// or cache invalidation still takes the authenticated path.
 fn live_queued_pipeline_hint(
     app: &SharedAppState,
     hash: &HashOf<SignedTransaction>,

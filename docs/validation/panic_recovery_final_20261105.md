@@ -29,7 +29,7 @@ All 191 tests passed in 93.64 seconds with
 the complete guard in `test_panic_recovery_boundary_guard`. The final receipt
 binds all 1,397 recorded inputs before and after the run; the maps are identical.
 
-The two artifact paths below are relative to the original external cache at
+The artifact paths below are relative to the original external run directory
 `/Users/takemiyamakoto/Library/Caches/iroha-script-tests/runs/panic-final-20261105/`.
 
 | Evidence | External artifact | SHA-256 |

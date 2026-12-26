@@ -18,6 +18,7 @@
  * never accepted as literals because they are not exact.
  */
 import { FilterSyntaxError, ListQueryError } from "../toriiErrors.js";
+import { isPlainRecord } from "./page.js";
 
 /** Maximum nesting depth of a filter expression (root is depth 0). */
 export const FILTER_MAX_DEPTH = 10;
@@ -55,6 +56,9 @@ const COMPARISON_SYMBOLS = Object.freeze({
   gt: ">",
   gte: ">=",
 });
+const COMPARISON_OPS = new Map(Object.entries(COMPARISON_SYMBOLS).map(([op, symbol]) => [symbol, op]));
+COMPARISON_OPS.set("==", "eq");
+COMPARISON_OPS.set("<>", "ne");
 const U64_MAX = 18_446_744_073_709_551_615n;
 const I64_MIN = -9_223_372_036_854_775_808n;
 const DECIMAL_TEXT = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/u;
@@ -88,47 +92,29 @@ function asFilterError(error) {
   return error;
 }
 
+function utf8Width(codePoint) {
+  if (codePoint < 0x80) return 1;
+  if (codePoint < 0x800) return 2;
+  return codePoint <= 0xffff ? 3 : 4;
+}
+
 /** UTF-8 encoded length of a JavaScript string. */
 export function utf8ByteLength(text) {
   let bytes = 0;
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit < 0x80) {
-      bytes += 1;
-    } else if (unit < 0x800) {
-      bytes += 2;
-    } else if (
-      unit >= 0xd800 &&
-      unit <= 0xdbff &&
-      index + 1 < text.length &&
-      (text.charCodeAt(index + 1) & 0xfc00) === 0xdc00
-    ) {
-      bytes += 4;
-      index += 1;
-    } else {
-      bytes += 3;
-    }
+  for (let i = 0; i < text.length;) {
+    const codePoint = text.codePointAt(i);
+    bytes += utf8Width(codePoint);
+    i += codePoint > 0xffff ? 2 : 1;
   }
   return bytes;
 }
 
 function isWellFormedText(text) {
-  if (typeof text.isWellFormed === "function") return text.isWellFormed();
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      const next = text.charCodeAt(index + 1);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
-      index += 1;
-    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
+  return typeof text.isWellFormed === "function" ? text.isWellFormed() : firstLoneSurrogate(text) === -1;
 }
 
 /** Compare two strings by Unicode scalar value (the UTF-8 byte order). */
-function compareCodePoints(left, right) {
+export function compareCodePoints(left, right) {
   const leftIterator = left[Symbol.iterator]();
   const rightIterator = right[Symbol.iterator]();
   for (;;) {
@@ -250,12 +236,6 @@ function isDecimalLike(value) {
     Number.isSafeInteger(value.scale) &&
     value.scale >= 0
   );
-}
-
-function isPlainRecord(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
 }
 
 function literalProblemNumber(value) {
@@ -393,11 +373,19 @@ function requireFilter(value, context) {
   throw new TypeError(`${context} must be a Filter built with field(), Filter.parse() or Filter.fromJSON()`);
 }
 
-function joinFilters(op, left, right) {
-  if (left.op === op && right.op === op) return makeFilter(op, [...left.args, ...right.args]);
-  if (left.op === op) return makeFilter(op, [...left.args, right]);
-  if (right.op === op) return makeFilter(op, [left, ...right.args]);
-  return makeFilter(op, [left, right]);
+function joinFilters(op, first, others) {
+  if (others.length === 0) return first;
+  // Flatten only the immediate groups created by this operator.
+  const args = first.op === op ? [...first.args] : [first];
+  for (const [index, value] of others.entries()) {
+    const operand = requireFilter(value, `${op}() operand ${index}`);
+    if (operand.op === op) {
+      for (const child of operand.args) args.push(child);
+    } else {
+      args.push(operand);
+    }
+  }
+  return makeFilter(op, args);
 }
 
 /**
@@ -420,18 +408,12 @@ export class Filter {
 
   /** `this and other and ...`, flattening chains of `and`. */
   and(...others) {
-    return others.reduce(
-      (left, right, index) => joinFilters("and", left, requireFilter(right, `and() operand ${index}`)),
-      this,
-    );
+    return joinFilters("and", this, others);
   }
 
   /** `this or other or ...`, flattening chains of `or`. */
   or(...others) {
-    return others.reduce(
-      (left, right, index) => joinFilters("or", left, requireFilter(right, `or() operand ${index}`)),
-      this,
-    );
+    return joinFilters("or", this, others);
   }
 
   /** `not this` */
@@ -616,15 +598,6 @@ function validateNode(filter, depth, budget) {
 
 function validateTree(filter) {
   validateNode(filter, 0, { nodes: 0, membership: 0 });
-}
-
-function validateLeaf(filter) {
-  try {
-    validateNode(filter, 0, { nodes: 0, membership: 0 });
-  } catch (error) {
-    throw asFilterError(error);
-  }
-  return filter;
 }
 
 // --- JSON form decoding (Rust `FilterExpr::from_json_value`) -----------------
@@ -821,7 +794,7 @@ function membershipLeaf(op, path, values) {
   } catch (error) {
     throw asFilterError(error);
   }
-  return validateLeaf(makeFilter(op, [path, literals]));
+  return makeFilter(op, [path, literals]).validate();
 }
 
 function comparisonLeaf(op, path, value) {
@@ -831,7 +804,7 @@ function comparisonLeaf(op, path, value) {
   } catch (error) {
     throw asFilterError(error);
   }
-  return validateLeaf(makeFilter(op, [path, literal]));
+  return makeFilter(op, [path, literal]).validate();
 }
 
 /** A field awaiting an operator; see `field()`. Reusable and immutable. */
@@ -1074,60 +1047,55 @@ class Lexer {
     const start = this.position;
     if (start >= input.length) return { kind: "end", start };
     const code = input.charCodeAt(start);
+    const ch = input[start];
     const single = (kind) => {
       this.position += 1;
-      return { kind, start };
+      return { kind, value: ch, start };
     };
-    const compare = (value, width) => {
-      this.position += width;
-      return { kind: "compare", value, start };
-    };
-    switch (code) {
-      case 0x28: return single("lparen");
-      case 0x29: return single("rparen");
-      case 0x5b: return single("lbracket");
-      case 0x5d: return single("rbracket");
-      case 0x2c: return single("comma");
-      case 0x2e:
+    switch (ch) {
+      case "(": return single("lparen");
+      case ")": return single("rparen");
+      case "[": return single("lbracket");
+      case "]": return single("rbracket");
+      case ",": return single("comma");
+      case ".":
         if (isDigit(this.code(start + 1))) {
           throw this.error(start, "decimal literals need a leading digit, e.g. `0.5`");
         }
         return single("dot");
-      case 0x3d:
-        return compare("eq", this.code(start + 1) === 0x3d ? 2 : 1);
-      case 0x21:
-        if (this.code(start + 1) === 0x3d) return compare("ne", 2);
-        throw this.error(start, "use the keyword `not` instead of `!`");
-      case 0x3c: {
-        const next = this.code(start + 1);
-        if (next === 0x3d) return compare("lte", 2);
-        if (next === 0x3e) return compare("ne", 2);
-        return compare("lt", 1);
+      case "=":
+      case "!":
+      case "<":
+      case ">": {
+        const pair = input.slice(start, start + 2);
+        const symbol = COMPARISON_OPS.has(pair) ? pair : ch;
+        const value = COMPARISON_OPS.get(symbol);
+        if (!value) throw this.error(start, "use the keyword `not` instead of `!`");
+        this.position += symbol.length;
+        return { kind: "compare", value, start };
       }
-      case 0x3e:
-        return this.code(start + 1) === 0x3d ? compare("gte", 2) : compare("gt", 1);
-      case 0x26:
+      case "&":
         throw this.error(start, "use the keyword `and` instead of `&` or `&&`");
-      case 0x7c:
+      case "|":
         throw this.error(start, "use the keyword `or` instead of `|` or `||`");
-      case 0x22:
-      case 0x27:
+      case '"':
+      case "'":
         return this.string(code);
-      case 0x60:
+      case "`":
         return this.quotedSegment();
-      case 0x2d:
+      case "-":
         if (isDigit(this.code(start + 1))) return this.number();
         if (this.allowMinus) return single("minus");
         throw this.error(
           start,
           "unexpected `-`; quote field names that contain `-` with backticks, e.g. `display-name`",
         );
-      case 0x3a:
+      case ":":
         throw this.error(
           start,
           this.allowMinus
             ? "unexpected `:`; write `field` for ascending and `-field` for descending order"
-            : "unexpected `:`; compare values with `=`, e.g. `status = \"active\"`",
+            : 'unexpected `:`; compare values with `=`, e.g. `status = "active"`',
         );
       default:
         break;
@@ -1284,31 +1252,16 @@ class Lexer {
 
 function describe(token) {
   switch (token.kind) {
-    case "word":
-    case "quoted":
-      return `\`${token.value}\``;
     case "str":
       return "a string literal";
     case "number":
       return `the number \`${token.value}\``;
     case "compare":
       return "a comparison operator";
-    case "minus":
-      return "`-`";
-    case "lparen":
-      return "`(`";
-    case "rparen":
-      return "`)`";
-    case "lbracket":
-      return "`[`";
-    case "rbracket":
-      return "`]`";
-    case "comma":
-      return "`,`";
-    case "dot":
-      return "`.`";
-    default:
+    case "end":
       return "the end of the input";
+    default:
+      return `\`${token.value}\``;
   }
 }
 
@@ -1331,12 +1284,8 @@ class Parser {
     this.nesting = 0;
   }
 
-  peek() {
-    return this.tokens[Math.min(this.position, this.tokens.length - 1)];
-  }
-
-  peekKindAt(ahead) {
-    return this.tokens[Math.min(this.position + ahead, this.tokens.length - 1)].kind;
+  peek(ahead = 0) {
+    return this.tokens[Math.min(this.position + ahead, this.tokens.length - 1)];
   }
 
   advance() {
@@ -1357,25 +1306,22 @@ class Parser {
   }
 
   filter() {
-    const first = this.and();
-    if (!isKeyword(this.peek(), "or")) return first;
-    const operands = [first];
-    while (isKeyword(this.peek(), "or")) {
-      this.advance();
-      operands.push(this.and());
-    }
-    return makeFilter("or", operands);
+    return this.group("or", this.and);
   }
 
   and() {
-    const first = this.unary();
-    if (!isKeyword(this.peek(), "and")) return first;
+    return this.group("and", this.unary);
+  }
+
+  group(op, parseOperand) {
+    const first = parseOperand.call(this);
+    if (!isKeyword(this.peek(), op)) return first;
     const operands = [first];
-    while (isKeyword(this.peek(), "and")) {
+    do {
       this.advance();
-      operands.push(this.unary());
-    }
-    return makeFilter("and", operands);
+      operands.push(parseOperand.call(this));
+    } while (isKeyword(this.peek(), op));
+    return makeFilter(op, operands);
   }
 
   unary() {
@@ -1400,16 +1346,15 @@ class Parser {
         this.expectClose("rparen", token);
         return inner;
       }
+      case "quoted":
       case "word":
-        if (isKeyword(token, "exists") && this.peekKindAt(1) === "lparen") {
+        if (isKeyword(token, "exists") && this.peek(1).kind === "lparen") {
           this.advance();
           const open = this.advance();
           const path = this.path();
           this.expectClose("rparen", open);
           return makeFilter("exists", [path]);
         }
-        return this.predicate(this.path());
-      case "quoted":
         return this.predicate(this.path());
       case "str":
       case "number":
@@ -1437,21 +1382,17 @@ class Parser {
 
   path() {
     const first = this.advance();
-    let path;
-    if (first.kind === "word") {
-      const keyword = keywordOf(first);
-      if (keyword !== null) {
-        throw this.errorAt(
-          first,
-          `expected a field name, found the keyword \`${keyword}\`; quote a field with this name as \`${first.value}\` in backticks`,
-        );
-      }
-      path = first.value;
-    } else if (first.kind === "quoted") {
-      path = first.value;
-    } else {
+    if (first.kind !== "word" && first.kind !== "quoted") {
       throw this.errorAt(first, `expected a field name, found ${describe(first)}`);
     }
+    const keyword = keywordOf(first);
+    if (keyword !== null) {
+      throw this.errorAt(
+        first,
+        `expected a field name, found the keyword \`${keyword}\`; quote a field with this name as \`${first.value}\` in backticks`,
+      );
+    }
+    let path = first.value;
     while (this.peek().kind === "dot") {
       this.advance();
       const segment = this.advance();
@@ -1497,45 +1438,25 @@ class Parser {
       );
     }
     const operators = "(=, !=, <, <=, >, >=, in, not in, is null)";
-    if (token.kind === "end") {
-      throw this.errorAt(
-        token,
-        `expected an operator after \`${renderFieldPath(path)}\` ${operators}`,
-      );
-    }
-    throw this.errorAt(
-      token,
-      `expected an operator after \`${renderFieldPath(path)}\` ${operators}, found ${describe(token)}`,
-    );
+    const suffix = token.kind === "end" ? "" : `, found ${describe(token)}`;
+    throw this.errorAt(token, `expected an operator after \`${renderFieldPath(path)}\` ${operators}${suffix}`);
   }
 
   list() {
     const open = this.advance();
-    let close;
-    if (open.kind === "lbracket") {
-      close = "rbracket";
-    } else if (open.kind === "lparen") {
-      close = "rparen";
-    } else {
+    if (open.kind !== "lbracket" && open.kind !== "lparen") {
       throw this.errorAt(open, `expected \`[\` to start a value list, found ${describe(open)}`);
     }
-    const values = [];
-    for (;;) {
-      if (this.peek().kind === close) {
-        if (values.length === 0) {
-          throw this.errorAt(this.peek(), "value lists must not be empty");
-        }
-        this.advance();
-        return Object.freeze(values);
-      }
+    const close = open.kind === "lbracket" ? "rbracket" : "rparen";
+    if (this.peek().kind === close) throw this.errorAt(this.peek(), "value lists must not be empty");
+    const values = [this.literal()];
+    while (this.peek().kind === "comma") {
+      this.advance();
+      if (this.peek().kind === close) break;
       values.push(this.literal());
-      const separator = this.peek();
-      if (separator.kind === "comma") {
-        this.advance();
-      } else if (separator.kind !== close) {
-        this.expectClose(close, open);
-      }
     }
+    this.expectClose(close, open);
+    return Object.freeze(values);
   }
 
   literal() {
@@ -1579,12 +1500,10 @@ class Parser {
 function indexAtUtf8Offset(text, byteOffset) {
   let bytes = 0;
   for (let index = 0; index < text.length;) {
-    const unit = text.charCodeAt(index);
-    const pair = unit >= 0xd800 && unit <= 0xdbff && index + 1 < text.length;
-    const width = unit < 0x80 ? 1 : unit < 0x800 ? 2 : pair ? 4 : 3;
-    if (bytes + width > byteOffset) return index;
-    bytes += width;
-    index += pair ? 2 : 1;
+    const codePoint = text.codePointAt(index);
+    bytes += utf8Width(codePoint);
+    if (bytes > byteOffset) return index;
+    index += codePoint > 0xffff ? 2 : 1;
   }
   return text.length;
 }

@@ -20,9 +20,11 @@
 //! genuine Parliament pulse consumes current credentials while the next committee remains pending.
 //! A four-voter network charges a self-bond in both XOR and a separate pipeline gas
 //! asset. It checks an unfunded attempt, the paid transfer, and every restarted peer.
-//! No staking reward can exist on these fresh networks, and the scenarios assert that none can be
-//! claimed: funded conversion needs an enacted retail policy, thirty days of notice from its
-//! enactment block and a closed Honiara earning month, which is an aged-network gate.
+//! The four-peer governance scenario enacts payouts and pricing in separate Parliament votes.
+//! It checks payments before activation, restarts all peers and requires another finalized block.
+//! The resumable ledger repeats the votes on its own stores. Its price proposal allows two days
+//! for voting in addition to the thirty days of notice required from the enactment block.
+//! Funded conversion requires an active price and a closed Honiara earning month.
 //!
 //! The live ceremony and broker scenarios require the existing Unix external software
 //! signer transport and inherited credential descriptors. Portable history, quorum,
@@ -46,7 +48,7 @@ use iroha::{
             },
         },
         nexus::{
-            AdmitValidatorCommitteeSeatV1, DelegationTerms, PrepareValidatorCommitteeCredentialsV1,
+            AdmitValidatorCommitteeSeatV1, PrepareValidatorCommitteeCredentialsV1,
             PublicLaneMonetaryBondV1, PublicLaneMonetaryPlanV1, PublicLaneMonetaryPreconditionV1,
             PublicLaneMonetaryRegistrationV1, PublicLaneMonetaryScopeV1,
             ValidatorCommitteeCredentialsV1, ValidatorCommitteeOperationV1,
@@ -892,23 +894,15 @@ fn ranked_target(
         .collect()
 }
 
-/// Only the new operators signed delegation terms. One will be at capacity
-/// throughout the pending withdrawal. The other can still quote the treasury bond.
+/// Retain an operator that signed a commission for nominations and treasury previews.
 #[cfg(unix)]
 fn returning_seats(target: &[PeerId], genesis: &BTreeSet<PeerId>) -> Result<BTreeSet<PeerId>> {
-    let opted_in = target
+    let nominee = target
         .iter()
-        .filter(|peer| !genesis.contains(*peer))
-        .take(2)
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    ensure!(
-        opted_in.len() == 2,
-        "returning voters need distinct opted-in nomination and treasury targets"
-    );
-    let survivors = opted_in
-        .iter()
-        .chain(target.iter().filter(|peer| !opted_in.contains(*peer)))
+        .find(|peer| !genesis.contains(*peer))
+        .ok_or_else(|| eyre!("returning voters need an opted-in nomination target"))?;
+    let survivors = std::iter::once(nominee)
+        .chain(target.iter().filter(|peer| *peer != nominee))
         .take(4)
         .cloned()
         .collect::<BTreeSet<_>>();
@@ -921,7 +915,7 @@ fn returning_seats(target: &[PeerId], genesis: &BTreeSet<PeerId>) -> Result<BTre
 
 #[cfg(unix)]
 #[test]
-fn return_election_keeps_independent_delegation_capacity_for_both_reads() -> Result<()> {
+fn return_election_keeps_one_opted_in_operator_for_both_reads() -> Result<()> {
     let peers = (1_u8..=7)
         .map(|seed| {
             let key = KeyPair::from_seed(vec![seed; 32], iroha::crypto::Algorithm::Ed25519);
@@ -932,9 +926,10 @@ fn return_election_keeps_independent_delegation_capacity_for_both_reads() -> Res
     let survivors = returning_seats(&peers, &genesis)?;
     assert_eq!(
         survivors,
-        BTreeSet::from([0, 1, 4, 5].map(|i| peers[i].clone()))
+        BTreeSet::from([0, 1, 2, 4].map(|i| peers[i].clone()))
     );
-    assert!(returning_seats(&peers[..5], &genesis).is_err());
+    assert_eq!(returning_seats(&peers[..5], &genesis)?, survivors);
+    assert!(returning_seats(&peers[..4], &genesis).is_err());
     Ok(())
 }
 
@@ -1051,10 +1046,9 @@ fn admit_candidates(
     committee_status::submit_and_observe_until(admin, admin, Instant::now() + WAIT, |bounded| {
         bounded.submit_all(funding, FeePaymentIntent::authority(Vec::new(), None))
     })?;
-    let mut terms = committee_staking::nomination_terms()?;
+    let terms = committee_staking::nomination_terms()?;
     if nominated {
         ensure!(candidates.len() == 4, "expected exactly four challengers");
-        terms.insert(DelegationTerms::LIMIT.parse()?, 100_000_000_000_u64);
     }
     for (index, operator) in candidates.iter().enumerate() {
         let stake = if nominated {
@@ -3198,17 +3192,11 @@ async fn run_custody_or_activation_scenario(
         .difference(&return_target)
         .next()
         .ok_or_else(|| eyre!("seven-seat committee has no departing validator"))?;
-    let mut opted_in = return_target.difference(genesis_voters);
-    let nominee = opted_in
+    let nominee = return_target
+        .difference(genesis_voters)
         .next()
         .and_then(|peer| operators.get(peer))
         .ok_or_else(|| eyre!("the nomination requires an opted-in returning validator"))?;
-    let reserve_validator = opted_in
-        .next()
-        .and_then(|peer| operators.get(peer))
-        .ok_or_else(|| {
-            eyre!("treasury observation requires another opted-in returning validator")
-        })?;
     let mut lifecycle = committee_staking::schedule_retained_withdrawal(
         network,
         admin,
@@ -3216,7 +3204,7 @@ async fn run_custody_or_activation_scenario(
             .get(departing)
             .ok_or_else(|| eyre!("departing seat has no real owner"))?,
         genesis_voters.contains(departing),
-        reserve_validator,
+        nominee,
         &return_preparation,
         signed_genesis_hash,
     )

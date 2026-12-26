@@ -12,8 +12,9 @@ hidden position or proof byte selects a request. The worker's journal holds the
 sequence that the compiled program made, so the two can be compared request by
 request (`parliament_ballot_worker_obligations.py`).
 
-The arena moves its cursor forward by the padded size of each request and never
-beyond the sum of all of them. `maximum` is the largest such sum over all shapes.
+The buddy arena coalesces released blocks. Cumulative rounded bytes, peak live
+bytes and the occupied prefix are distinct. The prefix bound below allows a
+whole aligned block after every earlier request, even one already released.
 
     parliament_ballot_worker_allocations.py
 """
@@ -25,13 +26,15 @@ from pathlib import Path
 
 if __package__:
     from . import parliament_ballot_arena_backend as backend
+    from .parliament_ballot_arena_model import block_bytes
     from . import parliament_ballot_envelope_accounting as wire
 else:
     import parliament_ballot_arena_backend as backend
+    from parliament_ballot_arena_model import block_bytes
     import parliament_ballot_envelope_accounting as wire
 
 ROOT = Path(__file__).resolve().parents[1]
-GRAIN = 64  # Every block of the cumulative arena starts and ends on this multiple.
+GRAIN = 64  # Every buddy block starts and ends on this multiple.
 SEATS, BODIES, BOND = range(3, 1001), range(2, 11), range(1, 18)
 # Requests of the worker by the point at which a checked input leaves it.
 STAGES = ("stamp", "proof", "complete")
@@ -79,13 +82,17 @@ def requests(seats: int, bodies: int, bond: int, limbs: int, stage: str = "compl
     # is_integral_bond compares with u128::MAX, which has two limbs.
     validated = [("bond.limit", 16, 8)]
     opaque = [("scope.input", wire.HEADER + width, 1) for width in (32, wire.HASH_ID, wire.HASH_ID) for _ in range(2)]
+    # SequenceHeader::plan and DecodeCollection::reserve_output both use
+    # try_reserve from empty. Rust 1.99.1 raises capacities below four for
+    # these element widths, unlike try_reserve_exact.
+    seat_capacity, body_capacity = max(4, seats), max(4, bodies)
     found = [
         ("envelope", ENVELOPE, 1), ("context", context, 1),
         ("hook", *HOOK_ARC), ("hook.forwarding", *FORWARDING_HOOK),
         # AuthenticatedBallotContextV1::decode_canonical_bounded
         ("decode.counters", *COUNTERS), ("decode.counters", *COUNTERS), ("decode.hook", *DECODE_HOOK),
-        ("commitments.spans", SPAN * seats, 8), ("commitments", roster, 1),
-        ("bodies.spans", SPAN * bodies, 8), ("bodies", BODY * bodies, 2), *digits, *validated,
+        ("commitments.spans", SPAN * seat_capacity, 8), ("commitments", 128 * seat_capacity, 1),
+        ("bodies.spans", SPAN * body_capacity, 8), ("bodies", BODY * body_capacity, 2), *digits, *validated,
         # ScopedBallotContextV1::new
         *profile(), *validated, ("body", body, 1), ("body", body, 1),
         ("sealed_list", roster, 1), ("proof_list", roster, 1), ("list.concat", roster, 1),
@@ -130,18 +137,46 @@ def bond_limbs(bond: int) -> tuple[int, ...]:
 
 
 def occupied(found: list[Request]) -> int:
-    """Sum of the padded requests. Alignments up to one grain need no padding."""
-    if any(size < 1 or align > GRAIN for _, size, align in found):
+    """Cumulative buddy bytes, including fragmentation within every allocation."""
+    if any(align > GRAIN for _, _, align in found):
         raise ValueError("request needs separate alignment padding")
-    return sum(-(-size // GRAIN) * GRAIN for _, size, align in found)
+    if any(size < 1 for _, size, _ in found):
+        raise ValueError("invalid request size for buddy padding")
+    return sum(block_bytes(size, align) for _, size, align in found)
+
+
+def prefix_bound(found: list[Request]) -> int:
+    """Bound leftmost placement even if no preceding request is ever released.
+
+    An aligned free block is available beyond the previous upper end. Coalescing
+    and left-first descent can only improve on that position. The result proves
+    sufficiency only if it fits the mapping and quota. No specific free order or
+    assumption that the cumulative requested bytes form a packed prefix is needed.
+    """
+    end = 0
+    for _, size, align in found:
+        block = block_bytes(size, align)
+        end = -(-end // block) * block + block
+    return end
 
 
 def maximum() -> dict:
-    """The largest sum of padded requests over every admitted shape."""
-    best = max(((occupied(requests(seats, bodies, bond, limbs)), seats, bodies, bond, limbs)
-                for seats in SEATS for bodies in (BODIES[0], BODIES[-1])
-                for bond in (BOND[0], BOND[-1]) for limbs in bond_limbs(bond)))
-    return {"bytes": best[0], "shape": dict(zip(("seats", "bodies", "bond_bytes", "bond_limbs"), best[1:]))}
+    """Evaluate every seat count at the componentwise largest policy.
+
+    Bodies and bond only increase the context and policy widths, two capacities
+    and the optional second-limb allocation. Their maximum therefore dominates
+    all policies for each seat count. Rounding and alignment are monotone for
+    power-of-two blocks. Vector growth with the seat count is evaluated directly.
+    """
+    totals, ends = [], []
+    for seats in SEATS:
+        shape = (seats, BODIES[-1], BOND[-1], 2)
+        layouts = requests(*shape)
+        totals.append((occupied(layouts), shape))
+        ends.append(prefix_bound(layouts))
+    total, shape = max(totals)
+    return {"bytes": total, "prefix_upper_bytes": max(ends),
+            "shape": dict(zip(("seats", "bodies", "bond_bytes", "bond_limbs"), shape))}
 
 
 def report(repo: Path = ROOT) -> dict:

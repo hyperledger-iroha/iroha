@@ -30,7 +30,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 
 DEFAULT_MANIFEST = Path("specs/kotodama_v1_docs.json")
@@ -361,16 +361,21 @@ def bundle_sources(fence: SourceFence) -> tuple[tuple[Path, str], ...]:
                 )
         else:
             files[current].append(line)
-    if not files or any(not "".join(lines).strip() for lines in files.values()):
+    sources = tuple((path, "".join(lines)) for path, lines in files.items())
+    if not sources or any(not source.strip() for _, source in sources):
         raise DocumentationCheckError(f"{fence.location}: bundle has missing or empty sources")
-    return tuple((path, "".join(lines)) for path, lines in files.items())
+    return sources
 
 
-def _without_ko_heredoc_bodies(text: str) -> str:
-    """Mask recognized ``*.ko`` heredoc bodies before fence-intent checks."""
+def _ko_heredocs(
+    lines: Sequence[str], *, include_nested: bool
+) -> Iterator[tuple[int, int, str, bool]]:
+    """Yield opening and closing indices, tag and tab mode for each *.ko heredoc.
 
-    lines = text.splitlines(keepends=True)
-    masked = list(lines)
+    A missing terminator has closing index len(lines). Masking skips the entire
+    body, while extraction also checks any opening lines inside it.
+    """
+
     index = 0
     while index < len(lines):
         opening = _HEREDOC_SOURCE.fullmatch(lines[index].rstrip("\r\n"))
@@ -379,34 +384,30 @@ def _without_ko_heredoc_bodies(text: str) -> str:
             continue
         tag = opening.group("tag")
         strip_tabs = opening.group("strip_tabs") is not None
-        index += 1
-        while index < len(lines):
-            candidate = lines[index].rstrip("\r\n")
+        end = index + 1
+        while end < len(lines):
+            candidate = lines[end].rstrip("\r\n")
             if strip_tabs:
                 candidate = candidate.lstrip("\t")
             if candidate == tag:
                 break
-            masked[index] = "\n" if lines[index].endswith(("\n", "\r")) else ""
-            index += 1
-        if index < len(lines):
-            masked[index] = "\n" if lines[index].endswith(("\n", "\r")) else ""
-            index += 1
-    return "".join(masked)
+            end += 1
+        yield index, end, tag, strip_tabs
+        index = index + 1 if include_nested else end + 1
 
 
-def _clear_source_kind(text: str, *, include_incomplete: bool) -> str | None:
+def _clear_source_kind(lines: Sequence[str], *, include_incomplete: bool) -> str | None:
     """Find source that is not already carried by a checked ``*.ko`` heredoc."""
 
-    clear_text = _without_ko_heredoc_bodies(text)
-    source_unit = _SOURCE_UNIT.search(clear_text)
-    if source_unit is not None:
-        return source_unit.group("kind")
-    if not include_incomplete:
-        return None
-    source_keyword = _SOURCE_KEYWORD.search(clear_text)
-    if source_keyword is not None:
-        return source_keyword.group("kind")
-    return None
+    masked = list(lines)
+    for start, end, _, _ in _ko_heredocs(lines, include_nested=False):
+        for index in range(start + 1, min(end + 1, len(lines))):
+            masked[index] = "\n" if lines[index].endswith(("\n", "\r")) else ""
+    clear_text = "".join(masked)
+    match = _SOURCE_UNIT.search(clear_text)
+    if match is None and include_incomplete:
+        match = _SOURCE_KEYWORD.search(clear_text)
+    return match.group("kind") if match else None
 
 
 def extract_source_fences(document: Path, text: str) -> tuple[SourceFence, ...]:
@@ -434,14 +435,11 @@ def extract_source_fences(document: Path, text: str) -> tuple[SourceFence, ...]:
         ):
             index += 1
         terminated = index < len(lines)
-        source = "".join(lines[body_start:index])
+        body = lines[body_start:index]
 
         if mode is None:
             language = opening.group("info").strip().split(maxsplit=1)
-            source_kind = _clear_source_kind(
-                source,
-                include_incomplete=not language,
-            )
+            source_kind = _clear_source_kind(body, include_incomplete=not language)
             if source_kind is not None:
                 label = repr(language[0]) if language else "no language label"
                 termination = "unterminated " if not terminated else ""
@@ -462,6 +460,7 @@ def extract_source_fences(document: Path, text: str) -> tuple[SourceFence, ...]:
             raise DocumentationCheckError(
                 f"{document}:{opening_line}: unterminated fenced code block"
             )
+        source = "".join(body)
         if not source.strip():
             raise DocumentationCheckError(
                 f"{document}:{opening_line}: Kotodama source fence is empty"
@@ -479,29 +478,14 @@ def extract_source_fences(document: Path, text: str) -> tuple[SourceFence, ...]:
         fences.append(fence)
         index += 1
 
-    for index, raw_line in enumerate(lines):
-        opening = _HEREDOC_SOURCE.fullmatch(raw_line.rstrip("\r\n"))
-        if opening is None:
-            continue
-        tag = opening.group("tag")
-        strip_tabs = opening.group("strip_tabs") is not None
+    for index, body_end, tag, strip_tabs in _ko_heredocs(lines, include_nested=True):
         body_start = index + 1
-        body_end = body_start
-        while body_end < len(lines):
-            candidate = lines[body_end].rstrip("\r\n")
-            if strip_tabs:
-                candidate = candidate.lstrip("\t")
-            if candidate == tag:
-                break
-            body_end += 1
         if body_end == len(lines):
             raise DocumentationCheckError(
                 f"{document}:{index + 1}: unterminated Kotodama heredoc {tag!r}"
             )
-        body_lines = lines[body_start:body_end]
-        source = "".join(
-            line.lstrip("\t") if strip_tabs else line for line in body_lines
-        )
+        body = lines[body_start:body_end]
+        source = "".join(line.lstrip("\t") for line in body) if strip_tabs else "".join(body)
         if not source.strip() or not _SOURCE_UNIT.search(source):
             raise DocumentationCheckError(
                 f"{document}:{index + 1}: *.ko heredoc does not contain one "
@@ -730,81 +714,47 @@ def compile_source_fences(
     for fence in fences:
         groups.setdefault((fence.source, fence.zk, fence.bundle), []).append(fence)
 
+    def run_koto(command: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, cwd=root, check=False, capture_output=True, text=True,
+            timeout=timeout_seconds,
+        )
+
     failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="kotodama-doc-fences-") as temporary:
         temporary_root = Path(temporary)
-        for index, ((source, zk, bundle), occurrences) in enumerate(groups.items(), start=1):
+        for index, occurrences in enumerate(groups.values(), start=1):
+            fence = occurrences[0]
             source_root = temporary_root / f"fence-{index:03d}"
             source_root.mkdir()
-            files = bundle_sources(occurrences[0]) if bundle else ((Path("main.ko"), source),)
+            files = bundle_sources(fence) if fence.bundle else ((Path("main.ko"), fence.source),)
             for relative, contents in files:
                 path = source_root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents, encoding="utf-8")
-            source_path = source_root / files[0][0]
-            source = files[0][1]
+
+            entry, source = files[0]
             source_unit = _SOURCE_UNIT.search(source)
-            if source_unit is not None and source_unit.group("kind") in {
-                "seiyaku",
-                "誓約",
-            }:
-                commands = [[
-                    str(koto),
-                    "build",
-                    "--profile",
-                    "docs",
-                    "--target-dir",
-                    str(temporary_root / "target"),
-                ]]
+            if source_unit is not None and source_unit.group("kind") in {"seiyaku", "誓約"}:
+                command = [
+                    str(koto), "build", "--profile", "docs",
+                    "--target-dir", str(temporary_root / "target"),
+                ]
             else:
-                commands = [[str(koto), "check"]]
-            source_failed = False
-            for command in commands:
-                if zk:
-                    command.append("--zk")
-                if bundle:
-                    command.extend(["--source-root", str(source_root)])
-                command.append(str(source_path))
-                try:
-                    completed = subprocess.run(
-                        command,
-                        cwd=root,
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_seconds,
-                    )
-                except (OSError, subprocess.SubprocessError) as error:
-                    locations = ", ".join(item.location for item in occurrences)
-                    failures.append(
-                        f"{locations}: failed to execute koto: {error}"
-                    )
-                    source_failed = True
-                    break
-                if completed.returncode == 0:
-                    # Prove every companion belongs to the compiler's actual source closure.
-                    # Removing an unused file must not silently qualify hidden source text.
-                    for relative, contents in files[1:]:
-                        companion = source_root / relative
-                        companion.unlink()
-                        try:
-                            missing = subprocess.run(
-                                command, cwd=root, check=False, capture_output=True,
-                                text=True, timeout=timeout_seconds,
-                            )
-                            if missing.returncode == 0:
-                                failures.append(
-                                    f"{occurrences[0].location}: bundle source {relative} "
-                                    "is outside the compiled source closure"
-                                )
-                        except (OSError, subprocess.SubprocessError) as error:
-                            failures.append(
-                                f"{occurrences[0].location}: failed to verify bundle source "
-                                f"{relative}: {error}"
-                            )
-                        finally:
-                            companion.write_text(contents, encoding="utf-8")
-                    continue
+                command = [str(koto), "check"]
+            if fence.zk:
+                command.append("--zk")
+            if fence.bundle:
+                command.extend(["--source-root", str(source_root)])
+            command.append(str(source_root / entry))
+
+            try:
+                completed = run_koto(command)
+            except (OSError, subprocess.SubprocessError) as error:
+                locations = ", ".join(item.location for item in occurrences)
+                failures.append(f"{locations}: failed to execute koto: {error}")
+                continue
+            if completed.returncode:
                 output = "\n".join(
                     part.rstrip()
                     for part in (completed.stdout, completed.stderr)
@@ -819,10 +769,26 @@ def compile_source_fences(
                 failures.append(
                     f"{locations} failed `koto {command[1]}`:\n{output}"
                 )
-                source_failed = True
-                break
-            if source_failed:
                 continue
+
+            # Each companion must be required by the compiler's actual source closure.
+            for relative, contents in files[1:]:
+                companion = source_root / relative
+                companion.unlink()
+                try:
+                    missing = run_koto(command)
+                    if missing.returncode == 0:
+                        failures.append(
+                            f"{fence.location}: bundle source {relative} "
+                            "is outside the compiled source closure"
+                        )
+                except (OSError, subprocess.SubprocessError) as error:
+                    failures.append(
+                        f"{fence.location}: failed to verify bundle source "
+                        f"{relative}: {error}"
+                    )
+                finally:
+                    companion.write_text(contents, encoding="utf-8")
     if failures:
         raise DocumentationCheckError("\n\n".join(failures))
 

@@ -505,6 +505,28 @@ mod runtime_startup_tests {
     }
 
     #[test]
+    fn empty_reconciliation_page_needs_only_the_published_height() {
+        let state = state();
+        let expected = state.committed_height() as u64;
+        std::thread::scope(|scope| {
+            state.with_held_header_for_reader_test(|_| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let state = &state;
+                scope.spawn(move || {
+                    let result =
+                        snapshot_private_settlement_reconciliation_work_v1(state, Vec::new())
+                            .map(|(height, work)| (height, work.len()));
+                    let _ = tx.send(result);
+                });
+                assert_eq!(
+                    rx.recv_timeout(std::time::Duration::from_secs(5)),
+                    Ok(Ok((expected, 0)))
+                );
+            });
+        });
+    }
+
+    #[test]
     fn reconciliation_page_job_is_synchronous_and_owns_the_page_read() {
         // The tick hands this whole function to a blocking worker; it needs no
         // async runtime, so the page read and the State snapshot never run on
@@ -1217,6 +1239,21 @@ fn snapshot_private_settlement_reconciliation_work_v1(
     (u64, Vec<PrivateSettlementReconciliationWorkV1>),
     PrivateSettlementReconciliationFailureV1,
 > {
+    // An empty page still needs a published height for pruning. Avoid
+    // acquiring every World table on each idle reconciliation tick.
+    if candidates.is_empty() {
+        match state.try_published_block_hashes() {
+            Ok(hashes) => {
+                let height = u64::try_from(hashes.len())
+                    .map_err(|_| PrivateSettlementReconciliationFailureV1::HeightUnavailable)?;
+                return Ok((height, Vec::new()));
+            }
+            // The page already runs on a blocking worker. Keep the original
+            // stable-view wait when publication is in progress.
+            Err(iroha_core::state::StateViewError::Busy(_)) => {}
+            Err(_) => return Err(PrivateSettlementReconciliationFailureV1::HeightUnavailable),
+        }
+    }
     let view = state.view();
     let authoritative_height = u64::try_from(view.height())
         .map_err(|_| PrivateSettlementReconciliationFailureV1::HeightUnavailable)?;

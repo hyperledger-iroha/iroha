@@ -60,8 +60,31 @@ def test_largest_sum_covers_every_policy_and_grows_with_the_list():
             for bond in allocations.BOND:
                 for limbs in allocations.bond_limbs(bond):
                     assert allocations.occupied(allocations.requests(seats, bodies, bond, limbs)) <= bound["bytes"]
-    sums = [allocations.occupied(allocations.requests(seats, 10, 17, 2)) for seats in range(3, 1001, 7)]
-    assert sums == sorted(sums) and sums[-1] < bound["bytes"] < 32 << 20
+    layouts = [allocations.requests(seats, 10, 17, 2) for seats in range(3, 1001)]
+    raw = [sum(size for _, size, _ in row) for row in layouts]
+    assert all(before < after for before, after in zip(raw, raw[1:]))
+    sums = [allocations.occupied(row) for row in layouts]
+    assert sums == sorted(sums)
+    assert sums[-2] == sums[-1] == bound["bytes"] == 9_276_096
+    assert max(map(allocations.prefix_bound, layouts)) == bound["prefix_upper_bytes"] == 12_994_048
+    assert bound["bytes"] < bound["prefix_upper_bytes"] < 32 << 20
+
+
+@pytest.mark.parametrize("bodies", [2, 3, 4, 5])
+def test_small_lists_reserve_four_elements_but_hash_only_present_items(bodies):
+    sizes = {key: size for key, size, _ in allocations.requests(3, bodies, 1, 1)}
+    assert sizes["commitments.spans"] == 4 * allocations.SPAN
+    assert sizes["commitments"] == 4 * 128
+    assert sizes["bodies.spans"] == max(4, bodies) * allocations.SPAN
+    assert sizes["bodies"] == max(4, bodies) * allocations.BODY
+    assert sizes["sealed_list"] == sizes["statement.list"] == 3 * 128
+
+
+def test_prefix_includes_a_gap_between_different_buddy_orders():
+    layouts = [("small", 64, 1), ("large", 128, 8)]
+    assert allocations.occupied(layouts) == 192
+    assert allocations.prefix_bound(layouts) == 256
+    assert allocations.prefix_bound(list(reversed(layouts))) == 192
 
 
 def test_padding_is_added_for_each_request():

@@ -120,6 +120,66 @@ fn observed_within(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
 }
 
 #[test]
+fn lane_reconciliation_reads_one_state_view_and_none_after_gate_closure() {
+    use crate::{
+        state::{State, World},
+        sumeragi::test_chain::TestChainConfig,
+    };
+    use iroha_allocation::release::ReleaseWait;
+    use std::{
+        sync::OnceLock,
+        task::{Context, Wake, Waker},
+    };
+
+    // Each complete State view releases the original lane manifest reader.
+    // Record the first release synchronously so a second view is observable
+    // without a timer or instrumentation in the production reader.
+    struct FirstRead {
+        state: Arc<State>,
+        after: OnceLock<ReleaseWait>,
+    }
+    impl Wake for FirstRead {
+        fn wake(self: Arc<Self>) {
+            self.after
+                .set(self.state.lane_manifests.observe_release())
+                .unwrap();
+        }
+    }
+
+    let chain = CertifiedTestChain::start(TestChainConfig::new(World::default(), 1)).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let attempts = Arc::new(StartupAttempts(AtomicUsize::new(0)));
+    let runner = runner(&chain, directory.path(), Arc::clone(&attempts));
+    let state = chain.state();
+    let probe = Arc::new(FirstRead {
+        state: Arc::clone(state),
+        after: OnceLock::new(),
+    });
+    let waker = Waker::from(Arc::clone(&probe));
+    let mut registration =
+        crate::unit_test_support::release_registration(&state.ivm_execution_budget());
+    let before = state.lane_manifests.observe_release();
+    assert!(
+        registration
+            .poll_wait(&before, &mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    runner.handle().transactions_available();
+    runner.drive_retirement_for_test();
+    let after = probe.after.get().expect("the open gate reads the lane set");
+    assert_eq!(
+        &state.lane_manifests.observe_release(),
+        after,
+        "the Kura guard must not acquire another State view"
+    );
+
+    state.kura().native_consensus_gate().close();
+    runner.drive_retirement_for_test();
+    assert_eq!(&state.lane_manifests.observe_release(), after);
+    assert_eq!(attempts.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn shorter_merge_rotation_wakes_the_original_waiting_lane() {
     use crate::{
         state::WorldReadOnly as _,

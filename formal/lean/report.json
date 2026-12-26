@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 473,
-  "covered": 473
+  "registered": 474,
+  "covered": 474
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3926,
+  "proved": 3967,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -221,6 +221,10 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn configure_roles(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_public_lane(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_rekey_keeps_one_open_referendum(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_citizens(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_citizen_referenda(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn open_referendum_of<'world>(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_governance(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_oracle(",
     "crates/iroha_core/src/smartcontracts/isi/multisig/parliament_rekey.rs::pub(super) fn ensure_account_rekey_preserves_bindings(",
@@ -328,6 +332,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId}\n  {target : Iroha.Isi.Account.Rekey.Admission.Controller} {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State},\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) →\n    ∀ (cut : Iroha.Isi.Registry.AccountRemoval.Cut),\n      cut = w.fam.retained.monetary.predecessor ∨ cut = w.fam.retained.monetary.pending →\n        (∀ (f : Iroha.Isi.Registry.AccountRemoval.FeeAccounts),\n            cut.fees = some f → f.sink ≠ old ∧ f.sponsorVault ≠ old) ∧\n          ∀ (s : Iroha.Isi.Registry.AccountRemoval.StakeAccounts),\n            cut.stake = some s → s.escrow ≠ old ∧ s.slashSink ≠ old",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Rekey.Whole.replace_keeps_open_referendum",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId}\n  {target : Iroha.Isi.Account.Rekey.Admission.Controller} {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State},\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) →\n    Iroha.Isi.Account.Rekey.References.Referenda.Follow old (c.members.account target) w.fam.refs.referenda\n      v.fam.refs.referenda",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -746,6 +764,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Account.Recovery.Finalize.Codec} {who : Iroha.AccountId} {n : Iroha.Isi.Account.Recovery.Name}\n  {gen : Nat} {w v : Iroha.World Iroha.Isi.Account.Recovery.Finalize.Full},\n  (Iroha.Isi.Account.Recovery.Finalize.exec c who n gen).run w = Except.ok ((), v) →\n    Iroha.Isi.Account.Rekey.Ownership.Exact w.fam.whole.owners →\n      Iroha.Isi.Account.Rekey.Ownership.Exact v.fam.whole.owners",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Recovery.Finalize.referenda",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Recovery.Finalize.Codec} {who : Iroha.AccountId} {n : Iroha.Isi.Account.Recovery.Name}\n  {gen : Nat} {w v : Iroha.World Iroha.Isi.Account.Recovery.Finalize.Full},\n  (Iroha.Isi.Account.Recovery.Finalize.exec c who n gen).run w = Except.ok ((), v) →\n    ∃ r,\n      w.fam.requests n = some r.request ∧\n        Iroha.Isi.Account.Rekey.References.Referenda.Follow r.owner\n          (c.rekey.members.account (c.controller r.request.candidate)) w.fam.whole.refs.referenda\n          v.fam.whole.refs.referenda",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -3418,6 +3450,13 @@
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_prepare_with_transfer",
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn has_exact_debit_approval",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn prepare",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_leg_supported(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn native_amx_funding_amount(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn admit_native_amx_fee(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn payment_asset(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn pending_native_amx_fees(",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(super) fn pending_assessments(",
+    "crates/iroha_core/src/retail_fee.rs::fn credit_treasury(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn admit_native_amx_delivery(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_numeric_asset_holding_limit(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_verified_amx_movement"
@@ -3847,6 +3886,8 @@
     "crates/iroha_core/src/sumeragi/amx/native.rs::impl Execute for SettleAmxV1",
     "crates/iroha_core/src/sumeragi/amx/native.rs::pub fn execute_settle_original",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::pub fn settle",
+    "crates/iroha_core/src/retail_fee/amx.rs::pub(crate) fn commit_native_amx_payment(",
+    "crates/iroha_core/src/retail_fee/amx.rs::fn collect_after_delivery(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn retained(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(",
@@ -14206,7 +14247,7 @@
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admit(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn registered_terms(",
-    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_capacity(",
+    "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn deposit(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::fn compact_mature_lots(",
     "crates/iroha_core/src/sumeragi/lanes/custody.rs::pub(crate) fn retained_stake_cuts(",
@@ -16303,7 +16344,7 @@
      "id": "Iroha.Isi.Witness.Staking.rebind_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, terms := __src.terms,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedSuites := __src.allowedSuites, deriveKeyId := __src.deriveKeyId, signatory := __src.signatory,\n        verifyRegistration := __src.verifyRegistration, addedPeers := __src.addedPeers,\n        transferBinding := __src.transferBinding, directTransferHash := __src.directTransferHash,\n        unbondHash := __src.unbondHash, globalDefinition := __src.globalDefinition, peers := __src.peers,\n        committed := __src.committed, boundarySeats := __src.boundarySeats, transitions := __src.transitions,\n        indexByPk := __src.indexByPk, consensusKeys := __src.consensusKeys, obligations := __src.obligations,\n        evidence := __src.evidence, sccp := __src.sccp, accountHash := __src.accountHash,\n        verifyRebind := __src.verifyRebind, readiness := __src.readiness, cutoffHash := __src.cutoffHash,\n        verifyRenewal := __src.verifyRenewal })) =\n  true",
+     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, commissionBps := __src.commissionBps,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedSuites := __src.allowedSuites, deriveKeyId := __src.deriveKeyId, signatory := __src.signatory,\n        verifyRegistration := __src.verifyRegistration, addedPeers := __src.addedPeers,\n        transferBinding := __src.transferBinding, directTransferHash := __src.directTransferHash,\n        unbondHash := __src.unbondHash, globalDefinition := __src.globalDefinition, peers := __src.peers,\n        committed := __src.committed, boundarySeats := __src.boundarySeats, transitions := __src.transitions,\n        indexByPk := __src.indexByPk, consensusKeys := __src.consensusKeys, obligations := __src.obligations,\n        evidence := __src.evidence, sccp := __src.sccp, accountHash := __src.accountHash,\n        verifyRebind := __src.verifyRebind, readiness := __src.readiness, cutoffHash := __src.cutoffHash,\n        verifyRenewal := __src.verifyRenewal })) =\n  true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -18791,6 +18832,181 @@
    ]
   },
   {
+   "name": "iroha.governance.citizen_referendum.create.v1",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::impl Execute for CreateCitizenReferendumV1",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn creation_refusal(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn open_referendum_of<'world>(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn is_citizen(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::impl CitizenReferendumWindows",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::fn frozen_policy(",
+    "crates/iroha_core/src/runtime/catalog/citizen_referenda.rs::pub fn citizen_referenda_enabled(",
+    "crates/iroha_core/src/state.rs::pub fn is_closed_at(",
+    "crates/iroha_data_model/src/governance/citizen_referendum.rs::pub fn validate_citizen_referendum_text_v1(",
+    "crates/iroha_data_model/src/governance/citizen_referendum.rs::const fn is_displayable(",
+    "crates/iroha_data_model/src/governance/citizen_referendum.rs::pub const CITIZEN_REFERENDUM_TITLE_MAX_BYTES_V1",
+    "crates/iroha_data_model/src/governance/citizen_referendum.rs::pub const CITIZEN_REFERENDUM_QUESTION_MAX_BYTES_V1"
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.ok_iff",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {P : Type} (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a d).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Public.CreateCitizenReferendum.checks n a d w → g.fst = true) ∧\n      w' =\n        { ledger := w.ledger, authz := w.authz,\n          fam := Iroha.Isi.Governance.Public.CreateCitizenReferendum.created a d w.fam }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {P : Type} (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a d)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {P : Type} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a d).run w = Except.ok ((), w') →\n    w.fam.selected = true ∧\n      w.fam.cfg.plainEnabled = true ∧\n        Iroha.Isi.Governance.Public.isCitizen w.fam a = true ∧\n          w'.fam.citizenRows d.rid =\n              some\n                { proposer := a, title := d.title, question := d.question, details := d.details,\n                  createdAt := w.fam.height } ∧\n            w'.fam.proposers a = some d.rid",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.words",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a d).run w = Except.ok ((), w') →\n    (d.title ≠ [] ∧\n        Iroha.Isi.Governance.Public.CreateCitizenReferendum.utf8 d.title ≤ 160 ∧\n          ∀ (c : Char), c ∈ d.title → Iroha.Isi.Governance.Public.CreateCitizenReferendum.displayable false c = true) ∧\n      (d.question ≠ [] ∧\n          Iroha.Isi.Governance.Public.CreateCitizenReferendum.utf8 d.question ≤ 2000 ∧\n            ∀ (c : Char),\n              c ∈ d.question → Iroha.Isi.Governance.Public.CreateCitizenReferendum.displayable true c = true) ∧\n        ∀ (t : List Char),\n          t ∈ [d.title, d.question] →\n            Iroha.Isi.Governance.Public.CreateCitizenReferendum.padding t.head? = false ∧\n              Iroha.Isi.Governance.Public.CreateCitizenReferendum.padding t.getLast? = false",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.fresh",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a d).run w = Except.ok ((), w') →\n    w.fam.referenda d.rid = none ∧\n      w.fam.citizenRows d.rid = none ∧\n        w.fam.elections d.rid = false ∧\n          (∀ (who : Iroha.AccountId), w.fam.locks.get (d.rid, who) = none) ∧\n            ∃ p,\n              w.fam.cfg.voting = some p ∧\n                w'.fam.referenda d.rid = some (Iroha.Isi.Governance.Public.CreateCitizenReferendum.record p d) ∧\n                  (Iroha.Isi.Governance.Public.CreateCitizenReferendum.record p d).valid = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.window",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a d).run w = Except.ok ((), w') →\n    Iroha.Isi.Governance.Public.CreateCitizenReferendum.sat w.fam.height\n          (Iroha.Isi.Governance.Public.CreateCitizenReferendum.notice w.fam.cfg) ≤\n        d.hStart ∧\n      d.hStart ≤\n          Iroha.Isi.Governance.Public.CreateCitizenReferendum.sat w.fam.height\n            (max (Iroha.Isi.Governance.Public.CreateCitizenReferendum.longest w.fam.cfg)\n              (Iroha.Isi.Governance.Public.CreateCitizenReferendum.notice w.fam.cfg)) ∧\n        d.hStart ≤ d.hEnd ∧\n          min (Iroha.Isi.Governance.Public.CreateCitizenReferendum.notice w.fam.cfg)\n                (Iroha.Isi.Governance.Public.CreateCitizenReferendum.longest w.fam.cfg) ≤\n              d.hEnd - d.hStart + 1 ∧\n            d.hEnd - d.hStart + 1 ≤ Iroha.Isi.Governance.Public.CreateCitizenReferendum.longest w.fam.cfg ∧\n              (w.fam.height < Iroha.Isi.Governance.u64Max → w.fam.height < d.hStart)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.voteable",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a d).run w = Except.ok ((), w') →\n    n.selectorValid d.rid = true ∧\n      Iroha.Isi.Governance.Public.typed n w'.fam d.rid = some false ∧\n        Iroha.Isi.Governance.Public.policyOf w'.fam d.rid = w.fam.cfg.voting ∧\n          Iroha.Isi.Governance.Public.ballotRight w'.fam d.rid = Iroha.Isi.Governance.Public.Right.citizenship",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.live",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a d).run w = Except.ok ((), w') →\n    ∃ p, w.fam.cfg.voting = some p ∧ Iroha.Isi.Governance.Public.CreateCitizenReferendum.Live a d p w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.creations_keep",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)} {x : Iroha.AccountId}\n  {e : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft} {p : Iroha.Isi.Governance.Public.Policy},\n  a ≠ x →\n    Iroha.Isi.Governance.Public.CreateCitizenReferendum.Live a d p w.fam →\n      (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n x e).run w = Except.ok ((), w') →\n        Iroha.Isi.Governance.Public.CreateCitizenReferendum.Live a d p w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.one_open",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)} {p : Iroha.Isi.Governance.Public.Policy},\n  Iroha.Isi.Governance.Public.CreateCitizenReferendum.Live a d p w.fam →\n    w.fam.height ≤ d.hEnd →\n      ∀ (e : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft),\n        (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a e).run w ≠ Except.ok ((), w')",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CreateCitizenReferendum.others_kept",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec n a d).run w = Except.ok ((), w') →\n    w'.ledger = w.ledger ∧\n      w'.authz = w.authz ∧\n        w'.fam.locks = w.fam.locks ∧\n          w'.fam.citizens = w.fam.citizens ∧\n            (∀ (r : Iroha.Isi.Governance.Public.RefId),\n                r ≠ d.rid → w'.fam.referenda r = w.fam.referenda r ∧ w'.fam.citizenRows r = w.fam.citizenRows r) ∧\n              ∀ (x : Iroha.AccountId), x ≠ a → w'.fam.proposers x = w.fam.proposers x",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.GovernancePublic.create_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Public.CreateCitizenReferendum.exec Iroha.Isi.Witness.GovernancePublic.names\n        Iroha.Isi.Witness.GovernancePublic.alice Iroha.Isi.Witness.GovernancePublic.draft).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w Iroha.Isi.Witness.GovernancePublic.selected) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
    "name": "iroha.governance.parliament.anonymous.attempt.create.v1",
    "kind": "Governance",
    "model": "Iroha.Isi.Governance.Anonymous.CreateAttempt.exec",
@@ -20550,6 +20766,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::SubmitParliamentLifecycleTransitionV1",
     "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub fn endorse_public_finding(",
+    "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub(crate) fn check_public_finding_endorsement(",
     "crates/iroha_core/src/governance/parliament.rs::fn public_finding_quorum_is_unreachable("
    ],
    "obligations": [
@@ -21164,7 +21381,8 @@
    "model": "Iroha.Isi.Governance.Parliament.RecordAttemptAbsence.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::SubmitParliamentLifecycleTransitionV1",
-    "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub fn record_attempt_absence("
+    "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub fn record_attempt_absence(",
+    "crates/iroha_core/src/governance/parliament/reducer_deliberation.rs::pub(crate) fn check_attempt_absence("
    ],
    "obligations": [
     {
@@ -21868,22 +22086,28 @@
    "model": "Iroha.Isi.Governance.Public.CastPlainBallot.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CastPlainBallot",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(in crate::smartcontracts::isi) fn cast_plain_ballot(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn execute_plain_ballot_position(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_ballot_preconditions(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_ballot_action_preconditions(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_referendum_open(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn apply_plain_ballot_lock(",
+    "crates/iroha_core/src/state.rs::pub fn of_plain_ballots(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn lock_voting_bond(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn plain_governance_tally_v1(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_tally_replacement_capacity_v1(",
-    "crates/iroha_data_model/src/governance/conviction.rs::pub fn conviction_weight_from_units_v1("
+    "crates/iroha_data_model/src/governance/conviction.rs::pub fn conviction_weight_from_units_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn governance_ballot_selector(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn standalone_governance_ballot_instruction_v1(",
+    "crates/iroha_core/src/executor_fastpq_rejection_tail.rs::fn check(",
+    "crates/iroha_core/src/state/fastpq_governance_source.rs::pub(super) fn validate_retained<'a>("
    ],
    "obligations": [
     {
      "id": "Iroha.Isi.Governance.Public.CastPlainBallot.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (b : Iroha.Isi.Governance.Public.Ballot) (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.CastPlainBallot.exec K n a b).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈ Iroha.Isi.Governance.Public.checks n Iroha.Isi.Governance.Public.Action.cast a b w → g.fst = true) ∧\n      Iroha.Isi.Governance.Public.Voted K Iroha.Isi.Governance.Public.Action.cast a b w w'",
+     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (b : Iroha.Isi.Governance.Public.Ballot) (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.CastPlainBallot.exec K n a b).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈\n            Iroha.Isi.Governance.Public.checks n Iroha.Isi.Governance.Public.Right.permission\n              Iroha.Isi.Governance.Public.Action.cast a b w →\n          g.fst = true) ∧\n      Iroha.Isi.Governance.Public.Voted K Iroha.Isi.Governance.Public.Action.cast a b w w'",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -21984,10 +22208,182 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Governance.Public.CastPlainBallot.signed",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  Iroha.Isi.Governance.Public.Owned w.fam →\n    (Iroha.Isi.Governance.Public.CastPlainBallot.exec K n a b).run w = Except.ok ((), w') →\n      Iroha.Isi.Governance.Public.tail w.fam a (some (Iroha.Isi.Governance.Public.Direct.cast b)) ≠\n          Iroha.Isi.Governance.Public.Tail.fault ∧\n        Iroha.Isi.Governance.Public.Owned w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.GovernancePublic.cast_succeeds",
      "kind": "witness",
      "status": "proved",
      "title": "(Iroha.Isi.Governance.Public.CastPlainBallot.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.names Iroha.Isi.Witness.GovernancePublic.alice\n        { rid := 7, owner := Iroha.Isi.Witness.GovernancePublic.alice, amount := 50, duration := 100, direction := 1,\n          tag := 0 }).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w Iroha.Isi.Witness.GovernancePublic.state) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::governance::CastPlainBallot/citizen",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Public.CitizenCast.exec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_citizen_referenda(",
+    "crates/iroha_core/src/runtime/catalog/citizen_referenda.rs::pub fn citizen_referenda_enabled(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub(super) fn dispatch(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn is_citizen(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::fn shortest_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::fn longest_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub(super) fn ensure_lock_is_not_too_long(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(in crate::smartcontracts::isi) fn cast_plain_ballot(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn execute_plain_ballot_position("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.ok_iff",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (b : Iroha.Isi.Governance.Public.Ballot) (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈\n            Iroha.Isi.Governance.Public.checks n (Iroha.Isi.Governance.Public.ballotRight w.fam b.rid)\n              Iroha.Isi.Governance.Public.Action.cast a b w →\n          g.fst = true) ∧\n      Iroha.Isi.Governance.Public.Voted K Iroha.Isi.Governance.Public.Action.cast a b w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (b : Iroha.Isi.Governance.Public.Ballot),\n  Iroha.Prog.Within Iroha.Effects.transfers (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b).run w = Except.ok ((), w') →\n    (w.fam.selected && (w.fam.citizenRows b.rid).isSome) = true →\n      b.owner = a ∧ Iroha.Isi.Governance.Public.isCitizen w.fam a = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.conserved",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b).run w = Except.ok ((), w') → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.baseline",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (w.fam.selected && (w.fam.citizenRows b.rid).isSome) = false →\n    (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b).run w =\n      (Iroha.Isi.Governance.Public.CastPlainBallot.exec K n a b).run w",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.first",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b).run w = Except.ok ((), w') → w.fam.locks.get (b.rid, a) = none",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.window",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b).run w = Except.ok ((), w') →\n    ∃ f k,\n      w.fam.referenda b.rid = some f ∧\n        w'.fam.locks.get (b.rid, a) = some k ∧\n          f.hStart ≤ w.fam.height ∧\n            w.fam.height ≤ f.hEnd ∧\n              f.status ≠ Iroha.Isi.Governance.Public.Status.closed ∧ f.hEnd ≤ k.expiry ∧ k.amount = b.amount",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.keeps",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {x : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft} {p : Iroha.Isi.Governance.Public.Policy}\n  {a : Iroha.AccountId} {b : Iroha.Isi.Governance.Public.Ballot}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  Iroha.Isi.Governance.Public.CreateCitizenReferendum.Live x d p w.fam →\n    (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b).run w = Except.ok ((), w') →\n      Iroha.Isi.Governance.Public.CreateCitizenReferendum.Live x d p w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.longest",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b).run w = Except.ok ((), w') →\n    (w.fam.selected && (w.fam.citizenRows b.rid).isSome) = true →\n      ∃ f p k,\n        w.fam.referenda b.rid = some f ∧\n          Iroha.Isi.Governance.Public.policyOf w.fam b.rid = some p ∧\n            w'.fam.locks.get (b.rid, a) = some k ∧\n              k.duration = b.duration ∧\n                k.duration ≤ Iroha.Isi.Governance.Public.longestLock p f (w.fam.locks.get (b.rid, a))",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenCast.signed",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  Iroha.Isi.Governance.Public.Owned w.fam →\n    (Iroha.Isi.Governance.Public.CitizenCast.exec K n a b).run w = Except.ok ((), w') →\n      Iroha.Isi.Governance.Public.tail w.fam a (some (Iroha.Isi.Governance.Public.Direct.cast b)) ≠\n          Iroha.Isi.Governance.Public.Tail.fault ∧\n        Iroha.Isi.Governance.Public.Owned w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.GovernancePublic.citizen_cast_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Public.CitizenCast.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.names Iroha.Isi.Witness.GovernancePublic.alice\n        { rid := 7, owner := Iroha.Isi.Witness.GovernancePublic.alice, amount := 50, duration := 100, direction := 1,\n          tag := 0 }).succeeds\n    { ledger := Iroha.Isi.Witness.GovernancePublic.ledger,\n      authz := { direct := fun x ↦ [], roles := fun x ↦ [], rolePerms := fun x ↦ none },\n      fam :=\n        have __src := Iroha.Isi.Witness.GovernancePublic.selected;\n        { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n          retained := __src.retained, locks := __src.locks, referenda := __src.referenda, slashes := __src.slashes,\n          sorafsActive := __src.sorafsActive, sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n          inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry, fastpq := __src.fastpq,\n          pol := __src.pol, selected := __src.selected, citizenRows := Iroha.Isi.Witness.GovernancePublic.citizenRow,\n          proposers := __src.proposers, elections := __src.elections } } =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -22005,7 +22401,11 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CastZkBallot",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_qualified_standalone_zk_relation_v1(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn consume_signed_standalone_governance_ballot_v1(",
-    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_exact_governance_ballot_permission("
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_exact_governance_ballot_permission(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn governance_ballot_selector(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn standalone_governance_ballot_instruction_v1(",
+    "crates/iroha_core/src/executor_fastpq_rejection_tail.rs::fn check(",
+    "crates/iroha_core/src/state/fastpq_governance_source.rs::pub(super) fn validate_retained<'a>("
    ],
    "obligations": [
     {
@@ -22037,6 +22437,19 @@
      "title": "∀ {P : Type} (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (i : Iroha.Isi.Governance.Public.CastZkBallot.Input)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Public.CastZkBallot.Full P)),\n  (Iroha.Isi.Governance.Public.CastZkBallot.exec n a i).run w ≠ Except.ok ((), w')",
      "location": null,
      "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CastZkBallot.signed",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (i : Iroha.Isi.Governance.Public.CastZkBallot.Input)\n  {w : Iroha.World (Iroha.Isi.Governance.Public.CastZkBallot.Full P)},\n  Iroha.Isi.Governance.Public.Owned w.fam.base →\n    (Iroha.Isi.Governance.Public.CastZkBallot.exec n a i).run w =\n        Except.error\n          ((Iroha.Isi.Governance.verdict (Iroha.Isi.Governance.Public.CastZkBallot.checks n a i w)).getD\n            Iroha.Err.closed) ∧\n      Iroha.Isi.Governance.Public.tail w.fam.base a (some (Iroha.Isi.Governance.Public.Direct.zk i.rid)) ≠\n        Iroha.Isi.Governance.Public.Tail.fault",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
       "propext"
      ],
      "counterexample": null,
@@ -22986,7 +23399,7 @@
      "id": "Iroha.Isi.Witness.GovernancePublic.register_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Public.RegisterCitizen.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.alice Iroha.Isi.Witness.GovernancePublic.alice 150).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w\n      (have __src := Iroha.Isi.Witness.GovernancePublic.state;\n      { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := [], retained := __src.retained,\n        locks := __src.locks, referenda := __src.referenda, slashes := __src.slashes,\n        sorafsActive := __src.sorafsActive, sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n        inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry, fastpq := __src.fastpq,\n        pol := __src.pol })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Public.RegisterCitizen.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.alice Iroha.Isi.Witness.GovernancePublic.alice 150).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w\n      (have __src := Iroha.Isi.Witness.GovernancePublic.state;\n      { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := [], retained := __src.retained,\n        locks := __src.locks, referenda := __src.referenda, slashes := __src.slashes,\n        sorafsActive := __src.sorafsActive, sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n        inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry, fastpq := __src.fastpq,\n        pol := __src.pol, selected := __src.selected, citizenRows := __src.citizenRows, proposers := __src.proposers,\n        elections := __src.elections })) =\n  true",
      "location": null,
      "axioms": [],
      "counterexample": null,
@@ -23011,7 +23424,7 @@
      "id": "Iroha.Isi.Governance.Public.RestituteGovernanceLock.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (r : Iroha.Isi.Governance.Public.RefId) (o : Iroha.AccountId) (q reason : Nat)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.RestituteGovernanceLock.exec K n a r o q reason).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈ Iroha.Isi.Governance.Public.RestituteGovernanceLock.checks n a r q w → g.fst = true) ∧\n      ∃ k,\n        w.fam.locks.get (r, o) = some k ∧\n          (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Public.Restitute.lockChecks n r o q w k → g.fst = true) ∧\n            ∃ pol l,\n              Iroha.Isi.Governance.Paid K w.authz Iroha.Isi.Governance.Purpose.governanceRestitution o\n                  k.custody.receiver k.custody.escrow q w.fam.pol w.ledger pol l ∧\n                w' =\n                  { ledger := l, authz := w.authz,\n                    fam :=\n                      Iroha.Isi.Governance.Public.Restitute.restored r o q reason k\n                        (have __src := w.fam;\n                        { height := __src.height, genesis := __src.genesis, cfg := __src.cfg,\n                          citizens := __src.citizens, retained := __src.retained, locks := __src.locks,\n                          referenda := __src.referenda, slashes := __src.slashes, sorafsActive := __src.sorafsActive,\n                          sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n                          inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry,\n                          fastpq := __src.fastpq, pol := pol }) }",
+     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (r : Iroha.Isi.Governance.Public.RefId) (o : Iroha.AccountId) (q reason : Nat)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.RestituteGovernanceLock.exec K n a r o q reason).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈ Iroha.Isi.Governance.Public.RestituteGovernanceLock.checks n a r q w → g.fst = true) ∧\n      ∃ k,\n        w.fam.locks.get (r, o) = some k ∧\n          (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Public.Restitute.lockChecks n r o q w k → g.fst = true) ∧\n            ∃ pol l,\n              Iroha.Isi.Governance.Paid K w.authz Iroha.Isi.Governance.Purpose.governanceRestitution o\n                  k.custody.receiver k.custody.escrow q w.fam.pol w.ledger pol l ∧\n                w' =\n                  { ledger := l, authz := w.authz,\n                    fam :=\n                      Iroha.Isi.Governance.Public.Restitute.restored r o q reason k\n                        (have __src := w.fam;\n                        { height := __src.height, genesis := __src.genesis, cfg := __src.cfg,\n                          citizens := __src.citizens, retained := __src.retained, locks := __src.locks,\n                          referenda := __src.referenda, slashes := __src.slashes, sorafsActive := __src.sorafsActive,\n                          sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n                          inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry,\n                          fastpq := __src.fastpq, pol := pol, selected := __src.selected,\n                          citizenRows := __src.citizenRows, proposers := __src.proposers,\n                          elections := __src.elections }) }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -23089,7 +23502,7 @@
      "id": "Iroha.Isi.Witness.GovernancePublic.restitute_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Public.RestituteGovernanceLock.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.names Iroha.Isi.Witness.GovernancePublic.alice 7\n        Iroha.Isi.Witness.GovernancePublic.alice 10 2).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w\n      (have __src := Iroha.Isi.Witness.GovernancePublic.state;\n      { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n        retained := __src.retained,\n        locks :=\n          [((7, Iroha.Isi.Witness.GovernancePublic.alice), Iroha.Isi.Witness.GovernancePublic.lock 30 20 150 50)],\n        referenda := __src.referenda,\n        slashes := fun x ↦\n          if x = (7, Iroha.Isi.Witness.GovernancePublic.alice) then\n            some { total := 20, restituted := 0, reason := 1, height := 90 }\n          else none,\n        sorafsActive := __src.sorafsActive, sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n        inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry, fastpq := __src.fastpq,\n        pol := __src.pol })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Public.RestituteGovernanceLock.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.names Iroha.Isi.Witness.GovernancePublic.alice 7\n        Iroha.Isi.Witness.GovernancePublic.alice 10 2).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w\n      (have __src := Iroha.Isi.Witness.GovernancePublic.state;\n      { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n        retained := __src.retained,\n        locks :=\n          [((7, Iroha.Isi.Witness.GovernancePublic.alice), Iroha.Isi.Witness.GovernancePublic.lock 30 20 150 50)],\n        referenda := __src.referenda,\n        slashes := fun x ↦\n          if x = (7, Iroha.Isi.Witness.GovernancePublic.alice) then\n            some { total := 20, restituted := 0, reason := 1, height := 90 }\n          else none,\n        sorafsActive := __src.sorafsActive, sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n        inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry, fastpq := __src.fastpq,\n        pol := __src.pol, selected := __src.selected, citizenRows := __src.citizenRows, proposers := __src.proposers,\n        elections := __src.elections })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -23117,7 +23530,7 @@
      "id": "Iroha.Isi.Governance.Public.SlashGovernanceLock.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (r : Iroha.Isi.Governance.Public.RefId) (o : Iroha.AccountId) (q reason : Nat)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.SlashGovernanceLock.exec K n a r o q reason).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Public.SlashGovernanceLock.checks n a r q w → g.fst = true) ∧\n      ∃ k,\n        w.fam.locks.get (r, o) = some k ∧\n          (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Public.Slash.lockChecks n r o q w k → g.fst = true) ∧\n            ∃ pol l,\n              Iroha.Isi.Governance.Paid K w.authz Iroha.Isi.Governance.Purpose.governanceSlash o k.custody.escrow\n                  k.custody.receiver q w.fam.pol w.ledger pol l ∧\n                w' =\n                  { ledger := l, authz := w.authz,\n                    fam :=\n                      Iroha.Isi.Governance.Public.Slash.slashed r o q reason k\n                        (have __src := w.fam;\n                        { height := __src.height, genesis := __src.genesis, cfg := __src.cfg,\n                          citizens := __src.citizens, retained := __src.retained, locks := __src.locks,\n                          referenda := __src.referenda, slashes := __src.slashes, sorafsActive := __src.sorafsActive,\n                          sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n                          inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry,\n                          fastpq := __src.fastpq, pol := pol }) }",
+     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (r : Iroha.Isi.Governance.Public.RefId) (o : Iroha.AccountId) (q reason : Nat)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.SlashGovernanceLock.exec K n a r o q reason).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Public.SlashGovernanceLock.checks n a r q w → g.fst = true) ∧\n      ∃ k,\n        w.fam.locks.get (r, o) = some k ∧\n          (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Public.Slash.lockChecks n r o q w k → g.fst = true) ∧\n            ∃ pol l,\n              Iroha.Isi.Governance.Paid K w.authz Iroha.Isi.Governance.Purpose.governanceSlash o k.custody.escrow\n                  k.custody.receiver q w.fam.pol w.ledger pol l ∧\n                w' =\n                  { ledger := l, authz := w.authz,\n                    fam :=\n                      Iroha.Isi.Governance.Public.Slash.slashed r o q reason k\n                        (have __src := w.fam;\n                        { height := __src.height, genesis := __src.genesis, cfg := __src.cfg,\n                          citizens := __src.citizens, retained := __src.retained, locks := __src.locks,\n                          referenda := __src.referenda, slashes := __src.slashes, sorafsActive := __src.sorafsActive,\n                          sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n                          inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry,\n                          fastpq := __src.fastpq, pol := pol, selected := __src.selected,\n                          citizenRows := __src.citizenRows, proposers := __src.proposers,\n                          elections := __src.elections }) }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -23195,7 +23608,7 @@
      "id": "Iroha.Isi.Witness.GovernancePublic.slash_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Public.SlashGovernanceLock.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.names Iroha.Isi.Witness.GovernancePublic.alice 7\n        Iroha.Isi.Witness.GovernancePublic.alice 20 1).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w\n      (have __src := Iroha.Isi.Witness.GovernancePublic.state;\n      { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n        retained := __src.retained,\n        locks := [((7, Iroha.Isi.Witness.GovernancePublic.alice), Iroha.Isi.Witness.GovernancePublic.lock 50 0 150 50)],\n        referenda := __src.referenda, slashes := __src.slashes, sorafsActive := __src.sorafsActive,\n        sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows, inTrigger := __src.inTrigger,\n        signed := __src.signed, entry := __src.entry, fastpq := __src.fastpq, pol := __src.pol })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Public.SlashGovernanceLock.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.names Iroha.Isi.Witness.GovernancePublic.alice 7\n        Iroha.Isi.Witness.GovernancePublic.alice 20 1).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w\n      (have __src := Iroha.Isi.Witness.GovernancePublic.state;\n      { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n        retained := __src.retained,\n        locks := [((7, Iroha.Isi.Witness.GovernancePublic.alice), Iroha.Isi.Witness.GovernancePublic.lock 50 0 150 50)],\n        referenda := __src.referenda, slashes := __src.slashes, sorafsActive := __src.sorafsActive,\n        sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows, inTrigger := __src.inTrigger,\n        signed := __src.signed, entry := __src.entry, fastpq := __src.fastpq, pol := __src.pol,\n        selected := __src.selected, citizenRows := __src.citizenRows, proposers := __src.proposers,\n        elections := __src.elections })) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -23212,6 +23625,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UnregisterCitizen",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_citizenship_bond_releasable(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn open_referendum_of<'world>(",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_verified_governance_numeric_movement("
@@ -23221,7 +23635,7 @@
      "id": "Iroha.Isi.Governance.Public.UnregisterCitizen.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (a o : Iroha.AccountId)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.UnregisterCitizen.exec K a o).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Public.UnregisterCitizen.checks a o w → g.fst = true) ∧\n      ∃ pol l,\n        Iroha.Isi.Governance.Paid K w.authz Iroha.Isi.Governance.Purpose.citizenshipRelease o\n            (Iroha.Isi.Governance.Public.citizenKey w.fam) (Iroha.Isi.Governance.Public.ownerKey w.fam o)\n            (Iroha.Isi.Governance.Public.bonded w.fam o) w.fam.pol w.ledger pol l ∧\n          w' =\n            { ledger := l, authz := w.authz,\n              fam :=\n                Iroha.Isi.Governance.Public.UnregisterCitizen.removed o\n                  (have __src := w.fam;\n                  { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n                    retained := __src.retained, locks := __src.locks, referenda := __src.referenda,\n                    slashes := __src.slashes, sorafsActive := __src.sorafsActive,\n                    sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n                    inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry, fastpq := __src.fastpq,\n                    pol := pol }) }",
+     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (a o : Iroha.AccountId)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.UnregisterCitizen.exec K a o).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Public.UnregisterCitizen.checks a o w → g.fst = true) ∧\n      ∃ pol l,\n        Iroha.Isi.Governance.Paid K w.authz Iroha.Isi.Governance.Purpose.citizenshipRelease o\n            (Iroha.Isi.Governance.Public.citizenKey w.fam) (Iroha.Isi.Governance.Public.ownerKey w.fam o)\n            (Iroha.Isi.Governance.Public.bonded w.fam o) w.fam.pol w.ledger pol l ∧\n          w' =\n            { ledger := l, authz := w.authz,\n              fam :=\n                Iroha.Isi.Governance.Public.UnregisterCitizen.removed o\n                  (have __src := w.fam;\n                  { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n                    retained := __src.retained, locks := __src.locks, referenda := __src.referenda,\n                    slashes := __src.slashes, sorafsActive := __src.sorafsActive,\n                    sorafsProposals := __src.sorafsProposals, typedRows := __src.typedRows,\n                    inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry, fastpq := __src.fastpq,\n                    pol := pol, selected := __src.selected, citizenRows := __src.citizenRows,\n                    proposers := __src.proposers, elections := __src.elections }) }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -23271,7 +23685,7 @@
      "id": "Iroha.Isi.Governance.Public.UnregisterCitizen.releasable",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {a o : Iroha.AccountId}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.UnregisterCitizen.exec K a o).run w = Except.ok ((), w') →\n    w.fam.retained o = false ∧\n      ∀ (r : Iroha.Isi.Governance.Public.RefId) (k : Iroha.Isi.Governance.Public.Lock),\n        ((r, o), k) ∈ w.fam.locks →\n          ∃ f, w.fam.referenda r = some f ∧ f.status = Iroha.Isi.Governance.Public.Status.closed",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {a o : Iroha.AccountId}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.UnregisterCitizen.exec K a o).run w = Except.ok ((), w') →\n    w.fam.retained o = false ∧\n      Iroha.Isi.Governance.Public.previousClosed w.fam o = true ∧\n        ∀ (r : Iroha.Isi.Governance.Public.RefId) (k : Iroha.Isi.Governance.Public.Lock),\n          ((r, o), k) ∈ w.fam.locks →\n            ∃ f, w.fam.referenda r = some f ∧ f.status = Iroha.Isi.Governance.Public.Status.closed",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -23311,18 +23725,24 @@
    "model": "Iroha.Isi.Governance.Public.UpdatePlainConviction.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UpdatePlainConviction",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(in crate::smartcontracts::isi) fn update_plain_conviction(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn execute_plain_ballot_position(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_plain_ballot_action_preconditions(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn apply_plain_ballot_lock(",
+    "crates/iroha_core/src/state.rs::pub fn of_plain_ballots(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn lock_voting_bond(",
-    "crates/iroha_data_model/src/governance/conviction.rs::pub fn validate_conviction_update_v1("
+    "crates/iroha_data_model/src/governance/conviction.rs::pub fn validate_conviction_update_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn governance_ballot_selector(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn standalone_governance_ballot_instruction_v1(",
+    "crates/iroha_core/src/executor_fastpq_rejection_tail.rs::fn check(",
+    "crates/iroha_core/src/state/fastpq_governance_source.rs::pub(super) fn validate_retained<'a>("
    ],
    "obligations": [
     {
      "id": "Iroha.Isi.Governance.Public.UpdatePlainConviction.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (b : Iroha.Isi.Governance.Public.Ballot) (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.UpdatePlainConviction.exec K n a b).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈ Iroha.Isi.Governance.Public.checks n Iroha.Isi.Governance.Public.Action.update a b w → g.fst = true) ∧\n      Iroha.Isi.Governance.Public.Voted K Iroha.Isi.Governance.Public.Action.update a b w w'",
+     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (b : Iroha.Isi.Governance.Public.Ballot) (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.UpdatePlainConviction.exec K n a b).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈\n            Iroha.Isi.Governance.Public.checks n Iroha.Isi.Governance.Public.Right.permission\n              Iroha.Isi.Governance.Public.Action.update a b w →\n          g.fst = true) ∧\n      Iroha.Isi.Governance.Public.Voted K Iroha.Isi.Governance.Public.Action.update a b w w'",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -23397,10 +23817,169 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Governance.Public.UpdatePlainConviction.signed",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  Iroha.Isi.Governance.Public.Owned w.fam →\n    (Iroha.Isi.Governance.Public.UpdatePlainConviction.exec K n a b).run w = Except.ok ((), w') →\n      Iroha.Isi.Governance.Public.tail w.fam a (some (Iroha.Isi.Governance.Public.Direct.update b)) ≠\n          Iroha.Isi.Governance.Public.Tail.fault ∧\n        Iroha.Isi.Governance.Public.Owned w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.GovernancePublic.update_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Governance.Public.UpdatePlainConviction.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.names Iroha.Isi.Witness.GovernancePublic.alice\n        { rid := 7, owner := Iroha.Isi.Witness.GovernancePublic.alice, amount := 80, duration := 100, direction := 1,\n          tag := 0 }).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w\n      (have __src := Iroha.Isi.Witness.GovernancePublic.state;\n      { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n        retained := __src.retained,\n        locks := [((7, Iroha.Isi.Witness.GovernancePublic.alice), Iroha.Isi.Witness.GovernancePublic.lock 50 0 150 50)],\n        referenda := fun r ↦\n          if r = 7 then some (Iroha.Isi.Witness.GovernancePublic.referendum Iroha.Isi.Governance.Public.Status.open)\n          else none,\n        slashes := __src.slashes, sorafsActive := __src.sorafsActive, sorafsProposals := __src.sorafsProposals,\n        typedRows := __src.typedRows, inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry,\n        fastpq := __src.fastpq, pol := __src.pol })) =\n  true",
+     "title": "(Iroha.Isi.Governance.Public.UpdatePlainConviction.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.names Iroha.Isi.Witness.GovernancePublic.alice\n        { rid := 7, owner := Iroha.Isi.Witness.GovernancePublic.alice, amount := 80, duration := 100, direction := 1,\n          tag := 0 }).succeeds\n    (Iroha.Isi.Witness.GovernancePublic.w\n      (have __src := Iroha.Isi.Witness.GovernancePublic.state;\n      { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n        retained := __src.retained,\n        locks := [((7, Iroha.Isi.Witness.GovernancePublic.alice), Iroha.Isi.Witness.GovernancePublic.lock 50 0 150 50)],\n        referenda := fun r ↦\n          if r = 7 then some (Iroha.Isi.Witness.GovernancePublic.referendum Iroha.Isi.Governance.Public.Status.open)\n          else none,\n        slashes := __src.slashes, sorafsActive := __src.sorafsActive, sorafsProposals := __src.sorafsProposals,\n        typedRows := __src.typedRows, inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry,\n        fastpq := __src.fastpq, pol := __src.pol, selected := __src.selected, citizenRows := __src.citizenRows,\n        proposers := __src.proposers, elections := __src.elections })) =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.instruction.v1::governance::UpdatePlainConviction/citizen",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Public.CitizenUpdate.exec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/mod.rs::fn dispatch_citizen_referenda(",
+    "crates/iroha_core/src/runtime/catalog/citizen_referenda.rs::pub fn citizen_referenda_enabled(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub(super) fn dispatch(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub fn is_citizen(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::fn shortest_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::fn longest_lock(",
+    "crates/iroha_core/src/smartcontracts/isi/citizen_referendum.rs::pub(super) fn ensure_lock_is_not_too_long(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(in crate::smartcontracts::isi) fn update_plain_conviction(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn execute_plain_ballot_position("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenUpdate.ok_iff",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (b : Iroha.Isi.Governance.Public.Ballot) (w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)),\n  (Iroha.Isi.Governance.Public.CitizenUpdate.exec K n a b).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈\n            Iroha.Isi.Governance.Public.checks n (Iroha.Isi.Governance.Public.ballotRight w.fam b.rid)\n              Iroha.Isi.Governance.Public.Action.update a b w →\n          g.fst = true) ∧\n      Iroha.Isi.Governance.Public.Voted K Iroha.Isi.Governance.Public.Action.update a b w w'",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenUpdate.within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ {P : Type} (K : Iroha.Isi.Governance.Kernel P) (n : Iroha.Isi.Governance.Public.Names) (a : Iroha.AccountId)\n  (b : Iroha.Isi.Governance.Public.Ballot),\n  Iroha.Prog.Within Iroha.Effects.transfers (Iroha.Isi.Governance.Public.CitizenUpdate.exec K n a b)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenUpdate.authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CitizenUpdate.exec K n a b).run w = Except.ok ((), w') →\n    (w.fam.selected && (w.fam.citizenRows b.rid).isSome) = true →\n      b.owner = a ∧ Iroha.Isi.Governance.Public.isCitizen w.fam a = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenUpdate.conserved",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CitizenUpdate.exec K n a b).run w = Except.ok ((), w') →\n    w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenUpdate.baseline",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (w.fam.selected && (w.fam.citizenRows b.rid).isSome) = false →\n    (Iroha.Isi.Governance.Public.CitizenUpdate.exec K n a b).run w =\n      (Iroha.Isi.Governance.Public.UpdatePlainConviction.exec K n a b).run w",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenUpdate.window",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CitizenUpdate.exec K n a b).run w = Except.ok ((), w') →\n    ∃ f k,\n      w.fam.referenda b.rid = some f ∧\n        w'.fam.locks.get (b.rid, a) = some k ∧\n          f.hStart ≤ w.fam.height ∧\n            w.fam.height ≤ f.hEnd ∧\n              f.status ≠ Iroha.Isi.Governance.Public.Status.closed ∧ f.hEnd ≤ k.expiry ∧ k.amount = b.amount",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenUpdate.keeps",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {x : Iroha.AccountId}\n  {d : Iroha.Isi.Governance.Public.CreateCitizenReferendum.Draft} {p : Iroha.Isi.Governance.Public.Policy}\n  {a : Iroha.AccountId} {b : Iroha.Isi.Governance.Public.Ballot}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  Iroha.Isi.Governance.Public.CreateCitizenReferendum.Live x d p w.fam →\n    (Iroha.Isi.Governance.Public.CitizenUpdate.exec K n a b).run w = Except.ok ((), w') →\n      Iroha.Isi.Governance.Public.CreateCitizenReferendum.Live x d p w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenUpdate.longest",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  (Iroha.Isi.Governance.Public.CitizenUpdate.exec K n a b).run w = Except.ok ((), w') →\n    (w.fam.selected && (w.fam.citizenRows b.rid).isSome) = true →\n      ∃ f p k,\n        w.fam.referenda b.rid = some f ∧\n          Iroha.Isi.Governance.Public.policyOf w.fam b.rid = some p ∧\n            w'.fam.locks.get (b.rid, a) = some k ∧\n              k.duration = b.duration ∧\n                k.duration ≤ Iroha.Isi.Governance.Public.longestLock p f (w.fam.locks.get (b.rid, a))",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Public.CitizenUpdate.signed",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {K : Iroha.Isi.Governance.Kernel P} {n : Iroha.Isi.Governance.Public.Names} {a : Iroha.AccountId}\n  {b : Iroha.Isi.Governance.Public.Ballot} {w w' : Iroha.World (Iroha.Isi.Governance.Public.State P)},\n  Iroha.Isi.Governance.Public.Owned w.fam →\n    (Iroha.Isi.Governance.Public.CitizenUpdate.exec K n a b).run w = Except.ok ((), w') →\n      Iroha.Isi.Governance.Public.tail w.fam a (some (Iroha.Isi.Governance.Public.Direct.update b)) ≠\n          Iroha.Isi.Governance.Public.Tail.fault ∧\n        Iroha.Isi.Governance.Public.Owned w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.GovernancePublic.citizen_update_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Public.CitizenUpdate.exec Iroha.Isi.Witness.GovernancePublic.kernel\n        Iroha.Isi.Witness.GovernancePublic.names Iroha.Isi.Witness.GovernancePublic.alice\n        { rid := 7, owner := Iroha.Isi.Witness.GovernancePublic.alice, amount := 80, duration := 100, direction := 1,\n          tag := 0 }).succeeds\n    { ledger := Iroha.Isi.Witness.GovernancePublic.ledger,\n      authz := { direct := fun x ↦ [], roles := fun x ↦ [], rolePerms := fun x ↦ none },\n      fam :=\n        have __src := Iroha.Isi.Witness.GovernancePublic.selected;\n        { height := __src.height, genesis := __src.genesis, cfg := __src.cfg, citizens := __src.citizens,\n          retained := __src.retained,\n          locks :=\n            [((7, Iroha.Isi.Witness.GovernancePublic.alice), Iroha.Isi.Witness.GovernancePublic.lock 50 0 150 50)],\n          referenda := fun r ↦\n            if r = 7 then some (Iroha.Isi.Witness.GovernancePublic.referendum Iroha.Isi.Governance.Public.Status.open)\n            else none,\n          slashes := __src.slashes, sorafsActive := __src.sorafsActive, sorafsProposals := __src.sorafsProposals,\n          typedRows := __src.typedRows, inTrigger := __src.inTrigger, signed := __src.signed, entry := __src.entry,\n          fastpq := __src.fastpq, pol := __src.pol, selected := __src.selected,\n          citizenRows := Iroha.Isi.Witness.GovernancePublic.citizenRow, proposers := __src.proposers,\n          elections := __src.elections } } =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -40216,6 +40795,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Registry.AddSignatory.referenda",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who target : Iroha.AccountId} {key : Nat}\n  {w v : Iroha.World Iroha.Isi.Registry.Signatory.State},\n  (Iroha.Isi.Registry.AddSignatory.exec c who target key).run w = Except.ok ((), v) →\n    ∃ r,\n      Iroha.Isi.Registry.Signatory.prepared c (Iroha.Isi.Registry.Signatory.Edit.add key)\n            (Iroha.Isi.Registry.Signatory.wholeWorld w) target =\n          Except.ok r ∧\n        (r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda ∨\n          r.next.account ≠ target ∧\n            Iroha.Isi.Account.Rekey.References.Referenda.Follow target r.next.account w.fam.whole.refs.referenda\n              v.fam.whole.refs.referenda)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Registry.AddSignatory.backed",
      "kind": "invariant",
      "status": "proved",
@@ -40407,6 +41000,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Registry.RemoveSignatory.referenda",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who target : Iroha.AccountId} {key : Nat}\n  {w v : Iroha.World Iroha.Isi.Registry.Signatory.State},\n  (Iroha.Isi.Registry.RemoveSignatory.exec c who target key).run w = Except.ok ((), v) →\n    ∃ r,\n      Iroha.Isi.Registry.Signatory.prepared c (Iroha.Isi.Registry.Signatory.Edit.remove key)\n            (Iroha.Isi.Registry.Signatory.wholeWorld w) target =\n          Except.ok r ∧\n        (r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda ∨\n          r.next.account ≠ target ∧\n            Iroha.Isi.Account.Rekey.References.Referenda.Follow target r.next.account w.fam.whole.refs.referenda\n              v.fam.whole.refs.referenda)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Registry.RemoveSignatory.backed",
      "kind": "invariant",
      "status": "proved",
@@ -40587,6 +41194,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who target : Iroha.AccountId} {q : UInt16} {nz : q ≠ 0}\n  {w v : Iroha.World Iroha.Isi.Registry.Signatory.State},\n  (Iroha.Isi.Registry.SetAccountQuorum.exec c who target q nz).run w = Except.ok ((), v) →\n    Iroha.Isi.Registry.Signatory.RecordsOk w.fam.whole → Iroha.Isi.Registry.Signatory.RecordsOk v.fam.whole",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.SetAccountQuorum.referenda",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who target : Iroha.AccountId} {q : UInt16} {nz : q ≠ 0}\n  {w v : Iroha.World Iroha.Isi.Registry.Signatory.State},\n  (Iroha.Isi.Registry.SetAccountQuorum.exec c who target q nz).run w = Except.ok ((), v) →\n    ∃ r,\n      Iroha.Isi.Registry.Signatory.prepared c (Iroha.Isi.Registry.Signatory.Edit.quorum q nz)\n            (Iroha.Isi.Registry.Signatory.wholeWorld w) target =\n          Except.ok r ∧\n        (r.next.account = target ∧ v.fam.whole.refs.referenda = w.fam.whole.refs.referenda ∨\n          r.next.account ≠ target ∧\n            Iroha.Isi.Account.Rekey.References.Referenda.Follow target r.next.account w.fam.whole.refs.referenda\n              v.fam.whole.refs.referenda)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -42770,7 +43391,7 @@
      "id": "Iroha.Isi.Registry.Metadata.Retail.first_enrollment",
      "kind": "property",
      "status": "proved",
-     "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State},\n  Iroha.Isi.Registry.Metadata.Retail.saved w.fam.retail d = Iroha.Isi.Registry.Metadata.Retail.Cell.absent →\n    (Iroha.Isi.Registry.Metadata.Retail.exec a d Iroha.Isi.Registry.Metadata.Account.enrollment v).run w =\n        Except.ok ((), w') →\n      ∃ p,\n        Iroha.Isi.Registry.Metadata.Retail.selected w = some p ∧\n          have r := Iroha.Isi.Registry.Metadata.Retail.record w d p;\n          have hash := w.fam.retail.codec.accountDigest d;\n          w'.fam.retail.records hash = Iroha.Isi.Registry.Metadata.Retail.Cell.value r ∧\n            w'.fam.retail.frontier (r.startMs, hash) = Iroha.Isi.Registry.Metadata.Retail.Cell.value 1 ∧\n              r.minor * 10 ^ 26 = w.ledger.amount { account := d, definition := p.asset, scope := Iroha.Scope.global }",
+     "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State},\n  Iroha.Isi.Registry.Metadata.Retail.saved w.fam.retail d = Iroha.Isi.Registry.Metadata.Retail.Cell.absent →\n    (Iroha.Isi.Registry.Metadata.Retail.exec a d Iroha.Isi.Registry.Metadata.Account.enrollment v).run w =\n        Except.ok ((), w') →\n      ∃ p,\n        Iroha.Isi.Registry.Metadata.Retail.selected w = some p ∧\n          have r := Iroha.Isi.Registry.Metadata.Retail.record w d p;\n          have hash := w.fam.retail.codec.accountDigest d;\n          w'.fam.retail.records hash = Iroha.Isi.Registry.Metadata.Retail.Cell.value r ∧\n            w'.fam.retail.frontier (r.startMs, hash) = Iroha.Isi.Registry.Metadata.Retail.Cell.value 1 ∧\n              r.minor * 10 ^ 26 = w.ledger.amount (w.fam.retail.amx.paymentAsset d p.asset)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -48595,7 +49216,17 @@
     "crates/iroha_core/src/executor.rs::pub fn migrate(",
     "crates/iroha_core/src/state.rs::pub fn apply_executor_data_model(",
     "crates/iroha_core/src/state.rs::fn prepare_parameters_from_executor(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn is_consensus_owned_custom_parameter("
+    "crates/iroha_core/src/state.rs::pub(crate) fn is_consensus_owned_custom_parameter(",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const PRIVATE_SWAP: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SORAFS_RELIABILITY: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const CITIZEN_REFERENDA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const SCCP_CITIZEN_REFERENDA: Recipe",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::const RECIPES",
+    "crates/iroha_core/src/runtime/catalog/global_foundation.rs::pub(super) fn compile_global_foundations(",
+    "crates/iroha_core/src/runtime/lifecycle_activation.rs::pub(crate) fn owns_global_foundation(",
+    "crates/iroha_core/src/runtime/lifecycle_activation.rs::fn globally_founded(",
+    "crates/iroha_core/src/runtime/lifecycle_activation.rs::fn originally_published("
    ],
    "obligations": [
     {

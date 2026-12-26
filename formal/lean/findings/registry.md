@@ -73,7 +73,11 @@ uses the resulting membership to determine physical presence. [Permission table 
 
 ## Domain retirement retains asset-definition aliases
 
-**Reproduced** on 2026-12-02 by `isi_findings::domain_retirement_retains_asset_definition_aliases` in the shared checkout at `46bf38daa8`. After the domain owner retired the domain, the applied transaction had removed the domain and definition. Resolving the alias still returned the old definition ID, and looking up the binding by that ID returned the same alias. [Run](../../../artifacts/isi-findings-20261201/current-test.log)
+**Reproduced** on 2026-12-02 by `isi_findings::domain_retirement_retains_asset_definition_aliases` in the shared checkout at `46bf38daa8`. After the domain owner retired the domain, the applied transaction had removed the domain and definition. Resolving the alias still returned the old definition ID, and looking up the binding by that ID returned the same alias.
+
+The historical log `../../../artifacts/isi-findings-20261201/current-test.log` is outside the tracked checkout.
+The [domain retirement test](../../../crates/iroha_core/tests/isi_findings.rs#L130)
+checks both directions of the alias binding after retirement.
 
 Take one definition in the domain with an alias recorded in both indexes. The domain's
 per-definition loop removes the definition and leaves both alias entries. The resolver checks the

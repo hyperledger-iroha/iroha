@@ -6,7 +6,13 @@ use crate::{
     query::store::LiveQueryStore,
     state::{State, World},
 };
-use iroha_data_model::{isi::Log, transaction::TransactionBuilder};
+use iroha_data_model::{
+    isi::{
+        Log,
+        governance::{CastPlainBallot, CastZkBallot, UpdatePlainConviction},
+    },
+    transaction::TransactionBuilder,
+};
 use iroha_primitives::nonzero;
 use iroha_test_samples::{ALICE_ID, BOB_ID, gen_account_in};
 
@@ -329,4 +335,93 @@ fn admitted_empty_source_preflight_leaves_owner_and_work_unchanged() {
     assert_eq!(tx.fastpq_rejection_tail_context(hash).unwrap(), before);
     assert_eq!(tx.last_tx_gas_used, 0);
     assert_eq!(tx.pending_transfer_transcript_count_for_testing(), 0);
+}
+
+/// A signed transaction can carry each of these ballots. A fault here stops the block, so that one
+/// signed ballot of an unlisted kind would stop the network.
+#[test]
+fn every_signed_ballot_reserves_the_penalty_of_the_retained_lock() {
+    let state = State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (authority, key) = gen_account_in("wonderland");
+    let referendum = "lights".to_owned();
+    let ballots: [InstructionBox; 3] = [
+        CastPlainBallot {
+            referendum_id: referendum.clone(),
+            owner: authority.clone(),
+            amount: 5_u64.into(),
+            duration_blocks: 10,
+            direction: 0,
+        }
+        .into(),
+        UpdatePlainConviction {
+            referendum_id: referendum.clone(),
+            owner: authority.clone(),
+            amount: 5_u64.into(),
+            duration_blocks: 10,
+        }
+        .into(),
+        CastZkBallot {
+            election_id: referendum.clone(),
+            proof_b64: "AA==".to_owned(),
+            public_inputs_json: "{}".to_owned(),
+        }
+        .into(),
+    ];
+    for ballot in ballots {
+        let signed = TransactionBuilder::new(
+            state.network_id,
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([ballot.clone()])
+        .sign(key.private_key());
+        let bound =
+            crate::state::standalone_governance_ballot_instruction_v1(signed.instructions())
+                .expect("the sole instruction")
+                .expect("a ballot");
+        assert_eq!(bound, ballot);
+        let hash = iroha_crypto::Hash::from(signed.hash_as_entrypoint());
+        for owner in [&authority, &*BOB_ID] {
+            let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 1, 0));
+            let mut tx = block.transaction_for_fastpq_testing(hash);
+            preflight(&mut tx, &authority, &signed, None, Some(&bound))
+                .expect("a ballot without a retained lock");
+            let lock = crate::state::GovernanceLockRecord {
+                owner: owner.clone(),
+                amount: 4_u64.into(),
+                slashed: Quantity::zero(),
+                expiry_height: 1_000,
+                direction: 0,
+                duration_blocks: 10,
+                custody: crate::state::GovernanceLockCustody {
+                    escrowed: true,
+                    asset_definition_id: asset(),
+                    bond_escrow_account: ALICE_ID.clone(),
+                    slash_receiver_account: BOB_ID.clone(),
+                },
+            };
+            tx.world.put_governance_locks(
+                referendum.clone(),
+                crate::state::GovernanceLocksForReferendum {
+                    locks: [(authority.clone(), lock)].into(),
+                },
+            );
+            let outcome = preflight(&mut tx, &authority, &signed, None, Some(&bound));
+            if owner == &authority {
+                outcome.expect("the retained lock's penalty fits");
+            } else {
+                // The check read exactly this referendum's lock.
+                assert_eq!(
+                    outcome,
+                    Err(ValidationFail::InternalError(
+                        "retained governance owner differs from its key".into()
+                    ))
+                );
+            }
+        }
+    }
 }

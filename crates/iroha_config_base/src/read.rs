@@ -466,10 +466,13 @@ impl ConfigReader {
             }
             emitter.emit(report);
         }
-        // looking for unknown parameters
-        for source in &self.sources {
-            let unknown_parameters = source.find_unknown(self.existing_parameters.iter());
-            if !unknown_parameters.is_empty() {
+        if !self.sources.is_empty() {
+            let known = toml::ParamTree::from(&self.existing_parameters);
+            for source in &self.sources {
+                let unknown_parameters = known.find_unknown(source.table());
+                if unknown_parameters.is_empty() {
+                    continue;
+                }
                 let mut report = Report::new(Error::UnknownParameters);
                 for i in unknown_parameters {
                     report = report.attach(UnknownParameter::new(i));

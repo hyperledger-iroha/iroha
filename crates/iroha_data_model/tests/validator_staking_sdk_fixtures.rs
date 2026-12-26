@@ -508,10 +508,9 @@ fn pq_epoch_records(
     }
 }
 
-/// Delegation terms at the full `u64` capacity, which no JavaScript number represents.
+/// Commission-only opt-in with descriptive metadata.
 fn delegation_metadata() -> Metadata {
     let mut metadata = Metadata::default();
-    metadata.insert(DelegationTerms::LIMIT.parse().unwrap(), u64::MAX);
     metadata.insert(DelegationTerms::COMMISSION.parse().unwrap(), 525_u32);
     metadata.insert("purpose".parse().unwrap(), "sdk-fixture");
     metadata
@@ -913,7 +912,6 @@ fn instruction_rows_sign_the_exact_prepared_plans() {
     assert_eq!(
         DelegationTerms::read(register.metadata()).unwrap(),
         Some(DelegationTerms {
-            limit_xor_minor: u64::MAX,
             commission_bps: 525,
         })
     );

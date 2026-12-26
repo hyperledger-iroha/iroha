@@ -56,6 +56,7 @@ macro_rules! makoto_typed_payload_instructions {
     $cb!(iroha_data_model::isi::kaigi_session::ClaimKaigiUsageV1, "iroha.kaigi.usage.claim.v1", true, "crate::isi::kaigi_session::ClaimKaigiUsageV1");
     $cb!(iroha_data_model::isi::kaigi_session::RefundKaigiUsageV1, "iroha.kaigi.usage.refund.v1", true, "crate::isi::kaigi_session::RefundKaigiUsageV1");
     $cb!(iroha_data_model::isi::kaigi_session::PruneKaigiV1, "iroha.kaigi.prune.v1", true, "crate::isi::kaigi_session::PruneKaigiV1");
+    $cb!(iroha_data_model::isi::citizen_referendum::CreateCitizenReferendumV1, "iroha.governance.citizen_referendum.create.v1", true, "crate::isi::citizen_referendum::CreateCitizenReferendumV1");
     $cb!(iroha_data_model::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1, "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1", true, "crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1");
     $cb!(iroha_data_model::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1, "iroha.governance.parliament.anonymous.attempt.create.v1", true, "crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1");
     $cb!(iroha_data_model::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1, "iroha.governance.parliament.anonymous.transition.submit.v1", true, "crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1");

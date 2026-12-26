@@ -41,7 +41,7 @@ class UpgradeInstruction private constructor(
     companion object {
         @JvmStatic
         fun fromArguments(arguments: Map<String, String>): UpgradeInstruction {
-            val encoded = require(arguments, "bytecode")
+            val encoded = arguments.requiredArgument("bytecode")
             val decoded = try {
                 Base64.decode(encoded)
             } catch (ex: IllegalArgumentException) {
@@ -51,12 +51,6 @@ class UpgradeInstruction private constructor(
                 bytecode = decoded,
                 arguments = LinkedHashMap(arguments),
             )
-        }
-
-        private fun require(arguments: Map<String, String>, key: String): String {
-            val value = arguments[key]
-            require(!value.isNullOrBlank()) { "Instruction argument '$key' is required" }
-            return value
         }
     }
 }

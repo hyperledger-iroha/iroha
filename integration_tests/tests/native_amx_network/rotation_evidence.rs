@@ -509,7 +509,7 @@ fn pending_dispatch_requires_both_hashes_of_the_sole_original_attempt() -> Resul
     Ok(())
 }
 
-fn pending_carrier(
+pub(super) fn pending_carrier(
     exchange: &amx::Exchange,
     tx: [u8; 32],
     kind: PendingKind,
@@ -831,7 +831,7 @@ pub(super) fn native_carrier_fee(
 pub(super) fn rejected_replay(
     exchange: &amx::Exchange,
     original: &SignedTransaction,
-) -> Result<()> {
+) -> Result<amx::CarrierReceipt> {
     let root = &exchange.roots[2];
     let client = root.client(&amx::relay(2));
     let account = client.account_client();
@@ -850,6 +850,7 @@ pub(super) fn rejected_replay(
         replay.hash() != original.hash(),
         "replay control needs its separately signed carrier"
     );
+    let wire = Hash::new(replay.encode_wire_v1()?);
     exchange.runtime.block_on(async {
         account.submit_transaction(&replay).await?;
         let mut verifier = root.verifier()?;
@@ -869,6 +870,8 @@ pub(super) fn rejected_replay(
                 for (index, entry) in block.block().network_entrypoints().enumerate() {
                     let TransactionEntrypoint::External(signed) = entry else { continue; };
                     if signed.hash() != replay.hash() { continue; }
+                    ensure!(Hash::new(signed.encode_wire_v1()?) == wire,
+                        "the rejected replay must retain its complete signed authorization");
                     let evidence = amx::proofs::evidence(block.block(), index.try_into()?)?;
                     block.verify_transaction_execution(&root.network.network_id(), &evidence)?;
                     let error = evidence.output.result().as_ref().err().ok_or_else(|| eyre!("already settled old decision was applied again"))?;
@@ -888,7 +891,11 @@ pub(super) fn rejected_replay(
                     let fee = evidence.output.result().nexus_fee_receipt().ok_or_else(|| eyre!("replay fee receipt absent"))?;
                     fee.validate_for_network_input(&evidence.entrypoint, at).map_err(|error| eyre!(error))?;
                     ensure!(fee.fee_amount == expected_fee && fee.fee_asset_id == amx::fee_asset());
-                    return bank_scan_result(deadline, root.index, ());
+                    return bank_scan_result(deadline, root.index, amx::CarrierReceipt {
+                        height: at,
+                        hash: signed.hash(),
+                        wire,
+                    });
                 }
             }
             ensure!(tokio::time::Instant::now() < deadline, "original replay outcome remains unresolved");

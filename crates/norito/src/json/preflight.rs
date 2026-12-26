@@ -390,6 +390,8 @@ enum Container {
 #[derive(Clone, Copy, Debug)]
 struct Frame {
     kind: Container,
+    // Counts are consumed in opening order but become known in closing order.
+    count_slot: u8,
     value_start: usize,
     entries: usize,
 }
@@ -397,10 +399,17 @@ struct Frame {
 impl Frame {
     const EMPTY: Self = Self {
         kind: Container::Array,
+        count_slot: 0,
         value_start: 0,
         entries: 0,
     };
 }
+
+// Cover every level of a deeply nested value without input-sized scratch.
+// u8::MAX marks all containers beyond the window and fits in Frame's padding.
+pub(super) const COUNT_SLOTS: usize = 64;
+const _: () =
+    assert!(COUNT_SLOTS >= MAX_JSON_VALUE_NESTING_DEPTH && COUNT_SLOTS <= u8::MAX as usize);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanMode {
@@ -541,6 +550,7 @@ impl<'a> Scanner<'a> {
         match self.peek() {
             Some(open @ (b'{' | b'[')) => {
                 self.offset += 1;
+                let ordinal = self.profile.arrays + self.profile.objects;
                 let kind = if open == b'{' {
                     self.profile.objects = self.checked_add(self.profile.objects, 1)?;
                     Container::Object
@@ -550,6 +560,7 @@ impl<'a> Scanner<'a> {
                 };
                 return self.push_frame(Frame {
                     kind,
+                    count_slot: u8::try_from(ordinal).unwrap_or(u8::MAX),
                     value_start,
                     entries: 0,
                 });
@@ -588,9 +599,12 @@ impl<'a> Scanner<'a> {
         self.profile.value_span_bytes = self.checked_add(self.profile.value_span_bytes, span)?;
         Ok(())
     }
-    fn close_container(&mut self) -> Result<(), JsonPreflightError> {
+    fn close_container(&mut self, counts: &mut [usize]) -> Result<(), JsonPreflightError> {
         let frame = self.frames[self.frame_len - 1];
         self.frame_len -= 1;
+        if let Some(slot) = counts.get_mut(usize::from(frame.count_slot)) {
+            *slot = frame.entries;
+        }
         self.profile.max_container_entries = self.profile.max_container_entries.max(frame.entries);
         if frame.kind == Container::Object {
             let nodes = crate::core::owned_btree_node_count_upper_bound(frame.entries)
@@ -796,7 +810,11 @@ impl<'a> Scanner<'a> {
         }
         Ok(value)
     }
-    fn run(mut self, mode: ScanMode) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
+    fn run(
+        mut self,
+        mode: ScanMode,
+        counts: &mut [usize],
+    ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
         self.skip_whitespace();
         self.start_value()?;
         // The top frame is always between entries. Starting a nested value
@@ -825,7 +843,7 @@ impl<'a> Scanner<'a> {
             }
             if self.peek() == Some(end) {
                 self.offset += 1;
-                self.close_container()?;
+                self.close_container(counts)?;
                 continue;
             }
 
@@ -873,7 +891,7 @@ pub fn preflight_slice(
             JsonPreflightSyntax::InvalidUtf8,
         ));
     }
-    let (mut profile, _) = Scanner::new(bytes, 0, 1, limits).run(ScanMode::Document)?;
+    let (mut profile, _) = Scanner::new(bytes, 0, 1, limits).run(ScanMode::Document, &mut [])?;
     profile.raw_bytes = bytes.len();
     Ok(profile)
 }
@@ -882,6 +900,7 @@ fn profile_prefix(
     start: usize,
     root_depth: usize,
     mode: ScanMode,
+    counts: &mut [usize],
 ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
     if root_depth == 0 || start > input.len() || !input.is_char_boundary(start) {
         return Err(JsonPreflightError::syntax(
@@ -895,21 +914,22 @@ fn profile_prefix(
         root_depth,
         JsonPreflightLimits::lexical_unbounded(),
     )
-    .run(mode)
+    .run(mode, counts)
 }
 pub(super) fn value_profile_at_depth(
     input: &str,
     start: usize,
     root_depth: usize,
+    counts: &mut [usize],
 ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
-    profile_prefix(input, start, root_depth, ScanMode::ValuePrefix)
+    profile_prefix(input, start, root_depth, ScanMode::ValuePrefix, counts)
 }
 pub(super) fn container_profile_at_depth(
     input: &str,
     start: usize,
     root_depth: usize,
 ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
-    profile_prefix(input, start, root_depth, ScanMode::ContainerPrefix)
+    profile_prefix(input, start, root_depth, ScanMode::ContainerPrefix, &mut [])
 }
 #[cfg(test)]
 mod tests {
@@ -1057,8 +1077,22 @@ mod tests {
         ] {
             let error = JsonPreflightError::syntax(offset, expected);
             assert_eq!(preflight_slice(input.as_bytes(), generous()), Err(error));
-            assert_eq!(value_profile_at_depth(input, 0, 1), Err(error));
+            assert_eq!(value_profile_at_depth(input, 0, 1, &mut []), Err(error));
         }
+    }
+
+    #[test]
+    fn nested_counts_follow_opening_order_and_stop_at_the_window() {
+        let input = format!(
+            r#" [{{"a":[1,2,3],"b":{{}}}},[],{}[7]] next"#,
+            "[8,9],".repeat(300)
+        );
+        let mut counts = [usize::MAX; COUNT_SLOTS];
+        let (profile, end) = value_profile_at_depth(&input, 0, 1, &mut counts).unwrap();
+        assert_eq!(&input[end..], " next");
+        assert_eq!(profile.root_container_entries(), 303);
+        assert_eq!(&counts[..5], &[303, 2, 3, 0, 0]);
+        assert!(counts[5..].iter().all(|&count| count == 2));
     }
 
     #[test]
@@ -1071,7 +1105,7 @@ mod tests {
         assert_eq!(profile.array_entries(), 2);
         assert_eq!(profile.max_nesting_depth(), 5);
         assert_eq!(
-            value_profile_at_depth(input, 2, 3).unwrap_err(),
+            value_profile_at_depth(input, 2, 3, &mut []).unwrap_err(),
             JsonPreflightError::syntax(
                 input.rfind(']').unwrap(),
                 JsonPreflightSyntax::TrailingArrayComma
@@ -1269,7 +1303,7 @@ mod tests {
     fn prefix_scan_returns_exact_value_end() {
         let input = "  {\"a\":[1]} trailing";
         let start = input.find('{').expect("object start");
-        let (_, end) = value_profile_at_depth(input, start, 1).expect("value boundary");
+        let (_, end) = value_profile_at_depth(input, start, 1, &mut []).expect("value boundary");
         assert_eq!(&input[start..end], "{\"a\":[1]}");
     }
     #[test]
