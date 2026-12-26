@@ -1,0 +1,80 @@
+name: Python SDK and localnet
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - ".github/workflows/python-checks.yml"
+      - "python/**"
+      - "scripts/test_env.py"
+      - "pytests/scripts/sdk_ci_workflow_test.py"
+      - "ci/provision_hosted_build_swap.py"
+      - "crates/iroha_torii/**"
+      - "crates/iroha_deploy/src/localnet*"
+      - "crates/iroha_deploy/src/localnet/**"
+      - "crates/iroha_kagami/src/localnet.rs"
+      - "crates/irohad/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-sdk-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Reserve build capacity and install native dependencies
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang cmake pkg-config protobuf-compiler libssl-dev libudev-dev
+          python3 -I -S ci/provision_hosted_build_swap.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: python/iroha_python/requirements-ci.lock
+      - name: Install hash-locked Python test dependencies
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all:
+          -r python/iroha_python/requirements-ci.lock
+      - name: Build the localnet and Python binding from this checkout
+        env:
+          IROHA_PYTHON_SKIP_RUNTIME_LINK: "1"
+        run: |
+          cargo build --locked -p irohad --bin iroha3d -p iroha_cli --bin iroha -p iroha_kagami --bin kagami
+          cargo build --locked -p iroha_python_rs --lib
+          install -m 755 "$CARGO_TARGET_DIR/debug/libiroha_python_rs.so" python/iroha_native/src/iroha_native/_crypto.abi3.so
+      - name: Run both Python suites on a disposable four-validator network
+        env:
+          IROHA_TORII_URL: http://127.0.0.1:8080
+          PYTHONPATH: ${{ github.workspace }}/python/iroha_native/src
+          PYTHON_BIN: python
+          SKIP_LINT: "1"
+          SKIP_FIXTURES: "1"
+        run: |
+          set -euo pipefail
+          network="$RUNNER_TEMP/python-sdk-network"
+          trap 'python scripts/test_env.py cleanup --out-dir "$network"' EXIT
+          python scripts/test_env.py setup --out-dir "$network"
+          bash python/iroha_python/scripts/run_checks.sh
