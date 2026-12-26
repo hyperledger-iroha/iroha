@@ -643,7 +643,7 @@ echo "[sorafs-fixtures] running SF1 vector parity (Node)"
 node scripts/check_sf1_vectors.mjs
 
 echo "[sorafs-fixtures] running 1 GiB chunker regression (Rust)"
-cargo test --locked -p sorafs_chunker --test one_gib -- --ignored
+cargo test --locked -p sorafs_chunker --features dev-tools --test one_gib -- --ignored
 
 require_fixture_tool go "1 GiB Go regression"
 echo "[sorafs-fixtures] running 1 GiB chunker regression (Go)"
