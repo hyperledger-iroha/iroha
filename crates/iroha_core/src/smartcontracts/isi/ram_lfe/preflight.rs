@@ -81,7 +81,7 @@ pub struct PendingReceipt {
 }
 
 /// Paired receipt and opening awaiting execution, opening, phone and PRF proofs.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PendingPhoneClaim {
     /// Public inputs for the execution proof.
     pub execution: PendingReceipt,

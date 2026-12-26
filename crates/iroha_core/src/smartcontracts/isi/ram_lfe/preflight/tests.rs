@@ -256,8 +256,9 @@ fn paired_claim_binds_opening_requester_output_and_lifetime_count() {
     let mut fixture = Fixture::new(RamLfeReplayDomainV1::IdentifierClaim);
     assert!(matches!(fixture.execution(), Err(Error::WrongContext)));
     let pending = fixture.claim().unwrap();
+    let snapshot = pending;
     assert_eq!(
-        pending.execution.receipt,
+        snapshot.execution.receipt,
         fixture.receipt.commitment().unwrap()
     );
     assert_eq!(pending.opening, fixture.opening.commitment().unwrap());
