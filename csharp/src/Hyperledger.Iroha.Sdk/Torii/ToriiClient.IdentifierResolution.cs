@@ -4,7 +4,11 @@ namespace Hyperledger.Iroha.Torii;
 
 public sealed partial class ToriiClient
 {
-    /// <summary>Resolves an identifier with exact-network canonical account authentication.</summary>
+    /// <summary>Posts an encrypted identifier request with exact-network account authentication.</summary>
+    /// <remarks>
+    /// The current Torii owner route accepts prepare and claim requests with
+    /// normalized input and a nonce. It rejects this encrypted envelope.
+    /// </remarks>
     public async Task<ToriiIdentifierResolveResponse> ResolveIdentifierAsync(
         ToriiIdentifierResolveRequest request,
         CancellationToken cancellationToken = default)

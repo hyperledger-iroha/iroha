@@ -1023,7 +1023,7 @@ fn sample_bounded_error_into_v1<R: MaskedRelaxedRandomSourceV1>(
     Ok(())
 }
 #[cfg(test)]
-fn negacyclic_multiply_signed_rhs_two_limb_v1(
+pub(in crate::vega::zk_ams::mkhe) fn negacyclic_multiply_signed_rhs_two_limb_v1(
     left: &mut [u64],
     right: &mut [u64],
     signed_right: &[i64],
@@ -3584,7 +3584,8 @@ fn streaming_collective_ciphertext_manifest_digest_v1(
     }
     Ok(hash.finalize())
 }
-/// Parent-private borrowed core with one synchronous pre-publication hook.
+/// Persist the opening synchronously before publication. The callback receives
+/// only borrowed opening material and has no access to the CAS writer.
 /// The public wrapper below still owns and erases the packed plaintext.
 #[cfg(test)]
 fn encrypt_zk_ams_mkhe_collective_packed_streaming_borrowed_with_prepublication_v1<
@@ -3607,14 +3608,7 @@ where
     K: ZkAmsMkheDirectObjectReadAtProviderV1 + ?Sized,
     P: ZkAmsMkheDirectObjectCasPublicationV1 + ?Sized,
     Prepare: FnOnce() -> Result<F, ZkAmsMkheErrorV1>,
-    F: FnOnce(
-        &mut P,
-        &[[u8; 32]],
-        &[i64],
-        &[i64],
-        &[i64],
-        &[u8; 32],
-    ) -> Result<(), ZkAmsMkheErrorV1>,
+    F: FnOnce(&[[u8; 32]], &[i64], &[i64], &[i64], &[u8; 32]) -> Result<(), ZkAmsMkheErrorV1>,
 {
     let profile = release_profile_v1();
     authority.validate_release_v1()?;
@@ -3663,7 +3657,6 @@ where
         // the established no-local-allocation-after-entropy invariant remains
         // intact. Output publication cannot begin until this call succeeds.
         before_output_publication(
-            ciphertext_publisher,
             active.kernel.canonical_plaintext,
             active.kernel.ephemeral.as_slice(),
             active.kernel.error_zero.as_slice(),
@@ -3714,20 +3707,9 @@ where
         random,
         key_provider,
         ciphertext_publisher,
-        || Ok(|_: &mut P, _: &[[u8; 32]], _: &[i64], _: &[i64], _: &[i64], _: &[u8; 32]| Ok(())),
+        || Ok(|_: &[[u8; 32]], _: &[i64], _: &[i64], _: &[i64], _: &[u8; 32]| Ok(())),
     )
 }
-// This additive 38-to-40-limb arithmetic child is private and non-authorizing.
-// Its compiled V1 coordinator proves the pre-entropy callback chronology, but
-// the production/Phase-23 owner, source adapter, and release gates remain
-// false.
-#[cfg(test)]
-#[path = "incremental_source_rns_native_basis_extension_v2.rs"]
-mod incremental_source_rns_native_basis_extension_v2;
-// This private child consumes the genuine basis-extension tails into exact
-// CAS publication receipts, an inhabited V1 callback coordinator, and a typed
-// existing-reader contract. The live Phase-23 owner, provider integration,
-// resource evidence, readiness, and release gates remain unavailable.
 /// A source snapshot retaining the original opening material and its one
 /// proof-session budget. No blanket implementation exists: a concrete source
 /// adapter must keep both owners together for the entire verifier lineage.
@@ -3744,17 +3726,12 @@ pub(super) trait RnsNativeOriginalBudgetedSourceV1:
     >;
 }
 
-#[path = "incremental_source_rns_native_tail_publication_v2.rs"]
-mod incremental_source_rns_native_tail_publication_v2;
+#[path = "incremental_source_rns_native_publication.rs"]
+mod incremental_source_rns_native_publication;
 #[cfg(test)]
-pub(in crate::vega::zk_ams::mkhe) use incremental_source_rns_native_tail_publication_v2::{
+pub(in crate::vega::zk_ams::mkhe) use incremental_source_rns_native_publication::{
     RnsNativeClaimedDirectNumericOriginV2, RnsNativeQpcsCompositeAuthorityV2,
 };
-// This V2 assembler is deliberately private and non-authorizing. Its live
-// owner/provider/reader adapters remain uninhabited and every integration,
-// readiness, and release flag stays false.
-#[path = "incremental_source_rns_native_publication_assembler_v2.rs"]
-mod incremental_source_rns_native_publication_assembler_v2;
 // Compile the private source owner and its tests with the canonical crypto
 // spool dependency; this does not change any proof/release admission gate.
 #[path = "incremental_source_phase23.rs"]

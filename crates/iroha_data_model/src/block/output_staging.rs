@@ -126,7 +126,9 @@ impl<'a> Rows<'a> {
         }
         Some(Fields {
             outputs: Column::<false> { slots },
-            output_merkle: OutputFieldRef(output_merkle),
+            // The checksum and final wire hash traverse the same immutable
+            // tree. Validate its cache once before either pass borrows it.
+            output_merkle: output_merkle.checked_wire_payload().ok()?,
             committed_fragment_count: *committed_fragment_count,
             fastpq_transcripts: Column::<true> { slots },
             axt_envelopes: OutputFieldRef(axt_envelopes),
@@ -177,9 +179,9 @@ impl<const MAP: bool> SerializePayload for Column<'_, MAP> {
 
 /// Same seven wire fields as BlockResult. Local lifecycle custody stays on the result.
 #[derive(Encode)]
-struct Fields<'a> {
+struct Fields<'a, M: SerializePayload> {
     outputs: Column<'a, false>,
-    output_merkle: OutputFieldRef<'a, MerkleTree<ExecutionOutputV1>>,
+    output_merkle: M,
     committed_fragment_count: u64,
     fastpq_transcripts: Column<'a, true>,
     axt_envelopes: OutputFieldRef<'a, Vec<crate::nexus::AxtEnvelopeRecord>>,

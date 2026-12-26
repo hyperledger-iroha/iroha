@@ -72,23 +72,11 @@ def _identifier_u64(value: Any, context: str) -> bytes:
 
 
 def _identifier_unsigned_integer(value: Any, context: str) -> int:
-    if isinstance(value, bool):
+    if type(value) is not int:
         raise TypeError(f"{context} must be a non-negative integer")
-    if isinstance(value, int):
-        integer = value
-    elif isinstance(value, str) and value.isdigit():
-        integer = int(value, 10)
-    else:
-        raise TypeError(f"{context} must be a non-negative integer")
-    if integer < 0:
+    if value < 0:
         raise ValueError(f"{context} must be a non-negative integer")
-    return integer
-
-
-def _identifier_string(value: Any, context: str) -> bytes:
-    text = _require_non_empty_string(value, context)
-    data = text.encode("utf-8")
-    return _identifier_compact_length(len(data)) + data
+    return value
 
 
 def _identifier_exact_string(value: Any, context: str) -> bytes:
@@ -111,15 +99,6 @@ def _identifier_raw_byte_vec(payload: Union[bytes, bytearray, memoryview]) -> by
     return len(data).to_bytes(8, "little") + data
 
 
-def _identifier_network_id_payload(raw: Any) -> bytes:
-    value = _require_exact_non_empty_string(raw, "payload.network_id")
-    if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
-        raise ValueError("payload.network_id must be an exact 32-byte lowercase hex literal")
-    if int(value[-1], 16) % 2 == 0:
-        raise ValueError("payload.network_id must be a marked genesis hash")
-    return bytes.fromhex(value)
-
-
 def _identifier_policy_id_payload(raw: Any) -> bytes:
     value = _require_exact_non_empty_string(raw, "payload.policy_id")
     parts = value.split("#", 1)
@@ -131,51 +110,28 @@ def _identifier_policy_id_payload(raw: Any) -> bytes:
         raise ValueError("payload.policy_id.rule must not contain surrounding whitespace")
     return b"".join(
         (
-            _identifier_sized_field(_identifier_string(parts[0], "payload.policy_id.kind")),
-            _identifier_sized_field(_identifier_string(parts[1], "payload.policy_id.rule")),
+            _identifier_sized_field(_identifier_exact_string(parts[0], "payload.policy_id.kind")),
+            _identifier_sized_field(_identifier_exact_string(parts[1], "payload.policy_id.rule")),
         )
     )
 
 
 def _identifier_hash_bytes(raw: Any, context: str) -> bytes:
     value = _require_exact_non_empty_string(raw, context)
-    body = value
-    if body.lower().startswith("hash:"):
-        body = body[5:]
-    if body.startswith(("0x", "0X")):
-        body = body[2:]
-    if "#" in body:
-        body = body.split("#", 1)[0]
-    if len(body) != 64:
-        raise ValueError(f"{context} must contain 32 bytes")
-    try:
-        return bytes.fromhex(body)
-    except ValueError as exc:
-        raise ValueError(f"{context} contains non-hex characters") from exc
+    if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        raise ValueError(f"{context} must be an exact 32-byte lowercase hex literal")
+    if int(value[-1], 16) % 2 == 0:
+        raise ValueError(f"{context} must be a marked hash")
+    return bytes.fromhex(value)
 
 
-def _identifier_hex_bytes(raw: Any, context: str) -> bytes:
-    value = _require_non_empty_string(raw, context)
-    body = value.strip()
-    if body.startswith(("0x", "0X")):
-        body = body[2:]
-    if len(body) % 2 != 0:
-        raise ValueError(f"{context} must contain an even number of hex characters")
-    try:
-        return bytes.fromhex(body)
-    except ValueError as exc:
-        raise ValueError(f"{context} contains non-hex characters") from exc
-
-
-def _identifier_exact_hex_bytes(raw: Any, context: str) -> bytes:
+def _identifier_signature_bytes(raw: Any, context: str, *, uppercase: bool) -> bytes:
     value = _require_exact_non_empty_string(raw, context)
-    body = value[2:] if value.startswith(("0x", "0X")) else value
-    if len(body) % 2 != 0:
-        raise ValueError(f"{context} must contain an even number of hex characters")
-    try:
-        return bytes.fromhex(body)
-    except ValueError as exc:
-        raise ValueError(f"{context} contains non-hex characters") from exc
+    digits = "0123456789ABCDEF" if uppercase else "0123456789abcdef"
+    if len(value) % 2 or any(character not in digits for character in value):
+        case = "uppercase" if uppercase else "lowercase"
+        raise ValueError(f"{context} must be an exact {case} hex signature")
+    return bytes.fromhex(value)
 
 
 def _identifier_exact_tag(raw: Any, context: str) -> str:
@@ -219,30 +175,23 @@ def _identifier_program_id_payload(raw: Any, context: str) -> bytes:
 
 def _identifier_prefixed_hash_payload(raw: Any, prefix: str, context: str) -> bytes:
     value = _require_exact_non_empty_string(raw, context)
-    body = value[len(prefix) :] if value.lower().startswith(prefix) else value
-    digest = _identifier_hash_bytes(body, context)
-    return _identifier_compact_length(len(digest)) + digest
-
-
-def _identifier_uaid_payload(raw: Any, context: str) -> bytes:
-    value = _require_exact_non_empty_string(raw, context)
-    prefix = "uaid:"
-    body = value[len(prefix) :] if value.startswith(prefix) else ""
-    if (
-        len(body) != 64
-        or any(character not in "0123456789abcdef" for character in body)
-    ):
-        raise ValueError(
-            f"{context} must be an exact canonical uaid:<64 lowercase hex> literal"
-        )
-    if int(body[-1], 16) % 2 == 0:
-        raise ValueError(f"{context} must have least significant bit set to 1")
-    digest = bytes.fromhex(body)
+    if not value.startswith(prefix):
+        raise ValueError(f"{context} requires the exact {prefix} prefix")
+    digest = _identifier_hash_bytes(value[len(prefix):], context)
     return _identifier_compact_length(len(digest)) + digest
 
 
 def _identifier_execution_payload(execution: Any) -> bytes:
-    record = _require_mapping(execution, "payload.execution")
+    record = _receipt_fields(
+        execution,
+        "payload.execution",
+        {
+            "program_id", "program_digest", "backend", "verification_mode",
+            "input_ciphertext_hash", "output_ciphertext_hash", "parameter_digest",
+            "evaluation_key_digest", "output_hash", "associated_data_hash", "executed_at_ms",
+        },
+        ("expires_at_ms",),
+    )
     return b"".join(
         (
             _identifier_sized_field(
@@ -307,7 +256,15 @@ def _identifier_execution_payload(execution: Any) -> bytes:
 
 
 def _identifier_output_opening_payload(payload: Any) -> bytes:
-    record = _require_mapping(payload, "payload.opening.payload")
+    record = _receipt_fields(
+        payload,
+        "payload.opening.payload",
+        {
+            "program_id", "input_ciphertext_hash", "output_ciphertext_hash",
+            "parameter_digest", "evaluation_key_digest", "opened_output_hash", "opened_at_ms",
+        },
+        ("expires_at_ms",),
+    )
     return b"".join(
         (
             _identifier_sized_field(
@@ -356,14 +313,14 @@ def _identifier_output_opening_payload(payload: Any) -> bytes:
 
 
 def _identifier_output_opening(opening: Any) -> bytes:
-    record = _require_mapping(opening, "payload.opening")
+    record = _receipt_fields(opening, "payload.opening", {"payload", "signature"})
     return b"".join(
         (
             _identifier_sized_field(_identifier_output_opening_payload(record.get("payload"))),
             _identifier_sized_field(
                 _identifier_byte_vec(
-                    _identifier_exact_hex_bytes(
-                        record.get("signature"), "payload.opening.signature"
+                    _identifier_signature_bytes(
+                        record.get("signature"), "payload.opening.signature", uppercase=False
                     )
                 )
             ),
@@ -393,19 +350,15 @@ def _identifier_normalize_attestation(attestation: Any) -> Dict[str, Any]:
         record.get("kind"), "identifier receipt attestation.kind"
     )
     if kind == "signed":
-        if record.get("proof_backend") is not None or record.get("proof_b64") is not None:
-            raise ValueError(
-                "identifier receipt attestation signed attestation must not include proof fields"
-            )
-        signature = _identifier_exact_hex_bytes(
-            record.get("signature"), "identifier receipt attestation.signature"
+        if set(record) != {"kind", "signature"}:
+            raise ValueError("signed attestation requires exactly kind and signature")
+        _identifier_signature_bytes(
+            record["signature"], "identifier receipt attestation.signature", uppercase=True
         )
-        return {"kind": "signed", "signature": signature.hex().upper()}
+        return {"kind": "signed", "signature": record["signature"]}
     if kind == "proof":
-        if record.get("signature") is not None:
-            raise ValueError(
-                "identifier receipt attestation proof attestation must not include signature"
-            )
+        if set(record) != {"kind", "proof_backend", "proof_b64"}:
+            raise ValueError("proof attestation requires exactly kind, proof_backend and proof_b64")
         proof_backend = _require_exact_non_empty_string(
             record.get("proof_backend"),
             "identifier receipt attestation.proof_backend",
@@ -428,9 +381,11 @@ def _identifier_proof_box_payload(attestation: Mapping[str, Any]) -> bytes:
         )
     except binascii.Error as exc:
         raise ValueError("attestation.proof_b64 must be valid base64") from exc
+    if base64.b64encode(proof).decode("ascii") != attestation["proof_b64"]:
+        raise ValueError("attestation.proof_b64 must be canonical standard base64")
     return b"".join(
         (
-            _identifier_sized_field(_identifier_string(proof_backend, "attestation.proof_backend")),
+            _identifier_sized_field(_identifier_exact_string(proof_backend, "attestation.proof_backend")),
             _identifier_sized_field(_identifier_raw_byte_vec(proof)),
         )
     )
@@ -482,11 +437,7 @@ def _identifier_decode_public_key(value: Any, context: str) -> Tuple[str, bytes]
         algorithm = _IDENTIFIER_PUBLIC_KEY_MULTICODEC[code]
     except KeyError as exc:
         raise ValueError(f"{context} uses unsupported multihash code 0x{code:x}") from exc
-    if (
-        prefixed_algorithm
-        and prefixed_algorithm != algorithm
-        and not (prefixed_algorithm == "mldsa" and algorithm == "ml-dsa")
-    ):
+    if prefixed_algorithm and prefixed_algorithm != algorithm:
         raise ValueError(f"{context} algorithm prefix does not match the multihash payload")
     return algorithm, payload
 
@@ -497,13 +448,19 @@ def _require_mapping(value: Any, context: str) -> Mapping[str, Any]:
     return value
 
 
-def _require_non_empty_string(value: Any, context: str) -> str:
-    if not isinstance(value, str):
-        raise TypeError(f"{context} must be a string")
-    stripped = value.strip()
-    if not stripped:
-        raise ValueError(f"{context} must be a non-empty string")
-    return stripped
+def _receipt_fields(
+    value: Any,
+    context: str,
+    required: set[str],
+    optional: tuple[str, ...] = (),
+) -> Mapping[str, Any]:
+    record = _require_mapping(value, context)
+    if not required.issubset(record) or set(record).difference(required, optional):
+        raise ValueError(f"{context} must contain exactly the current receipt fields")
+    for field in optional:
+        if field in record and record[field] is None:
+            raise ValueError(f"{context}.{field} must be omitted when absent")
+    return record
 
 
 def encode_identifier_resolution_receipt_payload(
@@ -517,10 +474,19 @@ def encode_identifier_resolution_receipt_payload(
     characters. It is the first Norito field, as in the shared Rust/SDK vectors.
     """
 
-    record = _require_mapping(payload, "identifier resolution payload")
+    record = _receipt_fields(
+        payload,
+        "identifier resolution payload",
+        {
+            "network_id", "policy_id", "execution", "opening",
+            "opaque_id", "receipt_hash", "uaid", "account_id",
+        },
+    )
     return b"".join(
         (
-            _identifier_sized_field(_identifier_network_id_payload(record.get("network_id"))),
+            _identifier_sized_field(
+                _identifier_hash_bytes(record.get("network_id"), "payload.network_id")
+            ),
             _identifier_sized_field(_identifier_policy_id_payload(record.get("policy_id"))),
             _identifier_sized_field(_identifier_execution_payload(record.get("execution"))),
             _identifier_sized_field(_identifier_output_opening(record.get("opening"))),
@@ -533,7 +499,7 @@ def encode_identifier_resolution_receipt_payload(
                 _identifier_hash_bytes(record.get("receipt_hash"), "payload.receipt_hash")
             ),
             _identifier_sized_field(
-                _identifier_uaid_payload(record.get("uaid"), "payload.uaid")
+                _identifier_prefixed_hash_payload(record.get("uaid"), "uaid:", "payload.uaid")
             ),
             _identifier_sized_field(
                 _identifier_account_id_payload(record.get("account_id"), decode_i105)
@@ -548,9 +514,7 @@ def encode_identifier_resolution_receipt_attestation(attestation: Mapping[str, A
     normalized = _identifier_normalize_attestation(attestation)
     if normalized["kind"] == "signed":
         return _identifier_u32(0, "attestation.kind") + _identifier_sized_field(
-            _identifier_byte_vec(
-                _identifier_hex_bytes(normalized["signature"], "attestation.signature")
-            )
+            _identifier_byte_vec(bytes.fromhex(normalized["signature"]))
         )
     return _identifier_u32(1, "attestation.kind") + _identifier_sized_field(
         _identifier_proof_box_payload(normalized)
@@ -575,11 +539,14 @@ def verify_identifier_resolution_receipt(
     """Verify the ML-DSA-87 resolver signature with a trusted policy summary.
 
     This authenticates the full compact payload. Callers must separately verify
-    the opening, any phone attestation, current policy and expiry. Proof
-    attestations require an external verifier bound to the proof backend.
+    the intended network, opening, any phone attestation, current policy and
+    expiry. The resolver verifier rejects all proof attestations.
     """
 
-    receipt_record = _require_mapping(receipt, "identifier resolution receipt")
+    receipt_record = _receipt_fields(
+        receipt, "identifier resolution receipt", {"payload", "attestation"},
+        ("phone_retail_canonicality",),
+    )
     payload = _require_mapping(
         receipt_record.get("payload"), "identifier resolution receipt.payload"
     )
@@ -605,7 +572,7 @@ def verify_identifier_resolution_receipt(
         payload,
         decode_i105=decode_i105,
     )
-    signature = _identifier_hex_bytes(attestation["signature"], "receipt.attestation.signature")
+    signature = bytes.fromhex(attestation["signature"])
     execution = payload["execution"]
     opening = payload["opening"]
     program_id = policy.get("program_id")
@@ -618,7 +585,7 @@ def verify_identifier_resolution_receipt(
         or execution["verification_mode"] != "signed"
         or execution["program_id"] != program_id
         or opening["payload"]["program_id"] != program_id
-        or len(_identifier_exact_hex_bytes(opening["signature"], "payload.opening.signature")) != 4627
+        or len(opening["signature"]) != 2 * 4627
         or len(signature) != 4627
     ):
         return False

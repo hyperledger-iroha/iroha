@@ -39,6 +39,23 @@ response and checks the network, beneficiary and original opening. The ledger
 verifies signatures, live permissions and expiry. Use
 `get_identifier_claim_by_receipt` to read the persisted binding after commitment.
 
+## RAM-LFE V1 statement commitments
+
+`iroha_python.ram_lfe_statement_commitments_v1` takes exact canonical Norito
+frames for `RamLfePolicyV1`, `RamLfeExecutionContextV1`, `RamLfeReceiptV1` and
+`RamLfeOpeningV1`. Pass the policy from authenticated State. Supply the
+context, beneficiary, associated data, input ciphertext and expiry from the
+original request, independently of the receipt. The authenticated requester
+and beneficiary use the selected chain discriminant. Set `max_payload_bytes`
+to bound the combined size of the four frames, both UTF-8 account strings,
+associated data and input ciphertext before decoding. The SDK checks these
+bindings and the exclusive expiry against `now_ms` before returning the
+receipt and opening commitments as two 48-byte values.
+
+These commitments identify the public statements. They cannot establish
+private execution, decryption, replay freshness or authority to claim an
+identifier. The signed owner-response JSON above is a separate contract.
+
 ## Local contract argument verification
 
 `iroha_python.encode_contract_arguments_v1` is the exact callable from the

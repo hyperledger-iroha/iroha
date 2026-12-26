@@ -54,10 +54,11 @@ the sealed wallet's source authentication through a new FRI composition.
 
 The [line study](line/README.md) uses `--line-study` to reduce both
 points to one 23-variable evaluation of the original coefficient table.
-The prover checks the reduction against a complete private coset in
-each original tree. The recipient and both recursive parents still use
-FRI. The [phase model](phases/README.md) describes the conditional
-privacy result for the three contributions.
+A two-round masked sumcheck reduces that value and a degree test to
+one linear query. The private check streams all 64 cosets per tree with
+no Merkle paths. Both parent verifiers and the recipient still need FRI.
+The [phase model](phases/README.md) describes the conditional privacy
+result for the three contributions.
 
 The [rank-two study](rank-two/README.md) uses `--rank-two-study` to
 verify the masked two-point calculation inside both parents. Its

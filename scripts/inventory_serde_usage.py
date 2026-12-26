@@ -5,6 +5,9 @@ Inventory serde/serde_json usage across the workspace.
 The script scans Rust sources and Cargo manifests for serde identifiers and
 emits JSON and/or Markdown summaries. Production hits are flagged so the
 Norito-only policy stays enforceable.
+
+Requires Python 3.11+ and the local checkout. No environment settings are
+needed. Reports go to stdout unless --json or --md selects a file to replace.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import datetime as dt
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Iterable, List, Sequence
 
@@ -138,26 +142,19 @@ def scope_allows_serde(scope: str) -> bool:
     return scope in {"test", "bench", "example", "fuzz", "integration", "docs", "tool", "sdk", "swift"}
 
 
-def iter_rust_files(root: Path) -> Iterable[Path]:
+def _workspace_files(root: Path, pattern: str) -> Iterable[Path]:
     for base in SEARCH_ROOTS:
-        base_path = root / base
-        if not base_path.exists():
-            continue
-        for path in base_path.rglob("*.rs"):
-            if any(part in SKIP_DIRS for part in path.parts):
-                continue
-            yield path
+        for path in (root / base).rglob(pattern):
+            if SKIP_DIRS.isdisjoint(path.parts):
+                yield path
+
+
+def iter_rust_files(root: Path) -> Iterable[Path]:
+    yield from _workspace_files(root, "*.rs")
 
 
 def iter_cargo_tomls(root: Path) -> Iterable[Path]:
-    for base in SEARCH_ROOTS:
-        base_path = root / base
-        if not base_path.exists():
-            continue
-        for path in base_path.rglob("Cargo.toml"):
-            if any(part in SKIP_DIRS for part in path.parts):
-                continue
-            yield path
+    yield from _workspace_files(root, "Cargo.toml")
     root_manifest = root / "Cargo.toml"
     if root_manifest.exists():
         yield root_manifest
@@ -175,96 +172,69 @@ def dependency_role(section: str) -> str:
     return section or "unknown"
 
 
-def scan_rust_file(path: Path, allowlist: Sequence[str]) -> List[Match]:
-    rel_path = path.relative_to(REPO_ROOT)
-    scope = classify_scope(rel_path)
-    allowlisted = is_allowlisted(rel_path, allowlist)
+def _content_lines(path: Path, comment: str) -> Iterable[tuple[int, str]]:
+    """Skip unreadable files, blank lines and full-line comments, keeping line numbers."""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (UnicodeDecodeError, OSError):
-        return []
-    matches: List[Match] = []
+        return
     for lineno, line in enumerate(lines, start=1):
         stripped = line.strip()
-        if not stripped or stripped.startswith("//"):
-            continue
-        for kind, pattern in SOURCE_PATTERNS.items():
-            if pattern.search(line):
-                allowed = allowlisted or scope_allows_serde(scope)
-                reason = "allowed scope" if allowed else "production serde usage"
-                matches.append(
-                    Match(
-                        category="source",
-                        kind=kind,
-                        path=rel_path,
-                        line=lineno,
-                        scope=scope,
-                        allowed=allowed,
-                        reason=reason,
-                        context=stripped,
-                    )
-                )
-    return matches
+        if stripped and not stripped.startswith(comment):
+            yield lineno, stripped
+
+
+def scan_rust_file(path: Path, allowlist: Sequence[str]) -> List[Match]:
+    rel_path = path.relative_to(REPO_ROOT)
+    scope = classify_scope(rel_path)
+    allowed = is_allowlisted(rel_path, allowlist) or scope_allows_serde(scope)
+    reason = "allowed scope" if allowed else "production serde usage"
+    return [
+        Match("source", kind, rel_path, lineno, scope, allowed, reason, line)
+        for lineno, line in _content_lines(path, "//")
+        for kind, pattern in SOURCE_PATTERNS.items()
+        if pattern.search(line)
+    ]
 
 
 def scan_cargo_toml(path: Path, allowlist: Sequence[str]) -> List[Match]:
     rel_path = path.relative_to(REPO_ROOT)
     scope = classify_scope(rel_path)
     allowlisted = is_allowlisted(rel_path, allowlist)
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (UnicodeDecodeError, OSError):
-        return []
+    allowed = allowlisted or scope_allows_serde(scope)
+    feature_reason = "feature gate" if allowed else "feature enables serde"
     matches: List[Match] = []
     section = ""
-    for lineno, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if m := SECTION_RE.match(stripped):
-            section = m.group(1)
-            continue
-        if m := DEP_RE.match(stripped):
-            crate = m.group(1)
+    for lineno, line in _content_lines(path, "#"):
+        if header := SECTION_RE.match(line):
+            section = header.group(1)
+        elif dependency := DEP_RE.match(line):
             role = dependency_role(section)
-            kind = f"{role}:{crate}"
-            allowed = allowlisted or scope_allows_serde(scope) or role != "dependencies"
             if allowlisted:
                 reason = "allowlisted crate"
             elif role != "dependencies":
                 reason = f"{role} usage"
-            elif scope_allows_serde(scope):
+            elif allowed:
                 reason = "non-production scope"
             else:
                 reason = "production dependency"
             matches.append(
                 Match(
                     category="dependency",
-                    kind=kind,
+                    kind=f"{role}:{dependency.group(1)}",
                     path=rel_path,
                     line=lineno,
                     scope=scope,
-                    allowed=allowed,
+                    allowed=allowed or role != "dependencies",
                     reason=reason,
-                    context=stripped,
+                    context=line,
                 )
             )
         elif section.startswith("features"):
-            for feat in FEATURE_RE.findall(stripped):
-                allowed = allowlisted or scope_allows_serde(scope)
-                reason = "feature gate" if allowed else "feature enables serde"
-                matches.append(
-                    Match(
-                        category="feature",
-                        kind=f"feature:{feat}",
-                        path=rel_path,
-                        line=lineno,
-                        scope=scope,
-                        allowed=allowed,
-                        reason=reason,
-                        context=stripped,
-                    )
-                )
+            matches.extend(
+                Match("feature", f"feature:{feat}", rel_path, lineno, scope, allowed, feature_reason, line)
+                for feat in FEATURE_RE.findall(line)
+            )
     return matches
 
 
@@ -279,17 +249,11 @@ def collect_inventory(allowlist: Sequence[str]) -> List[Match]:
 
 
 def summarize(matches: Sequence[Match]) -> dict:
-    flagged = [m for m in matches if not m.allowed]
-    by_scope: dict[str, int] = {}
-    by_category: dict[str, int] = {}
-    for m in matches:
-        by_scope[m.scope] = by_scope.get(m.scope, 0) + 1
-        by_category[m.category] = by_category.get(m.category, 0) + 1
     return {
         "total": len(matches),
-        "flagged": len(flagged),
-        "by_scope": by_scope,
-        "by_category": by_category,
+        "flagged": sum(not m.allowed for m in matches),
+        "by_scope": dict(Counter(m.scope for m in matches)),
+        "by_category": dict(Counter(m.category for m in matches)),
     }
 
 
@@ -307,39 +271,27 @@ def write_json(path: Path, matches: Sequence[Match], allowlist: Sequence[str], c
 
 
 def write_markdown(path: Path, matches: Sequence[Match], allowlist: Sequence[str], command: str) -> None:
-    summary = summarize(matches)
     flagged = [m for m in matches if not m.allowed]
-    allowed = [m for m in matches if m.allowed]
-    allowed_by_scope: dict[str, int] = {}
-    for m in allowed:
-        allowed_by_scope[m.scope] = allowed_by_scope.get(m.scope, 0) + 1
-
-    lines: List[str] = []
-    lines.append("# Serde usage inventory")
-    lines.append("")
-    lines.append(f"_Last refreshed via `{command}`_")
-    lines.append("")
-    lines.append(
-        f"Total matches: **{summary['total']}** · Flagged (production) matches: **{summary['flagged']}**"
-    )
+    allowed_by_scope = Counter(m.scope for m in matches if m.allowed)
+    lines = [
+        "# Serde usage inventory",
+        "",
+        f"_Last refreshed via `{command}`_",
+        "",
+        f"Total matches: **{len(matches)}** · Flagged (production) matches: **{len(flagged)}**",
+    ]
     if allowlist:
         lines.append(f"Allowlist prefixes: {', '.join(allowlist)}")
     else:
         lines.append("Allowlist prefixes: _none_ (crates/norito is implicitly allowed)")
-    lines.append("")
-
-    lines.append("## Flagged hotspots")
+    lines.extend(["", "## Flagged hotspots"])
     if not flagged:
         lines.append("- None detected.")
-    else:
-        for m in flagged:
-            lines.append(
-                f"- {m.category}: {m.path}:{m.line} ({m.scope}) — {m.kind} — `{m.context}`"
-            )
-    lines.append("")
+    for m in flagged:
+        lines.append(f"- {m.category}: {m.path}:{m.line} ({m.scope}) — {m.kind} — `{m.context}`")
 
-    lines.append("## Allowed references (tests/benches/docs/dev)")
-    if not allowed:
+    lines.extend(["", "## Allowed references (tests/benches/docs/dev)"])
+    if not allowed_by_scope:
         lines.append("- None.")
     else:
         scope_summaries = ", ".join(

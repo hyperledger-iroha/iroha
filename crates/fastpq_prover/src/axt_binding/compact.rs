@@ -14,7 +14,6 @@ use crate::{
 };
 use iroha_data_model::fastpq::{
     FastpqAxtCompactArtifactV1, FastpqAxtPreProofMirrorsV1, FastpqAxtPublicMetadataV1,
-    FastpqPublicTransferStatementV1,
 };
 
 pub(super) fn prepare(
@@ -184,7 +183,7 @@ fn verification_error(error: VerificationError) -> Error {
 
 pub(super) fn verify_envelope(
     envelope: &AxtProofEnvelope,
-    finalized: Option<(&AxtFinalizedSpendAnchorV1, Option<u64>, u32)>,
+    finalized: Option<FinalizedTransfer<'_>>,
     claimed_occurrence: Option<&AxtSourceTransferOccurrenceV1>,
 ) -> Result<AxtVerifiedProof> {
     enforce_axt_fastpq_payload_limit(&envelope.proof)?;
@@ -219,20 +218,16 @@ pub(super) fn verify_envelope(
             details: "FastPQ public dsid does not match AXT binding".into(),
         });
     }
-    if let Some((anchor, _, _)) = finalized {
-        require_finalized_public_inputs_v1(
-            &PublicInputs {
-                dsid: inputs.dsid,
-                slot: inputs.slot,
-                old_root: inputs.old_root,
-                new_root: inputs.new_root,
-                perm_root: inputs.perm_root,
-                tx_set_hash: inputs.tx_set_hash,
-            },
-            anchor,
-        )?;
+    if let Some(source) = finalized {
+        require_finalized_public_inputs_v1(&inputs, source.anchor, &source.expected.public_inputs)?;
+        if &artifact.statement != source.expected {
+            return Err(Error::InvalidAxtBinding {
+                details: "FastPQ ordered transfer statement differs from the authenticated source"
+                    .into(),
+            });
+        }
     }
-    let expiry_slot = finalized.map_or(artifact.mirrors.expiry_slot, |(_, expiry, _)| expiry);
+    let expiry_slot = finalized.map_or(artifact.mirrors.expiry_slot, |source| source.expiry_slot);
     let mirrors = FastpqAxtPreProofMirrorsV1 {
         dsid: envelope.dsid,
         manifest_root: envelope.manifest_root,
@@ -249,7 +244,7 @@ pub(super) fn verify_envelope(
         &artifact.statement.transcripts,
         artifact.remote_spend_claims.as_deref().unwrap_or(&[]),
         &metadata.source_transfer_occurrences,
-        finalized.map(|(_, _, index)| index),
+        finalized.map(|source| source.source_position),
         claimed_occurrence,
     )?;
     offline_compact::verify_quantity_axt_artifact(

@@ -56,6 +56,75 @@ pub(super) struct OtherDomains {
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Name,
+        reason: "The SCCP foundation recipe names its selected TON testnet light client module.",
+        literals: &[r"iroha.sccp.light_client.ton-testnet.v2"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The Taira migration certificate signs the canonical preimage of one runtime migration authorization statement.",
+        literals: &[r"iroha:taira:runtime-migration-authorization:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Native module names for the NPoS election, Inrou watermark and staking commission additions.",
+        literals: &[
+            r"iroha.npos.election.v1",
+            r"iroha.soracloud.inrou_watermarks.v1",
+            r"iroha.staking.commission.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Module and semantic projection names used by the governed layout transition.",
+        literals: &[
+            r"iroha.runtime.governed_layouts.v1",
+            r"iroha:state:trigger-data-action:expanded-network:v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The copy program reference closure binds a migration recipe and its source and destination definition IDs.",
+        literals: &[r"compact-v1-root-bound-copy-mirror-drain"],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Exact successor instruction wire IDs for the governed layout transitions. Each selects one canonical payload decoder.",
+        literals: &[
+            r"iroha.private_settlement.certified.finalize_atomic_private_settlement.v1",
+            r"iroha.private_settlement.certified.register_atomic_private_settlement_prepare.v1",
+            r"iroha.register.scoped_filters.v1",
+            r"iroha.sccp.expanded.advance_sccp_light_client.v1",
+            r"iroha.sccp.expanded.create_parliament_governance_attempt.v1",
+            r"iroha.sccp.expanded.endorse_sccp_fast_pause.v1",
+            r"iroha.sccp.expanded.propose_sccp_route_governance.v1",
+            r"iroha.sccp.expanded.prove_sccp_forged_mint.v1",
+            r"iroha.sccp.expanded.record_sccp_message.v1",
+            r"iroha.sccp.expanded.register_smart_contract_code.v1",
+            r"iroha.sccp.expanded.report_sccp_light_client_equivocation.v1",
+            r"iroha.sccp.expanded.settle_sccp.v1",
+            r"iroha.sccp.expanded.submit_sccp_inbound_message.v1",
+            r"iroha.sccp.expanded.submit_sccp_outbound_void.v1",
+            r"iroha.soracloud.observed.advance_soracloud_rollout.v1",
+            r"iroha.soracloud.observed.clear_soracloud_inrou_replica_runtime_state.v1",
+            r"iroha.soracloud.observed.rollback_soracloud_service.v1",
+            r"iroha.soracloud.observed.set_soracloud_inrou_replica_runtime_state.v1",
+            r"iroha.soracloud.observed.withdraw_soracloud_inrou_host.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Governed keyed State service that selects AXT source receipts",
+        literals: &[r"iroha.runtime.axt.source_receipts.v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Immutable reference closure of the governed AXT receipt service",
+        literals: &[
+            r"iroha:runtime:axt:source-receipts:v1:keyed-state-ordered-effects-ordinary-write",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "Canonical codec name for a definition-owned carrier table and the immutable names of its selected kernel, host, commitment profile and catalog services.",
         literals: &[
             r"carrier:compact-v1:",
@@ -1620,6 +1689,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Record,
         reason: "Digest of a supplied alias frontier snapshot event payload; no node code computes it from State",
         literals: &[r"iroha:alias:frontier:v1|"],
+    },
+    OtherDomains {
+        usage: Use::BlockContent,
+        reason: "One successful Network input and its execution effects between two keyed State cuts in the AXT source receipt witness",
+        literals: &[r"iroha:axt:network-execution-effects:v1\0"],
     },
     OtherDomains {
         usage: Use::Record,

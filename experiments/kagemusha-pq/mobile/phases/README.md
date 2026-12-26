@@ -71,6 +71,15 @@ natural counts follow for every deterministic observation with one
 common abort value. This covers the joint view of those messages over
 a uniform list containing every base-field mask table once.
 
+[CombinedTape](CombinedTape.lean) extends this equality to the two
+additional projection rounds. At each earlier mask table, the pad permutation
+makes the complete projection tape uniform. The raw pairs may depend on the
+private table and earlier messages. They must be independent of the
+fresh pads. The proof includes one common abort value. The ordered
+composition lemma allows a second view to depend on the first if the
+same distribution identity holds at every earlier public view. It
+does not establish that premise for real parent proofs.
+
 The theorem assumes this uniform distribution **after fixing the
 prefix**. Real commitments depend on the masks. It does not cover
 conditioning on real roots, seeded sampling, externally visible

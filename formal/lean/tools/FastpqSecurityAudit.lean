@@ -299,3 +299,161 @@ open Fastpq.Security
 #print axioms DeepPayload.complete_quartic
 #check DeepPayload.payloads
 #print axioms DeepPayload.payloads
+
+-- The reference frame fields and all serial and parallel verifier traces.
+#print FrameBinding.labels
+#print FrameBinding.Call.address
+#print VerifierTrace.Input
+#print VerifierTrace.attempt
+#check FrameBinding.positions
+#print axioms FrameBinding.positions
+#check FrameBinding.frame_eq
+#print axioms FrameBinding.frame_eq
+#check FrameBinding.tape_bytes
+#print axioms FrameBinding.tape_bytes
+#check TraceCalls.exact
+#print axioms TraceCalls.exact
+#check VerifierTrace.complete
+#print axioms VerifierTrace.complete
+#check VerifierTrace.logged
+#print axioms VerifierTrace.logged
+#check VerifierTrace.classical
+#print axioms VerifierTrace.classical
+
+-- Variable consumption of one stream, including an unused continuation.
+#print EntropyProgram.sample
+#check EntropyProgram.dimensions
+#print axioms EntropyProgram.dimensions
+#check EntropyProgram.indexing
+#print axioms EntropyProgram.indexing
+#check EntropyProgram.draw_eq
+#print axioms EntropyProgram.draw_eq
+#check EntropyProgram.conditional
+#print axioms EntropyProgram.conditional
+#check EntropyProgram.joint
+#print axioms EntropyProgram.joint
+#check EntropyProgram.failure_probability
+#print axioms EntropyProgram.failure_probability
+#check EntropyProgram.scores
+#print axioms EntropyProgram.scores
+
+-- The local gate equations, sample layouts and report register.
+#print RawOperations.Steps
+#print RawOperations.Storage
+#print RawOperations.Layout
+#print RawOperations.Packed
+#print RawOperations.LayoutCircuit
+#print RawOperations.LayoutTests
+#check RawOperations.Layout.uniform
+#check RawOperations.Layout.read
+#check RawOperations.xor_permutation
+#print axioms RawOperations.xor_permutation
+#check RawOperations.Lookup.changed
+#print axioms RawOperations.Lookup.changed
+#check RawOperations.Steps.run
+#print axioms RawOperations.Steps.run
+#check RawOperations.Storage.terminal
+#print axioms RawOperations.Storage.terminal
+#check RawOperations.layout_request
+#print axioms RawOperations.layout_request
+#check RawOperations.layout_sequential
+#print axioms RawOperations.layout_sequential
+
+-- Byte requests, decision, operator wiring and finite program compilation
+#print ByteVerifier.Request
+#print ByteVerifier.decideFrame
+#print Observer.Verified
+#check ByteVerifier.accepted
+#check Observer.sequential
+#print axioms VerifierPolicy.admission
+#print axioms VerifierPolicy.portable
+#print axioms NoritoProof.exact
+#print axioms NoritoProof.unique
+#print axioms NoritoProof.Codec.many_inverse
+#print axioms ProofArrays.arrays
+#print axioms ProofArrays.computed
+#print axioms ProofArrays.stream_exact
+#print axioms ProofArrays.plans_for
+#print axioms VerifierDecision.exact_decision
+#print axioms VerifierDecision.evidence
+#print axioms ByteVerifier.characterization
+#print axioms ByteVerifier.accepted
+#print axioms ByteVerifier.equivalent
+#print axioms Observer.Command.compact
+#print axioms Observer.Route.run
+#print axioms Observer.stored
+#print axioms Observer.xor_basis
+#print axioms Observer.blank_basis
+#print axioms Observer.exchange_basis
+#print axioms Observer.Query.frame
+#print axioms Observer.BatchSite.frame
+#print axioms Observer.Check.path
+#print axioms Observer.Check.projector
+#print axioms Observer.Check.steps
+#print axioms Observer.tests
+#print axioms Observer.sequential
+
+-- Acceptance for all allowed callback orders and a fixed classical record.
+#print RawOperations.RecordedCircuit
+#print RawOperations.Projector
+#print RawOperations.RecordedTests
+#check VerifierTrace.installed
+#print axioms VerifierTrace.installed
+#check VerifierTrace.coverage
+#print axioms VerifierTrace.coverage
+#check VerifierTrace.cost
+#print axioms VerifierTrace.cost
+#check VerifierTrace.initial_value
+#print axioms VerifierTrace.initial_value
+#check RawOperations.Projector.ofColumns
+#print axioms RawOperations.Projector.ofColumns
+#check RawOperations.Projector.measure
+#print axioms RawOperations.Projector.measure
+#check RawOperations.Projector.observe
+#print axioms RawOperations.Projector.observe
+#check RawOperations.Projector.steps
+#print axioms RawOperations.Projector.steps
+#check RawOperations.RecordedTests.layoutTests
+#print axioms RawOperations.RecordedTests.layoutTests
+
+-- Verifier normal returns and public work reports
+#print CompiledVerifier.body
+#check CompiledVerifier.toGame
+#check CompiledVerifier.accepted
+#print axioms VerifierReport.tally_exact
+#print axioms VerifierReport.count
+#print axioms VerifierReport.measured
+#print axioms VerifierReport.unchanged
+#print axioms CompiledVerifier.branches
+#print axioms CompiledVerifier.decoded
+#print axioms CompiledVerifier.bound
+#print axioms CompiledVerifier.decision
+#print axioms CompiledVerifier.returned
+#print axioms CompiledVerifier.toGame
+#print axioms CompiledVerifier.accepted
+#check CompiledVerifier.context
+#print axioms CompiledVerifier.context
+#check CompiledVerifier.classical_win
+#print axioms CompiledVerifier.classical_win
+#check CompiledVerifier.quantum_event
+#print axioms CompiledVerifier.quantum_event
+#check CompiledVerifier.observed
+#print axioms CompiledVerifier.observed
+#check CompiledVerifier.byte_control
+#print axioms CompiledVerifier.byte_control
+#check CompiledVerifier.query_control
+#print axioms CompiledVerifier.query_control
+
+-- Recover intermediate wires from the endpoint encodings
+#check Observer.Route.onto
+#print axioms Observer.Route.onto
+#check Observer.Route.restore
+#print axioms Observer.Route.restore
+#check Observer.propagate
+#print axioms Observer.propagate
+#check Observer.endpoint
+#print axioms Observer.endpoint
+#check Observer.Connected.check
+#print axioms Observer.Connected.check
+#check Observer.routed
+#print axioms Observer.routed

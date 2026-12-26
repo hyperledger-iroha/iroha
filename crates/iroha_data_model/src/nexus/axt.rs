@@ -16,6 +16,13 @@ use iroha_zkp_poseidon::poseidon::hash_bytes as poseidon_hash_bytes;
 use norito::codec::{Decode, Encode, encode_adaptive};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
+
+mod source_receipt;
+pub use source_receipt::{
+    axt_source_receipt_opening_v1, axt_source_receipt_write_v1,
+    verify_axt_source_receipt_opening_v1,
+};
+
 /// Maximum number of proof-bound remote-spend statements in one V1 FASTPQ binding.
 ///
 /// This matches the consensus ceiling for authenticated AXT handles in one
@@ -2271,6 +2278,26 @@ pub struct AxtAnchoredSpendV1 {
     pub draft: AxtAnchoredSpendDraftV1,
     /// Fresh finalized-anchor authorization.
     pub authorization: AxtAnchoredSpendIssuerAuthorizationV1,
+    /// Canonical Norito [`AxtSourceEvidenceV1`] for the signed anchor and occurrence.
+    /// A detached issuer signature without these openings cannot be redeemed.
+    pub source_evidence: Vec<u8>,
+}
+
+/// Independent finality, quantity and State-receipt evidence supplied for redemption.
+/// The signature commits to the verified facts. The enclosing transaction carries
+/// the exact evidence and no local certificate may substitute for it.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::nexus::axt::AxtSourceEvidenceV1")]
+#[norito(decode_fields)]
+pub struct AxtSourceEvidenceV1 {
+    /// Native header, exact quorum, result and signed availability.
+    pub certificate: crate::block::CommitCertificate,
+    /// Inclusion under the certified ordinary-write root.
+    pub opening: crate::fastpq::FastpqOrdinarySourceStatementOpeningV1,
+    /// Original complete ordered quantity effects for the selected Network input.
+    pub effects: crate::fastpq::FastpqExecutionEffectsV1,
+    /// Leaf-first ordinary-write path of the native per-input receipt.
+    pub receipt_siblings: [[u8; 32]; 256],
 }
 
 /// Durable identity of one fresh issuer spend authorization.
@@ -2646,6 +2673,7 @@ impl AxtAnchoredSpendDraftV1 {
             .map_err(|_| AxtAnchoredSpendValidationErrorV1::Cryptography)?;
         Ok(AxtAnchoredSpendV1 {
             draft: self,
+            source_evidence: Vec::new(),
             authorization: AxtAnchoredSpendIssuerAuthorizationV1 {
                 anchor,
                 expiry_slot,
@@ -2657,6 +2685,18 @@ impl AxtAnchoredSpendDraftV1 {
 }
 
 impl AxtAnchoredSpendV1 {
+    /// Attach the independent openings to this signed spend for transport.
+    ///
+    /// # Errors
+    /// Returns the original canonical encoding error. Attachment grants no authority.
+    pub fn with_source_evidence(
+        mut self,
+        evidence: &AxtSourceEvidenceV1,
+    ) -> Result<Self, norito::Error> {
+        self.source_evidence = norito::encode_canonical(evidence)?;
+        Ok(self)
+    }
+
     /// Reconstruct the canonical issuer-signed payload from the carried fields.
     ///
     /// # Errors

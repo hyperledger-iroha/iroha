@@ -266,6 +266,15 @@ impl std::fmt::Debug for QuantityCandidateArchive {
     }
 }
 impl QuantityCandidateArchive {
+    /// Borrow the mandatory original commitment after the Network overlay
+    /// applied. Optional proof tape storage cannot change receipt contents.
+    pub(super) fn receipt_commitment(
+        &self,
+        call: &Hash,
+    ) -> Option<&iroha_data_model::fastpq::FastpqExecutionEffectCommitmentV1> {
+        self.commitments.get(call)
+    }
+
     /// Apply one successful migration child with its actual quantity observation.
     /// Rejected and deferred children never enter this path.
     pub(crate) fn apply_migration_child(&mut self, child: Box<WorldTransaction<'_, '_>>) {
@@ -1638,16 +1647,15 @@ impl StateTransaction<'_, '_> {
     ) -> Result<PreparedQuantityCapture, QuantityCaptureIssue> {
         let zero = Quantity::zero();
         let balance = self.quantity_balance_input(id)?;
-        let definition = self
-            .world
-            .asset_definition(id.definition())
+        // Capture the live overlay total without copying display metadata or resolving aliases.
+        let (_, supply_before) = super::asset_quantity_fields(&self.world, id.definition())
             .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
         let change = QuantitySupplyInput {
             balance,
             amount,
             balance_before: self.world.assets.get(id).map_or(&zero, AsRef::as_ref),
             balance_after,
-            supply_before: definition.total_quantity(),
+            supply_before,
             supply_after,
         };
         let kind = if mint {

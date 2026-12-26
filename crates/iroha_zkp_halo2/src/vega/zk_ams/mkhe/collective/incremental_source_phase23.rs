@@ -573,8 +573,7 @@ where
                 || {
                     let pool = Phase23SecretRecordChunkPoolV1::try_new_exact_v1()?;
                     Ok(
-                        move |_ciphertext_publisher: &mut P,
-                              canonical_plaintext: &[[u8; 32]],
+                        move |canonical_plaintext: &[[u8; 32]],
                               ephemeral: &[i64],
                               error_zero: &[i64],
                               error_one: &[i64],

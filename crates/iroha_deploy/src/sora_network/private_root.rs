@@ -1143,8 +1143,8 @@ mod tests {
             iroha_core::runtime::child_foundation_selection_id().unwrap()
         );
         let fees = RootFeePolicy::from_parameters(&parameters)
-            .expect("decode governed private root fee policy")
-            .expect("governed private root must set a fee policy");
+            .expect("valid signed fee policy")
+            .expect("the governed private genesis must contain a fee policy");
         let custody = fees.sponsor_vault_custody_account_id;
         assert_ne!(custody, fees.fee_sink_account_id);
         assert_eq!(

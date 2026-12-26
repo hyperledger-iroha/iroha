@@ -897,7 +897,7 @@ fn private_fee_sponsor_enrollment_uses_only_recorded_secondary_alias_and_uaid_pl
     use iroha_test_samples::{ALICE_ID, BOB_ID};
 
     let (mut state, ds, _) = crate::executor::root_fees::private_sponsor_fixture();
-    let catalog = state.world.view().dataspace_catalog().clone();
+    let catalog = state.world_view().dataspace_catalog().clone();
     let alias = account_alias("sponsor@privatefees", &catalog);
     let (sponsor, _) = gen_account_in("local-sponsor");
     add_unlabeled_account_with_alias(&mut state, &sponsor, alias.clone());
@@ -932,12 +932,12 @@ fn private_fee_sponsor_enrollment_uses_only_recorded_secondary_alias_and_uaid_pl
     let target = |state: &crate::state::State, owner: &AccountId| {
         fee_sponsor_enrollment_dataspace_target(
             &*enrollment(owner),
-            Some(&state.world.view()),
+            Some(&state.world_view()),
             Some(0),
         )
     };
     assert_eq!(
-        account_alias_and_uaid_targets(&state.world.view(), &sponsor, Some(0)).unwrap(),
+        account_alias_and_uaid_targets(&state.world_view(), &sponsor, Some(0)).unwrap(),
         (None, BTreeSet::from([ds])),
     );
     assert_eq!(target(&state, &sponsor).unwrap(), Some(ds));

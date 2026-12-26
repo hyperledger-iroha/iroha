@@ -6,6 +6,7 @@
 //! obligations registered through the kernel, their completion capabilities and migration
 //! cursors; [`checkpoint`](crate::runtime::checkpoint) holds the startup floor and the policy records a selection carries.
 pub mod adoption;
+pub mod axt_source_receipts;
 pub mod carrier;
 pub mod checkpoint;
 pub mod child_admin;

@@ -7,9 +7,12 @@ private. Cargo and the native compiler run serially. No stage overwrites data.
 
     python3.12 -B scripts/prepare_parliament_ballot_workers.py --workers WORKERS
 
-For separate runs use --stage build, counter, fixtures, capture, check in order.
+For separate runs use --stage build, counter, fixtures, capture, registration,
+check in order. Registration builds the standalone diagnostics if absent.
 --stage cold --samples N is independent of instrumented capture and only
-requires build and fixtures. A successful diagnostic grants no authority.
+requires build and fixtures. Retain fixtures.json (worker inputs), mining.json
+(generator build and mining transcripts) and the raw files they bind.
+A successful diagnostic grants no authority.
 """
 from __future__ import annotations
 
@@ -21,26 +24,29 @@ import subprocess
 import sys
 
 if __package__:
+    from . import parliament_ballot_worker_fixtures as mining
     from . import (check_parliament_ballot_canonical_resources as probe, check_parliament_ballot_cold as cold,
                    parliament_ballot_site_counts as sites, parliament_ballot_worker_obligations as ledger)
 else:
     import check_parliament_ballot_canonical_resources as probe
     import check_parliament_ballot_cold as cold
+    import parliament_ballot_worker_fixtures as mining
     import parliament_ballot_site_counts as sites
     import parliament_ballot_worker_obligations as ledger
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "canonical_resource_probe"
-GENERATOR = "canonical_resource_fixtures"
+GENERATOR = mining.GENERATOR
 BALLOT = "iroha_parliament_ballot"
 PROOF = "iroha_parliament_ballot_proof"
 TARGET = ledger.TARGET
 COUNTER = "site_counter.dylib"
 GATES = ("parliament_ballot_worker_obligations", "check_parliament_ballot_resource_accounting",
          "parliament_ballot_context_owners", "parliament_ballot_diagnostic_accounting")
-STAGES = ("build", "counter", "fixtures", "capture", "check")
+STAGES = ("build", "counter", "fixtures", "capture", "registration", "check")
 PYTHON = [sys.executable, "-B"]
 require = ledger.require
+unchanged = mining.unchanged
 
 
 def idle() -> None:
@@ -163,6 +169,7 @@ def counter(root: Path) -> None:
     commands = ledger.counter_commands(root, ROOT)
 
     def execute(name: str) -> Path:
+        require(unchanged(inputs), "native counter input changed before " + name)
         command, observer, status = commands[name]
         return run(root / name, command, observer=observer or None, expected=status)
 
@@ -170,29 +177,32 @@ def counter(root: Path) -> None:
     library, test = root / COUNTER, root / "site_counter_test"
     inputs = {source / name: probe.digest((source / name).read_bytes())
               for name in ("site_counter.c", "site_counter_test.c")}
-    require(not library.exists() and not test.exists(), "existing native helper")
+    page, branch = root / "counter-test.bin", root / "counter-branch.bin"
+    for member in (library, test, page, branch, root / "counter.json"):
+        if member.exists() or member.is_symlink():
+            raise FileExistsError(member)
     execute("clang")
     execute("compile-counter")
     execute("compile-test")
     inputs.update({path: probe.digest(path.read_bytes()) for path in (library, test)})
     start = int(execute("test-address").read_text(), 16)
     addresses = [start + 4 * i for i in range(sites.SLOTS)]
-    page = root / "counter-test.bin"
-    page.write_bytes(sites.page(addresses))
+    with page.open("xb") as output:
+        output.write(sites.page(addresses))
     page.chmod(0o600)
     execute("counter-test")
     found = sites.read_page(page.read_bytes(), addresses)
     require(found == dict.fromkeys(addresses, 9), f"wrong self-test counts: {found}")
     execute("reject-stale")
-    branch = root / "counter-branch.bin"
     address = start + 4 * sites.SLOTS
-    branch.write_bytes(sites.page([address]))
+    with branch.open("xb") as output:
+        output.write(sites.page([address]))
     branch.chmod(0o600)
     execute("reject-branch")
     require(sites.read_page(branch.read_bytes(), [address]) == {address: 0},
             "counter credited a non-fall-through step")
     transcript = ledger.counter_transcript(root, ROOT)
-    require(cold.unchanged(inputs), "native counter inputs changed during compilation or self-test")
+    require(unchanged(inputs), "native counter inputs changed during compilation or self-test")
     probe.save_json(root / "counter.json", {"counter_sha256": inputs[library],
                     "source_sha256": inputs[source / "site_counter.c"],
                     "test_source_sha256": inputs[source / "site_counter_test.c"], "transcript_sha256": transcript,
@@ -200,63 +210,76 @@ def counter(root: Path) -> None:
     ledger.checked_counter(root, ROOT)
 
 
-def bound_inputs(root: Path) -> dict[Path, str]:
-    """Verify all build inputs again before running local code."""
+def retained_inputs(root: Path) -> tuple[dict[Path, str], set[Path]]:
+    """Replay raw build evidence offline. Only bound_inputs permits a current launch."""
     originals, dependencies = {}, set()
     for mode in ledger.MODES:
         folder = root / mode
         record = folder / "build-record.json"
-        data = probe.strict_json(record.read_text())
-        require(data["mode"] == mode and data["build"] == compile_command(mode) and data["qualification"] is False,
+        for name in (record.name, WORKER, GENERATOR, "source.sha256", "features.json"):
+            path = folder / name
+            require(path.resolve() == path and path.is_file() and path.stat().st_size,
+                    f"{mode}: missing, empty or linked build member: {name}")
+        raw = record.read_bytes()
+        data = probe.strict_json(raw.decode())
+        require(isinstance(data, dict) and data.keys() == {
+                    "mode", "build", "profile", "compiler", "target", "qualification", "worker_sha256",
+                    "generator_sha256", "source_manifest_sha256", "features_sha256", "cargo_output_sha256",
+                    "build_inputs_sha256"}
+                and data["mode"] == mode and data["build"] == compile_command(mode) and data["qualification"] is False,
                 f"{mode}: build identity changed")
-        originals[record] = probe.digest(record.read_bytes())
+        originals[record] = probe.digest(raw)
         originals[folder / WORKER] = data["worker_sha256"]
         originals[folder / GENERATOR] = data["generator_sha256"]
         hashes, outputs = ledger.build_transcript(root, ROOT, mode)
         require(data["build_inputs_sha256"] == hashes and data["compiler"] == outputs["rustc"].decode()
                 and hashes[f"build-{mode}.out"] == data["cargo_output_sha256"], "changed build transcript")
         originals.update({root / name: digest for name, digest in hashes.items()})
-        files = cold.build_inputs(record, data, originals)
+        originals[folder / "features.json"] = data["features_sha256"]
+        originals[folder / "source.sha256"] = data["source_manifest_sha256"]
         packages = ledger.tree_packages(ROOT, outputs[f"tree-{mode}"].decode())
         dependencies.update(packages)
         features, _ = ledger.build_artifacts(outputs[f"build-{mode}"], root, ROOT, mode, packages)
-        require(features == probe.strict_json(files["features.json"].decode()), "Cargo feature table changed")
+        require(sites.canonical(features) == sites.canonical(probe.strict_json((folder / "features.json").read_text())),
+                "Cargo feature table changed")
         require(data["target"] == TARGET and data["profile"] == "release" and
                 f"commit-hash: {ledger.model.RUST_REVISION}" in data["compiler"].splitlines(),
                 "wrong compiler or profile")
     require(len({originals[root / mode / "source.sha256"] for mode in ledger.MODES}) == 1,
             "worker source inventories differ")
-    require(probe.digest(source_manifest(dependencies)) == originals[root / ledger.MODES[0] / "source.sha256"],
-            "worker source inventory changed or incomplete")
-    require(cold.unchanged(originals), "worker, generator or build output changed")
+    require(unchanged(originals), "worker, generator or build output changed")
     require(len({originals[root / mode / WORKER] for mode in ledger.MODES}) == len(ledger.MODES),
             "modes use the same worker")
+    return originals, dependencies
+
+
+def bound_inputs(root: Path) -> dict[Path, str]:
+    """Require both retained builds to match the complete current source tree before launch."""
+    originals, dependencies = retained_inputs(root)
+    for mode in ledger.MODES:
+        record = root / mode / "build-record.json"
+        cold.build_inputs(record, probe.strict_json(record.read_text()), originals)
+    require(probe.digest(source_manifest(dependencies)) == originals[root / ledger.MODES[0] / "source.sha256"],
+            "worker source inventory changed or incomplete")
+    require(unchanged(originals), "worker, generator or build output changed")
     return originals
+
+
+def fixture_inputs(root: Path, originals: dict[Path, str], *, mine: int | None = None) -> None:
+    """The driver and strict ledger use the same receipt parser."""
+    mining.fixture_inputs(root, ROOT, originals, ledger.build_environment, mine=mine,
+                          run=run if mine is not None else None)
 
 
 def fixtures(root: Path, threads: int) -> None:
     """Mine both members of each public pair once and use identical inputs in both modes."""
-    before = bound_inputs(root)
-    directory = root / "fixtures"
-    directory.mkdir()
-    for name in cold.FULL:
-        count, variant = name[1:].split("-", 1)
-        extra = ["--max-context"] if count == "1000" else []
-        run(root / f"mine-{name}", [root / "accel" / GENERATOR, directory / name, count, threads, variant, *extra])
-    cold.load_fixtures([directory / name for name in cold.FULL], before)
-    require(cold.unchanged(before), "build or fixture inputs changed while mining")
-    probe.save_json(root / "fixtures.json", {str(p.relative_to(root)): h for p, h in before.items()
-                                             if p.is_relative_to(directory)})
+    fixture_inputs(root, bound_inputs(root), mine=threads)
 
 
 def collect(root: Path, samples: int | None) -> int:
     """Run the cold series or the instrumented ledger campaigns on the same six public cases."""
     originals = bound_inputs(root)
-    fresh = {}
-    cold.load_fixtures([root / "fixtures" / name for name in cold.FULL], fresh)
-    require({str(p.relative_to(root)): h for p, h in fresh.items()} ==
-            probe.strict_json((root / "fixtures.json").read_text()), "fixtures changed after mining")
-    originals.update(fresh)
+    fixture_inputs(root, originals)
     selected = cold.FULL if samples else ledger.FIXTURES
     paths = [arg for name in selected for arg in ("--fixture", root / "fixtures" / name)]
     jobs = []
@@ -278,28 +301,66 @@ def collect(root: Path, samples: int | None) -> int:
                                    "--counter", root / COUNTER, *paths, "--output", folder / "sites.json"]),
             ])
     failures = 0
+    observer = {}
     for name, command in jobs:
+        require(unchanged(originals), "input drift before " + name)
         try:
             if name.startswith("sites-"):
-                digest = ledger.checked_counter(root, ROOT)
-                require(originals.setdefault(root / COUNTER, digest) == digest, "observer changed between modes")
-            require(cold.unchanged(originals), "input drift before " + name)
+                try:
+                    digest = ledger.checked_counter(root, ROOT)
+                    require(observer.setdefault(root / COUNTER, digest) == digest, "observer changed between modes")
+                except (ValueError, KeyError, TypeError) as error:
+                    print(f"{name}: {error}", file=sys.stderr)
+                    failures += 1
+                    continue
             run(root / name, [*PYTHON, *command])
-        except (FileNotFoundError, subprocess.CalledProcessError) as error:
-            print(error, file=sys.stderr)
+        except (OSError, subprocess.CalledProcessError) as error:
+            print(f"{name}: {error}", file=sys.stderr)
             failures += 1
-    require(cold.unchanged(originals), "build or fixture inputs changed during collection")
+    require(unchanged(originals) and unchanged(observer), "build, fixture or observer changed during collection")
     return int(bool(failures))
+
+
+def registration(root: Path) -> int:
+    """Reuse one matched standalone build for site counting and uninstrumented timing."""
+    originals = bound_inputs(root)
+    counter_sha = ledger.checked_counter(root, ROOT)
+    originals[root / COUNTER] = counter_sha
+    timing = root / "timing"
+    if not timing.exists() and not timing.is_symlink():
+        run(root / "registration-build", [*PYTHON, "scripts/measure_parliament_ballot_cold.py",
+                                          "--workers", root, "--stage", "build"])
+    require(timing.resolve() == timing and timing.is_dir(), "invalid standalone build directory")
+    failed = False
+    for mode in ledger.MODES:
+        require(unchanged(originals), "registration worker inputs changed before " + mode)
+        try:
+            run(root / f"registration-{mode}", [*PYTHON, "scripts/parliament_ballot_registration_sites.py",
+                                                 "--workers", root, "--mode", mode])
+        except (OSError, subprocess.CalledProcessError) as error:
+            print(f"registration-{mode}: {error}", file=sys.stderr)
+            failed = True
+    require(unchanged(originals), "registration worker inputs changed during capture")
+    return int(failed)
 
 
 def check(root: Path) -> int:
     """Keep all four independent gate outputs and exits even when a gate fails."""
     passed = True
+    inputs = {}
+    try:
+        inputs = bound_inputs(root)
+        fixture_inputs(root, inputs)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"worker inputs: {error}", file=sys.stderr)
+        passed = False
     for gate in GATES:
         try:
             run(root / gate, [*PYTHON, f"scripts/{gate}.py", "--workers", root, "--require-complete"])
-        except subprocess.CalledProcessError:
+        except (OSError, subprocess.CalledProcessError) as error:
+            print(f"{gate}: {error}", file=sys.stderr)
             passed = False
+    require(unchanged(inputs), "build or fixture inputs changed during gate evaluation")
     return int(not passed)
 
 
@@ -331,6 +392,8 @@ def main(argv: list[str] | None = None) -> int:
                     counter(root)
                 elif stage == "fixtures":
                     fixtures(root, args.threads)
+                elif stage == "registration":
+                    failed |= bool(registration(root))
                 elif stage == "check":
                     failed |= bool(check(root))
                 else:

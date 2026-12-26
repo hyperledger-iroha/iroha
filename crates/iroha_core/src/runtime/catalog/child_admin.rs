@@ -46,6 +46,26 @@ impl ReleaseCatalog {
             .iter()
             .map(|id| (*id, self.definitions[id].clone()))
             .collect();
+        if modules.contains(&iroha_data_model::runtime::axt_source_receipts::MODULE) {
+            // Only this distinct signed recipe starts on keyed State. Publish the
+            // same owners as the two governed adoption steps so a fresh root and
+            // an upgraded one execute the same immutable application selection.
+            let keyed = self.keyed_genesis_foundation()?;
+            selection.clone_from(&keyed.selection);
+            selection.kernel =
+                iroha_data_model::runtime::keyed_state::adoption_kernel(&self.keyed_storage)
+                    .id()?;
+            for id in keyed
+                .definition_ids
+                .iter()
+                .copied()
+                .chain([selection.kernel])
+            {
+                definitions
+                    .entry(id)
+                    .or_insert_with(|| self.definitions[&id].clone());
+            }
+        }
         for &module in modules {
             let change = self.activation(module, &selection, &definitions, network, 1, [0; 32])?;
             let applied =

@@ -411,23 +411,9 @@ fn identifier_receipt_checks_policy_and_commitment_backends_before_decode() {
             program.backend = policy_backend;
             program.commitment.backend = commitment_backend;
             program.commitment.public_parameters = vec![0xff];
-            let error = validate_program_receipt(
-                &receipt,
-                &policy,
-                &program,
-                state.network_id_ref(),
-                1,
-                crate::zk::ZkVerifyGuardrails {
-                    pipa_r_enabled: true,
-                    pipa_r_max_envelope_bytes: usize::MAX,
-                    pipa_r_max_proof_bytes: usize::MAX,
-
-                    stark_enabled: true,
-                    stark_max_envelope_bytes: 1,
-                    stark_max_proof_bytes: 1,
-                },
-            )
-            .expect_err("both metadata boundaries must refuse before decoding");
+            let error =
+                validate_program_receipt(&receipt, &policy, &program, state.network_id_ref(), 1)
+                    .expect_err("both metadata boundaries must refuse before decoding");
             assert!(
                 error.to_string().contains("noiseless public-key equation"),
                 "{error}"
@@ -1314,28 +1300,11 @@ pub(super) fn current_owner_prf_receipt_fixture() -> (
         "alice@example.test",
     )
 }
-fn current_identifier_guardrails() -> crate::zk::ZkVerifyGuardrails {
-    crate::zk::ZkVerifyGuardrails {
-        pipa_r_enabled: true,
-        pipa_r_max_envelope_bytes: usize::MAX,
-        pipa_r_max_proof_bytes: usize::MAX,
-        stark_enabled: true,
-        stark_max_envelope_bytes: usize::MAX,
-        stark_max_proof_bytes: usize::MAX,
-    }
-}
 #[test]
 fn current_identifier_receipt_refuses_proof_mode_before_metadata_or_proof_decode() {
     let (policy, mut program, mut receipt, network, _) = current_owner_prf_receipt_fixture();
-    validate_program_receipt(
-        &receipt,
-        &policy,
-        &program,
-        &network,
-        1_001,
-        current_identifier_guardrails(),
-    )
-    .expect("control is a valid signed owner-PRF receipt");
+    validate_program_receipt(&receipt, &policy, &program, &network, 1_001)
+        .expect("control is a valid signed owner-PRF receipt");
     program.verification_mode = RamLfeVerificationMode::Proof;
     program.commitment.public_parameters = vec![0xff];
     receipt.payload.execution.verification_mode = RamLfeVerificationMode::Proof;
@@ -1343,15 +1312,9 @@ fn current_identifier_receipt_refuses_proof_mode_before_metadata_or_proof_decode
         String::new(),
         vec![0xff],
     ));
-    let error = validate_program_receipt(
-        &receipt,
-        &policy,
-        &program,
-        &network,
-        1_001,
-        current_identifier_guardrails(),
-    )
-    .expect_err("identifier admission must refuse proof mode before decoding metadata or proof");
+    let error = validate_program_receipt(&receipt, &policy, &program, &network, 1_001).expect_err(
+        "identifier admission must refuse proof mode before decoding metadata or proof",
+    );
     assert!(
         error
             .to_string()
@@ -1364,29 +1327,11 @@ fn current_identifier_receipt_refuses_proof_mode_before_metadata_or_proof_decode
 fn current_hkdf_identifier_receipt_binds_network_and_independent_beneficiary() {
     let (policy, program, receipt, network, _) = current_owner_prf_receipt_fixture();
     assert_ne!(policy.owner, receipt.payload.account_id);
-    validate_program_receipt(
-        &receipt,
-        &policy,
-        &program,
-        &network,
-        1_001,
-        current_identifier_guardrails(),
-    )
-    .unwrap();
+    validate_program_receipt(&receipt, &policy, &program, &network, 1_001).unwrap();
     let other = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         Hash::new(b"other-network"),
     ));
-    assert!(
-        validate_program_receipt(
-            &receipt,
-            &policy,
-            &program,
-            &other,
-            1_001,
-            current_identifier_guardrails()
-        )
-        .is_err()
-    );
+    assert!(validate_program_receipt(&receipt, &policy, &program, &other, 1_001).is_err());
 }
 #[test]
 fn current_hkdf_identifier_receipt_rejects_resigned_policy_metadata_and_original_substitutions() {
@@ -1417,15 +1362,7 @@ fn current_hkdf_identifier_receipt_rejects_resigned_policy_metadata_and_original
             &changed.payload,
         ));
         assert!(
-            validate_program_receipt(
-                &changed,
-                &policy,
-                &program,
-                &network,
-                1_001,
-                current_identifier_guardrails()
-            )
-            .is_err(),
+            validate_program_receipt(&changed, &policy, &program, &network, 1_001).is_err(),
             "mutation {mutation}"
         );
     }
@@ -1434,17 +1371,7 @@ fn current_hkdf_identifier_receipt_rejects_resigned_policy_metadata_and_original
 fn current_hkdf_identifier_receipt_uses_deterministic_block_time_and_original_bounded_lease() {
     let (policy, program, receipt, network, signer) = current_owner_prf_receipt_fixture();
     for now in [0, 999, 31_000, 31_001] {
-        assert!(
-            validate_program_receipt(
-                &receipt,
-                &policy,
-                &program,
-                &network,
-                now,
-                current_identifier_guardrails()
-            )
-            .is_err()
-        );
+        assert!(validate_program_receipt(&receipt, &policy, &program, &network, now).is_err());
     }
     for expiry in [None, Some(1_000), Some(121_001)] {
         let mut changed = receipt.clone();
@@ -1456,17 +1383,7 @@ fn current_hkdf_identifier_receipt_uses_deterministic_block_time_and_original_bo
             signer.private_key(),
             &changed.payload,
         ));
-        assert!(
-            validate_program_receipt(
-                &changed,
-                &policy,
-                &program,
-                &network,
-                1_001,
-                current_identifier_guardrails()
-            )
-            .is_err()
-        );
+        assert!(validate_program_receipt(&changed, &policy, &program, &network, 1_001).is_err());
     }
 }
 #[test]
@@ -1474,30 +1391,10 @@ fn current_hkdf_identifier_receipt_keeps_resolver_and_opener_signature_pins() {
     let (policy, mut program, receipt, network, _) = current_owner_prf_receipt_fixture();
     let wrong = checked_attestation_keypair();
     program.resolver_public_key = wrong.public_key().clone();
-    assert!(
-        validate_program_receipt(
-            &receipt,
-            &policy,
-            &program,
-            &network,
-            1_001,
-            current_identifier_guardrails()
-        )
-        .is_err()
-    );
+    assert!(validate_program_receipt(&receipt, &policy, &program, &network, 1_001).is_err());
     let (_, mut program, receipt, network, _) = current_owner_prf_receipt_fixture();
     program.output_opening_public_key = wrong.public_key().clone();
-    assert!(
-        validate_program_receipt(
-            &receipt,
-            &policy,
-            &program,
-            &network,
-            1_001,
-            current_identifier_guardrails()
-        )
-        .is_err()
-    );
+    assert!(validate_program_receipt(&receipt, &policy, &program, &network, 1_001).is_err());
 }
 
 #[test]
@@ -1529,15 +1426,7 @@ fn current_hkdf_phone_identifier_requires_independent_canonicality_and_original_
         signature: checked_signature_of(attestor.private_key(), &statement),
         payload: statement,
     });
-    validate_program_receipt(
-        &receipt,
-        &policy,
-        &program,
-        &network,
-        1_001,
-        current_identifier_guardrails(),
-    )
-    .unwrap();
+    validate_program_receipt(&receipt, &policy, &program, &network, 1_001).unwrap();
     for mutation in 0..5 {
         let mut changed = receipt.clone();
         let evidence = changed.phone_retail_canonicality.as_mut().unwrap();
@@ -1554,30 +1443,12 @@ fn current_hkdf_phone_identifier_requires_independent_canonicality_and_original_
         }
         evidence.signature = checked_signature_of(attestor.private_key(), &evidence.payload);
         assert!(
-            validate_program_receipt(
-                &changed,
-                &policy,
-                &program,
-                &network,
-                1_001,
-                current_identifier_guardrails()
-            )
-            .is_err(),
+            validate_program_receipt(&changed, &policy, &program, &network, 1_001).is_err(),
             "phone mutation {mutation}"
         );
     }
     policy.phone_retail_attestor_public_key = Some(resolver.public_key().clone());
-    assert!(
-        validate_program_receipt(
-            &receipt,
-            &policy,
-            &program,
-            &network,
-            1_001,
-            current_identifier_guardrails()
-        )
-        .is_err()
-    );
+    assert!(validate_program_receipt(&receipt, &policy, &program, &network, 1_001).is_err());
 }
 
 #[test]

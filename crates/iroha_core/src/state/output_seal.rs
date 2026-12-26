@@ -639,6 +639,7 @@ impl StateBlock<'_> {
         certificate: &iroha_data_model::block::CommitCertificate,
         prepare: impl FnOnce(
             &mut Self,
+            &VerifiedExecutionOutput<'_>,
         ) -> Result<
             Vec<iroha_data_model::events::EventBox>,
             crate::state::MergeLedgerCommitError,
@@ -654,6 +655,7 @@ impl StateBlock<'_> {
         finality_hash: Hash,
         prepare: impl FnOnce(
             &mut Self,
+            &VerifiedExecutionOutput<'_>,
         ) -> Result<
             Vec<iroha_data_model::events::EventBox>,
             crate::state::MergeLedgerCommitError,
@@ -707,7 +709,18 @@ impl StateBlock<'_> {
             .ok_or_else(|| invalid("publication lost its captured execution surface".into()))?
             .verify(state)
             .map_err(invalid)?;
-        let events = prepare(state)?;
+        // The seal is now in the finality owner, outside State. Lend the
+        // attachment whose exact wire and World delta we just checked so
+        // metadata preparation cannot substitute a detached spend record.
+        let verified = VerifiedExecutionOutput {
+            attachment: MeasuredOutputAttachment {
+                block: block.as_ref(),
+                wire_bytes: authorized.sealed.wire_bytes,
+                wire_hash: authorized.sealed.wire_hash,
+            },
+            header: authorized.sealed.sccp_finality_header,
+        };
+        let events = prepare(state, &verified)?;
         state
             .advance_native_execution_tip(&authorized.native_execution, block)
             .map_err(invalid)?;
@@ -789,6 +802,29 @@ impl StateBlock<'_> {
         .map(drop)
     }
 
+    /// Repeated staging checks the original prepaid input set without
+    /// acquiring history again. Both receipt and seal errors keep their owner.
+    fn stage_keyed_output_membership<E>(
+        &mut self,
+        block: &SignedBlock,
+    ) -> Result<(), ExecutionOutputSealError<E>> {
+        let height = block
+            .header()
+            .height()
+            .try_into()
+            .map_err(|_| "height exceeds usize")?;
+        self.stage_prepaid_ordinary_carrier_membership(block, height)
+            .map_err(|error| match error {
+                crate::state::MergeLedgerCommitError::MembershipAdmission(original) => {
+                    ExecutionOutputSealError::Membership(original)
+                }
+                crate::state::MergeLedgerCommitError::ExecutionDeferred(original) => {
+                    ExecutionOutputSealError::Deferred(original)
+                }
+                other => ExecutionOutputSealError::Owner(other.to_string()),
+            })
+    }
+
     pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>(
         &mut self,
         proposal: OutputProposal<'_>,
@@ -807,6 +843,12 @@ impl StateBlock<'_> {
             .and_then(|bank| bank.proposal_wire_owner());
         let mut proposal = proposal;
         self.reserve_proposal_outputs(ProposalRef::Exclusive(&proposal))?;
+        // Intermediate keyed cuts need the same staged membership as X_h.
+        // The complete carrier was authenticated and funded before execution.
+        // Membership covers inclusion irrespective of each transaction verdict.
+        if self.axt_source_receipts_selected()? {
+            self.stage_keyed_output_membership(proposal.checked()?)?;
+        }
         let pool = self.state_ref.pipeline_parallelism().pool();
         // The exact proposal owner retains the result. The worker can only
         // complete an immutable traversal. Join even on an early refusal and
@@ -972,22 +1014,7 @@ impl StateBlock<'_> {
             // Under the keyed profile X_h includes this signed carrier's membership.
             // The apply tail checks the same funded source again and reuses its staging.
             if crate::runtime::keyed_state::selected(state.world.runtime_selection.get()) {
-                let height = block
-                    .header()
-                    .height()
-                    .try_into()
-                    .map_err(|_| "height exceeds usize")?;
-                state
-                    .stage_prepaid_ordinary_carrier_membership(block, height)
-                    .map_err(|error| match error {
-                        crate::state::MergeLedgerCommitError::MembershipAdmission(original) => {
-                            ExecutionOutputSealError::Membership(original)
-                        }
-                        crate::state::MergeLedgerCommitError::ExecutionDeferred(original) => {
-                            ExecutionOutputSealError::Deferred(original)
-                        }
-                        other => ExecutionOutputSealError::Owner(other.to_string()),
-                    })?;
+                state.stage_keyed_output_membership(block)?;
             }
             let tx_set = proposal
                 .ordered_transaction_digest()

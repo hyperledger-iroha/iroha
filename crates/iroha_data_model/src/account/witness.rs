@@ -305,9 +305,26 @@ impl AuthorityWitness {
     ///
     /// Returns the original Norito error if encoding cannot complete.
     pub fn try_encoded_len(&self) -> Result<usize, norito::Error> {
+        // The V1 single-key variant frames the algorithm tag and a byte
+        // vector. For the same tag and key width, changing the key changes
+        // no length prefix. Share only a successful count, never key bytes
+        // or evidence that this witness was checked.
+        static SINGLE_ED25519: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let reusable = matches!(self, Self::Single { algorithm: Algorithm::Ed25519, key } if key.len() == 32)
+            && norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+            && !norito::core::prepaid_validation_active()
+            && norito::core::default_encode_flags() == norito::core::header_flags::COMPACT_LEN;
+        if reusable && let Some(&len) = SINGLE_ED25519.get() {
+            return Ok(len);
+        }
         let _canonical_flags =
             norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-        norito::core::encoded_payload_len(self)
+        let len = norito::core::encoded_payload_len(self)?;
+        if reusable {
+            let _ = SINGLE_ED25519.set(len);
+        }
+        Ok(len)
     }
 
     /// Borrow the witness.

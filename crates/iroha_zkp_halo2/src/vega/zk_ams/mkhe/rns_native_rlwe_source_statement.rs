@@ -400,7 +400,7 @@ impl std::error::Error for RnsNativeRlweSourceStatementErrorV1 {}
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum SourceComponentV1 {
+pub(super) enum SourceComponentV1 {
     CanonicalPlaintext = 1,
     Ephemeral = 2,
     ErrorZero = 3,
@@ -418,7 +418,7 @@ impl SourceComponentV1 {
         }
     }
 
-    const fn block_count(self) -> usize {
+    pub(super) const fn block_count(self) -> usize {
         match self {
             Self::CanonicalPlaintext => CANONICAL_BLOCKS_PER_RECORD_V1,
             Self::Ephemeral | Self::ErrorZero | Self::ErrorOne => SIGNED_BLOCKS_PER_POLYNOMIAL_V1,
@@ -2224,7 +2224,7 @@ fn expected_anchor_core_v1(
 }
 
 #[cfg(test)]
-fn absolute_main_slot_v1(
+pub(super) fn absolute_main_slot_v1(
     record: usize,
     component: SourceComponentV1,
     block: usize,
@@ -2241,7 +2241,7 @@ fn absolute_main_slot_v1(
 }
 
 #[cfg(test)]
-fn validate_canonical_plaintext_chunk_v1(
+pub(super) fn validate_canonical_plaintext_chunk_v1(
     bytes: &[u8],
 ) -> Result<(), RnsNativeRlweSourceStatementErrorV1> {
     if bytes.len() != ZK_AMS_MKHE_RNS_NATIVE_SOURCE_MAIN_PLAINTEXT_BYTES_V1 as usize {
@@ -2260,7 +2260,7 @@ fn validate_canonical_plaintext_chunk_v1(
 }
 
 #[cfg(test)]
-fn validate_signed_chunk_v1(
+pub(super) fn validate_signed_chunk_v1(
     bytes: &[u8],
     component: SourceComponentV1,
     ephemeral_nonzero: &mut bool,
@@ -2301,7 +2301,7 @@ fn validate_signed_chunk_v1(
 /// buffer, retry, or new authority. Backend identity-query implementation work
 /// remains backend-owned; this is not authenticated-repeatability evidence.
 #[cfg(test)]
-fn validate_source_snapshot_identity_v1<S: ZkAmsMkheRnsNativeSourceSnapshotV1>(
+pub(super) fn validate_source_snapshot_identity_v1<S: ZkAmsMkheRnsNativeSourceSnapshotV1>(
     snapshot: &S,
     layout: ZkAmsMkheRnsNativeSourceLayoutV1,
     receipt: &ZkAmsMkheRnsNativeSourceReceiptV1,

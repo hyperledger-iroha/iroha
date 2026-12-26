@@ -711,20 +711,30 @@ fn global_custom_foundation_marker_remains_inert_but_child_authority_cannot_use_
     assert!(committed_policy(&child.view(), network, 1).is_err());
 }
 
-/// Move the root to `module` through a retained activated change set, as governance does.
+/// Apply a retained activation for a module or the next keyed State adoption step.
 fn activate(
     world: &World,
     catalog: &ReleaseCatalog,
     network: NetworkId,
-    module: &str,
+    module: Option<&str>,
     height: u64,
 ) {
     let selection = world.view().runtime_selection().clone();
     let mut block = world.block();
     let published = super::super::change_set::PublishedDefinitions(&block.runtime_definitions);
-    let change = catalog
-        .activation(module, &selection, &published, network, height, [0x61; 32])
-        .unwrap();
+    let change = match module {
+        Some(module) => catalog
+            .activation(module, &selection, &published, network, height, [0x61; 32])
+            .unwrap(),
+        None => crate::runtime::keyed_state::next_change_set(
+            network,
+            &selection,
+            &published,
+            height,
+            [height as u8; 32],
+        )
+        .unwrap(),
+    };
     let applied = change.apply(&selection, &published).unwrap();
     for (id, descriptor) in applied.published {
         block.runtime_definitions.insert(id, descriptor);
@@ -815,7 +825,7 @@ fn a_founded_root_owns_only_the_recipe_that_its_genesis_signed() {
         let mut height = 2;
         for module in adopted {
             height += 1;
-            activate(&world, catalog, network, module, height);
+            activate(&world, catalog, network, Some(module), height);
             assert_eq!(owned(&world), [name.clone()], "after {module}");
         }
         if complete {
@@ -862,7 +872,7 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
         parameter::{CustomParameter, Parameter},
     };
     let catalog = release_catalog().unwrap();
-    assert_eq!(catalog.global_foundations().len(), 7);
+    assert_eq!(catalog.global_foundations().len(), 8);
     let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::new(b"ordinary global custom parameter"),
     ));
@@ -894,9 +904,15 @@ fn foundation_custom_value_never_substitutes_for_governed_provenance() {
         // Exercise the same selected closure through a retained activation edge. A copied
         // parameter, even an exact one, must never let a foreign activation pass as genesis.
         let mut height = 2;
+        if crate::runtime::keyed_state::selected(&recipe.selection) {
+            for _ in 0..2 {
+                height += 1;
+                activate(&world, catalog, network, None, height);
+            }
+        }
         for module in recipe.modules {
             height += 1;
-            activate(&world, catalog, network, module, height);
+            activate(&world, catalog, network, Some(module), height);
             for other in catalog.global_foundations() {
                 assert!(!owns_global_foundation(&world.view(), other.parameter.id()));
             }

@@ -1,4 +1,7 @@
 //! Generic RAM-LFE program-policy instruction handlers.
+
+pub mod preflight;
+
 use super::prelude::*;
 #[cfg(test)]
 use iroha_crypto::BfvIdentifierPublicParameters;
@@ -224,7 +227,6 @@ pub fn validate_execution_receipt_at(
     receipt: &RamLfeExecutionReceipt,
     program_policy: &RamLfeProgramPolicy,
     now_ms: u64,
-    _guardrails: crate::zk::ZkVerifyGuardrails,
     chain_id: &ChainId,
     network_id: &iroha_data_model::NetworkId,
 ) -> Result<(), String> {
@@ -256,25 +258,32 @@ pub fn validate_execution_receipt_at(
             program_policy.program_id
         ));
     }
-    if let Some(expires_at_ms) = payload.expires_at_ms {
-        if expires_at_ms <= payload.executed_at_ms {
-            return Err(format!(
-                "RAM-LFE receipt for program {} expires at or before execution time",
-                program_policy.program_id
-            ));
-        }
-        if expires_at_ms <= now_ms {
-            return Err(format!(
-                "RAM-LFE receipt for program {} is expired",
-                program_policy.program_id
-            ));
-        }
-    }
     if payload.executed_at_ms > now_ms {
         return Err(format!(
             "RAM-LFE receipt for program {} was executed in the future",
             program_policy.program_id
         ));
+    }
+    let expires = payload
+        .expires_at_ms
+        .ok_or_else(|| "RAM-LFE owner receipt requires an original bounded expiry".to_owned())?;
+    if expires <= payload.executed_at_ms {
+        return Err(format!(
+            "RAM-LFE receipt for program {} expires at or before execution time",
+            program_policy.program_id
+        ));
+    }
+    if expires <= now_ms {
+        return Err(format!(
+            "RAM-LFE receipt for program {} is expired",
+            program_policy.program_id
+        ));
+    }
+    if now_ms == 0 || payload.executed_at_ms == 0 || expires - payload.executed_at_ms > 120_000 {
+        return Err(
+            "RAM-LFE owner receipt requires a positive original lease of at most 120000ms"
+                .to_owned(),
+        );
     }
     let expected = match program_policy.backend {
         RamLfeBackend::HkdfSha3_512PrfV1 => {
@@ -296,15 +305,6 @@ pub fn validate_execution_receipt_at(
     {
         return Err(
             "RAM-LFE receipt metadata differs from the pinned policy or network".to_owned(),
-        );
-    }
-    let expires = payload
-        .expires_at_ms
-        .ok_or_else(|| "RAM-LFE owner receipt requires an original bounded expiry".to_owned())?;
-    if now_ms == 0 || payload.executed_at_ms == 0 || expires - payload.executed_at_ms > 120_000 {
-        return Err(
-            "RAM-LFE owner receipt requires a positive original lease of at most 120000ms"
-                .to_owned(),
         );
     }
     if payload.output_hash != payload.output_ciphertext_hash
@@ -347,13 +347,11 @@ fn validate_production_receipt(
     receipt: &RamLfeExecutionReceipt,
     policy: &RamLfeProgramPolicy,
     now_ms: u64,
-    guardrails: crate::zk::ZkVerifyGuardrails,
 ) -> Result<(), String> {
     validate_execution_receipt_at(
         receipt,
         policy,
         now_ms,
-        guardrails,
         &ChainId::from("ordinary-chain"),
         &test_network(1),
     )
@@ -416,7 +414,7 @@ mod tests {
             assert!(error.to_string().contains(PROOF_RELATION_UNAVAILABLE));
             let receipt = sample_receipt(&policy, 100, None);
             assert_eq!(
-                validate_production_receipt(&receipt, &policy, 100, test_guardrails()),
+                validate_production_receipt(&receipt, &policy, 100),
                 Err(PROOF_RELATION_UNAVAILABLE.to_owned())
             );
         }
@@ -447,7 +445,7 @@ mod tests {
                         .contains(INVALID_ATTESTATION_KEYS)
                 );
                 assert_eq!(
-                    validate_production_receipt(&receipt, &changed, 101, test_guardrails()),
+                    validate_production_receipt(&receipt, &changed, 101),
                     Err(INVALID_ATTESTATION_KEYS.to_owned())
                 );
             }
@@ -465,7 +463,7 @@ mod tests {
             assert!(error.to_string().contains("noiseless public-key equation"));
             let receipt = sample_receipt(&policy, 100, None);
             assert_eq!(
-                validate_production_receipt(&receipt, &policy, 100, test_guardrails()),
+                validate_production_receipt(&receipt, &policy, 100),
                 Err(iroha_crypto::RamLfeError::InsecureBfvProfile.to_string())
             );
         }
@@ -582,14 +580,7 @@ mod tests {
                          now_ms: u64,
                          chain: &ChainId,
                          network: &iroha_data_model::NetworkId| {
-                validate_execution_receipt_at(
-                    receipt,
-                    policy,
-                    now_ms,
-                    test_guardrails(),
-                    chain,
-                    network,
-                )
+                validate_execution_receipt_at(receipt, policy, now_ms, chain, network)
             };
             assert!(check(&receipt, &policy, 101, &chain, &network).is_err());
             policy.active = true;
@@ -814,24 +805,34 @@ mod tests {
     fn validate_execution_receipt_rejects_expired_receipts() {
         let policy = sample_policy();
         let receipt = sample_receipt(&policy, 100, Some(200));
-        let err = validate_production_receipt(&receipt, &policy, 200, test_guardrails())
-            .expect_err("expired");
+        let err = validate_production_receipt(&receipt, &policy, 200).expect_err("expired");
         assert!(err.contains("is expired"));
     }
     #[test]
     fn validate_execution_receipt_rejects_malformed_expiry() {
         let policy = sample_policy();
         let receipt = sample_receipt(&policy, 100, Some(100));
-        let err = validate_production_receipt(&receipt, &policy, 150, test_guardrails())
-            .expect_err("bad expiry");
+        let err = validate_production_receipt(&receipt, &policy, 150).expect_err("bad expiry");
         assert!(err.contains("expires at or before execution time"));
+    }
+    #[test]
+    fn receipt_requires_original_bounded_lease_before_decoding_metadata() {
+        let mut policy = sample_policy();
+        policy.commitment.public_parameters = vec![0xff];
+        for (expiry, message) in [
+            (None, "requires an original bounded expiry"),
+            (Some(120_101), "positive original lease"),
+        ] {
+            let receipt = sample_receipt(&policy, 100, expiry);
+            let err = validate_production_receipt(&receipt, &policy, 101).unwrap_err();
+            assert!(err.contains(message), "{err}");
+        }
     }
     #[test]
     fn validate_execution_receipt_rejects_future_execution_time() {
         let policy = sample_policy();
         let receipt = sample_receipt(&policy, 200, None);
-        let err = validate_production_receipt(&receipt, &policy, 100, test_guardrails())
-            .expect_err("future");
+        let err = validate_production_receipt(&receipt, &policy, 100).expect_err("future");
         assert!(err.contains("executed in the future"));
     }
     fn sample_proof_payload() -> RamLfeExecutionReceiptPayload {
@@ -855,7 +856,6 @@ mod tests {
         proof: &ProofBox,
         execution: &RamLfeExecutionReceiptPayload,
         verifier: &RamLfeProofVerifierMetadata,
-        guardrails: crate::zk::ZkVerifyGuardrails,
     ) -> Result<(), String> {
         let resolver = KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519)
             .expect("deterministic proof-refusal fixture key");
@@ -885,7 +885,7 @@ mod tests {
             payload: execution.clone(),
             attestation: RamLfeReceiptAttestation::Proof(proof.clone()),
         };
-        validate_production_receipt(&receipt, &policy, execution.executed_at_ms, guardrails)
+        validate_production_receipt(&receipt, &policy, execution.executed_at_ms)
     }
     fn sample_proof_verifier() -> RamLfeProofVerifierMetadata {
         RamLfeProofVerifierMetadata {
@@ -922,12 +922,7 @@ mod tests {
             verifying_key_bytes: key.bytes,
         };
         assert_eq!(
-            validate_proof_receipt(
-                &proof,
-                &sample_proof_payload(),
-                &verifier,
-                test_guardrails()
-            ),
+            validate_proof_receipt(&proof, &sample_proof_payload(), &verifier),
             Err(PROOF_RELATION_UNAVAILABLE.to_owned()),
         );
     }
@@ -942,22 +937,12 @@ mod tests {
             verifying_key_bytes: vec![0xff],
         };
         assert_eq!(
-            validate_proof_receipt(
-                &proof,
-                &sample_proof_payload(),
-                &verifier,
-                test_guardrails()
-            ),
+            validate_proof_receipt(&proof, &sample_proof_payload(), &verifier),
             Err(PROOF_RELATION_UNAVAILABLE.to_owned()),
         );
         let malformed_envelope = sample_proof_box(&verifier, |_| {});
         assert_eq!(
-            validate_proof_receipt(
-                &malformed_envelope,
-                &sample_proof_payload(),
-                &verifier,
-                test_guardrails(),
-            ),
+            validate_proof_receipt(&malformed_envelope, &sample_proof_payload(), &verifier),
             Err(PROOF_RELATION_UNAVAILABLE.to_owned()),
         );
     }
@@ -990,7 +975,7 @@ mod tests {
         let bad_backend = sample_proof_box(&verifier, |envelope| {
             envelope.backend = BackendTag::Stark;
         });
-        let err = validate_proof_receipt(&bad_backend, &execution, &verifier, test_guardrails())
+        let err = validate_proof_receipt(&bad_backend, &execution, &verifier)
             .expect_err("wrong envelope backend tag must reject before proof parsing");
         assert!(
             err.contains(PROOF_RELATION_UNAVAILABLE),
@@ -999,7 +984,7 @@ mod tests {
         let aux = sample_proof_box(&verifier, |envelope| {
             envelope.aux = b"unbound-ram-lfe-proof-metadata".to_vec();
         });
-        let err = validate_proof_receipt(&aux, &execution, &verifier, test_guardrails())
+        let err = validate_proof_receipt(&aux, &execution, &verifier)
             .expect_err("non-empty auxiliary bytes must reject before proof parsing");
         assert!(
             err.contains(PROOF_RELATION_UNAVAILABLE),
@@ -1008,7 +993,7 @@ mod tests {
         let zero_vk_hash = sample_proof_box(&verifier, |envelope| {
             envelope.vk_hash = [0u8; Hash::LENGTH];
         });
-        let err = validate_proof_receipt(&zero_vk_hash, &execution, &verifier, test_guardrails())
+        let err = validate_proof_receipt(&zero_vk_hash, &execution, &verifier)
             .expect_err("zero verifier-key hash must reject before proof parsing");
         assert!(
             err.contains(PROOF_RELATION_UNAVAILABLE),
@@ -1017,7 +1002,7 @@ mod tests {
         let schema_drift = sample_proof_box(&verifier, |envelope| {
             envelope.public_inputs.extend_from_slice(b":schema-drift");
         });
-        let err = validate_proof_receipt(&schema_drift, &execution, &verifier, test_guardrails())
+        let err = validate_proof_receipt(&schema_drift, &execution, &verifier)
             .expect_err("public-input schema drift must reject before proof parsing");
         assert!(
             err.contains(PROOF_RELATION_UNAVAILABLE),
@@ -1026,7 +1011,7 @@ mod tests {
         let wrong_vk_hash = sample_proof_box(&verifier, |envelope| {
             envelope.vk_hash = [0xA5; Hash::LENGTH];
         });
-        let err = validate_proof_receipt(&wrong_vk_hash, &execution, &verifier, test_guardrails())
+        let err = validate_proof_receipt(&wrong_vk_hash, &execution, &verifier)
             .expect_err("wrong verifier-key hash must reject before proof parsing");
         assert!(
             err.contains(PROOF_RELATION_UNAVAILABLE),
@@ -1044,7 +1029,7 @@ mod tests {
             let mut verifier = sample_proof_verifier();
             verifier.proof_backend = backend.to_owned();
             let malformed = ProofBox::new(backend.to_owned(), vec![0xFF]);
-            let err = validate_proof_receipt(&malformed, &execution, &verifier, test_guardrails())
+            let err = validate_proof_receipt(&malformed, &execution, &verifier)
                 .expect_err("non-production backend labels must reject before decoding");
             assert!(
                 err.contains(PROOF_RELATION_UNAVAILABLE),
@@ -1067,7 +1052,7 @@ mod tests {
         };
         assert_ne!(alternate_bytes, canonical.bytes);
         let alternate = ProofBox::new(canonical.backend, alternate_bytes);
-        let err = validate_proof_receipt(&alternate, &execution, &verifier, test_guardrails())
+        let err = validate_proof_receipt(&alternate, &execution, &verifier)
             .expect_err("alternate-layout RAM-LFE proof envelope must reject");
         assert!(
             err.contains(PROOF_RELATION_UNAVAILABLE),
@@ -1093,29 +1078,42 @@ mod tests {
         let verifier = sample_proof_verifier();
         let execution = sample_proof_payload();
         let proof = sample_proof_box(&verifier, |_| {});
+        let key = VerifyingKeyBox::new(
+            verifier.proof_backend.clone(),
+            verifier.verifying_key_bytes.clone(),
+        );
+        // Exercise local limits at the actual native verifier. Policy admission
+        // refuses the missing execution relation independently of those limits.
+        let verify = |limits| {
+            crate::zk::verify_for_relation(
+                crate::zk::ProofRelation::PublicInputBinding,
+                &proof,
+                &key,
+                limits,
+            )
+        };
+        use iroha_core_zk::{ProofVerificationError, VerificationAttemptError::Rejected};
         let mut disabled = test_guardrails();
         disabled.pipa_r_enabled = false;
-        let err = validate_proof_receipt(&proof, &execution, &verifier, disabled)
-            .expect_err("disabled native PIPA-R verification must reject");
-        assert!(
-            err.contains(PROOF_RELATION_UNAVAILABLE),
-            "unexpected error: {err}"
-        );
+        assert!(matches!(
+            verify(disabled),
+            Err(Rejected(ProofVerificationError::BackendDisabled))
+        ));
         let mut envelope_limited = test_guardrails();
-        envelope_limited.pipa_r_max_envelope_bytes = proof.bytes.len().saturating_sub(1);
-        let err = validate_proof_receipt(&proof, &execution, &verifier, envelope_limited)
-            .expect_err("oversized envelope must reject before decode");
-        assert!(
-            err.contains(PROOF_RELATION_UNAVAILABLE),
-            "unexpected error: {err}"
-        );
+        envelope_limited.pipa_r_max_envelope_bytes = proof.bytes.len() - 1;
+        assert!(matches!(
+            verify(envelope_limited),
+            Err(Rejected(ProofVerificationError::EnvelopeTooLarge { .. }))
+        ));
         let mut proof_limited = test_guardrails();
         proof_limited.pipa_r_max_proof_bytes = 1;
-        let err = validate_proof_receipt(&proof, &execution, &verifier, proof_limited)
-            .expect_err("oversized inner proof must reject");
-        assert!(
-            err.contains(PROOF_RELATION_UNAVAILABLE),
-            "unexpected error: {err}"
+        assert!(matches!(
+            verify(proof_limited),
+            Err(Rejected(ProofVerificationError::ProofTooLarge { .. }))
+        ));
+        assert_eq!(
+            validate_proof_receipt(&proof, &execution, &verifier),
+            Err(PROOF_RELATION_UNAVAILABLE.to_owned()),
         );
     }
 }
@@ -1175,21 +1173,13 @@ mod current_hkdf_execution_tests {
             ),
             payload,
         };
-        let guardrails = crate::zk::ZkVerifyGuardrails {
-            pipa_r_enabled: true,
-            pipa_r_max_envelope_bytes: usize::MAX,
-            pipa_r_max_proof_bytes: usize::MAX,
-            stark_enabled: true,
-            stark_max_envelope_bytes: usize::MAX,
-            stark_max_proof_bytes: usize::MAX,
-        };
         assert!(
-            validate_production_receipt(&receipt, &policy, 1_001, guardrails)
+            validate_production_receipt(&receipt, &policy, 1_001)
                 .unwrap_err()
                 .contains("inactive")
         );
         policy.active = true;
-        validate_production_receipt(&receipt, &policy, 1_001, guardrails).unwrap();
+        validate_production_receipt(&receipt, &policy, 1_001).unwrap();
         for expiry in [None, Some(1_000), Some(121_001)] {
             let mut changed = receipt.clone();
             changed.payload.expires_at_ms = expiry;
@@ -1199,7 +1189,7 @@ mod current_hkdf_execution_tests {
                     .sign_attestation(signer.private_key())
                     .unwrap(),
             );
-            assert!(validate_production_receipt(&changed, &policy, 1_001, guardrails).is_err());
+            assert!(validate_production_receipt(&changed, &policy, 1_001).is_err());
         }
         let mut changed = receipt.clone();
         changed.payload.program_digest = Hash::new(b"other-program");
@@ -1209,6 +1199,6 @@ mod current_hkdf_execution_tests {
                 .sign_attestation(signer.private_key())
                 .unwrap(),
         );
-        assert!(validate_production_receipt(&changed, &policy, 1_001, guardrails).is_err());
+        assert!(validate_production_receipt(&changed, &policy, 1_001).is_err());
     }
 }

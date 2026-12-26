@@ -227,26 +227,163 @@ def test_counter_requires_both_threads_and_rejects_stale_page(tmp_path, monkeypa
         assert len(json.loads((tmp_path / "counter.json").read_text())["counts"]) == 6
 
 
-def test_same_public_pairs_fresh_mining_and_disjoint_campaigns(tmp_path, monkeypatch):
-    args = arguments(tmp_path, names=driver.cold.FULL)
-    assert args
+@pytest.mark.parametrize("member", ["counter-test.bin", "counter-branch.bin", "counter.json", driver.COUNTER])
+def test_counter_never_clobbers_a_partial_run(tmp_path, monkeypatch, member):
+    monkeypatch.setattr(driver, "run", lambda *a, **kw: pytest.fail("unexpected helper launch"))
+    path = tmp_path / member
+    if member == driver.COUNTER:
+        path.symlink_to(tmp_path / "missing")
+    else:
+        path.write_text("original")
+    with pytest.raises(FileExistsError):
+        driver.counter(tmp_path)
+    assert path.is_symlink() if member == driver.COUNTER else path.read_text() == "original"
+
+
+def simulate_mining(tmp_path, monkeypatch, change=None, *, built=False):
+    """Exercise the actual transcript writer with inert files and a fake generator."""
+    arguments(tmp_path, names=driver.cold.FULL)
+    generator = tmp_path / "accel" / driver.GENERATOR
+    if not built:
+        for mode in driver.ledger.MODES:
+            (tmp_path / mode).mkdir()
+            driver.probe.save_json(tmp_path / mode / "build-record.json", {
+                "mode": mode, "generator_sha256": driver.probe.digest(b"inert example")})
+            (tmp_path / mode / driver.WORKER).write_bytes(b"inert worker")
+    generator.write_text("inert example")
+
+    def synthetic_stamp(manifest, envelope, context, authorization):
+        # The command double uses opaque bytes. Exercise the independent
+        # wire and stamp checker separately with framed inputs.
+        if authorization != b"authorization" + envelope[443:] or any(context):
+            raise ValueError("changed synthetic mining inputs")
+
+    monkeypatch.setattr(driver.mining, "check_stamp", synthetic_stamp)
+
+    def inputs(root):
+        members = [root / "accel" / driver.GENERATOR,
+                   *(root / mode / name for mode in driver.ledger.MODES
+                     for name in ("build-record.json", "source.sha256") if (root / mode / name).exists())]
+        return {p: driver.probe.digest(p.read_bytes()) for p in members}
+
+    monkeypatch.setattr(driver, "bound_inputs", inputs)
+    monkeypatch.setattr(driver, "retained_inputs", lambda root: (inputs(root), set()))
+    monkeypatch.setattr(driver, "idle", lambda: None)
     calls = []
-    monkeypatch.setattr(driver, "bound_inputs", lambda root: {})
+
+    def generate(command, *, cwd, stdout, stderr, env, check):
+        calls.append(command)
+        executable, path, count, threads, variant, *flags = command
+        folder = Path(path)
+        assert executable == str(generator) and folder.name == f"s{count}-{variant}" and threads == "1"
+        assert flags == (["--max-context"] if count == "1000" else [])
+        (tmp_path / folder.name).rename(folder)
+        envelope = (folder / "envelope.norito").read_bytes()
+        authorization = b"authorization" + envelope[443:]
+        (folder / "authorization.norito").write_bytes(authorization)
+        manifest = json.loads((folder / "manifest.json").read_text())
+        manifest.update(schema="parliament-canonical-resource-fixture-v1", threads=1, stamp_attempts=12,
+                        proof_bytes=233_012, stamp_nonce_hex=envelope[408:440].hex(), authorization_bytes=len(authorization),
+                        authenticated_chain_evidence=False, native_execution_qualified=False,
+                        current_candidate_qualified=False, complete_64_mib_certificate=False, full_profile_proved=False,
+                        independent_external_cryptographic_review=False, production_qualified=False)
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        stdout.write((f"{folder}: seats={count}, proof=233012 bytes, envelope=233455 bytes, stamp=29 bits/"
+                      f"12 attempts, verifier={manifest['typed_verifier_result']}\n").encode())
+        stderr.write(b"test mining progress\n")
+        if change:
+            change(generator, folder)
+        return subprocess.CompletedProcess(command, 0)
+
+    with monkeypatch.context() as recording:
+        recording.setattr(driver.subprocess, "run", generate)
+        driver.fixtures(tmp_path, 1)
+    assert len(calls) == 6
+
+
+@pytest.mark.parametrize("change", ["generator", "exit", "index", "receipt", "build"])
+def test_direct_ledger_binds_mining_without_the_driver(tmp_path, monkeypatch, change):
+    simulate_mining(tmp_path, monkeypatch)
+    mode = driver.ledger.Mode(tmp_path, "portable")
+    assert set(mode.checked_pairs()) == set(driver.cold.FULL)
+    if change in ("index", "receipt"):
+        member = tmp_path / ("fixtures.json" if change == "index" else "mining.json")
+        member.symlink_to(member.rename(tmp_path / "same-bytes"))
+    elif change == "exit":
+        (tmp_path / "mine-s3-valid.exit").write_text("1\n")
+    elif change == "build":
+        (tmp_path / "portable/build-record.json").write_text('{"mode": "accel"}')
+    else:
+        (tmp_path / "accel" / driver.GENERATOR).write_bytes(b"different generator")
+    with pytest.raises(ValueError, match="mining"):
+        mode.checked_pairs()
+
+
+@pytest.mark.parametrize("change", ["generator", "transcript", "manifest", "authorization"])
+def test_mining_detects_drift_before_next_launch(tmp_path, monkeypatch, change):
+    def edit(generator, folder):
+        assert folder.name == driver.cold.FULL[0]
+        if change == "manifest":
+            path = folder / "manifest.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), "production_qualified": True}))
+        elif change == "authorization":
+            path = folder / "authorization.norito"
+            path.write_bytes(path.read_bytes()[:-1] + b"!")
+        else:
+            {"generator": generator, "transcript": tmp_path / "mine-s3-valid.command.json"}[change].write_text("{}")
+
+    with pytest.raises(ValueError, match="changed|invocation|manifest"):
+        simulate_mining(tmp_path, monkeypatch, edit)
+    assert not (tmp_path / "mining.json").exists()
+
+
+@pytest.mark.parametrize("change", ["generator", "portable_build", "exit", "err", "argv", "env", "output",
+                                    "threads", "nonce", "authorization", "link", "receipt"])
+def test_mining_replay_refuses_wrong_build_or_transcripts_before_launch(tmp_path, monkeypatch, change):
+    simulate_mining(tmp_path, monkeypatch)
+    monkeypatch.setattr(driver, "run", lambda *a, **kw: pytest.fail("unexpected campaign"))
+    folder = tmp_path / "fixtures/s3-valid"
+    if change in ("argv", "env"):
+        path = tmp_path / "mine-s3-valid.command.json"
+        command = json.loads(path.read_text())
+        if change == "argv":
+            command["argv"][0] = str(tmp_path / "portable" / driver.GENERATOR)
+        else:
+            command["env"]["RUSTFLAGS"] = "-C target-cpu=native"
+        path.write_text(json.dumps(command))
+    elif change in ("threads", "nonce"):
+        path = folder / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest.update({"threads": True} if change == "threads" else {"stamp_nonce_hex": "00" * 32})
+        path.write_text(json.dumps(manifest))
+    elif change == "link":
+        path = folder / "context.norito"
+        path.symlink_to(path.rename(folder / "moved"))
+    elif change == "receipt":
+        path = tmp_path / "mining.json"
+        receipt = json.loads(path.read_text())
+        receipt["threads"] = True
+        path.write_text(json.dumps(receipt))
+    else:
+        path = {"generator": tmp_path / "accel" / driver.GENERATOR,
+                "portable_build": tmp_path / "portable/build-record.json",
+                "exit": tmp_path / "mine-s3-valid.exit", "err": tmp_path / "mine-s3-valid.err",
+                "output": tmp_path / "mine-s3-valid.out", "authorization": folder / "authorization.norito"}[change]
+        path.write_text("1\n" if change == "exit" else "substituted!!")
+    with pytest.raises(ValueError, match="mining|generator"):
+        driver.collect(tmp_path, 2)
+
+
+def test_same_public_pairs_fresh_mining_and_disjoint_campaigns(tmp_path, monkeypatch):
+    simulate_mining(tmp_path, monkeypatch)
+    calls = []
 
     def run(log, command):
         calls.append(command)
-        if log.name.startswith("mine-"):
-            (_, destination, count, threads, variant, *flags) = command
-            assert destination.name == f"s{count}-{variant}" and threads == 1
-            assert flags == (["--max-context"] if count == "1000" else [])
-            (tmp_path / destination.name).rename(destination)
         if log.name in ("cold-accel", "shapes-portable"):
             raise subprocess.CalledProcessError(1, command)
 
     monkeypatch.setattr(driver, "run", run)
-    driver.fixtures(tmp_path, 1)
-    assert len(calls) == 6
-    calls.clear()
     assert driver.collect(tmp_path, 2) == 1
     assert len(calls) == 2 and all(cmd.count("--fixture") == 6 and "--counter" not in cmd for cmd in calls)
     assert all(cmd[2] == "scripts/check_parliament_ballot_cold.py" for cmd in calls)
@@ -265,6 +402,31 @@ def test_same_public_pairs_fresh_mining_and_disjoint_campaigns(tmp_path, monkeyp
     assert len(calls) == 8
 
 
+def test_bad_counter_keeps_independent_jobs_running(tmp_path, monkeypatch):
+    simulate_mining(tmp_path, monkeypatch)
+    calls = []
+
+    def reject(*args):
+        raise ValueError("missing counter evidence")
+
+    monkeypatch.setattr(driver.ledger, "checked_counter", reject)
+    monkeypatch.setattr(driver, "run", lambda log, command: calls.append(log.name))
+    assert driver.collect(tmp_path, None) == 1
+    assert calls == [f"{job}-{mode}" for mode in driver.ledger.MODES for job in ("campaign", "refusals", "shapes")]
+
+
+def test_mining_manifest_cannot_be_changed_between_modes(tmp_path, monkeypatch):
+    simulate_mining(tmp_path, monkeypatch)
+
+    def drift(log, command):
+        assert log.name == "cold-accel"
+        (tmp_path / "fixtures.json").write_text("{}")
+
+    monkeypatch.setattr(driver, "run", drift)
+    with pytest.raises(ValueError, match="drift before cold-portable"):
+        driver.collect(tmp_path, 2)
+
+
 def test_gate_coverage_private_output_and_independent_failures(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(driver, "idle", lambda: None)
@@ -275,6 +437,8 @@ def test_gate_coverage_private_output_and_independent_failures(tmp_path, monkeyp
         calls.append(command)
         if len(calls) == 1:
             raise subprocess.CalledProcessError(2, command)
+        if len(calls) == 2:
+            raise FileExistsError(log)
 
     monkeypatch.setattr(driver, "run", run)
     root = tmp_path / "workers"
@@ -307,6 +471,19 @@ def test_real_build_obligation_replays_both_modes_and_all_raw_logs(evidence):
         assert set(commands) == {"cargo", "rustc", "tree-" + mode.name, "build-" + mode.name}
         expected = {f"{stage}.{suffix}" for stage in commands for suffix in ("command.json", "exit", "out", "err")}
         assert record["build_inputs_sha256"] == {name: originals[evidence.root / name] for name in expected}
+
+
+def test_replaying_prior_build_never_authorizes_current_launch(evidence):
+    source = evidence.repo / "crates/iroha_data_model/Cargo.toml"
+    source.write_text("concurrent change")
+    retained, dependencies = driver.retained_inputs(evidence.root)
+    assert source.parent in dependencies and source not in retained
+    assert evidence.root / "accel" / driver.GENERATOR in retained
+    with pytest.raises(ValueError, match="changed build inputs"):
+        driver.bound_inputs(evidence.root)
+    (evidence.root / "build-portable.exit").write_text("1\n")
+    with pytest.raises(ValueError, match="unsuccessful"):
+        driver.retained_inputs(evidence.root)
 
 
 def rewrite_transcript(evidence, file, content):
@@ -443,6 +620,16 @@ def test_missing_raw_logs_and_changed_build_record_stay_open(evidence, change):
         (mode.directory / "build-record.json").write_text(json.dumps(record))
     with pytest.raises(ValueError):
         driver.ledger.current_executables(evidence)
+    with pytest.raises(ValueError):
+        driver.bound_inputs(evidence.root)
+
+
+@pytest.mark.parametrize("name", ["build-record.json", "features.json", "source.sha256", driver.WORKER, driver.GENERATOR])
+def test_equal_bytes_in_linked_build_member_rejected_before_launch(evidence, name):
+    path = evidence.modes[1].directory / name
+    path.symlink_to(path.rename(path.with_name("other")))
+    with pytest.raises(ValueError, match="linked build member"):
+        driver.bound_inputs(evidence.root)
 
 
 def test_ledger_keeps_both_terms_open_on_one_bad_invocation(evidence):
