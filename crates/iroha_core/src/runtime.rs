@@ -65,6 +65,16 @@ pub use catalog::{
 };
 pub use retirement::source_ownership;
 
+/// Selection to sign in an original child foundation recipe. This grants no
+/// authority to install the recipe on an already running root.
+///
+/// # Errors
+/// The release cannot construct or identify its exact child foundation.
+pub fn child_foundation_selection_id()
+-> Result<iroha_data_model::runtime::definition::SelectionId, CatalogError> {
+    Ok(release_catalog()?.child_foundation()?.0.id()?)
+}
+
 /// The definitions a new World is founded with: the baseline's.
 ///
 /// # Errors
@@ -131,6 +141,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::NPOS_ELECTION.module
         || through == catalog::additions::INROU_WATERMARKS.module
         || through == catalog::additions::STAKING_COMMISSION.module
+        || through == catalog::additions::PRIVATE_SPONSORSHIP.module
         || through == catalog::additions::CITIZEN_REFERENDA.module
         || through == catalog::additions::PRIVATE_SWAP.module
         || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
@@ -159,6 +170,7 @@ pub fn activate_additions_for_testing(
                 || addition.module == catalog::additions::NPOS_ELECTION.module
                 || addition.module == catalog::additions::INROU_WATERMARKS.module
                 || addition.module == catalog::additions::STAKING_COMMISSION.module
+                || addition.module == catalog::additions::PRIVATE_SPONSORSHIP.module
                 || addition.module == catalog::additions::CITIZEN_REFERENDA.module
                 || addition.module == catalog::additions::MULTISIG_REGISTRATION.module
                 || addition.module == catalog::additions::SORAFS_RELIABILITY.module)
@@ -180,6 +192,8 @@ pub fn activate_additions_for_testing(
             .map_err(|error| error.to_string())?;
         let applied = change
             .apply(&current, &published)
+            .map_err(|error| error.to_string())?;
+        catalog::private_sponsorship::check_transition(&block, &current, &applied.selection)
             .map_err(|error| error.to_string())?;
         catalog::private_settlement_padding::check_transition(&block, &current, &applied.selection)
             .map_err(|error| error.to_string())?;
@@ -449,6 +463,11 @@ fn draft_addition_for_selection(
             module: module.into(),
             reason: error.to_string(),
         })?;
+    catalog::private_sponsorship::check_transition(
+        world,
+        world.runtime_selection(),
+        &successor.selection,
+    )?;
     catalog::private_settlement_padding::check_transition(
         world,
         world.runtime_selection(),

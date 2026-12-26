@@ -358,6 +358,7 @@ mod tests {
             parent_network_id: chain.network_id(),
             dataspace_id: DataSpaceId::from_hash(&name.name_hash()),
             dataspace_alias: alias.into(),
+            child_admin_policy: None,
         };
         let ports = crate::managed::LocalnetPorts::reserve().unwrap();
         let prepared =

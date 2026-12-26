@@ -19926,9 +19926,10 @@ fn multisig_assessed_transfer_intent(
 
 /// Project the complete burn and its trace together. Keep the trace opaque to
 /// Torii and preserve the balance scope. The native instructions remain the
-/// authority for approval, including every byte of the trace.
+/// authority for approval, including every byte of the trace. The enclosing
+/// proposal identifies the approving multisig. A permitted burn can instead
+/// debit a separate redemption holding, whose owner must remain visible.
 fn multisig_traced_burn_intent(
-    account: &AccountId,
     proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
 ) -> Option<IrohaJson> {
     use iroha_data_model::prelude as dm;
@@ -19940,9 +19941,6 @@ fn multisig_traced_burn_intent(
         return None;
     };
     let holding = burn.destination();
-    if holding.account() != account {
-        return None;
-    }
     let log = trace.as_any().downcast_ref::<dm::Log>()?;
     if log.level != dm::Level::TRACE {
         return None;
@@ -19952,7 +19950,7 @@ fn multisig_traced_burn_intent(
         "asset_id": (holding.definition().to_string()),
         "asset_holding_id": (holding.canonical_literal()),
         "amount": (burn.object().to_string()),
-        "from_account_id": (account.to_string()),
+        "from_account_id": (holding.account().to_string()),
         "trace_message": (log.msg.as_str()),
     }))
     .ok()
@@ -19969,7 +19967,7 @@ fn multisig_proposal_operation_type<W: iroha_core::state::WorldReadOnly>(
     {
         return intent.operation_type;
     }
-    if multisig_traced_burn_intent(multisig_account_id, proposal).is_some() {
+    if multisig_traced_burn_intent(proposal).is_some() {
         return "BURN";
     }
     let Some(first_instruction) = proposal.instructions.first() else {
@@ -20027,7 +20025,7 @@ fn multisig_proposal_intent<W: iroha_core::state::WorldReadOnly>(
     strict_multisig_contract_call_intent_with_world(world, multisig_account_id, proposal)
         .map(|intent| intent.intent)
         .or_else(|| multisig_assessed_transfer_intent(multisig_account_id, proposal))
-        .or_else(|| multisig_traced_burn_intent(multisig_account_id, proposal))
+        .or_else(|| multisig_traced_burn_intent(proposal))
         .or_else(|| single_multisig_execute_trigger_intent(proposal))
         .or_else(|| {
             proposal.instructions.first().and_then(|instruction| {
@@ -23003,16 +23001,16 @@ None,
     }
 
     #[test]
-    fn traced_burn_intent_requires_exact_self_burn_and_trace() {
+    fn traced_burn_intent_preserves_exact_holding_owner_and_trace() {
         use iroha_data_model::asset::AssetBalanceScope;
         use iroha_model_base::topology::DataSpaceId;
 
         let account = checked_multisig_selector_account_id(0x79, "burn authority");
-        let other = checked_multisig_selector_account_id(0x78, "other authority");
+        let intake = checked_multisig_selector_account_id(0x78, "redemption intake");
         let definition = test_asset_definition_id();
         let holding = dm::AssetId::with_scope(
             definition.clone(),
-            account.clone(),
+            intake.clone(),
             AssetBalanceScope::Dataspace(DataSpaceId::new(7)),
         );
         let burn: dm::InstructionBox = dm::Burn::asset_quantity(25_u32, holding).into();
@@ -23035,12 +23033,17 @@ None,
         assert_eq!(intent, norito::json!({
             "kind": "BURN",
             "asset_id": (definition.to_string()),
-            "asset_holding_id": (format!("{definition}#{account}#dataspace:7")),
+            "asset_holding_id": (format!("{definition}#{intake}#dataspace:7")),
             "amount": "25",
-            "from_account_id": (account.to_string()),
+            "from_account_id": (intake.to_string()),
             "trace_message": (text),
         }));
-        assert!(multisig_proposal_intent(&view, &other, &proposal).is_none());
+        // The same native holding is projected under its own authority too.
+        let own = multisig_proposal_intent(&view, &intake, &proposal)
+            .expect("self burn")
+            .try_into_any_norito::<norito::json::Value>()
+            .expect("JSON intent");
+        assert_eq!(own, intent);
         for instructions in [
             vec![burn.clone()],
             vec![burn.clone(), info],

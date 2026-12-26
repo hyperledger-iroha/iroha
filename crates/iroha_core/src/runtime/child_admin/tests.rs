@@ -63,6 +63,21 @@ fn fixture_with_recipe(include_recipe: bool) -> (State, Vec<KeyPair>) {
         ..Default::default()
     };
     let state = State::new_with_nexus_for_testing(world, nexus, LiveQueryStore::start_test());
+    let keys = install_foundation(&state, scope, include_recipe);
+    (state, keys)
+}
+
+pub(crate) fn install_foundation(
+    state: &State,
+    scope: SumeragiRootScope,
+    include_recipe: bool,
+) -> Vec<KeyPair> {
+    let SumeragiRootScope::Dataspace {
+        dataspace_id: ds, ..
+    } = scope
+    else {
+        panic!("child root")
+    };
     let mut keys: Vec<_> = (31..=33)
         .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
         .collect();
@@ -127,7 +142,7 @@ fn fixture_with_recipe(include_recipe: bool) -> (State, Vec<KeyPair>) {
         next_nonce: 0,
     });
     block.commit();
-    (state, keys)
+    keys
 }
 
 fn header() -> BlockHeader {
@@ -851,6 +866,41 @@ fn populated_selected_cell_alone_does_not_establish_original_foundation() {
             .next_nonce,
         0
     );
+}
+
+#[test]
+fn private_fee_sponsor_schedule_needs_threshold_and_does_not_grant_early_access() {
+    use super::super::catalog::{additions::PRIVATE_SPONSORSHIP, private_sponsorship};
+    let (state, ds, _, keys) = crate::executor::root_fees::private_sponsor_before_selection();
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    bind_scope(&mut tx);
+    let change = super::super::draft_addition(
+        &*tx.world,
+        state.network_id,
+        PRIVATE_SPONSORSHIP.module,
+        7,
+        [7; 32],
+    )
+    .unwrap();
+    assert_eq!(change.root, RootScopeV1::DataSpace(ds));
+    let id = change.id().unwrap();
+    let schedule = ChildRuntimeAdminActionV1::Schedule {
+        change_set: change,
+        provenance: vec![],
+    };
+    let insufficient = action(&tx, &keys[..1], schedule.clone());
+    assert!(execute(&mut tx, insufficient.into()).is_err());
+    assert!(tx.world.runtime_change_sets.get(&id).is_none());
+    let approved = action(&tx, &keys[..2], schedule);
+    execute(&mut tx, approved.into()).unwrap();
+    assert_eq!(
+        tx.world.runtime_change_sets.get(&id).unwrap().status,
+        ChangeSetStatusV1::Scheduled
+    );
+    assert!(!private_sponsorship::selected(
+        tx.world.runtime_selection.canonical()
+    ));
 }
 
 #[test]

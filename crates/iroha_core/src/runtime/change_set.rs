@@ -875,6 +875,10 @@ pub fn activate_due(
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
                     }
+                    if let Err(reason) = super::catalog::private_sponsorship::check_transition(&*wtx, &current, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
+                    }
                     if let Err(reason) = super::catalog::private_settlement_padding::check_transition(&*wtx, &current, &applied.selection) {
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
@@ -1135,6 +1139,11 @@ pub fn lapse_reason(
         crate::smartcontracts::isi::sorafs_authority::validate_activation_inventory(wtx)
     {
         return Some(reason);
+    }
+    if let Err(reason) =
+        super::catalog::private_sponsorship::check_transition(wtx, &current, &applied.selection)
+    {
+        return Some(reason.to_string());
     }
     if let Err(reason) = super::catalog::private_settlement_padding::check_transition(
         wtx,

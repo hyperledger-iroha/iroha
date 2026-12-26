@@ -510,6 +510,7 @@ import Iroha.Isi.Nexus.FeeDebit
 import Iroha.Isi.Nexus.FeeLeases
 import Iroha.Isi.Nexus.FeeLifecycle
 import Iroha.Isi.Nexus.FeePaid
+import Iroha.Isi.Nexus.FeePrivate
 import Iroha.Isi.Nexus.FeeProgress
 import Iroha.Isi.Nexus.FeeRevision
 import Iroha.Isi.Nexus.FeeSolvency

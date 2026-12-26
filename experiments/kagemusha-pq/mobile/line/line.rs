@@ -8,6 +8,7 @@ use super::*;
 use endpoint::Terminal;
 use linear::{Arithmetic, Coins};
 use table::Lane;
+mod anchor;
 
 const BITS_ROW: usize = 15;
 const WIDTH: usize = BITS_ROW + 8;
@@ -192,7 +193,7 @@ fn equality(point: &[E]) -> Vec<E> {
 
 /// Independent dot product over the original table in a different order.
 /// No projected coefficients or powers from the line calculation are reused.
-fn direct(polys: &[&[F]], q: &Obligation<E>) -> Result<()> {
+fn direct(polys: &[&[F]], q: &Obligation<E>) -> Result<[E; 3]> {
     let src = sources(polys)?;
     let rows = equality(&q.point[..BITS_ROW]);
     let cols = equality(&q.point[BITS_ROW..]);
@@ -204,28 +205,44 @@ fn direct(polys: &[&[F]], q: &Obligation<E>) -> Result<()> {
                 v.0[0] += w.0[0] * r[l];
                 v.0[1] += w.0[1] * r[l];
             }
-            v * cols[i]
+            let phase = match i % 128 {
+                47..100 => 0,
+                100..110 => 1,
+                _ => 2,
+            };
+            (phase, v * cols[i])
         })
         .collect::<Vec<_>>();
+    let mut answers = [E::ZERO; 3];
+    for (phase, value) in terms {
+        answers[phase] += value;
+    }
     ensure!(
-        terms.into_iter().sum::<E>() == q.value,
+        answers.iter().copied().sum::<E>() == q.value,
         "coefficient MLE differs"
     );
-    Ok(())
+    Ok(answers)
 }
 
 /// Private differential check. Branch only a clone of the actual transcript.
 /// No opening messages, private columns, coordinates or answers are exported.
-pub(super) fn audit(c: &Fs, k: Coins<E>, t: &Terminal<E>, polys: &[&[F]]) -> Result<()> {
+pub(super) fn audit(
+    c: &Fs,
+    k: Coins<E>,
+    t: &Terminal<E>,
+    polys: &[&[F]],
+    private: [&Panel; 3],
+    roots: [Digest; 3],
+) -> Result<()> {
     let start = Instant::now();
     let high = message(polys, t, k)?;
     let q = reduce(&mut c.clone(), k, t, &high)?;
-    direct(polys, &q)?;
+    let phases = direct(polys, &q)?;
     eprintln!(
         "line_reduction=ok slots=207 coefficients=6782976 axes=23 raw_bytes=240 authentication_pending=true elapsed_us={}",
         start.elapsed().as_micros()
     );
-    Ok(())
+    anchor::check(private, roots, &q, phases)
 }
 #[cfg(test)]
 mod tests;

@@ -46,7 +46,7 @@ pub struct FundingRequirement {
     pub debit_source: FeeDebitSource,
     /// Exact asset definition.
     pub asset_definition: AssetDefinitionId,
-    /// Exact balance bucket; sponsor vaults support only global assets.
+    /// Exact Global or private data space balance bucket.
     pub balance_scope: AssetBalanceScope,
     /// Aggregate principal and maximum charges for this debit source.
     pub required: Quantity,
@@ -123,12 +123,14 @@ impl Client {
     /// Check cumulative principal and maximum fees before a sequence of transactions.
     ///
     /// Principal identities explicitly bind the authority and balance scope. Each fee uses the
-    /// queried definition policy and its quote's exact route: global balances are shared across
-    /// routes, while restricted balances remain separate for each dataspace.
+    /// queried definition policy and its quote's exact route. Global balances are shared across
+    /// routes, while restricted balances remain separate for each data space.
     /// Authority balances are queried exactly. Sponsor requirements use the most conservative
-    /// quoted vault and epoch capacities for each program revision. Block capacities remain
-    /// per-transaction because sequential stages may finalize in different blocks. This read
-    /// does not reserve funds; every transaction still requires its exact SDK quote and admission.
+    /// quoted vault and epoch capacities for each program revision. Private sponsor quotes
+    /// cover one draft only. Re-quote subsequent stages after the previous stage finalizes.
+    /// Global block capacities remain per-transaction because sequential stages may finalize
+    /// in different blocks. Every transaction still requires its exact SDK quote and admission.
+    /// This read reserves no funds.
     ///
     /// # Errors
     /// Rejects malformed quotes, changed payers/revisions, incomplete balance reads, arithmetic
@@ -232,7 +234,7 @@ fn aggregate_funding(
     }
     let mut required = principal.clone();
     let mut sponsored: BTreeMap<
-        (FeeSponsorProgramId, AssetDefinitionId),
+        (FeeSponsorProgramId, AssetDefinitionId, AssetBalanceScope),
         (u64, Quantity, Quantity),
     > = BTreeMap::new();
     for quote in quotes {
@@ -242,11 +244,6 @@ fn aggregate_funding(
         if let Some((program, revision)) = quote.intent.sponsor_program() {
             let mut stage = BTreeMap::new();
             for component in &quote.components {
-                if required_policy(policies, &component.asset_definition_id)?
-                    != AssetBalancePolicy::Global
-                {
-                    eyre::bail!("sponsor funding requires a registered global asset policy");
-                }
                 add_quantity(
                     &mut stage,
                     &component.asset_definition_id,
@@ -254,13 +251,32 @@ fn aggregate_funding(
                 )?;
             }
             for capacity in &quote.capacities {
+                let scope = match required_policy(policies, &capacity.asset_definition_id)? {
+                    AssetBalancePolicy::Global => AssetBalanceScope::Global,
+                    AssetBalancePolicy::DataspaceRestricted => {
+                        let route = quote.observation.route_dataspace_id;
+                        if route == iroha_model_base::topology::DataSpaceId::UNIVERSAL {
+                            eyre::bail!("restricted sponsor funding requires a private data space");
+                        }
+                        let projected = iroha_torii_shared::FeeQuoteCapacity::for_private_quote(
+                            &quote.components,
+                        )
+                        .map_err(|error| eyre!(error))?;
+                        if quote.capacities != projected {
+                            eyre::bail!(
+                                "private sponsor capacity must cover only the quoted draft"
+                            );
+                        }
+                        AssetBalanceScope::Dataspace(route)
+                    }
+                };
                 let available = capacity
                     .vault_balance
                     .try_sub(&capacity.reserve_floor)?
                     .min(capacity.program_epoch_remaining.clone())
                     .min(capacity.beneficiary_epoch_remaining.clone());
                 let entry = sponsored
-                    .entry((program.clone(), capacity.asset_definition_id.clone()))
+                    .entry((program.clone(), capacity.asset_definition_id.clone(), scope))
                     .or_insert_with(|| (revision, Quantity::zero(), available.clone()));
                 if entry.0 != revision {
                     eyre::bail!("native funding quotes disagree on the immutable sponsor revision");
@@ -287,21 +303,23 @@ fn aggregate_funding(
     }
     let sponsors = sponsored
         .into_iter()
-        .map(|((program, asset_definition), (_, required, available))| {
-            ensure_funded(
-                &asset_definition,
-                &required,
-                &available,
-                "sponsor vault reserve and epoch capacity",
-            )?;
-            Ok(FundingRequirement {
-                debit_source: FeeDebitSource::SponsorProgram(program),
-                asset_definition,
-                balance_scope: AssetBalanceScope::Global,
-                required,
-                available,
-            })
-        })
+        .map(
+            |((program, asset_definition, balance_scope), (_, required, available))| {
+                ensure_funded(
+                    &asset_definition,
+                    &required,
+                    &available,
+                    "sponsor vault reserve and epoch capacity",
+                )?;
+                Ok(FundingRequirement {
+                    debit_source: FeeDebitSource::SponsorProgram(program),
+                    asset_definition,
+                    balance_scope,
+                    required,
+                    available,
+                })
+            },
+        )
         .collect::<Result<Vec<_>>>()?;
     Ok((required, sponsors))
 }

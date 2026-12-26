@@ -516,6 +516,7 @@ pub mod isi {
             id: &AssetId,
             amount: &Quantity,
         ) -> Result<Quantity, Error> {
+            ensure_not_private_fee_custody(self, id)?;
             if self.game_custody_by_account.get(id.account()).is_some() {
                 return Err(InstructionExecutionError::InvariantViolation(
                     "native game custody accepts only exact native entry funding".into(),
@@ -2115,6 +2116,8 @@ pub mod isi {
         SorafsReserveCustody,
         KagemushaReserveCustody,
         FxEscrowRelease,
+        /// A private sponsor deposits the root currency into its program's custody.
+        FeeSponsorFunding,
         FeeSponsorCustody,
         OracleReward,
         OraclePenalty,
@@ -2196,11 +2199,38 @@ pub mod isi {
         ImplicitReceive,
         ExistingAccount,
     }
+    // Sponsor custody is a dedicated physical balance. Having its key or a
+    // definition-wide asset permission cannot move the backing of a program.
+    fn ensure_not_private_fee_custody(
+        world: &WorldTransaction<'_, '_>,
+        id: &AssetId,
+    ) -> Result<(), Error> {
+        // Most transfers never touch this account. Avoid resolving the complete
+        // runtime family for every unrelated debit and credit.
+        let policy = world.parameters.get_before_block().root_fees();
+        if policy.is_some_and(|p| {
+            id.account() != &p.sponsor_vault_custody_account_id
+                || id.definition() != &p.fee_asset_id
+        }) || !crate::executor::root_fees::private_sponsorship_enabled(world)
+        {
+            return Ok(());
+        }
+        Err(InstructionExecutionError::InvariantViolation(
+            if policy.is_none() {
+                "private sponsorship requires original fee custody"
+            } else {
+                "private fee custody requires an exact sponsor program movement"
+            }
+            .into(),
+        ))
+    }
+
     pub(in crate::smartcontracts::isi) fn ensure_user_numeric_asset_source_authority(
         state_transaction: &StateTransaction<'_, '_>,
         authority: &AccountId,
         source_id: &AssetId,
     ) -> Result<(), Error> {
+        ensure_not_private_fee_custody(&state_transaction.world, source_id)?;
         if source_id.account() == authority {
             return Ok(());
         }
@@ -3186,6 +3216,9 @@ pub mod isi {
                 NumericAssetTransferSourcePolicy::FeeSponsorCustody => {
                     ("FeeSponsorCustody", SourceDetail::Empty)
                 }
+                NumericAssetTransferSourcePolicy::FeeSponsorFunding => {
+                    ("FeeSponsorFunding", SourceDetail::Empty)
+                }
                 NumericAssetTransferSourcePolicy::OracleReward => {
                     ("OracleReward", SourceDetail::Empty)
                 }
@@ -3363,6 +3396,9 @@ pub mod isi {
                 }
                 NumericAssetTransferSourcePolicy::FeeSponsorCustody => {
                     ("FeeSponsorCustody", Vec::new())
+                }
+                NumericAssetTransferSourcePolicy::FeeSponsorFunding => {
+                    ("FeeSponsorFunding", Vec::new())
                 }
                 NumericAssetTransferSourcePolicy::OracleReward => ("OracleReward", Vec::new()),
                 NumericAssetTransferSourcePolicy::OraclePenalty => ("OraclePenalty", Vec::new()),
@@ -4015,6 +4051,12 @@ pub mod isi {
         let source_id = state_transaction
             .world
             .resolve_asset_id_for_current_scope(source_id)?;
+        if !matches!(
+            source_policy,
+            NumericAssetBurnSourcePolicy::FeeSponsorCustody
+        ) {
+            ensure_not_private_fee_custody(&state_transaction.world, &source_id)?;
+        }
         reject_uncovered_retail_asset_mutation(state_transaction, &source_id, "burn")?;
         crate::retail_fee::settle_balance(&mut state_transaction.world, &source_id)?;
         crate::validation_fee_rewards::ensure_reward_custody_debit(
@@ -7908,6 +7950,41 @@ pub mod isi {
             ),
         )
     }
+    /// Transfer a private program deposit under the signer's ordinary source
+    /// authority, selecting both physical buckets before any balance changes.
+    pub(in crate::smartcontracts::isi) fn execute_private_fee_sponsor_funding(
+        state: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        program: &iroha_data_model::nexus::FeeSponsorProgramId,
+        source: AssetId,
+        amount: Quantity,
+    ) -> Result<(), Error> {
+        let policy = crate::executor::root_fees::execution_custody_policy(state)?;
+        if !crate::executor::root_fees::private_sponsorship_enabled(&state.world)
+            || source.account() != &program.sponsor
+            || source.definition() != &policy.fee_asset_id
+            || !matches!(source.scope(), AssetBalanceScope::Dataspace(ds)
+                if Some(*ds) == state.current_dataspace_id && Some(*ds) == state.world.current_dataspace_id)
+        {
+            return Err(InstructionExecutionError::InvariantViolation(
+                "private fee deposit must use the exact sponsor and root currency".into(),
+            ));
+        }
+        let destination = AssetId::with_scope(
+            source.definition().clone(),
+            policy.sponsor_vault_custody_account_id.clone(),
+            *source.scope(),
+        );
+        let mut authorization = NumericAssetMovementAuthorization::transaction_user(
+            authority,
+            "private fee sponsor funding",
+        );
+        authorization.source_policy = NumericAssetTransferSourcePolicy::FeeSponsorFunding;
+        authorization.destination_admission =
+            NumericAssetDestinationAdmissionPolicy::ExistingAccount;
+        execute_numeric_asset_movement(state, source, destination, amount, authorization)
+    }
+
     /// Fund one sponsor-owned fee vault from the sponsor's exact prefunded genesis balance.
     pub(crate) fn execute_initial_genesis_fee_sponsor_funding_transfer(
         state_transaction: &mut StateTransaction<'_, '_>,
@@ -8091,6 +8168,9 @@ pub mod isi {
             let resolved_source_id = state_transaction
                 .world
                 .resolve_asset_id_for_scope_hint(&event_source_id, source_dataspace)?;
+            if source_policy != NumericAssetTransferSourcePolicy::FeeSponsorCustody {
+                ensure_not_private_fee_custody(&state_transaction.world, &resolved_source_id)?;
+            }
             ensure_privacy_public_reserve_source_policy(
                 state_transaction,
                 &resolved_source_id,
@@ -9685,6 +9765,12 @@ pub mod isi {
         spec: NumericSpec,
         source_policy: NumericAssetTransferSourcePolicy,
     ) -> Result<(), Error> {
+        if source_policy != NumericAssetTransferSourcePolicy::FeeSponsorCustody {
+            ensure_not_private_fee_custody(&state_transaction.world, source_id)?;
+        }
+        if source_policy != NumericAssetTransferSourcePolicy::FeeSponsorFunding {
+            ensure_not_private_fee_custody(&state_transaction.world, destination_id)?;
+        }
         if source_id.definition() != destination_id.definition() {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
@@ -9891,6 +9977,7 @@ pub mod isi {
                 ensure_not_native_escrow_source(state_transaction, source_id)?;
             }
             NumericAssetTransferSourcePolicy::User
+            | NumericAssetTransferSourcePolicy::FeeSponsorFunding
             | NumericAssetTransferSourcePolicy::LinkedFi
             | NumericAssetTransferSourcePolicy::NativeAmxFunding
             | NumericAssetTransferSourcePolicy::NativeEscrowFunding
@@ -10558,6 +10645,7 @@ pub mod isi {
             let resolved_asset_id = state_transaction
                 .world
                 .resolve_asset_id_for_current_scope(&asset_id)?;
+            ensure_not_private_fee_custody(&state_transaction.world, &resolved_asset_id)?;
             reject_uncovered_retail_asset_mutation(state_transaction, &resolved_asset_id, "burn")?;
             let quantity = self.object().clone();
             crate::validation_fee_rewards::ensure_reward_custody_debit(
@@ -10760,6 +10848,7 @@ pub mod isi {
         }
         let authorized_policy =
             exact_retail_reserve_policy(state_transaction, authority, &asset_id)?;
+        ensure_not_private_fee_custody(&state_transaction.world, &asset_id)?;
         installed_retail_policy_for_source(state_transaction, &asset_id)?;
         ensure_global_asset_write_on_authoritative_route(
             state_transaction,

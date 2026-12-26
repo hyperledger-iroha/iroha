@@ -37,6 +37,10 @@ supply. This ordering also handles the fee asset as principal and the receiver a
 It checks every unrelated balance and supply, including insertions and removals.
 A sponsor must also lose exactly the burn from its program vault, with matching block,
 program-epoch and beneficiary-epoch counters and no unrelated sponsor movements.
+For a charged private call the audit rechecks the active root selection, signed
+revision, enrollment, exact contract rule, budget and restricted custody. Only
+the deterministic [expired counters](nexus_fee_model.md#independent-private-data-spaces)
+may disappear.
 
 | Verified outcome | Principal | Fee |
 | --- | --- | --- |
@@ -53,7 +57,7 @@ without proving which internal instruction produced a matching net movement.
 
 This read-only audit scans the monetary ledgers outside consensus. It covers one
 direct, externally signed contract payment on one route. It rejects callbacks,
-independently settled legs, separate pipeline gas charges and private-root sponsors.
+independently settled legs and separate pipeline gas charges.
 It cannot attest arbitrary durable state, predict inclusion or establish finality.
 
 [Core tests](../crates/iroha_core/src/state/output_kotodama_settlement_tests.rs) compile

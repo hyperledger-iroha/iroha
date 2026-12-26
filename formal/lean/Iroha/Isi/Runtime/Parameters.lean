@@ -150,6 +150,8 @@ structure Env where
   operatorAccount : Nat → Option AccountId
   /-- Decode the staking asset, escrow and slash sink of a `PublicLaneStakingPolicy` payload. -/
   stakingCustody : Nat → Option (AssetDefId × AccountId × AccountId)
+  /-- Validate the proposed root policy in the executing selection. A signed
+  private root with sponsorship selected requires distinct sink and vault accounts. -/
   feeScopeOk : Nat → Nat → Bool
   /-- Typed canonical decoding and validation of a runtime policy payload. -/
   policyOk : String → Nat → Bool

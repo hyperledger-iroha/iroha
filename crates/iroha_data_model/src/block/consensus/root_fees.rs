@@ -38,7 +38,7 @@ pub struct RootFeePolicy {
     pub fee_asset_id: AssetDefinitionId,
     /// Exact account receiving native fees that transfer instead of burning.
     pub fee_sink_account_id: AccountId,
-    /// Exact custody account of isolated public sponsor-program vault balances.
+    /// Root-local custody account backing isolated sponsor-program vault balances.
     pub sponsor_vault_custody_account_id: AccountId,
     /// Authorities permitted to claim public XOR without a successful-claim fee.
     pub successful_claim_fee_exempt_authorities: RootFeeExemptions,
