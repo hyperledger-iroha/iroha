@@ -116,12 +116,11 @@ fn soranet_chaos_kit_and_report_round_trip() {
 fn kit_with_a_recorded_host() -> (tempfile::TempDir, std::process::Command) {
     let temp = tempdir().expect("tempdir");
     let kit = temp.path().join("kit");
-    let status = cargo_bin_cmd!("xtask")
+    cargo_bin_cmd!("xtask")
         .args(["soranet-chaos-kit", "--pop", "pop-a", "--out"])
         .arg(&kit)
-        .status()
-        .expect("run soranet-chaos-kit");
-    assert!(status.success());
+        .assert()
+        .success();
     let ssh = temp.path().join("ssh");
     let stub = "#!/bin/sh\necho \"$*\" >> \"$0.log\"\n[ \"$(wc -l < \"$0.log\")\" -ne 2 ]\n";
     fs::write(&ssh, stub).expect("stub");
