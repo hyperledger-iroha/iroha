@@ -105,6 +105,21 @@ def test_missing_effect_fails_translation(gate, name, before, after):
         gate.generate(items)
 
 
+def test_private_sponsorship_must_check_the_successor_and_lapse_on_refusal(gate):
+    items = gate.read_items()
+    body = items["activate"]
+    start = body.index("if let Err(reason) = super::catalog::private_sponsorship::check_transition(")
+    guard = body[start:body.index("}", start) + 1]
+    assert "n .privateSponsorship &&" in gate.generate(items)
+    for replacement in (
+        "",
+        guard.replace("&applied.selection", "&current"),
+        guard.replace("return false;", "return true;"),
+    ):
+        with pytest.raises(subprocess.CalledProcessError):
+            gate.generate(mutate(items, "activate", guard, replacement))
+
+
 def test_catalog_dependent_sccp_accounting_must_follow_release_support(gate):
     items = gate.read_items()
     body = items["activate"]
