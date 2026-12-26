@@ -2,38 +2,29 @@
 //!
 //! # Pipeline triggers
 //!
-//! Pipeline events are also the filter surface of *pipeline triggers*. A trigger runs inside
-//! block execution, so every peer has to observe the same events in the same order. Most
-//! pipeline statuses cannot give that guarantee, so a pipeline trigger may only be registered
-//! for one of three events, and the status has to be named explicitly:
+//! This branch checks pipeline filters at registration. The execution path does
+//! not yet dispatch pipeline events to stored triggers (see `roadmap.md`).
+//! To keep future execution deterministic across peers, registration requires
+//! an explicit status and accepts only these events:
 //!
 //! - `TransactionEvent` with [`TransactionStatus::Approved`].
-//! - `TransactionEvent` with [`TransactionStatus::Rejected`].
+//! - `TransactionEvent` with [`TransactionStatus::Rejected`] and a specific rejection reason.
 //! - `BlockEvent` with [`BlockStatus::Approved`].
 //!
-//! [`PipelineEventFilterBox::nondeterministic_dispatch_reason`] is the registration policy.
-//! This module only defines which filters are admissible; where and when the events are
-//! handed to triggers is decided by the executing node and is tracked in `roadmap.md`.
+//! [`PipelineEventFilterBox::nondeterministic_dispatch_reason`] defines this policy.
+//! Kotodama's `on pipeline transaction` and `on pipeline block` both select `Approved`.
 //!
-//! ## Use cases
+//! ## Potential uses once dispatch is implemented
 //!
-//! A pipeline trigger receives the event it matched and nothing else. A transaction event
-//! carries the transaction hash, the block height and the status (a rejected one also carries
-//! the rejection reason); a block event carries the block header. It does not carry the
-//! transaction's content, so a pipeline trigger cannot branch on what a transaction did. For
-//! reactions that depend on content, use a data trigger.
+//! A transaction event carries a hash, an optional block height, routing information
+//! and a status. For reactions that depend on transaction content, use a data trigger.
 //!
-//! - **Transaction `Rejected`** is the case a smart contract cannot cover. A rejected
-//!   transaction is rolled back, so its own code never runs a follow-up, and calling the next
-//!   contract "at the end of the logic" is impossible. A trigger is the only on-chain place
-//!   that observes the rejection together with its reason, e.g. to count rejections per
-//!   block or to record the rejection reason for operators.
-//! - **Transaction `Approved`** is for bookkeeping that does not depend on transaction
-//!   content, e.g. counting approved transactions per block. If the follow-up depends on what
-//!   the transaction did, chain it from the contract or use a data trigger instead.
-//! - **Block `Approved`** runs once per block, like a `time` trigger on `pre_commit`. The only
-//!   difference is the argument: the block header (height, hash) rather than a time interval.
-//!   Prefer the time trigger unless the header is needed.
+//! - **Transaction `Rejected`** could count failures of a particular kind even though
+//!   the rejected transaction rolls back. The filter compares the entire reason,
+//!   including any associated data. There is no wildcard for all rejections.
+//! - **Transaction `Approved`** could count approved transactions per block.
+//! - **Block `Approved`** could record information from the block header. For work
+//!   that only needs to run at pre-commit, use a time trigger.
 //!
 //! ## Excluded events
 //!
@@ -688,6 +679,21 @@ mod tests {
 
         let matched = apply_filter(&events, &filter);
         assert_eq!(matched, vec![events[0].clone(), events[1].clone()]);
+    }
+
+    #[test]
+    fn rejected_transaction_filter_matches_only_the_specified_reason() {
+        let events = sample_pipeline_events();
+        let rejected = |reason| {
+            TransactionEventFilter::new()
+                .for_status(TransactionStatus::Rejected(Box::new(Validation(reason))))
+                .into()
+        };
+
+        let matching = rejected(ValidationFail::TooComplex);
+        let other = rejected(ValidationFail::InternalError("boom".to_owned()));
+        assert_eq!(apply_filter(&events, &matching), vec![events[1].clone()]);
+        assert!(apply_filter(&events, &other).is_empty());
     }
 
     #[test]
