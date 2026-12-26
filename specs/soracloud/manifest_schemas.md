@@ -96,8 +96,8 @@ reservations are cached by committed block hash.
 
 Core accepts an advert only if all of the following hold:
 
-- its `advertised_at_ms` is greater than that of the last accepted advert of
-  the same host, even if that advert expired or was withdrawn;
+- its `advertised_at_ms` is greater than that of the retained advert of
+  the same host, including an explicit withdrawal;
 - it has not expired at the block time;
 - it lasts at most one hour
   (`SORA_INROU_HOST_ADVERT_MAX_LIFETIME_MS_V1`) from `advertised_at_ms`, and
@@ -107,7 +107,13 @@ A withdrawal names the `advertised_at_ms` that it ends and fails if the host
 has advertised again since. The ended row stays as the watermark for delayed
 adverts. Reconciliation removes it one hour after its `advertised_at_ms`,
 because every older advert has expired by then. If a host's clock steps back,
-Core refuses its adverts until the clock passes the last accepted value.
+Core refuses its adverts until the clock passes the retained value.
+
+Baseline reconciliation removes expired adverts and adverts whose peer
+binding lapsed. The governed `iroha.soracloud.inrou_watermarks.v1` binding
+also retains those ended adverts for the one-hour window. Neither rule
+allows an ended advert to host replicas. The original selection governs
+these writes during replay, including when another host triggers the sweep.
 
 ## Hosted-service reporting epochs
 
@@ -195,8 +201,7 @@ administrative data-loss escape hatch.
 
 ## Service runtime reports
 
-The frozen transport recognizes `soracloud::SetSoracloudRuntimeState`.
-The foundation selection has no binding for this service report. Its handler
+The foundation selection binds `soracloud::SetSoracloudRuntimeState`. Its handler
 records health and load for the active revision. The caller must hold
 `CanManageSoracloud` or be an active public-lane validator assigned to that
 revision. The reported bundle hash must match the admitted bundle and the load

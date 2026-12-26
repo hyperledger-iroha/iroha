@@ -638,11 +638,11 @@ mod tests {
         assert_ne!(candidate_scoped, SCOPED_SUCCESSOR);
         assert_eq!(
             hex::encode(candidate_keyed.0),
-            "012eb65c2031aa227b4ac7c726bfce3b3b4628521bf6e6ea29fd86c18edcfd51"
+            "1dc0a1e04d9b646901874a4ccbd8135ffccba9e83f0c1fa6e2678d3fe6701a23"
         );
         assert_eq!(
             hex::encode(candidate_scoped.0),
-            "115bf3c624c54f325c5177901122daefee02abcf33232d5ab47fd6e50daf2d31"
+            "1d92f9411b1c524583cf6295bffa2e130cea53658d713f9a9e747f4914e34ee5"
         );
         assert_eq!(
             hex::encode(KEYED_PREDECESSOR.0),

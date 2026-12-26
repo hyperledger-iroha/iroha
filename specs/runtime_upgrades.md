@@ -117,8 +117,9 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   (`runtime_baseline_instruction_layouts.tsv`, checked by `iroha_data_model`'s
   `baseline_instruction_layouts_stay_frozen`), because an interface descriptor names only the
   payload's nominal type. The test authenticates the 410-row capture and checks every
-  wire ID in order. The foundation catalog binds 409 of them. Recognizing
-  `soracloud::SetSoracloudRuntimeState` on the wire grants no service write.
+  wire ID in order. The foundation catalog binds all 410 instructions, including
+  `soracloud::SetSoracloudRuntimeState`. The service handler checks the caller's
+  authority before accepting a report.
   For fresh genesis, 19 payloads use the [reviewed target layouts](runtime_successor_instruction_layouts.tsv).
   The test checks those layouts, all 391 unchanged layouts and the digest of all
   410 strict registrations. `RegisterAtomicPrivateSettlementPrepareV1`
@@ -170,9 +171,9 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   profile. The [layout checks](../crates/iroha_core/src/state/authority_registry/storage_layout/installed.rs)
   compare the source graphs with the frozen evidence and the targets with the
   World registry. Trigger actions, manifests and stored proposals have separate
-  owners. The projection grants no storage or route authority. A governed
-  cutover still needs distinct destination definitions, bounded staging, a
-  write barrier, obligation checks and retirement. Neither the projection nor
+  owners. The [migration candidate](#governed-layout-replacement-candidate) uses
+  the projection for both bounded staging and its write barrier. Live support
+  requires the selected State owners and a governed cutover. Neither the projection nor
   the [successor instruction envelopes](../crates/iroha_data_model/src/isi/layout_successors.rs)
   enables a launch gate.
 
@@ -280,6 +281,10 @@ guards for the installed registry and State remain mandatory.
   authority or changes notice, qualification, attestation or activation rules.
 - Start installs 27 empty tables and their ordered migration programs. The 16
   changed keys and 13 changed values include two tables with both positions changed.
+  Copy and mirror take bare compact V1 State leaves and the authenticated
+  source network. They reject transport frames, a route under another
+  network's escrow, invalid light-client parameters and noncanonical replica
+  slots. A local resource refusal defers inspection. It cannot invalidate a row.
   Copy seeks beyond the last typed source key and produces at most two effects
   with one lookahead. The storage owner must supply contiguous rows and commit
   the effects and cursor atomically. Updates and deletions mirror the copied prefix

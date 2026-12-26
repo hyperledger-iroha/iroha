@@ -491,7 +491,7 @@ fn advance_from_genesis(
             // certificate is pinned to another pair and cannot be used here.
             ensure!(
                 id.to_string()
-                    == "012eb65c2031aa227b4ac7c726bfce3b3b4628521bf6e6ea29fd86c18edcfd51"
+                    == "1dc0a1e04d9b646901874a4ccbd8135ffccba9e83f0c1fa6e2678d3fe6701a23"
                     && id != KEYED_PREDECESSOR
                     && id != SCOPED_SUCCESSOR,
                 "unexpected candidate keyed selection"

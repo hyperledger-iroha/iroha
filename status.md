@@ -43,7 +43,10 @@ The [governed layout candidate](specs/runtime_upgrades.md#governed-layout-replac
 has distinct wire contracts for 19 instructions and bounded migration programs
 for 16 keys and 13 values across 27 tables. Live activation still requires
 selection-bound instruction dispatch, typed State owners, snapshots and replay.
-The seven staking and epoch changes apply only to fresh genesis.
+The live registry and storage guards still require qualification. The seven
+[staking and epoch changes](specs/runtime_pq_genesis_storage_layouts.tsv) apply
+only to fresh genesis. Parliament activation on a disposable network does
+not qualify migration of retained State.
 
 SCCP uses native finality, original committee/staking custody and the 199-byte
 control leaf. Shared Keepalive and bounded due work, the native Prepare clock
@@ -529,9 +532,9 @@ flows still need qualification.
 The [Stock checkpoint addition](specs/runtime_upgrades.md#release-additions)
 keeps replay bytes in a distinct instruction and session table. Its governed
 cutover and retained-store recovery still need qualification on this candidate.
-The [foundation catalog](specs/runtime_baseline_catalog.json) binds 409 of the
-[410 strict transport IDs](specs/runtime_baseline_instruction_layouts.tsv).
-It excludes `soracloud::SetSoracloudRuntimeState`. For fresh genesis, 19 payloads
+The [foundation catalog](specs/runtime_baseline_catalog.json) binds all
+[410 strict transport IDs](specs/runtime_baseline_instruction_layouts.tsv),
+including `soracloud::SetSoracloudRuntimeState`. For fresh genesis, 19 payloads
 use the [reviewed target layouts](specs/runtime_successor_instruction_layouts.tsv).
 The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
 accounts for 16 SCCP keys and 20 values that differ from the 460-position

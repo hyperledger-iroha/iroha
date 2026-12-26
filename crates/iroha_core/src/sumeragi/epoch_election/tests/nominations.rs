@@ -3,6 +3,14 @@
 use super::*;
 use iroha_data_model::nexus::PublicLaneUnbonding;
 
+fn activate_weighted_election(world: &World) {
+    crate::runtime::activate_additions_for_testing(
+        world,
+        crate::runtime::catalog::additions::NPOS_ELECTION.module,
+    )
+    .expect("activate the compiled NPoS election definition");
+}
+
 fn nominate(
     world: &mut World,
     asset: &AssetId,
@@ -84,10 +92,74 @@ fn winners(world: &World, policy: &ValidatorElectionPolicyV1, seed: u8) -> Vec<P
 }
 
 #[test]
+fn baseline_uses_seed_rank_until_the_weighted_election_is_selected() {
+    let parameters = SumeragiNposParameters {
+        min_self_bond: 10_u64.into(),
+        min_nomination_bond: Quantity::one(),
+        max_validators: 7,
+        epoch_length_blocks: NonZeroU64::new(10).unwrap(),
+        evidence_horizon_blocks: 1,
+        slashing_delay_blocks: 1,
+        ..Default::default()
+    };
+    let (mut world, policy, keys, asset) = custody_pool_with_policy(keys(8), parameters, 10);
+    let mut ranked = keys
+        .iter()
+        .map(|key| PeerId::new(key.public_key().clone()))
+        .collect::<Vec<_>>();
+    ranked.sort_by_cached_key(|peer| {
+        (
+            validator_seat_rank(network(), 1, 3, [7; 32], peer).unwrap(),
+            peer.clone(),
+        )
+    });
+    let omitted = ranked.pop().unwrap();
+    let nominee = keys
+        .iter()
+        .find(|key| key.public_key() == omitted.public_key())
+        .unwrap();
+    let displaced = ranked.last().unwrap().clone();
+    ranked.sort();
+    let baseline = |world: &World| {
+        let view = world.view();
+        let budget = AllocationBudget::new(1 << 20);
+        let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
+        let capture = budget.reserved_bytes();
+        // The baseline requires no pool-sized solver backing after capture.
+        budget.set_limit_bytes(capture);
+        let picked = source
+            .select(Algorithm::BlsNormal, network(), 1, [7; 32], 21, 30, None)
+            .unwrap();
+        let actual = picked
+            .seats()
+            .map(|seat| seat.record.peer_id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, ranked);
+        drop(source);
+        assert_eq!(budget.reserved_bytes(), 0);
+        capture
+    };
+    let before = baseline(&world);
+    nominate(&mut world, &asset, nominee, 70, 1_000, 21);
+    assert_eq!(
+        baseline(&world),
+        before,
+        "baseline never indexes nominations"
+    );
+
+    activate_weighted_election(&world);
+    let weighted = winners(&world, &policy, 7);
+    assert_eq!(weighted.len(), 7);
+    assert!(weighted.contains(&omitted));
+    assert!(!weighted.contains(&displaced));
+}
+
+#[test]
 fn overlapping_nomination_tranches_change_the_seventh_seat() {
     for (shared, loser) in [(true, 5), (false, 7)] {
         for reverse in [false, true] {
             let (mut world, policy, keys, asset) = custody_pool(8);
+            activate_weighted_election(&world);
             // Four independent leaders, then A and B, then C and D.
             // After A wins, B costs (1 + 6/20)/16 > 1/13 if the owner is shared.
             // A separate nomination instead gives B the lower score 1/16.
@@ -123,6 +195,7 @@ fn overlapping_nomination_tranches_change_the_seventh_seat() {
 #[test]
 fn only_effective_lots_meeting_the_frozen_floor_move_a_seat() {
     let (mut world, mut policy, keys, asset) = custody_pool(8);
+    activate_weighted_election(&world);
     let original = winners(&world, &policy, 7);
     let omitted = keys
         .iter()
@@ -179,6 +252,7 @@ fn compact_election_matches_explicit_unit_ballots_across_overlapping_graphs() {
     // per whole XOR and charge the newly elected seat to every approving ballot.
     for seed in 1_u8..=12 {
         let (mut world, policy, keys, asset) = custody_pool(8);
+        activate_weighted_election(&world);
         let peers = keys
             .iter()
             .map(|k| PeerId::new(k.public_key().clone()))
@@ -285,6 +359,7 @@ fn eight_bonded_candidates_freeze_seven_then_activate_with_equal_votes() {
         ..Default::default()
     };
     let (mut world, policy, all, asset) = custody_pool_with_policy(keys(8), parameters, 10);
+    activate_weighted_election(&world);
     let newcomers = all
         .iter()
         .filter(|pair| {
