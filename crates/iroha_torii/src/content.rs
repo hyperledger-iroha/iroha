@@ -690,7 +690,8 @@ mod tests {
         struct Guard(std::sync::MutexGuard<'static, ()>);
         impl Drop for Guard {
             fn drop(&mut self) {
-                crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::default());
+                crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::default())
+                    .expect("default app-auth config");
             }
         }
 
@@ -698,7 +699,7 @@ mod tests {
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        crate::app_auth::configure(config);
+        crate::app_auth::configure(config).expect("valid app-auth test config");
         Guard(guard)
     }
 

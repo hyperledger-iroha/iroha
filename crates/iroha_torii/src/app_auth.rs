@@ -23,17 +23,22 @@
 //!   rules.
 //! - The body hash is computed over the raw request body bytes.
 //! - Freshness validation rejects stale timestamps and replayed nonces.
+//! - Nonce retention must exceed the full accepted timestamp window. A timestamp
+//!   within `max_clock_skew` either side of node time is accepted, so the same
+//!   signed request stays admissible for `2 * max_clock_skew` and `nonce_ttl`
+//!   must outlast that, including after a reconfiguration.
+//! - A saturated replay cache rejects new nonces and never evicts live ones.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
+    fmt,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, OnceLock, RwLock},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, OnceLock, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::http::HeaderMap;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use dashmap::{DashMap, mapref::entry::Entry};
 use iroha_config::parameters::{actual::AppApi as AppApiConfig, defaults};
 use iroha_core::state::{State as CoreState, WorldReadOnly};
 use iroha_crypto::{Hash, PublicKey, Signature};
@@ -54,6 +59,8 @@ use iroha_data_model::{
 use norito::codec::Encode;
 use sha2::{Digest as _, Sha256};
 
+use crate::bounded_replay_cache::{NonceCheck, ReplayCache};
+
 /// Header carrying the authorising account id.
 pub const HEADER_ACCOUNT: &str = "X-Iroha-Account";
 /// Header carrying the base64-encoded signature over the canonical request bytes.
@@ -73,10 +80,47 @@ pub use axum::http::{Method, Uri};
 pub struct CanonicalRequestAuthConfig {
     /// Maximum allowed clock skew for signed requests.
     pub max_clock_skew: Duration,
-    /// TTL for nonces retained for replay detection.
+    /// TTL for nonces retained for replay detection; must exceed twice
+    /// `max_clock_skew`.
     pub nonce_ttl: Duration,
     /// Maximum number of nonce entries held in memory for replay detection.
     pub replay_cache_capacity: NonZeroUsize,
+}
+
+/// Nonce retention too short to cover the accepted canonical-request timestamp window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanonicalRequestAuthConfigError;
+
+impl fmt::Display for CanonicalRequestAuthConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "canonical request nonce TTL must be greater than twice the maximum clock skew",
+        )
+    }
+}
+
+impl std::error::Error for CanonicalRequestAuthConfigError {}
+
+impl CanonicalRequestAuthConfig {
+    /// Validate that a nonce cannot expire while its signed timestamp is still accepted.
+    ///
+    /// Freshness accepts a timestamp within `max_clock_skew` either side of node
+    /// time, so the same signed request stays admissible across a window of
+    /// `2 * max_clock_skew` and must be remembered for longer than that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `nonce_ttl` does not outlast that window.
+    pub fn validate(self) -> Result<(), CanonicalRequestAuthConfigError> {
+        let replay_window = self
+            .max_clock_skew
+            .checked_mul(2)
+            .ok_or(CanonicalRequestAuthConfigError)?;
+        if self.nonce_ttl <= replay_window {
+            return Err(CanonicalRequestAuthConfigError);
+        }
+        Ok(())
+    }
 }
 
 impl Default for CanonicalRequestAuthConfig {
@@ -102,99 +146,6 @@ impl From<&AppApiConfig> for CanonicalRequestAuthConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ReplayCacheConfig {
-    ttl: Duration,
-    capacity: NonZeroUsize,
-}
-
-impl From<CanonicalRequestAuthConfig> for ReplayCacheConfig {
-    fn from(config: CanonicalRequestAuthConfig) -> Self {
-        Self {
-            ttl: config.nonce_ttl.max(Duration::from_secs(1)),
-            capacity: config.replay_cache_capacity,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ReplayCache {
-    config: RwLock<ReplayCacheConfig>,
-    entries: DashMap<String, Instant>,
-    order: Mutex<VecDeque<(String, Instant)>>,
-}
-
-impl ReplayCache {
-    fn new(config: CanonicalRequestAuthConfig) -> Self {
-        Self {
-            config: RwLock::new(config.into()),
-            entries: DashMap::new(),
-            order: Mutex::new(VecDeque::new()),
-        }
-    }
-
-    fn configure(&self, config: CanonicalRequestAuthConfig) {
-        let config = ReplayCacheConfig::from(config);
-        *self
-            .config
-            .write()
-            .expect("canonical request replay cache config lock") = config;
-        if let Ok(mut guard) = self.order.lock() {
-            self.prune_locked(&mut guard, Instant::now(), config.capacity);
-        }
-    }
-
-    fn check_and_insert(&self, key: String) -> bool {
-        let now = Instant::now();
-        let (expires_at, capacity) = {
-            let replay_config = self
-                .config
-                .read()
-                .expect("canonical request replay cache config lock");
-            (now + replay_config.ttl, replay_config.capacity)
-        };
-
-        match self.entries.entry(key.clone()) {
-            Entry::Occupied(mut occ) => {
-                if *occ.get() > now {
-                    return false;
-                }
-                occ.insert(expires_at);
-            }
-            Entry::Vacant(vac) => {
-                vac.insert(expires_at);
-            }
-        }
-
-        if let Ok(mut guard) = self.order.lock() {
-            guard.push_back((key, expires_at));
-            self.prune_locked(&mut guard, now, capacity);
-        }
-
-        true
-    }
-
-    fn prune_locked(
-        &self,
-        order: &mut VecDeque<(String, Instant)>,
-        now: Instant,
-        capacity: NonZeroUsize,
-    ) {
-        let cap = capacity.get();
-        while let Some((_key, expiry)) = order.front() {
-            if *expiry > now && order.len() <= cap {
-                break;
-            }
-            let (key, expiry) = order
-                .pop_front()
-                .expect("front is Some so pop_front must succeed");
-            let _ = self
-                .entries
-                .remove_if(&key, |_k, existing| *existing == expiry);
-        }
-    }
-}
-
 #[derive(Debug)]
 struct CanonicalRequestAuthRuntime {
     config: CanonicalRequestAuthConfig,
@@ -203,9 +154,13 @@ struct CanonicalRequestAuthRuntime {
 
 impl CanonicalRequestAuthRuntime {
     fn new(config: CanonicalRequestAuthConfig) -> Self {
+        debug_assert!(config.validate().is_ok());
         Self {
             config,
-            replay_cache: Arc::new(ReplayCache::new(config)),
+            replay_cache: Arc::new(ReplayCache::new(
+                config.nonce_ttl,
+                config.replay_cache_capacity,
+            )),
         }
     }
 }
@@ -223,12 +178,28 @@ fn auth_runtime_snapshot() -> (CanonicalRequestAuthConfig, Arc<ReplayCache>) {
 }
 
 /// Configure app-facing canonical request freshness enforcement.
-pub fn configure(config: CanonicalRequestAuthConfig) {
+///
+/// Live nonces are kept across a reconfiguration, and the new window is
+/// rejected before it is applied if it would let a nonce expire while its
+/// request is still fresh. If a widened window covers discarded entries,
+/// new admissions wait until those entries are stale.
+///
+/// # Errors
+///
+/// Returns an error when `nonce_ttl` does not outlast the full accepted
+/// timestamp window (`2 * max_clock_skew`).
+pub fn configure(
+    config: CanonicalRequestAuthConfig,
+) -> Result<(), CanonicalRequestAuthConfigError> {
+    config.validate()?;
     let mut guard = auth_runtime()
         .write()
         .expect("canonical request auth config lock");
     guard.config = config;
-    guard.replay_cache.configure(config);
+    guard
+        .replay_cache
+        .configure(config.nonce_ttl, config.replay_cache_capacity);
+    Ok(())
 }
 
 /// Authenticated canonical request identity.
@@ -425,6 +396,22 @@ fn validate_freshness(
     Ok(())
 }
 
+fn consume_nonce(
+    replay_cache: &ReplayCache,
+    replay_key: &str,
+    minimum_ttl: Duration,
+) -> Result<(), crate::Error> {
+    match replay_cache.check_and_insert(Hash::new(replay_key.as_bytes()).into(), minimum_ttl) {
+        NonceCheck::Fresh => Ok(()),
+        NonceCheck::Replayed => Err(crate::Error::Query(ValidationFail::NotPermitted(
+            "request nonce already used".to_owned(),
+        ))),
+        NonceCheck::CacheFull => Err(crate::Error::Query(ValidationFail::NotPermitted(
+            "request nonce replay cache is full; retry later".to_owned(),
+        ))),
+    }
+}
+
 /// Validate an iterable query against the executor on behalf of `authority`.
 pub fn validate_iter_query_for_authority<Q>(
     state: &Arc<CoreState>,
@@ -612,11 +599,7 @@ pub fn verify_canonical_request(
         };
 
         let replay_key = format!("{account}:{}", witness.nonce);
-        if !replay_cache.check_and_insert(replay_key) {
-            return Err(crate::Error::Query(ValidationFail::NotPermitted(
-                "request nonce already used".to_owned(),
-            )));
-        }
+        consume_nonce(&replay_cache, &replay_key, auth_config.nonce_ttl)?;
         let signer = verified_signers
             .first()
             .cloned()
@@ -693,11 +676,7 @@ pub fn verify_canonical_request(
         }
     };
     let replay_key = format!("{account}:{nonce}");
-    if !replay_cache.check_and_insert(replay_key) {
-        return Err(crate::Error::Query(ValidationFail::NotPermitted(
-            "request nonce already used".to_owned(),
-        )));
-    }
+    consume_nonce(&replay_cache, &replay_key, auth_config.nonce_ttl)?;
 
     Ok(Some(VerifiedCanonicalRequest {
         account,
@@ -708,6 +687,8 @@ pub fn verify_canonical_request(
 
 #[cfg(all(test, feature = "app_api"))]
 mod tests {
+    use std::{sync::Mutex, time::Instant};
+
     use axum::http::Uri;
     use iroha_core::{
         kura::Kura,
@@ -731,6 +712,21 @@ mod tests {
     use super::*;
 
     const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+
+    fn account_header(account: &AccountId) -> axum::http::HeaderValue {
+        // I105 includes kana. Preserve UTF-8 octets as in Torii's forwarded account header.
+        let literal = account.canonical_i105().expect("i105 account");
+        axum::http::HeaderValue::from_bytes(literal.as_bytes()).expect("I105 header bytes")
+    }
+
+    #[test]
+    fn account_header_round_trips_canonical_i105_as_utf8() {
+        let account = ALICE_ID.clone();
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
+        let decoded = parse_required_header_text(&headers, HEADER_ACCOUNT).expect("UTF-8 header");
+        assert_eq!(decoded, account.canonical_i105().expect("canonical I105"));
+    }
 
     fn minimal_state_with_account(account: &AccountId) -> Arc<State> {
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
@@ -780,14 +776,14 @@ mod tests {
         struct Guard(std::sync::MutexGuard<'static, ()>);
         impl Drop for Guard {
             fn drop(&mut self) {
-                configure(CanonicalRequestAuthConfig::default());
+                configure(CanonicalRequestAuthConfig::default()).expect("default app-auth config");
             }
         }
         let guard = TEST_LOCK
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        configure(config);
+        configure(config).expect("valid app-auth test config");
         Guard(guard)
     }
 
@@ -825,12 +821,8 @@ mod tests {
         let nonce = "accept-valid-signature";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -910,12 +902,8 @@ mod tests {
         let timestamp_ms = now_unix_ms();
         let nonce = "wrong-signature";
         let bad_sig = Signature::new(KeyPair::random().private_key(), b"forged");
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(bad_sig.payload())).unwrap(),
@@ -950,12 +938,8 @@ mod tests {
         let nonce = "mismatched-path-account";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -988,12 +972,8 @@ mod tests {
             .expect("uri");
         let message = canonical_request_message(&method, &uri, &[]);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -1023,12 +1003,8 @@ mod tests {
         let nonce = "replayed-nonce";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -1053,8 +1029,94 @@ mod tests {
     }
 
     #[test]
-    fn configure_preserves_replay_cache_entries() {
+    fn replay_cache_full_keeps_live_nonces() {
+        let ttl = CanonicalRequestAuthConfig::default().nonce_ttl;
+        let cache = ReplayCache::new(ttl, nonzero!(2_usize));
+        consume_nonce(&cache, "a", ttl).expect("first admission");
+        consume_nonce(&cache, "b", ttl).expect("second admission");
+        for (key, expected) in [
+            ("c", "cache is full"),
+            ("a", "nonce already used"),
+            ("b", "nonce already used"),
+        ] {
+            assert!(matches!(
+                consume_nonce(&cache, key, ttl),
+                Err(crate::Error::Query(ValidationFail::NotPermitted(msg))) if msg.contains(expected)
+            ));
+        }
+    }
+
+    #[test]
+    fn replay_cache_outlives_the_skew_window() {
+        let config = CanonicalRequestAuthConfig::default();
+        let skew_window = config.max_clock_skew * 2;
+        let cache = ReplayCache::new(config.nonce_ttl, config.replay_cache_capacity);
+        let start = Instant::now();
+
+        assert_eq!(
+            cache.check_and_insert_at([1; 32], config.nonce_ttl, || start),
+            NonceCheck::Fresh
+        );
+        // Still remembered at the last instant its signed timestamp is accepted.
+        assert_eq!(
+            cache.check_and_insert_at([1; 32], config.nonce_ttl, || start + skew_window),
+            NonceCheck::Replayed
+        );
+        // Retention is bounded: the slot is released once the TTL elapses.
+        assert_eq!(
+            cache.check_and_insert_at([1; 32], config.nonce_ttl, || start + config.nonce_ttl),
+            NonceCheck::Fresh
+        );
+    }
+
+    #[test]
+    fn config_rejects_nonce_retention_below_skew_window() {
         let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        CanonicalRequestAuthConfig::default()
+            .validate()
+            .expect("default app-auth config");
+
+        // A request timestamped `now - 60s` is accepted until `now + 60s`, so 120s of
+        // retention leaves the last instant of the window unprotected.
+        let too_short = CanonicalRequestAuthConfig {
+            max_clock_skew: Duration::from_secs(60),
+            nonce_ttl: Duration::from_secs(120),
+            ..CanonicalRequestAuthConfig::default()
+        };
+        assert_eq!(too_short.validate(), Err(CanonicalRequestAuthConfigError));
+        CanonicalRequestAuthConfig {
+            nonce_ttl: Duration::from_secs(121),
+            ..too_short
+        }
+        .validate()
+        .expect("retention longer than the skew window is accepted");
+
+        // A reconfiguration cannot shrink retention below the window either.
+        assert_eq!(configure(too_short), Err(CanonicalRequestAuthConfigError));
+        let (live, _) = auth_runtime_snapshot();
+        assert_eq!(
+            live.nonce_ttl,
+            CanonicalRequestAuthConfig::default().nonce_ttl
+        );
+        assert_eq!(
+            live.max_clock_skew,
+            CanonicalRequestAuthConfig::default().max_clock_skew
+        );
+    }
+
+    #[test]
+    fn configure_preserves_replay_cache_entries() {
+        let narrow = CanonicalRequestAuthConfig {
+            max_clock_skew: Duration::from_secs(60),
+            nonce_ttl: Duration::from_secs(121),
+            ..CanonicalRequestAuthConfig::default()
+        };
+        let wide = CanonicalRequestAuthConfig {
+            max_clock_skew: Duration::from_secs(120),
+            nonce_ttl: Duration::from_secs(300),
+            ..narrow
+        };
+        let _guard = test_guard(narrow);
         let account = ALICE_ID.clone();
         let state = minimal_state_with_account(&account);
         let method = Method::GET;
@@ -1062,43 +1124,55 @@ mod tests {
             .parse()
             .expect("uri");
         let timestamp_ms = now_unix_ms();
-        let nonce = format!("configure-preserves-replay-cache-{timestamp_ms}");
-        let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, &nonce);
-        let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
-        headers.insert(
-            HEADER_SIGNATURE,
-            axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
-                .unwrap(),
-        );
-        headers.insert(
-            HEADER_TIMESTAMP_MS,
-            axum::http::HeaderValue::from_str(&timestamp_ms.to_string()).unwrap(),
-        );
-        headers.insert(
-            HEADER_NONCE,
-            axum::http::HeaderValue::from_str(&nonce).unwrap(),
-        );
+        let signed_headers = |nonce: &str| {
+            let message =
+                canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
+            let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
+            let mut headers = HeaderMap::new();
+            headers.insert(HEADER_ACCOUNT, account_header(&account));
+            headers.insert(
+                HEADER_SIGNATURE,
+                signature_header_value(&signature).parse().unwrap(),
+            );
+            headers.insert(
+                HEADER_TIMESTAMP_MS,
+                timestamp_ms.to_string().parse().unwrap(),
+            );
+            headers.insert(HEADER_NONCE, nonce.parse().unwrap());
+            headers
+        };
+        let verify = |headers: &HeaderMap| {
+            verify_canonical_request(&state, headers, &method, &uri, &[], Some(&account))
+        };
+        let lifetime = |nonce: &str| {
+            let key = Hash::new(format!("{account}:{nonce}").as_bytes());
+            auth_runtime_snapshot().1.retained_for(key.into())
+        };
+        let first = format!("before-reload-{timestamp_ms}");
+        let headers = signed_headers(&first);
+        assert!(verify(&headers).expect("initial signature").is_some());
+        assert_eq!(lifetime(&first), Some(narrow.nonce_ttl));
 
-        verify_canonical_request(&state, &headers, &method, &uri, &[], None)
-            .expect("first request must pass");
-        configure(CanonicalRequestAuthConfig {
-            max_clock_skew: Duration::from_secs(120),
-            ..CanonicalRequestAuthConfig::default()
-        });
-        let err = verify_canonical_request(&state, &headers, &method, &uri, &[], None)
-            .expect_err("replay must still fail after reconfigure");
-        match err {
-            crate::Error::Query(ValidationFail::NotPermitted(msg)) => {
-                assert!(msg.contains("nonce already used"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        configure(wide).expect("widen the accepted timestamp window");
+        assert_eq!(lifetime(&first), Some(wide.nonce_ttl));
+        assert!(matches!(
+            verify(&headers),
+            Err(crate::Error::Query(ValidationFail::NotPermitted(msg))) if msg.contains("nonce already used")
+        ));
+
+        configure(narrow).expect("restore the shorter window");
+        let second = format!("after-reload-{timestamp_ms}");
+        assert!(
+            verify(&signed_headers(&second))
+                .expect("new signature")
+                .is_some()
+        );
+        assert_eq!(lifetime(&second), Some(narrow.nonce_ttl));
+        assert_eq!(lifetime(&first), Some(wide.nonce_ttl));
+        assert!(matches!(
+            verify(&headers),
+            Err(crate::Error::Query(ValidationFail::NotPermitted(msg))) if msg.contains("nonce already used")
+        ));
     }
 
     #[test]
@@ -1118,12 +1192,8 @@ mod tests {
         let nonce = "stale-timestamp";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(ALICE_KEYPAIR.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -1168,12 +1238,8 @@ mod tests {
         let nonce = "multisig-http-auth";
         let message = canonical_request_signature_message(&method, &uri, &[], timestamp_ms, nonce);
         let signature = Signature::new(signer_one.private_key(), &message);
-        let account_literal = account.canonical_i105().expect("i105 account");
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account_literal).unwrap(),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(&account));
         headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
@@ -1225,11 +1291,7 @@ mod tests {
 
     fn witness_headers(account: &AccountId, witness: &CanonicalRequestWitnessV1) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_ACCOUNT,
-            axum::http::HeaderValue::from_str(&account.canonical_i105().expect("i105 account"))
-                .expect("valid account header"),
-        );
+        headers.insert(HEADER_ACCOUNT, account_header(account));
         headers.insert(
             HEADER_WITNESS,
             axum::http::HeaderValue::from_str(
