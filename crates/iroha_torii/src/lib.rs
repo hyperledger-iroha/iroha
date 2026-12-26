@@ -349,6 +349,7 @@ pub use utils::{
 mod account_literal;
 mod app_auth;
 mod block;
+mod bounded_replay_cache;
 #[cfg(feature = "connect")]
 mod connect;
 #[cfg(feature = "app_api")]

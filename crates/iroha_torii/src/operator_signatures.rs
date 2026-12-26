@@ -27,11 +27,9 @@
 //! - A saturated cache rejects new nonces instead of evicting live ones.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     fmt,
-    num::NonZeroUsize,
-    sync::Mutex,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -42,11 +40,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use dashmap::{DashMap, mapref::entry::Entry};
 use iroha_config::parameters::actual::ToriiOperatorSignatures;
-use iroha_crypto::{KeyPair, PublicKey, Signature};
+use iroha_crypto::{Hash, KeyPair, PublicKey, Signature};
 use rand::RngCore as _;
 
+use crate::bounded_replay_cache::{NonceCheck, ReplayCache};
 use crate::{JsonBody, SharedAppState, canonical_request_message, json_entry, json_object};
 
 const HEADER_OPERATOR_PUBLIC_KEY: &str = "x-iroha-operator-public-key";
@@ -144,96 +142,6 @@ impl IntoResponse for OperatorSignatureError {
         let mut resp = JsonBody(payload).into_response();
         *resp.status_mut() = self.status;
         resp
-    }
-}
-
-/// Outcome of recording a nonce in the replay cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NonceCheck {
-    /// Nonce accepted and retained for the whole freshness window.
-    Fresh,
-    /// Nonce is still live in the cache.
-    Replayed,
-    /// No nonce can be admitted: every slot holds a live nonce, or the retention
-    /// window is not representable on the monotonic clock.
-    CacheFull,
-}
-
-#[derive(Debug)]
-struct ReplayCache {
-    ttl: Duration,
-    capacity: NonZeroUsize,
-    // key -> expiry
-    entries: DashMap<String, Instant>,
-    // FIFO for expiry pruning; duplicates allowed.
-    order: Mutex<VecDeque<(String, Instant)>>,
-}
-
-impl ReplayCache {
-    /// Build a cache retaining nonces for `ttl`.
-    ///
-    /// `ttl` is validated against the freshness window by
-    /// [`OperatorSignatures::new`], so it is used as configured rather than
-    /// silently clamped.
-    fn new(ttl: Duration, capacity: NonZeroUsize) -> Self {
-        debug_assert!(!ttl.is_zero(), "operator nonce retention must be non-zero");
-        Self {
-            ttl,
-            capacity,
-            entries: DashMap::new(),
-            order: Mutex::new(VecDeque::new()),
-        }
-    }
-
-    fn check_and_insert(&self, key: String) -> NonceCheck {
-        self.check_and_insert_at(key, Instant::now())
-    }
-
-    fn check_and_insert_at(&self, key: String, now: Instant) -> NonceCheck {
-        let Some(expires_at) = now.checked_add(self.ttl) else {
-            return NonceCheck::CacheFull;
-        };
-        let mut order = self
-            .order
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.prune_locked(&mut order, now);
-
-        match self.entries.entry(key.clone()) {
-            Entry::Occupied(mut occ) => {
-                if *occ.get() > now {
-                    return NonceCheck::Replayed;
-                }
-                occ.insert(expires_at);
-            }
-            Entry::Vacant(vac) => {
-                // Never evict a live nonce to make room: forgetting it would let the
-                // request that used it be replayed while its timestamp is still fresh.
-                if order.len() >= self.capacity.get() {
-                    return NonceCheck::CacheFull;
-                }
-                vac.insert(expires_at);
-            }
-        }
-        order.push_back((key, expires_at));
-
-        NonceCheck::Fresh
-    }
-
-    fn prune_locked(&self, order: &mut VecDeque<(String, Instant)>, now: Instant) {
-        while let Some((_key, expiry)) = order.front() {
-            if *expiry > now {
-                break;
-            }
-            let (key, expiry) = order
-                .pop_front()
-                .expect("front is Some so pop_front must succeed");
-            // Avoid `DashMap` shard deadlocks: don't hold a read guard (`get`) while attempting
-            // a write lock (`remove`) on the same shard.
-            let _ = self
-                .entries
-                .remove_if(&key, |_k, existing| *existing == expiry);
-        }
     }
 }
 
@@ -379,7 +287,10 @@ impl OperatorSignatures {
         public_key: &PublicKey,
     ) -> Result<(), OperatorSignatureError> {
         let replay_key = format!("{public_key}:{nonce}");
-        match self.replay_cache.check_and_insert(replay_key) {
+        match self
+            .replay_cache
+            .check_and_insert(Hash::new(replay_key.as_bytes()).into(), Duration::ZERO)
+        {
             NonceCheck::Fresh => Ok(()),
             NonceCheck::Replayed => Err(OperatorSignatureError::replay()),
             NonceCheck::CacheFull => Err(OperatorSignatureError::replay_cache_full()),
@@ -537,7 +448,7 @@ pub async fn enforce_operator_access(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
     use super::*;
     use axum::routing::get;
@@ -758,17 +669,17 @@ mod tests {
         let start = Instant::now();
 
         assert_eq!(
-            cache.check_and_insert_at("nonce".to_owned(), start),
+            cache.check_and_insert_at([1; 32], Duration::ZERO, || start),
             NonceCheck::Fresh
         );
         // Still remembered at the last instant its signed timestamp is accepted.
         assert_eq!(
-            cache.check_and_insert_at("nonce".to_owned(), start + skew_window),
+            cache.check_and_insert_at([1; 32], Duration::ZERO, || start + skew_window),
             NonceCheck::Replayed
         );
         // Retention is bounded: the slot is released once the TTL elapses.
         assert_eq!(
-            cache.check_and_insert_at("nonce".to_owned(), start + cfg.nonce_ttl),
+            cache.check_and_insert_at([1; 32], Duration::ZERO, || start + cfg.nonce_ttl),
             NonceCheck::Fresh
         );
     }
