@@ -30393,6 +30393,16 @@
         "exprs": {
           "PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1": "4"
         }
+      },
+      {
+        "reason": "DelegationContract::LIMIT names the metadata field that carries the signed nomination capacity. The validator supplies the capacity as a value in that field.",
+        "path": "crates/iroha_data_model/src/nexus/staking/delegation.rs",
+        "symbols": [
+          "LIMIT"
+        ],
+        "exprs": {
+          "LIMIT": "\"delegation_limit_xor_minor\""
+        }
       }
     ],
     "literals": {
@@ -31431,7 +31441,8 @@
             {
               "path": "crates/iroha_data_model/src/nexus/staking/delegation.rs",
               "sites": {
-                "commission_bps > 10_000": 1
+                "commission_bps > 10_000": 1,
+                "commission_bps >= 10_000": 1
               }
             },
             {
@@ -35404,6 +35415,17 @@
               "path": "crates/iroha_torii/src/vpn.rs",
               "sites": {
                 "VPN_QUOTE_CLOCK_ALLOWANCE_MS.min(lease_duration_ms / 10)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Private sponsorship cleanup inspects up to three existing ordered counters for one program and asset. The iterator bounds the cleanup scan to the capacity of its local array and does not reject a transaction.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/executor.rs",
+              "sites": {
+                ".take(3)": 1
               }
             }
           ]
