@@ -1974,11 +1974,19 @@ mod tests {
         };
         pow.apply_defaults().expect("defaults");
         let now = SystemTime::now();
-        drop(TicketReplayState::load(&pow, now + Duration::from_secs(20)).expect("a clock ahead"));
+        let work_with_a_lead_of = |seconds| {
+            let then = now + Duration::from_secs(seconds);
+            let mut state = TicketReplayState::load(&pow, then).expect("a clock ahead");
+            state
+                .persisted
+                .purge_expired(then)
+                .expect("work at that time");
+        };
+        work_with_a_lead_of(20);
         drop(TicketReplayState::load(&pow, now).expect("an ordinary correction"));
-        drop(
-            TicketReplayState::load(&pow, now + Duration::from_secs(86_400)).expect("a day ahead"),
-        );
+        drop(TicketReplayState::load(&pow, now + Duration::from_secs(86_400)).expect("a start"));
+        drop(TicketReplayState::load(&pow, now).expect("a start alone spends no ticket"));
+        work_with_a_lead_of(86_400);
         match TicketReplayState::load(&pow, now) {
             Err(ConfigError::TicketReplayStore(message)) => {
                 assert!(message.contains("After a wrong clock"), "{message}");

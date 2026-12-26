@@ -1,14 +1,46 @@
 # Taira
 
-Taira is SORA's persistent public testnet. The public Torii MCP endpoint is
-`https://taira.sora.org/v1/mcp`; public validators and observers join that
-shared network rather than creating a replacement cohort. The public-node join
-contract must consume one published, signed Taira bootstrap bundle (network
-identity, genesis anchor, seed peers, permissionless observer policy, on-chain
-validator activation policy, and upgrade policy) plus locally generated node
-keys. Runtime credentials and signing inputs stay outside the repository.
-Until that bundle and the single supported node-init command are shipped, do
-not present the local harness below as a public-network join procedure.
+Taira is SORA's persistent public testnet. Its public Torii MCP endpoint is
+`https://taira.sora.org/v1/mcp`. [Join public Taira](../../../crates/iroha_cli/README.md#join-public-taira)
+with a signed bootstrap bundle for the existing ledger. The disposable
+harness below creates a separate network.
+
+## Sign a public bootstrap bundle
+
+Use the original signed genesis, matching public manifest, an owner-private
+flat node configuration for that deployment, and a separate Ed25519
+distribution key. Pass every founder's publicly reachable P2P endpoint and
+one `--lane-manifest` per governed lane. Use Unix seconds for expiry.
+
+```sh
+iroha taira sign-bootstrap --genesis "$ORIGIN/genesis.signed.nrt" \
+  --genesis-manifest "$ORIGIN/genesis.json" --network-id "$NETWORK_ID" \
+  --source-config "$NODE_CONFIG" --signing-key-file "$PUBLISHER_KEY_FILE" \
+  --seed "$FOUNDER_1" --seed "$FOUNDER_2" --seed "$FOUNDER_3" --seed "$FOUNDER_4" \
+  --lane-manifest "$MANIFESTS/dpn.manifest.json" \
+  --lane-manifest "$MANIFESTS/is2.manifest.json" \
+  --lane-manifest "$MANIFESTS/cbsi.manifest.json" \
+  --lane-manifest "$MANIFESTS/is.manifest.json" \
+  --expires-at "$EXPIRY" --output "$BUNDLE"
+```
+
+Each seed has the form `PUBLIC_KEY@HOST:PORT`. The output binds permissionless
+observation, on-chain NPoS activation and governed upgrades. Review the public
+policy and manifests and test joining before publishing the exact bundle bytes.
+Distribute the printed network ID and publisher public key through an independent
+trusted channel. Never distribute source configs or runtime signing material.
+Publish a fresh signed bundle before expiry or when seed endpoints change.
+The deployment scripts use loopback endpoints. Verify each advertised public
+P2P address reaches the correct founder from outside the deployment. The
+Torii API and MCP endpoint cannot serve as P2P seeds.
+
+For a fresh four-founder rehearsal use
+[`--taira-max-validators 7`](../../../crates/iroha_kagami/README.md).
+On a running chain, check `iroha ledger parameter list all`. If the global
+NPoS ceiling is four, a governed authority with `CanSetParameters` must submit
+the complete current NPoS custom parameter with only `max_validators` raised
+to seven. Verify the committed value before the selecting boundary. Frozen
+draws retain their original rules. Never replace genesis to expand a committee.
 
 ## Update an existing testnet
 

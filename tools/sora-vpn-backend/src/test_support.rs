@@ -3,6 +3,11 @@ use crate::wire::VpnBackendBootstrap;
 use iroha_data_model::soranet::vpn_packet::VpnClientAddressesV1;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+/// Tests on the real host hold this. They use the same chains and the same client address, and a
+/// command that one of them starts has a copy of every open descriptor until it runs.
+#[cfg(target_os = "linux")]
+pub(crate) static REAL_HOST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Bytes that the backend shares with the relay and the client.
 pub(crate) fn wire(name: &str) -> Vec<u8> {
     let path = concat!(

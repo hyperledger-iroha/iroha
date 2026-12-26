@@ -113,6 +113,20 @@ fn allocator_observer_detects_allocation_and_unwind() {
 #[cfg(feature = "pqc")]
 #[test]
 fn batch_prepares_once_per_repeated_run_and_never_for_singletons() {
+    // The observer is thread-local. Keep the whole batch on its thread so
+    // every preparation is counted and Rayon job allocations are excluded.
+    #[cfg(feature = "rayon")]
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(check_batch_preparations);
+    #[cfg(not(feature = "rayon"))]
+    check_batch_preparations();
+}
+
+#[cfg(feature = "pqc")]
+fn check_batch_preparations() {
     let suite = MlDsaSuite::MlDsa87;
     let keys = [0x16, 0x91, 0x42, 0x9c, 0x58, 0xf1]
         .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa87));

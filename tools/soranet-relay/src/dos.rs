@@ -319,7 +319,7 @@ impl AttemptContext {
         let micros = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
         self.relay_work_micros.fetch_add(micros, Ordering::Relaxed);
     }
-    fn relay_work_time(&self) -> Duration {
+    pub(crate) fn relay_work_time(&self) -> Duration {
         Duration::from_micros(self.relay_work_micros.load(Ordering::Relaxed))
     }
     /// The part of `elapsed` that this relay spent waiting for the client.

@@ -465,6 +465,7 @@ impl SocketNodes {
                     key_pair: key.clone(),
                     beacon_signer: None,
                     config: NodeConfig {
+                        role: iroha_config::parameters::actual::NodeRole::Validator,
                         records_dir: directory.path().join("records"),
                         installation_log: directory.path().join("keys/installation.log"),
                         bodies_dir: directory.path().join("bodies"),

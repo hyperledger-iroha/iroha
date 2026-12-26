@@ -53,6 +53,11 @@ const DEFAULT_TUNNEL_ADDRESSES: [&str; 2] = ["10.208.0.2/32", "fd53:7261:6574::2
 // and are never retained here; the WSV lease is authoritative after payment.
 // Ordered expiry indexes reclaim cached sessions without scanning.
 const VPN_RUNTIME_ACCOUNT_CAPACITY: usize = 4_096;
+/// A quote is valid this long before its signature, because the block that opens the lease can
+/// have an earlier time than this node.
+const VPN_QUOTE_CLOCK_ALLOWANCE_MS: u64 = 5_000;
+/// Quote ids that are tried until one has a free address slot.
+const VPN_QUOTE_ID_ATTEMPTS: usize = 16;
 /// Maximum request body accepted by any first-release VPN mutation route.
 pub const VPN_MUTATION_REQUEST_MAX_BYTES_V1: usize = 16 * 1_024;
 const VPN_MAX_SIGNED_RELAY_RECEIPT_NORITO_BYTES_V1: usize = 2 * 1_024;
@@ -860,6 +865,34 @@ fn build_quote_id(
     update_framed(&mut hasher, nonce.as_bytes());
     hasher.update(&current_ms.to_be_bytes());
     *hasher.finalize().as_bytes()
+}
+/// Choose a quote id that the ledger can accept, starting with `first`.
+///
+/// The client pays a network fee also for an opening that the ledger refuses, so a quote that it
+/// cannot use is worse than none. The opening itself releases claims that are past their grace.
+fn usable_quote_id(
+    world: &impl WorldReadOnly,
+    account_id: &AccountId,
+    first: [u8; 32],
+    current_ms: u64,
+) -> Result<[u8; 32], Error> {
+    let is_held = |lease_id: Option<&[u8; 32]>| {
+        lease_id
+            .and_then(|lease_id| world.vpn_leases().get(lease_id))
+            .is_some_and(|lease| current_ms < lease.refund_available_at_ms())
+    };
+    if is_held(world.vpn_active_lease_by_account().get(account_id)) {
+        return Err(not_permitted_error(
+            "vpn client account already has an active lease; wait until it is settled or refunded",
+        ));
+    }
+    std::iter::successors(Some(first), |id| Some(*blake3::hash(id).as_bytes()))
+        .take(VPN_QUOTE_ID_ATTEMPTS)
+        .find(|id| {
+            let slot = derive_vpn_address_slot_v1(*id);
+            !is_held(world.vpn_active_lease_by_address_slot().get(&slot))
+        })
+        .ok_or_else(|| not_permitted_error("no free vpn address slot was found; ask again"))
 }
 fn tx_instr_from_box(boxed: &InstructionBox) -> VpnTxInstructionDto {
     let (wire_id, framed) = iroha_data_model::isi::framed_instruction_payload(boxed)
@@ -2375,6 +2408,12 @@ pub async fn handle_create_vpn_quote(
         nonce,
         current_ms,
     );
+    let quote_id_bytes = usable_quote_id(
+        &app.state.world_view(),
+        &account_id,
+        quote_id_bytes,
+        current_ms,
+    )?;
     let quote_id = hex::encode(quote_id_bytes);
     let address_slot = derive_vpn_address_slot_v1(quote_id_bytes);
     let lease_id = derive_vpn_lease_id_v1(&network_id, quote_id_bytes, &account_id);
@@ -2385,7 +2424,10 @@ pub async fn handle_create_vpn_quote(
         .lease_secs
         .checked_mul(1_000)
         .ok_or_else(|| conversion_error("vpn lease duration overflows milliseconds"))?;
-    let quote_expires_at_ms = current_ms
+    // The ledger requires the exact lease duration between the two times.
+    let valid_after_ms =
+        current_ms.saturating_sub(VPN_QUOTE_CLOCK_ALLOWANCE_MS.min(lease_duration_ms / 10));
+    let quote_expires_at_ms = valid_after_ms
         .checked_add(lease_duration_ms)
         .ok_or_else(|| conversion_error("vpn lease expiry exceeds Unix millisecond range"))?;
     if quote_expires_at_ms > trust.valid_until_ms {
@@ -2442,7 +2484,7 @@ pub async fn handle_create_vpn_quote(
             asset_definition,
             tariff: tariff.clone(),
             policy: quote_policy,
-            valid_after_ms: current_ms,
+            valid_after_ms,
             expires_at_ms: quote_expires_at_ms,
             settlement_grace_ms,
         },

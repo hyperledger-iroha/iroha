@@ -18338,7 +18338,7 @@
         ]
       },
       {
-        "reason": "Connection establishment and admission of the P2P layer (handshake payload, DNS answers, proxy response header, first-packet reserve, pending ticket replays, the SoraNet delegation frame and the puzzle work capacities): they bound what a peer may do before or while it is authenticated, not a chain frame.",
+        "reason": "Connection establishment and admission of the P2P layer (handshake payload, DNS answers, proxy response header, first-packet reserve, pending ticket replays, the SoraNet delegation frame and the puzzle work capacities): they bound what a peer may do before or while it is authenticated, not a chain frame. The lead of the ticket replay store over the clock is a time: it only decides whether a refused handshake names the node's own clock as the cause.",
         "files": [
           {
             "path": "crates/iroha_p2p/src/dial_policy.rs",
@@ -18354,12 +18354,14 @@
             "symbols": [
               "MAX_HANDSHAKE_LENGTH",
               "MAX_PENDING_TICKET_REPLAYS",
-              "MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES"
+              "MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES",
+              "MAX_REPLAY_CLOCK_LEAD"
             ],
             "exprs": {
               "MAX_HANDSHAKE_LENGTH": "u16::MAX",
               "MAX_PENDING_TICKET_REPLAYS": "ActualSoranetPow::MAX_PUZZLE_WORK_CAPACITY_PER_DIRECTION",
-              "MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES": "12 * 1024"
+              "MAX_SORANET_TRANSPORT_DELEGATION_FRAME_BYTES": "12 * 1024",
+              "MAX_REPLAY_CLOCK_LEAD": "Duration::from_secs(30)"
             }
           },
           {
@@ -18645,15 +18647,6 @@
               "MAX_PRODUCT_SCALE": "MAX_DECIMAL_SCALE * 2",
               "MAX_VALUE_LIMBS": "(iroha_primitives::numeric::MAX_MANTISSA_BITS / 64) as u64",
               "MAX_PRODUCT_LIMBS": "MAX_VALUE_LIMBS * 2"
-            }
-          },
-          {
-            "path": "crates/ivm/src/state_overlay_fs.rs",
-            "symbols": [
-              "MAXIMUM_ALLOWED"
-            ],
-            "exprs": {
-              "MAXIMUM_ALLOWED": "0x0200_0000"
             }
           },
           {
@@ -23620,7 +23613,7 @@
         ]
       },
       {
-        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind. The largest piece of a buffered tenant response handed to the HTTP writer at once splits a body and refuses nothing.",
+        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind. The largest piece of a buffered tenant response handed to the HTTP writer at once splits a body and refuses nothing. A VPN quote is valid a short time before its signature, and its id is chosen anew a few times until an address slot is free; the client can ask again, and the ledger judges the lease by its own rules.",
         "files": [
           {
             "path": "crates/iroha_torii/src/app_api.rs",
@@ -24304,13 +24297,17 @@
               "VPN_RUNTIME_ACCOUNT_CAPACITY",
               "VPN_MUTATION_REQUEST_MAX_BYTES_V1",
               "VPN_MAX_SIGNED_RELAY_RECEIPT_NORITO_BYTES_V1",
-              "VPN_MAX_CLIENT_VOUCHER_NORITO_BYTES_V1"
+              "VPN_MAX_CLIENT_VOUCHER_NORITO_BYTES_V1",
+              "VPN_QUOTE_CLOCK_ALLOWANCE_MS",
+              "VPN_QUOTE_ID_ATTEMPTS"
             ],
             "exprs": {
               "VPN_RUNTIME_ACCOUNT_CAPACITY": "4_096",
               "VPN_MUTATION_REQUEST_MAX_BYTES_V1": "16 * 1_024",
               "VPN_MAX_SIGNED_RELAY_RECEIPT_NORITO_BYTES_V1": "2 * 1_024",
-              "VPN_MAX_CLIENT_VOUCHER_NORITO_BYTES_V1": "1_024"
+              "VPN_MAX_CLIENT_VOUCHER_NORITO_BYTES_V1": "1_024",
+              "VPN_QUOTE_CLOCK_ALLOWANCE_MS": "5_000",
+              "VPN_QUOTE_ID_ATTEMPTS": "16"
             }
           },
           {
@@ -30323,6 +30320,16 @@
             }
           }
         ]
+      },
+      {
+        "reason": "Exact roster size of one private-settlement participant committee: four validators, with a certificate by exactly three of them. Validation requires equality, and the vote and bitmap checks reject an index or a bit outside the four. It is committee geometry, a protocol structure rule, and bounds no bytes, work or resource of its own; a receipt that repeats it stays inside transaction.private_settlement_native_receipt_bytes and transaction.private_settlement_native_max_legs.",
+        "path": "crates/iroha_data_model/src/nexus/private_settlement.rs",
+        "symbols": [
+          "PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1"
+        ],
+        "exprs": {
+          "PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1": "4"
+        }
       }
     ],
     "literals": {
@@ -35268,6 +35275,17 @@
               "path": "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
               "sites": {
                 "count > 2 * PAIRS": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Start of a VPN quote before its signature: the named clock allowance, but at most a tenth of the lease, so that a short lease keeps most of its paid time. The literal is a fraction of a time. Torii only proposes the quote; the ledger requires the exact lease duration between its two times.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/vpn.rs",
+              "sites": {
+                "VPN_QUOTE_CLOCK_ALLOWANCE_MS.min(lease_duration_ms / 10)": 1
               }
             }
           ]

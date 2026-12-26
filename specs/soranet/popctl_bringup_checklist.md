@@ -85,7 +85,8 @@ cargo run -p soranet-relay --features dev-tools --bin soranet-popctl -- \
   --report artifacts/health/pop-nyc01.json
 ```
 
-For brownouts where degraded service is acceptable, add `--allow-degraded`.
+For brownouts where degraded service is acceptable, add `--allow-degraded`. An expected
+check without a result still refuses the promotion, because its service may be down.
 The output prints failed or missing checks alongside the worst-case status,
 making it easy to record in the promotion log.
 

@@ -284,16 +284,18 @@ signed expiry in Unix milliseconds and the half-open payout range
 transaction bytes. Zero-only batches and offline exports have no submission.
 The CLI submits at most once and records the outcome before printing a
 receipt. `NotDispatched` means the window closed during publication and
-the CLI skipped submission. `Applied` means that the client confirmed the exact
-hash in Global state. Every other attempt remains `Unresolved`, also when a node
+the CLI skipped submission. `Confirmed` means that the node reported the exact hash
+as applied in Global state. Every other attempt remains `Unresolved`, also when a node
 answers that the payment was refused or has expired: the CLI prints that answer,
-but only verified blocks can release the transfers for another payment.
+but only verified blocks can release the transfers for another payment. They also
+decide about a `Confirmed` payment, because a faulty node can report a payment that
+no block holds.
 
 `iroha app sorafs incentives service submission-status --state <file>`
 reports these local observations and the corresponding nonzero relay
 epochs offline. No recorded outcome unlocks an epoch for reissue.
 
-`service resolve-submissions` replaces `Unresolved` with the final result. It
+`service resolve-submissions` replaces `Unresolved` and `Confirmed` with the final result. It
 takes the same chain options as [`reconcile`](#reconciliation), never signs or
 sends, and works on a halted ledger. It verifies every block from the pinned
 checkpoint through `--through-height` and accepts only this evidence:
@@ -304,7 +306,7 @@ checkpoint through `--through-height` and accepts only this evidence:
   expiry. Validators refuse an expired transaction by block time, and block times
   always grow, so no later block can hold it.
 
-Otherwise the entry stays `Unresolved`, and the command names the height or time
+Otherwise the entry stays as it is, and the command names the height or time
 that is missing. An idle chain creates no blocks. In that case, wait for the next
 transaction on the network and run the command again. The local clock and a node's
 "not found" answer prove nothing. A final result never changes.

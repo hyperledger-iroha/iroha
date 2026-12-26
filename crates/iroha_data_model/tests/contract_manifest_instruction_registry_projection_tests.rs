@@ -25,6 +25,9 @@ const CHILD_MODE: &str = "IROHA_TEST_COLD_INSTRUCTION_REGISTRY_MODE";
 
 fn isolated(mode: &str, test: &str, body: fn()) {
     if std::env::var(CHILD_MODE).ok().as_deref() == Some(mode) {
+        // Resolve the diagnostic flag before counting allocations. Windows
+        // allocates a UTF-16 environment key. The registry stays cold.
+        assert!(!norito::debug_trace_enabled());
         body();
         return;
     }
@@ -32,6 +35,7 @@ fn isolated(mode: &str, test: &str, body: fn()) {
     let output = Command::new(std::env::current_exe().expect("current native test image"))
         .args(["--exact", test, "--nocapture"])
         .env(CHILD_MODE, mode)
+        .env_remove("NORITO_TRACE")
         .output()
         .expect("spawn original current test image");
     assert!(

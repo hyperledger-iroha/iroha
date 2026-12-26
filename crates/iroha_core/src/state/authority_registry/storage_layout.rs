@@ -76,6 +76,27 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
             iroha_data_model::nexus::PublicLaneValidatorStatus,
         >,
     },
+    ChangedSincePin {
+        // A second Taira route on TON testnet carries KUSD. SCCP tables are keyed by the network.
+        name: "iroha_data_model::bridge::sccp::SccpNetworkV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::bridge::sccp::SccpNetworkV1,
+        >,
+    },
+    ChangedSincePin {
+        // An observation names the process and configuration generations it reports.
+        name: "iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1,
+        >,
+    },
+    ChangedSincePin {
+        // The `Suspended` status is removed.
+        name: "iroha_data_model::soracloud::SoraServiceLeaseStatusV1",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::soracloud::SoraServiceLeaseStatusV1,
+        >,
+    },
 ];
 
 fn changed_types(structure: &iroha_schema::MetaMap) -> Vec<&'static str> {

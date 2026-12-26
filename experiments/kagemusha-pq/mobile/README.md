@@ -34,6 +34,20 @@ cover the full table identity, coefficient folds, finite mask distributions
 and a conditional ancestry bound. Run `bash proof/check.sh` from this
 directory to replay the complete set.
 
+The [packed study](packed/README.md) uses `--packed-study` to compare
+two independently signed packed Sends and a terminal return credit
+against the same authorized states in the rotated wallet. It retains
+the query schedule and checks both parents inside the Receive circuit.
+
+The [cyclic study](cycle/README.md) uses `--cycle-study` for a full
+three-leg chain. The [padded study](padded/README.md) adds a masked
+column sumcheck via `--padded-study`. The [functional study](functional/README.md)
+uses `--functional-study` to compare a separate opening of one scalar
+against the first verified Send. The [joint parent commitment](sealed/README.md)
+uses `--sealed-study` to check a private opening of both ordered parent
+records inside every child. These isolated builds reconstruct the public
+circuit locally and have no setup-file argument.
+
 The [Lean model](Terminal.lean) proves algebraic identities for the
 weighted projections, round coefficients, adjacent-bit folds, explicit
 multilinear sum, rotation, normalization, split FRI forms and shared

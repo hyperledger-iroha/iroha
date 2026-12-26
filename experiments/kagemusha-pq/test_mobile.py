@@ -228,7 +228,8 @@ class MobileTests(unittest.TestCase):
 
     def test_hiding_adds_only_verified_crate_to_an_isolated_tensor_stage(self):
         for option in ("opening_study", "path_study", "direct_study", "tensor_study",
-                       "joint_study", "fold_study", "mask_study"):
+                       "joint_study", "fold_study", "mask_study", "packed_study", "cycle_study",
+                       "padded_study", "functional_study", "sealed_study"):
             with self.assertRaisesRegex(ValueError, "only one"):
                 mobile.stage(self.out, hiding_study=True, **{option: True})
         tensor = self.exp / "mobile/tensor"
@@ -244,6 +245,28 @@ class MobileTests(unittest.TestCase):
             mobile.stage(self.out, joint_study=True, fold_study=True)
         with self.assertRaisesRegex(ValueError, "only one"):
             mobile.stage(self.out, mask_study=True, fold_study=True)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, mask_study=True, packed_study=True)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(self.out, cycle_study=True, packed_study=True)
+        cycle = self.exp / "mobile/cycle"
+        cycle.mkdir()
+        padded = self.exp / "mobile/padded"
+        padded.mkdir()
+        functional = self.exp / "mobile/functional"
+        functional.mkdir()
+        (functional / "terminal.rs").write_text("// Transposed\n")
+        sealed = self.exp / "mobile/sealed"
+        sealed.mkdir()
+        (sealed / "pair.rs").write_text("// Parent records\n")
+        for name in ("padding.rs", "pad_circuit.rs"):
+            (padded / name).write_text(f"// {name}\n")
+        packed = self.exp / "mobile/packed"
+        packed.mkdir()
+        (packed / "top.rs").write_text("// frontier\n")
+        files = ("mod", "table", "tree", "fri", "wire", "circuit", "mask_test")
+        for name in files:
+            (packed / f"{name}.rs").write_text(f"// {name}\n")
         mask = self.exp / "mobile/mask"
         mask.mkdir()
         (mask / "coverage.rs").write_text("// Coverage\n")
@@ -263,7 +286,10 @@ class MobileTests(unittest.TestCase):
                            ("joint/adapter", "reduction"),
                            ("fold/backend", "folded"), ("fold/wallet", "decision"),
                            ("mask/backend", "layout"), ("mask/wallet", "verify_only"),
-                           ("root-pairs", "paths"),
+                           ("packed/backend", "interleaved"), ("packed/wallet", "receive"),
+                           ("cycle/wallet", "cyclic"), ("root-pairs", "paths"),
+                           ("padded/backend", "projection"), ("padded/wallet", "mask_axis"),
+                           ("functional/wallet", "scalar"), ("sealed/wallet", "commitment"),
                            ("hiding/goldilocks", "field")):
             (self.exp / f"mobile/{kind}.patch").write_text(
                 f"--- /dev/null\n+++ b/src/{name}.rs\n@@ -0,0 +1 @@\n+// {name}\n"
@@ -325,6 +351,87 @@ class MobileTests(unittest.TestCase):
         self.assertEqual((fold_backend / "plonk/tensor/circuit/joint.rs").read_text(), "// circuit\n")
         self.assertFalse((folded / "src/recursive/coverage.rs").exists())
         self.assertFalse((fold_backend / "layout.rs").exists())
+        pair = self.base / "pair"
+        moved = packed.rename(self.base / "moved-packed")
+        packed.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular packed"):
+            mobile.stage(pair, packed_study=True)
+        self.assertFalse(pair.exists())
+        packed.unlink()
+        moved.rename(packed)
+        paired = mobile.stage(pair, packed_study=True)
+        for name in files:
+            self.assertEqual((paired / f"src/recursive/packed/{name}.rs").read_text(), f"// {name}\n")
+        self.assertEqual((paired / "src/recursive/packed/circuit/top.rs").read_text(), "// frontier\n")
+        self.assertTrue((paired / "src/receive.rs").is_file())
+        self.assertTrue((paired / "src/paired_gate_cases.rs").is_file())
+        self.assertTrue((pair / mobile.PACKAGE / "src/interleaved.rs").is_file())
+        self.assertFalse((folded / "src/recursive/packed").exists())
+        self.assertFalse((paired / "src/recursive/coverage.rs").exists())
+        loop = self.base / "loop"
+        moved = cycle.rename(self.base / "moved-cycle")
+        cycle.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular cycle"):
+            mobile.stage(loop, cycle_study=True)
+        self.assertFalse(loop.exists())
+        cycle.unlink()
+        moved.rename(cycle)
+        cyclic = mobile.stage(loop, cycle_study=True)
+        self.assertEqual((cyclic / "src/cyclic.rs").read_text(), "// cyclic\n")
+        self.assertTrue((cyclic / "src/recursive/packed/circuit/top.rs").is_file())
+        self.assertFalse((paired / "src/cyclic.rs").exists())
+        pad = self.base / "pad"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(pad, cycle_study=True, padded_study=True)
+        moved = padded.rename(self.base / "moved-padding")
+        padded.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular padded"):
+            mobile.stage(pad, padded_study=True)
+        self.assertFalse(pad.exists())
+        padded.unlink()
+        moved.rename(padded)
+        result = mobile.stage(pad, padded_study=True)
+        self.assertTrue((result / "src/cyclic.rs").is_file())
+        self.assertTrue((result / "src/mask_axis.rs").is_file())
+        self.assertTrue((pad / mobile.PACKAGE / "src/projection.rs").is_file())
+        for name in ("padding.rs", "pad_circuit.rs"):
+            rel = "src/recursive/packed/" + name
+            self.assertEqual((result / rel).read_text(), f"// {name}\n")
+            self.assertFalse((cyclic / rel).exists())
+        trial = self.base / "trial"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(trial, padded_study=True, functional_study=True)
+        moved = functional.rename(self.base / "moved-functional")
+        functional.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular functional"):
+            mobile.stage(trial, functional_study=True)
+        self.assertFalse(trial.exists())
+        functional.unlink()
+        moved.rename(functional)
+        scalar = mobile.stage(trial, functional_study=True)
+        self.assertTrue((scalar / "src/scalar.rs").is_file())
+        self.assertTrue((scalar / "src/mask_axis.rs").is_file())
+        rel = "src/recursive/packed/terminal.rs"
+        self.assertEqual((scalar / rel).read_text(), "// Transposed\n")
+        self.assertFalse((result / rel).exists())
+        private = self.base / "private"
+        with self.assertRaisesRegex(ValueError, "only one"):
+            mobile.stage(private, sealed_study=True, functional_study=True)
+        moved = sealed.rename(self.base / "moved-sealed")
+        sealed.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "regular sealed"):
+            mobile.stage(private, sealed_study=True)
+        self.assertFalse(private.exists())
+        sealed.unlink()
+        moved.rename(sealed)
+        committed = mobile.stage(private, sealed_study=True)
+        self.assertTrue((committed / "src/commitment.rs").is_file())
+        self.assertTrue((committed / "src/mask_axis.rs").is_file())
+        self.assertFalse((committed / rel).exists())
+        rel = "src/recursive/packed/pair.rs"
+        self.assertEqual((committed / rel).read_text(), "// Parent records\n")
+        self.assertFalse((result / rel).exists())
+        self.assertFalse((scalar / rel).exists())
         masked = self.base / "mask"
         moved = mask.rename(self.base / "moved-mask")
         mask.symlink_to(moved, target_is_directory=True)

@@ -6,17 +6,17 @@ use std::sync::OnceLock;
 
 fn fixture() -> (
     tempfile::TempDir,
+    iroha_fs::PrivateDirectory,
     NetworkId,
     Arc<NativeResolverV1>,
     SorafsProviderAttestationJournal,
 ) {
-    let root = tempfile::tempdir().unwrap();
-    // Provider-attestation custody opens its root only as an owner-private directory.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let temp = tempfile::tempdir().unwrap();
+    // TempDir may inherit access entries. Create the journal root privately from birth.
+    let root = iroha_fs::PrivateDirectory::open_or_create(
+        temp.path().canonicalize().unwrap().join("attestation"),
+    )
+    .unwrap();
     let key = KeyPair::try_from_seed(vec![0x35; 32], Algorithm::Ed25519).unwrap();
     let authority = AccountId::new(key.public_key().clone());
     let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
@@ -59,12 +59,12 @@ fn fixture() -> (
         checkpoint_max_bytes: policy.checkpoint_max_bytes,
         max_cas_retries: policy.max_cas_retries,
     };
-    (root, network, resolver, journal)
+    (temp, root, network, resolver, journal)
 }
 
 #[test]
 fn native_selection_ordinary_open_never_initializes_and_exposes_no_current_authority() {
-    let (root, network, resolver, journal) = fixture();
+    let (_temp, root, network, resolver, journal) = fixture();
     assert!(NativeAttestationV1::open(root.path(), network, resolver.clone(), &journal).is_err());
     assert!(!root.path().join("provider-attestation-native").exists());
     NativeMusubiProviderAttestationCustodyV1::initialize(
@@ -98,7 +98,7 @@ fn native_selection_ordinary_open_never_initializes_and_exposes_no_current_autho
 
 #[test]
 fn every_native_binding_is_exact_before_history_is_opened() {
-    let (root, network, resolver, journal) = fixture();
+    let (_temp, root, network, resolver, journal) = fixture();
     for field in 0..3 {
         for mutation in 0..3 {
             let mut changed = journal.clone();
@@ -126,7 +126,7 @@ fn every_native_binding_is_exact_before_history_is_opened() {
 
 #[test]
 fn approval_pin_of_another_completion_signer_is_refused_before_history_is_opened() {
-    let (root, network, resolver, journal) = fixture();
+    let (_temp, root, network, resolver, journal) = fixture();
     NativeMusubiProviderAttestationCustodyV1::initialize(
         root.path(),
         network,
@@ -185,7 +185,7 @@ fn approval_pin_of_another_completion_signer_is_refused_before_history_is_opened
 
 #[test]
 fn wrong_current_scope_refuses_existing_original_without_repair() {
-    let (root, network, resolver, journal) = fixture();
+    let (_temp, root, network, resolver, journal) = fixture();
     let policy = provider_attestation_journal_policy(&journal).unwrap();
     NativeMusubiProviderAttestationCustodyV1::initialize(
         root.path(),
@@ -221,7 +221,7 @@ fn wrong_current_scope_refuses_existing_original_without_repair() {
 
 #[test]
 fn dedicated_signer_request_bindings_refuse_before_unbound_state_is_read() {
-    let (root, network, resolver, journal) = fixture();
+    let (_temp, root, network, resolver, journal) = fixture();
     NativeMusubiProviderAttestationCustodyV1::initialize(
         root.path(),
         network,

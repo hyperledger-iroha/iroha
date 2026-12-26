@@ -38,6 +38,37 @@ class MlDsa65KeyShapeTest {
     }
 
     @Test
+    fun canonicalPeerIdLiteralNeedsTheExactMultihashSpellingAndKeyShape() {
+        val canonical = canonicalMlDsa65Literal(validMlDsa65Key())
+        assertTrue(canonical.startsWith("ee01a00f"))
+        assertTrue(MlDsaPublicKeyAdmission.isCanonicalMlDsa65PeerId(canonical))
+        assertTrue(MlDsaPublicKeyAdmission.isCanonicalMlDsa65PeerId("ml-dsa:$canonical"))
+        val lettered = canonicalMlDsa65Literal(ByteArray(MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH) { 0xAB.toByte() })
+        assertTrue(MlDsaPublicKeyAdmission.isCanonicalMlDsa65PeerId(lettered))
+
+        for ((name, invalid) in invalidMlDsa65Keys()) {
+            assertFalse(MlDsaPublicKeyAdmission.isCanonicalMlDsa65PeerId(canonicalMlDsa65Literal(invalid)), name)
+        }
+        for (literal in listOf(
+            "",
+            "ml-dsa:",
+            "ml-dsa-87:$canonical",
+            "bls_normal:$canonical",
+            "ml-dsa:ml-dsa:$canonical",
+            " $canonical",
+            "$canonical ",
+            "0x$canonical",
+            canonical.dropLast(2),
+            "${canonical}65",
+            // Uppercase multihash header, and lowercase key hex.
+            rawMlDsaLiteral(validMlDsa65Key()),
+            lettered.lowercase(),
+        )) {
+            assertFalse(MlDsaPublicKeyAdmission.isCanonicalMlDsa65PeerId(literal), literal.take(24))
+        }
+    }
+
+    @Test
     fun accountAddressCommitsToTheExtendedSingleKeyPreimageAndRejectsMalformedKeys() {
         run {
             val valid = validMlDsa65Key()
@@ -242,6 +273,12 @@ class MlDsa65KeyShapeTest {
         }
         assertEquals(AccountAddressErrorCode.INVALID_CURVE_BYTE, error.code)
     }
+
+    /** The Rust spelling: lowercase multihash varints, then the key in uppercase hex. */
+    private fun canonicalMlDsa65Literal(publicKey: ByteArray): String =
+        (Varint.encode(0xEEL) + Varint.encode(publicKey.size.toLong()))
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) } +
+            publicKey.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
 
     private fun rawMlDsaLiteral(publicKey: ByteArray): String {
         val encoded =

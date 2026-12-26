@@ -9,7 +9,7 @@
 //! The fold is done in one pass over the leaves. Four neighbouring leaves are
 //! expanded together and leave their first two levels in one pass over the four
 //! strings; the sum of a group then climbs a stack of partial sums, one per level
-//! above. The working memory ([`Workspace`]) is `(d + 2) * ceil(bits / 8)` bytes
+//! above. The working memory (`Workspace`) is `(d + 2) * ceil(bits / 8)` bytes
 //! for `d >= 2` whatever `N` is, and no leaf string is kept.
 //!
 //! The verifier knows every seed but `sd_Delta`. It runs the same fold on the

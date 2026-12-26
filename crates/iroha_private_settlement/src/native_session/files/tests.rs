@@ -69,11 +69,11 @@ torii_url = "http://127.0.0.1:1/"
 [account]
 chain_discriminant = 753
 public_key = "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-private_key_file = "{}"
+private_key_file = {}
 "#,
         pins.chain_id,
         pins.network_id,
-        key_file.display()
+        norito::json::to_json(key_file.to_str().unwrap()).unwrap()
     );
     let client_file = write(&directory, "client.toml", config.as_bytes());
     let request_file = write(&directory, "request.json", &json(&request_file(request)));

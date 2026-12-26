@@ -11784,17 +11784,19 @@ fn aggregate_fault_phase_votes(
     );
     let signatures = signer_subset
         .iter()
-        .map(|index| votes[*index].signature.as_slice())
-        .collect::<Vec<_>>();
-    let signers_bitmap = signer_subset
-        .iter()
-        .fold(0_u8, |bitmap, index| bitmap | (1_u8 << index));
+        .map(|index| (*index, votes[*index].signature.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let (signers_bitmap, quorum_signature) =
+        iroha::data_model::nexus::PrivateSettlementQuorumSignatureV1::from_indexed_members(
+            &signatures,
+        )
+        .map_err(|_| eyre!("fault votes do not form one quorum signature"))?;
     Ok(
         iroha::data_model::nexus::PrivateSettlementPhaseCertificateV1 {
             body,
             authority_catalog_index,
             signers_bitmap,
-            aggregate_signature: iroha_crypto::bls_normal_aggregate_signatures(&signatures)?,
+            quorum_signature,
         },
     )
 }

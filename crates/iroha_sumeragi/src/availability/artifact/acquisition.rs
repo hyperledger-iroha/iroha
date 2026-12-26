@@ -150,7 +150,7 @@ impl PayloadAcquisition {
                 block_hash: self.source.block_hash(),
             },
             frame: &self.manifest.availability,
-            config: self.source.config(),
+            config: self.source.manifest_config(),
         }
     }
     /// Admit and retain one actual distinct row. On error return the exact original chunk.

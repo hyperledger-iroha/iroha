@@ -185,10 +185,11 @@ class ValidatorNetworkTests(unittest.TestCase):
             with self.assertRaisesRegex(gate.native.CheckError, "changed before hashing"):
                 gate.executable_sha256(str(binary), identity)
 
-    def test_all_eight_cases_are_mandatory_and_ignored_is_a_failure(self):
+    def test_all_nine_cases_are_mandatory_and_ignored_is_a_failure(self):
         cases = [case for _, names in gate.SCENARIOS for case in names]
-        self.assertEqual(len(cases), 8)
-        self.assertEqual(len(set(cases)), 8)
+        self.assertEqual(len(cases), 9)
+        self.assertEqual(len(set(cases)), 9)
+        self.assertIn("three_new_stakers_expand_four_to_seven_and_certify_the_successor", cases)
         gas_case = "staking_self_bond_charges_separate_gas_asset_and_preserves_custody_after_restart"
         self.assertIn(gas_case, cases)
         root = Path(__file__).resolve().parents[2]

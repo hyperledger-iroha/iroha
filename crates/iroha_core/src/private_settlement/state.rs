@@ -42,11 +42,11 @@ use iroha_data_model::{
         PrivateSettlementAuditPolicyV1, PrivateSettlementCommitteeAuthorityV1,
         PrivateSettlementDeltaV1, PrivateSettlementLegPayloadV1, PrivateSettlementProofStatementV1,
         PrivateSettlementRouteV1, PrivateSettlementSidecarAvailabilityV1,
+        private_settlement_encrypted_output_has_codec_shape_v1,
         validate_private_settlement_audit_approvals_v1,
     },
     privacy::{
-        PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1, PrivacyCommitmentV1,
-        PrivacyNamespaceScopeV1, PrivacyNullifierV1, PrivacyPoolIdV1,
+        PrivacyCommitmentV1, PrivacyNamespaceScopeV1, PrivacyNullifierV1, PrivacyPoolIdV1,
         PrivacyPoolProgramNamespaceV1, PrivacyRootV1, PrivacyRuntimeNamespaceV1,
         PrivacyRuntimeProtocolIdV1,
     },
@@ -798,9 +798,7 @@ impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1 {
             if encrypted.recipient.is_zero()
                 || encrypted.ephemeral_public_key.is_zero()
                 || encrypted.commitment != delta.output_commitments[index]
-                || encrypted.ciphertext.len() != PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1
-                || encrypted.ciphertext.get(..4) != Some(b"IPNE".as_slice())
-                || encrypted.ciphertext[4..].iter().all(|byte| *byte == 0)
+                || !private_settlement_encrypted_output_has_codec_shape_v1(encrypted)
             {
                 return Err(PrivateSettlementStateErrorV1::PoolBinding);
             }

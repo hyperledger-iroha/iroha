@@ -1059,7 +1059,12 @@ mod platform {
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
-    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const FILE_TRAVERSE: u32 = 0x0020;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    // A retained directory is only a lookup and rename root. MAXIMUM_ALLOWED
+    // can request DELETE on a shared ancestor where a directory reader denies
+    // delete sharing. NT checks creation and replacement on each child operation.
+    const DIRECTORY_ACCESS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     const FILE_SHARE_READ: u32 = 0x1;
     const FILE_SHARE_WRITE: u32 = 0x2;
     const FILE_SHARE_DELETE: u32 = 0x4;
@@ -1072,7 +1077,7 @@ mod platform {
     const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
-    const FILE_RENAME_INFO_CLASS: u32 = 3;
+    const FILE_RENAME_INFORMATION_CLASS: i32 = 10;
     const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
 
     #[repr(C)]
@@ -1146,6 +1151,14 @@ mod platform {
             create_options: u32,
             ea_buffer: *mut c_void,
             ea_length: u32,
+        ) -> NtStatus;
+        #[link_name = "NtSetInformationFile"]
+        fn nt_set_information_file(
+            file_handle: Handle,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut c_void,
+            length: u32,
+            information_class: i32,
         ) -> NtStatus;
         #[link_name = "RtlNtStatusToDosError"]
         fn rtl_nt_status_to_dos_error(status: NtStatus) -> u32;
@@ -1276,7 +1289,7 @@ mod platform {
         nt_open_relative(
             parent,
             name,
-            MAXIMUM_ALLOWED | SYNCHRONIZE,
+            DIRECTORY_ACCESS,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
             FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT,
@@ -1299,7 +1312,7 @@ mod platform {
         nt_open_relative(
             parent,
             name,
-            MAXIMUM_ALLOWED | SYNCHRONIZE,
+            DIRECTORY_ACCESS,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_CREATE,
             FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT | FILE_WRITE_THROUGH,
@@ -1315,7 +1328,7 @@ mod platform {
     fn open_anchor(path: &Path) -> io::Result<File> {
         let mut options = OpenOptions::new();
         options
-            .access_mode(MAXIMUM_ALLOWED | SYNCHRONIZE)
+            .access_mode(DIRECTORY_ACCESS)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
         options.open(path)
@@ -1388,7 +1401,7 @@ mod platform {
         nt_open_relative(
             parent,
             name,
-            GENERIC_WRITE | DELETE_ACCESS | SYNCHRONIZE,
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE_ACCESS | SYNCHRONIZE,
             0,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH,
@@ -1475,7 +1488,9 @@ mod platform {
                 )
             })?;
         let offset = offset_of!(FileRenameInfo, file_name);
-        let total = offset
+        // Include the complete native header (including padding) and the UTF-16
+        // tail. FileNameLength counts just the relative name in bytes.
+        let total = size_of::<FileRenameInfo>()
             .checked_add(usize::try_from(target_bytes).unwrap_or(usize::MAX))
             .ok_or_else(|| {
                 io::Error::new(
@@ -1496,24 +1511,32 @@ mod platform {
                 target.len(),
             );
         }
-        // SAFETY: the retained handles and initialized buffer outlive the call.
-        if unsafe {
-            set_file_information_by_handle(
-                file.as_raw_handle(),
-                FILE_RENAME_INFO_CLASS,
-                info.cast(),
-                u32::try_from(total).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Windows overlay rename buffer exceeds u32",
-                    )
-                })?,
+        let total = u32::try_from(total).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows overlay rename buffer exceeds u32",
             )
-        } != 0
-        {
-            Ok(())
+        })?;
+        let mut status_block = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        // SAFETY: the synchronous source handle, retained parent, aligned buffer
+        // and status block stay live. The native rename resolves the single leaf
+        // directly against the retained parent without Win32 path conversion.
+        let status = unsafe {
+            nt_set_information_file(
+                file.as_raw_handle(),
+                &mut status_block,
+                info.cast(),
+                total,
+                FILE_RENAME_INFORMATION_CLASS,
+            )
+        };
+        if status < 0 {
+            Err(nt_error(status))
         } else {
-            Err(io::Error::last_os_error())
+            Ok(())
         }
     }
 

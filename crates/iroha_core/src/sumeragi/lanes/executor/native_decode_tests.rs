@@ -110,8 +110,11 @@ impl AvailabilitySchedule for Schedule {
     fn instance(&self) -> Hash32 {
         self.0.instance()
     }
-    fn height_config(&self, _: u64) -> Result<Option<HeightConfig>, Attempt<io::Error>> {
-        Ok(Some(self.0.config().clone()))
+    fn height_config(
+        &self,
+        _: u64,
+    ) -> Result<Option<iroha_sumeragi::availability::SourceConfig>, Attempt<io::Error>> {
+        Ok(Some(self.0.config().clone().into()))
     }
 }
 type Lane = LaneExecutor<Anchor, IntrinsicComponentCheck, NoRows>;

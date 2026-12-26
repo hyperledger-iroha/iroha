@@ -69,15 +69,24 @@ fn ironwood_export_viewing_key(payload: &[u8]) -> Result<Vec<u8>, WorkerError> {
     let mut credential = Zeroizing::new([0; 65]);
     credential[0] = scope;
     credential[1..].copy_from_slice(incoming.as_ref());
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     return Err(WorkerError::CredentialFileInsecure);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        write_ironwood_viewing_credential(Path::new(&viewing_path), |file| {
-            file.write_all(credential.as_ref())
-        })?;
-        Ok(ironwood_profile_binding_v1()?.to_vec())
+        let path = Path::new(&viewing_path);
+        let parent = path.parent().ok_or(WorkerError::InvalidCredentialPath)?;
+        let name = path.file_name().ok_or(WorkerError::InvalidCredentialPath)?;
+        iroha_fs::OwnerDirectory::open(parent)
+            .map_err(|_| WorkerError::CredentialFileInsecure)?
+            .write_private_atomic(name, credential.as_ref(), iroha_fs::PublishMode::CreateNew)
+            .map_err(|error| WorkerError::Io(error.kind()))?;
     }
+    #[cfg(unix)]
+    write_ironwood_viewing_credential(Path::new(&viewing_path), |file| {
+        file.write_all(credential.as_ref())
+    })?;
+    #[cfg(any(unix, windows))]
+    Ok(ironwood_profile_binding_v1()?.to_vec())
 }
 // Publish only a completely written and synced owner-only temporary; failures leave the
 // destination absent and drop/remove the temporary. Existing credentials are never replaced.

@@ -1271,7 +1271,9 @@ pub(crate) fn is_native_escrow_custody_asset(
                     record.asset_definition == *resolved_id.definition()
                         && record.custody == *resolved_id.account()
                 }))
-        || (!state_transaction.world.vpn_leases.is_empty()
+        // Every lease names a protocol account (`validate_static_vpn_quote`). Closed leases stay
+        // in the State, so other accounts must not pay for a walk through all of them.
+        || (resolved_id.account().class() == iroha_data_model::account::AccountClass::Protocol
             && state_transaction
                 .world
                 .vpn_leases

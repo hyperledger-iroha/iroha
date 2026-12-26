@@ -6,6 +6,13 @@ tests:
     input_series:
       - series: 'soradns_resolver_bundle_proof_age_max_seconds{resolver_id="resolver-1",region="global"}'
         values: '0 0 0 1000 1500 4000 4000 4000 4000 4000 4000 4000'
+      - series: 'soradns_resolver_bundle_proof_ttl_min_seconds{resolver_id="resolver-1",region="global"}'
+        values: '7200 7200 7200 6200 5700 3200 3200 3200 3200 3200 3200 3200'
+      # A bundle that is valid for a day is still fresh after two hours.
+      - series: 'soradns_resolver_bundle_proof_age_max_seconds{resolver_id="resolver-2",region="global"}'
+        values: '7200x11'
+      - series: 'soradns_resolver_bundle_proof_ttl_min_seconds{resolver_id="resolver-2",region="global"}'
+        values: '79200x11'
       - series: 'soradns_bundle_cid_drift_total{resolver_id="resolver-1",namehash="deadbeef"}'
         values: '0 0 0 0 0 0 0 1 1 1 2 2'
     alert_rule_test:
@@ -22,7 +29,7 @@ tests:
             exp_annotations:
               summary: "SoraDNS proof age exceeded"
               description: |
-                Resolver resolver-1 holds a proof bundle older than one hour (age 4000s). Publish a fresh bundle before its freshness window ends; an expired bundle is dropped.
+                Resolver resolver-1 holds a proof bundle that is past half of its validity (age 4000s). Publish a fresh bundle before its freshness window ends; an expired bundle is dropped.
       - alertname: SoradnsCidDriftDetected
         eval_time: 6m
         exp_alerts: []

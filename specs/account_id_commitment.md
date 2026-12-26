@@ -5249,9 +5249,9 @@ Decisions and open items in detail
     compatibility definitions to keep the previous selection.
 
     The Core and CLI tests now exercise the release catalog on synthetic
-    networks. The repair (`345d8d96…`), Time and Ironwood (`b343b344…`),
-    kernel adoption (`b101862c…`), keyed profile (`1dc0a1e0…`) and scoped
-    permission (`1d92f941…`) are test expectations. They convey no authority
+    networks. The repair (`f49e50c7…`), Time and Ironwood (`f70ef2d4…`),
+    kernel adoption (`6386f06b…`), keyed profile (`012eb65c…`) and scoped
+    permission (`115bf3c6…`) are test expectations. They convey no authority
     to schedule a change on Taira or to select a new genesis.
 
     The read-scope certificate still requires `fdda49f6…` followed by

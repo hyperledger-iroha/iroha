@@ -477,3 +477,25 @@ fn registered_funded_spend_restarts_before_commit_and_finalizes_once() -> Result
         |case, routes| settle_after_restart(case, routes, Completion::Finalize),
     )
 }
+
+/// The same payment, stop and restart when every validator signs in ML-DSA-65: the recovered
+/// member re-creates its Prepare signer, and both certificates carry three separate signatures.
+#[test]
+#[ignore = "starts twelve ML-DSA-65 validators, proves two funded legs and restarts committee processes"]
+fn registered_funded_spend_restarts_on_ml_dsa_validators() -> Result<()> {
+    run_pool_case_with(
+        |shape| Ok((localnet_builder(shape).with_ml_dsa_validators(), ())),
+        "registered_funded_spend_restarts_on_ml_dsa_validators",
+        |case, routes, ()| {
+            ensure_validator_suite(case.network, PrivateSettlementCommitteeSuiteV1::MlDsa65)?;
+            for committee in case.committees {
+                ensure!(
+                    committee.authority.suite() == Ok(PrivateSettlementCommitteeSuiteV1::MlDsa65)
+                        && committee.authority.validator_pops.is_empty(),
+                    "participant authority is not an ML-DSA-65 roster without proofs of possession"
+                );
+            }
+            settle_after_restart(case, routes, Completion::Finalize)
+        },
+    )
+}

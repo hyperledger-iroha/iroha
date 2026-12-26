@@ -13,7 +13,8 @@ pub trait PacketDevice: Send + Sync + 'static {
     /// Writes one packet and returns the accepted length.
     fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
 }
-/// An exclusive, non-persistent TUN interface. Closing it removes the interface.
+/// An exclusive, non-persistent TUN interface. The kernel removes it with the last copy of the
+/// descriptor.
 #[derive(Debug)]
 pub struct TunDevice {
     file: AsyncFd<File>,
@@ -52,6 +53,11 @@ impl TunDevice {
         // On registration failure, conversion drops the retained file owner.
         let file = unsafe { AsyncFd::register(file) }.map_err(io::Error::from)?;
         Ok(Self { file })
+    }
+    /// A second descriptor of the interface.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn copy(&self) -> io::Result<File> {
+        self.file.get_ref().try_clone()
     }
 }
 impl PacketDevice for TunDevice {
@@ -150,6 +156,7 @@ mod linux {
         #[test]
         #[ignore = "creates a TUN interface; needs CAP_NET_ADMIN in a private network namespace"]
         fn tun_descriptor_is_exclusive_and_closed_on_exec() {
+            let _alone = crate::test_support::REAL_HOST.blocking_lock();
             let file = open_exclusive_tun("svpntest0").expect("create interface");
             // SAFETY: F_GETFD only reads flags of an open descriptor.
             let flags = unsafe { nix::libc::fcntl(file.as_raw_fd(), nix::libc::F_GETFD) };

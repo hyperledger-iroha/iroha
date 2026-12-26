@@ -223,6 +223,7 @@ struct Place {
 
 /// Cached binding of one authenticated membership snapshot. Rebuild this
 /// snapshot whenever the call or its roster changes.
+#[derive(Clone)]
 pub struct KaigiMediaRoster {
     digest: Digest,
     epoch: u64,

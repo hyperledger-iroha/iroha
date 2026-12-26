@@ -126,7 +126,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::controller::procfs::check_isolation;
+    use crate::controller::{command::COMMAND_TESTS, procfs::check_isolation};
 
     /// Put a capability into the inheritable set, as a login service can do.
     fn inherit_a_capability() -> io::Result<()> {
@@ -160,6 +160,8 @@ mod tests {
     #[test]
     #[ignore = "needs root"]
     fn the_kernel_confirms_that_every_right_is_gone() {
+        // The child keeps a copy of every open descriptor.
+        let _alone = COMMAND_TESTS.lock();
         let parent = std::process::id();
         // SAFETY: the child only makes system calls and waits to be killed. The memory that it
         // needs for the filter is available, because the C library keeps its allocator usable.

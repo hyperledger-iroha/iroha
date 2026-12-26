@@ -1,20 +1,23 @@
 //! Byte vectors and structural regressions for priced private settlement.
 //!
-//! Certificates in these fixtures carry placeholder aggregate bytes: this crate
-//! checks shape and bindings only. Signature verification is tested in core.
+//! Certificates in these fixtures carry placeholder signature bytes: this crate
+//! checks shape, suites and bindings only. Signature verification is tested in core.
 
 use super::*;
 use crate::{
     block::BlockHeader,
     nexus::{
         ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PRIVATE_SETTLEMENT_BLS_BYTES_V1,
-        PrivateSettlementAuthorityCatalogV1, PrivateSettlementBundleLegMaterialV1,
-        PrivateSettlementCommitteeAuthorityV1, PrivateSettlementDeltaV1,
-        PrivateSettlementLegCommitmentV1, PrivateSettlementPhaseV1, PrivateSettlementProofIntentV1,
-        PrivateSettlementValidationError,
+        PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1, PrivateSettlementAuthorityCatalogV1,
+        PrivateSettlementBundleLegMaterialV1, PrivateSettlementCommitteeAuthorityV1,
+        PrivateSettlementDeltaV1, PrivateSettlementLegCommitmentV1,
+        PrivateSettlementMemberSignatureV1, PrivateSettlementMlDsa65QuorumV1,
+        PrivateSettlementPhaseV1, PrivateSettlementProofIntentV1,
+        PrivateSettlementQuorumSignatureV1, PrivateSettlementValidationError,
     },
     privacy::{
-        PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1, PrivacyCommitmentV1,
+        PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1,
+        PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1, PrivacyCommitmentV1,
         PrivacyEncryptedOutputV1, PrivacyEncryptionKeyV1, PrivacyNullifierV1, PrivacyRecipientIdV1,
         PrivacyRootV1,
     },
@@ -91,8 +94,10 @@ pub(crate) mod fixtures {
             .copied()
             .zip(0_u8..)
             .map(|(commitment, slot)| {
-                let mut ciphertext = vec![slot + 1; PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1];
-                ciphertext[..4].copy_from_slice(b"IPNE");
+                let mut ciphertext =
+                    vec![slot + 1; PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+                ciphertext[..4]
+                    .copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
                 PrivacyEncryptedOutputV1 {
                     recipient: PrivacyRecipientIdV1::new(bytes32(b"recipient", index, slot)),
                     ephemeral_public_key: PrivacyEncryptionKeyV1::new(bytes32(
@@ -155,6 +160,24 @@ pub(crate) mod fixtures {
         }
     }
 
+    /// A placeholder ML-DSA-65 member signature, for suite-mismatch cases.
+    pub(crate) fn mldsa_member_signature(fill: u8) -> PrivateSettlementMemberSignatureV1 {
+        PrivateSettlementMemberSignatureV1::MlDsa65(
+            [fill; PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1].into(),
+        )
+    }
+
+    /// A placeholder ML-DSA-65 quorum signature, for suite-mismatch cases.
+    pub(crate) fn mldsa_quorum_signature(fill: u8) -> PrivateSettlementQuorumSignatureV1 {
+        PrivateSettlementQuorumSignatureV1::MlDsa65(PrivateSettlementMlDsa65QuorumV1 {
+            signatures: core::array::from_fn(|index| {
+                [fill.wrapping_add(u8::try_from(index).expect("three"));
+                    PRIVATE_SETTLEMENT_ML_DSA_65_SIGNATURE_BYTES_V1]
+                    .into()
+            }),
+        })
+    }
+
     fn certificate(
         body: PricedPhaseBodyV1,
         signers_bitmap: u8,
@@ -164,7 +187,9 @@ pub(crate) mod fixtures {
             authority_catalog_index: body.leg_ordinal,
             body,
             signers_bitmap,
-            aggregate_signature: vec![fill; PRIVATE_SETTLEMENT_BLS_BYTES_V1],
+            quorum_signature: PrivateSettlementQuorumSignatureV1::BlsNormal(
+                [fill; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+            ),
         }
     }
 
@@ -913,23 +938,23 @@ const PRICED_IDENTITY_VECTORS: [(&str, &str); 15] = [
     ),
     (
         "base_in_01.M",
-        "ec8f3c2236e6e1853db70461141a64121fa5af40cf659697dd52d1fe40d6084f",
+        "8d621feeadd32afc75505a62ca1f432065e21214fe208bd1da7c4c0879473875",
     ),
     (
         "base_in_01.D",
-        "4a0fba97583fcdac08b54f117e099d4ddcfbd2584097a3a1073bca2347806a5b",
+        "81c8e9f89f0c57c9116249100c12d2e49b37ab9fd2dc7b782b4cdc96758536cb",
     ),
     (
         "base_in_01.R",
-        "7e32ac32b540b0096f175527882220ac0c0daf3396721accae68a3b299527c37",
+        "df68a237a6d6ce7d83f93ab13b9d1fcf9a7e7665dca7b416723804a800c35117",
     ),
     (
         "base_in_01.commit1.body_digest",
-        "c9dc084ccb6815d066e05831c94980f7af69fdda01ecf36d3084c43d7d06547b",
+        "34a40f61c98b4ed3d99bfe296d3bcfb36fc60fd45eba5e9d12ef8c51a874fe93",
     ),
     (
         "base_in_01.commit1.signature_preimage_sha256",
-        "78013c5b85276452790e52dc30e3c4868ec88ff1b66aa01a4b2b21c60a27c3ff",
+        "36974b9568b72db05d0574f50b0353a28e9b0fa87adeff0b830abd10b3182831",
     ),
 ];
 
@@ -1128,7 +1153,9 @@ fn prepared_digest_follows_its_preimage_and_ignores_quorum_encoding() {
     // Another valid three-of-four subset certifies the same registration.
     let mut other_quorum = barrier.clone();
     other_quorum.prepares[0].signers_bitmap = 0b1110;
-    other_quorum.prepares[1].aggregate_signature = vec![0xC3; PRIVATE_SETTLEMENT_BLS_BYTES_V1];
+    other_quorum.prepares[1].quorum_signature = PrivateSettlementQuorumSignatureV1::BlsNormal(
+        [0xC3; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+    );
     assert_eq!(
         other_quorum.computed_prepared_bundle_digest().expect("D"),
         barrier.prepared_bundle_digest
@@ -1866,15 +1893,11 @@ fn phase_certificate_and_vote_shape() {
     );
 
     let invalid = Err(PrivateSwapValidationErrorV1::InvalidPhaseCertificate);
-    let rejected: [fn(&mut PricedPhaseCertificateV1); 13] = [
+    let rejected: [fn(&mut PricedPhaseCertificateV1); 11] = [
         |certificate| certificate.signers_bitmap = 0b0011,
         |certificate| certificate.signers_bitmap = 0b1111,
         |certificate| certificate.signers_bitmap = 0b1_0110,
         |certificate| certificate.signers_bitmap = 0,
-        |certificate| {
-            certificate.aggregate_signature.pop();
-        },
-        |certificate| certificate.aggregate_signature.push(0),
         |certificate| certificate.authority_catalog_index ^= 1,
         |certificate| certificate.body.prepared_bundle_digest = None,
         |certificate| certificate.body.prepared_bundle_digest = Some(Hash::prehashed([0; 32])),
@@ -1896,14 +1919,16 @@ fn phase_certificate_and_vote_shape() {
     let vote = PricedPhaseVoteV1 {
         body: commit.body,
         signer,
-        signature: vec![0xA3; PRIVATE_SETTLEMENT_BLS_BYTES_V1],
+        signature: PrivateSettlementMemberSignatureV1::BlsNormal(
+            [0xA3; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+        ),
     };
     vote.validate_shape().expect("vote");
     roundtrip(&vote);
-    let mut short = vote.clone();
-    short.signature.pop();
+    let mut other_suite = vote.clone();
+    other_suite.signature = fixtures::mldsa_member_signature(0xA3);
     assert_eq!(
-        short.validate_shape(),
+        other_suite.validate_shape(),
         Err(PrivateSwapValidationErrorV1::InvalidPhaseVote)
     );
     let mut wrong_phase = vote;
@@ -1912,6 +1937,33 @@ fn phase_certificate_and_vote_shape() {
         wrong_phase.validate_shape(),
         Err(PrivateSwapValidationErrorV1::InvalidPhaseVote)
     );
+}
+
+#[test]
+fn ml_dsa_members_sign_real_priced_phase_bodies_under_the_priced_purpose() {
+    use iroha_crypto::mldsa_settlement::{PURPOSES, is_settlement_preimage};
+
+    let fixture = fixture(BASE_IN, [0, 1]);
+    let key = iroha_crypto::KeyPair::from_seed(vec![0x62; 32], iroha_crypto::Algorithm::MlDsa);
+    for phase in [
+        PrivateSettlementPhaseV1::Prepare,
+        PrivateSettlementPhaseV1::Commit,
+    ] {
+        let body = fixture
+            .barrier
+            .expected_phase_body(1, phase)
+            .expect("phase body");
+        let preimage = body.signature_preimage().expect("preimage");
+        assert!(preimage.starts_with(PURPOSES[4]));
+        assert!(is_settlement_preimage(&preimage));
+        let signature = PrivateSettlementMemberSignatureV1::sign(&key, &preimage).expect("sign");
+        signature
+            .verify(key.public_key(), &preimage)
+            .expect("verifies");
+        let mut longer = preimage;
+        longer.push(0);
+        assert!(PrivateSettlementMemberSignatureV1::sign(&key, &longer).is_err());
+    }
 }
 
 #[test]
@@ -2087,9 +2139,12 @@ fn barrier_validation_rejects_each_misalignment() {
         ("Prepare certified with a short quorum", |barrier| {
             barrier.prepares[1].signers_bitmap = 0b0101;
         }),
-        ("Prepare aggregate of the wrong width", |barrier| {
-            barrier.prepares[0].aggregate_signature.truncate(95);
-        }),
+        (
+            "Prepare quorum signature in another suite than its roster",
+            |barrier| {
+                barrier.prepares[0].quorum_signature = fixtures::mldsa_quorum_signature(0xC4);
+            },
+        ),
         ("Prepare certificate in the wrong slot", |barrier| {
             barrier.prepares.swap(0, 1);
         }),
@@ -2671,17 +2726,113 @@ fn two_item_arrays_refuse_another_json_arity() {
     }
 }
 
-#[test]
-fn continuation_carriers_fit_the_pinned_transaction_bound() {
-    let fixture = fixture(BASE_IN, [0, 1]);
-    let certificate = norito::canonical_frame_len(&fixture.commits[0]).expect("frame length");
-    let bound = usize::try_from(PRICED_SETTLEMENT_MAX_CONTINUATION_TRANSACTION_BYTES_V1)
-        .expect("bound fits usize");
-    // One Commit certificate leaves most of the bound to the signed envelope.
-    assert!(
-        certificate * 8 <= bound,
-        "certificate frame is {certificate} bytes"
+/// Exact canonical frame of a signed continuation carrying `instruction`, signed by every one
+/// of `signers`: a single-key account for one signer, an all-member multisig account otherwise.
+fn signed_continuation_bytes(
+    fixture: &fixtures::PricedFixtureV1,
+    instruction: impl Into<crate::isi::InstructionBox>,
+    signers: &[KeyPair],
+) -> u64 {
+    use crate::{
+        account::{MultisigMember, MultisigPolicy},
+        transaction::{SignedTransaction, TransactionBuilder},
+    };
+
+    let policy = (signers.len() > 1).then(|| {
+        MultisigPolicy::new(
+            u16::try_from(signers.len()).expect("few signers"),
+            signers
+                .iter()
+                .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
+                .collect(),
+        )
+        .expect("all-member policy")
+    });
+    let sponsor = policy.as_ref().map_or_else(
+        || AccountId::new(signers[0].public_key().clone()),
+        |policy| AccountId::new_multisig(policy.clone()),
     );
+    // Every optional header field at its longest value.
+    let mut builder = TransactionBuilder::new(
+        fixture.network_id,
+        sponsor,
+        fixture.barrier.manifest.intent.public_fee_intent.clone(),
+    )
+    .with_instructions([instruction.into()]);
+    builder.set_nonce(core::num::NonZeroU32::MAX);
+    builder.set_creation_time(core::time::Duration::from_millis(u64::MAX - 1));
+    builder.set_ttl(core::time::Duration::from_millis(1));
+    let signed = match &policy {
+        None => builder.sign(signers[0].private_key()),
+        Some(policy) => {
+            builder.sign_multisig_with_policy(policy, signers.iter().map(KeyPair::private_key))
+        }
+    };
+    let wire = signed.encode_wire_v1().expect("wire bytes");
+    SignedTransaction::canonical_frame_len_from_wire_len_v1(wire.len())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .expect("canonical frame length")
+}
+
+#[test]
+fn signed_continuations_fit_the_pinned_transaction_bound_for_every_committee_suite() {
+    use crate::isi::private_swap::{
+        RecordPricedSettlementCommitV1, ReleaseExpiredPricedSettlementV1,
+    };
+
+    let fixture = fixture(BASE_IN, [0, 1]);
+    let bls = fixture.commits[0].clone();
+    let mut mldsa = bls.clone();
+    mldsa.quorum_signature = fixtures::mldsa_quorum_signature(0x5A);
+    let signers = |algorithm, count: u8| {
+        (1..=count)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], algorithm))
+            .collect::<Vec<_>>()
+    };
+    let commit = |certificate: &PricedPhaseCertificateV1, signers: &[KeyPair]| {
+        signed_continuation_bytes(
+            &fixture,
+            RecordPricedSettlementCommitV1::new(certificate.clone()),
+            signers,
+        )
+    };
+    let bound = PRICED_SETTLEMENT_MAX_CONTINUATION_TRANSACTION_BYTES_V1;
+    let maximum = u8::try_from(crate::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1)
+        .expect("sixteen signers");
+    // An ML-DSA-65 committee adds 9,862 bytes to the carrier. A single-key account of
+    // either algorithm fits.
+    for (algorithm, count, bls_bytes, mldsa_bytes) in [
+        (Algorithm::Ed25519, 1, 944, 10_806),
+        (Algorithm::Ed25519, maximum, 4_017, 13_879),
+        (Algorithm::MlDsa, 1, 9_356, 19_218),
+    ] {
+        let keys = signers(algorithm, count);
+        assert_eq!(
+            [commit(&bls, &keys), commit(&mldsa, &keys)],
+            [bls_bytes, mldsa_bytes],
+            "{count} {algorithm:?} signers"
+        );
+        assert!(mldsa_bytes <= bound);
+    }
+    // An all-ML-DSA multisig account outgrows the bound by its own keys and signatures, in
+    // either committee suite: beyond six members under BLS and five under ML-DSA.
+    for (certificate, members) in [(&bls, 6), (&mldsa, 5)] {
+        assert!(commit(certificate, &signers(Algorithm::MlDsa, members)) <= bound);
+        assert!(commit(certificate, &signers(Algorithm::MlDsa, members + 1)) > bound);
+    }
+    // A release carries no certificate.
+    let release = ReleaseExpiredPricedSettlementV1::new(
+        fixture.barrier.manifest.intent.bundle_id,
+        fixture.barrier.prepared_bundle_digest,
+    );
+    assert_eq!(
+        signed_continuation_bytes(&fixture, release, &signers(Algorithm::Ed25519, 1)),
+        560
+    );
+}
+
+#[test]
+fn priced_resource_locks_and_bin_count_are_pinned() {
     assert_eq!(
         PRICED_SETTLEMENT_RESOURCE_LOCKS_V1,
         2 * PRICED_SETTLEMENT_RESOURCE_LOCKS_PER_LEG_V1

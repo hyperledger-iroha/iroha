@@ -15,11 +15,11 @@ fn file(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let directory = PrivateDirectory::open(temp.path()).unwrap();
+    let directory = super::super::test_fixture::private_directory(&temp);
     directory
         .write_atomic("original", bytes, iroha_fs::PublishMode::CreateNew)
         .unwrap();
-    let path = temp.path().join("original");
+    let path = directory.path().join("original");
     (temp, path)
 }
 #[test]
@@ -32,7 +32,7 @@ fn original_admission_binds_exact_bytes_pin_extent_and_lifetime() {
     assert!(Original::open(&path, true, 1, Some(pin)).is_err());
     assert!(Original::open(&path, true, 64, Some([99; 32])).is_err());
     assert!(Original::open(&path, true, 64, Some([0; 32])).is_err());
-    std::fs::write(&path, b"replaced content original").unwrap();
+    super::super::test_fixture::change_original(&path, b"replaced content original");
     assert!(owner.revalidate().is_err());
 }
 #[test]
@@ -40,20 +40,26 @@ fn original_loss_truncation_and_namespace_replacement_remain_unavailable() {
     for action in 0..3 {
         let (_temp, path) = file(b"configured original DATA");
         let (owner, _) = Original::open(&path, true, 64, None).unwrap();
-        match action {
-            0 => std::fs::remove_file(&path).unwrap(),
+        let result = match action {
+            0 => std::fs::remove_file(&path),
             1 => std::fs::OpenOptions::new()
                 .write(true)
                 .open(&path)
-                .unwrap()
-                .set_len(0)
-                .unwrap(),
-            _ => {
-                std::fs::rename(&path, path.with_extension("old")).unwrap();
-                std::fs::write(&path, b"configured original DATA").unwrap();
-            }
+                .and_then(|file| file.set_len(0)),
+            _ => std::fs::rename(&path, path.with_extension("old"))
+                .and_then(|()| std::fs::write(&path, b"configured original DATA")),
+        };
+        #[cfg(windows)]
+        {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+            owner.revalidate().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"configured original DATA");
         }
-        assert!(owner.revalidate().is_err());
+        #[cfg(not(windows))]
+        {
+            result.unwrap();
+            assert!(owner.revalidate().is_err());
+        }
     }
     let (_temp, path) = file(b"");
     assert!(Original::open(&path, true, 64, None).is_err());

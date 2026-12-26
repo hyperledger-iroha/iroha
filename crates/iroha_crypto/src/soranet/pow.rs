@@ -605,6 +605,10 @@ impl TicketRevocationStore {
     }
     /// Load or create a persistent store at `path`.
     ///
+    /// This accepts no ticket, so it neither advances the high-water mark to `now` nor forgets
+    /// expired records. Otherwise one start with a clock that is a day ahead would make the store
+    /// refuse every ticket for a day after the clock has been corrected.
+    ///
     /// The path must be absolute and its parent chain must be custodied by the
     /// process owner or root; snapshots and sidecar locks are owner-private.
     /// Unix enforces owner/mode custody. Windows retains NTFS originals with a private DACL.
@@ -626,7 +630,7 @@ impl TicketRevocationStore {
             .map_err(|err| TicketRevocationStoreError::Io(err.to_string()))?;
         let mut store = Self {
             limits,
-            high_watermark: now.max(UNIX_EPOCH),
+            high_watermark: UNIX_EPOCH,
             records: HashMap::new(),
             dirty: true,
             ledger_lock: Some(ledger_lock),
@@ -806,8 +810,8 @@ impl TicketRevocationStore {
             snapshot.high_watermark_nanos,
             "revocation high-water timestamp",
         )?;
-        self.high_watermark = self.high_watermark.max(persisted_high_watermark);
-        let effective_now = self.observe_now(now);
+        self.high_watermark = persisted_high_watermark;
+        let effective_now = self.high_watermark.max(now);
         if snapshot.entries.len() > self.limits.max_entries {
             return Err(TicketRevocationStoreError::Parse(
                 "revocation snapshot exceeds capacity".to_owned(),
@@ -849,7 +853,6 @@ impl TicketRevocationStore {
                 )));
             }
         }
-        self.prune_expired_in_memory(effective_now);
         self.persist()
     }
     fn prune_expired_in_memory(&mut self, now: SystemTime) {
@@ -1954,7 +1957,8 @@ mod tests {
         let path = directory.path().join("clock-lead.norito");
         let limits = TicketRevocationStoreLimits::new(4, Duration::from_secs(60)).expect("limits");
         let ahead = UNIX_EPOCH + Duration::from_secs(10_000);
-        let store = TicketRevocationStore::load(&path, limits, ahead).expect("create");
+        let mut store = TicketRevocationStore::load(&path, limits, ahead).expect("create");
+        store.purge_expired(ahead).expect("work at that time");
         assert_eq!(store.clock_lead(ahead), Duration::ZERO);
         assert_eq!(
             store.clock_lead(ahead + Duration::from_secs(1)),
@@ -1964,6 +1968,39 @@ mod tests {
         let corrected = UNIX_EPOCH + Duration::from_secs(4_000);
         let store = TicketRevocationStore::load(&path, limits, corrected).expect("reopen");
         assert_eq!(store.clock_lead(corrected), Duration::from_secs(6_000));
+    }
+    /// A machine without a battery clock starts, and the time service corrects it afterwards.
+    #[test]
+    fn a_start_with_a_wrong_clock_neither_blocks_the_store_nor_forgets_a_ticket() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("wrong-start.norito");
+        let limits = TicketRevocationStoreLimits::new(2, Duration::from_secs(300)).expect("limits");
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let ahead = now + Duration::from_secs(86_400);
+        let (spent, fresh) = (ticket_with_expiry(1_100, 1), ticket_with_expiry(1_110, 2));
+        let status = |store: &mut TicketRevocationStore, ticket| {
+            store
+                .revoke_ticket_payload(ticket, now)
+                .expect("revoke")
+                .status
+        };
+        let mut store = TicketRevocationStore::load(&path, limits, now).expect("create");
+        assert_eq!(
+            status(&mut store, &spent),
+            TicketRevocationInsertStatus::Accepted
+        );
+        drop(store);
+        drop(TicketRevocationStore::load(&path, limits, ahead).expect("a start a day ahead"));
+        let mut store = TicketRevocationStore::load(&path, limits, ahead).expect("a restart");
+        assert_eq!(store.clock_lead(now), Duration::ZERO);
+        assert_eq!(
+            status(&mut store, &spent),
+            TicketRevocationInsertStatus::Duplicate
+        );
+        assert_eq!(
+            status(&mut store, &fresh),
+            TicketRevocationInsertStatus::Accepted
+        );
     }
     #[test]
     fn revocation_store_high_watermark_prevents_clock_rollback_replay() {

@@ -880,6 +880,7 @@ mod tests {
         let file = File::create(oversized.path().join("oversized.to")).expect("create envelope");
         file.set_len(MAX_ADMISSION_ENVELOPE_BYTES + 1)
             .expect("extend envelope");
+        drop(file); // The reader excludes concurrent writers on Windows.
         assert!(matches!(
             AdmissionRegistry::load_from_dir(oversized.path(), [0xA1; 32], policy),
             Err(AdmissionRegistryError::LoadEnvelope {

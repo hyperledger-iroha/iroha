@@ -46,7 +46,7 @@ pub fn private_settlement_required_continuation_bytes_v1(
     {
         return Err(invalid());
     }
-    // The aggregate and bitmap are fixed-width for all allowed genuine quorums. Reusing
+    // A Commit quorum signature has the Prepare one's suite and width (one committee). Reusing
     // their original bytes avoids creating any new cryptographic material for measurement.
     let bundle = PrivateSettlementCommitBundleV1 {
         version: barrier.version,

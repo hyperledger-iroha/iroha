@@ -2598,11 +2598,26 @@ mod tests {
         );
         assert!(reader.activation_ready().unwrap());
         let held = archive_root.join("held-records");
-        std::fs::rename(&records, &held).unwrap();
-        std::fs::create_dir(&records).unwrap();
-        let replaced = reader.activation_ready();
-        std::fs::remove_dir(&records).unwrap();
-        std::fs::rename(&held, &records).unwrap();
+        #[cfg(not(windows))]
+        let replaced = {
+            std::fs::rename(&records, &held).unwrap();
+            std::fs::create_dir(&records).unwrap();
+            let replaced = reader.activation_ready();
+            std::fs::remove_dir(&records).unwrap();
+            std::fs::rename(&held, &records).unwrap();
+            replaced
+        };
+        #[cfg(windows)]
+        let replaced = {
+            assert_eq!(
+                std::fs::rename(&records, &held).unwrap_err().raw_os_error(),
+                Some(32)
+            );
+            assert!(!held.exists());
+            iroha_core::sumeragi::test_chain::with_unavailable_windows_archive(&records, || {
+                reader.activation_ready()
+            })
+        };
         assert!(replaced.is_err(), "reopened custody must remain fatal");
         assert!(reader.activation_ready().unwrap());
 

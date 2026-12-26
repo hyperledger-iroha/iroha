@@ -1,6 +1,8 @@
-//! Disposable `NPoS` qualification of an overfull candidate pool and certified retention.
+//! Disposable `NPoS` qualification of public onboarding, overfull pools and certified retention.
 //!
-//! Four genesis voters admit separately running candidates into pools of five, eight or
+//! Three unlisted observers sync from four founders, register funded candidates and
+//! join the seven-voter committee only after certified activation. The other scenarios
+//! admit separately running candidates into pools of five, eight or
 //! eleven. The public rank freezes exactly four or seven seats two epochs ahead, bounded
 //! by the signed seven-seat ceiling. A selected seat withholds its beacon share in the
 //! retention cases; the eight-candidate case specifically withholds an incumbent. The
@@ -47,7 +49,7 @@ use iroha::{
             PublicLaneMonetaryPlanV1, PublicLaneMonetaryPreconditionV1,
             PublicLaneMonetaryRegistrationV1, PublicLaneMonetaryScopeV1,
             ValidatorCommitteeCredentialsV1, ValidatorCommitteeOperationV1,
-            ValidatorCommitteePreparationV1, ValidatorCommitteeSeatReadinessV1,
+            ValidatorCommitteePreparationV1,
         },
         parameter::system::{SumeragiNposParameters, SumeragiParameter},
         prelude::*,
@@ -62,10 +64,10 @@ use iroha::{
 use iroha_config::parameters::defaults;
 use iroha_core::{
     beacon::{
-        GlobalThresholdBeaconSessionBindingV1, RuntimeGlobalThresholdBeaconShareCustodyV1,
+        GlobalThresholdBeaconSessionBindingV1,
         credential::global_beacon_partial_signer_public_inventory_digest_v1,
-        global_threshold_beacon_roster_hash_v1, prove_global_threshold_beacon_seat_readiness_v1,
-        validate_global_threshold_beacon_session_v1,
+        global_threshold_beacon_roster_hash_v1, validate_global_threshold_beacon_session_v1,
+        verify_global_threshold_beacon_seat_readiness_v1,
     },
     sumeragi::{
         certified_chain::CertifiedBlock,
@@ -2096,11 +2098,23 @@ async fn stage_prepared_brokers(
 }
 
 #[cfg(unix)]
-fn prove_exact_target_readiness(
+fn read_committee_operation(path: &std::path::Path) -> Result<ValidatorCommitteeOperationV1> {
+    let bytes = fs::read(path)?;
+    let operation: ValidatorCommitteeOperationV1 = norito::json::from_slice(&bytes)?;
+    ensure!(
+        norito::json::to_vec(&operation)? == bytes,
+        "native ceremony emitted noncanonical committee operation JSON"
+    );
+    Ok(operation)
+}
+
+#[cfg(unix)]
+fn verify_exact_target_readiness(
     transition: &iroha::data_model::nexus::ValidatorCommitteeTransitionV1,
     session: &iroha::data_model::consensus::GlobalThresholdBeaconKeySessionV1,
     output: &iroha_test_network::DisposableRotationSeatOutput,
     process: &NetworkPeer,
+    prepared: &DisposablePreparedBeaconCustody,
 ) -> Result<AdmitValidatorCommitteeSeatV1> {
     let index = u32::from(
         output
@@ -2118,8 +2132,10 @@ fn prove_exact_target_readiness(
         .map(|seat| seat.validator.clone())
         .collect::<Vec<_>>();
     ensure!(
-        roster.get(usize::try_from(index)?) == Some(&output.validator),
-        "private share differs from the exact target roster seat"
+        roster.get(usize::try_from(index)?) == Some(&output.validator)
+            && process.id() == output.validator
+            && prepared.validator == output.validator,
+        "prepared custody differs from the exact target process and roster seat"
     );
     let roster_hash = global_threshold_beacon_roster_hash_v1(&roster);
     ensure!(
@@ -2137,38 +2153,28 @@ fn prove_exact_target_readiness(
         &binding,
         &iroha_allocation::AllocationBudget::new(64 * 1024 * 1024),
     )?;
-    let share = Zeroizing::new(fs::read(&output.pending_share_path)?);
+    let ValidatorCommitteeOperationV1::AdmitSeat(admission) =
+        read_committee_operation(&prepared.admission_path)?
+    else {
+        return Err(eyre!("custody import did not emit a seat admission"));
+    };
     ensure!(
-        share.len() == 96,
-        "native private share is not three exact components"
+        admission.transition_id
+            == transition
+                .preparation
+                .transition_id()
+                .map_err(|error| eyre!(error))?
+            && admission.target_epoch == transition.preparation.target_epoch
+            && admission.readiness.validator_index == index,
+        "custody proof did not name the exact selected attempt and seat"
     );
-    let mut components = Zeroizing::new([[0_u8; 32]; 3]);
-    for (component, bytes) in components.iter_mut().zip(share.as_chunks::<32>().0) {
-        *component = *bytes;
-    }
-    let custody = RuntimeGlobalThresholdBeaconShareCustodyV1::new();
-    custody.import_components(validated.clone(), output.signer_index, components)?;
-    ensure!(
-        process.id() == output.validator,
-        "beacon share belongs to another process"
-    );
-    let beacon = prove_global_threshold_beacon_seat_readiness_v1(
-        &custody,
+    verify_global_threshold_beacon_seat_readiness_v1(
         &validated,
         &transition.preparation.generation(),
         &context,
+        &admission.readiness.beacon,
     )?;
-    Ok(AdmitValidatorCommitteeSeatV1 {
-        transition_id: transition
-            .preparation
-            .transition_id()
-            .map_err(|error| eyre!(error))?,
-        target_epoch: transition.preparation.target_epoch,
-        readiness: ValidatorCommitteeSeatReadinessV1 {
-            validator_index: index,
-            beacon,
-        },
-    })
+    Ok(admission)
 }
 
 #[cfg(unix)]
@@ -2384,12 +2390,17 @@ async fn execute_rotation_preparation_with_workload(
             transcript_hash: session.transcript_hash,
         },
     };
-    let prepare =
+    let expected_prepare =
         ValidatorCommitteeOperationV1::PrepareCredentials(PrepareValidatorCommitteeCredentialsV1 {
             transition_id: preparation.transition_id().map_err(|error| eyre!(error))?,
             target_epoch,
             credentials,
         });
+    let prepare = read_committee_operation(&dkg.credentials_path)?;
+    ensure!(
+        prepare == expected_prepare,
+        "native preparation command differs from the certified attempt and pending beacon"
+    );
     let owner = operators
         .get(&target[0])
         .ok_or_else(|| eyre!("first target seat lacks an owning operator"))?;
@@ -2476,43 +2487,43 @@ async fn execute_rotation_preparation_with_workload(
             .chain(network.committee_validators())
             .find(|peer| peer.id() == seat.validator)
             .ok_or_else(|| eyre!("prepared seat has no owner-private beacon share process"))?;
-        // Bind the public proof to this exact prepared challenge before native import
-        // consumes the one-shot share. Only public evidence survives the restart.
-        let admission = prove_exact_target_readiness(
-            &prepared_transition,
-            dkg.public_session.record(),
-            seat,
-            process,
-        )?;
         let retained = current_custody.get(&seat.validator).map(|current| {
             DisposableRetainedBeaconCredential {
                 credential_path: &current.credential_path,
                 catalog: &current.catalog,
             }
         });
-        prepared.push(
-            prepare_disposable_pending_custody(
-                &custody_evidence,
-                &seat.pending_share_path,
-                retained,
-                DisposablePendingCustodyInput {
-                    credential_max_memory_bytes,
-                    network_id,
-                    finality_limits: finality_limits(),
-                    target_epoch,
-                    transition_id,
-                    local_validator: seat.validator.clone(),
-                    chain_id: network.chain_id().to_string(),
-                    handle: seat.provider_handle.clone(),
-                    revision: provider_revision,
-                },
-            )
-            .await?,
-        );
+        let imported = prepare_disposable_pending_custody(
+            &custody_evidence,
+            &seat.pending_share_path,
+            retained,
+            DisposablePendingCustodyInput {
+                credential_max_memory_bytes,
+                network_id,
+                finality_limits: finality_limits(),
+                target_epoch,
+                transition_id,
+                local_validator: seat.validator.clone(),
+                chain_id: network.chain_id().to_string(),
+                handle: seat.provider_handle.clone(),
+                revision: provider_revision,
+            },
+        )
+        .await?;
         ensure!(
             fs::metadata(&seat.pending_share_path)?.len() == 0,
             "native custody import did not consume its one-shot pending share"
         );
+        // Only the production importer reads the share. Verify its public
+        // proof against the independent, finality-authenticated challenge.
+        let admission = verify_exact_target_readiness(
+            &prepared_transition,
+            dkg.public_session.record(),
+            seat,
+            process,
+            &imported,
+        )?;
+        prepared.push(imported);
         ensure!(
             readiness_proofs
                 .insert(seat.validator.clone(), admission)
@@ -2628,7 +2639,9 @@ async fn run_custody_or_activation_scenario(
         .sumeragi_context
         .root_scope;
     let missing = match scenario {
-        QualificationScenario::ActivateSevenThenReturnFour => None,
+        QualificationScenario::AdmitThree | QualificationScenario::ActivateSevenThenReturnFour => {
+            None
+        }
         QualificationScenario::MissingTargetCustody => first_preparation
             .committee
             .iter()
@@ -2653,7 +2666,10 @@ async fn run_custody_or_activation_scenario(
             .cloned(),
     };
     ensure!(
-        scenario == QualificationScenario::ActivateSevenThenReturnFour || missing.is_some(),
+        matches!(
+            scenario,
+            QualificationScenario::AdmitThree | QualificationScenario::ActivateSevenThenReturnFour
+        ) || missing.is_some(),
         "retention scenario requires its exact missing target custodian"
     );
     let first_current = genesis_current_custody(genesis_dkg, genesis_catalogs)?;
@@ -2693,7 +2709,7 @@ async fn run_custody_or_activation_scenario(
     } else {
         ensure!(
             parliament_proposal.is_none(),
-            "retention-only scenario acquired an unrelated proposal"
+            "committee scenario acquired an unrelated proposal"
         );
         None
     };
@@ -3004,12 +3020,14 @@ async fn run_custody_or_activation_scenario(
     );
     verify_activation(&snapshot.next, first_preparation, &first)?;
     let activation = advance_to_height(network, &first.target, TARGET_FIRST).await?;
-    // Progress waits for the current voters. The original admin ingress
-    // may now be an observer. Read through a voter on both paid rosters.
-    let survivor = survivors
-        .as_ref()
-        .and_then(BTreeSet::first)
-        .ok_or_else(|| eyre!("missing return voter for history reads"))?;
+    // Read through a new voter after public admission. In the return scenario
+    // use a voter that remains active on both paid rosters.
+    let survivor = if scenario == QualificationScenario::AdmitThree {
+        pool.difference(genesis_voters).next()
+    } else {
+        survivors.as_ref().and_then(BTreeSet::first)
+    }
+    .ok_or_else(|| eyre!("missing activated voter for history reads"))?;
     let ingress = exact_process_roster(network, std::slice::from_ref(survivor))?[0];
     let admin = &rebind_blocking_client(admin, |builder| {
         builder.torii_url = ingress.client().client().endpoint().clone();
@@ -3050,6 +3068,21 @@ async fn run_custody_or_activation_scenario(
             == 1,
         "seven-seat activation did not publish the new validator generation"
     );
+    if scenario == QualificationScenario::AdmitThree {
+        ensure!(
+            seven_set == *pool
+                && seven_set.len() == 7
+                && genesis_voters.len() == 4
+                && genesis_voters.is_subset(&seven_set)
+                && terminal.readiness.len() == 7,
+            "the seven seats must include every founder and all three ready newcomers"
+        );
+        // The four founders alone can never produce this five-vote certificate.
+        for block in cutoff_chain.iter().skip(1) {
+            verify_equal_vote_context(block, genesis_voters)?;
+        }
+        return Ok(());
+    }
     // Real-peer exercise of the rotation rule: the draw is consumed only now, under the
     // seven-seat committee and its new key session, against the retained boundary session.
     if let (Some(pending), Some(pulse)) = (&pending_sortition, &governance_pulse) {
@@ -3285,6 +3318,7 @@ async fn run_custody_or_activation_scenario(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(unix)]
 enum QualificationScenario {
+    AdmitThree,
     WithheldIncumbentCustody,
     FiveCandidateRetention,
     ElevenCandidateRetention,
@@ -3296,6 +3330,7 @@ enum QualificationScenario {
 impl QualificationScenario {
     fn pool_size(self) -> usize {
         match self {
+            Self::AdmitThree => 7,
             Self::FiveCandidateRetention => 5,
             Self::ElevenCandidateRetention => 11,
             _ => 8,
@@ -3309,6 +3344,7 @@ impl QualificationScenario {
 
     fn seed(self) -> &'static str {
         match self {
+            Self::AdmitThree => "npos-three-unlisted-observers-four-to-seven",
             Self::WithheldIncumbentCustody => "npos-eight-candidates-withheld-custody",
             Self::FiveCandidateRetention => "npos-five-candidates-retention",
             Self::ElevenCandidateRetention => "npos-eleven-candidates-retention",
@@ -3324,7 +3360,29 @@ impl QualificationScenario {
 async fn boot_genesis_beacon(
     network: &Network,
 ) -> Result<(DisposableGenesisDkgOutput, BTreeMap<PeerId, Vec<u8>>)> {
-    network.start_all().await?;
+    boot_genesis_beacon_with_observers(network, false).await
+}
+
+#[cfg(unix)]
+async fn boot_genesis_beacon_with_observers(
+    network: &Network,
+    late_observers: bool,
+) -> Result<(DisposableGenesisDkgOutput, BTreeMap<PeerId, Vec<u8>>)> {
+    if late_observers {
+        let genesis = network.genesis();
+        let founders = network
+            .validators()
+            .iter()
+            .map(|peer| peer.start_checked(network.config_layers_for_peer(peer), Some(&genesis)));
+        tokio::time::timeout(
+            network.peer_startup_timeout(),
+            futures_util::future::try_join_all(founders),
+        )
+        .await
+        .wrap_err("founder startup timed out")??;
+    } else {
+        network.start_all().await?;
+    }
     network.ensure_blocks(1).await?;
     let admin = rebind_blocking_client(&network.client(), |builder| {
         builder.transaction_status_timeout = WAIT;
@@ -3389,6 +3447,43 @@ async fn boot_genesis_beacon(
     })
     .await
     .wrap_err("genesis beacon install worker failed")?;
+    if late_observers {
+        use iroha_config::base::toml::WriteExt as _;
+        // The already-running chain has four non-genesis blocks. The new
+        // nodes receive no Kura copy and have no addresses in trusted_peers.
+        let genesis = network.genesis();
+        network.ensure_blocks(5).await?;
+        let observers = network.committee_validators().iter().map(|candidate| {
+            let role = toml::Table::new().write(["sumeragi", "role"], "observer");
+            let layers = network
+                .config_layers_for_peer(candidate)
+                .chain(std::iter::once(std::borrow::Cow::Owned(role)));
+            candidate.start_checked(layers, Some(&genesis))
+        });
+        tokio::time::timeout(
+            network.peer_startup_timeout(),
+            futures_util::future::try_join_all(observers),
+        )
+        .await
+        .wrap_err("unlisted observer startup timed out")??;
+        network.ensure_blocks(5).await?;
+        // The Kura append can precede State publication. Require each
+        // observer to serve the installed tip before it changes role.
+        let deadline = Instant::now() + network.sync_timeout();
+        for candidate in network.committee_validators() {
+            let client = candidate.client();
+            loop {
+                let height = committee_status::height_until(client.client(), deadline).await?;
+                ensure!(height <= 5, "unexpected block before candidate admission");
+                if height == 5 {
+                    break;
+                }
+                sleep(POLL).await;
+            }
+        }
+        // On restart each observer opts into the local validator role. Only
+        // the certified boundary can grant that identity a global vote.
+    }
     shutdown_all_cleanly(network).await?;
     let genesis_catalogs = stage_genesis_brokers(network, &genesis_dkg).await?;
     network.start_all().await?;
@@ -3397,7 +3492,7 @@ async fn boot_genesis_beacon(
 }
 
 #[cfg(unix)]
-async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<()> {
+async fn run_committee_qualification(scenario: QualificationScenario) -> Result<()> {
     init_instruction_registry();
     let pool_size = scenario.pool_size();
     let seats = scenario.selected_seats();
@@ -3420,6 +3515,12 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
     let eligibility =
         iroha::data_model::nexus::ValidatorElectionPolicyV1::from_npos_parameters(&npos)
             .map_err(|error| eyre!(error))?;
+    let candidates = CommitteeValidatorP2pBootstrap::new(supplementary)?;
+    let candidates = if scenario == QualificationScenario::AdmitThree {
+        candidates.unlisted()
+    } else {
+        candidates
+    };
     let builder = NetworkBuilder::new()
         .with_peers(4)
         .with_max_validator_capacity(7)
@@ -3432,9 +3533,7 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
         .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
             SumeragiParameter::EpochLengthBlocks(NonZeroU64::new(EPOCH).expect("nonzero epoch")),
         )))
-        .with_committee_validator_p2p_bootstrap(CommitteeValidatorP2pBootstrap::new(
-            supplementary,
-        )?)?
+        .with_committee_validator_p2p_bootstrap(candidates)?
         .with_config_layer(|layer| {
             // Admission may retain a larger candidate pool than the seven-seat
             // consensus ceiling; the authenticated election selects exactly 3f+1.
@@ -3460,7 +3559,11 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
             genesis_bundle.block_hash == network.genesis().0.hash(),
             "genesis provisioners must consume the retained signed manifest and block"
         );
-        let (genesis_dkg, genesis_catalogs) = boot_genesis_beacon(&network).await?;
+        let (genesis_dkg, genesis_catalogs) = boot_genesis_beacon_with_observers(
+            &network,
+            scenario == QualificationScenario::AdmitThree,
+        )
+        .await?;
         let admin = rebind_blocking_client(&network.client(), |builder| {
             builder.transaction_status_timeout = WAIT;
         });
@@ -3645,7 +3748,7 @@ async fn run_overfull_qualification(scenario: QualificationScenario) -> Result<(
 fn run_network_qualification(scenario: QualificationScenario) -> Result<()> {
     let _descriptor_slots = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
     run_on_qualification_runtime(scenario.seed(), move || {
-        run_overfull_qualification(scenario)
+        run_committee_qualification(scenario)
     })
 }
 
@@ -3756,6 +3859,12 @@ fn eleven_candidates_freeze_exact_seven_and_certify_retention_without_reroll() -
 #[cfg(unix)]
 fn complete_dkg_but_missing_target_custody_certifies_four_retained() -> Result<()> {
     run_network_qualification(QualificationScenario::MissingTargetCustody)
+}
+
+#[test]
+#[cfg(unix)]
+fn three_new_stakers_expand_four_to_seven_and_certify_the_successor() -> Result<()> {
+    run_network_qualification(QualificationScenario::AdmitThree)
 }
 
 #[test]

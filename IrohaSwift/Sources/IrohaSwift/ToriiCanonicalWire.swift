@@ -191,4 +191,37 @@ enum ToriiCanonicalWire {
         parseBlsNormalPeerId(value) != nil
     }
 
+    private static let mlDsa65PeerIdPrefix = Array("ml-dsa:".utf8)
+    /// Multicodec `0xee` and the 1952-byte payload length as lowercase LEB128 hex.
+    private static let mlDsa65PeerIdHeader = Array("ee01a00f".utf8)
+    private static let mlDsa65PublicKeyBytes = 1_952
+
+    /// Whether `value` is a canonical ML-DSA-65 public-key literal: the multihash header
+    /// in lowercase hex, then the nonzero 1952-byte key in uppercase hex, optionally behind
+    /// the `ml-dsa:` algorithm prefix (`crates/iroha_crypto/src/multihash.rs`). ML-DSA keys
+    /// have no subgroup to check; the native verifier decodes the key itself.
+    static func isCanonicalMlDsa65PeerId(_ value: String) -> Bool {
+        let bareLength = mlDsa65PeerIdHeader.count + 2 * mlDsa65PublicKeyBytes
+        guard value.utf8.count <= mlDsa65PeerIdPrefix.count + bareLength else { return false }
+        var literal = Array(value.utf8)[...]
+        if literal.starts(with: mlDsa65PeerIdPrefix) {
+            literal = literal.dropFirst(mlDsa65PeerIdPrefix.count)
+        }
+        guard literal.count == bareLength, literal.starts(with: mlDsa65PeerIdHeader) else {
+            return false
+        }
+        var nonzero = false
+        for digit in literal.dropFirst(mlDsa65PeerIdHeader.count) {
+            switch digit {
+            case UInt8(ascii: "0"):
+                continue
+            case UInt8(ascii: "1")...UInt8(ascii: "9"), UInt8(ascii: "A")...UInt8(ascii: "F"):
+                nonzero = true
+            default:
+                return false
+            }
+        }
+        return nonzero
+    }
+
 }

@@ -485,6 +485,8 @@ use ivm::IVM;
 #[cfg(test)]
 use tiered::TieredSnapshotDiff;
 pub(crate) use tiered::TieredStateBackend;
+#[cfg(windows)]
+pub(crate) use tiered::is_tiered_snapshot_leaf;
 use tiered::{TieredKeyHandle, TieredSnapshotPayload};
 /// A random Ed25519 key pair. The test genesis policy admits Ed25519 and Secp256k1 but
 /// not the default ML-DSA, which would refuse every account these fixtures register.

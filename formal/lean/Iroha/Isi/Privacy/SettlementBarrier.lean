@@ -1,8 +1,10 @@
 import Iroha.Isi.Privacy.SettlementGovernance
 
 /-! Public Prepare material and the exact staged-lock records. The proof predicates below
-authenticate BLS signatures and proofs of possession. The roster selection, bitmap quorum,
-phase body, manifest bindings, ciphertext framing, ordinals and resource keys are explicit. -/
+authenticate committee signatures and proofs of possession. A committee signs in the suite of its
+validators' keys: one BLS-normal aggregate with a proof of possession per member, or three
+individual ML-DSA-65 signatures without any. The suite, roster selection, bitmap quorum, phase
+body, manifest bindings, ciphertext framing, ordinals and resource keys are explicit. -/
 
 namespace Iroha.Isi.Privacy.Settlement
 
@@ -69,9 +71,14 @@ structure Delta where
   account : Option Nat
   deriving DecidableEq
 
+/-- `PrivateSettlementCommitteeSuiteV1`: the signature suite of a validator's consensus key. -/
+inductive Suite where | bls | mldsa
+  deriving DecidableEq
+
 structure Roster where
   hash : Nat
   validators : List Nat
+  /-- One proof of possession per member of a BLS-normal roster, none for ML-DSA-65. -/
   pops : List (List UInt8)
   deriving DecidableEq
 
@@ -94,11 +101,18 @@ structure Body where
   expiry : Nat
   deriving DecidableEq
 
+/-- `PrivateSettlementQuorumSignatureV1`: a same-message BLS-normal aggregate, or the signers'
+ML-DSA-65 signatures in ascending committee order. -/
+inductive Quorum where
+  | bls (aggregate : List UInt8)
+  | mldsa (signatures : List (List UInt8))
+  deriving DecidableEq
+
 structure Cert where
   index : Nat
   body : Body
   bitmap : Nat
-  signature : List UInt8
+  signature : Quorum
   deriving DecidableEq
 
 structure Barrier where
@@ -119,9 +133,13 @@ structure Wire where
   deltaHash : Delta → Option Nat
   rosterHash : List Nat → Nat
   authorityHash : Route → Roster → Option Nat
-  blsKeys : Nat → Bool
+  /-- The committee suite of a validator key; none for every other algorithm. -/
+  keySuite : Nat → Option Suite
   verifiesPop : Nat → List UInt8 → Bool
-  verifyQC : Body → List (Nat × List UInt8) → List UInt8 → Bool
+  /-- The aggregate BLS check over the signers' keys and proofs of possession. -/
+  verifyAggregate : Body → List (Nat × List UInt8) → List UInt8 → Bool
+  /-- One member's ML-DSA-65 check. -/
+  verifyMember : Body → Nat → List UInt8 → Bool
   preparedHash : Manifest → Catalog → List Delta → List (Nat × Body) → Option Nat
 
 def routeOrder (r : Route) : List Nat := [r.space,r.lane,r.incarnation]
@@ -156,15 +174,31 @@ def Delta.valid (d : Delta) : Bool :=
   decide d.outputs.Nodup && decide (d.encrypted.map Encrypted.recipient).Nodup &&
   (d.outputs.zip d.encrypted).all fun (v,o) =>
     o.recipient != 0 && o.ephemeral != 0 && o.commitment == v &&
-    o.ciphertext.length == 224 && o.ciphertext.take 4 == [73,80,78,69] &&
-    ((o.ciphertext.drop 4).take 24).any (· != 0) && (o.ciphertext.drop 28).any (· != 0)
+    hybridNote o.ciphertext
+where
+  /-- `private_settlement_encrypted_output_has_codec_shape_v1`: the 1,312-byte hybrid note,
+  `IPH1`, ML-KEM-768 ciphertext, nonce and AEAD ciphertext, none of the last three all zero. -/
+  hybridNote (b : List UInt8) : Bool :=
+    b.length == 1312 && b.take 4 == [73,80,72,49] && ((b.drop 4).take 1088).any (· != 0) &&
+    ((b.drop 1092).take 24).any (· != 0) && (b.drop 1116).any (· != 0)
+
+/-- `PrivateSettlementCommitteeSuiteV1::of_validators`: the one suite every member's key has. -/
+def Roster.suite (c : Wire) (r : Roster) : Option Suite := do
+  let first ← r.validators.head?
+  let suite ← c.keySuite first
+  if r.validators.all (c.keySuite · == some suite) then some suite else none
+
+/-- Whether the roster carries exactly the proofs of possession its suite needs. -/
+def Suite.popsShape (pops : List (List UInt8)) : Suite → Bool
+  | .bls => pops.length == 4 && pops.all (·.length == 96)
+  | .mldsa => pops.isEmpty
 
 def Roster.shape (c : Wire) (r : Roster) : Bool :=
-  r.validators.length == 4 && r.pops.length == 4 && decide r.validators.Nodup &&
-  r.pops.all (·.length == 96) && r.hash == c.rosterHash r.validators
+  r.validators.length == 4 && decide r.validators.Nodup && (r.suite c).any (Suite.popsShape r.pops) &&
+  r.hash == c.rosterHash r.validators
 
 def Roster.signedKeys (c : Wire) (r : Roster) : Bool :=
-  r.shape c && (r.validators.zip r.pops).all (fun (k,p) => c.blsKeys k && c.verifiesPop k p)
+  r.shape c && (r.validators.zip r.pops).all (fun (k,p) => c.verifiesPop k p)
 
 def Catalog.atLeg (cat : Catalog) (i : Nat) : Option Roster := do
   let idx ← cat.slots[i]?
@@ -175,16 +209,36 @@ def Catalog.valid (c : Wire) (cat : Catalog) (m : Manifest) : Bool :=
   cat.rosters.all (Roster.shape c) && decide (cat.rosters.map Roster.hash).Nodup &&
   cat.slots.eraseDups == List.range cat.rosters.length
 
+def Quorum.suite : Quorum → Suite
+  | .bls _ => .bls
+  | .mldsa _ => .mldsa
+
+/-- The exact widths both decoders enforce. -/
+def Quorum.shape : Quorum → Bool
+  | .bls aggregate => aggregate.length == 96
+  | .mldsa signatures => signatures.length == 3 && signatures.all (·.length == 3309)
+
 def Cert.shape (ord : Nat) (body : Body) (q : Cert) : Bool :=
   q.index == ord && q.body == body && decide (q.bitmap < 16) &&
   ((List.range 4).filter q.bitmap.testBit).length == 3 &&
-  q.signature.length == 96 && q.body.bundle != 1 && q.body.manifest != 1 && q.body.delta != 1 &&
+  q.signature.shape && q.body.bundle != 1 && q.body.manifest != 1 && q.body.delta != 1 &&
   q.body.authority != 1 && q.body.commit == (q.body.prepared != 1)
 
+/-- The entries of a committee-ordered list whose bit is set, in ascending order. -/
+def selected {α : Type} (bitmap : Nat) (l : List α) : List α :=
+  l.zipIdx.filterMap fun (x,i) => if bitmap.testBit i then some x else none
+
+/-- `PrivateSettlementQuorumSignatureV1::verify` over a well-formed certificate. The roster holds
+four distinct keys of the signature's suite, and each of the three selected members signed. -/
 def Cert.verify (c : Wire) (r : Roster) (ord : Nat) (body : Body) (q : Cert) : Bool :=
-  let members := (r.validators.zip r.pops).zipIdx.filterMap fun (kp,i) =>
-    if q.bitmap.testBit i then some kp else none
-  q.shape ord body && members.length == 3 && c.verifyQC q.body members q.signature
+  let members := selected q.bitmap r.validators
+  q.shape ord body && r.validators.length == 4 && decide r.validators.Nodup &&
+  r.suite c == some q.signature.suite && members.length == 3 &&
+  match q.signature with
+  | .bls aggregate => r.pops.length == 4 &&
+      c.verifyAggregate q.body (selected q.bitmap (r.validators.zip r.pops)) aggregate
+  | .mldsa signatures => r.pops.isEmpty &&
+      (members.zip signatures).all (fun (k,s) => c.verifyMember q.body k s)
 
 def phaseBody (c : Wire) (m : Manifest) (r : Roster) (l : Leg) (d : Delta)
     (commit : Bool) (prepared : Nat) : Option Body := do

@@ -297,6 +297,25 @@ fn genuine_request_only_prefix_commits_without_http_and_preserves_canonical_requ
 }
 
 #[test]
+fn wallet_receipt_binds_exact_native_path_after_journal_parent_canonicalization() {
+    let _resources = crate::managed::native_test_guard();
+    let fixture = Fixture::new();
+    let attempt = fixture.reserve();
+    let parent = attempt.directory().path().canonicalize().unwrap();
+    assert!(attempt.owns_wallet_path(&attempt.wallet_path()));
+    assert!(attempt.owns_wallet_path(&parent.join("transaction")));
+    assert!(!attempt.owns_wallet_path(&parent.join("Transaction")));
+    assert!(!attempt.owns_wallet_path(&parent.join("other").join("transaction")));
+    let mut alias = parent.into_os_string();
+    alias.push(if cfg!(windows) {
+        r"\.\transaction"
+    } else {
+        "/./transaction"
+    });
+    assert!(!attempt.owns_wallet_path(std::path::Path::new(&alias)));
+}
+
+#[test]
 fn committed_missing_wallet_and_lost_attempts_are_refused_before_http_or_recreation() {
     let _resources = crate::managed::native_test_guard();
     let fixture = Fixture::new();
@@ -311,6 +330,8 @@ fn committed_missing_wallet_and_lost_attempts_are_refused_before_http_or_recreat
             .is_err()
     );
     assert!(!attempt.wallet_path().exists());
+    drop(history);
+    drop(attempt);
     std::fs::remove_dir_all(fixture.operation.path().join("attempts")).unwrap();
     assert!(fixture.history().is_err());
     assert!(!fixture.operation.path().join("attempts").exists());
@@ -1049,10 +1070,25 @@ fn published_latest_signed_suffix_loss_and_unanchored_empty_tail_refuse_repair()
         .operation
         .read(metadata::FILE, metadata::MAX_IMAGE_BYTES)
         .unwrap();
-    std::fs::remove_dir_all(next.directory.path()).unwrap();
+    let suffix = next.directory.path().to_owned();
+    #[cfg(windows)]
+    {
+        // A recursive removal could delete the wallet before reaching the pinned
+        // directory. Probe the pin with a rename, then model loss after close.
+        let held = fixture.temporary.path().join("held-signed-suffix");
+        let error = std::fs::rename(&suffix, &held).unwrap_err();
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+        assert!(!held.exists());
+        assert_eq!(
+            fixture.inspect(&next).unwrap().phase(),
+            NativePreparationPhase::Signed
+        );
+        drop(next);
+    }
+    std::fs::remove_dir_all(&suffix).unwrap();
     let mut peers = UnavailablePeers::start(&fixture.prepared);
     assert!(fixture.history().is_err());
-    assert!(!next.directory.path().exists());
+    assert!(!suffix.exists());
     assert_eq!(
         fixture
             .operation

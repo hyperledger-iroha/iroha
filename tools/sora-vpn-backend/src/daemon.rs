@@ -29,6 +29,8 @@ const DEFAULT_REPLAY_DIRECTORY: &str = "/run/sora-vpn-backend-replay";
 const DEFAULT_INTERFACE_PREFIX: &str = "svpn";
 pub(crate) const MAX_CONCURRENT_SESSIONS_V1: usize = 128;
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Time between two checks that no other program has changed the host.
+const HOST_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest wait for the owner of an existing socket to answer at startup.
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -116,9 +118,10 @@ fn boot_id() -> Result<String, BackendError> {
 ///
 /// # Errors
 ///
-/// Returns an error for an invalid configuration, or when host network state
-/// could not be restored.
+/// Returns an error for an invalid configuration, when another program has changed
+/// the network setup, or when host network state could not be restored.
 pub async fn run(cli: Cli) -> Result<(), BackendError> {
+    let cli = Arc::new(cli);
     let socket_path = parse_backend_endpoint(&cli.endpoint)?;
     let secret_path = cli.bootstrap_secret_path.as_deref().ok_or_else(|| {
         BackendError::InvalidConfig(
@@ -160,14 +163,15 @@ pub async fn run(cli: Cli) -> Result<(), BackendError> {
             "sora-vpn-backend listening on unix:{}",
             socket_path.display()
         );
-        tokio::select! {
-            _ = sigterm.recv() => {}
-            _ = sigint.recv() => {}
-            () = accept_sessions(&listener, peer, &server, &mut sessions) => {}
-        }
+        let ended = tokio::select! {
+            _ = sigterm.recv() => Ok(()),
+            _ = sigint.recv() => Ok(()),
+            () = accept_sessions(&listener, peer, &server, &mut sessions) => Ok(()),
+            change = host_change(&server, &cli) => Err(change),
+        };
         drop(listener);
         socket_guard.cleanup()?;
-        Ok::<_, BackendError>(())
+        ended
     }
     .await;
     server.stop();
@@ -187,6 +191,31 @@ pub async fn run(cli: Cli) -> Result<(), BackendError> {
         (Err(error), Err(removal_error)) => {
             Err(BackendError::State(format!("{error}; {removal_error}")))
         }
+    }
+}
+/// Returns when another program has changed the host. Only a new start sets it up again.
+async fn host_change(
+    server: &Arc<SessionServer<HostNetwork<SystemCommands>>>,
+    cli: &Arc<Cli>,
+) -> BackendError {
+    loop {
+        tokio::time::sleep(HOST_CHECK_INTERVAL).await;
+        let (server, cli) = (Arc::clone(server), Arc::clone(cli));
+        let check = tokio::task::spawn_blocking(move || {
+            let exits = cli.exit_interfaces(&SystemCommands).ok();
+            server.host().change(exits.as_ref())
+        });
+        let failure = match check.await {
+            Ok(Ok(None)) => continue,
+            Ok(Ok(Some(change))) => {
+                return BackendError::State(format!(
+                    "another program has changed this host: {change}"
+                ));
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        eprintln!("vpn backend could not check the host: {failure}");
     }
 }
 async fn accept_sessions(

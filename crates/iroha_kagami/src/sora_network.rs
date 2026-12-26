@@ -111,6 +111,10 @@ pub struct Args {
     /// Number of validators to generate (an exact `3f + 1` committee, minimum four).
     #[arg(long, short, value_name = "COUNT", default_value_t = NonZeroU16::new(4).unwrap())]
     peers: NonZeroU16,
+    /// Sign a future global election ceiling for fresh Taira genesis (4, 7, …, 31).
+    /// Taira still starts with four validators. Defaults to four.
+    #[arg(long, value_name = "COUNT")]
+    taira_max_validators: Option<NonZeroU16>,
     /// Optional UTF-8 seed for deterministic keys.
     ///
     /// Omit this option to generate independent keys from operating-system entropy.
@@ -154,6 +158,7 @@ impl<T: Write> RunArgs<T> for Args {
             private_dataspace,
             ed25519_faucet,
             peers,
+            taira_max_validators,
             seed,
             chain_id,
             chain_discriminant,
@@ -196,6 +201,7 @@ impl<T: Write> RunArgs<T> for Args {
             chain_discriminant,
             signer,
             foundation,
+            taira_max_validators,
         )
     }
 }
@@ -425,6 +431,46 @@ mod tests {
                     .run(&mut BufWriter::new(Vec::new()))
                     .is_err()
             );
+            assert!(!output.exists());
+        }
+    }
+
+    #[test]
+    fn taira_election_ceiling_is_explicit_and_scoped_to_taira() {
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("network");
+        let args = [
+            "kagami-sora-network-test",
+            "--out-dir",
+            output.to_str().unwrap(),
+            "--profile",
+            "nexus",
+        ];
+        assert!(
+            TestArgs::try_parse_from(args)
+                .unwrap()
+                .generate
+                .taira_max_validators
+                .is_none()
+        );
+        for (chain, cap) in [
+            (DEFAULT_CHAIN_ID, "7"),
+            (PUBLIC_TAIRA_CHAIN_ID, "1"),
+            (PUBLIC_TAIRA_CHAIN_ID, "5"),
+            (PUBLIC_TAIRA_CHAIN_ID, "34"),
+        ] {
+            let parsed = TestArgs::try_parse_from(args.into_iter().chain([
+                "--chain-id",
+                chain,
+                "--taira-max-validators",
+                cap,
+            ]))
+            .unwrap();
+            let error = parsed
+                .generate
+                .run(&mut BufWriter::new(Vec::new()))
+                .unwrap_err();
+            assert!(error.to_string().contains("--taira-max-validators"));
             assert!(!output.exists());
         }
     }

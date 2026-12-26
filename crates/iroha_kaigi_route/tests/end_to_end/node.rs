@@ -93,12 +93,10 @@ pub(crate) struct Block {
     pub(crate) schema: Arc<SelectedStateSchemaV1>,
 }
 
-/// The rows at the node's own height, as it answers with them.
+/// The proven rows at the node's own height.
 struct Served {
-    height: u64,
     readers: BTreeSet<AccountId>,
-    call: Vec<u8>,
-    page: Vec<u8>,
+    state: KeyedStateRowsV1,
 }
 
 pub(crate) struct Node {
@@ -143,8 +141,11 @@ impl Node {
         );
         tree.replace(&call, Some(&ledger.call.encode()))
             .expect("the call's row");
-        tree.replace(&page, Some(&ledger.page.encode()))
-            .expect("the roster's row");
+        // The ledger keeps no empty page.
+        if !ledger.page.seats.is_empty() {
+            tree.replace(&page, Some(&ledger.page.encode()))
+                .expect("the roster's row");
+        }
         let block = self
             .chain
             .block_with_submitted_work(self.chain.next_header());
@@ -154,28 +155,23 @@ impl Node {
             .verifier()
             .verify_retained_decision(&certificate)
             .expect("a certified block");
-        let prove = |position: StateKeyV1| {
-            let rows = KeyedStateRowsV1 {
-                height: block.height(),
-                block_hash: block.header().hash(),
-                schema_hash: self.schema.digest(),
-                rows: vec![KeyedStateRowV1 {
-                    value: tree.get(&position).map(<[u8]>::to_vec),
-                    witness: tree.prove(&position).expect("a proof"),
-                    position,
-                }],
-            };
-            norito::encode_canonical(&rows).expect("rows")
+        let prove = |position: StateKeyV1| KeyedStateRowV1 {
+            value: tree.get(&position).map(<[u8]>::to_vec),
+            witness: tree.prove(&position).expect("a proof"),
+            position,
         };
         let seats = ledger.page.seats.iter().map(|seat| seat.owner.clone());
         *self.served.lock().expect("rows") = Some(Served {
-            height: block.height(),
             readers: seats
                 .chain(ledger.former.iter().cloned())
                 .chain([ledger.call.host.clone()])
                 .collect(),
-            call: prove(call),
-            page: prove(page),
+            state: KeyedStateRowsV1 {
+                height: block.height(),
+                block_hash: block.header().hash(),
+                schema_hash: self.schema.digest(),
+                rows: vec![prove(call), prove(page)],
+            },
         });
         Block {
             block: Arc::new(block),
@@ -242,18 +238,19 @@ impl Connection {
             .url
             .path_segments()
             .and_then(|mut path| path.next_back());
-        if height != Some(served.height.to_string().as_str()) {
+        if height != Some(served.state.height.to_string().as_str()) {
             return (503, Vec::new());
         }
         if !served.readers.contains(&self.reader) {
             return (403, Vec::new());
         }
+        // The two tables have one row each. The reader names the header, or the header and the page.
         let selection = std::str::from_utf8(&request.body).expect("JSON");
-        if selection.contains(CALLS) {
-            (200, served.call.clone())
-        } else {
-            (200, served.page.clone())
-        }
+        let mut answer = served.state.clone();
+        answer
+            .rows
+            .retain(|row| selection.contains(row.position.table.as_str()));
+        (200, norito::encode_canonical(&answer).expect("rows"))
     }
 }
 

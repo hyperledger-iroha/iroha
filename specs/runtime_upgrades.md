@@ -116,7 +116,7 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   until it is declared. Every baseline instruction's payload layout is pinned too
   (`runtime_baseline_instruction_layouts.tsv`, checked by `iroha_data_model`'s
   `baseline_instruction_layouts_stay_frozen`), because an interface descriptor names only the
-  payload's nominal type. The test authenticates the entire 410-row capture and compares every
+  payload's nominal type. The test authenticates the entire 409-row capture and compares every
   wire ID and layout in order. `CommitGameCheckpointV1` still carries the two-field
   `SignedGameCheckpointV1`. `iroha.game.stock_replay.v1` adds the independent
   `CommitStockCheckpointV1` and `SettleStockSessionV1` interfaces, a
@@ -1335,7 +1335,7 @@ snapshot of this release above `H`, and `--check-replay` refuses to start below 
 ### Taking over a Taira store
 
 This release does not take over a store that a660d601da wrote. An earlier build read and replayed
-one on a disposable network, but seven stored World values have changed since
+one on a disposable network, but 34 stored World positions have changed since
 ([inventory](runtime_pq_genesis_storage_layouts.md)), as have account identities. A stake share
 stored without liability lots does not decode, and no governed successor or migration of these
 values exists. The [recorded decision](account_id_commitment.md#92-owner-decision-and-taira)

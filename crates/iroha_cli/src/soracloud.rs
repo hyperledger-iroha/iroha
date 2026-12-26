@@ -1470,7 +1470,7 @@ impl LocalDevArgs {
                 notes,
             });
         }
-        let status = ProcessCommand::new(&script_path)
+        let status = workspace_script_command(&script_path)?
             .current_dir(&working_dir)
             .status()
             .wrap_err_with(|| {
@@ -1610,7 +1610,7 @@ impl BuildAndSyncArgs {
                 notes,
             });
         }
-        let status = ProcessCommand::new(&script_path)
+        let status = workspace_script_command(&script_path)?
             .current_dir(&working_dir)
             .status()
             .wrap_err_with(|| {
@@ -3425,8 +3425,29 @@ pub struct InrouAppPreseedArgs {
     timeout_secs: u64,
 }
 
+struct PreparedAppPreseed {
+    config: PreseedPreparation,
+    artifacts: Vec<PreparedSorafsArtifact>,
+    guests: Vec<PreseedGuestOutput>,
+    notes: Vec<String>,
+}
+
 impl InrouAppPreseedArgs {
     fn run(self, key_pair: &KeyPair) -> Result<InrouPreseedQualificationOutput> {
+        let receipt_out = self.receipt_out.clone();
+        let timeout_secs = self.timeout_secs;
+        let prepared = self.prepare(key_pair)?;
+        let artifact_refs = distinct_prepared_sorafs_artifacts(prepared.artifacts.iter());
+        let mut output =
+            prepared
+                .config
+                .finish(&artifact_refs, &receipt_out, timeout_secs, key_pair)?;
+        output.guests = prepared.guests;
+        output.notes = prepared.notes;
+        Ok(output)
+    }
+
+    fn prepare(self, key_pair: &KeyPair) -> Result<PreparedAppPreseed> {
         AppBuildAndSyncArgs {
             manifest: self.manifest.clone(),
             dry_run: false,
@@ -3552,16 +3573,12 @@ impl InrouAppPreseedArgs {
                 &admitted_bundles.iter().collect::<Vec<_>>(),
             )?;
         }
-        let artifact_refs = distinct_prepared_sorafs_artifacts(artifacts.iter());
-        let mut output = config.finish(
-            &artifact_refs,
-            &self.receipt_out,
-            self.timeout_secs,
-            key_pair,
-        )?;
-        output.guests = guests;
-        output.notes = preseed_notes(network.as_ref());
-        Ok(output)
+        Ok(PreparedAppPreseed {
+            config,
+            artifacts,
+            guests,
+            notes: preseed_notes(network.as_ref()),
+        })
     }
 }
 
@@ -3953,7 +3970,7 @@ impl AppLocalDevArgs {
                 notes: plan.notes.clone(),
             });
         }
-        let status = ProcessCommand::new(&script_path)
+        let status = workspace_script_command(&script_path)?
             .current_dir(&working_dir)
             .status()
             .wrap_err_with(|| {
@@ -4063,7 +4080,7 @@ impl AppBuildAndSyncArgs {
                 notes: plan.notes.clone(),
             });
         }
-        let status = ProcessCommand::new(&script_path)
+        let status = workspace_script_command(&script_path)?
             .current_dir(&working_dir)
             .status()
             .wrap_err_with(|| {
@@ -4109,6 +4126,51 @@ impl AppBuildAndSyncArgs {
         })
     }
 }
+#[cfg(windows)]
+fn git_bash_on_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    // A bare bash.exe can select the WSL launcher, which does not inherit the
+    // native workspace environment. Resolve Git for Windows' own interpreter.
+    std::env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .find_map(|directory| {
+            if !directory.join("git.exe").is_file() {
+                return None;
+            }
+            let name = directory.file_name()?.to_str()?;
+            let bash = if name.eq_ignore_ascii_case("cmd") {
+                directory.parent()?.join("bin").join("bash.exe")
+            } else if name.eq_ignore_ascii_case("bin") {
+                directory.join("bash.exe")
+            } else {
+                return None;
+            };
+            bash.is_file().then_some(bash)
+        })
+}
+
+// Windows cannot execute a shebang. Run Git Bash in the resolved script's
+// directory and give it just the literal relative filename. No shell command
+// string or Win32 verbatim drive path crosses the interpreter boundary.
+fn workspace_script_command(script: &Path) -> Result<ProcessCommand> {
+    #[cfg(windows)]
+    {
+        let name = script
+            .file_name()
+            .ok_or_else(|| eyre!("missing workspace script name"))?;
+        let mut relative = std::ffi::OsString::from("./");
+        relative.push(name);
+        let bash = std::env::var_os("PATH")
+            .as_deref()
+            .and_then(git_bash_on_path)
+            .ok_or_else(|| eyre!("workspace scripts require Git for Windows on PATH"))?;
+        let mut command = ProcessCommand::new(bash);
+        command.arg("--").arg(relative);
+        Ok(command)
+    }
+    #[cfg(not(windows))]
+    Ok(ProcessCommand::new(script))
+}
+
 fn resolve_app_root_script(manifest_path: &Path, script_name: &str) -> Result<PathBuf> {
     let manifest_dir = manifest_path
         .parent()

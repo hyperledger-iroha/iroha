@@ -9,11 +9,15 @@ use super::{
     link::{LinkProfile, TapSocket},
     observe::{Observation, distribution_distance, percentiles, resident_kib},
 };
-use crate::runtime::{
-    strict_lane::StrictLanes, strict_transport::tests::quic::authenticated_records, *,
+use crate::{
+    runtime::{strict_lane::StrictLanes, strict_transport::tests::quic::authenticated_records, *},
+    udp_socket,
 };
 use norito::{json, json::Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    net::Ipv4Addr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 const TICK: Duration = Duration::from_millis(5);
 const LANE: u64 = 7;
@@ -295,6 +299,48 @@ impl Drop for Pressure {
     }
 }
 
+/// Wait for the end of the traffic. Also return why and when the circuit ended, if that was before
+/// `until`.
+async fn observe_end<T>(
+    traffic: impl Future<Output = T>,
+    closed: impl Future<Output = String>,
+    from: Instant,
+    until: Instant,
+) -> (T, Option<(String, Duration)>) {
+    tokio::pin!(traffic, closed);
+    tokio::select! {
+        delivered = &mut traffic => {
+            // The lanes end with their circuit, and that can show before the connection closes.
+            let early = Instant::now() < until;
+            let failure = if early {
+                let reason = timeout(Duration::from_secs(5), closed).await;
+                Some((reason.unwrap_or_else(|_| "only the lanes ended".to_owned()), from.elapsed()))
+            } else {
+                None
+            };
+            (delivered, failure)
+        }
+        reason = &mut closed => {
+            let ended = from.elapsed();
+            (traffic.await, Some((reason, ended)))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_circuit_whose_lanes_end_first_has_not_survived() {
+    let from = Instant::now();
+    let closed = async {
+        tokio::task::yield_now().await;
+        "closed".to_owned()
+    };
+    let until = from + Duration::from_secs(60);
+    let ((), failure) = observe_end(async {}, closed, from, until).await;
+    assert_eq!(failure.expect("an early end").0, "closed");
+    let ((), failure) = observe_end(async {}, std::future::pending(), from, from).await;
+    assert!(failure.is_none(), "the traffic took its whole time");
+}
+
 /// Outcome of one run, with the raw observations for comparisons between runs.
 pub(super) struct Outcome {
     pub(super) report: Value,
@@ -324,22 +370,8 @@ pub(super) async fn run(scenario: Scenario, duration: Duration, seed: u64) -> Ou
             }
         }
     };
-    let mut failure = None;
-    let delivered = {
-        // It borrows the session, which closes after this block.
-        let closed = async {
-            let reason = session.client.connection.closed().await;
-            (reason.to_string(), from.elapsed())
-        };
-        tokio::pin!(closed, traffic);
-        tokio::select! {
-            delivered = &mut traffic => delivered,
-            reason = &mut closed => {
-                failure = Some(reason);
-                traffic.await
-            }
-        }
-    };
+    let closed = async { session.client.connection.closed().await.to_string() };
+    let (delivered, failure) = observe_end(traffic, closed, from, until).await;
     drop(pressure);
     let ended = failure
         .as_ref()
@@ -453,8 +485,11 @@ pub(super) async fn payload_visibility(duration: Duration, seed: u64) -> Value {
     })
 }
 
-/// Measure the timer that paces the schedule without any transport.
+/// Measure the timer that paces the schedule without any transport, and what the system grants to
+/// the socket of a listener.
 pub(super) async fn host_timer(duration: Duration) -> Value {
+    let listener = udp_socket::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let granted = udp_socket::receive_buffer(&listener).unwrap();
     let start = Instant::now();
     let mut clock = SlotClock::new(TICK, TokioInstant::now());
     let mut wakes: Vec<Instant> = Vec::new();
@@ -469,6 +504,10 @@ pub(super) async fn host_timer(duration: Duration) -> Value {
         "scenario": "host-timer",
         "missed_slots": missed,
         "interval": (percentiles(&intervals)),
+        "receive_buffer_bytes": {
+            "granted": (granted as u64),
+            "wanted": (udp_socket::BUFFER_BYTES as u64),
+        },
     })
 }
 

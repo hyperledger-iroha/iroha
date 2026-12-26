@@ -413,7 +413,9 @@ mod tests {
                 ManuallyDrop::drop(&mut *storage);
                 (used, content.read())
             };
-            let (keys, lanes) = used.split_at(16 * ROUND_KEYS);
+            // The compiler chooses the order of the two fields.
+            let keys = &used[core::mem::offset_of!(Aes256, keys)..][..16 * ROUND_KEYS];
+            let lanes = &used[core::mem::offset_of!(Aes256, lanes)..][..16 * LANES];
             assert!(keys.as_chunks::<16>().0.iter().all(|key| *key != [0; 16]));
             assert_eq!(lanes.iter().any(|byte| *byte != 0), len > 0, "{len}");
             assert_eq!(dropped, [0; BYTES], "{len}");

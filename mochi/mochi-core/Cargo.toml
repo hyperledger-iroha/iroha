@@ -40,6 +40,7 @@ rand = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["net"] }
 tokio-tungstenite = { workspace = true }
 httpmock = "0.9.0"
 

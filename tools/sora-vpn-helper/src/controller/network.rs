@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, net::IpAddr};
 use iroha_data_model::soranet::vpn::VPN_DEFAULT_TUNNEL_MTU_BYTES;
 use sora_vpn_helper::routes::{
     Exemption, HostRoute, Network, RouteError, RoutePlan, TunnelRoute, installed_routes, path_args,
-    relay_route,
+    relay_route, uses_another_table,
 };
 
 use crate::controller::{
@@ -135,6 +135,15 @@ pub(crate) fn prepare<H: Host>(
         let route = match exemption {
             Exemption::Relay(relay) => {
                 let path = step(host, check, IP, &path_args(*relay))?;
+                // Such a VPN marks its own packets, so that they use the main table. The routes of
+                // a full tunnel are there and would catch them: this VPN would carry the other one,
+                // and the other one this VPN, so nothing would arrive.
+                if plan.takes_default() && uses_another_table(&path)? {
+                    return refused(
+                        "another VPN already carries the traffic of this host with its own routing \
+                         table; disconnect it first",
+                    );
+                }
                 Some(relay_route(*relay, &path, found.as_ref())?)
             }
             Exemption::Excluded(_) => found.clone(),
@@ -779,6 +788,36 @@ mod tests {
         assert!(follower.restore(&mut host, &state).is_err());
     }
 
+    /// A server with several addresses, of which the relay or the provider accepts only one.
+    #[test]
+    fn the_route_to_the_relay_keeps_the_source_address_of_the_host() {
+        let policy = policy();
+        let mut host = FakeHost::with_ipv4_only();
+        let default = FakeRoute::default_via("192.168.1.1", "eth0", 100);
+        host.remove_route(&default);
+        host.add_route(default.with_source("203.0.113.5"));
+        let mut state = starting(&policy);
+        let (_device, follower) =
+            prepare(&mut host, &mut state, &policy, relay(), &mut || Ok(())).expect("network");
+        let to_the_relay = |host: &FakeHost| {
+            let is_exempt = |route: &&FakeRoute| route.is_marked() && !route.is_block();
+            host.routes()
+                .iter()
+                .filter(is_exempt)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let installed = to_the_relay(&host);
+        assert!(!installed.is_empty());
+        for route in &installed {
+            assert!(route.to_string().contains("src 203.0.113.5"), "{route}");
+        }
+        follower
+            .follow(&mut host, &mut state, false)
+            .expect("no change");
+        assert_eq!(to_the_relay(&host), installed);
+    }
+
     /// A rented server whose router is outside the network of its interface.
     #[test]
     fn a_host_with_an_onlink_router_gets_a_tunnel() {
@@ -833,10 +872,29 @@ mod tests {
         }
     }
 
+    /// What `wg-quick` sets up. Its own packets would enter the routes of a full tunnel.
+    #[test]
+    fn a_full_tunnel_is_refused_inside_another_one() {
+        for policy in [policy(), full_policy()] {
+            let mut host = FakeHost::with_ipv4_and_ipv6();
+            host.add_interface("wg0");
+            host.set_policy_path(&format!("{RELAY} dev wg0 table 51820 src 10.8.0.2 uid 0"));
+            let before = host.routes();
+            let mut state = starting(&policy);
+            let error = prepare(&mut host, &mut state, &policy, relay(), &mut || Ok(()))
+                .expect_err("no traffic could arrive");
+            assert!(error.to_string().contains("another VPN"), "{error}");
+            assert_eq!(host.routes(), before);
+            assert_eq!(state.network, None);
+        }
+    }
+
     /// Another VPN sends everything through itself with a policy routing rule.
     #[test]
-    fn the_relay_stays_in_an_outer_tunnel() {
-        let policy = policy();
+    fn the_relay_of_a_partial_tunnel_stays_in_an_outer_tunnel() {
+        let mut policy = policy();
+        policy.pushed_routes = vec!["93.184.216.0/24".parse().expect("network")];
+        sign(&mut policy);
         let mut host = FakeHost::with_ipv4_and_ipv6();
         host.add_interface("wg0");
         host.set_policy_path(&format!("{RELAY} dev wg0 table 51820 src 10.8.0.2 uid 0"));

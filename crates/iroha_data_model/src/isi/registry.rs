@@ -505,7 +505,7 @@ mod tests {
         // Every installed row remains frozen, including the original game checkpoint.
         assert_eq!(
             hex::encode(Sha256::digest(BASELINE_LAYOUTS.as_bytes())),
-            "ce3d0d145ece20967bb4e7a7757d142395a313b0bec2a5bf58b03fc9f3c00a3f",
+            "3672a99c712f034abf061f92f7da328e3bdde977194a1fd178c3e1d3f30b4b6b",
             "preserve the original baseline instruction inventory"
         );
         let mut installed = BASELINE_LAYOUTS.lines();
@@ -563,9 +563,9 @@ mod tests {
         use sha2::{Digest, Sha256};
 
         const EXPECTED_WITH_GOVERNANCE_SHA256: &str =
-            "0878c86dfd5911475d6eaa045713fc04f4292758cab6d36f9c43d5c12032e9ee";
+            "0669c12aae5d6c8ca9e12c1e2fb823a5141509da00e0fafee1cc97efdeb9b93b";
         const EXPECTED_WITHOUT_GOVERNANCE_SHA256: &str =
-            "e33ca2c42a90dbf12e39f5f769b87ae99b13cd3addb007f7e22cf8db9bcc5850";
+            "9311ee7cbf9f7e6fbba7bdd50c961d58d45670fd729f30bba89de078f71e3ed4";
         let assignment_digest = |entries: Vec<&wire_ids::BuiltInWireId>| {
             let mut assignments = entries
                 .into_iter()

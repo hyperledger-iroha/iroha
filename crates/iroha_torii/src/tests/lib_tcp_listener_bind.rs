@@ -261,6 +261,13 @@ async fn torii_reusable_tcp_listener_rejects_active_listener() {
     };
     let err = bind_torii_tcp_listener(SocketAddr::Ipv4(addr.into()))
         .expect_err("active listener must not be shadowed by reusable bind");
+    // A listener that holds exclusive address use also yields WSAEACCES
+    // when a second Windows socket attempts a reusable bind.
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(10013) {
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        return;
+    }
     assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
 }
 

@@ -13,6 +13,8 @@
 pub mod account_bridge;
 mod carrier_envelope;
 pub use carrier_envelope::private_settlement_required_continuation_bytes_v1;
+mod committee_signature;
+pub use committee_signature::*;
 mod confidential_encoding;
 mod context;
 pub use context::*;
@@ -37,7 +39,10 @@ use crate::{
     account::{AccountId, MultisigPolicy, SignerPolicyError},
     asset::AssetDefinitionId,
     privacy::{
-        PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1, PrivacyCommitmentV1,
+        PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_NONCE_BYTES_V1,
+        PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1,
+        PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1,
+        PRIVACY_IVM_PRIVATE_HYBRID_ML_KEM_CIPHERTEXT_BYTES_V1, PrivacyCommitmentV1,
         PrivacyEncryptedOutputV1, PrivacyNullifierV1, PrivacyPoolIdV1, PrivacyRootV1,
         PrivateSettlementValidityErrorV1, validate_private_settlement_sponsor_v1,
     },
@@ -151,7 +156,7 @@ pub const PRIVATE_SETTLEMENT_LIFECYCLE_EXPIRED_V1: u8 = 6;
 /// they cannot be interpreted as covering only the final carrier.
 pub const PRIVATE_SETTLEMENT_SUCCESS_FEE_BEARING_CARRIERS_V1: u8 = 2;
 /// Exact audited settlement-local proof profile descriptor.
-pub const PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:native-rust:first-release:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:inputs=2-fixed:payer-authorization=purpose-separated-controller-signatures:outputs=3-fixed:roles=recipient+change+sponsor-reimbursement:activity=positive-value-membership-or-zero-virtual-domain-dummy:input-openings=air-sha256-raw256-exact-ordered-values-authorities-rhos-blindings-memos:values=u128-checked-balanced:asset=salted-hidden-binding:tree=sha256-depth32:anchor=retained-pool-root+epoch:successor=validator-appended-at-finalization:public-intent=canonical-proof-binding-excluding-post-proof-artifacts:reimbursement-success-fee-carriers=2:business-plaintext=auditor-capsule-sha256-commitment:wallet=x25519+xchacha20poly1305:proof=stark-fri-sha3-384-goldilocks";
+pub const PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:native-rust:first-release:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:inputs=2-fixed:payer-authorization=purpose-separated-controller-signatures:outputs=3-fixed:roles=recipient+change+sponsor-reimbursement:activity=positive-value-membership-or-zero-virtual-domain-dummy:input-openings=air-sha256-raw256-exact-ordered-values-authorities-rhos-blindings-memos:values=u128-checked-balanced:asset=salted-hidden-binding:tree=sha256-depth32:anchor=retained-pool-root+epoch:successor=validator-appended-at-finalization:public-intent=canonical-proof-binding-excluding-post-proof-artifacts:reimbursement-success-fee-carriers=2:business-plaintext=auditor-capsule-sha256-commitment:wallet=IPH1-1312-x25519+ml-kem-768-hkdf-sha3-256-combiner+xchacha20poly1305:proof=stark-fri-sha3-384-goldilocks";
 
 /// Bound a canonical V1 capsule whose wrapped-DEK rows each fit the reference budget.
 ///
@@ -1141,9 +1146,133 @@ impl Drop for PrivateSettlementAuditPayerAuthorizationV1 {
     }
 }
 
+/// Public hybrid one-time view key of one settlement output: X25519 and
+/// ML-KEM-768, 1,216 bytes in all.
+///
+/// Settlement outputs are encrypted to both halves (`IPH1`), so reading a note
+/// requires breaking both. Recipients keep the X25519 secret and the seed of
+/// the ML-KEM-768 key pair.
+///
+/// The ML-KEM-768 half is a raw byte string of exactly
+/// [`PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1`] bytes. The field is
+/// private, so every value has that width: binary and JSON decoding refuse any
+/// other, and [`Self::new`] takes the exact array. A `Vec` is used so the
+/// binary codec writes the key unframed.
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Decode,
+    Encode,
+    IntoSchema,
+    crate :: DeriveJsonSerialize,
+    crate :: DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
+#[norito(validate = "Self::checked")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_data_model::nexus::private_settlement::PrivateSettlementRecipientViewKeyV1"
+)]
+pub struct PrivateSettlementRecipientViewKeyV1 {
+    /// X25519 public key.
+    #[norito(json = "crate::json_helpers::fixed_bytes")]
+    pub x25519: [u8; 32],
+    /// ML-KEM-768 encapsulation key, exactly
+    /// [`PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1`] bytes.
+    #[norito(json = "crate::nexus::private_settlement::ml_kem_768_public_key_json")]
+    ml_kem_768: Vec<u8>,
+}
+
+/// JSON codec of an ML-KEM-768 public key: base64 of exactly 1,184 bytes.
+pub(crate) mod ml_kem_768_public_key_json {
+    pub(crate) use crate::json_helpers::base64_exact_vec::{serialize, serialize_bounded};
+
+    pub(crate) fn deserialize(
+        parser: &mut norito::json::Parser<'_>,
+    ) -> Result<Vec<u8>, norito::json::Error> {
+        crate::json_helpers::base64_exact_vec::deserialize_exact::<
+            { super::PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1 },
+        >(parser)
+    }
+}
+
+impl fmt::Debug for PrivateSettlementRecipientViewKeyV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("PrivateSettlementRecipientViewKeyV1(<redacted>)")
+    }
+}
+
+impl PrivateSettlementRecipientViewKeyV1 {
+    /// Assemble a key from its two halves.
+    #[must_use]
+    pub fn new(
+        x25519: [u8; 32],
+        ml_kem_768: &[u8; PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1],
+    ) -> Self {
+        Self {
+            x25519,
+            ml_kem_768: ml_kem_768.to_vec(),
+        }
+    }
+
+    /// ML-KEM-768 encapsulation key, exactly
+    /// [`PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1`] bytes.
+    #[must_use]
+    pub fn ml_kem_768(&self) -> &[u8] {
+        &self.ml_kem_768
+    }
+
+    fn checked(self) -> Result<Self, norito::Error> {
+        if self.ml_kem_768.len() == PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1 {
+            Ok(self)
+        } else {
+            Err(norito::Error::LengthMismatch)
+        }
+    }
+
+    /// Whether either half is all zero, which no valid key is.
+    #[must_use]
+    pub fn has_zero_half(&self) -> bool {
+        self.x25519.iter().all(|byte| *byte == 0) || self.ml_kem_768.iter().all(|byte| *byte == 0)
+    }
+
+    /// Wipe both halves before discard.
+    ///
+    /// The key intentionally becomes invalid and must not be used after this call.
+    pub fn zeroize_for_confidential_discard(&mut self) {
+        zeroize_value_for_confidential_discard(&mut self.x25519);
+        zeroize_value_for_confidential_discard(self.ml_kem_768.as_mut_slice());
+    }
+}
+
+/// Whether `output` has the exact public `IPH1` layout of a settlement-output
+/// ciphertext: width, magic, and nonzero ML-KEM ciphertext, nonce and AEAD bytes.
+/// Authentication remains recipient- or auditor-local.
+#[must_use]
+pub fn private_settlement_encrypted_output_has_codec_shape_v1(
+    output: &PrivacyEncryptedOutputV1,
+) -> bool {
+    const NONCE_START: usize = 4 + PRIVACY_IVM_PRIVATE_HYBRID_ML_KEM_CIPHERTEXT_BYTES_V1;
+    const AEAD_START: usize = NONCE_START + PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_NONCE_BYTES_V1;
+    let bytes = output.ciphertext.as_slice();
+    bytes.len() == PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1
+        && bytes[..4] == PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1
+        && [
+            &bytes[4..NONCE_START],
+            &bytes[NONCE_START..AEAD_START],
+            &bytes[AEAD_START..],
+        ]
+        .iter()
+        .all(|part| part.iter().any(|byte| *byte != 0))
+}
+
 /// Purpose-separated account authorization of one one-time output view key.
 ///
-/// This body is restricted audit-capsule material. It binds a one-time X25519
+/// This body is restricted audit-capsule material. It binds a one-time hybrid
 /// view key to the exact account occupying one fixed settlement role without
 /// publishing either the account controller or its authorization signatures.
 #[derive(
@@ -1182,9 +1311,8 @@ pub struct PrivateSettlementAuditViewKeyAuthorizationBodyV1 {
     pub role: PrivateSettlementAuditOutputRoleV1,
     /// Exact account whose controller authorizes the view key.
     pub authorized_account: AccountId,
-    /// One-time X25519 public view key being authorized.
-    #[norito(json = "crate::json_helpers::fixed_bytes")]
-    pub recipient_view_key: [u8; 32],
+    /// One-time hybrid public view key being authorized.
+    pub recipient_view_key: PrivateSettlementRecipientViewKeyV1,
     /// Whether the authorized output is an active note or a fixed cover slot.
     pub output_active: bool,
     /// Digest of the authorized output note's spending authority.
@@ -1217,7 +1345,7 @@ impl PrivateSettlementAuditViewKeyAuthorizationBodyV1 {
         payer: &AccountId,
         sponsor: &AccountId,
         output_index: usize,
-        recipient_view_key: [u8; 32],
+        recipient_view_key: PrivateSettlementRecipientViewKeyV1,
         note: &PrivateSettlementAuditNoteOpeningV1,
     ) -> Result<Self, PrivateSettlementValidationError> {
         let (role, authorized_account) = match output_index {
@@ -1259,7 +1387,7 @@ impl PrivateSettlementAuditViewKeyAuthorizationBodyV1 {
     /// becomes invalid and must not be used after this call.
     pub fn zeroize_for_confidential_discard(&mut self) {
         self.authorized_account.zeroize_for_confidential_discard();
-        zeroize_value_for_confidential_discard(&mut self.recipient_view_key);
+        self.recipient_view_key.zeroize_for_confidential_discard();
         zeroize_value_for_confidential_discard(&mut self.output_active);
         zeroize_value_for_confidential_discard(&mut self.note_spending_authority);
     }
@@ -1421,7 +1549,7 @@ impl PrivateSettlementAuditViewKeyAuthorizationV1 {
         if self.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
             || self.body.purpose != Hash::new(OUTPUT_VIEW_KEY_AUTHORIZATION_DOMAIN_V1)
             || self.body.expiry_height == 0
-            || self.body.recipient_view_key.iter().all(|byte| *byte == 0)
+            || self.body.recipient_view_key.has_zero_half()
             || self.signatures.is_empty()
             || self
                 .signatures
@@ -1440,11 +1568,12 @@ impl Drop for PrivateSettlementAuditViewKeyAuthorizationV1 {
     }
 }
 
-/// Capsule-only opening of the ephemeral X25519 output-encryption public key.
+/// Capsule-only opening of one hybrid output encryption.
 ///
 /// This is encryption randomness, not a note spending secret. An auditor uses
-/// it with the public one-time view key to authenticate and open the published
-/// ciphertext deterministically; it must never leave the restricted capsule.
+/// it with the public one-time hybrid view key to recompute the X25519
+/// ephemeral key and the ML-KEM-768 ciphertext, then authenticate and open the
+/// published ciphertext; it must never leave the restricted capsule.
 #[derive(
     Clone,
     PartialEq,
@@ -1464,6 +1593,9 @@ pub struct PrivateSettlementAuditEncryptionOpeningV1 {
     /// Ephemeral X25519 secret whose public key appears in the output envelope.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub ephemeral_secret: [u8; 32],
+    /// Seed of the ML-KEM-768 encapsulation whose ciphertext the envelope carries.
+    #[norito(json = "crate::json_helpers::fixed_bytes")]
+    pub ml_kem_seed: [u8; 32],
 }
 
 impl fmt::Debug for PrivateSettlementAuditEncryptionOpeningV1 {
@@ -1473,11 +1605,12 @@ impl fmt::Debug for PrivateSettlementAuditEncryptionOpeningV1 {
 }
 
 impl PrivateSettlementAuditEncryptionOpeningV1 {
-    /// Wipe the ephemeral encryption secret before discard.
+    /// Wipe the ephemeral encryption secret and ML-KEM seed before discard.
     ///
     /// The opening intentionally becomes invalid and must not be used after this call.
     pub fn zeroize_for_confidential_discard(&mut self) {
         zeroize_value_for_confidential_discard(&mut self.ephemeral_secret);
+        zeroize_value_for_confidential_discard(&mut self.ml_kem_seed);
     }
 }
 
@@ -1604,9 +1737,8 @@ impl Drop for PrivateSettlementAuditNoteOpeningV1 {
 pub struct PrivateSettlementAuditOutputV1 {
     /// Fixed position-dependent role.
     pub role: PrivateSettlementAuditOutputRoleV1,
-    /// One-time recipient/view key, including a unique cover key for dummies.
-    #[norito(json = "crate::json_helpers::fixed_bytes")]
-    pub recipient_view_key: [u8; 32],
+    /// One-time hybrid recipient/view key, including a unique cover key for dummies.
+    pub recipient_view_key: PrivateSettlementRecipientViewKeyV1,
     /// Exact role-account authorization of `recipient_view_key`.
     pub view_key_authorization: PrivateSettlementAuditViewKeyAuthorizationV1,
     /// Capsule-only opening used to authenticate the published ciphertext.
@@ -1627,7 +1759,7 @@ impl PrivateSettlementAuditOutputV1 {
     /// Public role context remains intact. The output intentionally becomes
     /// invalid and must not be used after this call.
     pub fn zeroize_for_confidential_discard(&mut self) {
-        zeroize_value_for_confidential_discard(&mut self.recipient_view_key);
+        self.recipient_view_key.zeroize_for_confidential_discard();
         self.view_key_authorization
             .zeroize_for_confidential_discard();
         self.encryption_opening.zeroize_for_confidential_discard();
@@ -1719,7 +1851,7 @@ pub struct PrivateSettlementAuditPlaintextV1 {
 #[derive(Encode)]
 struct PrivateSettlementAuditOutputCommitmentMaterialV1 {
     role: PrivateSettlementAuditOutputRoleV1,
-    recipient_view_key: [u8; 32],
+    recipient_view_key: PrivateSettlementRecipientViewKeyV1,
     view_key_authorization: PrivateSettlementAuditViewKeyAuthorizationV1,
     encryption_opening: PrivateSettlementAuditEncryptionOpeningV1,
     active: bool,
@@ -1820,7 +1952,7 @@ pub fn private_settlement_reimbursement_terms_commitment_v1(
 
 impl PrivateSettlementAuditOutputCommitmentMaterialV1 {
     fn zeroize_for_confidential_discard(&mut self) {
-        zeroize_value_for_confidential_discard(&mut self.recipient_view_key);
+        self.recipient_view_key.zeroize_for_confidential_discard();
         self.view_key_authorization
             .zeroize_for_confidential_discard();
         self.encryption_opening.zeroize_for_confidential_discard();
@@ -1986,7 +2118,7 @@ impl PrivateSettlementAuditPlaintextV1 {
             &self.payer,
             &self.sponsor,
             output_index,
-            output.recipient_view_key,
+            output.recipient_view_key.clone(),
             &output.note,
         )
     }
@@ -2019,7 +2151,7 @@ impl PrivateSettlementAuditPlaintextV1 {
                 .iter()
                 .map(|output| PrivateSettlementAuditOutputCommitmentMaterialV1 {
                     role: output.role,
-                    recipient_view_key: output.recipient_view_key,
+                    recipient_view_key: output.recipient_view_key.clone(),
                     view_key_authorization: output.view_key_authorization.clone(),
                     encryption_opening: output.encryption_opening.clone(),
                     active: output.note.active,
@@ -2204,13 +2336,18 @@ impl PrivateSettlementAuditPlaintextV1 {
         for (index, (output, expected_role)) in self.outputs.iter().zip(expected_roles).enumerate()
         {
             if output.role != expected_role
-                || output.recipient_view_key.iter().all(|byte| *byte == 0)
+                || output.recipient_view_key.has_zero_half()
                 || output
                     .encryption_opening
                     .ephemeral_secret
                     .iter()
                     .all(|byte| *byte == 0)
-                || !view_keys.insert(output.recipient_view_key)
+                || output
+                    .encryption_opening
+                    .ml_kem_seed
+                    .iter()
+                    .all(|byte| *byte == 0)
+                || !view_keys.insert(output.recipient_view_key.clone())
             {
                 return Err(PrivateSettlementValidationError::InvalidAuditPlaintext);
             }
@@ -3321,9 +3458,8 @@ pub struct PrivateSettlementAvailabilityShareV1 {
     pub body: PrivateSettlementSidecarAvailabilityBodyV1,
     /// Exact committee identity that produced the share.
     pub signer: PeerId,
-    /// Compressed BLS-normal signature over [`Self::body`].
-    #[norito(json = "crate::json_helpers::base64_vec")]
-    pub signature: Vec<u8>,
+    /// Signature over [`Self::body`] in the committee's suite.
+    pub signature: PrivateSettlementMemberSignatureV1,
 }
 
 impl PrivateSettlementAvailabilityShareV1 {
@@ -3339,7 +3475,9 @@ impl PrivateSettlementAvailabilityShareV1 {
             });
         }
         self.body.validate_shape()?;
-        if self.signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1 {
+        if PrivateSettlementCommitteeSuiteV1::of_key(self.signer.public_key())
+            != Some(self.signature.suite())
+        {
             return Err(PrivateSettlementValidationError::InvalidAvailabilityShare);
         }
         Ok(())
@@ -3370,11 +3508,24 @@ pub struct PrivateSettlementSidecarAvailabilityV1 {
     pub body: PrivateSettlementSidecarAvailabilityBodyV1,
     /// Exact three-of-four LSB-first signer bitmap.
     pub signers_bitmap: u8,
-    /// Compressed aggregate BLS-normal signature over the canonical body.
-    pub aggregate_signature: Vec<u8>,
+    /// Quorum signature over the canonical body in the committee's suite.
+    pub quorum_signature: PrivateSettlementQuorumSignatureV1,
 }
 
 impl PrivateSettlementSidecarAvailabilityV1 {
+    /// An unsigned placeholder for computing material addresses and lengths, which exclude
+    /// the certificate. It never validates as a certificate.
+    #[must_use]
+    pub fn material_placeholder(body: PrivateSettlementSidecarAvailabilityBodyV1) -> Self {
+        Self {
+            body,
+            signers_bitmap: 0,
+            quorum_signature: PrivateSettlementQuorumSignatureV1::BlsNormal(
+                [0; PRIVATE_SETTLEMENT_BLS_BYTES_V1].into(),
+            ),
+        }
+    }
+
     /// Compute the manifest-committed certificate digest.
     ///
     /// # Errors
@@ -3405,7 +3556,6 @@ impl PrivateSettlementSidecarAvailabilityV1 {
         self.body.validate_shape()?;
         if self.signers_bitmap & !0x0f != 0
             || self.signers_bitmap.count_ones() != u32::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
-            || self.aggregate_signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
         {
             return Err(PrivateSettlementValidationError::InvalidAvailabilityCertificate);
         }
@@ -3551,7 +3701,7 @@ impl PrivateSettlementAuditorViewAttestationBodyV1 {
     }
 }
 
-/// One committee validator's BLS authentication of an auditor capsule view.
+/// One committee validator's authentication of an auditor capsule view.
 #[derive(
     Clone,
     Debug,
@@ -3573,9 +3723,8 @@ impl PrivateSettlementAuditorViewAttestationBodyV1 {
 pub struct PrivateSettlementAuditorViewAttestationV1 {
     /// Exact purpose-separated body signed by the responder.
     pub body: PrivateSettlementAuditorViewAttestationBodyV1,
-    /// Compressed BLS-normal signature over [`Self::body`].
-    #[norito(json = "crate::json_helpers::base64_vec")]
-    pub signature: Vec<u8>,
+    /// Signature over [`Self::body`] in the responder's committee suite.
+    pub signature: PrivateSettlementMemberSignatureV1,
 }
 
 impl PrivateSettlementAuditorViewAttestationV1 {
@@ -3586,7 +3735,9 @@ impl PrivateSettlementAuditorViewAttestationV1 {
     /// Returns a typed error for malformed body or signature bytes.
     pub fn validate_shape(&self) -> Result<(), PrivateSettlementValidationError> {
         self.body.validate_shape()?;
-        if self.signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1 {
+        if PrivateSettlementCommitteeSuiteV1::of_key(self.body.responder.public_key())
+            != Some(self.signature.suite())
+        {
             return Err(PrivateSettlementValidationError::InvalidAuditorViewAttestation);
         }
         Ok(())
@@ -3729,7 +3880,7 @@ impl PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1 {
     }
 }
 
-/// One committee validator's BLS authentication of an approval acknowledgement.
+/// One committee validator's authentication of an approval acknowledgement.
 #[derive(
     Clone,
     Debug,
@@ -3751,9 +3902,8 @@ impl PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1 {
 pub struct PrivateSettlementAuditApprovalAcknowledgementAttestationV1 {
     /// Exact purpose-separated body signed by the responder.
     pub body: PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1,
-    /// Compressed BLS-normal signature over [`Self::body`].
-    #[norito(json = "crate::json_helpers::base64_vec")]
-    pub signature: Vec<u8>,
+    /// Signature over [`Self::body`] in the responder's committee suite.
+    pub signature: PrivateSettlementMemberSignatureV1,
 }
 
 impl PrivateSettlementAuditApprovalAcknowledgementAttestationV1 {
@@ -3764,7 +3914,9 @@ impl PrivateSettlementAuditApprovalAcknowledgementAttestationV1 {
     /// Returns a typed error for malformed body or signature bytes.
     pub fn validate_shape(&self) -> Result<(), PrivateSettlementValidationError> {
         self.body.validate_shape()?;
-        if self.signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1 {
+        if PrivateSettlementCommitteeSuiteV1::of_key(self.body.responder.public_key())
+            != Some(self.signature.suite())
+        {
             return Err(
                 PrivateSettlementValidationError::InvalidAuditApprovalAcknowledgementAttestation,
             );
@@ -4065,11 +4217,9 @@ impl PrivateSettlementProvisionalLegMaterialV1 {
     ///
     /// Returns a Norito error if material cannot be canonically encoded.
     pub fn payload_digest(&self) -> Result<Hash, norito::Error> {
-        self.payload_with_certificate(PrivateSettlementSidecarAvailabilityV1 {
-            body: self.availability_body,
-            signers_bitmap: 0,
-            aggregate_signature: Vec::new(),
-        })
+        self.payload_with_certificate(
+            PrivateSettlementSidecarAvailabilityV1::material_placeholder(self.availability_body),
+        )
         .payload_digest()
     }
 
@@ -4079,11 +4229,9 @@ impl PrivateSettlementProvisionalLegMaterialV1 {
     ///
     /// Returns a Norito error if material cannot be canonically encoded.
     pub fn sidecar_material_bytes_len(&self) -> Result<usize, norito::Error> {
-        self.payload_with_certificate(PrivateSettlementSidecarAvailabilityV1 {
-            body: self.availability_body,
-            signers_bitmap: 0,
-            aggregate_signature: Vec::new(),
-        })
+        self.payload_with_certificate(
+            PrivateSettlementSidecarAvailabilityV1::material_placeholder(self.availability_body),
+        )
         .sidecar_material_bytes_len()
     }
 
@@ -4102,11 +4250,9 @@ impl PrivateSettlementProvisionalLegMaterialV1 {
             });
         }
         self.committee_authority.validate()?;
-        let payload = self.payload_with_certificate(PrivateSettlementSidecarAvailabilityV1 {
-            body: self.availability_body,
-            signers_bitmap: 0,
-            aggregate_signature: Vec::new(),
-        });
+        let payload = self.payload_with_certificate(
+            PrivateSettlementSidecarAvailabilityV1::material_placeholder(self.availability_body),
+        );
         let (_, payload_digest, payload_bytes) =
             payload.validate_material_against_v1(&self.manifest, &self.audit_policy, true)?;
         self.availability_body.validate_shape()?;
@@ -4614,24 +4760,30 @@ pub struct PrivateSettlementCommitteeRosterV1 {
     pub validator_set_hash: HashOf<Vec<PeerId>>,
     /// Exactly four ordered validator identities.
     pub validators: Vec<PeerId>,
-    /// BLS proofs of possession aligned one-for-one with `validators`.
+    /// BLS proofs of possession aligned one-for-one with `validators`; empty for an
+    /// ML-DSA-65 roster, whose individually verified signatures need none.
     pub validator_pops: Vec<Vec<u8>>,
 }
 
 impl PrivateSettlementCommitteeRosterV1 {
-    /// Validate exact four-validator committee shape and proofs of possession.
+    /// Validate exact four-validator committee shape, its single signature suite and the
+    /// proof-of-possession widths that suite requires.
     ///
     /// # Errors
     ///
     /// Returns a typed structural error.
     pub fn validate(&self) -> Result<(), PrivateSettlementValidationError> {
+        let pops_match_suite = PrivateSettlementCommitteeSuiteV1::of_validators(&self.validators)
+            .is_ok_and(|suite| match suite.roster_pop_bytes() {
+                Some(width) => {
+                    self.validator_pops.len() == self.validators.len()
+                        && self.validator_pops.iter().all(|pop| pop.len() == width)
+                }
+                None => self.validator_pops.is_empty(),
+            });
         if self.validators.len() != PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1
-            || self.validator_pops.len() != self.validators.len()
+            || !pops_match_suite
             || self.validators.iter().collect::<BTreeSet<_>>().len() != self.validators.len()
-            || self
-                .validator_pops
-                .iter()
-                .any(|pop| pop.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1)
             || self.validator_set_hash != HashOf::new(&self.validators)
         {
             return Err(PrivateSettlementValidationError::InvalidCommitteeAuthority);
@@ -4680,7 +4832,8 @@ pub struct PrivateSettlementCommitteeAuthorityV1 {
     pub validator_set_hash: HashOf<Vec<PeerId>>,
     /// Exactly four ordered validator identities.
     pub validators: Vec<PeerId>,
-    /// BLS proofs of possession aligned one-for-one with `validators`.
+    /// BLS proofs of possession aligned one-for-one with `validators`; empty for an
+    /// ML-DSA-65 roster, whose individually verified signatures need none.
     pub validator_pops: Vec<Vec<u8>>,
 }
 
@@ -4695,6 +4848,65 @@ impl PrivateSettlementCommitteeAuthorityV1 {
         }
     }
 
+    /// The committee's single signature suite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivateSettlementValidationError::InvalidCommitteeAuthority`] for a roster
+    /// whose members do not share one committee suite.
+    pub fn suite(
+        &self,
+    ) -> Result<PrivateSettlementCommitteeSuiteV1, PrivateSettlementValidationError> {
+        PrivateSettlementCommitteeSuiteV1::of_validators(&self.validators)
+            .map_err(|_| PrivateSettlementValidationError::InvalidCommitteeAuthority)
+    }
+
+    /// Verify one member's signature over `preimage` against this roster.
+    ///
+    /// Returns the signer's committee index.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a signer outside the roster, a signature in another suite, or one that does
+    /// not verify.
+    pub fn verify_member_signature(
+        &self,
+        signer: &PeerId,
+        signature: &PrivateSettlementMemberSignatureV1,
+        preimage: &[u8],
+    ) -> Result<usize, PrivateSettlementSignatureErrorV1> {
+        let index = self
+            .validators
+            .iter()
+            .position(|validator| validator == signer)
+            .ok_or(PrivateSettlementSignatureErrorV1)?;
+        if self.suite().ok() != Some(signature.suite()) {
+            return Err(PrivateSettlementSignatureErrorV1);
+        }
+        signature.verify(signer.public_key(), preimage)?;
+        Ok(index)
+    }
+
+    /// Verify an exact three-of-four quorum signature over `preimage` against this roster.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a malformed bitmap, a suite other than the roster's, or a signature that does
+    /// not verify.
+    pub fn verify_quorum_signature(
+        &self,
+        signature: &PrivateSettlementQuorumSignatureV1,
+        signers_bitmap: u8,
+        preimage: &[u8],
+    ) -> Result<(), PrivateSettlementSignatureErrorV1> {
+        signature.verify(
+            preimage,
+            &self.validators,
+            &self.validator_pops,
+            signers_bitmap,
+        )
+    }
+
     /// Compute the compact authority-record digest signed into phase bodies.
     ///
     /// # Errors
@@ -4704,7 +4916,7 @@ impl PrivateSettlementCommitteeAuthorityV1 {
         canonical_hash(AUTHORITY_DIGEST_DOMAIN_V1, self)
     }
 
-    /// Validate exact four-validator committee shape and proofs of possession.
+    /// Validate exact four-validator committee shape, suite and proof-of-possession widths.
     ///
     /// # Errors
     ///
@@ -4838,6 +5050,16 @@ impl PrivateSettlementAuthorityCatalogV1 {
         Ok(())
     }
 
+    /// Signature suite of the roster serving one logical leg slot, if the slot resolves to a
+    /// roster with one committee suite.
+    #[must_use]
+    pub fn leg_suite(&self, leg_index: usize) -> Option<PrivateSettlementCommitteeSuiteV1> {
+        let roster = self
+            .rosters
+            .get(usize::from(*self.leg_roster_indices.get(leg_index)?))?;
+        PrivateSettlementCommitteeSuiteV1::of_validators(&roster.validators).ok()
+    }
+
     /// Resolve one logical leg slot to its exact route-bound authority.
     ///
     /// # Errors
@@ -4954,9 +5176,8 @@ pub struct PrivateSettlementPhaseVoteV1 {
     pub body: PrivateSettlementPhaseBodyV1,
     /// Exact committee validator producing the vote.
     pub signer: PeerId,
-    /// Compressed BLS-normal signature over the canonical phase body.
-    #[norito(json = "crate::json_helpers::base64_vec")]
-    pub signature: Vec<u8>,
+    /// Signature over the canonical phase body in the committee's suite.
+    pub signature: PrivateSettlementMemberSignatureV1,
 }
 
 impl PrivateSettlementPhaseVoteV1 {
@@ -4971,7 +5192,8 @@ impl PrivateSettlementPhaseVoteV1 {
                 actual: self.version,
             });
         }
-        if self.signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
+        if PrivateSettlementCommitteeSuiteV1::of_key(self.signer.public_key())
+            != Some(self.signature.suite())
             || hash_is_zero(&self.body.bundle_id)
             || hash_is_zero(&self.body.manifest_digest)
             || hash_is_zero(&self.body.delta_digest)
@@ -5015,8 +5237,8 @@ pub struct PrivateSettlementPhaseCertificateV1 {
     pub authority_catalog_index: u8,
     /// Four-bit LSB-first signer bitmap.
     pub signers_bitmap: u8,
-    /// Compressed aggregate BLS-normal signature.
-    pub aggregate_signature: Vec<u8>,
+    /// Quorum signature in the committee's suite.
+    pub quorum_signature: PrivateSettlementQuorumSignatureV1,
 }
 
 impl PrivateSettlementPhaseCertificateV1 {
@@ -5031,7 +5253,6 @@ impl PrivateSettlementPhaseCertificateV1 {
     pub fn validate_shape(&self) -> Result<(), PrivateSettlementValidationError> {
         if self.signers_bitmap & !0x0f != 0
             || self.signers_bitmap.count_ones() != u32::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
-            || self.aggregate_signature.len() != PRIVATE_SETTLEMENT_BLS_BYTES_V1
             || hash_is_zero(&self.body.bundle_id)
             || hash_is_zero(&self.body.manifest_digest)
             || hash_is_zero(&self.body.delta_digest)
@@ -5190,6 +5411,8 @@ impl PrivateSettlementPrepareBarrierV1 {
                 || certificate.body.leg_ordinal != ordinal
                 || certificate.body.route != manifest_leg.route
                 || certificate.validate_shape().is_err()
+                || self.authority_catalog.leg_suite(index)
+                    != Some(certificate.quorum_signature.suite())
             {
                 return Err(PrivateSettlementValidationError::InvalidPrepareBarrier);
             }
@@ -5386,6 +5609,12 @@ impl PrivateSettlementReceiptV1 {
             }
             leg.prepare.validate_shape()?;
             leg.commit.validate_shape()?;
+            let suite = authority.suite()?;
+            if leg.prepare.quorum_signature.suite() != suite
+                || leg.commit.quorum_signature.suite() != suite
+            {
+                return Err(PrivateSettlementValidationError::InvalidReceiptShape);
+            }
             let ordinal = u8::try_from(index).expect("receipt has at most 255 legs");
             let authority_digest = authority
                 .digest()

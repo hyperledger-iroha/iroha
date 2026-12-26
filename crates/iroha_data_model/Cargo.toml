@@ -51,7 +51,8 @@ iroha_data_model_derive = { path = "../iroha_data_model_derive" }
 iroha_model_base = { workspace = true }
 
 iroha_primitives = { workspace = true, features = ["json"] }
-iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "json"] }
+# Committee settlement signatures need ML-DSA-65 (`pqc`) in every build.
+iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "json", "pqc"] }
 iroha_macro = { workspace = true }
 iroha_version = { workspace = true }
 iroha_schema = { workspace = true }

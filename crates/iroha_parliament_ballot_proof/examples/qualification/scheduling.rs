@@ -22,10 +22,13 @@ pub struct Usage {
     /// Switches because a thread waited, and because its CPU was taken away.
     pub voluntary_switches: u64,
     pub involuntary_switches: u64,
-    /// Time the threads could run, on a CPU or waiting for one. macOS only.
+    /// Time the threads could run, on a CPU or waiting for one. macOS only. A reading
+    /// taken while a thread is on a CPU can trail the CPU time of the same reading
+    /// (measured: up to 10 ms on a loaded machine), so their difference is not exact.
     #[norito(skip_serializing_if = "Option::is_none")]
     pub runnable_ns: Option<u64>,
-    /// Work that does not depend on the load of the machine. macOS only.
+    /// Work that does not depend on the load of the machine. macOS only, and absent
+    /// where the kernel has no counter, as in a virtual machine.
     #[norito(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<u64>,
     #[norito(skip_serializing_if = "Option::is_none")]
@@ -142,8 +145,14 @@ mod detail {
         usage.user_ns = nanoseconds(record.ri_user_time);
         usage.system_ns = nanoseconds(record.ri_system_time);
         usage.runnable_ns = Some(nanoseconds(record.ri_runnable_time));
-        usage.instructions = Some(record.ri_instructions);
-        usage.cycles = Some(record.ri_cycles);
+        usage.instructions = counted(record.ri_instructions);
+        usage.cycles = counted(record.ri_cycles);
+    }
+
+    /// A process that runs has executed instructions, so a zero is a kernel without the
+    /// counter and not a measurement.
+    pub(super) fn counted(counter: u64) -> Option<u64> {
+        (counter != 0).then_some(counter)
     }
 }
 
@@ -205,6 +214,19 @@ mod tests {
         assert_eq!(counters::nanoseconds(time), 3_000_025_000);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_counter_the_kernel_lacks_is_absent() {
+        assert_eq!(detail::counted(0), None);
+        assert_eq!(detail::counted(7), Some(7));
+        // Absent counters stay absent in a growth and are left out of the record.
+        let usage = Usage::now();
+        assert_eq!(
+            usage.since(&usage).instructions.is_some(),
+            usage.instructions.is_some()
+        );
+    }
+
     /// Other tests may run beside this one, so only lower bounds are certain.
     #[cfg(unix)]
     #[test]
@@ -214,20 +236,20 @@ mod tests {
         let mut state = 1u64;
         // On a loaded machine the time may pass without this process on a CPU, and a
         // system may count its time in whole ticks.
-        let (growth, ran) = loop {
+        let growth = loop {
             for _ in 0..1_000 {
                 state = std::hint::black_box(state.wrapping_mul(0x5851_f42d_4c95_7f2d) + 1);
             }
             let growth = Usage::now().since(&before);
             let ran = growth.user_ns + growth.system_ns;
             if ran > 0 && start.elapsed() >= Duration::from_millis(60) {
-                break (growth, ran);
+                break growth;
             }
         };
+        // The runnable time is not compared with the time on a CPU: in one reading it
+        // can trail it while a thread is still running.
         assert_eq!(growth.runnable_ns.is_some(), cfg!(target_os = "macos"));
-        if let (Some(runnable), Some(instructions)) = (growth.runnable_ns, growth.instructions) {
-            // The two times are not read at one instant.
-            assert!(runnable + 1_000_000 >= ran, "{growth:?}");
+        if let Some(instructions) = growth.instructions {
             assert!(instructions > 0, "{growth:?}");
         }
     }

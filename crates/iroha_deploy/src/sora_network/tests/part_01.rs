@@ -164,6 +164,58 @@ fn parent_admission_is_enabled_for_taira_and_disposable_global_roots() {
 }
 
 #[test]
+fn private_root_cannot_admit_descendants() {
+    let seed = b"localnet-private-root-admission";
+    let (genesis_public_key, _) = generate_genesis_key_pair(Some(seed), GENESIS_SEED).unwrap();
+    let policy_id = PrivateDataspaceAdmissionPolicy::parameter_id();
+    let chain_id = "disposable-parent-localnet";
+    let original = generate_raw_genesis(
+        &genesis_public_key,
+        SumeragiConsensusMode::Permissioned,
+        chain_id,
+        localnet_staking_policy(&genesis_public_key, None, false).unwrap(),
+    )
+    .unwrap();
+    // A child root must author positive private fees instead of inheriting the
+    // disposable global network's fee schedule.
+    let alias = "privateapp";
+    let name_hash = NameSelectorV1::new(DATASPACE_ALIAS_SUFFIX_ID, alias)
+        .unwrap()
+        .name_hash();
+    let spec = PrivateRootSpec {
+        parent_network_id: iroha_data_model::NetworkId::from_genesis_hash(
+            HashOf::from_untyped_unchecked(Hash::new(b"parent admission fixture")),
+        ),
+        dataspace_id: DataSpaceId::from_hash(&name_hash),
+        dataspace_alias: alias.into(),
+    };
+    spec.validate().unwrap();
+    let fees =
+        private_root::private_fee_policy(&spec, &localnet_gas_account_id(&genesis_public_key))
+            .unwrap();
+    let mut context = original.sumeragi_context_parameters();
+    context.root_scope = spec.scope();
+    let private = original
+        .into_builder()
+        .with_sumeragi_context_parameters(context)
+        .append_parameter(Parameter::Custom(fees.into_custom_parameter().unwrap()))
+        .build_raw()
+        .unwrap();
+    let private = append_private_root_admission_policy(private).unwrap();
+    assert_eq!(
+        private.sumeragi_context_parameters().root_scope,
+        spec.scope()
+    );
+    assert!(
+        !private
+            .effective_parameters()
+            .unwrap()
+            .custom()
+            .contains_key(&policy_id)
+    );
+}
+
+#[test]
 fn localnet_signed_topology_establishes_exact_bls_generation_zero() {
     let seed = b"validator-generation-fixture";
     let peers =
@@ -528,6 +580,57 @@ fn canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs() {
     );
 }
 
+fn assert_signed_taira_election_ceiling(block: &iroha_data_model::block::SignedBlock, limit: u32) {
+    let mut ceilings = Vec::new();
+    for tx in block.external_transactions() {
+        if let Executable::Instructions(batch) = tx.instructions() {
+            for instruction in batch {
+                if let Some(set) = instruction.as_any().downcast_ref::<SetParameter>()
+                    && let Parameter::Custom(custom) = set.inner()
+                    && custom.id() == &SumeragiNposParameters::parameter_id()
+                {
+                    let npos = SumeragiNposParameters::from_custom_parameter(custom)
+                        .unwrap()
+                        .expect("signed NPoS parameters");
+                    ceilings.push(npos.max_validators());
+                }
+            }
+        }
+    }
+    assert_eq!(ceilings, [limit]);
+}
+
+#[test]
+fn taira_election_ceiling_permits_seven_with_four_genesis_voters() {
+    let temp = crate::sora_network::localnet_test_helpers::private_tempdir().unwrap();
+    let opts = canonical_taira_options(temp.path(), "taira-election-ceiling");
+    generate_network_with_faucet(
+        &opts,
+        &mut BufWriter::new(Vec::new()),
+        Some(PUBLIC_TAIRA_CHAIN_ID),
+        None,
+        FaucetSigner::NetworkDefault,
+        None,
+        NonZeroU16::new(7),
+    )
+    .expect("generate Taira with capacity for seven seats");
+    let signed = read_signed_genesis(&temp.path().join("genesis.signed.nrt")).unwrap();
+    assert_signed_taira_election_ceiling(&signed, 7);
+    let voters =
+        iroha_core::sumeragi::schedule::genesis_validators(&iroha_genesis::GenesisBlock(signed))
+            .unwrap();
+    assert_eq!(voters.len(), 4);
+    assert!(!temp.path().join("peer4.toml").exists());
+    for index in 0..4 {
+        let path = temp.path().join(format!("peer{index}.toml"));
+        let source = iroha_fs::read_private(&path, 1024 * 1024).unwrap();
+        let config =
+            parse_localnet_peer_config(std::str::from_utf8(&source).unwrap(), Some(&path)).unwrap();
+        assert!(config.nexus.staking.max_validators.get() >= 7);
+        assert!(config.network.max_total_connections.unwrap().get() >= 6 + 2);
+    }
+}
+
 #[test]
 fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
     let temp = crate::sora_network::localnet_test_helpers::private_tempdir()
@@ -687,10 +790,8 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             }
         )));
         assert!(readme.contains(&format!("dataspace `{alias}` id `{dataspace_id}`")));
-        assert_eq!(
-            readme.contains(&format!("lane-manifests/{alias}.manifest.json")),
-            restricted
-        );
+        let manifest = Path::new("lane-manifests").join(format!("{alias}.manifest.json"));
+        assert_eq!(readme.contains(manifest.to_str().unwrap()), restricted);
     }
     let peer_config_text = fs::read_to_string(temp.path().join("peer0.toml"))
         .expect("read generated Taira peer config");
@@ -912,6 +1013,7 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
     // ValidBlock validation; require the persisted result to retain that success.
     let signed = read_signed_genesis(&temp.path().join("genesis.signed.nrt"))
         .expect("read native executed Taira genesis");
+    assert_signed_taira_election_ceiling(&signed, 4);
     signed
         .validate_output_merkle_cache()
         .expect("generated genesis has complete typed execution outputs");

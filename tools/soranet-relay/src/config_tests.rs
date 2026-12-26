@@ -1933,9 +1933,10 @@ fn puzzle_parameters_reject_inverted_ticket_timing_without_panic() {
         min_ticket_ttl_secs: 30,
         ..PowConfig::default()
     };
+    let expected = "max_future_skew 10s must exceed min_ticket_ttl 30s";
     match pow.puzzle_parameters() {
         Err(ConfigError::Puzzle(message)) => assert!(
-            message.contains("invalid pow.puzzle timing parameters"),
+            message.contains(expected),
             "unexpected puzzle timing error: {message}"
         ),
         other => panic!("expected puzzle timing error, got {other:?}"),
@@ -1943,7 +1944,7 @@ fn puzzle_parameters_reject_inverted_ticket_timing_without_panic() {
     let mut pow = pow;
     match pow.apply_defaults() {
         Err(ConfigError::Puzzle(message)) => assert!(
-            message.contains("invalid pow.puzzle timing parameters"),
+            message.contains(expected),
             "unexpected puzzle defaults error: {message}"
         ),
         other => panic!("expected puzzle defaults error, got {other:?}"),
@@ -3062,11 +3063,16 @@ fn vpn_backend_endpoint_normalizes_unix_endpoint() {
         Some(format!("unix:{}", canonical_socket.display()))
     );
     assert_eq!(
-        cfg.try_backend_endpoint()
-            .expect("secure folder")
-            .map(|endpoint| endpoint.path().to_path_buf()),
-        Some(canonical_socket)
+        cfg.try_backend_endpoint().expect("secure folder").path(),
+        canonical_socket
     );
+}
+#[test]
+fn vpn_backend_endpoint_defaults_to_the_socket_of_the_backend() {
+    let endpoint = VpnConfig::default()
+        .try_backend_endpoint()
+        .expect("default endpoint");
+    assert_eq!(endpoint.to_string(), "unix:/run/sora-vpn-backend.sock");
 }
 #[cfg(unix)]
 #[test]
@@ -3106,7 +3112,8 @@ fn vpn_backend_endpoint_requires_secret_for_unix_socket() {
     assert!(
         cfg.try_backend_endpoint()
             .expect("secure folder")
-            .is_some_and(|endpoint| endpoint.path().is_absolute())
+            .path()
+            .is_absolute()
     );
     assert_eq!(
         cfg.try_backend_bootstrap_secret_bytes()
@@ -3182,7 +3189,8 @@ fn vpn_fallible_accessors_decode_valid_private_files() {
     assert!(
         cfg.try_backend_endpoint()
             .expect("backend endpoint")
-            .is_some_and(|endpoint| endpoint.path().is_absolute())
+            .path()
+            .is_absolute()
     );
     assert_eq!(cfg.backend_expected_peer_ids(), Some((0, 0)));
     assert_eq!(

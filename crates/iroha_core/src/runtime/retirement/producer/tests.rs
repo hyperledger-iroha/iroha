@@ -590,7 +590,9 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 // The joined API requires the State-owned complete-World observation, then
                 // refuses the same still-unretired compiled alias without granting deletion.
                 {
-                    use crate::runtime::retirement::{source_candidate, source_ownership::*};
+                    use crate::runtime::retirement::{
+                        source_candidate, source_ownership::*, tests::change_retained_source,
+                    };
                     use sha2::Digest as _;
                     let directory = tempfile::tempdir().unwrap();
                     let bytes = b"fn reviewed_retirement_owner() {}\n";
@@ -641,7 +643,11 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                     assert_eq!(missing, Some(missing_alias));
                     // The retained native file owner detects changed custody before the digest
                     // comparison. Preserve that original I/O refusal instead of reclassifying it.
-                    std::fs::write(directory.path().join("retired.rs"), b"changed").unwrap();
+                    change_retained_source(
+                        &sources,
+                        directory.path().join("retired.rs"),
+                        b"changed",
+                    );
                     assert!(matches!(
                         source_candidate::verify_source_candidate(
                             &sources,

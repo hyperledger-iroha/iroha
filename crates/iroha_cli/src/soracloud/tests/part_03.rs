@@ -1040,6 +1040,40 @@ fn node_available() -> bool {
         Err(_) => false,
     }
 }
+#[cfg(windows)]
+#[test]
+fn windows_workspace_interpreter_ignores_the_wsl_launcher() {
+    let temp = tempfile::tempdir().unwrap();
+    let system = temp.path().join("System32");
+    let git = temp.path().join("Git for Windows");
+    let cmd = git.join("cmd");
+    let bin = git.join("bin");
+    for dir in [&system, &cmd, &bin] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(system.join("bash.exe"), b"").unwrap();
+    fs::write(cmd.join("git.exe"), b"").unwrap();
+    let path = std::env::join_paths([&system, &cmd]).unwrap();
+    assert!(git_bash_on_path(&path).is_none());
+    let bash = bin.join("bash.exe");
+    fs::write(&bash, b"").unwrap();
+    assert_eq!(git_bash_on_path(&path), Some(bash.clone()));
+    fs::write(bin.join("git.exe"), b"").unwrap();
+    assert_eq!(git_bash_on_path(&bin.into_os_string()), Some(bash));
+}
+#[cfg(windows)]
+#[test]
+fn windows_workspace_script_passes_literal_relative_name_to_bash() {
+    let script = Path::new(r"C:\work space\-build $x.sh");
+    let command = workspace_script_command(script).unwrap();
+    let interpreter = Path::new(command.get_program());
+    assert!(interpreter.is_absolute());
+    assert!(interpreter.ends_with("bin/bash.exe"));
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        ["--", "./-build $x.sh"]
+    );
+}
 fn bash_available() -> bool {
     match Command::new("bash").arg("--version").output() {
         Ok(output) => output.status.success(),

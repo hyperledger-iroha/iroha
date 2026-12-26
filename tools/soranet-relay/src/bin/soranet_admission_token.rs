@@ -1004,7 +1004,8 @@ mod tests {
             assert!(error.contains("first-release limit"), "{error}");
         }
         let excessive_padding = dir.path().join("excessive-padding.hex");
-        let mut text = "ef".repeat(MlDsaSuite::MlDsa44.public_key_len());
+        // One byte less of the key keeps the file within its size limit.
+        let mut text = "ef".repeat(MlDsaSuite::MlDsa44.public_key_len() - 1);
         text.push_str(&" ".repeat(ML_DSA_KEY_FILE_MAX_SURROUNDING_WHITESPACE_BYTES_V1 + 1));
         fs::write(&excessive_padding, text).expect("write excessive padding");
         let error = load_public_hex_source(None, Some(&excessive_padding))

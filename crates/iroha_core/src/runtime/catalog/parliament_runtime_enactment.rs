@@ -617,11 +617,11 @@ pub(crate) mod tests {
         for (selection, pinned) in [
             (
                 &catalog.baseline,
-                "0626be0b2c5b186b2a58d7ec114efb88c4882fa00659a0b7d472ca31fc633e37",
+                "cddc648f8b656a9bbaf51a0450c07ca871e7122f71f091e527b2504c9e3619d3",
             ),
             (
                 &scoped,
-                "195ebc2c41c7fa9f9bf38d4e7c9bad8a39ac3e6f435e35ea0e16ea5885cf22f7",
+                "52774e60d9c9d1f24f76ee5f63c82ba4dbc273818608b71841407baecc3ae3fb",
             ),
         ] {
             let owner = selection

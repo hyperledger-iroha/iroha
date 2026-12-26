@@ -160,6 +160,7 @@ pub(super) mod tests {
         let root = dir.path();
         let (_, time) = iroha_primitives::time::TimeSource::new_mock(std::time::Duration::ZERO);
         let inputs = LaneRunnerInputs {
+            role: iroha_config::parameters::actual::NodeRole::Validator,
             state: Arc::clone(replay.state()),
             queue: Arc::new(crate::queue::Queue::test(
                 iroha_config::parameters::actual::Queue::default(),
@@ -247,7 +248,7 @@ pub(super) mod tests {
                 assert_eq!(bound.schedule.instance(), instance);
                 assert_eq!(
                     bound.schedule.height_config(1).unwrap(),
-                    Some(lane_height_config(&original).unwrap())
+                    Some(lane_height_config(&original).unwrap().into())
                 );
                 let mut frame = LaneFrameRead::open(
                     &LaneFrameRead::path(inputs.stores.root(), instance, 1),

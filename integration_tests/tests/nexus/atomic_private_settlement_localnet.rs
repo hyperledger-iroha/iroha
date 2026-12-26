@@ -66,7 +66,8 @@ use iroha::{
         },
         nexus::{
             ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, AtomicPrivateSettlementV1, LaneVisibility,
-            PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1, PrivateSettlementAuditAadV1,
+            PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1,
+            PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1, PrivateSettlementAuditAadV1,
             PrivateSettlementAuditEncryptionOpeningV1, PrivateSettlementAuditNoteOpeningV1,
             PrivateSettlementAuditOutputRoleV1, PrivateSettlementAuditOutputV1,
             PrivateSettlementAuditPayerAuthorizationBodyV1,
@@ -77,23 +78,26 @@ use iroha::{
             PrivateSettlementAuditViewKeyAuthorizationV1, PrivateSettlementAuditViewKeySignatureV1,
             PrivateSettlementAuditorV1, PrivateSettlementCapsulePaddingV1,
             PrivateSettlementCommitBundleV1, PrivateSettlementCommitteeAuthorityV1,
-            PrivateSettlementDeltaV1, PrivateSettlementHybridPublicKeyV1,
-            PrivateSettlementLegCommitmentV1, PrivateSettlementLegReceiptV1,
-            PrivateSettlementPoolGovernanceLifecycleV1, PrivateSettlementPoolGovernanceV1,
-            PrivateSettlementProofProfileV1, PrivateSettlementProofStatementV1,
-            PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementRouteV1,
+            PrivateSettlementCommitteeSuiteV1, PrivateSettlementDeltaV1,
+            PrivateSettlementHybridPublicKeyV1, PrivateSettlementLegCommitmentV1,
+            PrivateSettlementLegReceiptV1, PrivateSettlementPoolGovernanceLifecycleV1,
+            PrivateSettlementPoolGovernanceV1, PrivateSettlementProofProfileV1,
+            PrivateSettlementProofStatementV1, PrivateSettlementProvisionalLegMaterialV1,
+            PrivateSettlementRecipientViewKeyV1, PrivateSettlementRouteV1,
+            private_settlement_authority_from_lane_committee_v1,
         },
         parameter::{FastpqSourcePolicyV1, Parameter, system::SumeragiParameters},
         permission::Permission,
         prelude::FindAssetById,
         privacy::{
             IVM_PRIVATE_NOTE_MAX_INPUTS_V1, IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1,
-            IvmPrivateNoteLimitsV1, PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1,
-            PrivacyCapabilityRowV1, PrivacyCommitmentV1, PrivacyCompiledProfileResultV1,
-            PrivacyEncryptedOutputV1, PrivacyEncryptionKeyV1, PrivacyNullifierV1, PrivacyPoolIdV1,
-            PrivacyProtocolPolicyV1, PrivacyRecipientIdV1, PrivacyRootV1,
-            PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1,
-            PrivateSettlementPolicyUpdateV1, PrivateSettlementPolicyV1,
+            IvmPrivateNoteLimitsV1, PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1,
+            PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1, PrivacyCapabilityRowV1,
+            PrivacyCommitmentV1, PrivacyCompiledProfileResultV1, PrivacyEncryptedOutputV1,
+            PrivacyEncryptionKeyV1, PrivacyNullifierV1, PrivacyPoolIdV1, PrivacyProtocolPolicyV1,
+            PrivacyRecipientIdV1, PrivacyRootV1, PrivacyRuntimeProtocolIdV1,
+            PrivacyRuntimeProtocolLimitsV1, PrivateSettlementPolicyUpdateV1,
+            PrivateSettlementPolicyV1,
         },
         sumeragi_lanes::{SumeragiFixedLane, SumeragiLaneMember, SumeragiLanePolicy},
         transaction::{
@@ -122,8 +126,8 @@ use iroha_core_privacy::{
             prepare_atomic_private_settlement_outputs_v1,
         },
         ivm_private_note::{
-            derive_ivm_private_recipient_id_v1, derive_note_authority_v1,
-            ivm_private_recipient_public_key_v1,
+            derive_ivm_private_hybrid_recipient_id_v1, derive_note_authority_v1,
+            ivm_private_hybrid_recipient_public_key_v1,
         },
     },
     privacy_profiles::compiled_privacy_profile_v1,
@@ -1168,6 +1172,24 @@ fn routes_from_network(
     routes_from_signed_lane_records(network.network_id(), &policy, &native, height)
 }
 
+/// Require every Global and participant validator to hold a key of `suite`.
+fn ensure_validator_suite(
+    network: &Network,
+    suite: PrivateSettlementCommitteeSuiteV1,
+) -> Result<()> {
+    for peer in network.all_peers() {
+        // The accessor keeps its original name; it returns the peer's native validator key.
+        let key = peer
+            .bls_public_key()
+            .ok_or_else(|| eyre!("validator has no consensus identity"))?;
+        ensure!(
+            PrivateSettlementCommitteeSuiteV1::of_key(key) == Some(suite),
+            "validator {key} is not in suite {suite:?}"
+        );
+    }
+    Ok(())
+}
+
 fn committees_from_network(
     network: &Network,
     shape: TopologyShape,
@@ -1202,16 +1224,15 @@ fn committees_from_network(
                 })
                 .collect::<Result<Vec<_>>>()?;
             rows.sort_by(|left, right| left.0.cmp(&right.0));
-            let validators = rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>();
-            let authority = PrivateSettlementCommitteeAuthorityV1 {
-                route: *route,
-                validator_set_hash: HashOf::new(&validators),
-                validators,
-                validator_pops: rows.iter().map(|row| row.1.clone()).collect(),
-            };
-            authority
-                .validate()
-                .wrap_err("validate real four-validator authority")?;
+            let committee = rows
+                .iter()
+                .map(|row| SumeragiLaneMember {
+                    peer: row.0.clone(),
+                    pop: row.1.clone(),
+                })
+                .collect::<Vec<_>>();
+            let authority = private_settlement_authority_from_lane_committee_v1(*route, &committee)
+                .map_err(|error| eyre!("real four-validator authority: {error:?}"))?;
             Ok(CommitteeEndpoints {
                 authority,
                 endpoints: rows.iter().map(|row| row.2.clone()).collect(),
@@ -1615,7 +1636,10 @@ fn placeholder_view_authorization(
         output_ordinal: 0,
         role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
         authorized_account: AccountId::new(signer.public_key().clone()),
-        recipient_view_key: bytes(0x8C),
+        recipient_view_key: PrivateSettlementRecipientViewKeyV1::new(
+            bytes(0x8C),
+            &[0x8C; PRIVATE_SETTLEMENT_ML_KEM_768_PUBLIC_KEY_BYTES_V1],
+        ),
         output_active: true,
         note_spending_authority: bytes(0x8D),
         expiry_height,
@@ -1993,9 +2017,17 @@ fn note_opening(
     }
 }
 
+/// A hybrid one-time view secret: the X25519 secret followed by the ML-KEM-768 key-pair seed.
+fn hybrid_view_secret(x25519: [u8; 32], ml_kem_seed: [u8; 32]) -> [u8; 64] {
+    let mut secret = [0; 64];
+    secret[..32].copy_from_slice(&x25519);
+    secret[32..].copy_from_slice(&ml_kem_seed);
+    secret
+}
+
 fn placeholder_encrypted_output(seed: u8) -> PrivacyEncryptedOutputV1 {
-    let mut ciphertext = vec![seed.max(1); PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1];
-    ciphertext[..4].copy_from_slice(b"IPNE");
+    let mut ciphertext = vec![seed.max(1); PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_BYTES_V1];
+    ciphertext[..4].copy_from_slice(&PRIVACY_IVM_PRIVATE_HYBRID_ENCRYPTED_OUTPUT_MAGIC_V1);
     PrivacyEncryptedOutputV1 {
         recipient: PrivacyRecipientIdV1::new(bytes(seed.wrapping_add(1))),
         ephemeral_public_key: PrivacyEncryptionKeyV1::new(bytes(seed.wrapping_add(2))),
@@ -2434,29 +2466,21 @@ fn seal_payment(
     {
         output_secrets[0] = recipient_secret;
     }
-    let view_secrets = [
-        private_settlement_leg_private_material_for_bundle(
-            bundle_id,
-            &governed.governance,
-            ordinal,
-            0,
-            b"output-view-secret",
-        ),
-        private_settlement_leg_private_material_for_bundle(
-            bundle_id,
-            &governed.governance,
-            ordinal,
-            1,
-            b"output-view-secret",
-        ),
-        private_settlement_leg_private_material_for_bundle(
-            bundle_id,
-            &governed.governance,
-            ordinal,
-            2,
-            b"output-view-secret",
-        ),
-    ];
+    let view_secrets: [[u8; 64]; 3] = core::array::from_fn(|slot| {
+        let material = |purpose: &[u8]| {
+            private_settlement_leg_private_material_for_bundle(
+                bundle_id,
+                &governed.governance,
+                ordinal,
+                slot,
+                purpose,
+            )
+        };
+        hybrid_view_secret(
+            material(b"output-view-secret"),
+            material(b"output-view-kem-seed"),
+        )
+    });
     let ephemeral_secrets = [
         private_settlement_leg_private_material_for_bundle(
             bundle_id,
@@ -2480,6 +2504,15 @@ fn seal_payment(
             b"output-ephemeral-secret",
         ),
     ];
+    let ml_kem_seeds: [[u8; 32]; 3] = core::array::from_fn(|slot| {
+        private_settlement_leg_private_material_for_bundle(
+            bundle_id,
+            &governed.governance,
+            ordinal,
+            slot,
+            b"output-ml-kem-seed",
+        )
+    });
     let reimbursement = if ordinal == 0 { 5 } else { 0 };
     let change = 7;
     let amount = private_data.amount;
@@ -2516,7 +2549,7 @@ fn seal_payment(
         outputs: vec![
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::SettlementRecipient,
-                recipient_view_key: ivm_private_recipient_public_key_v1(&view_secrets[0])?,
+                recipient_view_key: ivm_private_hybrid_recipient_public_key_v1(&view_secrets[0])?,
                 view_key_authorization: placeholder_view_authorization(
                     manifest.network_id,
                     governed.route,
@@ -2525,6 +2558,7 @@ fn seal_payment(
                 ),
                 encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                     ephemeral_secret: ephemeral_secrets[0],
+                    ml_kem_seed: ml_kem_seeds[0],
                 },
                 note: note_opening(
                     bundle_id,
@@ -2538,7 +2572,7 @@ fn seal_payment(
             },
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::PayerChange,
-                recipient_view_key: ivm_private_recipient_public_key_v1(&view_secrets[1])?,
+                recipient_view_key: ivm_private_hybrid_recipient_public_key_v1(&view_secrets[1])?,
                 view_key_authorization: placeholder_view_authorization(
                     manifest.network_id,
                     governed.route,
@@ -2547,6 +2581,7 @@ fn seal_payment(
                 ),
                 encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                     ephemeral_secret: ephemeral_secrets[1],
+                    ml_kem_seed: ml_kem_seeds[1],
                 },
                 note: note_opening(
                     bundle_id,
@@ -2560,7 +2595,7 @@ fn seal_payment(
             },
             PrivateSettlementAuditOutputV1 {
                 role: PrivateSettlementAuditOutputRoleV1::SponsorReimbursement,
-                recipient_view_key: ivm_private_recipient_public_key_v1(&view_secrets[2])?,
+                recipient_view_key: ivm_private_hybrid_recipient_public_key_v1(&view_secrets[2])?,
                 view_key_authorization: placeholder_view_authorization(
                     manifest.network_id,
                     governed.route,
@@ -2569,6 +2604,7 @@ fn seal_payment(
                 ),
                 encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                     ephemeral_secret: ephemeral_secrets[2],
+                    ml_kem_seed: ml_kem_seeds[2],
                 },
                 note: note_opening(
                     bundle_id,
@@ -7210,16 +7246,22 @@ fn repeat_bundle_private_material_is_reproducible_and_disjoint() {
                 }
             }
             for output_ordinal in 0..3 {
-                let view_secret = private_settlement_leg_private_material(
-                    manifest,
-                    leg,
-                    leg_ordinal,
-                    output_ordinal,
-                    b"output-view-secret",
+                let material = |purpose: &[u8]| {
+                    private_settlement_leg_private_material(
+                        manifest,
+                        leg,
+                        leg_ordinal,
+                        output_ordinal,
+                        purpose,
+                    )
+                };
+                let view_secret = hybrid_view_secret(
+                    material(b"output-view-secret"),
+                    material(b"output-view-kem-seed"),
                 );
-                let view_public = ivm_private_recipient_public_key_v1(&view_secret)
+                let view_public = ivm_private_hybrid_recipient_public_key_v1(&view_secret)
                     .expect("derived view secret is valid");
-                let recipient_id = derive_ivm_private_recipient_id_v1(view_public)
+                let recipient_id = derive_ivm_private_hybrid_recipient_id_v1(&view_public)
                     .expect("derived view public key is valid");
                 assert!(
                     recipient_ids.insert(recipient_id),

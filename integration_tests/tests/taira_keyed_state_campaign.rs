@@ -54,7 +54,7 @@ use time_ironwood::{
 
 /// Current synthetic composition pinned by Core's keyed State activation tests.
 const TIME_IRONWOOD_SELECTION: &str =
-    "b343b344b90f6adf8b93146411a58c0abbd70deb26ec56064bc71be333126591";
+    "f70ef2d4d9076cbcbe14d896c1f028be82703dc6868bf3bb87aee3962c5774d9";
 /// Daemon of the release that follows this one, for the cross-version leg. Its `--check-replay`
 /// must restore the keyed snapshot this network wrote and reproduce the block above it.
 const SUCCESSOR_ENV: &str = "TAIRA_KEYED_STATE_CAMPAIGN_SUCCESSOR_IROHAD";

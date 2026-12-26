@@ -638,8 +638,9 @@ trust_min_score = -20              # drop trust gossip at or below this score
 - `preauth_max_connections_per_ip` caps concurrent accepted-but-unauthenticated
   transports from one canonical source IP (default: 8). One shared reservation
   gate covers TCP and address-validated QUIC, and reserves the source before
-  global capacity. IPv4-mapped IPv6 addresses canonicalise to native IPv4;
-  native IPv6 addresses otherwise remain exact. The reservation is released
+  global capacity. IPv4-mapped IPv6 addresses canonicalise to native IPv4.
+  All other IPv6 addresses of one /64 count as one source, because one customer
+  usually owns the whole /64. The reservation is released
   when authentication completes or the pending connection is cancelled or
   terminated. Operators whose legitimate peers share a NAT may raise the cap,
   but it remains enabled by default. Rejections increment
@@ -948,6 +949,23 @@ plus the `ConfidentialFeatureDigest` containing `vk_set_hash`, `poseidon_params_
 `pedersen_params_id`, and `conf_rules_version`). The encrypted payload is
 length-prefixed with a `u16`, so metadata larger than `65_535` bytes is rejected
 with a deterministic `HandshakeMessageTooLarge` error rather than panicking.
+
+#### After a wrong clock
+
+The replay store for handshake tickets, `network.soranet_handshake.pow.revocation_store_path`,
+never goes back in time. A node that accepted a ticket while its clock was ahead
+therefore refuses every inbound peer until that time is reached, also after a
+restart. It logs that its replay store has seen a much later time than the clock
+shows, and counts it in `soranet_pow_revocation_store_total`. Connections that the
+node dials itself still work. A start with a wrong clock alone does not cause this.
+
+1. Correct the clock, and check that it stays correct.
+2. Stop the node, move the store and its `.lock` file away, and start the node. It
+   creates an empty store.
+
+The empty store does not let anybody use a ticket twice. A ticket is bound to the
+client hello and to the transport certificate of the node, and the node makes a new
+certificate at every start. The restart therefore ends every older ticket.
 
 #### Confidential Capability Outcomes
 

@@ -298,7 +298,8 @@ async fn post_admission_quarantine_survives_restart_with_shared_chunks() {
     let temp = tempfile::tempdir().expect("provider-ingest crash tempdir");
     let root = temp.path().canonicalize().expect("canonical crash tempdir");
     let storage_dir = root.join("storage");
-    std::fs::create_dir(&storage_dir).expect("create storage directory");
+    iroha_fs::PrivateDirectory::open_or_create(&storage_dir)
+        .expect("create private storage directory");
     let network_id = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
         Hash::prehashed([0xA7; 32]),
     ));

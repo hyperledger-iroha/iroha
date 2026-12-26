@@ -41,7 +41,11 @@ qualification and four-validator delivery remain open.
 
 The compiled runtime baseline differs from the [frozen catalog](specs/runtime_baseline_catalog.json).
 The instruction registry omits `soracloud::SetSoracloudRuntimeState` and
-17 instruction layouts differ, including Parliament attempt creation.
+19 instruction layouts differ, including Parliament attempt creation and
+the private settlement instructions `iroha.private_settlement.register_atomic_prepare.v1`
+and `iroha.private_settlement.finalize_atomic_bundle.v1`. The latter two now
+carry suite-tagged committee signatures. Their installed wire IDs remain
+frozen on any root that selected the original encodings.
 The baseline and Parliament candidate selection checks fail. Another
 27 storage positions differ beyond the reviewed
 [fresh-genesis changes](specs/runtime_pq_genesis_storage_layouts.tsv).
@@ -216,7 +220,7 @@ The combined test graph, complete resource funding and original Validate-to-Appl
 custody remain open. Component repairs do not establish one retained execution
 through finality and restart.
 
-The Windows SoraFS Node library passes 1,584 tests with three intentional
+The Windows SoraFS Node library passes 1,607 tests with three intentional
 ignores. Concurrent initialization retries transient metadata inspection
 on the same directory handle. The Node CLI passes 22 tests and the pin
 workflows pass 17. The SORA CARS release case still needs its distribution
@@ -265,11 +269,16 @@ validators retained the same signed transaction across restart and replay.
 In a separate run one validator rejoined from genesis after the other three
 committed and caught up to the same tip. All four release programs build.
 The Taira launcher requires Unix descriptor custody and refuses to run on
-Windows. The Windows daemon passes the four-peer beacon profile and commits
-the real SCCP keeper heartbeat. The SCCP anchor run still times out with a
-queued transaction. Snapshot replacement preserves open readers. The full
-MSVC workspace run reports failures, including snapshot wire and ABI
-checks, Core State preparation, CLI workflows and integration suites.
+Windows. The Windows daemon passes the four-peer beacon profile. Four
+validators committed the real SCCP heartbeat, sealed the anchor at height
+4,097 and applied the prior-generation forgery penalty at height 4,101.
+In the separate disjoint-committee test both lanes applied height 1, but
+the global chain did not merge the paid work before its expiry.
+Snapshot replacement preserves open readers. The
+full MSVC workspace run on the frozen December candidate finished with
+76 failed targets, including deployment, Core and Torii. Managed profiles
+now preserve Windows drive path spelling, but private-root decode accounting
+and complete deployment qualification remain open.
 The native Windows and Linux source manifests agree on the clean base
 commit. Windows now meets the native build memory and disk requirements.
 The reviewed release source digest has drifted. Authenticated packaging,
@@ -530,7 +539,12 @@ keeps replay bytes in a distinct instruction and session table. Its governed
 cutover and retained-store recovery still need qualification on this candidate.
 The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
 records seven changed World values for staking and validator epochs.
-It provides no migration authority for retained State. The
+All seven matched on `c0b26a3652`. The release guards also found 16 key and
+nine value changes across the 460 pinned storage positions, plus 12 changed
+instruction layouts under unchanged wire IDs out of 410. Each additional
+change reaches `SccpNetworkV1`, which gained `TonTestnetKusd` in `8adbe634ed`.
+These changes require [protocol review](specs/runtime_upgrades.md#release-additions).
+The inventory provides no migration authority for retained State. The
 [account ID cutover](specs/account_id_commitment.md) does not authorize
 these changes.
 

@@ -296,16 +296,8 @@ fn hold_archive_completion(worker: &mut Worker<'_>, block: &AvailableBody, qc: &
         .unwrap()
         .root()
         .to_owned();
-    #[cfg(not(windows))]
-    let hidden = root.with_extension("temporarily-unavailable");
-    #[cfg(not(windows))]
-    std::fs::rename(&root, &hidden).unwrap();
-    #[cfg(windows)]
-    let unavailable = NativeArchiveUnavailable::new(&root);
+    let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&root);
     let error = worker.commit(block, qc).unwrap_err();
-    #[cfg(not(windows))]
-    std::fs::rename(&hidden, &root).unwrap();
-    #[cfg(windows)]
     unavailable.restore();
     assert!(
         error
@@ -675,12 +667,7 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
     assert_eq!(provider.health_generation().unwrap(), provider_before);
     assert_eq!(reputation.health_generation().unwrap(), reputation_before);
     let root = reputation.root().to_owned();
-    #[cfg(not(windows))]
-    let hidden = root.with_extension("temporarily-unavailable");
-    #[cfg(not(windows))]
-    std::fs::rename(&root, &hidden).unwrap();
-    #[cfg(windows)]
-    let unavailable = NativeArchiveUnavailable::new(&root);
+    let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&root);
     let error = worker.commit(&block, &qc).unwrap_err();
     assert!(
         error
@@ -735,9 +722,6 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
         worker.live.as_ref().unwrap().overlay.is_none(),
         "retry must not acquire another State overlay"
     );
-    #[cfg(not(windows))]
-    std::fs::rename(&hidden, &root).unwrap();
-    #[cfg(windows)]
     unavailable.restore();
     assert_eq!(reputation.health_generation().unwrap(), reputation_before);
     // A new attachment cannot take over the old Queue's committed cleanup.
@@ -860,12 +844,7 @@ fn archive_attachment_captures_exact_tip_once_before_executor_work_and_survives_
     let executor = StateExecutor::spawn(context).unwrap();
     let reputation_root = reputation.root().to_owned();
     let reputation_bounds = reputation.bounds();
-    #[cfg(not(windows))]
-    let hidden_root = reputation_root.with_extension("temporarily-unavailable");
-    #[cfg(not(windows))]
-    std::fs::rename(&reputation_root, &hidden_root).unwrap();
-    #[cfg(windows)]
-    let unavailable = NativeArchiveUnavailable::new(&reputation_root);
+    let unavailable = crate::unit_test_support::archive::UnavailableArchive::new(&reputation_root);
     assert!(
         executor
             .attach_finalized_archives(archives.clone())
@@ -874,9 +853,6 @@ fn archive_attachment_captures_exact_tip_once_before_executor_work_and_survives_
     let provider_generation = provider.health_generation().unwrap();
     assert_eq!(provider_generation, 1);
     assert_eq!(chain.state().view().height(), 1);
-    #[cfg(not(windows))]
-    std::fs::rename(&hidden_root, &reputation_root).unwrap();
-    #[cfg(windows)]
     unavailable.restore();
     executor
         .attach_finalized_archives(archives.clone())
@@ -1462,95 +1438,6 @@ fn binding_refuses_unpublished_execution_and_captures_the_published_tip_case() {
 }
 
 #[cfg(windows)]
-struct NativeArchiveUnavailable {
-    path: std::path::PathBuf,
-    identity: iroha_fs::FileIdentity,
-    original_acl: Vec<u8>,
-    restored: bool,
-}
-
-#[cfg(windows)]
-impl NativeArchiveUnavailable {
-    fn new(path: &std::path::Path) -> Self {
-        let identity = iroha_fs::FileMetadata::symlink_metadata(path)
-            .unwrap()
-            .identity();
-        let original_acl = native_archive_acl_snapshot(path);
-        let result = std::process::Command::new("icacls.exe")
-            .arg(path)
-            .args(["/grant", "*S-1-1-0:(W)"])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let guard = Self {
-            path: path.to_owned(),
-            identity,
-            original_acl,
-            restored: false,
-        };
-        assert_eq!(
-            iroha_fs::FileMetadata::symlink_metadata(path)
-                .unwrap()
-                .identity(),
-            identity
-        );
-        assert!(
-            iroha_fs::OwnerDirectory::open(path).is_err(),
-            "native fixture must actually revoke safe custody"
-        );
-        guard
-    }
-    fn restore(mut self) {
-        self.restore_inner();
-    }
-    fn restore_inner(&mut self) {
-        if self.restored {
-            return;
-        }
-        let result = std::process::Command::new("icacls.exe")
-            .arg(&self.path)
-            .args(["/remove:g", "*S-1-1-0"])
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(
-            iroha_fs::FileMetadata::symlink_metadata(&self.path)
-                .unwrap()
-                .identity(),
-            self.identity
-        );
-        iroha_fs::OwnerDirectory::open(&self.path)
-            .unwrap()
-            .revalidate()
-            .unwrap();
-        assert_eq!(native_archive_acl_snapshot(&self.path), self.original_acl);
-        self.restored = true;
-    }
-}
-
-#[cfg(windows)]
-impl Drop for NativeArchiveUnavailable {
-    fn drop(&mut self) {
-        if !self.restored {
-            // Best-effort fixture restoration also runs when an assertion unwinds. Explicit
-            // restore above remains the asserted success path and checks original identity.
-            let _ = std::process::Command::new("icacls.exe")
-                .arg(&self.path)
-                .args(["/remove:g", "*S-1-1-0"])
-                .output();
-        }
-    }
-}
-
-#[cfg(windows)]
 fn native_archive_snapshot_bytes(path: &std::path::Path) -> Vec<u8> {
     use std::{
         io::Read as _,
@@ -1597,24 +1484,4 @@ fn native_archive_snapshot_bytes(path: &std::path::Path) -> Vec<u8> {
     );
     parent.revalidate().unwrap();
     bytes
-}
-
-#[cfg(windows)]
-fn native_archive_acl_snapshot(path: &std::path::Path) -> Vec<u8> {
-    let temporary = tempfile::tempdir().unwrap();
-    let output = temporary.path().join("directory-acl.txt");
-    let result = std::process::Command::new("icacls.exe")
-        .arg(path)
-        .arg("/save")
-        .arg(&output)
-        .arg("/q")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(std::fs::metadata(&output).unwrap().len() <= 65536);
-    std::fs::read(output).unwrap()
 }

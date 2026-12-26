@@ -477,8 +477,7 @@ fn private_profiles_stage_and_sign_role_based_restricted_read_bootstrap() {
                 Some(false),
                 "localnet must explicitly preserve disabled embedded SoraFS storage when --sora is applied"
             );
-            let expected_sorafs_dir = fs::canonicalize(&opts.out_dir)
-                .expect("canonical private-profile output directory")
+            let expected_sorafs_dir = generated_root(&opts.out_dir)
                 .join("state")
                 .join(format!("peer{peer_index}"))
                 .join("sorafs");

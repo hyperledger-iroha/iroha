@@ -2523,12 +2523,13 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
         );
         // The ordinary harness installed the base committee on both routes.
         // Before the first block, register the quote keys and pin each route
-        // to the roster bound into this exchange's signed material.
+        // to the roster bound into this exchange's signed material. The catalog names both
+        // committees, so both committees' keys supply their pinned proofs of possession.
         install_private_settlement_authority_fixture(
             &harness.state,
             &fixture.ordinary_receipt.manifest,
             &evidence.authorities,
-            quote,
+            &[base, quote.as_slice()].concat(),
         );
     } else {
         assert_eq!(evidence.authorities.rosters.len(), 1);

@@ -367,7 +367,10 @@ mod tests {
             Ok(0)
         );
         let mut invalid = barrier.clone();
-        invalid.prepares[0].aggregate_signature[0] ^= 1;
+        crate::private_settlement::protocol::corrupt_quorum_signature_for_tests_v1(
+            &mut invalid.prepares[0].quorum_signature,
+            0,
+        );
         assert_eq!(
             store.reconcile_priced_page_v1(2, |_| Ok(Some(invalid.clone()))),
             Err(Error::Corrupt)

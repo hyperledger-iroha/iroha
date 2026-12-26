@@ -189,12 +189,11 @@ under the user profile. An ancestor writable by other users disqualifies
 the running image. The 189 cases passed on a SHA-256-identical copy in the
 user's temporary directory.
 
-The complete Windows Node library passed 1,584 tests with three intentional
+The complete Windows Node library passed 1,607 tests with three intentional
 ignores. The writer test invoked the ignored child probe. The other two
 tests passed separately with checksum-verified Windows Kubo 0.42.0
 for IPNS and signed-head publication, restart and tamper detection.
-Earlier attempts during concurrent builds failed the maximum-object IPFS
-add request. The passing run used the same Node image and time limits.
+The separate Kubo checks used the workspace test profile.
 
 The Windows Node library can reopen a checkpoint while another process
 creates or removes an unrelated directory under the same parent. NTFS
@@ -295,7 +294,7 @@ the planner rejects a lane move that would displace a configured storage
 root, including a directory still awaiting creation below that lane. This
 keeps both the forward operation and rollback bound to the original roots.
 
-The expanded MSVC Core run selected 1,387 tests from 17,016. It passed
+An earlier MSVC Core run selected 1,387 tests from 17,016. It passed
 1,386, including all 117 Kura lane geometry tests, 12 tiered geometry
 tests and eight State completion tests. All 52 stream-token gateway,
 96 finalized provider, 68 finalized reputation and 15 native archive
@@ -387,27 +386,29 @@ same daemon test image passed the full selection with the original
 deadlines, including the 60-second token lifetime. The telemetry library
 passed all 146 tests.
 
-The six MSVC selections below passed the runner's required-name checks.
-The component builds include the Core accounting checks. The service
-tests preceded the final long-path rebuild. Counts exclude reruns and
-the overlapping focused checks.
+All seven groups in the December 25 MSVC build passed the consumer
+runner's required-name and ignore checks. An earlier simultaneous build
+exceeded one Core provider replay deadline. The complete serial run
+passed with the original deadlines. These selections overlap the full
+workspace tests and are counted separately.
 
-| Component | Passed | Ignored |
+| Group | Suites | Passed |
 | --- | ---: | ---: |
-| Core | 1,386 | 1 scale benchmark run separately |
-| Torii | 298 | 0 |
-| Daemon | 131 | 2 child probes |
-| Telemetry | 146 | 0 |
-| SoraFS CLI integration | 86 | 0 |
-| Fetch CLI integration | 11 | 0 |
-| Total | 2,058 | 3 |
+| Core | 1 | 1,415 |
+| CLI | 1 | 325 |
+| Network | 2 | 133 |
+| Services | 3 | 584 |
+| SCCP | 2 | 48 |
+| SDK | 3 | 79 |
+| SoraFS | 11 | 2,843 |
+| Total | 23 | 5,427 |
 
 An earlier run verified that all five cases blocked by error 1314 passed
 under the ordinary test account with Windows Developer Mode enabled.
 The same MSVC test executables ran before and after the setting changed.
 Each NTFS copy retained the original SHA-256 digest.
 
-The expanded consumer runner passed all 74 tests on Windows. It accepts
+The expanded consumer runner passed all 79 tests on Windows. It accepts
 the Rust test harness's expected-panic annotation while still requiring a
 passing result for that case. The Linux run under WSL2 passed 70
 and skipped the NTFS junction and long-path tests. The preflight rejects a
@@ -454,11 +455,11 @@ tests passed. The five-target supply chain check requires three packaged
 programs to pass the Windows smoke test and five on each Unix target.
 All 47 combined manifest and supply chain tests passed under WSL.
 
-The locked x64 MSVC rebuild includes the Core accounting and snapshot,
-SoraNet journal, long-path, Kagami and SCCP keeper fixes.
-Its source was base `0b866d2215` plus the uncommitted
-patch with SHA-256
-`1ac9e63c277aa43ebfe3cdbe044cf864e9b49cb13e3ad1b06edba42196b130fc`.
+The December 25 x64 MSVC rebuild includes the Core, NTFS, Kagami, Torii,
+Kotodama and managed deployment changes on `c0b26a3652`. The 269-file
+build patch has SHA-256
+`4f40eb8bda5ed5008e25efc9a98ef08b2204df5ec0acf2d3cfcdfceb347d4611`.
+The clean-source check rejects this uncommitted patch.
 The commit in the Iroha CLI manifest identifies only the base. The three
 CLI builds used separate Cargo invocations matching the
 [release job](../../.github/workflows/sorafs-cli-release.yml).
@@ -468,24 +469,26 @@ its documented exit code 2 because it requires Unix descriptor custody.
 
 The CLI records fixture paths in its validation output. The packager runs
 from the workspace root with relative inputs so those records omit the
-checkout path. Two runs in each of two NTFS checkouts produced identical
+checkout path. Two packaging runs in each of two NTFS checkouts using
+the same compiled programs produced identical
 archives, manifests and checksums. Verification covered all five Iroha files and
 21 SoraFS payload files, including the embedded Iroha package. All three
 SoraFS package executables passed the clean extraction smoke test.
 
 | Unsigned MSVC package | Archive SHA-256 |
 | --- | --- |
-| Iroha CLI | `9a95604126008ba0aea25e4930badd67b1c93bc5792a9741686d123db5dccc12` |
-| SoraFS CLI | `b6d38efee52847d3e6f7d5ca5fa3a44c5b290d092c1731737ea474e93cba4922` |
+| Iroha CLI | `9eedb2e2ea7275e0517039bd66a9551e86b5b2be5650c3f9099f79859edabd9f` |
+| SoraFS CLI | `8b7f085b848741e4d597225f9c1858a975106bceab4b7a66db28ff4f9f7c7989` |
 
 Every packaged executable matched its build output. The local
-`dist/windows-0b866d22-qualification/rebuild/` directory contains the build patch, source
+`dist/windows-c0b26a36-qualification/final/` directory contains the build patch, source
 hashes, executable inventory and a Python verifier. The authenticated
 release still requires independently trusted tools and a signed aggregate
 manifest.
 
-The staged SoraFS CLI packed the 39,464,852-byte Iroha archive into a CAR
-and built its manifest. Fetch refused a local provider without an advert.
+The staged SoraFS CLI packed the 43,048,310-byte Iroha archive into a CAR
+and built its manifest with an explicit pin retention epoch. Fetch
+refused a local provider without an advert.
 With implicit provider metadata explicitly enabled for this offline check,
 fetch reconstructed the exact archive. Changing one byte in the provider
 caused a chunk digest mismatch and left no destination file. The separate
@@ -494,13 +497,17 @@ SORA CARS website distribution still needs its own package check.
 The Windows release readers check reparse points and retain native
 file identity through validation. Version checks covered 13 packages
 and automation checks covered three workflows. The combined Windows
-selection passed 215 cases and skipped one Unix FIFO case. The Linux
+selection passed 733 cases and 107 subtests. The 12 skips cover one
+Unix FIFO case and 11 physical JavaScript tree checks that require POSIX
+directory descriptors. Windows verifies refusal before opening the tree
+and checks member bounds independently. All 93 JavaScript qualification
+source tests passed under WSL, including the physical checks. The Linux
 packager passed 33 cases on the native WSL filesystem.
 
 The Windows stage verified all 31 payload checksums. Syft 1.44.0 and
-Grype 0.112.0 with the December 16 database reported no high or critical
-findings after updating the EVM tooling's `ws` pin. The source inventory
-contained 2,409 packages and three medium findings, two in `minimatch`
+Grype 0.112.0 with the December 25 database reported no high or critical
+findings. The source inventory
+contained 2,412 packages and three medium findings, two in `minimatch`
 and one in `semver`. The five-package platform scan returned no findings.
 The source scan warned about the unbuilt Swift bridge link and an
 unparseable Swift abseil package URL. The Windows stage supplies no
@@ -513,6 +520,14 @@ transport still requires Unix peer credentials. A separate native bridge
 run passed 354 KAGEMUSHA wallet tests with two ignores. The Windows checks
 require the sharing violation on attempted replacement of a retained root
 and detect replacement of an observed file with identical content.
+
+Windows replay accounts for all hard links to a reused tiered leaf before
+copying its bytes. The names must match the same segment and filename in
+distinct published generations under the store's `tiered_state` and
+`da_wsv_snapshots` directories. Each destination has its own private file.
+The replay tests reject unrelated or changing aliases and retain single-link
+checks on journals. The filesystem suite passed 322 unit tests and the
+separate admitted-read test.
 
 Kagami generated four distinct configurations for one loopback network.
 All passed offline admission. On a 69-code-unit temporary root, the
@@ -533,7 +548,8 @@ operation and authenticated release admission remain separate gates.
 
 The four-peer profile target passed all 21 tests with the rebuilt launcher
 and Kagami. It installs a predealt beacon without restarting the validators
-and checks the stopped stores. The Windows child environment supplies the
+and checks the stopped stores. All four reported the same block hash at
+height 65. The Windows child environment supplies the
 private temporary directory for offline validation and the native Windows
 directory for Winsock. Kagami admits fresh and matching owner-private genesis
 identities and rejects explicit identity replacement. The eight focused
@@ -542,22 +558,51 @@ key and identity checks passed.
 The Windows snapshot writer publishes `current` through a retained
 same-directory stage. On NTFS a reader can still read the old pointer after
 replacement. The repeated-publication and checkpoint floor cases pass.
-The snapshot ABI and wire reference still fails in the broader Core suite.
+The snapshot ABI and wire reference passes on `c0b26a3652`. Separate
+release guards found 12 changed instruction layouts and 25 unexpected
+storage layouts, all reaching `SccpNetworkV1`. The frozen inventories
+remain unchanged pending [protocol review](../../specs/runtime_upgrades.md#release-additions).
 
 Windows now starts the SCCP keeper with a protected, single-link key.
-All 38 keeper tests passed. Two four-validator runs with the rebuilt daemon
-committed a keepalive at height 3 after the mandatory one-hour interval and
-verified the successor certificate. Neither completed the signed metadata
-prefix through height 4,097. The last observation in the workspace run
-was height 3,424 before a host suspension. A separate run of the same test
-binary reached height 976 before an admission remained queued through its
-confirmation deadline. Full anchor and prior-generation forgery qualification
-remain open.
+All 38 keeper tests passed. On the December 23 workspace candidate
+(`c0b26a3652`, patch `f5619e7bb6f0`), all 22 SCCP lane tests passed.
+The four-validator run observed the mandatory one-hour heartbeat and its
+successor, sealed the signed metadata prefix through height 4,097 and
+verified the prior-generation forgery penalty at height 4,101.
 
-The native source-delivery helper passed eight tests. The five delivery suites
-using that executable and Windows CPython 3.12.10 passed 89 tests, including
-the NTFS junction and pre-import tree checks. The manifest and source keeper
-suites passed 115 tests and skipped 22 platform-specific cases. On NTFS,
+The isolated paid disjoint-committee case failed before stopping a committee.
+All 12 peers reported both lanes at applied height 1 and the global setup
+blocks through height 3. In views 5 through 9 the proposer selected a merge
+for global height 4. No peer applied that block. Both merge frontiers stayed
+at zero through the 120-second observation window. The campaign still
+needs a successful merge and restart.
+
+The full `cargo test --locked --workspace --no-fail-fast` run on MSVC
+Rust 1.99.1 reached the end of the documentation tests and exited 101.
+Its 525 test executables and 125 documentation targets reported 76,415
+passes, 1,725 failures and 1,098 ignores. Cargo reported 76 failed targets.
+These totals exclude 14 nested child results already counted by their
+parents. The workspace used base `0b866d2215` with a separate 257-file
+patch (`23d5393f73de610b82bf2e7924dcd3c22bf0f0b4daa4e4ff5ae1ced884d2e54c`)
+and the December 17 network programs. Host suspensions affected some live
+tests. The redirected monitor child required a timeout.
+
+Separate checks on the workspace test images passed seven required Intel
+instruction tests, including a 462-block SHA-NI receipt, and both isolated
+Kubo publication tests. The monitor now checks both streams before entering
+raw mode. Its follow-up passed 67 tests with one benchmark ignored. Managed
+generation and reopening use the same private directory spelling, including
+the distinction between ordinary and verbatim Windows drive roots. Nine of
+ten focused deployment checks passed. Private-root reopening proceeded to a
+later decode-budget assertion that still failed. Across the deployment
+library and isolated reruns, 1,181 cases passed, 98 failed, eight were
+ignored and two provider-ingest projection tests timed out. The 64-body
+history test failed at body 15 during unsigned request retention. Follow-up
+runs do not replace the full-run results.
+
+The native source-delivery helper passed eight tests. The delivery suites
+using Windows CPython 3.12.10 passed 304 tests and skipped 22 platform-specific
+cases. The process supervision suite passed 122 tests. On NTFS,
 opening a newly populated directory for the first time can deliver a pending
 last-write notification. For a known path list the keeper retains those
 directories before arming the watches. It revalidates the same handles and

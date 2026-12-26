@@ -29252,7 +29252,12 @@ fn iso_outbox_validation_error(message: impl Into<String>) -> Error {
     ))
 }
 fn xml_timestamp(time: SystemTime) -> String {
-    OffsetDateTime::from(time)
+    // The ISO 20022 reader admits at most six fractional digits. NTFS and
+    // system clocks can expose finer ticks. Truncate without rounding forward.
+    let timestamp = OffsetDateTime::from(time);
+    timestamp
+        .replace_microsecond(timestamp.microsecond())
+        .expect("a timestamp's own microsecond is in range")
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
@@ -36401,8 +36406,6 @@ pub struct ToriiRuntimeDeps {
     build_identity: iroha_core::release_identity::BuildIdentity,
     telemetry: routing::MaybeTelemetry,
     #[cfg(feature = "app_api")]
-    ml_dsa_consensus: bool,
-    #[cfg(feature = "app_api")]
     private_settlement_availability_signer:
         Option<Arc<iroha_core::private_settlement::PrivateSettlementAvailabilitySignerV1>>,
     #[cfg(feature = "app_api")]
@@ -36536,8 +36539,6 @@ impl ToriiRuntimeDeps {
             build_identity,
             telemetry,
             #[cfg(feature = "app_api")]
-            ml_dsa_consensus: false,
-            #[cfg(feature = "app_api")]
             private_settlement_availability_signer: None,
             #[cfg(feature = "app_api")]
             private_settlement_phase_signer: None,
@@ -36636,17 +36637,7 @@ impl ToriiRuntimeDeps {
     fn into_emergency_fast(self) -> Self {
         Self::new(self.build_identity, self.telemetry)
     }
-    /// Select native ML-DSA consensus. BLS-only atomic private sidecars
-    /// are unavailable in this profile. The strict store and signer checks
-    /// for deployments of the private sidecar protocol are unchanged.
-    #[cfg(feature = "app_api")]
-    #[must_use]
-    pub fn with_ml_dsa_consensus(mut self) -> Self {
-        self.ml_dsa_consensus = true;
-        self
-    }
-
-    /// Attach the node-owned bounded BLS signer for private-settlement DA shares.
+    /// Attach the node-owned bounded committee signer for private-settlement DA shares.
     ///
     /// The capability exposes only fsync-after-store availability signing and
     /// never returns its retained private key.
@@ -36659,7 +36650,7 @@ impl ToriiRuntimeDeps {
         self.private_settlement_availability_signer = Some(signer);
         self
     }
-    /// Attach the node-owned bounded BLS signer for private-settlement phases.
+    /// Attach the node-owned bounded committee signer for private-settlement phases.
     ///
     /// The capability signs Prepare only after complete verification and
     /// durable staging, and signs Commit only after the exact complete barrier
@@ -41584,7 +41575,7 @@ ingress,
         let private_settlement_runtime = private_settlement::PrivateSettlementToriiRuntimeV1::open(
             state.as_ref(),
             &(kura.store_root()),
-            emergency_fast || runtime_deps.ml_dsa_consensus,
+            emergency_fast,
             runtime_deps.private_settlement_availability_signer.clone(),
             runtime_deps.private_settlement_phase_signer.clone(),
         )

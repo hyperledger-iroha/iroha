@@ -1,13 +1,15 @@
 # Storage evidence for a fresh genesis with the PQ beacon
 
-The [seven recorded changes](runtime_pq_genesis_storage_layouts.tsv) apply to
+The [34 recorded changes](runtime_pq_genesis_storage_layouts.tsv) apply to
 the first release on an empty State. The [original local
 capture](runtime_baseline_storage_layouts.tsv) from `f6b3044dd2` stays intact.
 The [Core test](../crates/iroha_core/src/state/authority_registry/storage_layout.rs)
 pins its SHA-256 and checks the same 460 ordered positions and declared codecs.
-All keys and 453 of the 460 positions retain their exact structural digests.
-For each changed value, the test compares both digests and the complete list
-of reachable changed Rust types against the separate evidence file.
+426 positions retain their exact structural digests. The changes cover 18
+values and the keys of 16 SCCP tables. For each changed value, the test
+compares both digests and the complete list of reachable changed Rust types
+against the separate evidence file. It accepts no changed key, so the 16 SCCP
+keys still need a reviewed rule.
 
 | World value | Change in its recursive schema |
 | --- | --- |
@@ -18,6 +20,10 @@ of reachable changed Rust types against the separate evidence file.
 | `sumeragi_amx` | A foreign committee tracker stores current and prior epoch contexts. |
 | `sumeragi_amx_participant` | The global tracker and retained decision contexts reach the beacon binding. |
 | `validator_committee_transitions` | The outcome reaches the beacon binding. The transition also stores `pq_readiness`, the signed target seat proofs. |
+| `sccp_*` (16 keys, 6 values) | `SccpNetworkV1` admits `TonTestnetKusd`, the Taira KUSD route on TON testnet. The other variants keep their tags. |
+| `triggers.data`, `contract_manifests`, `governance_proposals` | Trigger filters, contract manifests and proposals reach `SccpNetworkV1`. |
+| `soracloud_inrou_replica_runtime` | An observation stores the process and configuration generations it reports. |
+| `soracloud_service_deployments` | The service lease status no longer admits `Suspended`. |
 
 The installed `game_sessions` layout retains the original two-field
 `SignedGameCheckpointV1`. The [Stock release addition](runtime_upgrades.md#release-additions)

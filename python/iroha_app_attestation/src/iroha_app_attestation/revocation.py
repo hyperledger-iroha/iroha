@@ -21,7 +21,6 @@ Serving never creates custody; initialization is an explicit operator installati
 from __future__ import annotations
 
 import base64
-import fcntl
 import hashlib
 import http.client
 import json
@@ -321,6 +320,15 @@ class OperatorDenylistCustody:
     """
 
     def __init__(self, directory: Path, directory_fd: int) -> None:
+        # Packet parsing is portable. Denylist custody always needs a real flock,
+        # including when a caller only intends to read the active record.
+        try:
+            import fcntl
+        except ImportError:
+            raise RevocationUnavailable("operator denylist custody requires fcntl.flock") from None
+        if not callable(getattr(fcntl, "flock", None)):
+            raise RevocationUnavailable("operator denylist custody requires fcntl.flock")
+        self._fcntl = fcntl
         self.directory, self.directory_fd = directory, directory_fd
 
     def _require_directory(self) -> None:
@@ -416,7 +424,7 @@ class OperatorDenylistCustody:
         """Explicit installation of the first authenticated denylist; never a serving path."""
         denylist = parse_operator_denylist(original)
         self._require_directory()
-        fcntl.flock(self.directory_fd, fcntl.LOCK_EX)
+        self._fcntl.flock(self.directory_fd, self._fcntl.LOCK_EX)
         try:
             try:
                 os.stat(DENYLIST_CUSTODY, dir_fd=self.directory_fd, follow_symlinks=False)
@@ -426,7 +434,7 @@ class OperatorDenylistCustody:
                 raise FileExistsError("operator denylist custody already exists")
             require(self.active() == denylist, "operator denylist custody differs after write")
         finally:
-            fcntl.flock(self.directory_fd, fcntl.LOCK_UN)
+            self._fcntl.flock(self.directory_fd, self._fcntl.LOCK_UN)
         return denylist
 
     def offer(self, candidate: bytes) -> str:
@@ -441,7 +449,7 @@ class OperatorDenylistCustody:
         except AttestationRejected as error:
             raise DenylistUpdateRejected("malformed operator denylist candidate") from error
         self._require_directory()
-        fcntl.flock(self.directory_fd, fcntl.LOCK_EX)
+        self._fcntl.flock(self.directory_fd, self._fcntl.LOCK_EX)
         try:
             active = self.active()
             if denylist.sequence == active.sequence:
@@ -453,7 +461,7 @@ class OperatorDenylistCustody:
             self._write(denylist, create=False)
             require(self.active() == denylist, "operator denylist custody differs after write")
         finally:
-            fcntl.flock(self.directory_fd, fcntl.LOCK_UN)
+            self._fcntl.flock(self.directory_fd, self._fcntl.LOCK_UN)
         return "accepted"
 
 

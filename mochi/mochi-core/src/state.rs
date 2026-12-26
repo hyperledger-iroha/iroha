@@ -1214,18 +1214,28 @@ mod tests {
                 .header("content-type", "application/json")
                 .body(r#"{"items": [], "next_cursor": null}"#);
         });
-        let stopped = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}/", listener.local_addr().unwrap())
-        };
+        // A connect to an unused port can outlast the per-reader timeout on
+        // Windows. Accept and disconnect to exercise an immediate transport
+        // failure independently of the silent validator.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let disconnecting = format!("http://{}/", listener.local_addr().unwrap());
         let readers = [
             reader(&answering.url("/")),
             reader(&fresh.url("/")),
             reader(&silent.url("/")),
-            reader(&stopped),
+            reader(&disconnecting),
         ];
         let started = std::time::Instant::now();
-        let tips = newest_blocks(&readers, Duration::from_millis(300)).await;
+        let (tips, ()) = tokio::join!(
+            newest_blocks(&readers, Duration::from_millis(300)),
+            async move {
+                let (socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("fourth validator was contacted")
+                    .unwrap();
+                drop(socket);
+            }
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "validators are read concurrently and a silent one is cut off"

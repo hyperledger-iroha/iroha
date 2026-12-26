@@ -374,6 +374,7 @@ impl NetworkBuilder {
             env,
             peers,
             committee_validators: Vec::new(),
+            unlisted_committee_validators: false,
             observers: Vec::new(),
             observer_advertised_p2p_addresses: HashMap::new(),
             observer_slow_reader_relays: None,

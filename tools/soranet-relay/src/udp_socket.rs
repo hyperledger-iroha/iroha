@@ -20,7 +20,7 @@ use tracing::warn;
 ///
 /// The send buffer keeps its default size. Quinn waits while it is full, so nothing is lost, and a
 /// larger one would only hide a path that is too slow.
-const BUFFER_BYTES: usize = 8 * 1_024 * 1_024;
+pub(crate) const BUFFER_BYTES: usize = 8 * 1_024 * 1_024;
 
 /// Open a QUIC listener at `address`.
 pub(crate) fn listen(config: ServerConfig, address: SocketAddr) -> io::Result<Endpoint> {
@@ -37,7 +37,7 @@ pub(crate) fn bind(address: SocketAddr) -> io::Result<UdpSocket> {
     enlarge(size()?, |bytes| {
         options.set_recv_buffer_size(UdpSockRef::from(&socket), bytes)
     });
-    let receive_bytes = granted(size()?);
+    let receive_bytes = receive_buffer(&socket)?;
     if receive_bytes < BUFFER_BYTES {
         warn!(
             receive_bytes,
@@ -47,6 +47,13 @@ pub(crate) fn bind(address: SocketAddr) -> io::Result<UdpSocket> {
         );
     }
     Ok(socket)
+}
+
+/// Size of the receive buffer that the system grants to `socket`.
+pub(crate) fn receive_buffer(socket: &UdpSocket) -> io::Result<usize> {
+    UdpSocketState::new(UdpSockRef::from(socket))?
+        .recv_buffer_size(UdpSockRef::from(socket))
+        .map(granted)
 }
 
 /// Request [`BUFFER_BYTES`]. Linux grants what it allows, other systems may refuse a large request.
@@ -91,6 +98,9 @@ mod tests {
         let listener = held(&bind(address).expect("listener"));
         assert!(ordinary > 0);
         assert!(listener > ordinary, "{listener} and {ordinary} packets");
+        let size =
+            |socket: io::Result<UdpSocket>| receive_buffer(&socket.expect("socket")).expect("size");
+        assert!(size(bind(address)) > size(UdpSocket::bind(address)));
     }
 
     #[test]

@@ -846,6 +846,10 @@ mod tests {
     use expect_test::expect;
     use std::io::Write;
     use tempfile::NamedTempFile;
+    fn json_path(file: &NamedTempFile) -> String {
+        norito::json::to_json(file.path().to_str().expect("UTF-8 fixture path"))
+            .expect("encode a JSON path string")
+    }
     fn write_config(contents: &str) -> NamedTempFile {
         let mut file = NamedTempFile::new().expect("temp file");
         file.write_all(contents.as_bytes()).expect("write config");
@@ -864,7 +868,7 @@ mod tests {
     {{
       "kind": "file",
       "value": {{
-        "path": "{}",
+        "path": {},
         "expected_blake3_hex": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
       }}
     }}
@@ -873,7 +877,7 @@ mod tests {
     {{
       "kind": "file",
       "value": {{
-        "path": "{}",
+        "path": {},
         "expected_blake3_hex": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
       }}
     }}
@@ -902,8 +906,8 @@ mod tests {
   ],
   "sync_interval_secs": 45
 }}"#,
-            temp_bundle.path().display(),
-            temp_rad.path().display()
+            json_path(&temp_bundle),
+            json_path(&temp_rad)
         );
         let without_tls = config_json.replace(
             r#""dot_tls": {"cert_path": "tls/dot.der", "key_path": "/run/secrets/soradns-dot.key"},"#,
@@ -916,6 +920,10 @@ mod tests {
         let file = write_config(&config_json);
         let config = ResolverConfig::load_from_path(file.path()).expect("config loads");
         assert_eq!(config.resolver_id, "resolver.sora.test");
+        let BundleSource::File { path, .. } = &config.bundle_sources()[0];
+        assert_eq!(path, temp_bundle.path());
+        let RadSource::File { path, .. } = &config.rad_sources()[0];
+        assert_eq!(path, temp_rad.path());
         assert_eq!(config.region, "global");
         assert_eq!(config.doh_listen.len(), 1);
         assert_eq!(config.dot_listen.len(), 1);
@@ -942,12 +950,12 @@ mod tests {
             r#"{{
   "resolver_id": "resolver.sora.test",
   "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "bundle_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "rad_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
   "event_log_path": "resolver.log"
 }}"#,
-            temp_bundle.path().display(),
-            temp_rad.path().display()
+            json_path(&temp_bundle),
+            json_path(&temp_rad)
         );
         let file = write_config(&config_json);
         let error = ResolverConfig::load_from_path(file.path())
@@ -962,12 +970,12 @@ mod tests {
             r#"{{
   "resolver_id": "resolver.sora.test",
   "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "bundle_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "rad_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
   "doq_listen": ["0.0.0.0:8853"]
 }}"#,
-            temp_bundle.path().display(),
-            temp_rad.path().display()
+            json_path(&temp_bundle),
+            json_path(&temp_rad)
         );
         let file = write_config(&config_json);
         let error = ResolverConfig::load_from_path(file.path())
@@ -986,12 +994,12 @@ mod tests {
                 r#"{{
   "resolver_id":"resolver.sora.test",
   "region":"global",
-  "bundle_sources":[{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
-  "rad_sources":[{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "bundle_sources":[{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "rad_sources":[{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
   {listener}
 }}"#,
-                temp_bundle.path().display(),
-                temp_rad.path().display(),
+                json_path(&temp_bundle),
+                json_path(&temp_rad),
             );
             let file = write_config(&config_json);
             let error = ResolverConfig::load_from_path(file.path())
@@ -1007,12 +1015,12 @@ mod tests {
             r#"{{
   "resolver_id":"resolver.sora.test",
   "region":"global",
-  "bundle_sources":[{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
-  "rad_sources":[{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "bundle_sources":[{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "rad_sources":[{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
   REPLACEMENT
 }}"#,
-            temp_bundle.path().display(),
-            temp_rad.path().display(),
+            json_path(&temp_bundle),
+            json_path(&temp_rad),
         );
         for replacement in [
             r#""event_listen":"127.0.0.1:9000""#,
@@ -1129,11 +1137,11 @@ mod tests {
             r#"{{
   "resolver_id": "resolver.default",
   "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}]
+  "bundle_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "rad_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}]
 }}"#,
-            temp_bundle.path().display(),
-            temp_rad.path().display()
+            json_path(&temp_bundle),
+            json_path(&temp_rad)
         );
         let file = write_config(&config_json);
         let config = ResolverConfig::load_from_path(file.path()).expect("config loads");
@@ -1150,12 +1158,12 @@ mod tests {
             r#"{{
   "resolver_id": "resolver.zero",
   "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "bundle_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "rad_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
   "sync_interval_secs": 0
 }}"#,
-            temp_bundle.path().display(),
-            temp_rad.path().display()
+            json_path(&temp_bundle),
+            json_path(&temp_rad)
         );
         let file = write_config(&config_json);
         let err = ResolverConfig::load_from_path(file.path()).expect_err("should fail");
@@ -1169,11 +1177,11 @@ mod tests {
             r#"{{
   "resolver_id": "resolver.override",
   "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}]
+  "bundle_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "rad_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}]
 }}"#,
-            temp_bundle.path().display(),
-            temp_rad.path().display()
+            json_path(&temp_bundle),
+            json_path(&temp_rad)
         );
         let file = write_config(&config_json);
         let mut config = ResolverConfig::load_from_path(file.path()).expect("config loads");
@@ -1190,11 +1198,11 @@ mod tests {
             r#"{{
   "resolver_id": "resolver.override.zero",
   "region": "global",
-  "bundle_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
-  "rad_sources": [{{"kind":"file","value":{{"path":"{}","expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}]
+  "bundle_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}],
+  "rad_sources": [{{"kind":"file","value":{{"path":{},"expected_blake3_hex":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"}}}}]
 }}"#,
-            temp_bundle.path().display(),
-            temp_rad.path().display()
+            json_path(&temp_bundle),
+            json_path(&temp_rad)
         );
         let file = write_config(&config_json);
         let mut config = ResolverConfig::load_from_path(file.path()).expect("config loads");

@@ -123,23 +123,26 @@ pub(super) fn chain_with_seeds(
         .collect();
     (CertifiedTestChain::from_prepared(prepared).unwrap(), seeds)
 }
-fn inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+
+/// Every file under `root` with its exact bytes, including live empty lock files.
+pub(super) fn inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in std::fs::read_dir(directory).unwrap() {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_dir() {
                 visit(root, &entry.path(), files);
             } else if entry.file_type().unwrap().is_file() {
-                let relative = entry.path().strip_prefix(root).unwrap().to_path_buf();
-                // Windows applies the live Kura lock even to a read at EOF. Prove the
-                // root lock is empty and keep its exact entry in the inventory.
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                let metadata = iroha_fs::FileMetadata::symlink_metadata(&path).unwrap();
                 #[cfg(windows)]
                 if relative == Path::new(crate::kura::STORE_ROOT_LOCK_FILE_NAME) {
-                    assert_eq!(entry.metadata().unwrap().len(), 0);
-                    files.insert(relative, Vec::new());
-                    continue;
+                    assert_eq!(metadata.len(), 0);
                 }
-                files.insert(relative, std::fs::read(entry.path()).unwrap());
+                files.insert(
+                    relative,
+                    crate::unit_test_support::read_fixture_extent(&path, &metadata),
+                );
             }
         }
     }
@@ -389,6 +392,7 @@ fn isolated_pq_replay_reads_only_public_evidence_across_the_boundary() {
         assert!(input.remove_private(beacon_name(2)).unwrap());
         assert!(archive.read_optional(beacon_name(2), 1).unwrap().is_none());
         let original = inventory(home.path());
+        assert!(original[Path::new("custody/operator.lock")].is_empty());
         let deadline = Instant::now() + Duration::from_secs(120);
         let target = native(&chain, 2);
         let mut isolated = seed.begin(&target, deadline).unwrap();
