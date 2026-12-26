@@ -37,7 +37,7 @@ expectations.
 |---------|----------|-----------|---------|
 | Welcome & objectives | 5 min | LLM | Goals, roadmap tie-ins, success criteria |
 | Policy & schema diff deep dive | 15 min | Mei Nakamura | Signal inventory, authority hashing, device/profile buckets, override guardrails |
-| Runbook + override workflow | 15 min | Elias Ortega | Support playbook walkthrough, Norito override ledger, escalation flow |
+| Runbook + override workflow | 15 min | Elias Ortega | Support playbook walkthrough, local JSON override ledger, escalation flow |
 | Dashboards & exporter health | 10 min | Mei Nakamura | `dashboards/mobile_parity.swift`, exporter status metrics, salt rotation alerts |
 | Chaos/lab rehearsal | 10 min | LLM | Scenario sampling from `readiness/labs/swift_telemetry_lab_01.md`, validation artefacts |
 | Knowledge check & Q&A | 5 min | Elias Ortega | Quiz instructions, feedback form, logistics |
@@ -73,7 +73,7 @@ expectations.
 | Authority identifiers | Plain Torii authorities logged in spans and metrics. | Blake2b-256 hash salted via `iroha_config.telemetry.redaction_salt`; salt rotates quarterly with override audit hooks. | Demo `swift.torii.http.request` vs `torii.http.request` records using schema diff JSON (`dashboards/data/swift_schema.sample.json`). |
 | Connect aliases & sessions | Rust nodes do not hash Connect session metadata. | `session_alias_hash` + `torii_domain_hash` emitted; alias secrets stored only in Norito overrides. | Show `swift.connect.session_event` entries and reference §“Connect telemetry” in `telemetry_redaction.md`. |
 | Device/profile metadata | Rust exports raw model identifiers. | Buckets (`simulator`, `iphone_small`, `iphone_large`, `ipad`, `mac_catalyst`) with SDK major version only. | Cite device profile mapping in `specs/sdk/mobile_device_profile_alignment.md` and screenshots captured during Lab Scenario C. |
-| Overrides & redaction failures | Rust lacks override ledger. | Overrides Norito-signed via `scripts/swift_status_export.py telemetry-override …`; failures recorded as `swift.telemetry.redaction.failure`. | Walk through override log sample + support playbook guidance. |
+| Overrides & redaction failures | Rust lacks override ledger. | `scripts/swift_status_export.py telemetry-override` records creation and revocation in a local JSON ledger. The collector counts active entries. | Walk through override log sample + support playbook guidance. |
 | Ambiguous submission telemetry | Rust nodes expose pipeline status by transaction hash. | `swift.torii.http.ambiguous` records a truncated hash for one-shot outcome reconciliation; pipeline bodies are never retried or automatically queued. | Run Scenario D to show the ambiguous event followed by a hash/status resolution and no second POST. |
 
 ## Lab Rehearsal Plan
@@ -82,9 +82,9 @@ Lab scenarios reuse `specs/sdk/swift/telemetry_chaos_checklist.md`; the
 Swift-specific instructions live in
 `specs/sdk/swift/readiness/labs/swift_telemetry_lab_01.md`.
 
-1. **Scenario A — Salt drift injection:** Use
-   `scripts/swift_collect_redaction_status.py --inject-drift` to trigger alerts,
-   verify dashboards recover after salt roll.
+1. **Scenario A — Salt drift injection:** Backdate `last_rotation` in a scratch
+   salt status file and run `python3 scripts/swift_collect_redaction_status.py
+   --salt-config "$SALT_COPY"`. Repeat with the current timestamp to check recovery.
 2. **Scenario B — Override workflow:** Create/revoke overrides via
    `scripts/swift_status_export.py telemetry-override create …` and audit the log
    entries plus exporter counters.
@@ -101,8 +101,9 @@ Swift-specific instructions live in
 
 - Exporter health, salt gauges, override counts: `dashboards/mobile_parity.swift`
   (telemetry block) and `dashboards/mobile_ci.swift`.
-- Weekly digest + Slack update: `ci/swift_status_export.sh` calling
-  `scripts/swift_status_export.py telemetry`.
+- `ci/swift_status_export.sh` calls `scripts/swift_status_export.py` with
+  `--parity` and `--ci` to produce the weekly Markdown digest and JSON summary.
+  It also sends a preview when a Slack webhook is configured.
 - Schema diffs: `scripts/telemetry/run_schema_diff.sh` (reuse Android helper) ↔
   JSON stored in `dashboards/data/swift_schema.sample.json`.
 - Incident artefacts: archive logs/screenshots in

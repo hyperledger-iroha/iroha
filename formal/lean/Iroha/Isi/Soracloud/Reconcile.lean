@@ -84,13 +84,24 @@ def Host.supports (h : Host) (b : Bundle) (u : Usage) (now : Nat) : Option (Opti
 
 def Bundle.allows (b : Bundle) (a : AccountId) (peer : Nat) : Bool := b.targets.contains (a, peer)
 
-/-- Explicit withdrawals retain their signing time under either owner. For all other adverts the
-original owner prunes expired and unbound hosts. The adopted owner retains their signing time. -/
+/-- After selection succeeds, both rules retain withdrawals up to the watermark deadline.
+Only the governed owner extends this to expired adverts and hosts that lost their peer. -/
 def Env.keepAdvert (e : Env) (h : Host) : Bool :=
-  if e.inrouWatermarks == some true || h.withdrawn then !h.lapsed e.nowMs
+  if e.inrouWatermarks = some true ∨ h.withdrawn = true then !h.lapsed e.nowMs
   else h.canHost e.nowMs && e.peerBound h.validator h.peer
 
-/-- Retained unbound hosts are withdrawn. Withdrawing an already ended row is idempotent. -/
+theorem Env.keepAdvert_live {e : Env} {h : Host} (hc : h.canHost e.nowMs = true)
+    (hb : e.peerBound h.validator h.peer = true) : e.keepAdvert h = true := by
+  have hv := hc
+  simp only [Host.canHost, Bool.and_eq_true] at hv
+  have hl := Host.active_unlapsed hv.1 hv.2
+  unfold Env.keepAdvert
+  split
+  · simp [hl]
+  · simp [hc, hb]
+
+/-- A retained host without a peer binding is withdrawn. Withdrawing an already withdrawn
+row preserves its signing time and its heartbeat expiry. -/
 def State.sweptHosts (s : State) : List Host :=
   (s.inrou.hosts.filter s.env.keepAdvert).map fun h =>
     if s.env.peerBound h.validator h.peer = true then h else h.withdraw
@@ -271,14 +282,14 @@ def keepRuntime (rs : List PlacementRecord) (old : Nat × Nat × Nat → Option 
         r.peer == p.peer && r.isa == p.isa
 
 /-- `reconcile_inrou_service_placements`. -/
-def State.reconcile (s : State) : Option State :=
-  if s.env.inrouWatermarks.isNone then none else do
-    let cs ← s.contexts
-    let reserved ← reserveAll cs (fun _ => {})
-    let rs ← s.placeAll reserved cs reserved
-    if rs.all (·.valid) then
-      some { s with inrou := { hosts := s.sweptHosts, placements := lookupRecord rs
-                               runtime := keepRuntime rs s.inrou.runtime } }
-    else none
+def State.reconcile (s : State) : Option State := do
+  let _ ← s.env.inrouWatermarks
+  let cs ← s.contexts
+  let reserved ← reserveAll cs (fun _ => {})
+  let rs ← s.placeAll reserved cs reserved
+  if rs.all (·.valid) then
+    some { s with inrou := { hosts := s.sweptHosts, placements := lookupRecord rs
+                             runtime := keepRuntime rs s.inrou.runtime } }
+  else none
 
 end Iroha.Isi.Soracloud

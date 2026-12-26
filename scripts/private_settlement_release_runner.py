@@ -5557,15 +5557,11 @@ def validate_leakage_response(
         raw_capture = by_surface["restricted_packet_source"][0]
         with tempfile.TemporaryDirectory(prefix="aps-capture-replay-") as temporary:
             replay_root = Path(temporary)
-            raw_replayed_counts = capture_split.packet_count_claims(
-                capture_split.split_capture(
-                    raw_capture,
-                    replay_root,
-                    groups,
-                    expected_source_packets=replayed_tcpdump_statistics[
-                        "captured_packets"
-                    ],
-                )
+            raw_replayed_counts = capture_split.split_capture(
+                raw_capture,
+                replay_root,
+                groups,
+                expected_source_packets=replayed_tcpdump_statistics["captured_packets"],
             )
             replayed_bindings = {
                 name: file_binding(replay_root / relative)

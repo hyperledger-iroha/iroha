@@ -6,6 +6,7 @@ mod decimal_domains;
 mod ledger;
 mod lists;
 mod pages;
+mod progress;
 mod upgrade;
 use crate::{
     compiler::CompilerOptions,

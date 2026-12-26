@@ -234,6 +234,7 @@ impl<'block> OutputProposal<'block> {
 
 pub(super) fn output_tree(
     outputs: &[ExecutionOutputV1],
+    mut staging: Option<&mut output_staging::Rows<'_>>,
     schedule: impl FnOnce(&mut (dyn FnMut() + Send)),
 ) -> MerkleTree<ExecutionOutputV1> {
     let mut built = None;
@@ -245,8 +246,14 @@ pub(super) fn output_tree(
         // incomplete cache and replays the ordinary serial order on this thread.
         schedule(&mut || {
             if built.is_none() {
+                let rows = staging
+                    .as_deref_mut()
+                    .and_then(|staging| staging.start(outputs));
                 built = MerkleTree::try_from_indexed_leaves(outputs.len(), |index| {
-                    eligible().then(|| payload::output_leaf_hash(&outputs[index]))
+                    eligible().then(|| {
+                        rows.and_then(|rows| rows.capture(index))
+                            .unwrap_or_else(|| payload::output_leaf_hash(&outputs[index]))
+                    })
                 });
             }
         });
@@ -385,16 +392,16 @@ mod tests {
         let mut rows: Vec<_> = (0..513)
             .map(|i| output_test_support::network(i, Ok(Vec::new())))
             .collect();
-        let serial = output_tree(&rows, |_| {});
+        let serial = output_tree(&rows, None, |_| {});
         let mut scheduled = false;
-        let built = output_tree(&rows, |job| {
+        let built = output_tree(&rows, None, |job| {
             scheduled = true;
             job();
         });
         assert!(scheduled);
         assert_eq!(built, serial);
         let mut invoked = false;
-        let refused = output_tree(&rows, |job| {
+        let refused = output_tree(&rows, None, |job| {
             let _scope =
                 norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
             invoked = true;
@@ -410,13 +417,16 @@ mod tests {
                 max_depth: 256,
             },
             || {
-                assert_eq!(output_tree(&rows, |_| panic!("metered caller")), serial);
+                assert_eq!(
+                    output_tree(&rows, None, |_| panic!("metered caller")),
+                    serial
+                );
                 Ok::<_, norito::Error>(())
             },
         )
         .unwrap();
         rows[5] = ExecutionOutputV1::network_output_limit_rejection(5);
-        let tree = output_tree(&rows, |_| panic!("mixed rows"));
+        let tree = output_tree(&rows, None, |_| panic!("mixed rows"));
         assert_eq!(
             tree,
             rows.iter()

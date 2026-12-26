@@ -562,7 +562,9 @@ fn the_operator_registers_a_route_while_the_launch_gates_stay_closed() {
 /// Only the signed foundation gives a new network the definitions that both need.
 #[test]
 fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile() {
+    use super::super::escrow::{BASELINE_ROUTES, FOUNDATION_ROUTES};
     use crate::runtime::catalog;
+    use iroha_data_model::sccp::escrow::sccp_route_escrow_account_id_v1;
     use iroha_data_model::sccp::governance::SccpActivateLightClientProfileActionV1;
     use iroha_sccp::light_client::profile::SccpLcProfileCatalogV1;
     let operator = authority(9);
@@ -570,10 +572,32 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
     let profile_hash = SccpLcProfileCatalogV1::compiled()
         .profile_hash(network, 2)
         .unwrap();
+    // Pin the registration order separately from the sorted route table.
+    assert_eq!(BASELINE_ROUTES.map(SccpNetworkV1::domain_id), [1, 2, 4, 6]);
+    assert_eq!(
+        FOUNDATION_ROUTES.map(SccpNetworkV1::domain_id),
+        [1, 2, 4, 6, 7]
+    );
     for (foundation, founded) in [
         (None, false),
         (
+            Some(catalog::private_swap_genesis_parameter_v1().unwrap()),
+            false,
+        ),
+        (
+            Some(catalog::sorafs_reliability_genesis_parameter_v1().unwrap()),
+            false,
+        ),
+        (
             Some(catalog::citizen_referenda_genesis_parameter_v1().unwrap()),
+            false,
+        ),
+        (
+            Some(catalog::npos_election_genesis_parameter_v1().unwrap()),
+            false,
+        ),
+        (
+            Some(catalog::commission_only_genesis_parameter().unwrap()),
             false,
         ),
         (Some(catalog::sccp_genesis_parameter_v1().unwrap()), true),
@@ -602,6 +626,26 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
         let kusd = SccpNetworkV1::TonTestnetKusd;
         let escrow = super::super::escrow::escrow_account(stx.network_id(), kusd).unwrap();
         assert_eq!(store::routes::len(&*stx.world), if founded { 5 } else { 4 });
+        for (profile, route_id, asset) in [
+            (SccpNetworkV1::EthereumMainnet, "taira_eth_xor", "xor"),
+            (SccpNetworkV1::BscMainnet, "taira_bsc_xor", "xor"),
+            (SccpNetworkV1::TonMainnet, "taira_ton_xor", "xor"),
+            (SccpNetworkV1::TonTestnet, "taira_ton_testnet_xor", "xor"),
+            (kusd, "taira_ton_testnet_kusd", "kusd"),
+        ] {
+            let expected = sccp_route_escrow_account_id_v1(stx.network_id(), route_id, asset);
+            let selected = profile != kusd || founded;
+            assert_eq!(stx.world.account(&expected).is_ok(), selected);
+            let route = store::routes::get(&*stx.world, &profile);
+            assert_eq!(route.is_some(), selected);
+            if let Some(route) = route {
+                assert_eq!(route.network, profile);
+                assert_eq!(route.route_id, route_id);
+                assert_eq!(route.escrow, expected);
+                assert_eq!(route.stranded, 0);
+                assert!(route.revisions.is_empty());
+            }
+        }
         assert_eq!(stx.world.account(&escrow).is_ok(), founded);
         assert_eq!(
             store::routes::get(&*stx.world, &kusd).map(|route| &route.escrow),

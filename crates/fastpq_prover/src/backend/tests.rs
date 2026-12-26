@@ -1846,7 +1846,7 @@ fn retained_fri_layers_preserve_full_field_roots_transcript_and_opening_bytes() 
 }
 
 #[test]
-fn retained_fri_opening_errors_match_legacy_empty_arity_and_index_priority() {
+fn retained_fri_opening_errors_preserve_empty_arity_and_index_priority() {
     let params = fastpq_isi::FASTPQ_FINAL_V1;
     for length in [0, 1, 4, 32] {
         let mut transcript =

@@ -1,6 +1,12 @@
 use crate::sync::{get_status_with_retry_at_least, get_status_with_retry_at_least_async};
 use eyre::{Report, Result, WrapErr};
-use iroha_test_network::{Network, NetworkBuilder, NetworkPeer};
+pub use iroha_test_network::network_requirement::REQUIRE_NETWORK_ENV;
+#[cfg(test)]
+use iroha_test_network::network_requirement::parse_network_start_requirement;
+use iroha_test_network::{
+    Network, NetworkBuilder, NetworkPeer,
+    network_requirement::{NetworkStartRequirement, network_start_requirement},
+};
 use std::{
     any::Any,
     collections::VecDeque,
@@ -249,34 +255,6 @@ const NETWORK_PARALLELISM_ENV: &str = "IROHA_TEST_NETWORK_PARALLELISM";
 const NETWORK_PERMIT_WAIT_TIMEOUT_ENV: &str = "IROHA_TEST_NETWORK_PERMIT_WAIT_TIMEOUT";
 const NETWORK_START_ATTEMPTS_ENV: &str = "IROHA_TEST_NETWORK_START_ATTEMPTS";
 const NETWORK_PERMIT_WAIT_TIMEOUT_DEFAULT: Duration = Duration::from_mins(5);
-/// Test-only switch that turns a sandbox-related network skip into a test failure.
-pub const REQUIRE_NETWORK_ENV: &str = "IROHA_TEST_REQUIRE_NETWORK";
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NetworkStartRequirement {
-    Optional,
-    Required,
-}
-fn parse_network_start_requirement(raw: Option<&str>) -> Result<NetworkStartRequirement> {
-    let Some(raw) = raw else {
-        return Ok(NetworkStartRequirement::Optional);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(NetworkStartRequirement::Required),
-        "0" | "false" | "no" | "off" => Ok(NetworkStartRequirement::Optional),
-        _ => Err(Report::msg(format!(
-            "{REQUIRE_NETWORK_ENV} must be one of 1, true, yes, on, 0, false, no, or off; got {raw:?}"
-        ))),
-    }
-}
-fn network_start_requirement() -> Result<NetworkStartRequirement> {
-    match env::var(REQUIRE_NETWORK_ENV) {
-        Ok(raw) => parse_network_start_requirement(Some(&raw)),
-        Err(env::VarError::NotPresent) => parse_network_start_requirement(None),
-        Err(env::VarError::NotUnicode(_)) => Err(Report::msg(format!(
-            "{REQUIRE_NETWORK_ENV} must contain valid UTF-8"
-        ))),
-    }
-}
 fn parse_network_start_attempts(raw: Option<&str>) -> Result<usize> {
     let Some(raw) = raw else {
         return Ok(NETWORK_START_ATTEMPTS);
@@ -329,7 +307,11 @@ pub fn enforce_network_start_requirement<T>(
     network: Option<T>,
     context: &str,
 ) -> Result<Option<T>> {
-    apply_network_start_requirement(network, context, network_start_requirement()?)
+    apply_network_start_requirement(
+        network,
+        context,
+        network_start_requirement().map_err(Report::msg)?,
+    )
 }
 fn handle_sandboxed_network_start<T>(context: &str, reason: &str) -> Result<Option<T>> {
     enforce_network_start_requirement::<T>(None, context)?;
@@ -337,6 +319,19 @@ fn handle_sandboxed_network_start<T>(context: &str, reason: &str) -> Result<Opti
         "sandboxed network restriction detected while running {context}; skipping network startup ({reason})"
     );
     Ok(None)
+}
+/// Handle a bind or peer-start error in a scenario that starts its own network.
+///
+/// # Errors
+///
+/// Returns the original error unless a sandbox denial prevents an optional network start.
+pub fn network_start_refused(err: Report, context: &str) -> Result<()> {
+    let Some(reason) = sandbox_reason(&err) else {
+        return Err(err);
+    };
+    handle_sandboxed_network_start::<()>(context, &reason)
+        .map(|_| ())
+        .map_err(|requirement| err.wrap_err(requirement))
 }
 // The build-only helpers return Option and cannot report a required-network
 // refusal through Result. Keep the denial diagnostic on the panic path.
@@ -1023,7 +1018,7 @@ mod tests {
         for raw in ["", "required", "tru", "2"] {
             let err = parse_network_start_requirement(Some(raw)).unwrap_err();
             assert!(
-                err.to_string().contains(REQUIRE_NETWORK_ENV),
+                err.contains(REQUIRE_NETWORK_ENV),
                 "malformed value {raw:?} must report the controlling switch: {err}"
             );
         }
@@ -1127,8 +1122,18 @@ mod tests {
             sandboxed_build::<()>("preflight", "permission denied"),
             None
         );
+        let denied = || Report::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        network_start_refused(denied(), "manual start").unwrap();
+        let unexpected = network_start_refused(Report::msg("peer exited"), "manual start");
+        assert_eq!(unexpected.unwrap_err().to_string(), "peer exited");
         for requirement in ["1", "invalid"] {
             set_env_var(REQUIRE_NETWORK_ENV, requirement);
+            let error = network_start_refused(denied(), "manual start").unwrap_err();
+            assert!(error.to_string().contains(REQUIRE_NETWORK_ENV));
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
             let refused =
                 panic::catch_unwind(|| sandboxed_build::<()>("preflight", "permission denied"))
                     .expect_err("a required or malformed network setting cannot skip a denial");

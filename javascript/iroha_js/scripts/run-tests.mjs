@@ -7,33 +7,22 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const PACKAGE_ROOT = resolve(dirname(SCRIPT_PATH), "..");
-const TEST_SUFFIXES = [".test.js", ".test.mjs"];
 
-function compareText(left, right) {
-  if (left < right) {
-    return -1;
-  }
-  if (left > right) {
-    return 1;
-  }
-  return 0;
-}
-
+/** Visit sorted directory entries depth first, ignoring symlinks and non-test files. */
 export function collectTestFiles(testRoot = join(PACKAGE_ROOT, "test")) {
   const files = [];
 
   function visit(directory) {
-    const entries = readdirSync(directory, { withFileTypes: true }).sort((left, right) =>
-      compareText(left.name, right.name),
-    );
+    const entries = readdirSync(directory, { withFileTypes: true });
+    entries.sort((left, right) => {
+      if (left.name === right.name) return 0;
+      return left.name < right.name ? -1 : 1;
+    });
     for (const entry of entries) {
       const entryPath = join(directory, entry.name);
       if (entry.isDirectory()) {
         visit(entryPath);
-      } else if (
-        entry.isFile() &&
-        TEST_SUFFIXES.some((suffix) => entry.name.endsWith(suffix))
-      ) {
+      } else if (entry.isFile() && /\.test\.m?js$/u.test(entry.name)) {
         files.push(entryPath);
       }
     }

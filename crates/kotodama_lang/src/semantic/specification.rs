@@ -62,6 +62,9 @@ impl TypedSpec {
 pub struct TypedInvariant {
     /// A transition is checked on each kotoage return and is never assumed.
     pub transition: bool,
+    /// For a progress declaration the clause is the generated invariant `rank >= 0`.
+    /// Only the designated entry must decrease the rank strictly on positive states.
+    pub progress_driver: Option<String>,
     /// Declared invariant name.
     pub name: String,
     /// Checked condition over durable state and constants.
@@ -553,22 +556,42 @@ pub(super) fn analyze_invariant(
         .iter()
         .map(|(name, ty)| (name.clone(), ty.clone()))
         .collect::<HashMap<_, _>>();
-    let condition = analyze_condition(
-        context,
-        &declaration.condition,
-        &states,
-        SpecScope {
-            position: if declaration.transition {
-                SpecPosition::Transition
-            } else {
-                SpecPosition::StateInvariant
-            },
-            result: None,
-            in_old: false,
+    let scope = SpecScope {
+        position: if declaration.transition {
+            SpecPosition::Transition
+        } else {
+            SpecPosition::StateInvariant
         },
-    )?;
+        result: None,
+        in_old: false,
+    };
+    let condition = if declaration.progress_driver.is_some() {
+        let rank = within(context, scope, || {
+            analyze_expr_expected(
+                context,
+                &declaration.condition,
+                &mut proof_locals(&states),
+                None,
+            )
+        })?;
+        if rank.ty != Type::Int {
+            context.capture_expression_diagnostic(&declaration.condition, None);
+            return Err(ill_typed("a progress rank must have type `int`"));
+        }
+        typed_expr(
+            ExprKind::Binary {
+                op: BinaryOp::Ge,
+                left: Box::new(rank),
+                right: Box::new(typed_int_literal(&BigInt::zero())?),
+            },
+            Type::Bool,
+        )
+    } else {
+        analyze_condition(context, &declaration.condition, &states, scope)?
+    };
     Ok(TypedInvariant {
         transition: declaration.transition,
+        progress_driver: declaration.progress_driver.clone(),
         name: declaration.name.clone(),
         clause: clause(context, &declaration.condition, condition, None),
     })
@@ -1524,6 +1547,25 @@ pub(super) fn enforce(
         check(&invariant.clause, &invariant.name, None);
     }
     for invariant in invariants {
+        if let Some(driver) = &invariant.progress_driver
+            && !functions.get(driver.as_str()).is_some_and(|function| {
+                function.modifiers.kind == FunctionKind::Kotoage
+                    && !function.modifiers.is_test
+                    && function.spec.verified
+                    && function.param_types.is_empty()
+            })
+        {
+            failures.push(SemanticFailure {
+                error: misplaced(format!(
+                    "progress `{}` requires `{driver}` to be a parameterless `#[verified] kotoage`",
+                    invariant.name
+                )),
+                location: None,
+                diagnostic: invariant.clause.source.map(|source| {
+                    crate::semantic_diagnostics::SemanticDiagnostic::at(source, None)
+                }),
+            });
+        }
         if let Some(reader) = environment_reader(&invariant.clause.condition, &functions) {
             failures.push(SemanticFailure {
                 error: misplaced(format!(

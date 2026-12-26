@@ -654,7 +654,7 @@ stays in the data space of the bank that issued it
   \item \textbf{Decide.} Relays deliver proofs of the banks' certified
     records. The global root commits only with Yes proofs from every
     participant at height $h\leq d$ and ledger time $\tau<t$. A valid No
-    decides Abort. An undecided exchange aborts in the first global block
+    aborts a pending exchange. An undecided exchange aborts in the first global block
     with $h>d$ or $\tau\geq t$.
   \item \textbf{Settle.} Each bank verifies the global decision. For an
     outstanding Yes escrow, Commit pays the recorded beneficiary and Abort
@@ -697,8 +697,8 @@ determines the only permitted transfer out of escrow~\cite{amxrelay}.
 \[
   (a,0,0)\xrightarrow{\mathrm{Yes}}(0,a,0)
   \begin{cases}
-    \xrightarrow{\mathrm{Commit}} (0,0,a),\\[3pt]
-    \xrightarrow{\mathrm{Abort}} (a,0,0).
+    \xrightarrow{\text{Settle on Commit}} (0,0,a),\\[3pt]
+    \xrightarrow{\text{Settle on Abort}} (a,0,0).
   \end{cases}
 \]
 Every step preserves $P+E+C=a$. If Bank~A applies Commit first,
@@ -836,10 +836,10 @@ Bank~B to return (Table~\ref{tab:amx-failures})~\cite{amxrelay,amxtest}.
 \midrule
 Grant revoked before Prepare & The revoked grant cannot authorize a reservation.\\[4pt]
 Abort arrives before Prepare & The bank records Abort without moving principal. If it later admits Prepare for that exchange, it records No.\\[4pt]
-Valid No received while pending & The global root records Abort. A bank that voted Yes refunds the payer once it verifies the certified Abort.\\[4pt]
-Global quorum lost before decision & Escrow stays locked until a certified decision arrives.\\[4pt]
+Valid No before decision & The global root records Abort. Banks that voted Yes refund payers after verifying the certified Abort.\\[4pt]
+Global quorum lost & If the decision is still pending, escrow stays locked.\\[4pt]
 Decision proof delayed & The bank retains the committee history needed to verify the proof across rotations and restarts.\\[4pt]
-Decision delivered twice & Only an open Yes escrow can pay or refund. A repeat delivery transfers no additional principal.\\
+Decision delivered twice & The bank can pay or refund a Yes escrow only once.\\
 \bottomrule
 \end{tabularx}
 \caption{AMX failures before and after reservation~\cite{sumeragi,amxrelay}.}
@@ -868,7 +868,7 @@ Public lane & The lane admitted an ordered batch against a global anchor. &
 Verify successful execution of the payment on the global root. \\[4pt]
 Execution root & The block is final, including any rejected transactions. &
 Match the successful transfer and fee outcome to the terms. \\[4pt]
-AMX Commit decision & Every participating data space certified Yes. The decision binds them all. &
+AMX Commit decision & Every participating data space certified Yes. &
 Verify that the receiving bank applied the beneficiary's credit. \\[4pt]
 Private committee & The committee approved its leg of the registered
 bundle. The sponsor can still abort. &
@@ -1269,15 +1269,15 @@ wherever it may already have signed. Restoring an older record counts
 against the Byzantine fault budget~\cite{sumeragi}.
 
 \subsection{Safety Argument and Its Assumptions}
-Fix one instance, epoch, height and authenticated committee. Assume
-at most $f$ Byzantine signers in this context. Write $Q_1,Q_2$ for
-two sets of $q$ distinct signers. Their union fits in the $n$ seats, so
+Fix an instance and a non-genesis height with an authenticated committee
+of $n$ members. Set $f=\lfloor(n-1)/3\rfloor$ and $q=n-f$. Assume at most
+$f$ Byzantine members. For two valid certificates with signer sets $Q_1,Q_2$,
 \[
-  |Q_1\cap Q_2|=2q-|Q_1\cup Q_2|\ge 2q-n .
+  |Q_1\cap Q_2|=2q-|Q_1\cup Q_2|\ge 2q-n=n-2f\ge f+1 .
 \]
-To guarantee an honest signer in the overlap we need $2q-n>f$.
-To collect a quorum when $f$ members stay silent we need $q\le n-f$.
-For $n=3f+1$ the two requirements leave one integer choice,
+Thus an honest signer belongs to both. In general, a threshold must
+satisfy $2q-n>f$ for honest overlap and $q\le n-f$ for progress with
+$f$ silent members. On the global chain $n=3f+1$, leaving one choice,
 \[
   2f+\tfrac12 < q \le 2f+1
   \quad\Longrightarrow\quad q=2f+1 .
@@ -1340,8 +1340,8 @@ An agreed prefix fixes the next committee. The next block binds its
 parent hash and result, and agreement at that height fixes the next
 value. The Lean proofs assume authenticated signatures, binding hashes,
 deterministic execution and durable signing records. Progress also
-requires admissible work at an
-honest leader and a live quorum with enough time in the same view to
+requires admissible work at an eligible honest leader and a live
+honest quorum with enough time in the same view to
 fetch the payload, execute, persist and exchange votes~\cite{irohaformal}.
 
 \FloatBarrier
@@ -1422,8 +1422,8 @@ the honest signers of that Prepare certificate. Each stored the
 complete verified body before releasing its vote. For any set $L$ of
 $q$ reachable members of the original committee,
 \[
-  |H|\ge q-f=f+1,\qquad
-  |L\cap H|\ge |L|+|H|-n\ge (2f+1)+(f+1)-(3f+1)=1 .
+  |H|\ge q-f=n-2f,\qquad
+  |L\cap H|\ge |L|+|H|-n\ge n-3f\ge 1 .
 \]
 In a seven-seat committee at least three honest members stored the
 body. Any five members include at least one of those three
@@ -2521,7 +2521,7 @@ until expiry. Setting the quota moves no assets. Settlement fees are
 separate~\cite{soracloudmanifests,soracloudcontrol}.
 
 \textbf{Traffic per replica.}
-Consider a new HTTP service with $n\ge1$ replicas for $T$ blocks.
+Consider a new HTTP service with $1\le n\le4$ replicas for $T\ge1$ blocks.
 Let $D$ be its total reserved disk space in bytes. If each replica
 reserves $d$ bytes, then $D=nd$. Let $r$ be the runtime price per block for
 the service, $s$ the storage price per GiB per block and $e>0$ the
@@ -2559,8 +2559,8 @@ block. Rounding them separately would bill 3~GiB~\cite{leaseaccounting}.}
 
 \newpage
 \textbf{Dividing the traffic allowance.}
-In a separate quota test the service reserves $D=2^{30}+1$ bytes,
-again billed as 2~GiB. For five blocks at $r=0.3$ and
+A separate test passes $D=2^{30}+1$ bytes directly to the billing
+calculation, which rounds up to 2~GiB. For five blocks at $r=0.3$ and
 $s=0.1$, the fixed cost is
 $F=5(0.3+2\cdot0.1)=2.5$. With $Q=2.625$ and $e=0.125$ the
 remaining quota buys exactly one MiB of traffic
@@ -2588,22 +2588,20 @@ all three replicas together~\cite{leaseaccounting,leaseexamples}.}
 \label{fig:lease-budget}
 \end{figure}
 
-If previous reporting epochs used $0\le U\le 2^{20}M$ bytes, giving
-each slot $a$ bytes must keep $U+na\le 2^{20}M$. The largest equal
-allowance is
+After $0\le U\le 2^{20}M$ bytes in prior epochs, rounding total traffic
+requires $\lceil(U+na)/2^{20}\rceil\le M$. The largest equal share is
 \[
    a=\left\lfloor\frac{2^{20}M-U}{n}\right\rfloor
    \quad\text{bytes},\qquad
    0\le 2^{20}M-U-na<n .
 \]
-If slot $1\le i\le n$ has already served $u_i$ bytes this epoch, it can send
+After serving $u_i$ bytes this epoch, slot $i$ can send
 $\min\{L,\max(0,a-u_i)\}$ more on a request capped at $L$ bytes.
-The test leaves ten bytes for three slots. Each gets three bytes.
-A slot that served two bytes before a software update can serve one
-more afterward. Once all three slots use their shares, the lease is
-exhausted even though one byte remains unassigned
-(Figure~\ref{fig:replica-allowance})~\cite{leaseexamples}. The service
-keeps its route and host reservations until expiry
+With ten bytes for three slots, each gets three. A slot that served two
+before an update can serve one more. Using all three shares exhausts
+the allowance with one byte unassigned
+(Figure~\ref{fig:replica-allowance})~\cite{leaseexamples}. The route and
+hosts remain reserved until expiry
 (Figure~\ref{fig:lease-exhaustion}).
 
 \begin{figure}[htbp]
@@ -2938,14 +2936,14 @@ The red dots mark the two examples.}
 \textbf{Sustaining a workload.}
 For a mix of payments and exchanges, let $p_j$ be the fraction of
 operations of class $j$, with $p_j\geq 0$ and $\sum_j p_j=1$. For each
-resource $r$, let $C_r$ be its sustainable capacity per second and $w_{rj}$
+resource $r$, let $C_r\ge0$ be its sustainable capacity per second and $w_{rj}\ge0$
 the mean demand of one operation of class $j$, measured in the same units.
 Resources can include a lane's admission capacity, a bank's execution
 budget, global input slots and the bandwidth for distributing block data.
 A local payment places zero demand on global input slots. An exchange
 includes the work of all the transactions that carry it to completion.
 
-At an arrival rate of $\lambda$ operations per second, class $j$
+At an arrival rate of $\lambda\ge0$ operations per second, class $j$
 contributes $\lambda p_j$ operations per second. To keep up with this
 demand, every resource must satisfy
 \[
@@ -2955,9 +2953,9 @@ demand, every resource must satisfy
   \min_{r:\,\sum_j p_j w_{rj}>0}
       \frac{C_r}{\sum_j p_j w_{rj}}.
 \]
-Only resources with positive mean demand enter the minimum. This is a
-necessary bound on long-run throughput. Even at equality, bursts can
-build a queue that leaves no spare capacity to clear it.
+If all mean demands vanish, these resources impose no finite bound.
+Otherwise the minimum is a necessary upper bound. At equality, bursts
+can leave a queue with no spare capacity to clear it.
 An individual trade also takes time to complete.
 Even with empty queues, the global root needs the last bank's Yes proof
 before it can commit. Each bank then needs the certified decision to
@@ -3031,7 +3029,8 @@ For a chargeable transaction the Nexus fee is
  F=F_{\mathrm{base}}+p_{\mathrm{byte}}B
    +p_{\mathrm{instruction}}I+p_{\mathrm{gas}}G,
 \]
-where $I$ counts billable ledger instructions and $G$ measures gas.
+where $I$ counts billable instructions and $G$ includes any gas for
+recording the authority's controller.
 The billed size $B$ includes the canonical payload frame and the carried
 authority witness in bare Norito encoding. It excludes the primary
 signature and the multisignature bundle~\cite{feemeter}.
@@ -3044,7 +3043,7 @@ fee even if the transfer fails~\cite{nexusfees,feereserve}.
 
 Consider two native instructions and one contract call. Only the native
 instructions count toward $I$. Suppose the payload frame occupies 1,950
-bytes and the authority signs with one registered Ed25519 key. Its
+bytes and the authority's single Ed25519 key is already on file. Its
 50-byte witness brings the billed size to $B=2{,}000$ bytes
 (Figure~\ref{fig:fee-bytes})~\cite{feewitness}.
 
@@ -3294,7 +3293,7 @@ On a four-validator root, three votes can certify a block. Activating
 an ordinary upgrade requires support from all four validators scheduled
 for the activation height (Figure~\ref{fig:upgrade-support}). The root
 checks support at block start, before executing transactions. A statement
-recorded in block $H$ can first count at $H+1$~\cite{sumeragi,upgrades}.
+recorded in block $k$ can first count at $k+1$~\cite{sumeragi,upgrades}.
 
 The activation window starts at height $H$ and lasts $W\ge1$ blocks.
 For a global upgrade, $H$ must fall after the approval block and meet
@@ -3302,8 +3301,8 @@ the minimum notice in blocks counted from the proposal%
 ~\cite{upgradeschedule}. The exclusive end $H+W$ must fit in an unsigned
 64-bit integer.
 Let $C_h$ be the committee for height $h$ authenticated by the parent.
-Let $S_h$ be the keys whose valid support for this change is already on
-record at the start of $h$. The height and support tests are
+Let $S_h$ contain the keys whose support was recorded before block $h$
+and covers the entire window $[H,H+W)$. Activation requires
 \[
    H\le h<H+W,\qquad C_h\setminus S_h=\emptyset .
 \]
@@ -3593,9 +3592,9 @@ receiver balance, earned fee}. The two events give
   \Delta_{\rm Send}    &= ( -x-\phi,\ \ x,\ 0,\ \phi),\\
   \Delta_{\rm Receive} &= ( 0,\ -x,\ x,\ 0).
 \end{align*}
-Each row sums to zero. Receive moves $x$ from the undelivered amount
-to the recipient's balance once. Every exact retry contributes
-$(0,0,0,0)$, even if the payer still holds a copy of the Payment
+Each row sums to zero. The first successful Receive moves $x$ to the
+recipient's balance. Every later delivery of the same Payment contributes
+$(0,0,0,0)$, even if the payer still holds a copy
 (Figure~\ref{fig:offline-value})~\cite{kagemusha}.
 
 \begin{figure}[htbp]
@@ -3774,8 +3773,9 @@ During ordinary operation the local gap satisfies
 \[
    0\le c-a\le 2 .
 \]
-Within one epoch, applying block $a$ supplies the configuration for
-block $a+2$. To advance further, the node must apply another block.
+Application follows certification, so $a\le c$. Within one epoch,
+applying block $a$ supplies the configuration through $a+2$.
+Advancing further requires another application.
 At the last height $B$ of an epoch, the node must apply $B$ before it
 can enter $B+1$ under the next committee
 (Figure~\ref{fig:height-window}). The bound concerns a single
@@ -3858,11 +3858,8 @@ also has to preserve its latest debit while disconnected
 (Section~\ref{sec:offline}).
 
 \subsection{Security Assumptions}
-A delayed block illustrates the difference between agreement and
-progress. Honest validators can agree on the result while one of them
-waits for missing data. The Lean models treat those properties
-separately~\cite{irohaformal,sumeragi}. Private settlement and offline
-spending add their own assumptions~\cite{nexusprivatethreat,kagemushagoals}.
+Honest validators can agree on a result while some still wait for data.
+Progress requires additional assumptions~\cite{irohaformal,sumeragi}.
 
 \begin{center}
 \setstretch{1}
@@ -3882,12 +3879,12 @@ Transparent validity & Availability of the complete authenticated body and
 matching execution by the responsible root. \\
 AMX completion & A certified global decision, authenticated committee
 history, funded delivery of the proof and a responsive quorum at each bank. \\
-Private validity & At most one fault per four-member committee, correct proof
-checks, independent plaintext checks by the required auditors and global validation. \\
+Private validity & At most one fault per four-member committee, proof checks,
+independent plaintext audits and global validation~\cite{nexusprivatethreat}. \\
 Note confidentiality & The chosen proof and encryption constructions, restricted
 distribution, endpoint security, and custody of decryption keys. \\
 Offline spending & Hardware-backed keys, an uncompromised wallet and OS,
-rollback protection before payment export, valid proofs and funded reserves. \\
+rollback protection before export, valid proofs and funded reserves~\cite{kagemushagoals}. \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -4148,8 +4145,8 @@ Read two bytes at the same even offset in each shard of one stripe.
 Each little-endian pair represents a symbol in $\mathrm{GF}(2^{16})$.
 Number the shards from zero. The codec uses $\alpha_i=g^i$, where
 $g$ is the residue of $X$ modulo $X^{16}+X^{12}+X^3+X+1$.
-These points are distinct, so every denominator in the interpolation
-formula below is nonzero~\cite{rs16generator}. A systematic Reed--Solomon
+Since $g$ has order $65{,}535$ and $k+m\le32$, the evaluation points
+are distinct~\cite{rs16generator,irohaformal}. A systematic Reed--Solomon
 encoder leaves the first $k$ symbols unchanged. It fits a polynomial
 $P$ of degree below $k$ through them and evaluates it at the $m$ parity
 points~\cite{reed1960polynomial,rs16layout}.
@@ -4181,8 +4178,8 @@ commitments. Re-encoding after recovery checks that all the commitments
 agree with the same codeword.
 
 \textbf{Encoded size.}
-The authenticated layout permits $1\leq k,m\leq16$. Let $c$ be the
-maximum even shard length in bytes, at most 256~KiB. Given a nonempty
+The authenticated layout permits $1\leq k,m\leq16$. The shard length
+cap $c$ is even, with $2\le c\le262{,}144$ bytes. Given a nonempty
 payload of $D$ bytes, the number of stripes $S$ and the unpadded bytes
 $r$ in the last stripe are
 \[
@@ -4245,7 +4242,7 @@ $D_0,D_1,D_2$ and the first parity shard $P_0$ (signed index~4)%
 ~\cite{rs16recovery}.
 
 \textbf{Why transmission order matters.}
-The sender transmits the first data shard of every stripe, then the
+In one complete pass the sender transmits the first data shard of every stripe, then the
 second of every stripe, and so on through the parity shards. Messages
 for a given stripe are $S$ positions apart. A gap of $b$ consecutive
 shard messages contains $\lfloor b/S\rfloor$ complete groups of $S$
@@ -4449,15 +4446,15 @@ and 13,312 padding rows.}
 \end{figure}
 \FloatBarrier
 
-Of the 342 columns, the prover commits to 301 and the verifier
-reconstructs 41 public columns. For each retained column, let $B$
-interpolate its values with $\deg B<N$. The prover commits to
-evaluations of $B+(X^N-1)r$ with an independent uniform mask $r$
-of degree below 162. On $H$ the added term is zero. The masked polynomial
-has degree below $N+162$.
+The prover commits to 301 of the 342 columns. The verifier reconstructs
+41 public columns. Over $F=\mathrm{GF}(p)$, let $B$ interpolate a retained
+column with $\deg B<N$. The prover samples an independent uniform
+$r\in F[X]_{<162}$ per column and commits to evaluations of
+$B+(X^N-1)r$. This preserves every value on $H$ and gives degree below
+$N+162$.
 
 After the row commitment, the transcript supplies coefficients
-$\alpha_j$ for the 923 constraint expressions. Substitute the current
+$\alpha_j\in K$ for the 923 constraint expressions. Substitute the current
 and next rows in each expression $C_j$. For a valid trace every $C_j$
 is divisible by $Z_H$, so their weighted sum is too,
 \[
@@ -4468,12 +4465,13 @@ through cancellation. The prover checks the full remainder of $P$,
 while the verifier checks a point identity and the committed openings.
 
 \textbf{Why split the quotient?}
-The profile gives $\deg P<196{,}803$. Exact division by a polynomial
+The highest degree comes from a quadratic term times a selector,
+so $\deg P\le 2(N+161)+(N-128)=196{,}802$. Exact division by a polynomial
 of degree $N$ gives $\deg Q<196{,}803-N=131{,}267$. This bound exceeds
 the initial folding bound $2N=131{,}072$. Split at coefficient $N$,
 writing $Q=Q_0+X^N Q_1$ with $\deg Q_0<N$ and
-$\deg Q_1<131{,}267-N=65{,}731$. The high piece may be longer than
-the low one. For a mask $T$ of degree below 78, set
+$\deg Q_1<131{,}267-N=65{,}731$. For an independent uniform
+mask $T\in K[X]_{<78}$, set
 \[
  \widetilde Q_0=Q_0+X^N T,\qquad \widetilde Q_1=Q_1-T,\qquad
  \widetilde Q_0+X^N\widetilde Q_1=Q .
@@ -4516,7 +4514,7 @@ The first folding round uses
 \[
  f(X)=R(X)+\sum_{i=1}^{606}\lambda^i U_i(X),\qquad \deg R<2N ,
 \]
-where $R$ is the independent composition mask. For correct answers
+where $R$ is an independent uniform mask in $K[X]_{<2N}$. For correct answers
 every term has degree below $2N$, so the sum does as well. The
 verifier tests this combination at sampled positions%
 ~\cite{ben2020deep,fastpqcomposition,fastpqengine}.
@@ -4678,11 +4676,11 @@ batch and $3+1$~KiB in the second. The first batch leaves 2~KiB idle.}
 \label{fig:slot-rounding}
 \end{figure}
 
-Let $\mathbf r_j=(b_j,g_j,v_j,s_j)$ record transaction $j$'s byte,
-gas, verification and storage charges. A batch fits the budget
-$\mathbf R$ left after shared costs exactly when
-$\sum_j\mathbf r_j\preceq\mathbf R$ component by component. With upper
-estimates this test is sufficient but may reject a batch that would fit.
+In an additive model, let $\mathbf r_j=(b_j,g_j,v_j,s_j)$ record
+transaction $j$'s byte, gas, verification and storage charges. A batch fits
+the budget $\mathbf R$ left after shared costs exactly when
+$\sum_j\mathbf r_j\preceq\mathbf R$ component by component. Using upper
+bounds for each charge is sufficient but may reject a batch that would fit.
 Spare bytes cannot cover a gas shortfall (Figure~\ref{fig:resource-bounds}).
 
 \begin{figure}[htbp]
@@ -4764,10 +4762,11 @@ The ten tapes drive nine commitments and a final opening request%
 \end{center}
 
 The digest and tape functions are independent random oracles on
-bounded inputs. Initial advice is independent of their tables.
-Section~\ref{sec:fastpq-results} evaluates the bounds for $2^{40}$ calls.
-Applying them to SHA3-256 and SHAKE256 or identifying the AIR with the
-ledger rules requires separate evidence~\cite{fastpqparams,fastpqready,irohaformal}.
+bounded inputs. Initial advice is independent of their tables. The
+bounds assume the verifier, query and simulation models specified below
+and summarized in Section~\ref{sec:fastpq-lean}. Applying them to
+SHA3-256 and SHAKE256 or identifying the AIR with the ledger rules
+requires separate evidence~\cite{fastpqparams,fastpqready,irohaformal}.
 
 \newpage
 \subsection{Soundness with Independent Challenges}
@@ -4787,9 +4786,11 @@ $\tau$ for more than $mB$ values of $t\in K$. Then all the $u_j$
 agree with respective polynomials of degree below $b$ on \emph{one
 common set} of mass at least $\tau$.
 
-Apply weighted correlated agreement over $K$ with weights
-$w(x)=n\mu(x)\in[0,1]$ and inclusive degree limit $b-1$%
-~\cite[Theorem~4.2 and Corollary~4.4]{rsproximity}. The reduced rate is
+Apply weighted correlated agreement with $w(x)=n\mu(x)\in[0,1]$%
+~\cite[Theorems~4.2--4.3 and Corollary~4.4]{rsproximity}.
+Each match set $A_t$ has $|A_t|/n\ge\mu(A_t)\ge\tau$. Keeping
+the same set in the given-set argument preserves its mass.
+With inclusive degree limit $b-1$, the reduced rate is
 $\rho=(b-1)/n\in[1/128,1/64)$ and the distance threshold is
 $\gamma=1-\tau$. Thus $\sqrt\rho<\tau$ and
 $\max(3,\lceil\sqrt\rho/(\tau-\sqrt\rho)\rceil)=3$. Taking $u=3+1/2$ gives
@@ -4797,7 +4798,8 @@ $\max(3,\lceil\sqrt\rho/(\tau-\sqrt\rho)\rceil)=3$. Taking $u=3+1/2$ gives
  B=n\,\frac{2u^5+3u\gamma\rho}{3\rho^{3/2}}+\frac{u}{\sqrt\rho}
    < 2^{20} n \le 2^{43}.
 \]
-For the upper estimate use $1/\sqrt\rho<12$, $u=7/2$ and $n\le2^{23}$.
+Indeed $1/\sqrt\rho<12$ and $\gamma\rho<1/64$, so
+$B/n<(2u^5+3u/64)12^3/3+12u<2^{20}$.
 We apply the contrapositive. Without such a common set, at most
 $m2^{43}$ scalars can make the sum agree that often.
 
@@ -4815,10 +4817,10 @@ would then give
  \le (\mathrm{E}[J])^2-\mathrm{E}[J]
  \le \mathrm{E}[J(J-1)] < \frac{13\cdot12}{64},
 \]
-which is impossible. Each private trace polynomial has coefficients
-in $F$. Applying the $p$th power to its coefficients preserves its
-values on the matching points, since both points and row values lie in
-$F$. More than $d$ matches force equality of the two polynomials.
+which is impossible since $91/36>39/16$. Each private trace polynomial
+has coefficients in $F$. Raising its coefficients to the $p$th power
+preserves all matches because both points and row values lie in $F$.
+Since $L/6>d$, the two polynomials coincide.
 
 \newpage
 \textbf{Testing the trace and quotient.}
@@ -4842,8 +4844,9 @@ expression by a selector of degree at most $N-128$. Each sparse tree
 term uses at most one fixed factor of degree below $N$ times a linear
 row expression. The respective bounds are $2(d-1)+N-128$ and
 $d-1+N-1$. The subtracted term has degree at most $2N+d-1$%
-~\cite{q77ledger,q77hashslots,q77smtslots}. A uniform $z$ outside $F$
-is a root of any listed residual with probability at most $60N/(k-p)$.
+~\cite{q77ledger,q77hashslots,q77smtslots}. The union of at most 12
+root sets has size below $60N$, so a uniform $z\in K\setminus F$
+hits it with probability at most $60N/(k-p)$.
 
 \textbf{Why the verifier can check one combination.}
 The prover fixes the 604 claims before $\lambda$. The verifier checks
@@ -4938,11 +4941,11 @@ into a response register. One tape query returns the entire tape.
 
 \textbf{The chain.} Write $\mathcal H$ for the 256-bit digest oracle,
 $G_i$ for independent tape oracles and $c$ for the complete framed
-profile and statement. For the nine commitments $r_i$ in the preceding
-schedule the chain is
+profile and statement. Starting at $\sigma_0=0^{256}$, derive ten tapes
+and bind the nine commitments $r_i$ in order,
 \[
- \sigma_0=0^{256},\qquad w_i=G_i(c,\sigma_{i-1}),\qquad
- \sigma_i=\mathcal H(\mathrm{chain},c,i,w_i,r_i)\quad(i\le9).
+ w_i=G_i(c,\sigma_{i-1})\quad(1\le i\le10),\qquad
+ \sigma_i=\mathcal H(\mathrm{chain},c,i,w_i,r_i)\quad(1\le i\le9).
 \]
 Each of the first nine links binds the entire raw tape, including
 unused and rejected words. The $r_i$ are typed tree roots except
@@ -4955,20 +4958,20 @@ Accepting only 64-bit words below $p$ gives independent uniform field
 coordinates conditional on having enough. Four make one element of $K$.
 Rejecting a base-field $z$ makes it uniform on $K\setminus F$. The
 last tape must yield 87 canonical candidates from 93 words. Discarding
-$p-1$ leaves equally many representatives of each residue modulo $L$.
+$p-1$ leaves $(p-1)/L$ representatives per residue since $L\mid p-1$.
 Permuting the positions preserves success and permutes the first 77
 distinct discoveries. Thus the sorted subset is uniform on success.
 Exhaustion rejects, so each unconditional exceptional fraction is at
 most its bound in Theorem~1.
 
 \textbf{Counting verification calls.}
-The verifier hashes each shared parent once. A tree of height $h$ has
+Count each shared parent once. A tree of height $h$ has
 at most 77 opened leaves and at most $\min(2^j,77)$ parents at depth
 $j<h$ from the root. For the two private trees and five FRI trees,
 $h=23,23,19,15,12,9,7$. Summing $77+\sum_{j=0}^{h-1}\min(2^j,77)$
-over these heights gives 5,971 calls. The terminal leaf and its
-duplicate-child parent, nine links and one answer digest bring the
-total to 5,983 hashes. Ten tapes give $V=5{,}993$%
+over these heights bounds the work by 5,971 calls. The terminal leaf
+and its duplicate-child parent, nine links and one answer digest bring
+the bound to 5,983 hashes. Ten tapes give $V=5{,}993$%
 ~\cite{fastpqengine,q77frontier}.
 
 \newpage
@@ -5033,8 +5036,10 @@ extended by one on the empty state. The compressed query at its address
 is $J D_\chi J$. This is a change of basis, so it preserves the
 observer's distribution.
 
-Let $\Pi$ project onto flagged tables in the compressed basis. Fix
-the address, character and other cells. Put $a=\langle v|\Pi|v\rangle$.
+Let $\Pi$ project onto flagged tables in the compressed basis. Each query
+adds at most one occupied cell. Before a query, fix the address,
+character and other cells, at most $t-1$ of them occupied.
+Put $a=\langle v|\Pi|v\rangle$.
 The two-sided bound just proved implies $\min(a,1-a)\le\delta/2$,
 since at most a $\delta$ fraction of outputs disagree with the empty
 cell's flag. Splitting $v$ into its two orthogonal components gives
@@ -5044,9 +5049,7 @@ cell's flag. Splitting $v$ into its two orthogonal components gives
 \]
 Indeed the two off-diagonal blocks of $[\Pi,J]$ each have norm
 $2\|\Pi v\|\,\|(I-\Pi)v\|$. Here $[A,B]=AB-BA$ and $D_\chi$
-commutes with $\Pi$. The bound holds
-on the direct sum of all these blocks. Each query adds at most one
-occupied cell, so before each query there are at most $t-1$ others.
+commutes with $\Pi$. The bound holds on the direct sum of these blocks.
 Intermediate computation leaves the table alone. Starting with zero
 flagged amplitude, the triangle inequality bounds the final flagged
 norm by $t\sqrt{8\delta}$.
@@ -5122,9 +5125,9 @@ an unopened leaf. Work in the experiment with independent tapes and
 random node labels. Retain the disclosed algebraic data and even $f$,
 but discard the simulator's auxiliary next rows.
 Fix $\alpha,z,E$, the rows at $E,z,\omega z$ and the totals $q(E)$.
-These rows already determine $q(z)$. For each compatible choice of
-trace pads, the same high answers $b(U)$ and polynomial $f$ determine
-unique masks $T$ and $R$ by Lemma~3. Thus retaining $b(U)$ and $f$
+These rows determine $q(z)$. For each fixed $\lambda$ and each compatible
+choice of trace pads, $b(U)$ and $f$ determine unique masks $T$ and $R$
+by Lemma~3. Thus retaining $b(U)$ and $f$
 does not bias the conditional distribution of the trace pads.
 
 Fix $x\in D\setminus E$. If $x\in\omega E$ take $y=x$, otherwise
@@ -5145,7 +5148,8 @@ mixing preserve this property~\cite{fastpqhash,q77hashslots,q77smtslots}.
 One equation in $K$ imposes at most four linear conditions over $F$.
 Its kernel $W$ has dimension at least 297, independently of $\lambda$.
 The conditional row law at $x$ is invariant under translations by
-$Z_H(x)h(x)W=W$. Its largest point mass is at most $p^{-297}$.
+$Z_H(x)h(x)W=W$. Each orbit has at least $p^{297}$ equiprobable rows,
+so the largest point mass is at most $p^{-297}$.
 
 \textbf{The joined leaf.}
 A guess for all three entries at $x$ fixes the quotient terms and $R(x)$.
@@ -5251,15 +5255,15 @@ The 136 batches use disjoint address types within one reply%
 Fix the request, witness and first tape. Average over all fresh coins
 of this reply, including the labels from earlier replacement batches.
 Any fixed address belongs to the next batch with probability at most
-$1/k$. For row leaves the 301 masked cells are
-uniform. Joined leaves contain a uniform $R(x)$. At a non-base $z$
-even two independent column answers supply at least four base-field
-coordinates. Every address specifies the node position.
+$1/k$. Row leaves contain 301 independent uniform cells. Joined leaves
+contain a uniform $R(x)$. For the answer digest, varying the constant
+mask coefficient in each of four columns gives $p^4=k$ distinct vectors
+since $Z_H(z)\ne0$. Each tree address fixes the node position.
 
 \newpage
-Each FRI leaf contains an evaluation of a uniform polynomial, since
-each coefficient fold maps onto the next space by taking only powers
-divisible by the arity. This also covers the terminal. Parents and
+Each arity-$a$ fold is linear and onto, since it sends $g(X^a)$ to
+$g(Y)$ for every polynomial in the next space. Thus each FRI leaf,
+including the terminal, contains a uniform evaluation. Parents and
 tape inputs contain a fresh 256-bit digest. The first chain input
 contains the row root and every later chain input contains a fresh raw
 tape. Count an unreached batch as empty, so these bounds do not require
@@ -5286,16 +5290,17 @@ onto frequency zero at all its addresses. By the union bound,
 Swapping in fresh uniform cells and retaining the
 old cells privately acts identically on the projected subspace. On
 the complement the difference of the two operations has norm at most
-two. Thus the change in distinguishing probability is at most
-$2\sqrt{t/k}$ by Cauchy--Schwarz. Summing over 136 batches gives the
-first term of Theorem~4.
+two. For unit states $u,v$ and a decision projector $P$, the probability
+gap is $\tfrac12|\operatorname{Re}\langle u-v,(2P-I)(u+v)\rangle|
+\le\|u-v\|$. Averaging by Cauchy--Schwarz gives $2\sqrt{t/k}$
+per batch, hence $272\sqrt{t/k}$ for 136 batches.
 
 \textbf{Subsequent queries.}
-Now discard the hidden writes in the two private trees. Compare against
-the execution with those writes absent. Conditional on the original
-table, the prior branch and the retained simulation data, its later
-queries are independent of the discarded private coins. Each query's
-expected squared amplitude on the omitted addresses is at most $\eta$.
+In the run without hidden writes, fix the original table, prior branch
+and retained data. Later queries are independent of the discarded coins.
+Averaging over those coins bounds each query's squared mass on omitted
+addresses by the largest conditional hit probability. Averaging over
+the retained data then gives at most $\eta$.
 Two XOR oracles differing only there change a query state by at most
 twice that restricted norm. Telescoping the query operations, with the
 execution without hidden writes first on each prefix, costs at most
@@ -5333,9 +5338,12 @@ second excludes repeats. Hence independent tape success is
 \]
 The seven short field tapes give $z,\lambda$ and the five folding
 challenges. The factor $1-p^{-3}$ excludes $z\in F$. Evaluating this
-recurrence gives $1-P_{\rm tape}\approx6.51\cdot10^{-46}$. We may use
-$\epsilon_{\rm abort}=2^{-139}$ for the combined failure probability
-in the independent sampling experiment.
+recurrence gives $1-P_{\rm tape}\approx6.51\cdot10^{-46}$. The mask
+draws are independent of the tapes, so the combined failure probability is
+\[
+  1-\bigl(1-(1-a)^5\bigr)^{573{,}362}P_{\rm tape}
+  < 2^{-139}=\epsilon_{\rm abort}.
+\]
 
 \textbf{Worked example.}
 The first row covers one interactive execution. The oracle experiments
@@ -5366,60 +5374,61 @@ or authenticates a state root.
 \subsection{Checking the Proofs in Lean}
 \label{sec:fastpq-lean}
 
-The source archive contains the proofs in the
-\texttt{Fastpq.Security} namespace. The four bounds in
-Section~\ref{sec:fastpq-results} follow from the same challenge
-schedule and field parameters that the Rust verifier uses.
+The source archive includes the Lean proofs, the Rust comparisons
+and the inputs to each theorem. The proofs use the Goldilocks prime
+and the quartic field defined by $X^4-7$.
 
 \textbf{Theorem 1.}
-\texttt{Verifier.interactive} starts with the assertion that no
-base-field trace satisfies all 923 equations. It counts the first
-exception at each of the ten challenges. If several starts reach
-the same FRI position, the proof carries their combined weight
-into the next round. Weighted correlated agreement is the external
-coding theorem~\cite{rsproximity}. Lean checks its rate, degree convention
-and numerical threshold for each of the six domains.
+\texttt{Verified.interactive} bounds acceptance for every adaptive
+prover when no base-field trace satisfies the 923 equations. It
+counts each start, even when paths merge. Interpolation handles the
+two smallest domains. On the other four, ArkLib's curve theorem%
+~\cite{arkcurves} with slack $1/24$ applies because
+$\sqrt\rho+1/24<1/6$. It gives one exceptional set of size at most
+$m(8/3)n(7/2)^3/\rho\le m2^{14}n$. This fits the budget $mB$ in
+Section~\ref{sec:fastpq-iop}.
 
 \textbf{Theorem 2.}
-\texttt{Verifier.classical} and \texttt{Verifier.quantum} use the
-same test on a partial oracle table. The proof follows nine links
-back to the zero anchor and recovers authenticated openings.
-It counts the two reflections in each quantum read and the
-distinct cells in the verifier's record. For example, the 77
-positions in the reference transcript require 5,630 calls. The
-prover's maximum-size example reaches the bound of 5,993. Both
-counts include the ten tapes~\cite{q77binding,q77frontier,q77paths}.
+\texttt{Verified.classical} allows the player to select the statement
+after its queries. \texttt{Verified.quantum} uses finite circuits with
+real amplitudes. Both follow nine links back to the zero anchor.
+The verifier counts each shared Merkle parent once. The reference
+transcript takes 5,630 calls. The largest opening plan takes 5,993.
+Both counts include the ten tapes~\cite{q77binding,q77frontier,q77paths}.
 
 \textbf{Lemma 3.}
-For fixed challenges, \texttt{compiledSimulation} proves that
-each observable event occurs equally often for the prover and the
-simulator. Once the third tape yields four canonical limbs, its
-base-field test rejects exactly the fixed points of $x\mapsto x^p$.
-Points of degree two and four both pass. The $39/k$ guessing
-bound averages over $\lambda$ and allows the observer's guess
-to depend on it~\cite{q77fixed}.
+\texttt{Concrete.simulation} counts every raw draw, including
+rejections. The prover and simulator give equal counts for every
+event on the public tapes, algebraic answers and six FRI coefficient
+lists. The $39/k$ bound averages over $\lambda$ and allows the
+observer to change its guess with $\lambda$~\cite{q77fixed}.
 
 \textbf{Theorem 4.}
-\texttt{ZeroKnowledge.sequential} sums the changes across 136
-batches and the observer's later queries for each reply.
-\texttt{SimulatorLaw.stream\_bound} counts sampling failures when
-the next coordinate starts with the first unread word. It also
-checks the final tape's quota of 87 canonical candidates, even
-when 77 distinct positions appear earlier~\cite{q77entropy,q77tapes}.
+\texttt{AdaptiveReplies.sequential} lets the next request depend on
+the history $h$. For a test $f$ taking values in $[0,1]$, write
+$Rf(h)$ and $Sf(h)$ for its expected value after one real or
+simulated reply. If $|Rf(h)-Sf(h)|\le b$ for every such test and
+history, the real and simulated continuations $f,g$ satisfy
+\[
+ |Rf(h)-Sg(h)|\le
+ \mathrm{E}_{h'\sim R(h)}|f(h')-g(h')|+b .
+\]
+Starting with the same final test gives $\min(1,mb)$ for $m$
+requests. Here $b$ covers 136 batches, later reads and sampling
+failure~\cite{q77entropy,q77tapes}. Each retry counts as a request.
 
 \textbf{From Rust to the model.}
-The replay tests compare the challenge decoder, public columns,
-degree calculations and transforms with Rust. On the reference
-transcript the two decoders agree on all 3,720 field limbs and
-77 query positions~\cite{fastpqengine,q77tapes}.
+Lean proves the translated decoder correct for every byte string.
+On the reference transcript Rust and Lean agree on all 3,720
+field limbs and 77 positions~\cite{fastpqengine,q77tapes}. The source
+checks also cover the verifier schedule, Merkle traversal and five
+folding rounds.
 
-The Lean kernel checks the deductions from explicit hypotheses.
-The verifier's records must describe legal continuations of the
-interactive proof. The quantum argument requires a decomposition
-into query blocks and orthogonal records. The simulation argument
-requires the conditional distributions of the programmed addresses
-and disclosed answers. The source archive lists these hypotheses
-alongside the theorem statements~\cite{irohaformal}.
+Lean derives a successful replay from the logged calls and decoded
+payloads. Applying these bounds to the executable requires matching
+its encodings and arithmetic to that model. Simulation also requires
+the conditional sampling laws and circuit operations of
+Section~\ref{sec:fastpq-zk} for each request and continuation.
 
 \clearpage
 \setstretch{1.08}

@@ -428,7 +428,6 @@ fn schedule_v1(points: [u64; TEST_SCHEDULE_POINT_COUNT_V1]) -> RnsNativeQpcsRela
 #[test]
 fn exact_geometry_counts_caps_and_cache_are_frozen() {
     assert_eq!(ZK_AMS_MKHE_RNS_NATIVE_LIMBS_V1, 40);
-    assert_eq!(LEGACY_RNS_LIMBS_V1, 38);
     assert_eq!(RECORDS_V1, 43);
     assert_eq!(REPETITIONS_V1, 5);
     assert_eq!(POLYNOMIALS_PER_LIMB_V1, 88);
@@ -623,7 +622,7 @@ fn representative_public_identity_kats_and_native_schedule_frame_are_exact() {
 #[test]
 fn legacy_38_missing_extra_limb_and_short_ciphertext_manifests_fail_closed() {
     let mut missing_new_limbs = exact_manifest_parts_v1();
-    missing_new_limbs.public_a.truncate(LEGACY_RNS_LIMBS_V1);
+    missing_new_limbs.public_a.truncate(38);
     assert!(matches!(
         manifest_from_parts_v1(missing_new_limbs),
         Err(RnsNativePublicPolynomialReaderErrorV1::InvalidCount)

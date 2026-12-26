@@ -97,7 +97,7 @@ private theorem nodes_power (s : Stage) (g : Nat) :
   rw [reorder, ← powPow, order, Semiring.one_pow, Semiring.mul_one]
   simp only [point, CommSemiring.mul_pow, powPow, Nat.mul_right_comm s.stride g s.arity]
 
-private def fiberDomain (s : Stage) (g : Nat) : Algebra.Terminal.Domain F where
+def fiberDomain (s : Stage) (g : Nat) : Algebra.Terminal.Domain F where
   n := s.arity
   two_le := by rw [s.radixSize]; cases s.radix <;> decide
   generator := (Geometry.generator : F)^s.jump
@@ -115,7 +115,7 @@ private def fiberDomain (s : Stage) (g : Nat) : Algebra.Terminal.Domain F where
     exact Nat.eq_of_mul_eq_mul_left s.jumpPos
       ((Geometry.terminalDomain F).distinct _ _ left right eq)
 
-private theorem wire_nodes (s : Stage) (g : Nat) :
+theorem wire_nodes (s : Stage) (g : Nat) :
     Butterfly.cosetNodes (fiberDomain (F := F) s g) = nodes s g := by
   simp only [Butterfly.cosetNodes, fiberDomain, nodes, node_position, powPow]
 
@@ -198,7 +198,7 @@ def coefficientOracles (p : List F) (β₀ β₁ β₂ β₃ β₄ : F) (auth : 
 def terminalVector (q : List F) : List F :=
   (List.range 128).map (fun j => evaluate q (point 65536 j))
 
-private theorem terminal_point (j : Nat) : (point 65536 j : F) =
+theorem terminal_point (j : Nat) : (point 65536 j : F) =
     (Geometry.offset : F) * (Geometry.generator : F)^j := by
   have ⟨root, off⟩ := Geometry.profile_coordinates (F := F)
   change (Geometry.initialRoot : F)^65536 = _ at root

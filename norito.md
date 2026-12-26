@@ -1338,8 +1338,14 @@ tags use the ordinary advertised Norito layout; there is no retired-layout
 decoder. Generated-record frame fixtures cover candidate admission and both
 rebind consent forms.
 
-The only supported SDK/node compatibility handshake is
-`DATA_MODEL_VERSION = 4`. Validation-fee policy and payout-lifecycle proposal
+Torii advertises `DATA_MODEL_VERSION = 5` at `GET /v1/node/capabilities`.
+SDKs require that value before submission. The Norito frame name and schema
+identity alone cannot distinguish the account layout. Norito encodes
+`AccountId` as a byte sequence containing the [50-byte commitment](specs/account_id_commitment.md).
+`SignedTransaction` carries the authority witness outside the signed payload.
+The envelope hash covers the witness, while the transaction ID covers the payload.
+
+Validation-fee policy and payout-lifecycle proposal
 preimages bind the canonical `proposal_operator`; policy proposals also bind
 the exact payout-lifecycle proposal when a payout binding is present. Enacted
 authorization retains the operator, native proposal fingerprint, canonical
@@ -1348,8 +1354,7 @@ Admission validates and derives those bindings rather than accepting a
 validation-fee-specific electorate, snapshot, window, or finalization-evidence
 layout. Proposal-owned `u64` values encoded as JSON numbers are bounded by
 `9,007,199,254,740,991`; canonical decimal-string fields retain the full `u64`
-range. Peers and SDKs reject every other data-model version instead of
-attempting a compatibility decode.
+range.
 
 Admission schedules a mixed batch as one global live-state barrier. Items run
 in canonical input order against the same transaction view, and failure of any

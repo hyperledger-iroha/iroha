@@ -213,7 +213,11 @@ isi "soracloud::RollbackSoracloudService" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
+    "crates/iroha_core/src/runtime/catalog/additions.rs::pub const INROU_WATERMARKS:",
     "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub(crate) fn inrou_watermarks_enabled(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn selected(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::fn checked_binding<'a>(",
+    "crates/iroha_core/src/runtime/catalog.rs::pub fn native_module(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_soracloud_service_revision_identity("]
   model := exec

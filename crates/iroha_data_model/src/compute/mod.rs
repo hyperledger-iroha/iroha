@@ -574,7 +574,7 @@ impl ComputeRoute {
 pub struct ComputeManifest {
     /// Namespace protecting the routes under this manifest.
     pub namespace: Name,
-    /// Manifest ABI version (frozen for compatibility).
+    /// ABI version declared by this compute manifest.
     pub abi_version: u32,
     /// Sandbox guardrails applied to all routes.
     pub sandbox: ComputeSandboxRules,

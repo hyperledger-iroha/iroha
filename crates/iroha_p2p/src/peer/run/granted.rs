@@ -48,6 +48,47 @@ pub(super) async fn next_post<T>(
     .await
 }
 
+enum PeerEvent<T, R> {
+    Post(Option<RetainedPost<T>>),
+    Io(R),
+}
+
+/// Avoid registering every idle post FIFO between ready I/O fragments.
+/// A queued post keeps its weighted priority on every poll. If the socket
+/// stalls, poll the FIFOs even when the snapshot was empty so a racing send
+/// either wins this turn or wakes the task.
+async fn next_event<T, R>(
+    receivers: &mut [post_channel::Receiver<RetainedPost<T>>; Class::COUNT],
+    eligible: [bool; Class::COUNT],
+    cursor: &mut usize,
+    accept_posts: bool,
+    step: impl std::future::Future<Output = R>,
+) -> PeerEvent<T, R> {
+    if !accept_posts {
+        return PeerEvent::Io(step.await);
+    }
+    tokio::pin!(step);
+    std::future::poll_fn(|cx| {
+        let queued = receivers
+            .iter()
+            .zip(eligible)
+            .any(|(rx, allowed)| allowed && !rx.is_empty());
+        if !queued && let Poll::Ready(result) = step.as_mut().poll(cx) {
+            return Poll::Ready(PeerEvent::Io(result));
+        }
+        let posts = std::pin::pin!(next_post(receivers, eligible, cursor));
+        if let Poll::Ready(post) = posts.poll(cx) {
+            return Poll::Ready(PeerEvent::Post(post));
+        }
+        if queued {
+            step.as_mut().poll(cx).map(PeerEvent::Io)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 /// Deliver directly while the actor has space. Once a class encounters
 /// backpressure, its worker owns that class's FIFO until the connection exits.
 /// A blocked actor queue must neither stall the reader nor reorder deliveries.
@@ -330,35 +371,39 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
                 () = &mut termination => break,
                 () = &mut idle => { iroha_logger::debug!("Authenticated credit peer idle timeout"); break; }
                 _ = ping.tick() => { if stream.request_ping().is_err() { break; } }
-                post = next_post(&mut post_receivers, eligible, &mut cursor), if posts_open && post_burst < Class::COUNT => {
-                    match post {
-                        Some(post) => {
-                            post_burst += 1;
-                            if let Err((error, retained)) = stream.enqueue(post) {
-                                // Dropping the exact accepted post closes its flush ACK;
-                                // the upstream retained sender owns retry, never a fake ACK.
-                                drop(retained);
-                                iroha_logger::warn!(?error, "Admitted post failed canonical credit encoding"); break;
-                            }
+                event = next_event(
+                    &mut post_receivers,
+                    eligible,
+                    &mut cursor,
+                    posts_open && post_burst < Class::COUNT,
+                    stream.step(),
+                ) => match event {
+                    PeerEvent::Post(Some(post)) => {
+                        post_burst += 1;
+                        if let Err((error, retained)) = stream.enqueue(post) {
+                            // Closing the exact flush ACK leaves retry with the retained sender.
+                            drop(retained);
+                            iroha_logger::warn!(?error, "Admitted post failed canonical credit encoding");
+                            break;
                         }
-                        None => posts_open = false,
                     }
-                }
-                result = stream.step() => {
-                    post_burst = 0;
-                    match result {
-                        Ok(message) => {
-                            if stream.authenticated_records() != authenticated_before { idle.as_mut().reset(Instant::now() + idle_timeout); }
-                            if let Some(message) = message
-                                && !dispatch(message, &peer_message_senders, &mut overflow, &mut termination_guard.dispatch_workers).await
-                            {
-                                break;
-                            }
+                    PeerEvent::Post(None) => posts_open = false,
+                    PeerEvent::Io(Ok(message)) => {
+                        post_burst = 0;
+                        if stream.authenticated_records() != authenticated_before {
+                            idle.as_mut().reset(Instant::now() + idle_timeout);
                         }
-                        Err(error) => { iroha_logger::warn!(?error, "Mandatory credit record stream failed"); break; }
+                        if let Some(message) = message
+                            && !dispatch(message, &peer_message_senders, &mut overflow, &mut termination_guard.dispatch_workers).await
+                        {
+                            break;
+                        }
                     }
-                }
-
+                    PeerEvent::Io(Err(error)) => {
+                        iroha_logger::warn!(?error, "Mandatory credit record stream failed");
+                        break;
+                    }
+                },
             }
         }
         // Actual stream drops I/O before ledger. Delivered old-tenure messages
@@ -438,6 +483,90 @@ mod tests {
             payload,
             OutboundPostOwnership::new(bytes.try_reserve(2048, false).unwrap(), None),
         )
+    }
+
+    #[tokio::test]
+    async fn post_arriving_during_a_pending_io_poll_cannot_lose_its_wakeup() {
+        let (senders, mut receivers) = handles::class_channels(1);
+        let mut cursor = 0;
+        let step = std::future::poll_fn(|_| {
+            assert!(
+                senders.classes[Class::Safety.index()]
+                    .try_send(post(Fixture::Safety(1)))
+                    .is_ok()
+            );
+            Poll::<()>::Pending
+        });
+        let event = next_event(
+            &mut receivers,
+            [true; Class::COUNT],
+            &mut cursor,
+            true,
+            step,
+        )
+        .await;
+        assert!(matches!(event, PeerEvent::Post(Some(_))));
+        assert_eq!(cursor, 1);
+    }
+
+    #[tokio::test]
+    async fn ready_io_respects_post_priority_eligibility_and_the_burst_limit() {
+        use std::future::ready;
+        let (senders, mut receivers) = handles::class_channels(1);
+        let mut cursor = 0;
+        let mut eligible = [true; Class::COUNT];
+        let i = Class::Safety.index();
+        assert!(
+            senders.classes[i]
+                .try_send(post(Fixture::Safety(2)))
+                .is_ok()
+        );
+        drop(senders);
+        // Both a full class and the burst limit must leave the accepted
+        // post intact even after its last sender has gone away.
+        eligible[i] = false;
+        for accept in [true, false] {
+            assert!(matches!(
+                next_event(&mut receivers, eligible, &mut cursor, accept, ready(42)).await,
+                PeerEvent::Io(42)
+            ));
+            eligible[i] = true;
+            assert_eq!(cursor, 0);
+        }
+        assert!(matches!(
+            next_event(&mut receivers, eligible, &mut cursor, true, ready(42)).await,
+            PeerEvent::Post(Some(_))
+        ));
+        assert_eq!(cursor, 1);
+        assert!(matches!(
+            next_event(
+                &mut receivers,
+                eligible,
+                &mut cursor,
+                true,
+                std::future::pending::<()>()
+            )
+            .await,
+            PeerEvent::Post(None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn simultaneous_wake_rechecks_posts_before_a_ready_socket() {
+        use futures::FutureExt as _;
+        let (senders, mut receivers) = handles::class_channels(1);
+        let mut cursor = 0;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let event = next_event(&mut receivers, [true; Class::COUNT], &mut cursor, true, rx);
+        tokio::pin!(event);
+        assert!(event.as_mut().now_or_never().is_none());
+        tx.send(()).unwrap();
+        assert!(
+            senders.classes[Class::Safety.index()]
+                .try_send(post(Fixture::Safety(3)))
+                .is_ok()
+        );
+        assert!(matches!(event.await, PeerEvent::Post(Some(_))));
     }
 
     #[test]

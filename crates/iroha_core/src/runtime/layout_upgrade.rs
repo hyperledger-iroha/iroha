@@ -151,15 +151,20 @@ pub fn stage(
     if rows.len() > limit + 1 {
         return Err(MigrationError::StageLimit);
     }
+    // The cursor survives cutover. Even a drain of an empty table must not
+    // carry an invalid source key forward into the retirement record.
+    if !record.cursor.is_empty() {
+        (table.compare)(&record.cursor, &record.cursor)?;
+    }
     let mut previous = if drain {
         &[][..]
     } else {
         record.cursor.as_slice()
     };
-    if !previous.is_empty() {
-        (table.compare)(previous, previous)?;
-    }
-    let mut effects = Vec::with_capacity(rows.len().min(limit));
+    let mut effects = Vec::new();
+    effects
+        .try_reserve_exact(rows.len().min(limit))
+        .map_err(|_| MigrationError::Deferred(DecodeAttemptErrorKind::Allocator))?;
     for (index, row) in rows.iter().enumerate() {
         if !previous.is_empty() && (table.compare)(previous, row.key)? != Ordering::Less {
             return Err(MigrationError::InvalidOrder);
@@ -216,10 +221,13 @@ pub fn barrier(
     if !record.barrier_holds() {
         return Err(MigrationError::WrongPhase);
     }
-    (table.compare)(key, key)?;
-    if !record.staged()
-        && (record.cursor.is_empty() || (table.compare)(key, &record.cursor)? == Ordering::Greater)
-    {
+    let copied = if record.cursor.is_empty() {
+        (table.compare)(key, key)?;
+        false
+    } else {
+        (table.compare)(key, &record.cursor)? != Ordering::Greater
+    };
+    if !record.staged() && !copied {
         return Ok(None);
     }
     Ok(Some(Mutation {

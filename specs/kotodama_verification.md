@@ -11,7 +11,8 @@ everything else in the language.
 ## 1. The rule
 
 **A specification that is not proved never reaches an artifact.** A source unit that contains a
-contract clause, an `invariant`, a `prove` statement or a `#[verified]` function is *specified*.
+contract clause, an `invariant`, `transition` or `progress` declaration, a `prove` statement
+or a `#[verified]` function is *specified*.
 `koto build` discharges every obligation of a specified unit and fails when one is refuted, unknown
 or unsupported. There is no flag that builds a specified unit without proving it.
 
@@ -34,13 +35,14 @@ clause          = "requires" "(" spec ("," expression)? ","? ")"
                 | "ensures" "(" spec ","? ")" ;
 for-statement   = "for" for-header ("invariant" "(" spec ","? ")")* block ;
 invariant-item  = ("invariant" | "transition") identifier "(" spec ","? ")" ";" ;
+progress-item   = "progress" identifier "(" spec "," identifier ","? ")" ";" ;
 ghost-statement = "ghost" "let" identifier "=" spec ";" ;
 prove-statement = "prove" "(" spec ","? ")" ";" ;
 spec            = expression | quantified ;
 quantified      = ("forall" | "exists") "(" type identifier ("," type identifier)* ":" spec ")" ;
 ```
 
-`requires`, `ensures`, `invariant`, `forall`, `exists`, `old`, `result`, `sum` and
+`requires`, `ensures`, `invariant`, `transition`, `progress`, `forall`, `exists`, `old`, `result`, `sum` and
 `implies` are contextual: they have their specification meaning only in the positions above and
 inside a `spec`, and remain ordinary identifiers elsewhere. A clause follows the return type (or the
 parameters and authorization when there is none) and precedes the block.
@@ -143,6 +145,12 @@ on outer errors. It never assumes the transition on entry. A transition requires
 least one `kotoage`. These safety properties compose over finite sequences of ordinary
 transactions within one code selection. Initializers and migrations are separate.
 The rule makes no promise of eventual inclusion, eventual settlement or progress.
+
+For conditional liveness, `progress name(rank, driver);` proves a nonnegative,
+nonincreasing integer measure. It checks that a designated parameterless
+`#[verified] kotoage` returns successfully and decreases that measure in every
+positive-rank state. The [progress rule](kotodama_liveness.md) specifies the
+source checks, trace theorem and fairness assumptions needed for completion.
 
 A counted loop binds an immutable index. Only the compiler advances the index,
 once per completed iteration, including after `continue`.
@@ -425,6 +433,9 @@ its source range. It is never skipped.
 | --- | --- |
 | `ensures` | the clause holds at each normal return |
 | `invariant` | the seiyaku invariant is established or preserved |
+| `transition` | the declared relation holds across each ordinary invocation |
+| `progress` | the rank never increases and a successful driver reduces it when positive |
+| `driver-return` | from any positive rank, the unfolded driver returns successfully and satisfies modeled commit prerequisites |
 | `precondition` | a private callee's `requires` holds at the call |
 | `loop-entry`, `loop-step` | a loop invariant holds initially and is preserved |
 | `prove` | the stated fact holds |
@@ -643,29 +654,66 @@ own report to cover its implementation and further dependencies.
 
 ### 7.1 Prepared-call execution gas
 
-`--max-ivm-gas` adds the `ivm-gas` checker to the report. It records the active
-`ivm::gas::schedule_hash()`, requested `limit` and scope `prepared_root_execution`.
-Each entry has either a numeric `upper_bound` with status `checked` or `over_budget`,
-or status `unsupported` and a reason. Exceeding the cap means this bound was insufficient
-to prove the requested limit. The checker can conservatively count infeasible paths.
-Failure sets the overall `proved` field to false, withholds requested artifact bytes and
-exits nonzero. Builds reject an unestablished bound with `E_GAS_BOUND`.
+Both `koto verify` and `koto build` accept one of two mutually exclusive gas limits.
+Either implies `--bytecode`. The checker operates on the exact admitted root image and
+checks every public entry under the non-ZK C10 ABI V1 or C10 runtime lifecycle profile.
 
-The checker in `kotodama_toolchain/src/bin/koto/gas.rs` works on the admitted image under
-strict contract return integrity. It visits instruction words in reverse order. A terminal
-outer return costs its scheduled gas. Other instructions cost `ivm::gas::cost_of` plus the
-largest already checked successor cost. Both arms of a branch must be bounded. A reachable
-backward edge, indirect jump other than the outer return, child call, host syscall, invalid
-successor, missing price, overflow or ZK mode prevents a bound. The check is independent of
-the kernel and Lean certificates and relies on the matched IVM gas schedule and call rules.
+| Option | Report checker and scope | Guarantee for a prepared root call |
+| --- | --- | --- |
+| `--max-ivm-gas N` | `ivm-gas`, `prepared_root_execution` | At most N gas for all outcomes, including traps. |
+| `--max-ivm-return-gas N` | `ivm-return-gas`, `prepared_root_return` | At most N gas consumed after refunds if the root returns normally, including a returned `Err`. Traps and peak reservations are excluded. |
 
-The bound covers execution with prepared argument words, result-table reservation, root
-frame reservation and validation of the argument and result tables. It supports inline
-booleans, enums, unit and products of those types. Input acquisition and decoding, including
-the default host's public-input syscall, happen outside this bound. Admission, result
-serialization, fees and settlement are also outside it. A bound asserts neither successful
-completion nor sufficient memory. For example, a view that returns a boolean constant is
-eligible. A view loading that boolean from durable state needs a host call and is refused.
+The checker records `scope`, `outcomes`, `limit`, the active `ivm::gas::schedule_hash()`,
+`native_transfer_gas` and `state_value_codec_base`. The last two identify prices shared
+with production code outside the schedule hash. Each entry has either an `upper_bound`
+with status `checked` or `over_budget`, or status `unsupported` with a reason. The checker
+can overestimate costs and include infeasible paths. Failure sets `proved` to false,
+withholds requested artifact bytes and exits nonzero. Builds reject an unestablished
+bound with `E_GAS_BOUND` before publication.
+
+The checker in `kotodama_toolchain/src/bin/koto/gas.rs` charges each word using
+`ivm::gas::cost_of` and adds the largest successor cost. Both branch arms must have
+bounds. A direct call to a declared callable adds its frame, table validation and
+body cost on every invocation, followed by the continuation. This relies on strict
+return integrity. Acyclic backward jumps are allowed. Cycles are rejected except for
+a checked single-entry counted loop with literal zero initialization, an integer
+less-than test against a nonnegative literal N, a unique checked increment by one,
+a straight-line body and a single backedge. The checker rules out alternate entries,
+other index writes, stores, nonnumeric syscalls and nested control flow in that body.
+It counts N full iterations and the final test. Recursion, other indirect transfers,
+invalid edges, missing prices and overflow prevent a bound.
+
+The root also pays for its frame, result-table reservation and validation of both
+tables. Products sum their components, sums take the largest active arm, and lists
+repeat the complete element cost at capacity. Pointer validation can debit the
+envelope length before rejecting a malformed value. The checker therefore allows
+a whole owned memory region even for an integer. Bounds can substantially exceed
+ordinary execution costs.
+
+V1 numeric operations use the staged frame, validation, arithmetic, normalization
+and output charges in `ivm::numeric_gas`. The bounds use maximum intermediate limb
+widths and enumerate dividend and divisor widths because division work need not
+increase with divisor length. Exact decimal division allows two Euclidean steps
+per bit, one factor removal per bit, and the final probes and divisions. Other
+covered charges include constant allocations, pointer transport and comparison,
+input publication, debug and abort operations, time and height, state path
+construction, presence, length, deletion and writes, scoped transfer queuing and
+transfer batch begin/end. The checker uses the production host's bounded quotes.
+
+A state read or typed state codec can reserve all remaining gas and keep it on
+error. Only the normal-return checker accepts these operations. It charges
+`STATE_GET` at the V1 path and value caps. For `STATE_VALUE_ENCODE` and
+`STATE_VALUE_DECODE` it requires an unskippable literal schema. It accounts for
+the schema, table, record, embedded pointer envelopes and separate sum and list
+allocations, including repeated aliases at list capacity. State scans, counts,
+calls to other contracts and other unpriced syscalls remain unsupported.
+
+Both guarantees start after argument acquisition, decoding and preparation.
+Admission, result serialization, transaction fees and settlement of queued effects
+are outside the bound. Neither checker establishes successful completion, sufficient
+memory or liveness. A normal-return bound alone cannot determine a sufficient gas
+limit for execution. These checks are independent of kernel and Lean certificates
+and assume the matching IVM and production host metering rules.
 
 ## 8. Ledger operations
 

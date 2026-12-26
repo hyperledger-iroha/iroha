@@ -52,6 +52,32 @@ theorem reconcile_succeeds : (InrouHost.Reconcile.exec alice).succeeds hostKnown
   decide +kernel
 witness "soracloud::ReconcileSoracloudInrouPlacements" := reconcile_succeeds
 
+/-- Reconciliation also sweeps hosts when there are no hosted services. -/
+def sweep (rule : Option Bool) (h : Host) (now : Nat) : Option (List Host) :=
+  let s := { state with env := { irEnv with inrouWatermarks := rule, rawMs := now }
+                        svc := { state.svc with deployments := [] }
+                        inrou := { state.inrou with hosts := [h] } }
+  s.reconcile.map (·.inrou.hosts)
+
+theorem expiry_follows_selection :
+    sweep none host 1000 = none ∧
+    sweep (some false) host 99999 = some [host] ∧
+    sweep (some false) host 100000 = some [] ∧
+    sweep (some true) host 100000 = some [host] ∧
+    sweep (some true) host 3600000 = some [host] ∧
+    sweep (some true) host 3600001 = some [] := by
+  decide +kernel
+
+theorem rotation_and_withdrawal :
+    let unbound := { host with peer := 4 }
+    sweep (some false) unbound 1000 = some [] ∧
+    sweep (some true) unbound 1000 = some [unbound.withdraw] ∧
+    sweep (some false) unbound.withdraw 3600000 = some [unbound.withdraw] ∧
+    sweep (some true) unbound.withdraw 3600000 = some [unbound.withdraw] ∧
+    sweep (some false) unbound.withdraw 3600001 = some [] ∧
+    sweep (some true) unbound.withdraw 3600001 = some [] := by
+  decide +kernel
+
 theorem advertise_succeeds : (InrouHost.Advertise.exec validator ⟨host, fun _ => true⟩).succeeds served = true := by
   decide +kernel
 witness "soracloud::AdvertiseSoracloudInrouHost" := advertise_succeeds

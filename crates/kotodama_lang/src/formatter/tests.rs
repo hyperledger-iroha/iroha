@@ -2095,6 +2095,15 @@ fn effect_sets_and_asset_attributes_format_without_changing_their_targets() {
 }
 
 #[test]
+fn progress_rank_and_driver_format_as_a_single_declaration() {
+    let source = "seiyaku Drain{state int n;progress done(3-n,tick);#[verified]kotoage fn tick()authorize(anyone){if n<3{n+=1;}}}";
+    let output = format(source);
+    assert_eq!(preserved_tokens(source), preserved_tokens(&output));
+    assert!(output.contains("progress done(3 - n, tick);"), "{output}");
+    assert_eq!(format(&output), output);
+}
+
+#[test]
 fn ghost_snapshots_and_transitions_format_as_proof_declarations() {
     let source = "seiyaku Progress{state int n;transition grows(n>=old(n));#[lemma]fn reflexive(int x)->bool{x==x}kotoage fn run()authorize(anyone){ghost let before=old(n);prove(reflexive(before));}}";
     let output = format(source);

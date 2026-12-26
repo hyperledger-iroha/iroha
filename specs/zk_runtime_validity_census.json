@@ -1532,7 +1532,7 @@
    "gates": "Environment variables read by tools that are not a validator: the command line locating its client configuration (HOME, USERPROFILE), the SoraCloud CLI locating Git Bash for local workspace scripts on Windows (PATH), the deployment tool locating its workspace and build directory (XDG_STATE_HOME, LOCALAPPDATA, CARGO_TARGET_DIR) and the test network harness (which binary to build and with which Cargo features, the release bundle anchors it admits, the developer tools it resolves on PATH, where to keep temporary directories, how many networks run in parallel, whether bind checks are skipped).",
    "decided_by": "Stays local to the tool. None of these values reaches a node's validation: the harness passes its choices to the daemons it starts through their configuration files and command lines.",
    "attribution": "read",
-   "note": "AGENTS.md keeps environment toggles for developer convenience in tests only. PROGRAM_IROHAD_FEATURES_ENV selects the Cargo features of the daemon binary the harness builds; the feature gates themselves are the feature.* entries. Native harness helpers also resolve development tools through PATH and admit inherited release-bundle inputs; these choices control harness execution, not validator proof validity.",
+   "note": "AGENTS.md keeps environment toggles for developer convenience in tests only. PROGRAM_IROHAD_FEATURES_ENV selects the Cargo features of the daemon binary the harness builds. The feature gates themselves are the feature.* entries. Native harness helpers also resolve development tools through PATH and admit inherited release-bundle inputs. IROHA_TEST_REQUIRE_NETWORK controls whether a test can skip a network start denied by the sandbox. These choices affect only harness execution.",
    "sites": [
     ["crates/iroha_cli/src/client_config.rs", "env_read", "HOME", 1],
     ["crates/iroha_cli/src/client_config.rs", "env_read", "USERPROFILE", 1],
@@ -1562,6 +1562,7 @@
     ["crates/iroha_test_network/src/lib.rs", "env_read", "env", 1],
     ["crates/iroha_test_network/src/lib.rs", "env_read", "key", 1],
     ["crates/iroha_test_network/src/lib.rs", "env_read", "var", 1],
+    ["crates/iroha_test_network/src/network_requirement.rs", "env_read", "REQUIRE_NETWORK_ENV", 1],
     ["crates/iroha_test_network/src/release_contract.rs", "env_read", "name", 1]
    ]
   },
@@ -4513,13 +4514,14 @@
    "gates": "SCCP proofs: code that names an activation or a lifecycle state.",
    "decided_by": "Outside the ZK delivery plan; recorded for visibility only.",
    "attribution": "path_rule",
-   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. The TON client reads the activated bucket count to check whether a consumption lookup is in range. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority. The storage and runtime layout transforms use SccpLcProfileActivationV1 as the value type for committed light client profiles.",
+   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. The TON client reads the activated bucket count to check whether a consumption lookup is in range. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority. The installed SCCP storage transform and the runtime layout table name SccpLcProfileActivationV1 as the stored value type. The network key expands while the profile row retains its type. These declarations do not activate a profile.",
    "sites": [
     ["crates/iroha_cli/src/sccp/mod.rs", "activation", "activation", 10],
     ["crates/iroha_cli/src/sccp/origin.rs", "activation", "activation", 9],
     ["crates/iroha_cli/src/sccp/record.rs", "activation", "activation", 2],
     ["crates/iroha_cli/src/sccp/ton.rs", "activation", "activation", 2],
     ["crates/iroha_cli/src/sccp/transfers/burn_guard.rs", "activation", "activation", 3],
+    ["crates/iroha_core/src/runtime/layout_upgrade/tables.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/controls.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/eligibility.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause.rs", "activation", "activation", 5],
@@ -4577,7 +4579,6 @@
     ["crates/iroha_core/src/runtime/catalog.rs", "activation", "activation", 1],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "activation", 6],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "lifecycle", 1],
-    ["crates/iroha_core/src/runtime/layout_upgrade/tables.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients/recovery.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs", "activation", "activation", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs", "activation", "activation", 8],
@@ -7894,7 +7895,7 @@
  },
  "summary": {
   "entries": 254,
-  "sites": 1694,
+  "sites": 1695,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 39, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

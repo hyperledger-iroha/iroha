@@ -235,26 +235,15 @@ def _petal_code(cells: FrameCells, x: float, y: float) -> Optional[int]:
     return None
 
 
-def _ring_lit(dx: float, dy: float, dots: Sequence[bool]) -> bool:
-    """The reference's ring-dot test for a sample at ``(dx, dy)`` from the centre."""
-    radius = math.sqrt(dx * dx + dy * dy)
-    for ring in range(RING_COUNT):
-        ring_radius = RING_RADII[ring]
-        if abs(radius - ring_radius) > DOT_RADIUS:
-            continue
-        slots = RING_SLOTS[ring]
-        theta = math.atan2(dy, dx)
-        if theta < 0.0:
-            theta += math.tau
-        slot = int(round_half_away(theta / math.tau * slots)) % slots
-        if not dots[ring_offset(ring) + slot]:
-            continue
-        angle = math.tau * slot / slots
-        ex = dx - ring_radius * math.cos(angle)
-        ey = dy - ring_radius * math.sin(angle)
-        if math.sqrt(ex * ex + ey * ey) <= DOT_RADIUS:
-            return True
-    return False
+def _dot_offsets(radius: float, slots: int) -> Tuple[Tuple[float, float], ...]:
+    """Dot centres relative to the canvas centre, in the renderer's double precision."""
+    angles = (math.tau * slot / slots for slot in range(slots))
+    return tuple((radius * math.cos(a), radius * math.sin(a)) for a in angles)
+
+
+_RING_DOTS = tuple(
+    _dot_offsets(radius, slots) for radius, slots in zip(RING_RADII, RING_SLOTS, strict=True)
+)
 
 
 def _paint_backdrop(xs: Sequence[float], ys: Sequence[float], codes: bytearray) -> None:
@@ -446,34 +435,20 @@ def _fixed_layer(xs: Tuple[float, ...], ys: Tuple[float, ...]) -> bytes:
     return bytes(codes)
 
 
-def _paint_square(
-    cells: FrameCells, xs: Tuple[float, ...], ys: Tuple[float, ...], codes: bytearray
+def _paint_dots(
+    dots: Sequence[bool], xs: Sequence[float], ys: Sequence[float], codes: bytearray
 ) -> None:
-    """The square's shapes over the samples of the rows ``ys`` and columns ``xs`` (both
-    ascending; every shape lies within the square, so rows outside it are never touched)."""
-    # The finders, the ring dots and the field (petals over the backdrop) occupy disjoint
-    # parts of the canvas, so painting each over its own samples shades every sample as
-    # the reference's priority order (finders, dots, petals, backdrop) does.
+    """Paint each lit slot over the samples in its disc."""
     span = len(xs)
-    _paint_petals(cells, xs, ys, codes)
-    # ring dots: paint around every lit slot. Near a slot only that slot's dot can be drawn
-    # (slots are 29 units apart, rings 35), and a sample well inside its disc passes every
-    # test of the reference's ring search, so only the rim needs the search itself.
-    dots = cells.dots
     reach = DOT_RADIUS + 1.0
     inner = DOT_RADIUS - 1e-6
     x_offsets = [x - CENTER for x in xs]
     y_offsets = [y - CENTER for y in ys]
-    for ring in range(RING_COUNT):
-        slots = RING_SLOTS[ring]
+    for ring, offsets in enumerate(_RING_DOTS):
         ring_radius = RING_RADII[ring]
-        offset = ring_offset(ring)
-        for slot in range(slots):
-            if not dots[offset + slot]:
+        for flat, (px, py) in enumerate(offsets, ring_offset(ring)):
+            if not dots[flat]:
                 continue
-            angle = math.tau * slot / slots
-            px = ring_radius * math.cos(angle)
-            py = ring_radius * math.sin(angle)
             cols = range(
                 bisect_left(xs, CENTER + px - reach), bisect_right(xs, CENTER + px + reach)
             )
@@ -490,7 +465,12 @@ def _paint_square(
                     distance = math.sqrt(ex * ex + ey2)
                     if distance > DOT_RADIUS:
                         continue
-                    if distance <= inner or _ring_lit(dx, dy, dots):
+                    # The 9-unit disc lies entirely in this slot (neighbours are
+                    # over 27 units away). At the rim, rounding can still affect
+                    # the reference's separate test of distance to the ring.
+                    if distance <= inner or (
+                        abs(math.sqrt(dx * dx + dy * dy) - ring_radius) <= DOT_RADIUS
+                    ):
                         codes[base + i] = _RING_BASE + ring
 
 
@@ -690,7 +670,8 @@ def _render_rows(cells: FrameCells, options: RenderOptions, height: int, top: fl
     else:
         codes = bytearray(span * len(ys))
         _paint_fixed(xs, ys, codes)
-    _paint_square(cells, xs, ys, codes)
+    _paint_petals(cells, xs, ys, codes)
+    _paint_dots(cells.dots, xs, ys, codes)
     if not compact and ys and (ys[0] < 0.0 or ys[-1] >= CANVAS):
         _paint_kana(cells, xs, ys, codes)
     palette = options.palette
@@ -1111,21 +1092,11 @@ def draw_list(cells: FrameCells, palette: Optional[Palette] = None) -> DrawList:
                 )
             )
     dots = []
-    for ring in range(RING_COUNT):
-        slots = RING_SLOTS[ring]
-        offset = ring_offset(ring)
+    for ring, offsets in enumerate(_RING_DOTS):
         color = palette._gradient(ring, RING_COUNT - 1)
-        for slot in range(slots):
-            if cells.dots[offset + slot]:
-                angle = math.tau * slot / slots
-                dots.append(
-                    DotShape(
-                        CENTER + RING_RADII[ring] * math.cos(angle),
-                        CENTER + RING_RADII[ring] * math.sin(angle),
-                        DOT_RADIUS,
-                        color,
-                    )
-                )
+        for flat, (px, py) in enumerate(offsets, ring_offset(ring)):
+            if cells.dots[flat]:
+                dots.append(DotShape(CENTER + px, CENTER + py, DOT_RADIUS, color))
     tiles = tuple(
         KanaTileShape(
             index=index,

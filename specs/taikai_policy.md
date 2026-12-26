@@ -89,9 +89,8 @@ exact custody-provider lineage without revealing secrets.
 
 - New command: `iroha app taikai cek-rotate --event-id <event> --stream-id <stream> \
   --effective-segment <seq> --kms-profile <profile>` which:
-  1. Requests a fresh GCK wrap key from the configured provider profile. The
-     stable `--kms-profile` flag name is compatibility vocabulary, not a hardware
-     or managed-KMS requirement.
+  1. Requests a fresh GCK wrap key from the custody provider selected by
+     `--kms-profile`. Software providers are supported.
   2. Emits a Norito `CekRotationReceiptV1` containing the old/new key labels
      and a non-zero HKDF salt.
   3. Stores the receipt under

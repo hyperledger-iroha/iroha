@@ -20,6 +20,7 @@ RESULT = "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs"
 BLOCK = "crates/iroha_data_model/src/block/mod.rs"
 BLOCK_PAYLOAD = "crates/iroha_data_model/src/block/payload.rs"
 PROPOSAL_OWNER = "crates/iroha_data_model/src/block/output_proposal.rs"
+OUTPUT_STAGING = "crates/iroha_data_model/src/block/output_staging.rs"
 OUTPUT_STRUCTURE = "crates/iroha_data_model/src/block/native_results.rs"
 REGISTRY = "crates/iroha_data_model/src/sumeragi_finality/checked_wire/parent.rs"
 COMPARED = "crates/iroha_data_model/src/sumeragi_finality/checked_wire/publication.rs"
@@ -128,8 +129,14 @@ WIRING = {
     "kuraProposalInstall": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn install("),
     "kuraProposalCommitRows": (BLOCK, "SignedBlock", "fn install_checked_outputs("),
     "kuraOutputTree": (PROPOSAL_OWNER, None, "pub(super) fn output_tree("),
+    "kuraOutputRows": (OUTPUT_STAGING, None, "impl<'a> Rows<'a> {"),
+    "kuraOutputEligibility": (OUTPUT_STAGING, None, "fn eligible()"),
+    "kuraTranscriptRow": (OUTPUT_STAGING, None, "impl SerializePayload for MapEntry<'_> {"),
+    "kuraOutputColumn": (OUTPUT_STAGING, None, "impl<const MAP: bool> SerializePayload for Column<'_, MAP> {"),
+    "kuraOutputFields": (OUTPUT_STAGING, None, "struct Fields<'a> {"),
     "kuraIndexedTree": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "pub fn try_from_indexed_leaves("),
     "kuraMintSeal": (SEAL, "StateBlock<'_>", "fn attach_execution_outputs<'block, E>("),
+    "kuraFinalizeSources": ("crates/iroha_core/src/state/fastpq_source_inventory.rs", "StateBlock<'_>", "pub(super) fn finalize_owned_fastpq_source_inventory_with_pending("),
     "kuraRecountDuringInventory": (SEAL, None, "pub(super) fn recount_during_inventory<T, E>("),
     "kuraRetainedRowBytes": (SEAL, None, "pub(super) fn retained_row_bytes("),
     "kuraSealAfterAttach": (SEAL, "StateBlock<'_>", "pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>("),
@@ -161,6 +168,7 @@ ATTRIBUTES = {key: "#[must_use]" for key in ("kuraStagingGet", "kuraConstruct", 
 ATTRIBUTES.update({
     "kuraPayloadComparison": '#[cfg(any(test, feature = "transparent_api"))]',
     "kuraProposalInstall": "#[allow(clippy::too_many_arguments)]",
+    "kuraOutputFields": "#[derive(Encode)]",
     "kuraProposalCommitRows": '#[cfg(any(test, feature = "transparent_api"))] #[allow(clippy::too_many_arguments)]',
 })
 
@@ -170,6 +178,7 @@ BINDING_TOKENS = {
     "kuraRuntimeModule": ("crates/iroha_core/src/lib.rs", "#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod runtime;"),
     "kuraLifecycleSupportModule": ("crates/iroha_core/src/runtime.rs", "pub(crate) mod lifecycle_support;"),
     "kuraProposalOwnerModule": (BLOCK, '#[cfg(any(test, feature = "transparent_api"))] mod output_proposal;'),
+    "kuraOutputStagingModule": (BLOCK, '#[cfg(any(test, feature = "transparent_api"))] mod output_staging;'),
     "kuraComparisonModule": ("crates/iroha_data_model/src/sumeragi_finality/checked_wire.rs", "mod publication;"),
     "kuraWitnessedBlockModule": (f"{NODE}/executor.rs", "pub(super) mod witnessed_block;"),
     "kuraBlockModule": (LIB, "pub mod block;"),

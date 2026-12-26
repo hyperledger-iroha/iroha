@@ -501,11 +501,11 @@ pub const BUILTIN_DOCS: &[(&str, &str)] = &[
     ),
     (
         "ledger::query::seiyaku_instance",
-        "Query a seiyaku instance by its Name alias or Norito-encoded contract address.",
+        "Query a seiyaku instance by a Name alias or canonical Norito bytes for a ContractAddress.",
     ),
     (
         "ledger::query::seiyaku_manifest",
-        "Query an encoded seiyaku manifest.",
+        "Query a seiyaku manifest by canonical Norito bytes for a ContractArtifactId containing the data space ID and code hash.",
     ),
     ("ledger::role::grant", "Grant a role to an account."),
     (

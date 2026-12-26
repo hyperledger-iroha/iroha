@@ -28028,10 +28028,7 @@
               "DA_INGEST_QUOTA_MAX_BYTES_PER_ACCOUNT",
               "DA_ROTATION_MAX_HITS_PER_WINDOW",
               "PIPELINE_AMX_PER_DATASPACE_BUDGET_MS",
-              "PIPELINE_AMX_GROUP_BUDGET_MS",
-              "STAKING_MAX_STAKE_SHARES_PER_VALIDATOR",
-              "STAKING_MAX_PENDING_UNBONDS_PER_SHARE",
-              "STAKING_MAX_SLASH_BPS"
+              "PIPELINE_AMX_GROUP_BUDGET_MS"
             ],
             "exprs": {
               "MAX_NEXUS_AMX_CONTEXT_BYTES_V1": "1 << 20",
@@ -28044,10 +28041,7 @@
               "DA_INGEST_QUOTA_MAX_BYTES_PER_ACCOUNT": "\"nexus.da.ingest_quota_max_bytes_per_account\"",
               "DA_ROTATION_MAX_HITS_PER_WINDOW": "\"nexus.da.rotation.max_hits_per_window\"",
               "PIPELINE_AMX_PER_DATASPACE_BUDGET_MS": "\"pipeline.amx_per_dataspace_budget_ms\"",
-              "PIPELINE_AMX_GROUP_BUDGET_MS": "\"pipeline.amx_group_budget_ms\"",
-              "STAKING_MAX_STAKE_SHARES_PER_VALIDATOR": "\"nexus.staking.max_stake_shares_per_validator\"",
-              "STAKING_MAX_PENDING_UNBONDS_PER_SHARE": "\"nexus.staking.max_pending_unbonds_per_share\"",
-              "STAKING_MAX_SLASH_BPS": "\"nexus.staking.max_slash_bps\""
+              "PIPELINE_AMX_GROUP_BUDGET_MS": "\"pipeline.amx_group_budget_ms\""
             }
           }
         ]
@@ -29335,6 +29329,16 @@
             }
           }
         ]
+      },
+      {
+        "path": "crates/iroha_core/src/state/fastpq_source_inventory.rs",
+        "reason": "The transcript recorder observes Norito's existing maximum archive length only at an unmetered encode root with no active decode flags. Reuse of the original public seal requires the same inventory, unchanged codec policy and an ordered preflight. Otherwise the recorder verifies the finalized transcript map in full. This helper sets no archive or transcript limit.",
+        "symbols": [
+          "unmetered_limit"
+        ],
+        "exprs": {
+          "unmetered_limit": "(norito::core::unmetered_encode_root() && norito::core::effective_decode_flags().is_none()) .then(norito::core::max_archive_len)"
+        }
       },
       {
         "path": "crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs",
@@ -32472,6 +32476,28 @@
           ]
         },
         {
+          "reason": "Output staging starts at 256 rows, matching the output tree worker threshold. Smaller batches use the ordinary leaf hashes and result encoding. This choice leaves the executed block wire limit and allocation checks unchanged.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/block/output_staging.rs",
+              "sites": {
+                "outputs.len() < 256": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "At 128 prepared payments a local digest run may allocate a charged call index. Smaller runs, refused allocations and unsuccessful indexing use the sorted lookup. Both paths check the full call and packed words. This threshold changes no payment count or admission rule.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/fastpq/transfer_digest_plan.rs",
+              "sites": {
+                "count >= 128": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "The event count selects when a worker can hash immutable publication events alongside quantity witness retention. Small buffers and any worker miss use the ordinary ordered digest. The threshold only changes local scheduling.",
           "files": [
             {
@@ -32526,7 +32552,7 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/sumeragi/epoch_election/phragmen.rs",
+              "path": "crates/iroha_core/src/sumeragi/epoch_election.rs",
               "sites": {
                 "cap < 4": 1
               }

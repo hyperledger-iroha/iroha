@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -47,6 +48,8 @@ def observed(value, changes=None):
               'arena_allocations': 2 if charged else 0, 'arena_enforced': value.code != 3,
               'validity_only': True, 'protocol_effect': False, 'acceleration_identity_external': True,
               'complete_workspace_certificate': False, 'profile_qualified': False}
+    if value.code == 3:
+        report["input_kind"] = value.staging_input
     report.update(changes or {})
     output = '' if value.code == 73 else json.dumps(report)
     return supervisor.finish(subprocess.CompletedProcess(['worker'], value.code, output, ''), raw, sum(value.lengths))
@@ -98,6 +101,21 @@ def test_controls_preserve_distinct_bounds_and_failure_meanings():
 def test_expected_reports_and_fatal_results(name):
     value = case(name)
     assert campaign.validate(value, observed(value))['outcome'] == value.outcome
+
+
+@pytest.mark.parametrize("part,other", [("context", "envelope"), ("envelope", "context")])
+def test_retrieval_failure_checks_the_input_and_zero_allocations(part, other):
+    value = case(part + "_file_over_cap")
+    assert value.staging_input == part
+    with pytest.raises(ValueError, match="another input"):
+        campaign.validate(value, observed(value, {"input_kind": other}))
+    for count in (False, 0.0, 1):
+        with pytest.raises(ValueError, match="worker arena"):
+            campaign.validate(value, observed(value, {"arena_allocations": count}))
+    for fields in ({"staging_input": None}, {"staging_input": other}, {"stage": "staging_open"},
+                   {"stage": "staging_not_regular"}, {part: b""}, {"code": 0}):
+        with pytest.raises(ValueError, match="staging input"):
+            replace(value, **fields)
 
 
 @pytest.mark.parametrize('changes', [

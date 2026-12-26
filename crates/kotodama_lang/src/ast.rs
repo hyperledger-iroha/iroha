@@ -343,14 +343,16 @@ pub struct EnsuresClause {
     /// Boolean postcondition.
     pub condition: Expr,
 }
-/// A seiyaku-level `invariant name(condition);` declaration.
+/// A seiyaku-level invariant, transition, or progress declaration.
 #[derive(Debug, PartialEq, Clone)]
 pub struct InvariantDecl {
     /// A two-state property of each ordinary state-changing entry, never an entry assumption.
     pub transition: bool,
+    /// Entry that must strictly decrease the integer rank while work remains.
+    pub progress_driver: Option<String>,
     /// Declared invariant name.
     pub name: String,
-    /// Boolean condition over durable state and constants.
+    /// Boolean condition or integer progress rank over durable state and constants.
     pub condition: Expr,
 }
 /// Operation available only inside a specification.

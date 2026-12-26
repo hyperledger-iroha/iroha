@@ -38,13 +38,10 @@ async fn genesis_block_is_committed_with_some_offline_peers() -> Result<()> {
             .start(network.config_layers(), Some(&genesis))
             .await
         {
-            if let Some(reason) = sandbox::sandbox_reason(&err) {
-                eprintln!(
-                    "sandboxed network restriction detected while starting genesis_block_is_committed_with_some_offline_peers; skipping ({reason})"
-                );
-                return Ok(());
-            }
-            return Err(err);
+            return sandbox::network_start_refused(
+                err,
+                stringify!(genesis_block_is_committed_with_some_offline_peers),
+            );
         }
     }
     let sync_started = Instant::now();

@@ -27,6 +27,7 @@ pub mod fslock_ports;
 pub mod genesis_support;
 #[cfg(test)]
 mod native_program_fixture;
+pub mod network_requirement;
 mod release_contract;
 pub use development_process::{
     command as development_process_command, require_development_process_mode,
@@ -10865,14 +10866,25 @@ mod tests {
         mutex.lock().await
     }
     fn skip_network_tests(test_name: &str) -> bool {
-        static LOOPBACK_BIND_ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let can_bind = *LOOPBACK_BIND_ALLOWED
-            .get_or_init(|| std::net::TcpListener::bind(("127.0.0.1", 0)).is_ok());
-        if can_bind {
-            false
-        } else {
-            eprintln!("skipping {test_name}: environment denies binding TCP sockets on 127.0.0.1");
-            true
+        static BIND_RESULT: std::sync::OnceLock<io::Result<()>> = std::sync::OnceLock::new();
+        match BIND_RESULT.get_or_init(|| std::net::TcpListener::bind(("127.0.0.1", 0)).map(drop)) {
+            Ok(()) => false,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                network_requirement::assert_network_optional(err);
+                eprintln!("skipping {test_name}: loopback bind denied: {err}");
+                true
+            }
+            Err(err) => panic!("{test_name}: unexpected loopback bind failure: {err}"),
+        }
+    }
+    #[test]
+    fn denied_loopback_requires_optional_network_mode() {
+        for value in ["0", "1", "invalid"] {
+            let requirement = network_requirement::parse_network_start_requirement(Some(value));
+            let result = std::panic::catch_unwind(|| {
+                network_requirement::assert_network_optional_for(requirement, "denied test bind");
+            });
+            assert_eq!(result.is_ok(), value == "0");
         }
     }
     #[tokio::test]
@@ -11536,6 +11548,7 @@ mod tests {
             Ok(listener) => listener,
             Err(err) => {
                 if err.kind() == io::ErrorKind::PermissionDenied {
+                    network_requirement::assert_network_optional(&err);
                     eprintln!("skipping preflight_bind_detects_in_use_port: {err}");
                     return;
                 }
@@ -11550,6 +11563,7 @@ mod tests {
         match result {
             Err(err) if err.kind() == io::ErrorKind::AddrInUse => {}
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                network_requirement::assert_network_optional(&err);
                 eprintln!("skipping preflight check: {err}");
             }
             Err(err) => panic!("unexpected preflight bind error: {err}"),

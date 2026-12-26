@@ -442,6 +442,15 @@ test("ring slots provide exactly the lane D capacity", () => {
   assert.deepEqual(splitSlot(295), [2, 107]);
 });
 
+test("outer ring gate crosses slot zero without changing data bit order", () => {
+  const roles = slotRoles();
+  const outer = roles.slice(188);
+  const slots = (kind) => outer.flatMap((role, index) => role.kind === kind ? [index] : []);
+  assert.deepEqual(slots("gate"), [0, 1, 27, 28, 54, 55, 107]);
+  assert.deepEqual(slots("guard"), [2, 26, 29, 53, 56, 106]);
+  dataSlots().forEach((slot, bit) => assert.deepEqual(roles[slot], { kind: "data", bit }));
+});
+
 test("gates and guards never touch the top of a ring", () => {
   const roles = slotRoles();
   for (let flat = 0; flat < roles.length; flat += 1) {

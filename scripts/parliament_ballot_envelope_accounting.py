@@ -50,7 +50,7 @@ SOURCES = (
     "crates/norito_derive_syntax/src/lib.rs",
     "crates/norito_derive_syntax/src/rename.rs",
 )
-SOURCE_SHA256 = "521ba6ddc4de556a1799aa9653c4d689cc10f81c0bdce8b62eab6953460ea379"
+SOURCE_SHA256 = "542914ef8b66fdd1471f20ab8194d4cb42a0ae9ef29866747668376d458d5631"
 HEADER = 40
 PROOF = 233_012
 ENVELOPE_CAP = 262_144

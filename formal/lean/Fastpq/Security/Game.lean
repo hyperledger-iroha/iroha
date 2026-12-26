@@ -135,7 +135,7 @@ theorem queries {K : Type} [Lean.Grind.Field K] {f : K → K} {paths : List K}
     (far : Far paths 2 f) (line : GraphDegree.Represented 2 f)
     (live : Nat → Bool) (covers : (List.range QuerySampler.domain).countP live ≤ paths.length)
     (next : List Nat → Tree (List Nat))
-    (reject : ∀ raw, Sampling.accepts live raw = false → next raw = .stop false)
+    (reject : ∀ raw ∈ Sampling.rawTapes 93, Sampling.accepts live raw = false → next raw = .stop false)
     (pos : 0 < (Sampling.rawTapes 93).length) :
     Safe (.read (Sampling.rawTapes 93) pos next) [1/6^77] := by
   have size := terminal_count far line
@@ -149,8 +149,8 @@ theorem queries {K : Type} [Lean.Grind.Field K] {f : K → K} {paths : List K}
     apply Rat.le_of_mul_le_mul_left _ (show (0:Rat) < 6^77 by decide)
     rw [Rat.mul_comm _ (_ * (1 / 6^77)), Rat.mul_assoc, Rat.div_mul_cancel (by decide +kernel), Rat.mul_one]
     exact b
-  · intro raw _ h
-    rw [reject raw h]
+  · intro raw mem h
+    rw [reject raw mem h]
     exact .reject _
 
 end Game

@@ -13,6 +13,7 @@
  * Each NAME is the source of a regular expression over test names.
  */
 
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -35,32 +36,28 @@ export function parseArguments(argv) {
 }
 
 export async function runNamedTests({ files, names, output = process.stdout }) {
-  const patterns = names.map((name) => new RegExp(name, "u"));
-  const outcome = names.map(() => ({ passed: 0, skipped: 0 }));
+  const checks = names.map((name) => ({ name, pattern: new RegExp(name, "u"), skipped: false }));
+  const pending = new Set(checks);
   let failed = 0;
-  const events = run({ files, testNamePatterns: patterns });
+  const events = run({ files, testNamePatterns: checks.map(({ pattern }) => pattern) });
   events.on("test:fail", (event) => {
     if (event.todo === undefined) failed += 1;
   });
   events.on("test:pass", (event) => {
     // Node reports a file without a selected test as one passing test.
     if (files.includes(path.resolve(event.name))) return;
-    patterns.forEach((pattern, index) => {
-      if (!pattern.test(event.name)) return;
-      if (event.skip === undefined && event.todo === undefined) outcome[index].passed += 1;
-      else outcome[index].skipped += 1;
-    });
+    for (const check of pending) {
+      if (!check.pattern.test(event.name)) continue;
+      if (event.skip === undefined && event.todo === undefined) pending.delete(check);
+      else check.skipped = true;
+    }
   });
   const report = events.compose(spec);
   report.pipe(output, { end: false });
-  await new Promise((resolve, reject) => {
-    report.once("end", resolve);
-    report.once("error", reject);
-  });
-  const unmatched = names.flatMap((name, index) => {
-    if (outcome[index].passed !== 0) return [];
-    return [`${name}: ${outcome[index].skipped === 0 ? "selects no test" : "selects only skipped tests"}`];
-  });
+  await once(report, "end");
+  const unmatched = Array.from(pending, ({ name, skipped }) =>
+    `${name}: ${skipped ? "selects only skipped tests" : "selects no test"}`,
+  );
   return { failed, unmatched };
 }
 

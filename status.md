@@ -814,7 +814,7 @@ passes.
 - **Consensus/staking:** complete [Sumeragi S1–S9](specs/sumeragi_goals.md), signed
   RS16 availability at whole-node/network scope, DS-local State/AMX and E+2/beacon
   custody. The [staking runner](scripts/validator_staking_network.py) now requires
-  nine disposable scenarios on one candidate. The seven earlier scenarios
+  ten disposable scenarios on one candidate. The seven earlier scenarios
   passed on the pinned working tree based on `36aad3b5af` with source manifest
   `17dab7b660db`. Admission rejects an underfunded gas payer. Once funded,
   the operator bonds and pays both charges. All four peers recover the bond,
@@ -824,8 +824,8 @@ passes.
   at maturity, pays the remainder and checks both consumed withdrawals after
   restart. All eight processes confirm the nomination is gone. Retention and
   readiness renewal also pass. Historical lots and suspended readiness require governed
-  adoption. That evidence excludes public onboarding from four to seven voters
-  and the four-peer Parliament votes on payouts and pricing. The
+  adoption. That evidence excludes both public onboarding elections
+  from four to seven voters and the four-peer Parliament votes on payouts and pricing. The
   [resumable ledger](specs/staking_validator_completion.md#resumable-ledger-qualification)
   still needs an enacted price, actual retail charges, a closed earning month
   and funded claims after restart.
@@ -942,7 +942,10 @@ passes.
   [current source review](docs/validation/parliament_ballot_resource_bindings_20261226/README.md)
   covers inline AES schedules, batched field products and the worker's
   allocation journal. The [worker ledger](scripts/parliament_ballot_worker_obligations.py)
-  still lacks a current compiled campaign, compiled registration and scalar
+  checks the hash schedule across 998 roster sizes and 26 outcomes,
+  uses the fixture's actual policy width for counted calls and checks
+  five semantic refusal prefixes. It still lacks a current compiled
+  campaign, compiled registration and scalar
   correspondence, native pre-admission, an all-path stack bound and
   complete refusal coverage. The
   [December 22 campaign](docs/validation/parliament_ballot_resource_bindings_20261222/README.md)

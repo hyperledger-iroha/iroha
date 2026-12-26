@@ -13053,8 +13053,8 @@ fn executor_result_reader_rejects_ranges_past_readable_memory_in_both_paths() {
 fn migration_result_requires_a_canonical_complete_payload() {
     let discriminant_only = [0_u8; 1];
     assert!(
-        decode_migration_data_model(&discriminant_only).is_none(),
-        "an Ok discriminant without an ExecutorDataModel must not decode"
+        decode_migration_result(&discriminant_only).is_err(),
+        "a success tag without a field length must not decode"
     );
     let canonical_unit = Ok::<(), ValidationFail>(()).encode();
     assert_ne!(
@@ -13157,23 +13157,60 @@ fn executor_result_reader_preserves_legitimate_validation_and_migration_results(
     );
 }
 #[test]
-fn migration_data_model_reader_accepts_only_one_complete_ok_model() {
+fn migration_result_decodes_one_tagged_field_in_the_executor_layout() {
     let model = initial_executor_data_model_fallback();
-    let canonical = Ok::<ExecutorDataModel, ValidationFail>(model.clone()).encode();
-    assert_eq!(decode_migration_data_model(&canonical), Some(model.clone()));
-    let mut trailing = canonical.clone();
-    trailing.push(0);
-    assert_eq!(decode_migration_data_model(&trailing), None);
-    let mut wrong_tag = canonical;
-    wrong_tag[0] = 2;
-    assert_eq!(decode_migration_data_model(&wrong_tag), None);
-    let rejection =
-        Err::<ExecutorDataModel, ValidationFail>(ValidationFail::NotPermitted("no".into()));
-    assert_eq!(decode_migration_data_model(&rejection.encode()), None);
+    let keep = Ok::<(), ValidationFail>(()).encode();
+    let install = Ok::<_, ValidationFail>(model.clone()).encode();
+    let failure = ValidationFail::NotPermitted("no".into());
+    let reject = Err::<ExecutorDataModel, _>(failure.clone()).encode();
+    assert_eq!(keep, [0, 0]);
+    assert_eq!(reject, Err::<(), _>(failure.clone()).encode());
+    // An enclosing fixed-width decoder must not select the guest's layout.
+    let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::V1_LAYOUT_FLAGS);
+    assert_eq!(decode_migration_result(&keep), Ok(None));
+    assert_eq!(decode_migration_result(&install), Ok(Some(model)));
+    assert_eq!(decode_migration_result(&reject), Err(failure));
     assert_eq!(
-        decode_migration_data_model(&Ok::<(), ValidationFail>(()).encode()),
-        None
+        norito::core::effective_decode_flags(),
+        Some(norito::core::V1_LAYOUT_FLAGS)
     );
+}
+#[test]
+fn migration_result_rejects_malformed_or_ambiguous_fields() {
+    let malformed = |payload: &[u8]| {
+        assert!(
+            matches!(decode_migration_result(payload), Err(ValidationFail::InternalError(message)) if message.contains("undecodable or non-canonical")),
+            "unexpected migration result for {payload:?}"
+        );
+    };
+    malformed(&[]);
+    malformed(&[0]);
+    malformed(&[2, 0]); // unknown tag
+    malformed(&[0, 0x80]); // truncated length
+    malformed(&[0, 0x80, 0]); // nonminimal zero length
+    malformed(&[0, 1]); // declared body missing
+    malformed(&[0, 1, 0]); // nested Option::None is not an empty success field
+    malformed(&[1, 0]); // rejection without a ValidationFail
+    malformed(&[0; 9]); // fixed-width zero length
+
+    let model = initial_executor_data_model_fallback();
+    let keep = Ok::<(), ValidationFail>(()).encode();
+    let install = Ok::<_, ValidationFail>(model).encode();
+    let reject = Err::<(), _>(ValidationFail::NotPermitted("no".into())).encode();
+    for result in [keep, install, reject] {
+        malformed(&result[..result.len() - 1]);
+        let mut trailing = result.clone();
+        trailing.push(0);
+        malformed(&trailing);
+
+        // A correctly sized outer field must still consume its entire body.
+        let (length, width) = norito::core::read_len_dyn_slice(&result[1..]).unwrap();
+        let mut padded = vec![result[0]];
+        norito::core::write_len_header_to_vec(&mut padded, (length + 1) as u64);
+        padded.extend_from_slice(&result[1 + width..]);
+        padded.push(0);
+        malformed(&padded);
+    }
 }
 #[test]
 fn canonical_default_executor_migrates_and_keeps_the_current_data_model() {

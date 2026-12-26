@@ -1,19 +1,22 @@
-# Node Capabilities — Runtime ABI (Torii)
+# Torii node capabilities
 
-Endpoint
-- `GET /v1/node/capabilities`
+`GET /v1/node/capabilities` advertises the runtime ABI, data model version,
+signed transaction schema, cryptography settings and query capabilities.
+This partial response omits `query`. It shows an x86-64 node with SM2
+verification available, default local settings and a committed signing
+policy that allows only Ed25519.
 
-Response (first release; single ABI policy V1)
 ```json
 {
   "abi_version": 1,
-  "data_model_version": 4,
+  "data_model_version": 5,
+  "signed_transaction_schema_hash_hex": "7ab5ff9c572efb316deac478f19209c5",
   "crypto": {
     "sm": {
-      "enabled": false,
-      "default_hash": "sha2_256",
+      "enabled": true,
+      "default_hash": "blake2b-256",
       "allowed_signing": ["ed25519"],
-      "sm2_distid_default": "",
+      "sm2_distid_default": "1234567812345678",
       "openssl_preview": false,
       "acceleration": {
         "scalar": true,
@@ -24,18 +27,31 @@ Response (first release; single ABI policy V1)
     },
     "curves": {
       "registry_version": 1,
-      "allowed_curve_ids": [1]
+      "allowed_curve_ids": [1],
+      "allowed_curve_bitmap": [2]
     }
   }
 }
 ```
 
-Notes
-- `abi_version` is the single ABI version accepted by the node at admission and used by Kotodama compilers.
-- `data_model_version` is the data model compatibility version. The current
-  wire contract is version `4`; SDKs should reject submissions when the node
-  advertises a different value.
-- `crypto.curves.allowed_curve_ids` enumerates the [`address_curve_registry`](../references/address_curve_registry.md) identifiers derived from the exact committed `crypto_admission_policy_v1` allowed algorithms. Use this advert to decide whether ML‑DSA/GOST/SM controllers are usable on the target cluster.
+## Reading the response
 
-See also
-- `GET /v1/runtime/metrics` for a compact JSON summary of runtime metrics (ABI version and upgrade lifecycle counters).
+- `abi_version` is the IVM ABI accepted at admission. Kotodama targets ABI V1.
+- SDKs require `data_model_version` to equal `5` before submission.
+  `signed_transaction_schema_hash_hex` identifies the Norito frame for
+  `SignedTransaction`. That identity alone cannot distinguish the
+  [account commitment layout](../account_id_commitment.md).
+- `crypto.sm.allowed_signing` lists ordinary signing algorithms in canonical tag
+  order from the committed `crypto_admission_policy_v1`. The same policy
+  determines `crypto.curves.allowed_curve_ids` and `allowed_curve_bitmap`.
+  Bit `i` represents [curve ID](../references/address_curve_registry.md) `i`.
+  Ed25519 uses ID `1`, so its bit has value `2`.
+- `crypto.sm.enabled` reports whether this node can verify SM2 signatures.
+  In this example SM2 is implemented and the chain permits only Ed25519.
+  `default_hash` and `sm2_distid_default` are node-local generation defaults.
+  They have no effect on transaction hashing or admission. `openssl_preview`
+  and `acceleration` describe local backend settings and capabilities.
+
+See the [Torii response implementation](../../crates/iroha_torii/src/runtime.rs)
+and [local configuration defaults](../../crates/iroha_config/src/parameters/defaults.rs).
+`GET /v1/runtime/metrics` reports ABI and upgrade lifecycle metrics.

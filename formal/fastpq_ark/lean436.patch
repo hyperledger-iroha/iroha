@@ -1,0 +1,448 @@
+--- a/Fastpq/CompositionFri.lean
++++ b/Fastpq/CompositionFri.lean
+@@ -62,7 +62,7 @@
+   simp only [trace_at, chunks_at] at atPoint
+   rw [same, ← mapQueryPoint m i]
+   simpa only [openingValue, Source.query, Source.ood, CompositionView.batched,
+-    padEval, identityMap, List.map_id] using atPoint
++    padEval, identityMap, List.map_id] using! atPoint
+
+ /-- For every successful query tape and every five fold challenges, the raw
+ masked coefficient producer supplies all five query oracles and an accepted
+--- a/Fastpq/HashLedger.lean
++++ b/Fastpq/HashLedger.lean
+@@ -254,8 +254,9 @@
+     evaluateSlot (compile p eqs) input w s = direct (eqs s) (Program.denote input p) w := by
+   have look : lookupTerms (compile p eqs) s = terms eqs s := by cases s <;> rfl
+   simp only [evaluateSlot, AirEvaluator.slot, maskValue, look, foldTotal, AddCommMonoid.zero_add]
+-  change total (terms eqs s) (fun t => Program.execute input p t.1 * total (pool eqs)[t.2]
+-    (difference w)) = _
++  refine Eq.trans (foldTotal (terms eqs s) (fun t => Program.execute input p t.1 * total (pool eqs)[t.2]
++    (difference w)) 0) ?_
++  rw [AddCommMonoid.zero_add]
+   rw [expandTerms, group_correct, show Program.execute input p = Program.denote input p
+     from funext (graph_correct input p)]
+
+--- a/Fastpq/NumeratorDomain.lean
++++ b/Fastpq/NumeratorDomain.lean
+@@ -26,7 +26,7 @@
+   have rem : a % 2 = 1 := by omega
+   have odd : a = 2*(a/2) + 1 := by omega
+   have raised := congrArg (fun v : F => v^(2^k)) root
+-  dsimp only at raised
++  try dsimp only at raised
+   rw [Semiring.one_pow, powPow, Nat.mul_comm, ← powPow] at raised
+   have square : (g^(2^k))^2 = 1 := by simpa only [powPow, ← Nat.pow_succ] using full
+   rw [odd, Semiring.pow_succ, ← powPow, square, Semiring.one_pow, Semiring.one_mul] at raised
+--- a/Fastpq/OpeningPrivacy.lean
++++ b/Fastpq/OpeningPrivacy.lean
+@@ -168,7 +168,8 @@
+   refine ⟨s, fun r x hx => ?_⟩
+   rw [traceView, traceView, padAdd, lift, hit x hx, Field.div_eq_mul_inv]
+   have cancel := Field.mul_inv_cancel (offTrace x hx)
+-  grind
++  generalize x^65536 = u at cancel ⊢
++  grind only
+
+ theorem mapSub (σ : Map B K) (a b : B) :
+     σ.apply (a-b) = σ.apply a - σ.apply b := by
+@@ -239,7 +240,8 @@
+   simp only [identityMap, List.map_id] at *
+   rw [← hit x hx]
+   have agree := total x hx
+-  congr 1 <;> grind
++  generalize x^65536 = u at agree ⊢
++  congr 1 <;> grind only
+
+ private def orbit (f : K → K) (z : K) : List K := [z, f z, f (f z), f (f (f z))]
+
+--- a/Fastpq/QuadraticLedger.lean
++++ b/Fastpq/QuadraticLedger.lean
+@@ -67,9 +67,9 @@
+         exact Nat.max_le.mpr ⟨Nat.succ_le_succ (Nat.mul_le_mul_left _ (Nat.le_max_left _ _)),
+           Nat.succ_le_succ (Nat.mul_le_mul_left _ (Nat.le_max_right _ _))⟩
+       cases node with
+-      | constant w => simpa only [step, Nat.mul_zero, Nat.zero_add] using
++      | constant w => simpa only [step, Nat.mul_zero, Nat.zero_add] using!
+           (PolynomialBounds.constant (w.toNat : F))
+-      | input j => simpa only [step, Nat.mul_one] using inputs j
++      | input j => simpa only [step, Nat.mul_one] using! inputs j
+       | add a b => exact PolynomialBounds.mono (PolynomialBounds.add (hi a) (hi b)) (side a b)
+       | sub a b => exact PolynomialBounds.mono (PolynomialBounds.sub (hi a) (hi b)) (side a b)
+       | mul a b =>
+--- a/Fastpq/Security/DeepColumns.lean
++++ b/Fastpq/Security/DeepColumns.lean
+@@ -41,7 +41,7 @@
+ theorem retained (w : Joined K) (z zNext : K) (o : OodAnswers K) (i : Fin 301) :
+     columns w z zNext o (slot i) =
+       trace z zNext (fun x => project w x i) (o.current i) (o.next i) := by
+-  simp only [columns,slot,dif_pos i.isLt]
++  rw [columns, dif_pos (show (slot i).val < 301 from i.isLt)]
+   rfl
+
+ theorem chunks (w : Joined K) (z zNext : K) (o : OodAnswers K) :
+--- a/Fastpq/Security/DeepVerifier.lean
++++ b/Fastpq/Security/DeepVerifier.lean
+@@ -55,7 +55,7 @@
+ omit [Field K] in
+ theorem project_join (row : Row K) (c : Commitment K) : project (join row c) = row := by
+   funext x i
+-  simp only [project,join,slot,dif_pos i.isLt]
++  simp only [project,join,dif_pos (show (slot i).val < 301 from i.isLt)] <;> rfl
+
+ omit [Field K] in
+ theorem joined (row : Row K) (c : Commitment K) (x : K) :
+--- a/Fastpq/Security/FrontierCount.lean
++++ b/Fastpq/Security/FrontierCount.lean
+@@ -193,7 +193,7 @@
+   simp only [verifyQ77,decoded,Bool.and_eq_true,decide_eq_true_eq] at ok
+   have shape := congrArg (List.map Prod.fst) ok.1.1
+   have rest := rounds_bound ok.2 (by simp [count]) [19,15,12,9,7]
+-    (by simpa only [List.map_map, Function.comp_def] using shape)
++    (by simpa only [List.map_map, Function.comp_def] using! shape)
+   have := profile
+   unfold work tree
+   omega
+--- a/Fastpq/Security/Goldilocks.lean
++++ b/Fastpq/Security/Goldilocks.lean
+@@ -124,7 +124,7 @@
+   have same : (x*y⁻¹+1)^modulus = (x*y⁻¹)^modulus + 1 := by grind only
+   have z : (x*y⁻¹+1)*y = x+y := by grind only
+   have step := congrArg (fun a : K => a^modulus) z
+-  dsimp only at step
++  try dsimp only at step
+   rw [CommSemiring.mul_pow,same] at step
+   have ratio : (x*y⁻¹)^modulus * y^modulus = x^modulus := by
+     rw [← CommSemiring.mul_pow,Semiring.mul_assoc,q,Semiring.mul_one]
+--- a/Fastpq/Security/GoldilocksTower.lean
++++ b/Fastpq/Security/GoldilocksTower.lean
+@@ -419,7 +419,12 @@
+   have g2 : g^2 = (⟨u,0⟩:Extension) := by decide +kernel
+   have g3 : g^3 = (⟨0,u⟩:Extension) := by decide +kernel
+   rw [evaluate,g2,g3]
+-  apply Adj.same <;> apply Adj.same <;> simp [g,u] <;> grind only
++  change (⟨⟨a,0⟩,⟨0,0⟩⟩ : Extension)
++    + ⟨⟨b,0⟩,⟨0,0⟩⟩ * ⟨⟨0,0⟩,⟨1,0⟩⟩
++    + ⟨⟨c,0⟩,⟨0,0⟩⟩ * ⟨⟨0,1⟩,⟨0,0⟩⟩
++    + ⟨⟨d,0⟩,⟨0,0⟩⟩ * ⟨⟨0,0⟩,⟨0,1⟩⟩ = _
++  apply Adj.same <;> apply Adj.same <;>
++    simp only [Adj.add_x,Adj.add_y,Adj.mul_x,Adj.mul_y] <;> (try simp [u]) <;> grind only
+
+ noncomputable def limbs (t : Extension) : Coefficients Nat :=
+   ⟨repr t.x.x,repr t.y.x,repr t.x.y,repr t.y.y⟩
+--- a/Fastpq/Security/Hybrid.lean
++++ b/Fastpq/Security/Hybrid.lean
+@@ -287,7 +287,7 @@
+           funext b
+           unfold restrictTo bad mark
+           split <;> grind
+-        dsimp only
++        try dsimp only
+         rw [he, Law.scale]
+         have ha := sparse_hit e.d e.hit p rare.2 (e.cells i)
+         have hn := OrderedRing.mul_le_mul_of_nonneg_right
+--- a/Fastpq/Security/InteractiveWidth.lean
++++ b/Fastpq/Security/InteractiveWidth.lean
+@@ -73,6 +73,10 @@
+   | .plus a b | .minus a b => max (smtWidth a) (smtWidth b)
+   | .times a b => productWidth (smtWidth a) (smtWidth b)
+
++private theorem widthAdd (a b : Expr) : smtWidth (a+b) = max (smtWidth a) (smtWidth b) := rfl
++private theorem widthSub (a b : Expr) : smtWidth (a-b) = max (smtWidth a) (smtWidth b) := rfl
++private theorem widthMul (a b : Expr) : smtWidth (a*b) = productWidth (smtWidth a) (smtWidth b) := rfl
++
+ private theorem limb (o : Fin 24) : smtWidth (inputLimb o) ≤ 131072 := by
+   have bit (i : Fin 32) : smtWidth (limbBit o i) = 131072 := by
+     simp only [limbBit,inputBit]
+@@ -117,7 +121,7 @@
+   · rw [dif_pos port]
+     have ports (p : Fin 2) (b : Fin 8) : smtWidth (portConstraint p b) ≤ 196607 := by
+       unfold portConstraint
+-      simp only [smtWidth, Nat.max_le]
++      simp only [widthSub, widthMul, smtWidth, Nat.max_le]
+       have cell := limb (⟨(19+32*p.val+4*b.val)%24, by omega⟩ : Fin 24)
+       have packed := productWidth_mono (Nat.le_refl 65409) cell
+       exact ⟨⟨⟨Nat.le_trans packed (by decide),by decide⟩,by decide⟩,by decide⟩
+@@ -125,7 +129,7 @@
+   rw [dif_neg port]
+   dsimp only
+   repeat' split
+-  all_goals simp only [smtWidth]; decide
++  all_goals simp only [widthSub, widthAdd, widthMul, smtWidth]; decide
+
+ private theorem smt_evaluation (s : K → Inputs K) (cur next : K → Fin 342 → K)
+     (hc : ∀ i, Represented 131072 (fun x => cur x i))
+--- a/Fastpq/Security/Prior.lean
++++ b/Fastpq/Security/Prior.lean
+@@ -83,6 +83,7 @@
+     apply m.injective
+     have hi := Field.inv_mul_cancel off
+     have mul := congrArg (fun z => (x^65536 - 1)⁻¹*z) h
++    generalize x^65536 = w at h hi mul
+     grind only
+   · intro a r t eq
+     exact funext fun j => unbump (byColumn a j) (r j) (t j) (congrFun eq j)
+--- a/Fastpq/Security/Privacy.lean
++++ b/Fastpq/Security/Privacy.lean
+@@ -81,7 +81,7 @@
+     have nz := offTraceOnCoset m σ frobenius fixed indices z ood x
+       (currentAndNext m σ indices ω z x hx).1
+     simp only [b, simulatedSource]
+-    simpa only [Semiring.mul_zero] using undoDivision
++    simpa only [Semiring.mul_zero] using! undoDivision
+       (air x (row m b.witness r x) (row m b.witness r (rot*x))) _ nz
+   have pair (r : Pads B) := (paired r).2 (a.quotient r) (b.quotient (shift r))
+     (honest.quotient r) (exactAt (shift r))
+--- a/Fastpq/Security/PrivacyAffine.lean
++++ b/Fastpq/Security/PrivacyAffine.lean
+@@ -25,6 +25,10 @@
+   | .next _ => 2
+   | .plus a b | .minus a b => max (nextWidth a) (nextWidth b)
+   | .times a b => productWidth (nextWidth a) (nextWidth b)
++
++private theorem widthAdd (a b : Expr) : nextWidth (a+b) = max (nextWidth a) (nextWidth b) := rfl
++private theorem widthSub (a b : Expr) : nextWidth (a-b) = max (nextWidth a) (nextWidth b) := rfl
++private theorem widthMul (a b : Expr) : nextWidth (a*b) = productWidth (nextWidth a) (nextWidth b) := rfl
+
+ private theorem limbAffine (offset : Fin 24) : nextWidth (inputLimb offset) ≤ 2 := by
+   have bitWidth (b : Fin 32) : nextWidth (limbBit offset b) ≤ 2 := by
+@@ -68,7 +72,7 @@
+   · rw [dif_pos port]
+     have bound (a : Fin 2) (b : Fin 8) : nextWidth (portConstraint a b) ≤ 2 := by
+       unfold portConstraint
+-      simp only [nextWidth, Nat.max_le]
++      simp only [widthSub, widthMul, nextWidth, Nat.max_le]
+       have limb := limbAffine (⟨(19+32*a.val+4*b.val)%24, by omega⟩ : Fin 24)
+       exact ⟨⟨⟨Nat.le_trans (productWidth_mono (Nat.le_refl 1) limb) (by decide),
+         by decide⟩, by decide⟩, by decide⟩
+@@ -76,7 +80,7 @@
+   rw [dif_neg port]
+   dsimp only
+   repeat' split
+-  all_goals simp only [nextWidth]; decide
++  all_goals simp only [widthSub, widthAdd, widthMul, nextWidth]; decide
+
+ /-- Exactly the 310 current cells and 41 omitted next cells are constants
+ in the 620-input hash graph. -/
+--- a/Fastpq/Security/PrivacyEntropy.lean
++++ b/Fastpq/Security/PrivacyEntropy.lean
+@@ -168,7 +168,7 @@
+         padEval m (f.row u) x + padEval m r x := by
+     rw [funext (f.action _ (ker r) u hu), evalPadAdd, val]
+   have same := congrArg (fun u => padEval m (f.row u) x) eq
+-  dsimp only at same
++  try dsimp only at same
+   rw [row _ _ ha, row _ _ hb, guess a ha b hb wa wb] at same
+   have start : padEval m p x = padEval m q x := by grind only
+   have step (y) (h : padEval m p y = padEval m q y) :
+--- a/Fastpq/Security/ProverCoins.lean
++++ b/Fastpq/Security/ProverCoins.lean
+@@ -191,7 +191,7 @@
+     unpack g (pack s root c) = c := by
+   have tr (j : Fin 301) (d : Fin 162) :
+       pack s root c (traceAt j d) = Classical.choose (base_onto s (c.trace j d)) := by
+-    simp only [pack,traceAt,dif_pos (show j.val * 162 + d.val < 301*162 by omega)]
++    rw [pack,dif_pos (show (traceAt j d).val < 301*162 by dsimp [traceAt]; omega)]
+     have h : (⟨(j.val*162+d.val)/162,by omega⟩ : Fin 301) = j := Fin.ext (by dsimp; omega)
+     have l : (⟨(j.val*162+d.val)%162,by omega⟩ : Fin 162) = d := Fin.ext (by dsimp; omega)
+     exact congrArg (fun z => Classical.choose (base_onto s z))
+--- a/Fastpq/Security/PurifiedQuery.lean
++++ b/Fastpq/Security/PurifiedQuery.lean
+@@ -126,8 +126,13 @@
+   unfold mass
+   congr 1
+   funext i
+-  cases i <;> simp only [marked,table,part,restrictTo,CompressedCell.flag] <;>
+-    split <;> simp_all <;> grind only
++  cases i with
++  | none =>
++    by_cases h : flagged test b.rest <;>
++      simp [marked,table,part,restrictTo,CompressedCell.flag,h] <;> grind only
++  | some v =>
++    by_cases h : flagged test ((b.addr,v) :: b.rest) <;>
++      simp [marked,table,part,restrictTo,CompressedCell.flag,h] <;> grind only
+
+ theorem Slice.input_norm (dev : Device R o) (test : Test) (b : Slice R o g) :
+     mass (b.block dev test).xs (b.block dev test).input = total b.before weight := by
+--- a/Fastpq/Security/QueryRealization.lean
++++ b/Fastpq/Security/QueryRealization.lean
+@@ -196,7 +196,7 @@
+   · have ne : k ^^^ j ≠ 0 := by
+       intro bad
+       have aux := congrArg (· ^^^ j) bad
+-      dsimp only at aux
++      try dsimp only at aux
+       rw [Nat.xor_assoc,Nat.xor_self,Nat.xor_zero,Nat.zero_xor] at aux
+       exact eq aux
+     rw [if_neg ne,if_neg eq,Semiring.mul_zero]
+@@ -472,7 +472,7 @@
+       have zero := sum_equal (R := R) (product fs)
+         (u := fun is => (v (j::is))^2) (v := fun _ => 0) (by
+           intro is hs
+-          dsimp only
++          try dsimp only
+           rw [only _ (mem j hj is hs) (by simp [selected,ne])]
+           grind only)
+       rw [mass,zero,constant,Semiring.mul_zero]
+@@ -535,7 +535,7 @@
+       | some y =>
+         by_cases eq : y = f.answer
+         · subst y
+-          simp [copy,Nat.xor_self,ih,selected,answer]
++          simp [copy,Nat.xor_self,ih,selected,answer] <;> rfl
+         · have nz : y ^^^ f.answer ≠ 0 := by
+             intro bad
+             apply eq
+--- a/Fastpq/Security/RawTargets.lean
++++ b/Fastpq/Security/RawTargets.lean
+@@ -44,6 +44,11 @@
+ def hit (m : Map B K) (q : Target B K C xs) (extra : C → Bool) (c : C) :=
+   extra c && matchAt m q c
+
++attribute [local irreducible] friCoordinate
++private theorem extract (a : Bool) (P : Prop) [Decidable P] (h : (a && decide P) = true) : P := by
++  simp only [Bool.and_eq_true,decide_eq_true_eq] at h
++  exact h.2
++
+ variable [CommRing R] [LE R] [LT R] [LawfulOrderLT R] [IsLinearOrder R] [OrderedRing R]
+ variable (e : HybridExample.Embedding R) (m : Map B K) (s : FieldSizes B K)
+   (distinct : s.extension.Nodup)
+@@ -54,29 +59,27 @@
+     (extra : C → Bool) :
+     Nonempty (Sources.Case B K ((uniform e xs pos).avg fun c => mark R (hit m q extra c))) := by
+   cases q with
+-  | absent =>
+-    refine ⟨.empty ?_⟩
+-    simp only [hit,matchAt,Bool.and_false,mark,Bool.false_eq_true,if_false,Law.const]
++  | @absent C xs =>
++    have zero (i : C) : mark R (extra i && false) = 0 :=
++      congrArg (mark R) (Bool.and_false (extra i))
++    exact ⟨Sources.Case.empty (Eq.trans (congrArg (uniform e xs pos).avg (funext zero))
++      ((uniform e xs pos).const 0))⟩
+   | label large v =>
+-    refine ⟨.label (source e pos nd _) large v ?_⟩
++    refine ⟨.label (source e pos nd (hit m (.label large v) extra)) large v ?_⟩
+     intro c _ ok
+-    simp only [source,hit,matchAt,Bool.and_eq_true,decide_eq_true_eq] at ok
+-    exact ok.2
++    exact extract (extra c) (c = v) ok
+   | trace full cols x off v =>
+-    refine ⟨.trace m s cols x off (source e pos nd _) full v ?_⟩
++    refine ⟨.trace m s cols x off (source e pos nd (hit m (.trace full cols x off v) extra)) full v ?_⟩
+     intro c ok
+-    simp only [source,hit,matchAt,Bool.and_eq_true,decide_eq_true_eq] at ok
+-    exact ok.2
++    exact extract (extra c) (row m cols c x = v) ok
+   | joined full x v =>
+-    refine ⟨.joined s distinct x (source e pos nd _) full v ?_⟩
++    refine ⟨.joined s distinct x (source e pos nd (hit m (.joined full x v) extra)) full v ?_⟩
+     intro c ok
+-    simp only [source,hit,matchAt,Bool.and_eq_true,decide_eq_true_eq] at ok
+-    exact ok.2
++    exact extract (extra c) (padEval identityMap c x = v) ok
+   | fri full offset beta stage x v =>
+-    refine ⟨.fri s distinct (source e pos nd _) full offset beta stage x v ?_⟩
++    refine ⟨.fri s distinct (source e pos nd (hit m (.fri full offset beta stage x v) extra)) full offset beta stage x v ?_⟩
+     intro c ok
+-    simp only [source,hit,matchAt,Bool.and_eq_true,decide_eq_true_eq] at ok
+-    exact ok.2
++    exact extract (extra c) (friCoordinate (List.ofFn (fun j => c j + offset j)) beta stage x = some v) ok
+
+ end
+ end Fastpq.Security.RawTargets
+--- a/Fastpq/Security/Retention.lean
++++ b/Fastpq/Security/Retention.lean
+@@ -67,7 +67,8 @@
+     have same := congrArg (fun y => (x^65536-1)⁻¹ * y) a
+     simp only [← Semiring.mul_assoc, Field.inv_mul_cancel (off x hx), Semiring.one_mul,
+       View.total] at same
+-    refine ⟨current,Prod.ext ?_ ?_⟩ <;> simp only [chunks,high x hx] <;> grind only
++    refine ⟨current,Prod.ext ?_ ?_⟩ <;> simp only [chunks,high x hx] <;>
++      generalize x^65536 = w at same ⊢ <;> grind only
+
+ variable [IsCharP B modulus]
+
+--- a/Fastpq/Security/SimulatorLaw.lean
++++ b/Fastpq/Security/SimulatorLaw.lean
+@@ -159,9 +159,9 @@
+       if eligible live x then test u (remove live (x%domain)) xs else test (u+1) live xs := by
+   by_cases h : x < limit
+   · cases act : live (x%domain)
+-    · simp [test,pick,eligible,h,act]
++    · simp [test,pick,eligible,h,act] <;> rfl
+     · simp [test,pick,eligible,h,act,choose,List.filter_filter]; rfl
+-  · simp [test,pick,eligible,h]
++  · simp [test,pick,eligible,h] <;> rfl
+
+ private theorem length {n : Nat} {xs : List Nat} {l : List Nat}
+     (hx : xs ∈ tapes l n) : xs.length = n := by
+@@ -264,7 +264,7 @@
+     cases u with
+     | zero => simp [Tapes.read]
+     | succ u =>
+-      by_cases h : x < modulus <;> simp [Tapes.read,h,ih,candidates]
++      by_cases h : x < modulus <;> simp [Tapes.read,h,ih,candidates] <;> rfl
+
+ def final (l : List Nat) := (pick 77 (fun _ => true) l).map (·.mergeSort)
+
+--- a/Fastpq/Security/Sources.lean
++++ b/Fastpq/Security/Sources.lean
+@@ -32,7 +32,7 @@
+ theorem Uniform.eventCount {x : R} (d : Uniform X x) :
+     (d.law.atoms.length : R) * x = (d.law.atoms.countP d.hit : R) := by
+   refine (congrArg (fun t => (d.law.atoms.length:R) * t) d.event).trans ?_
+-  dsimp only
++  try dsimp only
+   rw [Law.avg, ← total_mul]
+   have result (xs : List X) (sub : xs ⊆ d.law.atoms) :
+       total xs (fun i => (d.law.atoms.length:R) * (d.law.w i * mark R (d.hit i))) =
+--- a/Fastpq/SmtSlotDegree.lean
++++ b/Fastpq/SmtSlotDegree.lean
+@@ -23,6 +23,7 @@
+   | .times a b => productWidth (width a) (width b)
+
+ private theorem widthAdd (a b : Expr) : width (a+b) = max (width a) (width b) := rfl
++private theorem widthSub (a b : Expr) : width (a-b) = max (width a) (width b) := rfl
+ private theorem widthMul (a b : Expr) : width (a*b) = productWidth (width a) (width b) := rfl
+
+ private theorem limbBitWidth (o : Fin 24) (b : Fin 32) : width (limbBit o b) = 65698 := by
+@@ -36,8 +37,8 @@
+     | nil => exact lim
+     | cons b bs ih =>
+       apply ih
+-      simpa only [widthAdd, widthMul, limbBitWidth, width, productWidth, Nat.max_le] using
+-        (show width e ≤ 65698 ∧ 65698 ≤ 65698 from ⟨lim, Nat.le_refl _⟩)
++      simp only [widthAdd, widthMul, limbBitWidth, width, Nat.max_le]
++      exact ⟨lim, by decide⟩
+   exact loop _ _ _ (by decide : width (.literal 0) ≤ 65698)
+
+ private theorem executingWidth :
+@@ -52,7 +53,7 @@
+
+ private theorem portWidth (p : Fin 2) (l : Fin 8) : width (portConstraint p l) ≤ 131233 := by
+   unfold portConstraint
+-  simp only [width, Nat.max_le]
++  simp only [widthSub, widthMul, width, Nat.max_le]
+   have limb := inputLimbWidth (⟨(19+32*p.val+4*l.val)%24, by omega⟩ : Fin 24)
+   have first := productWidth_mono (Nat.le_refl 65409) limb
+   exact ⟨⟨⟨Nat.le_trans first (by decide), by decide⟩, by decide⟩, by decide⟩
+@@ -79,7 +80,7 @@
+   dsimp only
+   repeat' split
+   all_goals
+-    simp only [width]
++    simp only [widthSub, widthAdd, widthMul, width]
+     decide
+
+ variable {F : Type u} [Field F]
+--- a/Fastpq/SparsePublicTable.lean
++++ b/Fastpq/SparsePublicTable.lean
+@@ -361,7 +361,7 @@
+   refine Sumeragi.Availability.Interpolation.uniqueCodeword (nodes := Butterfly.cosetNodes d)
+     (p := Butterfly.interpolant d fill) (q := column 65536 j rs) (Butterfly.cosetDistinct d) ?_ ?_ ?_ x
+   · simp only [Butterfly.interpolant, Butterfly.cosetNodes, List.length_map, List.length_range, Nat.le_refl]
+-  · simpa only [Butterfly.cosetNodes, List.length_map, List.length_range] using extent 65536 j rs
++  · simpa only [Butterfly.cosetNodes, List.length_map, List.length_range] using! extent 65536 j rs
+   · intro y hy
+     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hy
+     have lt := List.mem_range.mp hi

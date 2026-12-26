@@ -137,12 +137,15 @@ to the interval. It guides compression and idle tail markers on this stream.
 |---|---:|---|
 | Two of at least 20 ms | 4 KiB | −7 from 128 KiB, otherwise 1 |
 | Two of at most 4 ms | 16 KiB | −7 from 64 KiB, otherwise 1 |
-| All other cases | 16 KiB | −7 from 128 KiB, otherwise 1 |
+| All other cases | 16 KiB | −7 from 128 KiB, −3 from 64 KiB, otherwise 1 |
 
 A single observation outside the active range restores the default.
-Short waits favor lower codec CPU cost on large frames and can increase
-wire bytes. The hint does not estimate available bandwidth. No extra probe
-is sent. The receiver checks the entire negotiated range independently.
+At negative levels the sender uses a 4,096-entry match table to limit
+setup work for each independent frame. For 64 to <128 KiB, variable waits
+favor lower codec CPU cost at the expense of potentially more wire bytes.
+Consistently delayed grants keep the denser level 1 encoding in this range.
+The hint does not estimate available bandwidth. No extra probe is sent.
+The receiver checks the entire negotiated range independently.
 
 The sender samples four 1 KiB regions of the canonical frame. A 256-slot
 zero-initialized table counts repeats of 32-bit words. At least 32 matches
@@ -242,9 +245,20 @@ immediately returns control to the scheduler. The parser retains at most
 16 KiB of body storage between records.
 
 When both halves are ready, the stream alternates read and write turns.
-A blocked half lets the other proceed immediately. A stream waiting only
-for remote grants skips the weighted scan until a queue head becomes
-granted, a new post arrives or a control needs service.
+A blocked half lets the other proceed immediately. The writer marks ready
+positions in the weighted schedule from the ends of each FIFO and the
+pending controls. It starts at the current cursor and tries the shared
+grant ledger at most once per turn. Queued eligible posts keep priority
+up to the post burst limit. When those FIFOs are empty, the peer can take
+a ready I/O step immediately. If I/O stalls it polls the eligible FIFOs
+before parking so a concurrent post can wake it.
+
+When an ordinary Low Request is the only ready rank, the writer can send
+up to four consecutive waiting Low Requests in one write and flush. Each
+must name a canonical frame above 16 KiB. The group fits one fixed control
+cell and never waits for more posts. Each Request keeps its own framing,
+sequence, nonce, tag and grant. A partial write resumes at the byte offset
+within the group. Only a subsequent Data flush acknowledges a post.
 
 The reader sends admitted messages directly to the network actor while the
 class queue has space. On the first full queue it starts a FIFO worker for
@@ -263,7 +277,9 @@ across unrelated turns.
 The actor reuses the authenticated source encoding and process-local reply
 source key for deliveries on the same connection. Each delivery still binds
 its semantic target, exact connection and unique ordinal independently.
-Reconnecting creates a fresh cache, and relayed targets use their own encoding.
+Direct routes compute the delivery digest on first use from the immutable
+values captured at delivery. Relayed targets use their own encoding and
+are hashed at delivery. Reconnecting creates a fresh cache.
 
 All transport controls, including run grants, returns and Tail, use fixed,
 independently precharged cells. Remote Ping requests retain a two-token

@@ -309,7 +309,11 @@ mutation routes fail before network I/O when it is absent. The draft parser
 binds the exact canonical genesis-derived `NetworkId` and rejects
 non-canonical Norito, another network or authority, extra/substituted
 instructions, any mismatch in the complete verifying-key record, and signing
-messages that do not match the payload prehash:
+messages that do not match the payload prehash.
+
+Use `vkBytes` and `publicInputsSchemaHashHex` from the compiled
+confidential-transfer relation. Registration and withdrawal are separate
+examples. Request withdrawal only for an existing registration.
 
 ```java
 NetworkId networkId = NetworkId.parse("<canonical_network_id_hash_literal>");
@@ -319,7 +323,6 @@ ClientConfig config =
         // Configure the Torii endpoint and other client policy here.
         .build();
 HttpClientTransport transport = HttpClientTransport.withExecutor(executor, config);
-byte[] vkBytes = new byte[] {1, 2, 3};
 
 VerifyingKeyTransactionDraft registerDraft =
     transport
@@ -329,9 +332,10 @@ VerifyingKeyTransactionDraft registerDraft =
             .backend("pipa-r/pasta")
             .name("vk_main")
             .version(1L)
-            .circuitId("pipa-r/pasta::transfer_v1")
-            .publicInputsSchemaHashHex("a".repeat(64))
-            .gasScheduleId("halo2_default")
+            .circuitId("pipa-r/pasta/confidential-transfer-v1")
+            .publicInputsSchemaHashHex(publicInputsSchemaHashHex)
+            .gasScheduleId("native_pipa_r_default")
+            .curve("vesta")
             .verifyingKeyBytes(vkBytes)
             .status("Active")
             .build())
@@ -345,8 +349,11 @@ VerifyingKeyTransactionDraft updateDraft =
             .backend("pipa-r/pasta")
             .name("vk_main")
             .version(2L)
-            .circuitId("pipa-r/pasta::transfer_v1")
-            .publicInputsSchemaHashHex("a".repeat(64))
+            .circuitId("pipa-r/pasta/confidential-transfer-v1")
+            .publicInputsSchemaHashHex(publicInputsSchemaHashHex)
+            .gasScheduleId("native_pipa_r_default")
+            .curve("vesta")
+            .verifyingKeyBytes(vkBytes)
             .status("Withdrawn")
             .build())
     .join();

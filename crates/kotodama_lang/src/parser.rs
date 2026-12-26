@@ -1342,7 +1342,9 @@ impl<'a> CstAstLowerer<'a> {
             Some(TokenKind::Permission) => SyntaxKind::PermissionItem,
             Some(TokenKind::Import) => SyntaxKind::ImportItem,
             Some(TokenKind::Ident(name)) if name == "fixture" => SyntaxKind::FixtureItem,
-            Some(TokenKind::Ident(name)) if matches!(name.as_str(), "invariant" | "transition") => {
+            Some(TokenKind::Ident(name))
+                if matches!(name.as_str(), "invariant" | "transition" | "progress") =>
+            {
                 SyntaxKind::InvariantItem
             }
             Some(TokenKind::Ident(name)) if name == "koto_test" => SyntaxKind::TestTargetItem,
@@ -4230,7 +4232,9 @@ impl<'a> CstAstLowerer<'a> {
     }
     /// Whether a seiyaku-level `invariant name(...)` declaration starts at the cursor.
     fn invariant_item_starts_here(&self) -> bool {
-        (self.peek_ident_n(0, "invariant") || self.peek_ident_n(0, "transition"))
+        (self.peek_ident_n(0, "invariant")
+            || self.peek_ident_n(0, "transition")
+            || self.peek_ident_n(0, "progress"))
             && self.peek_n_ident(1)
             && self.peek_n(2, TokenKind::LParen)
     }
@@ -4307,10 +4311,11 @@ impl<'a> CstAstLowerer<'a> {
         spec.requires.push(clause);
         Ok(())
     }
-    /// Parse `invariant name(condition);`.
+    /// Parse an invariant, transition or `progress name(rank, driver);`.
     fn parse_invariant_decl(&mut self) -> ParseResult<Item> {
         let node = self.begin_node(AstNodeKind::Invariant, self.current_start());
         let transition = self.peek_ident_n(0, "transition");
+        let progress = self.peek_ident_n(0, "progress");
         self.bump();
         let (name, name_token) = self.expect_ident_token()?;
         self.record_declaration(
@@ -4320,16 +4325,32 @@ impl<'a> CstAstLowerer<'a> {
             DeclarationKind::Invariant,
             None,
         );
-        let form = if transition {
-            "transition"
+        let (mut condition, progress_driver) = if progress {
+            self.expect(TokenKind::LParen)?;
+            let rank = PendingExpr::new(self.parse_specification(SpecificationGrammar::Verifier)?);
+            self.expect(TokenKind::Comma)?;
+            let driver = self.expect_ident()?;
+            if self.peek(TokenKind::Comma) {
+                self.bump();
+            }
+            self.expect(TokenKind::RParen)?;
+            (rank, Some(driver))
         } else {
-            "invariant"
+            let form = if transition {
+                "transition"
+            } else {
+                "invariant"
+            };
+            (
+                PendingExpr::new(self.parse_parenthesized_specification(form)?),
+                None,
+            )
         };
-        let mut condition = PendingExpr::new(self.parse_parenthesized_specification(form)?);
         self.expect(TokenKind::Semicolon)?;
         self.finish_node(node);
         Ok(Item::Invariant(InvariantDecl {
             transition,
+            progress_driver,
             name,
             condition: condition.take(),
         }))
@@ -6333,7 +6354,7 @@ impl<'a> CstAstLowerer<'a> {
         ) || matches!(
             &token.kind,
             TokenKind::Ident(name)
-                if matches!(name.as_str(), "fixture" | "koto_test" | "invariant" | "transition")
+                if matches!(name.as_str(), "fixture" | "koto_test" | "invariant" | "transition" | "progress")
         )
     }
     fn bump(&mut self) -> Token {

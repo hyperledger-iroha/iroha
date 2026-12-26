@@ -481,6 +481,104 @@ fn withdrawal_names_its_advert_and_still_fences_older_ones() -> Result<(), eyre:
     Ok(())
 }
 
+#[test]
+fn host_sweep_follows_the_selected_owner_until_the_exact_watermark() -> Result<(), eyre::Report> {
+    let deadline = 100 + MAX_ADVERT_MS;
+    for governed in [false, true] {
+        for (withdrawn, rotated) in [(false, false), (false, true), (true, true)] {
+            permissioned_soracloud_state!(kura, state);
+            if governed {
+                activate_inrou_watermarks(&state);
+            }
+            soracloud_transaction_at!(state, header, block, seed, 100);
+            advertise(&mut seed, 100, 150)?;
+            let mut original = alice_advert(&seed);
+            if withdrawn {
+                withdraw(&mut seed, 100)?;
+            }
+            if rotated {
+                seed.world
+                    .public_lane_validators
+                    .get_mut(&(LaneId::SINGLE, ALICE_ID.clone()))
+                    .expect("active validator fixture")
+                    .peer_id = PeerId::from(BOB_KEYPAIR.public_key().clone());
+                // A retained unbound host must be marked withdrawn, even before expiry.
+                original.withdraw();
+            }
+            seed.apply();
+            block.commit_world_overlay_for_testing()?;
+
+            for now in [149, 150, deadline - 1, deadline] {
+                soracloud_transaction_at!(state, sweep_header, sweep_block, tx, now);
+                if now == 150 && !rotated {
+                    // A different validator's first advert also sweeps the expired row.
+                    Register::account(Account::new(BOB_ID.clone()))
+                        .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut tx)?;
+                    record_signer(&mut tx, &BOB_KEYPAIR);
+                    insert_active_public_lane_validator(&mut tx, BOB_ID.clone(), 500);
+                    let capability = sample_inrou_host_capability(BOB_ID.clone(), now, now + 100);
+                    isi::AdvertiseSoracloudInrouHost {
+                        provenance: inrou_host_advertise_provenance_for(&BOB_KEYPAIR, &capability),
+                        capability,
+                    }
+                    .execute(&BOB_ID, &mut tx)?;
+                } else {
+                    isi::ReconcileSoracloudInrouPlacements.execute(&ALICE_ID, &mut tx)?;
+                }
+                let live = !rotated && now < 150;
+                let retain = now < deadline && (live || withdrawn || governed);
+                let row = tx.world.soracloud_inrou_host_capabilities.get(&ALICE_ID);
+                assert_eq!(
+                    row,
+                    retain.then_some(&original),
+                    "governed={governed} withdrawn={withdrawn} rotated={rotated} now={now}"
+                );
+                assert_eq!(row.is_some_and(|h| h.can_host_replicas_at(now)), live);
+                tx.apply();
+                sweep_block.commit_world_overlay_for_testing()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_advert_binding_refuses_reconciliation_and_rolls_back_withdrawal()
+-> Result<(), eyre::Report> {
+    permissioned_soracloud_state!(kura, state);
+    soracloud_transaction_at!(state, header, block, seed, 100);
+    advertise(&mut seed, 100, 150)?;
+    let before = alice_advert(&seed);
+    seed.apply();
+    block.commit_world_overlay_for_testing()?;
+
+    soracloud_transaction_at!(state, next_header, next_block, sweep, 150);
+    let mut invalid = sweep.world.runtime_selection().clone();
+    invalid
+        .bindings
+        .retain(|binding| binding.wire_id != "soracloud::AdvertiseSoracloudInrouHost");
+    sweep
+        .world
+        .runtime_selection
+        .set_executing(Some(invalid.clone()));
+    let error = isi::ReconcileSoracloudInrouPlacements
+        .execute(&ALICE_ID, &mut sweep)
+        .expect_err("missing advert binding");
+    assert_invariant_contains(&error, "invalid Inrou host selection");
+    assert_eq!(alice_advert(&sweep), before);
+    drop(sweep);
+
+    let mut failed = next_block.transaction();
+    set_current_transaction_hash(&mut failed, b"withdraw-without-advert-owner");
+    failed.world.runtime_selection.set_executing(Some(invalid));
+    let error = withdraw(&mut failed, 100).expect_err("selection fails after staging withdrawal");
+    assert_invariant_contains(&error, "invalid Inrou host selection");
+    drop(failed);
+    let restored = next_block.transaction();
+    assert_eq!(alice_advert(&restored), before);
+    Ok(())
+}
+
 fn observe(
     stx: &mut StateTransaction<'_, '_>,
     state: &SoraInrouReplicaRuntimeStateV1,

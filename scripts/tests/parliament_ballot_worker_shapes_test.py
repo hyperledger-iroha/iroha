@@ -112,7 +112,16 @@ def test_sweep_replays_raw_evidence_and_detects_changed_context_or_journal(monke
             "base_context_sha256": probe.digest(original), "envelope_sha256": probe.digest(envelope), "rows": [row]}
     assert shapes.check(data, "binary", original, envelope) == {
         "shapes": 1, "largest_stamp_prefix_bytes": counters["arena_max_block_end"],
+        "largest_stamp_total_block_bytes": counters["arena_total_block_bytes"],
+        "largest_stamp_stack_sample_bytes": 64, "stamp_native_observations": 0,
+        "largest_stamp_native_bytes": None,
         "all_shape_combinations_observed": False}
+    for heap, mapping in ((0, 0), (1, 16384)):
+        counted = observed(child, dict(counters, stack_observed_bytes=64, native_storage_enforced=False,
+                                      native_allowance_bytes=budget, native_malloc_bytes=heap,
+                                      native_mapping_bytes=mapping)).supervisor_evidence
+        facts = shapes.check({**data, "rows": [{**row, "supervisor": counted}]}, "binary", original, envelope)
+        assert facts["stamp_native_observations"] == 1 and facts["largest_stamp_native_bytes"] == heap + mapping
     for field, changed in (("context_sha256", "wrong"), ("journal_hex", ""), ("difference", "hidden"),
                            ("shape", [3, 9, 2, True]), ("supervisor", {**raw, "timeout": True})):
         with pytest.raises(ValueError):

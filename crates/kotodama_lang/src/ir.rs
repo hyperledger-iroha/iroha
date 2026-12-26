@@ -916,6 +916,8 @@ pub enum Instr {
     QueryGet {
         dest: Temp,
         key: Temp,
+        /// Byte keys require a NoritoBytes carrier. Name keys keep their own type.
+        normalize_bytes: bool,
         syscall: u32,
     },
     /// Typed singular core query selected by a stable V1 entity tag.
@@ -5775,6 +5777,7 @@ fn lower_surface_builtin_call(
             ctx.current_instr(Instr::QueryGet {
                 dest,
                 key,
+                normalize_bytes: semantic::is_blob_like(&args[0].ty),
                 syscall: direct_builtin_syscall(builtin),
             });
             dest

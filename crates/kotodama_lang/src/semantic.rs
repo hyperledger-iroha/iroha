@@ -8530,11 +8530,11 @@ fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
         }
         Builtin::QueryGetParameter => M::SourceNameSuffix(" expects (Name)"),
         Builtin::QueryGetContractManifest => {
-            M::Static("query_get_contract_manifest expects (bytes) Norito Hash")
+            M::SourceNameSuffix(" expects (bytes) containing a canonical Norito ContractArtifactId")
         }
-        Builtin::QueryGetContractInstance => {
-            M::Static("query_get_contract_instance expects (Name|bytes)")
-        }
+        Builtin::QueryGetContractInstance => M::SourceNameSuffix(
+            " expects a Name alias or bytes containing a canonical Norito ContractAddress",
+        ),
         Builtin::ZkRootsGet => {
             M::Static("zk_roots_get expects (bytes) pointer to NoritoBytes RootsGetRequest")
         }
@@ -19851,14 +19851,26 @@ mod tests {
     #[test]
     fn parameter_queries_require_a_name_while_instance_queries_also_accept_addresses() {
         let program = parse(
-            r#"fn f() {
+            r#"fn f(bytes address, bytes artifact) {
                 let _parameter = ledger::query::parameter(Name::parse("block.max_transactions"));
                 let _alias = ledger::query::seiyaku_instance(Name::parse("router::universal"));
-                let _address = ledger::query::seiyaku_instance(b"address");
+                let _address = ledger::query::seiyaku_instance(address);
+                let _manifest = ledger::query::seiyaku_manifest(artifact);
             }"#,
         )
         .expect("parse typed queries");
-        analyze(&program).expect("Core accepts these pointer types");
+        analyze(&program).expect("typed query keys pass source analysis");
+
+        for (query, expected) in [
+            ("seiyaku_instance", "ContractAddress"),
+            ("seiyaku_manifest", "ContractArtifactId"),
+        ] {
+            let program = parse(&format!("fn f() {{ ledger::query::{query}(true); }}"))
+                .expect("parse invalid key");
+            let error = analyze(&program).expect_err("boolean keys are invalid");
+            assert_eq!(error.code, "K2003");
+            assert!(error.message.contains(expected), "{error:?}");
+        }
 
         let program = parse(r#"fn f() { let _value = ledger::query::parameter(b"key"); }"#)
             .expect("parse byte key");

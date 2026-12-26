@@ -203,6 +203,17 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
         .read_committed_execution(std::num::NonZeroUsize::new(2).unwrap(), MAX_WORK, MAX_BYTES)
         .expect("original certified execution");
     let execution = &committed.commitment().execution;
+    let witness = block.commit_certificate().unwrap();
+    anchor.committee_digest = Hash::prehashed(
+        committed
+            .commitment()
+            .schedule
+            .current
+            .context_id()
+            .unwrap(),
+    );
+    anchor.quorum_certificate_digest = Hash::new(witness.commit_qc());
+    anchor.da_manifest_digest = Hash::new(witness.availability());
     anchor.pre_state_root = execution.parent_world_state_root;
     anchor.post_state_root = execution.world_state_root;
     anchor.transaction_set_digest =
@@ -238,9 +249,64 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
         |spend: &AxtAnchoredSpendV1| State::verify_axt_source_transfer_in_block_v1(block, spend);
     check(&spend).expect("certified execution contains the claimed second leg");
     assert!(matches!(
-        state.verify_finalized_axt_transfer_claim_v1(&spend, MAX_WORK, MAX_BYTES),
+        state.verify_finalized_axt_transfer_claim_v1(&spend, witness, MAX_WORK, MAX_BYTES),
         Err(Error::SourceProof)
     ));
+    for field in 0..3 {
+        let mut wrong = anchor;
+        let digest = match field {
+            0 => &mut wrong.quorum_certificate_digest,
+            1 => &mut wrong.da_manifest_digest,
+            _ => &mut wrong.committee_digest,
+        };
+        *digest = Hash::new(b"different certificate evidence");
+        let changed = sign_public_spend(
+            spend.draft.clone(),
+            wrong,
+            template.authorization.nonce,
+            &issuer,
+        );
+        assert!(matches!(
+            state.verify_finalized_axt_transfer_claim_v1(&changed, witness, MAX_WORK, MAX_BYTES),
+            Err(Error::CertificateBinding)
+        ));
+    }
+    // Even a matching, freshly issuer-signed digest cannot turn a different
+    // header, result, QC or signed availability frame into native evidence.
+    for field in 0..4 {
+        let mut parts = [
+            witness.consensus_header().to_vec(),
+            witness.commit_qc().to_vec(),
+            witness.result_preimage().to_vec(),
+            witness.availability().to_vec(),
+        ];
+        *parts[field].last_mut().unwrap() ^= 1;
+        let [header, qc, result, availability] = parts;
+        let mut wrong = anchor;
+        wrong.quorum_certificate_digest = Hash::new(&qc);
+        wrong.da_manifest_digest = Hash::new(&availability);
+        let altered = iroha_data_model::block::CommitCertificate::from_untrusted_parts(
+            header,
+            qc,
+            result,
+            availability,
+        );
+        let changed = sign_public_spend(
+            spend.draft.clone(),
+            wrong,
+            template.authorization.nonce,
+            &issuer,
+        );
+        assert!(
+            matches!(
+                state.verify_finalized_axt_transfer_claim_v1(
+                    &changed, &altered, MAX_WORK, MAX_BYTES
+                ),
+                Err(Error::FinalizedCarrier)
+            ),
+            "altered certificate field {field}"
+        );
+    }
     for before in [true, false] {
         let mut wrong = anchor;
         let root = if before {
@@ -257,7 +323,7 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
         );
         check(&changed).expect("root change leaves the physical transfer intact");
         assert!(matches!(
-            state.verify_finalized_axt_transfer_claim_v1(&changed, MAX_WORK, MAX_BYTES),
+            state.verify_finalized_axt_transfer_claim_v1(&changed, witness, MAX_WORK, MAX_BYTES),
             Err(Error::StateRoots)
         ));
     }
@@ -319,7 +385,16 @@ fn finalized_claim_binds_the_ordered_input_set_and_exact_public_transfer() {
         Err(Error::TransferFacts)
     ));
     assert!(matches!(
-        state.verify_finalized_axt_transfer_claim_v1(&spend, 0, MAX_BYTES),
+        state.verify_finalized_axt_transfer_claim_v1(&spend, witness, 0, MAX_BYTES),
+        Err(Error::Deferred(_))
+    ));
+    assert!(matches!(
+        state.verify_finalized_axt_transfer_claim_v1(
+            &spend,
+            witness,
+            MAX_WORK,
+            witness.payload_len() as u64
+        ),
         Err(Error::Deferred(_))
     ));
 }

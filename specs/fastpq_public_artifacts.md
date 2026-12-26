@@ -23,17 +23,17 @@ ordered remote claim preimages. Optional remote claims distinguish absent from
 present-empty. Decoding does not establish the authority or finality of any
 advertised source state.
 
-An identity description explicitly distinguishes the statement digest, complete
-wrapper digest, inner bundle digest and wrapper byte length. Its commitment
-variant distinguishes a legacy preprocessing root from ordered compact AIR row
-roots. Every root retains six canonical Goldilocks words, including the sixth;
-the decoder rejects words at least the field modulus. The advertised segment
-count and roots are untrusted claims until checked against bounded proof parsing.
+An identity description distinguishes the statement digest, complete wrapper
+digest, inner bundle digest and wrapper byte length. Proof kinds are ordinary
+compact (tag 1) and AXT compact (tag 2). Both advertise ordered compact AIR row
+commitments (tag 1). Tag 0 is invalid in both fields. Each row root contains
+32 opaque bytes. The advertised segment count and roots are untrusted claims
+until checked against bounded proof parsing.
 
 `iroha_core::fastpq::batch_and_public_statement_from_transcripts` now returns the
 private batch and a separate owned public statement. It projects finalized
 in-memory transcript occurrences before private metadata serialization and
-includes complete sorted rows and their recomputed ordering hash. The legacy
+includes complete sorted rows and their recomputed ordering hash. The batch-only
 factory uses the same construction sequence with a no-op projection callback.
 Neither factory mutates the caller's captured transcripts. Existing SMT
 attachment can replace stale repeated-key quantities with chained quantities
@@ -83,7 +83,7 @@ canonical statement, wrapper and exact inner-bundle digests using Iroha `Hash`.
 The short profile ID is SHA-256 of a canonical metadata description that binds
 the catalog/protocol, compact geometry, lane parameters, tape schedule and complete
 quantity relation identities. These metadata/content hashes are distinct from
-the six-word commitments; none substitutes for the complete logical hash context.
+the AIR row commitments. Verification also requires the complete logical hash context.
 
 Old SHAKE/prototype carrier schemas are rejected. Core and AXT callers use the
 same fixed masked profile and compare their independently expected context.
@@ -105,11 +105,10 @@ executable and complete proof bytes; compiler success alone is insufficient.
 The retained prover harness with `dev-tools,fastpq-gpu` passes 927 unit tests
 with ten explicitly ignored diagnostics; the final default-feature rebuild
 passes 795 tests with seven ignored. Twenty focused checks cover the rejection
-dispatcher, legacy AXT behavior, public claim preparation and exact ordinary
-and AXT prepared-context byte parity. All 20 FASTPQ model tests now pass,
-including canonical typed round trips and rejection of a noncanonical sixth
-root word in either commitment variant. The initial test fixture's adaptive
-layout mismatch was corrected without changing decoder behavior. The final
+dispatcher, AXT replay behavior, public claim preparation and exact ordinary
+and AXT prepared-context byte parity. Those runs predate the compact-only
+identity tags. The current model tests check tag rejection, complete 32-byte
+roots and their order. The final
 model/prover rebuild has zero changes in its focused source snapshot; this is
 not a complete immutable dependency closure. A later retained build passes all
 five complete-model-to-prover adapter tests and the coherently reproved

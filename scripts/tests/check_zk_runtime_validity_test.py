@@ -1251,6 +1251,19 @@ def test_retired_monetary_node_policy_reads_cannot_return(tmp_path, statement, t
                  contract=contract)
 
 
+def test_sccp_profile_layout_references_are_storage_types(tree_scan) -> None:
+    """A network-key migration retains the stored profile type and grants no activation."""
+    owner = entry(CENSUS, "sccp.activation")
+    assert owner["status"] == "out_of_plan"
+    for path in (
+        "crates/iroha_core/src/runtime/layout_upgrade/tables.rs",
+        "crates/iroha_data_model/src/isi/installed_sccp/storage.rs",
+    ):
+        assert [path, "activation", "activation", 2] in owner["sites"]
+        assert tree_scan.rows[path, "activation", "activation"] == 2
+        assert tree_scan.text(path).count("SccpLcProfileActivationV1") == 2
+
+
 def test_sccp_fixture_rows_are_excluded_only_by_actual_test_declaration(tree_scan) -> None:
     path = "crates/iroha_core/src/smartcontracts/isi/sccp/reference_fixture_support.rs"
     assert path in tree_scan.test_only

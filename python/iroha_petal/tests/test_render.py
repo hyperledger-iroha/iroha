@@ -282,6 +282,28 @@ class RenderTest(unittest.TestCase):
                 checked += 1
         self.assertEqual(checked, TOTAL_SLOTS)
 
+    def test_dot_rims_match_the_reference_shader(self) -> None:
+        from iroha_petal.render import _RING_BASE, _paint_dots
+
+        frame = FrameCells((True,) * TOTAL_SLOTS, (False,) * FIELD_CELLS)
+        palette = Palette()
+        # At the radial extremes, a sample can satisfy the distance to the
+        # dot but fail the distance to the ring by one rounding error.
+        for ring, slots in enumerate(RING_SLOTS):
+            for slot in range(slots):
+                angle = math.tau * slot / slots
+                for edge in (-DOT_RADIUS, DOT_RADIUS):
+                    for delta in (-1e-8, 0.0, 1e-8):
+                        radius = RING_RADII[ring] + edge + delta
+                        x = 512.0 + radius * math.cos(angle)
+                        y = 512.0 + radius * math.sin(angle)
+                        code = bytearray(1)
+                        _paint_dots(frame.dots, (x,), (y,), code)
+                        lit = literal_shade(frame, palette, x, y) != palette.background
+                        self.assertEqual(
+                            code[0], _RING_BASE + ring if lit else 0, (ring, slot, edge, delta)
+                        )
+
     def test_the_painter_matches_a_literal_port_of_the_reference_shader(self) -> None:
         # the renderer paints shape by shape and tile row by tile row; the reference shades
         # sample by sample in priority order. Rows through the finders, the rings, the

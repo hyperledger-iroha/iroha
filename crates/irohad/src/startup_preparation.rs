@@ -793,11 +793,6 @@ pub(super) fn authenticate_taira_startup(
     let metadata = origin.handshake().map_err(|e| invalid(e.to_string()))?;
     if trust.public_key != *origin.authority()
         || trust.consensus_header_hash != origin.header().hash()
-        || config
-            .nexus
-            .legacy_genesis
-            .as_ref()
-            .is_some_and(|old| old.crypto.policy != policy)
         || metadata.mode != SumeragiConsensusMode::Npos
         || metadata.wire_protocol_version != u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION)
         || metadata.sumeragi_context.root_scope != SumeragiRootScope::Global

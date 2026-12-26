@@ -141,7 +141,7 @@ fn opens_specification(block: Option<&Block>, run: &[&TokenKind]) -> bool {
                 head.contains(&&TokenKind::RParen)
                     && (is_ident(last, "requires") || is_ident(last, "ensures"))
             } else {
-                matches!((head, last), ([keyword], TokenKind::Ident(_)) if is_ident(keyword, "invariant") || is_ident(keyword, "transition"))
+                matches!((head, last), ([keyword], TokenKind::Ident(_)) if is_ident(keyword, "invariant") || is_ident(keyword, "transition") || is_ident(keyword, "progress"))
             }
         }
         Some(Block::Function) => {
@@ -544,6 +544,10 @@ const SPECIFICATION_DOCS: &[(&str, &str)] = &[
         "Checks a relation between entry and exit state for every kotoage, including rollback.",
     ),
     (
+        "progress",
+        "A nonnegative integer rank never grows. While positive it must decrease on the named verified kotoage. Reaching zero requires fair submission and settlement.",
+    ),
+    (
         "ghost",
         "`ghost let name = expression;` captures an immutable value for subsequent proofs in this scope.",
     ),
@@ -625,7 +629,7 @@ pub(super) fn specification_name_at(tokens: &[Token], offset: u32) -> Option<&'s
             }
             _ => false,
         },
-        "transition" => {
+        "transition" | "progress" => {
             matches!(
                 site,
                 CompletionSite::ItemStart(UnitKind::Seiyaku | UnitKind::Fragment)
@@ -934,6 +938,11 @@ pub(super) fn item_start_items(unit: UnitKind) -> Vec<EditorCompletion> {
             "transaction property",
             "transition ${1:name}(${2:condition});",
         ));
+        items.push(specification_snippet(
+            "progress",
+            "progress under fair settlement",
+            "progress ${1:name}(${2:rank}, ${3:driver});",
+        ));
         items.extend(branded_pair(
             "kotoage",
             " fn",
@@ -1124,6 +1133,10 @@ mod tests {
             CompletionSite::Specification
         );
         assert_eq!(
+            site("seiyaku A { progress drains(| }"),
+            CompletionSite::Specification
+        );
+        assert_eq!(
             site("seiyaku A { fn f() { ghost let before = | } }"),
             CompletionSite::Specification
         );
@@ -1237,6 +1250,27 @@ mod tests {
         ] {
             assert!(!is_keyword(&kind) && !is_branded_keyword(&kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn progress_is_contextual_and_describes_the_settlement_assumption() {
+        let source = "seiyaku A { progress done(n, tick); fn progress() {} }";
+        let tokens = tokens(source);
+        let names: Vec<_> = tokens
+            .iter()
+            .filter_map(|token| specification_name_at(&tokens, token.range.start))
+            .collect();
+        assert_eq!(names, ["progress"]);
+        assert!(
+            item_start_items(UnitKind::Seiyaku)
+                .iter()
+                .any(|item| item.label == "progress" && item.insert_text.contains("driver"))
+        );
+        assert!(
+            specification_documentation("progress")
+                .unwrap()
+                .contains("settlement")
+        );
     }
 
     #[test]

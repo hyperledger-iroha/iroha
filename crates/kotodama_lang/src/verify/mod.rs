@@ -438,6 +438,33 @@ pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> Verifica
         );
         report.push(unit);
     }
+    // A successful path model is existential. Progress also needs to show that
+    // every pending state admits the driver, without assuming its runtime guards.
+    for rule in &program.invariants {
+        let Some(driver) = rule.progress_driver.as_deref() else {
+            continue;
+        };
+        let mut machine = Machine::new(program, effectful.clone());
+        machine.queued_ledger = options.queued_ledger;
+        let outcome = machine.verify_progress_driver(rule, driver);
+        let unit = discharge(
+            program,
+            &mut machine,
+            &rule.name,
+            "progress",
+            outcome,
+            options,
+        );
+        report.push(unit);
+        report.assumptions.push(format!(
+            "progress `{}` for rank `{}` assumes a fixed active code selection. While work remains, \
+             authorized `{driver}` submissions must eventually be scheduled with enough resources \
+             and their effects must eventually settle. Rejections and rollbacks do not count. \
+             Under these assumptions the rank reaches zero within its starting value in settled \
+             driver calls and stays zero",
+            rule.name, rule.clause.text
+        ));
+    }
     for TypedItem::Function(function) in &program.items {
         if function.modifiers.is_test || !needs_verification(program, &callers, function) {
             continue;

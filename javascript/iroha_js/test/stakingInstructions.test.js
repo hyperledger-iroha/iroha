@@ -23,6 +23,7 @@ import {
   buildFinalizePublicLaneUnbondInstruction as finalize,
   buildRegisterPublicLaneValidatorInstruction as register,
 } from "../src/stakingInstructions.js";
+import { signedMetadata } from "../src/stakingDelegation.js";
 import { _createTransactionApi } from "../src/transaction.js";
 
 const U64_MAX = (1n << 64n) - 1n;
@@ -192,10 +193,35 @@ test("a nomination may exceed u64 minor units without changing the signed amount
   assert.equal(noritoDecodeInstruction(frame, PREFIX).BondPublicLaneStake.amount, amount);
 });
 
-test("builders reject the retired cap and reserved metadata on both sides of a nomination", () => {
+test("registration and nomination sign the complete bounded contract", () => {
   for (const [build, [value, terms]] of [[register, registration()], [bond, nomination()]]) {
-    for (const delegation of [{}, { limitXorMinor: 1n }, { limitXorMinor: 1n, commissionBps: 0 }]) {
-      assert.throws(() => build(value, { ...terms, delegation }), /only commissionBps/);
+    const delegation = { limitXorMinor: U64_MAX, commissionBps: 9_999 };
+    const instruction = build(value, { ...terms, delegation });
+    const frame = noritoEncodeInstruction(instruction, PREFIX);
+    const [decoded] = Object.values(noritoDecodeInstruction(frame, PREFIX));
+    assert.deepEqual({ ...decoded.metadata }, {
+      ...terms.metadata, delegation_limit_xor_minor: U64_MAX, operator_commission_bps: 9_999,
+    });
+    assert.throws(() => build(value, {
+      ...terms, delegation: { ...delegation, commissionBps: 10_000 },
+    }), /out of range/);
+  }
+  const [preparedBond, nominationTerms] = nomination();
+  const nominate = (limitXorMinor) => bond(preparedBond, {
+    ...nominationTerms, delegation: { limitXorMinor, commissionBps: 0 },
+  });
+  assert.equal(nominate(1_000_000_000_000n).BondPublicLaneStake.metadata.delegation_limit_xor_minor, 1e12);
+  assert.throws(() => nominate(999_999_999_999n), /exceeds the signed delegation limit/);
+  const [own, ownTerms] = selfBond();
+  assert.throws(() => bond(own, {
+    ...ownTerms, delegation: { limitXorMinor: U64_MAX, commissionBps: 0 },
+  }), /self-bond cannot change/);
+});
+
+test("builders reject incomplete terms and reserved metadata on both sides of a nomination", () => {
+  for (const [build, [value, terms]] of [[register, registration()], [bond, nomination()]]) {
+    for (const delegation of [{}, { limitXorMinor: 1n }, { commissionBps: 0, other: 1 }]) {
+      assert.throws(() => build(value, { ...terms, delegation }), /requires commissionBps/);
     }
     for (const reserved of ["delegation_limit_xor_minor", "operator_commission_bps"]) {
       for (const field of [1, 0, null]) {
@@ -216,6 +242,15 @@ const nomineeInstruction = (sequence = U64_MAX, height = U64_MAX) => ({
 const nomineeJson = '{"BondPublicLaneStake":{"lane_id":0,"amount":"1","metadata":{'
   + '"sequence":18446744073709551615,"operator_commission_bps":9999,"ratio":1.25},'
   + '"monetary_plan":{"valid_until_height":18446744073709551615}}}';
+
+test("bounded registration and nomination JSON preserve the exact signed capacity", () => {
+  for (const name of ["RegisterPublicLaneValidator", "BondPublicLaneStake"]) {
+    const metadata = signedMetadata({}, { commissionBps: 0, limitXorMinor: U64_MAX }, name);
+    const json = exactStakingInstructionJson({ [name]: { metadata } });
+    assert.match(json, /"delegation_limit_xor_minor":18446744073709551615/);
+    assert.deepEqual({ ...parseStakingInstructionJson(json, name)[name].metadata }, metadata);
+  }
+});
 
 test("staking instruction JSON keeps every u64 token and refuses rounded numbers", () => {
   assert.equal(exactStakingInstructionJson({ Log: {} }), null);

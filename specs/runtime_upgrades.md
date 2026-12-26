@@ -298,6 +298,9 @@ These checks do not establish row membership, authority or readiness for cutover
   with one lookahead. The storage owner must supply contiguous rows and commit
   the effects and cursor atomically. Updates and deletions mirror the copied prefix
   through suspension or fault, then the whole table after copy completion.
+  Completed mirrors and drains validate every nonempty retained cursor as a
+  source key. The drain preserves that cursor and starts at the least remaining
+  key. An empty copy still mirrors later insertions until cutover.
 - Settlement receipts retain their exact signed frames. Roster membership and
   historical finality still depend on the authenticated source State. Staged locks
   must drain under their original owner. A live replica observation or suspended
@@ -313,8 +316,13 @@ The [successor instruction](runtime_successor_instruction_layouts.tsv) and
 [storage](runtime_successor_storage_layouts.tsv) evidence files are test inputs.
 They neither change the frozen captures nor authorize transitions. The candidate
 covers 29 of the [36 storage positions changed for fresh genesis](runtime_pq_genesis_storage_layouts.md).
-The seven staking, epoch and AMX positions are outside this migration. Before declaring live
-support, bind the typed codecs to both the dispatch and State owners, including
+For 28 of those positions the governed target and fresh State have the same
+structural digest. The exception is the settlement receipt value. Its governed
+record distinguishes an installed signed frame from a newly issued receipt.
+The [layout test](../crates/iroha_core/src/state/authority_registry/storage_layout.rs)
+checks this distinction against both inventories.
+The seven staking, epoch and AMX positions are outside this migration. Before
+declaring live support, bind the typed codecs to both the dispatch and State owners, including
 snapshot restoration and historical replay, and qualify the entire composition.
 
 ## Independently governed child roots

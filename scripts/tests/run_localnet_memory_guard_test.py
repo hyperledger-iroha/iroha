@@ -223,10 +223,6 @@ def test_extract_status_fields_reads_root_and_sumeragi_counters():
                 "tx_queue_saturated": True,
                 "tx_queue_saturated_by_count": False,
                 "tx_queue_saturated_by_bytes": True,
-                "tx_gossip": {
-                    "queued": 43,
-                    "evicted_total": 47,
-                },
             },
         }
     )
@@ -235,7 +231,21 @@ def test_extract_status_fields_reads_root_and_sumeragi_counters():
     assert fields["queue_saturated"] is True
     assert fields["queue_saturated_by_bytes"] is True
     assert fields["queue_max_retained_bytes"] == 23
-    assert fields["tx_gossip_queued"] == 43
+    assert fields["queue_saturated_by_count"] is False
+
+
+def test_extract_status_fields_only_reads_current_sumeragi_counters():
+    fields = MODULE.extract_status_fields({
+        "queue_retained_bytes": 43,
+        "queue_max_retained_bytes": 47,
+        "queue_saturated": True,
+        "sumeragi": {"tx_gossip": {"queued": 1, "evicted_total": 2}},
+    })
+    assert fields["queue_retained_bytes"] is None
+    assert fields["queue_max_retained_bytes"] is None
+    assert fields["queue_saturated"] is None
+    assert "tx_gossip_queued" not in fields
+    assert "tx_gossip_evicted_total" not in fields
 
 
 def test_tx_load_log_path_numbers_every_run(tmp_path):

@@ -685,7 +685,6 @@ fn is_sandbox_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("permission denied") || lower.contains("operation not permitted")
 }
-#[allow(clippy::unnecessary_wraps)]
 fn run_or_skip_on_sandbox_panic<T, F>(context: &str, build: F) -> Result<Option<T>>
 where
     F: FnOnce() -> T,
@@ -696,9 +695,7 @@ where
             if let Some(reason) = panic_reason(panic.as_ref())
                 && is_sandbox_message(&reason)
             {
-                eprintln!(
-                    "sandboxed network restriction detected while running {context}; skipping network startup ({reason})"
-                );
+                sandbox::network_start_refused(eyre!(reason), context)?;
                 return Ok(None);
             }
             panic::resume_unwind(panic);
@@ -707,10 +704,16 @@ where
 }
 #[test]
 fn sandbox_panic_skips_network_build() -> Result<()> {
-    let result = run_or_skip_on_sandbox_panic("sandbox_panic_skips_network_build", || -> usize {
+    let result = run_or_skip_on_sandbox_panic("relay bind", || -> usize {
         panic!("operation not permitted");
-    })?;
-    assert!(result.is_none());
+    });
+    if sandbox::enforce_network_start_requirement::<()>(None, "relay bind").is_ok() {
+        assert!(result?.is_none());
+    } else {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains(sandbox::REQUIRE_NETWORK_ENV));
+        assert!(error.contains("operation not permitted"));
+    }
     Ok(())
 }
 #[test]

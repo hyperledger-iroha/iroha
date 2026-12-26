@@ -211,7 +211,7 @@ seiyaku         = seiyaku-keyword identifier "{" seiyaku-item* "}" ;
 seiyaku-keyword = "seiyaku" | "誓約" ;
 module          = "module" identifier "{" module-item* "}" ;
 
-seiyaku-item    = struct | data-enum | error-enum | event | constant | state | invariant | transition | function
+seiyaku-item    = struct | data-enum | error-enum | event | constant | state | invariant | transition | progress | function
                 | kotoage | view | hajimari | kaizen | trigger | include | import ;
 module-item     = exported-item | include | import ;
 exported-item   = "export"? (struct | data-enum | error-enum | constant | function) ;
@@ -356,6 +356,7 @@ clause          = "requires" "(" specification ("," expression)? ","? ")"
                 | "ensures" "(" specification ","? ")" ;
 invariant       = "invariant" identifier "(" specification ","? ")" ";" ;
 transition      = "transition" identifier "(" specification ","? ")" ";" ;
+progress        = "progress" identifier "(" specification "," identifier ","? ")" ";" ;
 authorization   = "authorize" "(" ("anyone" | identifier) ")" ;
 permission      = "permission" identifier ";" ;
 shared-permission = "import" "permission" string-literal "as" identifier ";" ;
@@ -1419,7 +1420,7 @@ Assertions intended only for local tests or diagnostics must not replace public 
 ## Specifications
 
 A source unit states what it guarantees with `requires` and `ensures` clauses,
-seiyaku `invariant` and `transition` declarations, loop `invariant` clauses,
+seiyaku `invariant`, `transition` and `progress` declarations, loop `invariant` clauses,
 `prove` statements, proof-only `ghost let` bindings, `#[lemma]` predicates
 and `#[verified]`. [Kotodama native verification](kotodama_verification.md) is
 normative for their meaning, for the obligations the compiler generates and for
@@ -1507,6 +1508,11 @@ each ordinary `kotoage`. A `ghost let name = expression;` statement captures a
 proof-only value in the enclosing block. `unchanged(state)` compares an entire
 state binding to its entry value. `unchanged_except(map, key)` or
 `unchanged_except(map, key, other)` exempts one or two map keys from that rule.
+
+A `progress name(rank, driver);` declaration uses an `int` expression over
+durable state and constants and the identifier of a parameterless
+`#[verified] kotoage`. It checks progress toward rank zero under
+[explicit scheduling and settlement hypotheses](kotodama_liveness.md).
 
 An `invariant` declaration belongs to a seiyaku, directly or through an included
 fragment. Its name shares the seiyaku's declaration namespace. It may mention
@@ -1992,7 +1998,7 @@ deterministically.
 
 ### Reserved names
 
-`requires`, `ensures`, `invariant`, `transition`, `ghost`, `lemma`, `verified`,
+`requires`, `ensures`, `invariant`, `transition`, `progress`, `ghost`, `lemma`, `verified`,
 `forall`, `exists`, `old`, `result`, `unchanged`, `unchanged_except`, `sum` and
 `implies` are contextual names. They have their
 specification meaning only in the positions of

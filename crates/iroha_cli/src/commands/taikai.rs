@@ -738,7 +738,7 @@ pub struct CekRotateArgs {
     /// Stream identifier within the event.
     #[arg(long, value_name = "NAME")]
     pub stream_id: String,
-    /// Named custody-provider profile (legacy flag name; for example `software:prod`).
+    /// Named custody-provider profile, for example `software:prod`.
     #[arg(long)]
     pub kms_profile: String,
     /// Label of the new wrap key supplied by the selected provider.

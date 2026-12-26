@@ -429,7 +429,10 @@ async fn tcp_global_frame_cap_disconnects() {
     // Reserve a concrete TCP port for the listener so the dialer can reach it reliably.
     let probe = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
         Ok(sock) => sock,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            super::network_requirement::assert_network_optional(err);
+            return;
+        }
         Err(err) => panic!("bind probe socket: {err}"),
     };
     let port = probe.local_addr().unwrap().port();
@@ -551,7 +554,10 @@ async fn tls_global_frame_cap_disconnects() {
     // Reserve a TCP port for TLS listener (the same port is reused for QUIC-less TCP listener).
     let probe = match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
         Ok(sock) => sock,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            super::network_requirement::assert_network_optional(err);
+            return;
+        }
         Err(err) => panic!("bind probe socket: {err}"),
     };
     let port = probe.local_addr().unwrap().port();

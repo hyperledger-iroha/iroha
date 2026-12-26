@@ -2717,14 +2717,12 @@ impl FriOpeningLayers {
         arity: u32,
     ) -> Result<Vec<FriQueryOpening>> {
         let arity_usize = fri_chunk_size(arity)?;
-        if let Some(trees) = &mut self.opening_trees {
-            open_fri_query_chains_with_trees(&self.layer_values, query_indices, arity_usize, trees)
-        } else {
-            // Preserve the legacy empty-input branch and its terminal-shape
-            // error, including when there are no queries. No valid nonempty
-            // commitment takes this fallback.
-            open_fri_query_chains(&self.layer_values, query_indices, arity, ExecutionMode::Cpu)
-        }
+        // Empty input has no terminal domain, even when no openings were requested.
+        let trees = self.opening_trees.as_mut().ok_or(Error::FriDomainSize {
+            length: 0,
+            arity: fastpq_isi::FASTPQ_FRI_TERMINAL_DOMAIN_SIZE_V1 as usize,
+        })?;
+        open_fri_query_chains_with_trees(&self.layer_values, query_indices, arity_usize, trees)
     }
 }
 
@@ -2875,7 +2873,8 @@ fn hash_fri_terminal_leaves(
     Ok(vec![hash_fri_chunk(round, 0, values)?])
 }
 
-#[cfg(any(test, feature = "dev-tools"))]
+/// Independent reconstruction used to check retained openings in tests.
+#[cfg(test)]
 fn open_fri_query_chains(
     layer_values: &[Vec<GoldilocksFp4V1>],
     query_indices: &[usize],

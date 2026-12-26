@@ -1981,7 +1981,11 @@ mutation routes fail before network I/O when it is absent. The draft parser
 binds the exact canonical genesis-derived `NetworkId` and rejects
 non-canonical Norito, another network or authority, extra/substituted
 instructions, any mismatch in the complete verifying-key record, and signing
-messages that do not match the payload prehash:
+messages that do not match the payload prehash.
+
+Use `vkBytes` and `publicInputsSchemaHashHex` from the compiled
+confidential-transfer relation. Registration and withdrawal are separate
+examples. Request withdrawal only for an existing registration.
 
 ```kotlin
 val networkId = NetworkId.parse("<canonical_network_id_hash_literal>")
@@ -1990,17 +1994,17 @@ val config = ClientConfig.builder()
     // Configure the Torii endpoint and other client policy here.
     .build()
 val transport = HttpClientTransport(executor, config)
-val vkBytes = byteArrayOf(1, 2, 3)
 
 val registerDraft = transport.registerVerifyingKey(
     VerifyingKeyRegisterRequest(
         authority = "<authority_i105>",
-        backend = "halo2/ipa",
+        backend = "pipa-r/pasta",
         name = "vk_main",
         version = 1,
-        circuitId = "halo2/ipa::transfer_v1",
-        publicInputsSchemaHashHex = "a".repeat(64),
-        gasScheduleId = "halo2_default",
+        circuitId = "pipa-r/pasta/confidential-transfer-v1",
+        publicInputsSchemaHashHex = publicInputsSchemaHashHex,
+        gasScheduleId = "native_pipa_r_default",
+        curve = "vesta",
         verifyingKeyBytes = vkBytes,
         status = "Active",
     )
@@ -2009,11 +2013,14 @@ val registerDraft = transport.registerVerifyingKey(
 val updateDraft = transport.updateVerifyingKey(
     VerifyingKeyUpdateRequest(
         authority = "<authority_i105>",
-        backend = "halo2/ipa",
+        backend = "pipa-r/pasta",
         name = "vk_main",
         version = 2,
-        circuitId = "halo2/ipa::transfer_v1",
-        publicInputsSchemaHashHex = "a".repeat(64),
+        circuitId = "pipa-r/pasta/confidential-transfer-v1",
+        publicInputsSchemaHashHex = publicInputsSchemaHashHex,
+        gasScheduleId = "native_pipa_r_default",
+        curve = "vesta",
+        verifyingKeyBytes = vkBytes,
         status = "Withdrawn",
     )
 ).join()

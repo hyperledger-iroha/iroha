@@ -46,6 +46,15 @@ test("a named-test gate fails on skipped and on failing tests", (t) => {
   assert.equal(gate(t, "sample.test.mjs", "--", "alpha", "beta").status, 1);
 });
 
+test("overlapping selectors share a pass and unmatched names keep their order", (t) => {
+  assert.deepEqual(gate(t, "sample.test.mjs", "--", "alpha|gamma", "gamma", "alpha", "absent", "gamma"), {
+    status: 1,
+    stderr: "named test gate: gamma: selects only skipped tests\n" +
+      "named test gate: absent: selects no test\n" +
+      "named test gate: gamma: selects only skipped tests\n",
+  });
+});
+
 test("a named-test gate refuses a missing file and missing names", (t) => {
   assert.deepEqual(gate(t, "absent.test.mjs", "--", "alpha"), {
     status: 2, stderr: "named test gate: test files do not exist: absent.test.mjs\n",

@@ -92,6 +92,7 @@ use norito::{
     json::{self, JsonDeserialize as JsonDeserializeTrait, JsonSerialize as JsonSerializeTrait},
 };
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
@@ -106,6 +107,7 @@ mod executable_source;
 mod execution_fee;
 mod fee_sponsor_multisig;
 mod generic_carrier;
+pub mod kotodama_settlement;
 mod settlement_replay;
 /// Test-only observations of the original signed executor input.
 #[cfg(test)]
@@ -3118,7 +3120,7 @@ fn evaluate_fee_sponsor_capacity(
 }
 /// Compare unrounded fee quantities at a common decimal scale. Failure to
 /// align a wide mantissa only selects the full-width quantity comparison.
-fn fee_exceeds_signed_limit(amount: &Quantity, maximum: &Quantity) -> bool {
+fn fee_exceeds_limit(amount: &Quantity, maximum: &Quantity) -> bool {
     if amount.scale() == maximum.scale() {
         return amount.mantissa() > maximum.mantissa();
     }
@@ -3137,37 +3139,50 @@ fn validate_signed_charge_limits(
     charges: &[FeeChargeBound],
 ) -> Result<(), NexusFeeAdmissionError> {
     for charge in charges {
-        let limit = intent
-            .charge_limits()
-            .iter()
-            .find(|limit| limit.kind == charge.kind)
-            .ok_or_else(|| {
-                NexusFeeAdmissionError::sponsor(
-                    FeeRejectionCode::InvalidFeeIntent,
-                    format!(
-                        "signed fee intent is missing {:?} charge limit",
-                        charge.kind
-                    ),
-                )
-            })?;
-        if limit.asset_definition_id != charge.asset_definition_id {
-            return Err(NexusFeeAdmissionError::sponsor(
-                FeeRejectionCode::FeeAssetNotCovered,
-                format!(
-                    "signed {:?} fee asset `{}` does not match required `{}`",
-                    charge.kind, limit.asset_definition_id, charge.asset_definition_id
-                ),
-            ));
-        }
-        if fee_exceeds_signed_limit(&charge.max_bound, &limit.max_amount) {
-            return Err(NexusFeeAdmissionError::sponsor(
-                FeeRejectionCode::SignedLimitExceeded,
-                format!(
-                    "computed {:?} fee {} exceeds signed maximum {}",
-                    charge.kind, charge.max_bound, limit.max_amount
-                ),
-            ));
-        }
+        validate_signed_charge_limit(
+            intent,
+            charge.kind,
+            &charge.asset_definition_id,
+            &charge.max_bound,
+        )?;
+    }
+    Ok(())
+}
+
+/// Check a quote or the actual debit against the original signed intent.
+fn validate_signed_charge_limit(
+    intent: &FeePaymentIntent,
+    kind: FeeChargeKind,
+    asset: &AssetDefinitionId,
+    amount: &Quantity,
+) -> Result<(), NexusFeeAdmissionError> {
+    let limit = intent
+        .charge_limits()
+        .iter()
+        .find(|limit| limit.kind == kind)
+        .ok_or_else(|| {
+            NexusFeeAdmissionError::sponsor(
+                FeeRejectionCode::InvalidFeeIntent,
+                format!("signed fee intent is missing {kind:?} charge limit"),
+            )
+        })?;
+    if &limit.asset_definition_id != asset {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::FeeAssetNotCovered,
+            format!(
+                "signed {kind:?} fee asset `{}` does not match required `{asset}`",
+                limit.asset_definition_id
+            ),
+        ));
+    }
+    if fee_exceeds_limit(amount, &limit.max_amount) {
+        return Err(NexusFeeAdmissionError::sponsor(
+            FeeRejectionCode::SignedLimitExceeded,
+            format!(
+                "computed {kind:?} fee {amount} exceeds signed maximum {}",
+                limit.max_amount
+            ),
+        ));
     }
     Ok(())
 }
@@ -5088,26 +5103,26 @@ fn authority_fee_asset_id(
 // exact balance buckets can coincide, so there are at most two of those too.
 type FeeComponents<T> = arrayvec::ArrayVec<T, 2>;
 
-struct AuthorityFeeBucket {
+struct AuthorityFeeBucket<'a> {
     asset: AssetId,
     kinds: FeeComponents<FeeChargeKind>,
-    // The aggregate requirement during resolution, then the spendable balance
-    // after deducting reserves and checking in canonical AssetId order.
-    amount: Quantity,
+    // Borrow the charge during resolution and the live balance after validation.
+    // Only combining charges or subtracting a reserve needs a new decimal.
+    amount: Cow<'a, Quantity>,
 }
 
 /// Keep the funding check independent of the queue's reservation indexes.
 /// Execution checks the same limits and balances twice, but normally needs
 /// neither the exported quote nor any of its maps.
-struct ValidatedFeeAdmission {
+struct ValidatedFeeAdmission<'world> {
     charges: FeeComponents<FeeChargeBound>,
     debit_source: FeeDebitSource,
     program_revision: Option<u64>,
     capacities: BTreeMap<AssetDefinitionId, FeeSponsorCapacity>,
-    authority_buckets: FeeComponents<AuthorityFeeBucket>,
+    authority_buckets: FeeComponents<AuthorityFeeBucket<'world>>,
 }
 
-impl ValidatedFeeAdmission {
+impl ValidatedFeeAdmission<'_> {
     fn into_quote(self) -> FeeAdmissionQuote {
         let mut authority_balances = BTreeMap::new();
         let mut authority_charge_assets = BTreeMap::new();
@@ -5115,7 +5130,7 @@ impl ValidatedFeeAdmission {
             for kind in bucket.kinds {
                 authority_charge_assets.insert(kind, bucket.asset.clone());
             }
-            authority_balances.insert(bucket.asset, bucket.amount);
+            authority_balances.insert(bucket.asset, bucket.amount.into_owned());
         }
         FeeAdmissionQuote {
             charges: self.charges.into_iter().collect(),
@@ -5139,8 +5154,8 @@ impl ValidatedFeeAdmission {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_nexus_fee_admission_payload(
-    world: &impl WorldReadOnly,
+fn evaluate_nexus_fee_admission_payload<'world>(
+    world: &'world impl WorldReadOnly,
     nexus: &iroha_config::parameters::actual::Nexus,
     captured_fees: &RootFeePolicy,
     pipeline: &Pipeline,
@@ -5151,7 +5166,7 @@ fn evaluate_nexus_fee_admission_payload(
     route_dataspace_id: Option<DataSpaceId>,
     validate_charge_limits: bool,
 ) -> Result<
-    ValidatedFeeAdmission,
+    ValidatedFeeAdmission<'world>,
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
     let payload = subject.payload();
@@ -5214,7 +5229,7 @@ fn evaluate_nexus_fee_admission_payload(
     }
     match intent.sponsor_program() {
         None => {
-            let mut authority_buckets = FeeComponents::<AuthorityFeeBucket>::new();
+            let mut requirements = FeeComponents::<AuthorityFeeBucket>::new();
             for charge in &charges {
                 let payer_asset = authority_fee_asset_id(
                     world,
@@ -5223,30 +5238,31 @@ fn evaluate_nexus_fee_admission_payload(
                     private_fee_scope,
                     charge,
                 )?;
-                if let Some(bucket) = authority_buckets
+                if let Some(bucket) = requirements
                     .iter_mut()
                     .find(|bucket| bucket.asset == payer_asset)
                 {
-                    bucket.amount = checked_quantity_add(
+                    bucket.amount = Cow::Owned(checked_quantity_add(
                         &bucket.amount,
                         &charge.max_bound,
                         "authority charge",
-                    )?;
+                    )?);
                     bucket.kinds.push(charge.kind);
                 } else {
-                    authority_buckets.push(AuthorityFeeBucket {
+                    requirements.push(AuthorityFeeBucket {
                         asset: payer_asset,
                         kinds: FeeComponents::from_iter([charge.kind]),
-                        amount: charge.max_bound.clone(),
+                        amount: Cow::Borrowed(&charge.max_bound),
                     });
                 }
             }
             // Resolve every charge before reporting the least insufficient asset.
             // Components sharing a balance also share one custody reserve.
-            authority_buckets.sort_unstable_by(|a, b| a.asset.cmp(&b.asset));
-            for bucket in &mut authority_buckets {
+            requirements.sort_unstable_by(|a, b| a.asset.cmp(&b.asset));
+            let mut authority_buckets = FeeComponents::new();
+            for bucket in requirements {
                 let payer_asset = &bucket.asset;
-                let required = &bucket.amount;
+                let required = bucket.amount.as_ref();
                 let reserved = crate::smartcontracts::isi::staking::public_lane_reserve_floor(
                     world,
                     payer_asset,
@@ -5256,20 +5272,20 @@ fn evaluate_nexus_fee_admission_payload(
                         NexusFeeAdmissionError::ConfigInvalid(reason.to_string())
                     })
                 })?;
-                let balance = world
-                    .assets()
-                    .get(payer_asset)
-                    .map_or_else(Quantity::zero, |balance| balance.as_ref().clone());
+                let balance = world.assets().get(payer_asset).map_or_else(
+                    || Cow::Owned(Quantity::zero()),
+                    |balance| Cow::Borrowed(balance.as_ref()),
+                );
                 let available = if reserved.is_zero() {
                     balance
                 } else {
-                    balance.checked_sub(&reserved).map_err(|_| {
+                    Cow::Owned(balance.checked_sub(&reserved).map_err(|_| {
                         NexusFeeAdmissionError::ConfigInvalid(format!(
                             "fee balance `{payer_asset}` cannot cover its custody reserves"
                         ))
-                    })?
+                    })?)
                 };
-                if &available < required {
+                if fee_exceeds_limit(required, &available) {
                     return Err(NexusFeeAdmissionError::rejected(
                         FeeRejectionCode::AuthorityPayerInsufficient,
                         format!(
@@ -5278,7 +5294,11 @@ fn evaluate_nexus_fee_admission_payload(
                         ),
                     ).into());
                 }
-                bucket.amount = available;
+                authority_buckets.push(AuthorityFeeBucket {
+                    asset: bucket.asset,
+                    kinds: bucket.kinds,
+                    amount: available,
+                });
             }
             Ok(ValidatedFeeAdmission {
                 charges,
@@ -5700,12 +5720,12 @@ pub(crate) fn validate_transaction_fee_admission(
         state_transaction.current_dataspace_id,
         true,
     )
+    .map(|_| ())
     .map_err(|error| {
         state_transaction.attempt_error_to_validation_fail(
             error.map_rejection(nexus_fee_admission_error_to_validation_fail),
         )
-    })?;
-    Ok(())
+    })
 }
 #[cfg(test)]
 fn applied_overlay_base_gas(
@@ -6236,14 +6256,11 @@ impl Executor {
             return Ok(());
         }
         let qty = Quantity::from(fee_u128);
-        let actual_charge = FeeChargeBound {
-            kind: FeeChargeKind::PipelineGas,
-            asset_definition_id: asset_definition_id.clone(),
-            max_bound: qty.clone(),
-        };
-        validate_signed_charge_limits(
+        validate_signed_charge_limit(
             transaction.fee_payment_intent(),
-            core::slice::from_ref(&actual_charge),
+            FeeChargeKind::PipelineGas,
+            &asset_definition_id,
+            &qty,
         )
         .map_err(nexus_fee_admission_error_to_validation_fail)?;
         let payer = if let Some(program_id) = fee_sponsor {
@@ -6403,14 +6420,11 @@ impl Executor {
                 });
             }
         };
-        let actual_charge = FeeChargeBound {
-            kind: FeeChargeKind::Nexus,
-            asset_definition_id: asset_def.clone(),
-            max_bound: fee.clone(),
-        };
-        validate_signed_charge_limits(
+        validate_signed_charge_limit(
             transaction.fee_payment_intent(),
-            core::slice::from_ref(&actual_charge),
+            FeeChargeKind::Nexus,
+            &asset_def,
+            &fee,
         )
         .map_err(nexus_fee_admission_error_to_validation_fail)?;
         let receipt = state_transaction.prepare_actual_nexus_fee_receipt(
@@ -7976,12 +7990,12 @@ impl Executor {
                 state_transaction.current_dataspace_id,
                 true,
             )
+            .map(ValidatedFeeAdmission::into_rejection_tail_quote)
             .map_err(|error| {
                 state_transaction.attempt_error_to_validation_fail(
                     error.map_rejection(nexus_fee_admission_error_to_validation_fail),
                 )
             })?
-            .into_rejection_tail_quote()
         };
         fastpq_rejection_tail::preflight(
             state_transaction,
@@ -9778,10 +9792,7 @@ where
         gas_used,
     })
 }
-/// A migrate entrypoint answers with the same standard `Result` framing as a
-/// validation verdict: `Result<ExecutorDataModel, ValidationFail>` installs a
-/// data model and `Result<(), ValidationFail>` keeps the current one, so the
-/// canonical default executor's single `Ok(())` verdict serves every entrypoint.
+/// Execute the guest and read one V1 migration result from its output buffer.
 fn run_executor_migration(
     executor: &LoadedExecutor,
     context: &ExecutorContext,
@@ -9816,40 +9827,46 @@ fn run_executor_migration(
     })?;
     let ret_ptr = ivm.register(10);
     let payload = executor_output_payload(&ivm, ret_ptr, "migration result")?;
-    if let Some(model) = decode_migration_data_model(payload) {
-        return Ok(Some(model));
-    }
-    // An `Ok` without a data model cannot decode above; both shapes share `Err`.
-    let mut slice_unit = payload;
-    if let Ok(verdict) = <Result<(), ValidationFail>>::decode(&mut slice_unit)
-        && slice_unit.is_empty()
-    {
-        return match verdict {
-            Ok(()) => Ok(None),
-            Err(fail) => Err(validate_executor_rejection_origin(fail).into()),
-        };
-    }
-    Err(ValidationFail::InternalError(
-        "executor migrate entrypoint returned an undecodable or non-canonical result".to_owned(),
-    )
-    .into())
+    decode_migration_result(payload).map_err(Into::into)
 }
-/// Decode exactly one `Ok(ExecutorDataModel)` in standard `Result` framing: the
-/// `Ok` tag byte, then one length-prefixed data model and nothing after it.
-///
-/// Norito's generic `Result` reader needs a slice decoder that
-/// `ExecutorDataModel` does not provide, so this reads the same framing directly.
-fn decode_migration_data_model(payload: &[u8]) -> Option<ExecutorDataModel> {
-    let (&0, framed) = payload.split_first()? else {
-        return None;
-    };
-    let (len, header) = norito::core::read_len_dyn_slice(framed).ok()?;
-    let mut field = framed.get(header..)?;
-    if field.len() != len {
-        return None;
+/// The V1 success field has no inner tag. Zero bytes keep the current model,
+/// as in the bundled executor. A nonempty field must contain exactly one model.
+struct MigrationSuccess(Option<ExecutorDataModel>);
+
+impl<'a> norito::core::DecodeFromSlice<'a> for MigrationSuccess {
+    fn decode_from_slice(field: &'a [u8]) -> Result<(Self, usize), norito::Error> {
+        if field.is_empty() {
+            return Ok((Self(None), 0));
+        }
+        let (model, used) = norito::core::decode_field_canonical(field)?;
+        Ok((Self(Some(model)), used))
     }
-    let model = ExecutorDataModel::decode(&mut field).ok()?;
-    field.is_empty().then_some(model)
+}
+
+/// The Norito `Result` decoder checks the tag, compact length and exact field
+/// consumption. The complete result must also fill the guest's declared output.
+fn decode_migration_result(payload: &[u8]) -> Result<Option<ExecutorDataModel>, ValidationFail> {
+    use norito::core::DecodeFromSlice as _;
+
+    let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let verdict =
+        norito::with_decode_limits(norito::canonical_decode_limits(payload.len()), || {
+            let (verdict, used) =
+                Result::<MigrationSuccess, ValidationFail>::decode_from_slice(payload)?;
+            if used != payload.len() {
+                return Err(norito::Error::LengthMismatch);
+            }
+            Ok(verdict)
+        })
+        .map_err(|_| {
+            ValidationFail::InternalError(
+                "executor migrate entrypoint returned an undecodable or non-canonical result"
+                    .to_owned(),
+            )
+        })?;
+    verdict
+        .map(|success| success.0)
+        .map_err(validate_executor_rejection_origin)
 }
 /// Only the native execution boundary may certify a runtime fault origin.
 fn validate_executor_rejection_origin(fail: ValidationFail) -> ValidationFail {
@@ -11160,6 +11177,10 @@ mod runtime_fault_origin_tests {
                 position: IvmFaultPositionV1::Execute { pc_offset: 16 },
             },
         });
+        let migration = Err::<ExecutorDataModel, _>(forged.clone()).encode();
+        assert!(
+            matches!(decode_migration_result(&migration), Err(ValidationFail::InternalError(message)) if message.contains("cannot supply a runtime fault origin"))
+        );
         assert!(
             matches!(validate_executor_rejection_origin(forged), ValidationFail::InternalError(message) if message.contains("cannot supply a runtime fault origin"))
         );

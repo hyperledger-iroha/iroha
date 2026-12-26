@@ -1175,42 +1175,22 @@ impl<'a> DeserializePayload<'a> for PeersGossip {
     }
     fn try_deserialize(archived: &'a ncore::Archived<Self>) -> Result<Self, ncore::Error> {
         let bytes = ncore::payload_slice(archived)?;
-        if let Ok((wire, consumed)) = ncore::decode_field_canonical::<PeersGossipWire>(bytes)
-            && consumed == bytes.len()
-        {
-            return Ok(Self {
-                peers: UniqueVec::from_iter(wire.peers),
-                peer_capabilities: wire.peer_capabilities,
-            });
-        }
-        let (peers, consumed) = ncore::decode_field_canonical::<Vec<Peer>>(bytes)?;
+        let (gossip, consumed) = <Self as ncore::DecodeFromSlice>::decode_from_slice(bytes)?;
         if consumed != bytes.len() {
             return Err(ncore::Error::LengthMismatch);
         }
-        Ok(Self {
-            peers: UniqueVec::from_iter(peers),
-            peer_capabilities: BTreeMap::new(),
-        })
+        Ok(gossip)
     }
 }
 impl<'a> ncore::DecodeFromSlice<'a> for PeersGossip {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), ncore::Error> {
-        if let Ok((wire, used)) = ncore::decode_field_canonical::<PeersGossipWire>(bytes) {
-            return Ok((
-                Self {
-                    peers: UniqueVec::from_iter(wire.peers),
-                    peer_capabilities: wire.peer_capabilities,
-                },
-                used,
-            ));
-        }
-        let (peers, used) = <Vec<Peer> as ncore::DecodeFromSlice>::decode_from_slice(bytes)?;
+        let (wire, consumed) = ncore::decode_field_canonical::<PeersGossipWire>(bytes)?;
         Ok((
             Self {
-                peers: UniqueVec::from_iter(peers),
-                peer_capabilities: BTreeMap::new(),
+                peers: UniqueVec::from_iter(wire.peers),
+                peer_capabilities: wire.peer_capabilities,
             },
-            used,
+            consumed,
         ))
     }
 }
@@ -1490,6 +1470,28 @@ mod tests {
             peer_capabilities: BTreeMap::new(),
         };
         shapes("peers_gossip", "empty", &empty);
+    }
+
+    #[test]
+    fn peers_gossip_requires_the_capability_map_even_when_empty() {
+        let key = checked_seed_keypair(&[1, 2, 3, 4]);
+        let peer = Peer::new("127.0.0.1:8080".parse().unwrap(), key.public_key().clone());
+        for peers in [Vec::new(), vec![peer]] {
+            let (body, flags) = norito::codec::encode_with_header_flags(&peers);
+            let framed = ncore::frame_bare_with_header_flags::<PeersGossip>(&body, flags).unwrap();
+            assert!(norito::decode_from_bytes::<PeersGossip>(&framed).is_err());
+            ncore::with_payload_ctx_flags(&body, flags, || {
+                assert!(<PeersGossip as ncore::DecodeFromSlice>::decode_from_slice(&body).is_err());
+            });
+            let gossip = PeersGossip {
+                peers: UniqueVec::from_iter(peers.clone()),
+                peer_capabilities: BTreeMap::new(),
+            };
+            let framed = ncore::to_bytes(&gossip).unwrap();
+            let decoded: PeersGossip = norito::decode_from_bytes(&framed).unwrap();
+            assert_eq!(decoded.peers.into_iter().collect::<Vec<_>>(), peers);
+            assert!(decoded.peer_capabilities.is_empty());
+        }
     }
 
     #[test]

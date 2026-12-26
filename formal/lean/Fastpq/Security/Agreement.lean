@@ -1,7 +1,7 @@
-import Fastpq.Security.InteractiveFri
+import Fastpq.Security.AgreementSets
 
 /-! Numerical instantiation of weighted correlated agreement, Appendix C.2.
-The coding theorem itself is an explicit premise. All six reduced rates,
+Only the four largest widths require a given-set premise. The six rates,
 the ceiling, the squared exception threshold and conversion to the integer
 exception count are checked here, without floating-point arithmetic. -/
 
@@ -154,33 +154,86 @@ theorem close_iff {D paths : List K} (nd : D.Nodup) (w : Weights D paths)
     intro enough
     exact no ⟨g,rep,by rw [reindex nd w.support]; exact enough⟩
 
-/-- External coding theorem, Ben-Sasson et al., Theorem 4.2 and Corollary
-4.4 at γ=5/6. The hypothesis is about agreement sets on distinct domain
-points with nonnegative bounded weights. It mentions neither a fold nor
-a path. The exact threshold is squared on both sides. -/
+/-- The remaining unweighted given-set theorem (Ben-Sasson et al.,
+Theorem 4.3 with the curve threshold of Theorem 4.2). There is no premise
+for widths 8 or 2. Each good scalar may have its own polynomial and
+specified set of matches. The conclusion uses one of these very sets. -/
 def Correlated (coins : List K) : Prop :=
-  ∀ (D : List K) (w : K → Nat) (b m : Nat) (words : List (K → K)),
-    coins.Nodup → D.Nodup → (∀ x ∈ D, D.length * w x ≤ 8388608) →
-    0 < b-1 → b-1 < D.length → 36*(b-1) < D.length →
-    Parameter D.length (b-1) m →
-    (((words.length-1)^2 : Nat) : Rat) * paperSquare D.length (b-1) m <
-      ((tally coins (fun t => flag (close D w b (batch words t))) ^ 2 : Nat) : Rat) →
-    ∃ ps : List (K → K), ps.length = words.length ∧
-      (∀ p ∈ ps, GraphDegree.Represented b p) ∧
-      8388608 ≤ 6 * tally D (fun x => flag (values words x = values ps x) * w x)
+  ∀ (D T : List K) (b : Nat) (words : List (K → K)) (A : K → List K),
+    (D.length,b) ∈ [(8388608,131072),(524288,8192),(32768,512),(4096,64)] →
+    D.Nodup → T.Nodup → T ⊆ coins →
+    (∀ t ∈ T, Fits D b words t (A t)) →
+    (((words.length-1)^2 : Nat) : Rat) * paperSquare D.length (b-1) 3 <
+      ((T.length^2 : Nat) : Rat) →
+    ∃ t ∈ T, Common b words (A t)
 
-/-- Instantiate the weight of a point by counting every surviving start
-that reaches it, and convert the common agreement set back to path mass. -/
+theorem given_sets {coins D T : List K} {b : Nat} {words : List (K → K)}
+    {A : K → List K} (external : Correlated coins) (profile : Profile D.length b)
+    (nd : D.Nodup) (nt : T.Nodup) (sub : T ⊆ coins)
+    (rows : ∀ t ∈ T, Fits D b words t (A t))
+    (many : (words.length-1)*2^43 < T.length) :
+    ∃ t ∈ T, Common b words (A t) := by
+  have cases' : (D.length,b) ∈ [(8388608,131072),(524288,8192),(32768,512),(4096,64)] ∨
+      (0 < D.length ∧ 42*(b-1) ≤ D.length ∧ 7^b * D.length ≤ 2^43) := by
+    simp only [Profile,List.mem_cons,List.not_mem_nil,or_false] at profile
+    rcases profile with h|h|h|h|h|h
+    · exact .inl (by simp [h])
+    · exact .inl (by simp [h])
+    · exact .inl (by simp [h])
+    · exact .inl (by simp [h])
+    · obtain ⟨n,e⟩ := Prod.mk.inj h
+      right; rw [n,e]; decide
+    · obtain ⟨n,e⟩ := Prod.mk.inj h
+      right; rw [n,e]; decide
+  rcases cases' with big|⟨pos,room,bound⟩
+  · exact external D T b words A big nd nt sub rows (paper_trigger profile many)
+  · apply small nt pos room rows
+    rw [← Nat.mul_assoc,Nat.mul_comm _ (words.length-1)]
+    exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ bound) many
+
+omit [Field K] in
+private theorem set_density {D : List K} {w : K → Nat} {P : K → Prop}
+    (atom : ∀ x ∈ D, D.length * w x ≤ 8388608)
+    (mass : 8388608 ≤ 6 * tally D (fun x => flag (P x) * w x)) :
+    D.length ≤ 6 * (agreeing D P).length := by
+  rw [← tally_agreeing] at mass
+  have cap : D.length * tally (agreeing D P) w ≤ (agreeing D P).length * 8388608 := by
+    rw [← tally_scale, ← tally_const]
+    exact tally_mono fun _ hx => atom _ (on_agreeing.mp hx).1
+  have enough := Nat.mul_le_mul_left D.length mass
+  rw [Nat.mul_left_comm D.length] at enough
+  have h := Nat.le_trans enough (Nat.mul_le_mul_left 6 cap)
+  rw [← Nat.mul_assoc] at h
+  exact Nat.le_of_mul_le_mul_right h (by decide)
+
+/-- Prove the weighted implication, including the conversion from path
+counts to ordinary density and the return to the original path mass. -/
 theorem weighted {coins : List K} (distinct : coins.Nodup) (external : Correlated coins) :
     WeightedAgreement coins := by
   intro D paths b words profile nd w large
-  obtain ⟨⟨pos,proper,_,_,radius,_⟩,param⟩ := profile_bounds (n := D.length) (b := b) profile
-  have exactRate := paper_trigger (n := D.length) (b := b) (exponent := words.length-1) profile large
-  have trigger := external D (occurrences paths) b 3 words distinct nd w.atom pos proper radius param
-  simp only [close_iff nd w] at trigger
-  obtain ⟨ps,len,deg,good⟩ := trigger exactRate
-  rw [reindex nd w.support] at good
-  exact ⟨ps,len,deg,good⟩
+  let near t := close D (occurrences paths) b (batch words t)
+  let T := agreeing coins near
+  have many : (words.length-1)*2^43 < T.length := by
+    simpa only [T,near,agreeing_count,close_iff nd w] using large
+  let p (t : K) := if h : near t then Classical.choose h else (fun _ => 0)
+  let matchAt t x := batch words t x = p t x
+  let A t := agreeing D (matchAt t)
+  have spec (t : K) (ht : t ∈ T) : GraphDegree.Represented b (p t) ∧
+      8388608 ≤ 6 * tally D (fun x => flag (matchAt t x) * occurrences paths x) := by
+    have h : near t := (on_agreeing.mp ht).2
+    simp only [matchAt,p,dif_pos h]
+    exact Classical.choose_spec h
+  have rows (t : K) (ht : t ∈ T) : Fits D b words t (A t) :=
+    ⟨fun _ hx => (on_agreeing.mp hx).1,nd.sublist List.filter_sublist,
+      set_density w.atom (spec t ht).2,p t,(spec t ht).1,fun _ hx => (on_agreeing.mp hx).2⟩
+  obtain ⟨t,ht,ps,len,deg,common⟩ := given_sets external profile nd
+    (distinct.sublist List.filter_sublist) (fun _ h => (on_agreeing.mp h).1) rows many
+  refine ⟨ps,len,deg,?_⟩
+  rw [← reindex nd w.support]
+  apply Nat.le_trans (spec t ht).2
+  apply Nat.mul_le_mul_left
+  exact tally_mono fun x hx => Nat.mul_le_mul_right _ (flag_mono fun h =>
+    common x (on_agreeing.mpr ⟨hx,h⟩))
 
 end
 end Fastpq.Security.Agreement

@@ -1238,13 +1238,13 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
         });
     }
     let mut migration_obligations = None;
-    let outcomes = if previous_artifact.is_some() || proof.max_ivm_gas.is_some() {
+    let outcomes = if previous_artifact.is_some() || proof.has_gas_limit() {
         driver.build_project_batch_checked(requests, |source, image| {
             if let Some(previous) = previous_artifact.as_ref() {
                 migration_obligations = Some(check_upgrade_layout(previous, image)?);
             }
-            if let Some(limit) = proof.max_ivm_gas {
-                gas::check_build(source, image, limit)?;
+            if let Some(check) = proof.gas_check(Some(image)) {
+                check.check_build(source)?;
             }
             Ok(())
         })

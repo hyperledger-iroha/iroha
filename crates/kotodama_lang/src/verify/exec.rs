@@ -36,6 +36,7 @@ mod callees;
 mod lists;
 mod pages;
 mod private;
+mod progress;
 
 /// Largest number of simultaneous symbolic outcomes of one function.
 const MAX_OUTCOMES: usize = 256;
@@ -57,6 +58,10 @@ pub enum ObligationKind {
     Invariant,
     /// A two-state property of every ordinary state-changing entry.
     Transition,
+    /// A ranking function is nonincreasing, with strict descent on designated calls.
+    Progress,
+    /// Every positive-rank state allows the driver to return successfully.
+    DriverReturn,
     /// A private callee's `requires`.
     Precondition,
     /// A loop invariant before the loop.
@@ -85,6 +90,8 @@ impl ObligationKind {
             Self::Ensures => "ensures",
             Self::Invariant => "invariant",
             Self::Transition => "transition",
+            Self::Progress => "progress",
+            Self::DriverReturn => "driver-return",
             Self::Precondition => "precondition",
             Self::LoopEntry => "loop-entry",
             Self::LoopStep => "loop-step",
@@ -104,6 +111,8 @@ impl ObligationKind {
             Self::Ensures => "a postcondition",
             Self::Invariant => "a seiyaku invariant",
             Self::Transition => "a transition property",
+            Self::Progress => "progress toward rank zero",
+            Self::DriverReturn => "a successful driver return whenever work remains",
             Self::Precondition => "a precondition",
             Self::LoopEntry => "a loop invariant at loop entry",
             Self::LoopStep => "a loop invariant after an iteration",
@@ -646,13 +655,10 @@ impl<'p> Machine<'p> {
                     } else {
                         ObligationKind::Invariant
                     };
-                    self.goal(
-                        property,
-                        &invariant.clause,
-                        &state,
-                        None,
-                        Some(&format!("{}: {}", invariant.name, invariant.clause.text)),
-                    )?;
+                    self.state_goal(property, invariant, &state)?;
+                    if kind == FunctionKind::Kotoage && invariant.progress_driver.is_some() {
+                        self.progress_step(invariant, function, origin, &state, index == 0)?;
+                    }
                 }
             }
         }
@@ -685,18 +691,27 @@ impl<'p> Machine<'p> {
         };
         let program = self.program;
         for invariant in program.invariants.iter().filter(|i| !i.transition) {
-            self.goal(
-                ObligationKind::Invariant,
-                &invariant.clause,
-                &state,
-                None,
-                Some(&format!("{}: {}", invariant.name, invariant.clause.text)),
-            )?;
+            self.state_goal(ObligationKind::Invariant, invariant, &state)?;
         }
         Ok(())
     }
 
     // ----- obligations ----------------------------------------------------------------------
+
+    fn state_goal(
+        &mut self,
+        kind: ObligationKind,
+        invariant: &crate::semantic::TypedInvariant,
+        state: &State,
+    ) -> Modelled<()> {
+        let suffix = if invariant.progress_driver.is_some() {
+            " >= 0"
+        } else {
+            ""
+        };
+        let title = format!("{}: {}{suffix}", invariant.name, invariant.clause.text);
+        self.goal(kind, &invariant.clause, state, None, Some(&title))
+    }
 
     /// Evaluate a clause in a state, adding the facts its reads rely on to that state's path.
     fn clause(

@@ -269,6 +269,16 @@ cut: byte-wise scrub can exhaust write-row credit, and its existing boolean resu
 is erased by reset or mapped to PrivacyViolation by mode/load transitions. This
 read-owner change does not close that gate or the remaining active-memory owners.
 
+## Metered compact proof requests
+
+The embedding helpers use the same host permissions, privacy checks and gas
+quotes as the corresponding compact proof syscalls. Their arguments remain
+outside the guest register tree so a proof for r10 through r13 covers the
+original guest values and tags. Each request checks space for the full return
+before writing, then appends the compact proof and its 32-byte root to OUTPUT.
+A memory proof covers the image before this append. A zero depth argument
+requests the full path. A shorter path authenticates only its fragment.
+
 ## Fixed canonical memory Merkle nodes
 
 Memory construction and runtime-template copying prepay the complete canonical

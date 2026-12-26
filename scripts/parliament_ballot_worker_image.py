@@ -86,8 +86,10 @@ class Image:
         self.code = {address: (op, re.sub(r"(0x[0-9a-f]+) <.*$", r"\1", operands))
                      for address, (op, operands) in raw.items()}
         self.names, self.starts, self.stubs = names, listed, audit.parse_stubs(stubs)
-        self.pointers, self.imports = self._fixups(fixups)
         self.sections = image["sections"]
+        self.pointers, self.imports, descriptors = self._fixups(fixups, self.sections)
+        require(set(self.stubs.values()) <= self.imports, "native stub missing from imports")
+        self.thread_storage = thread_storage(data, self.sections, descriptors)
         self.constants: list[tuple[int, int]] = []
         self.functions: dict[int, Function] = {}
         for index, start in enumerate(listed):
@@ -117,18 +119,60 @@ class Image:
         return image
 
     @staticmethod
-    def _fixups(text: str) -> tuple[set[int], set[str]]:
-        """Collect relocated pointers and the names of all imported symbols."""
-        pointers, imports = set(), set()
-        for line in text.splitlines():
+    def _fixups(text: str, sections: dict) -> tuple[set[int], set[str], set[int]]:
+        """Reconcile dyld's independent import and fixup tables with the mapped sections."""
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        require(lines, "executable has no relocations")
+        require(lines[0].endswith(" [arm64]:") and lines[1:2] == ["-imports:"]
+                and lines.count("-fixups:") == 1, "missing or ambiguous import and fixup tables")
+        boundary = lines.index("-fixups:")
+        declared = set()
+        for line in lines[2:boundary]:
+            match = re.fullmatch(r"(\S+)\s+\(from (libSystem(?:\.B\.dylib)?)\)(?:\s+\[weak-import\])?", line)
+            require(match is not None, "unreviewed import or provider")
+            name, library = match.groups()
+            require((library, name) not in declared, "duplicate import")
+            declared.add((library, name))
+        require(boundary + 1 < len(lines) and
+                lines[boundary + 1].split() == ["segment", "section", "address", "type", "target"],
+                "missing fixup header")
+        pointers, imported, descriptors, seen = set(), set(), set(), set()
+        for line in lines[boundary + 2:]:
             fields = line.split()
-            if len(fields) >= 5 and fields[2].startswith("0x"):
-                if fields[3] == "rebase":
-                    pointers.add(int(fields[4], 16))
-                elif "bind" in fields[3]:
-                    imports.add(re.sub(r"^.*/", "", " ".join(fields[4:])).split(" ")[0])
-        require(pointers and imports, "executable has no relocations")
-        return pointers, imports
+            require(len(fields) == 5 or (len(fields) == 6 and fields[-1] == "[weak-import]"),
+                    "malformed relocation")
+            segment, section, source, kind, target = fields[:5]
+            owner = sections.get((segment, section))
+            require(owner is not None and not owner["zerofill"] and re.fullmatch(r"0x[\da-fA-F]+", source),
+                    "unmapped relocation")
+            address = int(source, 16)
+            require(0 <= address - owner["address"] <= owner["size"] - 8 and address % 8 == 0,
+                    "relocation outside its section")
+            # A lazy pointer has an initial rebase and a later lazy bind.
+            key = (address, kind)
+            require(key not in seen and (kind == "lazy-bind" or all(
+                (address, op) not in seen for op in ("bind", "weak-bind", "rebase"))),
+                "duplicate relocation")
+            seen.add(key)
+            if kind == "rebase":
+                require(len(fields) == 5 and re.fullmatch(r"0x[\da-fA-F]+", target)
+                        and not section.startswith("__thread"), "unreviewed rebase")
+                pointers.add(int(target, 16))
+                continue
+            library, sep, name = target.partition("/")
+            require(kind in ("bind", "weak-bind", "lazy-bind") and sep and (library, name) in declared,
+                    "unreviewed fixup or undeclared import")
+            require((kind == "lazy-bind") == (section == "__la_symbol_ptr"), "unexpected lazy binding")
+            imported.add((library, name))
+            if section.startswith("__thread") or name == "__tlv_bootstrap":
+                require(section == "__thread_vars" and name == "__tlv_bootstrap" and kind == "bind",
+                        "unreviewed thread-local binding")
+                descriptors.add(address)
+        require(pointers and imported, "executable has no relocations")
+        require(declared == imported, "import table and fixups disagree")
+        require(all((address, "rebase") in seen for address, kind in seen if kind == "lazy-bind"),
+                "lazy binding lacks its initial rebase")
+        return pointers, {name for _, name in imported}, descriptors
 
     def function_at(self, address: int) -> int:
         """Return the start of the function that contains an address."""
@@ -437,6 +481,35 @@ def repeated(function: Function) -> dict[int, int]:
     return depth
 
 
+def thread_storage(data: bytes, sections: dict, bindings: set[int]) -> dict:
+    """Measure one main-image TLS template and bind every descriptor to its bootstrap."""
+    kinds = {"__thread_data": 0x11, "__thread_bss": 0x12, "__thread_vars": 0x13}
+    tls = {(segment, name): field["flags"] for (segment, name), field in sections.items()
+           if name.startswith("__thread") or 0x11 <= field["flags"] & 255 <= 0x15}
+    require(tls == {("__DATA", name): kind for name, kind in kinds.items()},
+            "unreviewed or missing thread-local sections")
+    initial, zero, table = (sections["__DATA", name] for name in kinds)
+    ranges = sorted((field["address"], field["address"] + field["size"])
+                    for field in sections.values() if field["size"])
+    require(all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), "overlapping virtual sections")
+    require(initial["address"] + initial["size"] == zero["address"] and zero["offset"] == 0
+            and all(part["size"] > 0 and (part["size"] | part["address"]) % 8 == 0
+                    for part in (initial, zero, table)), "invalid thread-local extent")
+    size = initial["size"] + zero["size"]
+    require(table["size"] % 24 == 0 and len(bindings) == table["size"] // 24,
+            "incomplete thread-local table")
+    offsets = set()
+    for position in range(0, table["size"], 24):
+        require(table["address"] + position in bindings, "misplaced thread-local binding")
+        thunk, key, offset = eh.unpack(data, table["offset"] + position, "<3Q")
+        require(thunk == key == 0 and offset < size and offset not in offsets, "invalid thread-local descriptor")
+        offsets.add(offset)
+    return {"initialized_bytes": initial["size"], "zero_fill_bytes": zero["size"],
+            "template_bytes": size, "descriptor_bytes_separate": table["size"],
+            "descriptor_count": len(offsets), "template_offsets": sorted(offsets),
+            "initialized_sha256": digest(eh.bounded_range(data, initial["offset"], initial["size"]))}
+
+
 def main(argv: list[str] | None = None) -> int:
     """Print a summary of one executable."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -448,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
         "indirect_calls": sum(len(function.indirect) for function in image.functions.values()),
         "functions_with_address_taken": len(image.taken), "imports": sorted(image.imports),
         "largest_frame": max(function.frame for function in image.functions.values()),
+        "main_image_tls": image.thread_storage,
     }, indent=2))
     return 0
 

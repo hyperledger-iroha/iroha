@@ -203,15 +203,16 @@ class CliTest(unittest.TestCase):
                     f"turn lane {sector}: ok (0 corrected, 0 erased) {sharp['turn_data'][sector]}",
                     out,
                 )
-            # the turn lanes' repair atoms: 2^31 + 16 frame + 4 sector; the kana lanes': 2^31 +
-            # 2^20 + 16 frame + 8 band (the glyph lane's seven, then the polarity lane's one)
+            # Keep the beacon before every atom report. Packets follow the field
+            # sectors, D, turns, then P0/K0/P1/K1, even when ids are out of order.
+            reports = out.split("beacon: ", 1)[1].splitlines()[1:]
             first = (1 << 31) + 16 * sharp["frame"]
-            self.assertIn(f"ids {first}..{first + 3}", out)
-            self.assertIn(f"ids {first + 12}..{first + 15}", out)
             kana = (1 << 31) + (1 << 20) + 16 * sharp["frame"]
-            self.assertIn(f"ids {kana}..{kana + 6}", out)
-            self.assertIn(f"ids {kana + 7}..{kana + 7}", out)
-            self.assertIn(f"ids {kana + 15}..{kana + 15}", out)
+            ranges = ["98..102", "103..107", "108..112", "113..116", "117..117"]
+            ranges.extend(f"{i}..{i + 3}" for i in range(first, first + 16, 4))
+            for band in (kana, kana + 8):
+                ranges.extend((f"{band + 7}..{band + 7}", f"{band}..{band + 6}"))
+            self.assertEqual(reports, [f"atoms: tag 0x8e frame 5 ids {ids}" for ids in ranges])
             barrel = next(c for c in captures_fixture()["captures"] if c["name"] == "barrel-480p")
             lens = Path(directory) / "lens.png"
             write_image(lens, luma_of(barrel))

@@ -33,7 +33,7 @@ pub enum VerifyFormat {
 /// Arguments of `koto verify`.
 #[derive(Args, Debug)]
 #[command(group(clap::ArgGroup::new("compares_bytecode")
-    .args(["bytecode", "require_coverage", "upgrade_from", "max_ivm_gas"])
+    .args(["bytecode", "require_coverage", "upgrade_from", "max_ivm_gas", "max_ivm_return_gas"])
     .multiple(true)))]
 pub struct VerifyArgs {
     /// Output format.
@@ -74,10 +74,14 @@ pub struct VerifyArgs {
 /// Proof inputs shared by verification and publication.
 #[derive(Args, Debug)]
 pub(super) struct ProofArgs {
-    /// Bound execution gas for every public entry with prepared argument words. Implies --bytecode.
-    /// Limited to forward, call-free code with inline scalar tables. Excludes input preparation.
+    /// Bound execution gas for every public entry, including traps. Excludes input preparation.
+    /// Implies --bytecode.
+    #[arg(long, value_name = "N", conflicts_with = "max_ivm_return_gas")]
+    max_ivm_gas: Option<u64>,
+    /// Bound net gas only for normal returns (including Err). Excludes traps, peak
+    /// reservations and input preparation. Implies --bytecode.
     #[arg(long, value_name = "N")]
-    pub(super) max_ivm_gas: Option<u64>,
+    max_ivm_return_gas: Option<u64>,
     /// Also compile the seiyaku and compare the emitted bytecode with its source (Level 3).
     #[arg(long)]
     pub(super) bytecode: bool,
@@ -97,6 +101,18 @@ pub(super) struct ProofArgs {
 }
 
 impl ProofArgs {
+    pub(super) fn has_gas_limit(&self) -> bool {
+        self.max_ivm_gas.is_some() || self.max_ivm_return_gas.is_some()
+    }
+
+    pub(super) fn gas_check(&self, image: Option<&[u8]>) -> Option<super::gas::GasReport> {
+        if let Some(limit) = self.max_ivm_gas {
+            return Some(super::gas::GasReport::check(image, limit));
+        }
+        self.max_ivm_return_gas
+            .map(|limit| super::gas::GasReport::check_returned(image, limit))
+    }
+
     pub(super) fn resolve(
         &self,
         driver: &BuildDriver,
@@ -104,7 +120,7 @@ impl ProofArgs {
         format: DiagnosticFormat,
     ) -> Result<VerificationOptions, KotoError> {
         let mut options = VerificationOptions {
-            bytecode: self.bytecode || self.require_coverage || self.max_ivm_gas.is_some(),
+            bytecode: self.bytecode || self.require_coverage || self.has_gas_limit(),
             queued_ledger: self.queued_ledger,
             require_coverage: self.require_coverage,
             ..VerificationOptions::default()
@@ -215,9 +231,7 @@ pub fn run(args: VerifyArgs) -> Result<(), KotoError> {
     if let Some(previous) = previous.as_ref() {
         note_upgrade(&mut document, &report, previous)?;
     }
-    let gas = proof
-        .max_ivm_gas
-        .map(|limit| super::gas::GasReport::check(report.compared_artifact.as_deref(), limit));
+    let gas = proof.gas_check(report.compared_artifact.as_deref());
     let passed = report.is_proved() && gas.as_ref().is_none_or(super::gas::GasReport::passed);
     if let Some(check) = &gas {
         check.attach(&mut document)?;
@@ -803,6 +817,109 @@ mod tests {
                 .contains("E_GAS_BOUND")
         );
         assert_eq!(bytes, std::fs::read(&artifact).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gas_limits_distinguish_normal_return_from_traps_in_verify_and_build() {
+        let root = tempfile_directory().unwrap();
+        let source = root.join("drain.ko");
+        let report = root.join("proof.json");
+        let artifact = root.join("drain.to");
+        std::fs::write(
+            &source,
+            r"seiyaku Drain {
+            state int pending;
+            error enum E { Empty = 1 }
+            progress finishes(pending, tick);
+            #[verified] hajimari() ensures(pending == 2) { pending = 2; }
+            #[verified] kotoage fn tick() authorize(anyone)
+                requires(pending > 0, E::Empty)
+                ensures(pending == old(pending) - 1)
+            { pending -= 1; }
+        }",
+        )
+        .unwrap();
+        for command in ["verify", "build"] {
+            let err = crate::Cli::try_parse_from([
+                "koto",
+                command,
+                "--max-ivm-gas",
+                "1",
+                "--max-ivm-return-gas",
+                "2",
+                source.to_str().unwrap(),
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        let verify = |flag| {
+            let cli = crate::Cli::try_parse_from([
+                "koto",
+                "verify",
+                flag,
+                "10000000",
+                "--include-artifacts",
+                "--report",
+                report.to_str().unwrap(),
+                source.to_str().unwrap(),
+            ])
+            .unwrap();
+            let crate::KotoCommand::Verify(args) = cli.command else {
+                unreachable!()
+            };
+            let outcome = run(args);
+            let json: Value = json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+            (outcome, json)
+        };
+        let (rejected, strict) = verify("--max-ivm-gas");
+        rejected.expect_err("a trap during a read can consume the entire reserve");
+        assert_eq!(strict["proved"], Value::Bool(false));
+        assert!(strict["subject"].get("artifact_hex").is_none());
+        let (accepted, conditional) = verify("--max-ivm-return-gas");
+        accepted.unwrap();
+        let check = conditional["checkers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"].as_str() == Some("ivm-return-gas"))
+            .unwrap();
+        assert_eq!(check["scope"].as_str(), Some("prepared_root_return"));
+        let upper = check["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["upper_bound"].as_u64().unwrap())
+            .max()
+            .unwrap();
+        let build = |limit: u64| {
+            let cli = crate::Cli::try_parse_from([
+                "koto",
+                "build",
+                "--max-ivm-return-gas",
+                &limit.to_string(),
+                "--out",
+                artifact.to_str().unwrap(),
+                source.to_str().unwrap(),
+            ])
+            .unwrap();
+            let crate::KotoCommand::Build(args) = cli.command else {
+                unreachable!()
+            };
+            crate::build(args)
+        };
+        assert!(
+            build(upper - 1)
+                .unwrap_err()
+                .to_string()
+                .contains("E_GAS_BOUND")
+        );
+        assert!(!artifact.exists());
+        build(upper).unwrap();
+        assert_eq!(
+            conditional["subject"]["artifact_hex"],
+            Value::String(hex_lower(&std::fs::read(&artifact).unwrap()))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -30,8 +30,6 @@ structure State where
   header : Nat
   beforeBlock : Option Policy
   current : Option Policy
-  /-- Installed pre-policy genesis policy used by StateParameters::crypto_policy. -/
-  installed : Option Policy
   parameter : Option Nat
 
 inductive Controller where
@@ -62,13 +60,22 @@ theorem authorize_ok {σ} {u : Unit} (g : Bool) (a src : AccountId) (w w' : Worl
   cases g <;> by_cases he : a = src <;> by_cases ha : w.ledger.account a = true <;>
     by_cases hp : w.authz.holds a (token src) = true <;> simp [authorize, he, ha, hp] <;> exact eq_comm
 
+/-- Ordinary admission reads the policy committed before the block. Genesis checks the
+current policy and parameter against the original source for this header. -/
 def cutPolicy (s : State) : Option Policy :=
   match s.original with
-  | none => s.beforeBlock.or s.installed
+  | none => s.beforeBlock
   | some o =>
-    let current := s.current.or s.installed
-    if s.header = o.header ∧ current = some o.policy ∧ s.parameter = some o.parameter
-    then current else none
+    if s.header = o.header ∧ s.current = some o.policy ∧ s.parameter = some o.parameter
+    then s.current else none
+
+theorem ordinary_cut (s : State) (h : s.original = none) :
+    cutPolicy s = s.beforeBlock := by
+  simp [cutPolicy, h]
+
+theorem genesis_requires_current (s : State) (o : Original) (h : s.original = some o)
+    (missing : s.current = none) : cutPolicy s = none := by
+  simp [cutPolicy, h, missing]
 
 def Controller.keys : Controller → List Nat
   | .single k => [k]

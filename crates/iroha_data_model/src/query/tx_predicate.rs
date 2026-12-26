@@ -38,7 +38,7 @@ pub enum CommittedTxPredicate {
     BlockNin(Vec<HashOf<crate::block::BlockHeader>>),
     /// Matches existence (or absence) of a carrier block hash.
     BlockExists(bool),
-    // Authority atoms (present only for External entrypoints)
+    // External transactions, sealed commitments and sealed reveals carry an authority.
     /// Matches when the transaction authority equals the provided account ID.
     AuthorityEq(crate::account::AccountId),
     /// Matches when the transaction authority differs from the provided account ID.
@@ -49,7 +49,7 @@ pub enum CommittedTxPredicate {
     AuthorityNin(Vec<crate::account::AccountId>),
     /// Matches existence (or absence) of an authority.
     AuthorityExists(bool), // true: exists, false: is null
-    // Timestamp atoms (milliseconds)
+    // External transactions and sealed reveals carry a creation timestamp in milliseconds.
     /// Matches transactions whose timestamp equals the provided value.
     TsEq(u64),
     /// Matches transactions whose timestamp is strictly less than the provided value.
@@ -1477,7 +1477,7 @@ impl JsonDeserialize for CommittedTxPredicate {
             .map_err(|error| json::Error::Message(error.to_string()))
     }
 }
-/// Convert the legacy flat filter representation into the lossless predicate tree.
+/// Translate flat transaction filters into an equivalent predicate tree.
 pub(super) fn committed_tx_predicate_from_filters(
     filters: impl std::borrow::Borrow<CommittedTxFilters>,
 ) -> CommittedTxPredicate {
@@ -1556,11 +1556,12 @@ pub(super) fn committed_tx_predicate_from_filters(
         _ => P::And(parts),
     }
 }
-/// Recover the legacy flat filter view when a typed tree can be represented
+/// Recover a flat filter view when a typed tree can be represented
 /// without dropping or weakening any condition.
 ///
-/// This is used only as an index-planning hint. The typed predicate remains the
-/// authoritative filter evaluated against every candidate transaction.
+/// Index planning and exact-query classification use this view. It can flatten
+/// nested conjunctions and combine timestamp bounds. Keep the original typed
+/// predicate for evaluation and checks that require the original encoding.
 pub(super) fn committed_tx_filters_from_predicate(
     predicate: &CommittedTxPredicate,
 ) -> Option<CommittedTxFilters> {
@@ -2710,13 +2711,16 @@ mod tests {
             CommittedTxPredicate::Const(false),
         ];
         for predicate in predicates {
-            let legacy = norito::json::to_json(
+            let value_json = norito::json::to_json(
                 &committed_tx_predicate_to_value(&predicate)
-                    .expect("valid predicate has legacy semantic JSON"),
+                    .expect("valid predicate has a JSON value"),
             )
-            .expect("encode legacy predicate value JSON");
+            .expect("serialize predicate value");
             let raw = norito::json::to_json(&predicate).expect("encode predicate JSON");
-            assert_eq!(raw, legacy, "direct writer changed canonical JSON bytes");
+            assert_eq!(
+                raw, value_json,
+                "direct writer changed canonical JSON bytes"
+            );
             assert_eq!(
                 norito::json::to_json_bounded(&predicate, raw.len())
                     .expect("encode predicate at exact JSON bound"),

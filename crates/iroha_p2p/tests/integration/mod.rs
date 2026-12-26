@@ -1,3 +1,5 @@
+#[path = "../../../iroha_test_network/src/network_requirement.rs"]
+mod network_requirement;
 use iroha_config::parameters::{
     actual::{LaneProfile, Network, RelayMode, SoranetHandshake, SoranetPrivacy, SoranetVpn},
     defaults::network as network_defaults,
@@ -194,12 +196,12 @@ fn tcp_bind_permitted() -> bool {
 }
 /// Return `true` if tests that require binding local TCP sockets should be skipped.
 ///
-/// Some sandbox environments prohibit `bind(2)` entirely. Skipping in that case keeps
-/// `cargo test` useful, while CI and real developer environments still run the suite.
+/// Only optional developer runs may skip a refused loopback bind.
 fn skip_if_no_tcp_bind() -> bool {
     if tcp_bind_permitted() {
         false
     } else {
+        network_requirement::assert_network_optional("loopback TCP bind denied");
         eprintln!("skipping integration tests: TCP bind is not permitted in this environment");
         true
     }

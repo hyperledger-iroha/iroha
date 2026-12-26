@@ -55,8 +55,9 @@ def Distinct (release : List Recipe) : Prop :=
   ∀ r ∈ release, ∀ x ∈ release, r.within x = true → r = x ∨ r.impls.length < x.impls.length
 
 /-- `RECIPES`. The symbols are 1 for the private swap, 2 for SCCP risk accounting, 3 for SoraFS
-reliability, 4 for citizen referenda, 5 for nomination-weighted elections and 6 for
-commission-only validator registration. The combined recipe reuses symbols 2 and 4. -/
+reliability and 4 for citizen referenda. The combined recipe reuses symbols 2 and 4.
+Symbol 5 represents the candidate registration binding for nomination-weighted elections.
+Symbol 6 represents the validator registration binding for commission-only terms. -/
 def recipes : List Recipe :=
   [⟨"runtime_private_swap_foundation_v1", 1, [1]⟩,
    ⟨"runtime_sccp_foundation_v1", 2, [2]⟩,
@@ -188,6 +189,16 @@ theorem release_owns_signed_only {baseline : Nat} {s : Root} {f r : Recipe}
     owns recipes baseline s r = true ↔ r = f :=
   owns_signed_only recipes_distinct h hf hr
     ((by decide : ∀ r ∈ recipes, r.impls ≠ []) r hr)
+
+/-- The same election implementation can be present from genesis or published by a later
+change set. Only the former protects the signed marker. Child roots own no global marker. -/
+theorem election_ownership :
+    let signed : Root := ⟨false, fun i => [5].contains i, []⟩
+    let later := adopt ⟨false, fun _ => false, []⟩ ⟨0, 6, [5]⟩
+    (recipes.filter (owns recipes 0 signed)).map Recipe.name =
+        ["runtime_npos_election_foundation_v1"] ∧
+      recipes.filter (owns recipes 0 later) = [] ∧
+      recipes.filter (owns recipes 0 { signed with child := true }) = [] := by decide
 
 /-- Why the rule looks for a larger recipe. Without that part, a root founded on the combined recipe
 would also own the SCCP recipe and the referenda recipe. -/

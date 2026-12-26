@@ -2296,7 +2296,7 @@ fn symbol_documentation(header: &str) -> String {
         {
             context::keyword_documentation(written).unwrap_or_default()
         }
-        None if matches!(written, "invariant" | "transition") => {
+        None if matches!(written, "invariant" | "transition" | "progress") => {
             context::specification_documentation(written)
                 .unwrap_or_default()
                 .to_owned()

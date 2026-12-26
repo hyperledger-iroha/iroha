@@ -34,6 +34,10 @@ impl GossipPath {
             None
         } else if length >= 128 * 1024 || (length >= 64 * 1024 && self == Self::Short) {
             Some(-7)
+        } else if length >= 64 * 1024 && self == Self::Unknown {
+            // Variable waits also include local scheduling. Avoid a long
+            // synchronous encode here, keeping denser matches on delayed links.
+            Some(-3)
         } else {
             Some(1)
         }
@@ -435,7 +439,20 @@ impl PreparedRecord {
         packed.extend_from_slice(&record.bytes[..start]);
         let mut destination = std::io::Cursor::new(&mut packed);
         destination.set_position(start as u64);
-        let Ok(n) = zstd_safe::compress(&mut destination, canonical, level) else {
+        // Bound the fast match table to 4096 entries for independent
+        // frames. A local context keeps history and workspace per call.
+        let Some(mut codec) = zstd_safe::CCtx::try_create() else {
+            return Ok(record);
+        };
+        use zstd_safe::CParameter;
+        if codec
+            .set_parameter(CParameter::CompressionLevel(level))
+            .is_err()
+            || (level < 0 && codec.set_parameter(CParameter::HashLog(12)).is_err())
+        {
+            return Ok(record);
+        }
+        let Ok(n) = codec.compress2(&mut destination, canonical) else {
             return Ok(record);
         };
         if n > limit {
@@ -817,6 +834,8 @@ mod gossip_tests {
         for (size, path, level) in [
             (4096, GossipPath::Delayed, 1),
             (64 * 1024, GossipPath::Short, -7),
+            (64 * 1024, GossipPath::Unknown, -3),
+            (64 * 1024, GossipPath::Delayed, 1),
             (128 * 1024, GossipPath::Delayed, -7),
             (256 * 1024, GossipPath::Unknown, -7),
         ] {
@@ -826,7 +845,15 @@ mod gossip_tests {
             StdRng::from_seed([54; 32]).fill_bytes(&mut payload[size / 4..]);
             let (header, record, canonical) = prepared_on_path(&payload, Topic::TxGossip, path);
             let mut expected = Vec::with_capacity(compressed_limit(canonical.len()).unwrap());
-            zstd_safe::compress(&mut expected, &canonical, level).unwrap();
+            let mut reference = zstd::bulk::Compressor::new(level).unwrap();
+            if level < 0 {
+                reference
+                    .set_parameter(zstd_safe::CParameter::HashLog(12))
+                    .unwrap();
+            }
+            reference
+                .compress_to_buffer(&canonical, &mut expected)
+                .unwrap();
             assert_eq!(header.zstd_len as usize, expected.len());
             assert!(record.bytes.capacity() <= canonical.len());
             let allocation = record.bytes.as_ptr();
@@ -935,8 +962,9 @@ mod gossip_tests {
     #[test]
     fn large_gossip_uses_fast_matching_even_when_grants_are_delayed() {
         let threshold = 128 * 1024;
+        assert_eq!(GossipPath::Unknown.level(threshold - 1), Some(-3));
+        assert_eq!(GossipPath::Delayed.level(threshold - 1), Some(1));
         for path in [GossipPath::Unknown, GossipPath::Delayed] {
-            assert_eq!(path.level(threshold - 1), Some(1));
             assert_eq!(path.level(threshold), Some(-7));
             assert_eq!(path.level(1024 * 1024), Some(-7));
         }
@@ -949,7 +977,8 @@ mod gossip_tests {
         assert_eq!(GossipPath::Short.level(4096), None);
         assert_eq!(GossipPath::Short.level(large - 1), Some(1));
         assert_eq!(GossipPath::Short.level(large), Some(-7));
-        assert_eq!(GossipPath::Unknown.level(large), Some(1));
+        assert_eq!(GossipPath::Unknown.level(large - 1), Some(1));
+        assert_eq!(GossipPath::Unknown.level(large), Some(-3));
         assert_eq!(GossipPath::Delayed.level(large), Some(1));
         let payload = (0..=u8::MAX).cycle().take(large).collect();
         let (data, record, canonical) =
@@ -959,7 +988,11 @@ mod gossip_tests {
         let mut wire = record.seal(&cipher).unwrap();
         let start = 4 + header_len_prefix(&wire).unwrap();
         let packed = open(&cipher, &data.bytes().unwrap(), &mut wire[start..]).unwrap();
-        assert_eq!(packed, zstd::bulk::compress(&canonical, -7).unwrap());
+        let mut reference = zstd::bulk::Compressor::new(-7).unwrap();
+        reference
+            .set_parameter(zstd_safe::CParameter::HashLog(12))
+            .unwrap();
+        assert_eq!(packed, reference.compress(&canonical).unwrap());
         let mut scratch = Vec::new();
         assert_eq!(
             expand_gossip(packed, canonical.len(), 8, &mut scratch).unwrap(),

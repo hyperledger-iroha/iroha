@@ -8,6 +8,8 @@ use iroha_data_model::{
 
 use super::*;
 
+mod archived_foundation;
+
 fn log() -> InstructionBox {
     Log::new(Level::INFO, "resolved".into()).into()
 }
@@ -86,6 +88,24 @@ fn service_report_resolves_under_each_foundation_selection() {
         assert_eq!(
             envelope::resolve_envelope(root, 1, &decoded, || None),
             Ok(Some(binding.implementation))
+        );
+    }
+    let archived = archived_foundation::historical_roots(catalog, &scoped);
+    for root in &archived {
+        let refusal = || {
+            InstructionExecutionError::Runtime(RuntimeRejectionV1::DefinitionInactive {
+                wire_id: wire.to_owned(),
+            })
+        };
+        assert_eq!(
+            envelope::refuse_unexecutable_envelope(root, 1, &decoded),
+            Err(refusal())
+        );
+        assert_eq!(
+            envelope::resolve_envelope(root, 1, &decoded, || panic!(
+                "inactive wire checked obligations"
+            )),
+            Err(refusal())
         );
     }
 }

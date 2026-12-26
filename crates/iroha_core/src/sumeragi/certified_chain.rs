@@ -2296,6 +2296,7 @@ fn verify_availability_source(
     }
     let (committed, parent) = match source {
         CertificateSource::Original(committed) => (committed, None),
+        CertificateSource::Witness(source) => (source.original, None),
         CertificateSource::Parent(parent) => (parent.original, Some(parent.measured)),
         CertificateSource::Projected(_) => unreachable!(),
     };

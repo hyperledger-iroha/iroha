@@ -100,7 +100,8 @@ inductive Folds (coins : List K) :
   | reject {D s f d arities} : Folds coins D s f d arities (.stop false)
   | terminal {D s f} (line : Represented 2 f)
       (pos : 0 < (Sampling.rawTapes 93).length) {next : List Nat → History}
-      (required : ∀ raw, Sampling.accepts s.live raw = false → next raw = .stop false) :
+      (required : ∀ raw ∈ Sampling.rawTapes 93,
+        Sampling.accepts s.live raw = false → next raw = .stop false) :
       Folds coins D s f 2 [] (.read (Sampling.rawTapes 93) pos next)
   | fold {D E s f a b arities words} (map : FiberMap D E a)
       (nd : E.Nodup)

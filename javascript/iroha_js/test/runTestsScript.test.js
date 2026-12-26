@@ -15,6 +15,8 @@ test("test discovery selects only runnable JavaScript tests in deterministic ord
   for (const fixturePath of [
     join(testRoot, "zulu.test.mjs"),
     join(testRoot, "alpha.test.js"),
+    join(testRoot, "nested.test.js"),
+    join(testRoot, "ignored.test.cjs"),
     join(testRoot, "helper.js"),
     join(nested, "bravo.test.js"),
     join(nested, "compiler.types.ts"),
@@ -24,7 +26,7 @@ test("test discovery selects only runnable JavaScript tests in deterministic ord
 
   assert.deepEqual(
     collectTestFiles(testRoot).map((file) => relative(testRoot, file)),
-    ["alpha.test.js", join("nested", "bravo.test.js"), "zulu.test.mjs"],
+    ["alpha.test.js", join("nested", "bravo.test.js"), "nested.test.js", "zulu.test.mjs"],
   );
 });
 
